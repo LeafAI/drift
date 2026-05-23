@@ -12,7 +12,8 @@ pub mod persistence;
 pub mod session;
 
 pub use loop_engine::{
-    ActiveLoop, LoopDefinition, LoopEngine, LoopOutcome, LoopState, MemoryEntry, TerminationConfig,
+    ActiveLoop, LoopDefinition, LoopEngine, LoopLoader, LoopOutcome, LoopState, MemoryEntry,
+    TerminationConfig,
 };
 pub use memory::{MemoryManager, StoredMemory};
 pub use persistence::{SessionMetadata, SessionStatus, SessionStore, TrajectoryEvent};
@@ -31,6 +32,12 @@ pub enum CoreError {
 
     #[error("YAML parsing error: {0}")]
     YamlError(#[from] serde_yaml::Error),
+
+    #[error("IO error: {0}")]
+    IoError(#[from] std::io::Error),
+
+    #[error("Loop not found: {0}")]
+    LoopNotFound(String),
 
     #[error("ACP protocol error: {0}")]
     ProtocolError(#[from] agent_client_protocol::Error),

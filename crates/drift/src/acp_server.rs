@@ -480,19 +480,32 @@ impl AcpServer {
             }],
         };
 
+        Self::run_agent_loop_with_definition(state, session_id, loop_def).await
+    }
+
+    /// Runs an agent loop using a pre-defined LoopDefinition.
+    pub async fn run_agent_loop_with_definition(
+        state: ServerState,
+        session_id: &str,
+        loop_def: LoopDefinition,
+    ) -> AcpServerResult<String> {
+        info!(
+            "Starting agent loop '{}' for session {} with goal: {}",
+            loop_def.name, session_id, loop_def.goal
+        );
+
         let session_id_struct = DriftSessionId(session_id.to_string());
         {
             let mut loop_engine = state.loop_engine.lock().await;
-            loop_engine.start_loop(session_id_struct.clone(), loop_def)?;
+            loop_engine.start_loop(session_id_struct.clone(), loop_def.clone())?;
         }
 
         let system_prompt = format!(
             "You are an AI assistant working to accomplish the following goal: {}\n\n\
              Provide your best response to help achieve this goal.",
-            goal
+            loop_def.goal
         );
 
-        // Ensure session exists
         if !state
             .session_manager
             .session_exists(&session_id_struct)
@@ -504,13 +517,26 @@ impl AcpServer {
                 .await;
         }
 
-        for msg in Message::builder().system(&system_prompt).user(goal).build() {
+        for msg in Message::builder()
+            .system(&system_prompt)
+            .user(&loop_def.goal)
+            .build()
+        {
             state
                 .session_manager
                 .add_message(&session_id_struct, msg)
                 .await
                 .ok();
         }
+
+        let max_iterations = loop_def
+            .termination
+            .iter()
+            .find_map(|t| match t {
+                drift_core::TerminationConfig::MaxIterations { max } => Some(*max),
+                _ => None,
+            })
+            .unwrap_or(10);
 
         let mut iteration = 0;
         let mut final_response = String::new();
