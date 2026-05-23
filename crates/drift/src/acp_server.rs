@@ -11,14 +11,15 @@ use agent_client_protocol::schema::{
 use agent_client_protocol::{
     Agent, Client, ConnectionTo, Dispatch, Error as AcpError, Stdio, on_receive_request,
 };
-use aisdk::core::messages::{Message, Messages};
+use aisdk::core::messages::Message;
 use aisdk::core::tools::ToolResultInfo as AisdkToolResultInfo;
-use drift_core::{LoopDefinition, LoopEngine, SessionId as DriftSessionId};
+use drift_core::{
+    LoopDefinition, LoopEngine, SessionId as DriftSessionId, SessionManager, TrajectoryEvent,
+};
 use drift_provider::{
     create_tool_list_from_registry, DriftProvider, DriftProviderConfig, ToolCall, ToolResult,
 };
 use drift_tools::ToolRegistry;
-use std::collections::HashMap;
 use std::sync::Arc;
 use thiserror::Error;
 use tokio::sync::Mutex;
@@ -68,37 +69,8 @@ pub struct ServerState {
     pub provider: Arc<Mutex<DriftProvider>>,
     /// Registry of available tools.
     pub tool_registry: Arc<ToolRegistry>,
-    /// Active sessions.
-    pub sessions: Arc<Mutex<HashMap<String, SessionState>>>,
-}
-
-/// State for an individual session.
-#[derive(Debug, Clone)]
-pub struct SessionState {
-    /// Session ID.
-    pub id: String,
-    /// Conversation history.
-    pub messages: Messages,
-}
-
-impl SessionState {
-    /// Creates a new session state.
-    pub fn new(id: String) -> Self {
-        Self {
-            id,
-            messages: Vec::new(),
-        }
-    }
-
-    /// Adds a message to the session history.
-    pub fn add_message(&mut self, message: Message) {
-        self.messages.push(message);
-    }
-
-    /// Gets all messages in the session.
-    pub fn get_messages(&self) -> &[Message] {
-        &self.messages
-    }
+    /// Session manager with optional persistence.
+    pub session_manager: SessionManager,
 }
 
 /// Extracts text content from a list of ContentBlocks.
@@ -126,22 +98,10 @@ pub struct AcpServer {
 
 impl AcpServer {
     /// Creates a new AcpServer with the given configuration.
-    ///
-    /// # Examples
-    ///
-    /// ```ignore
-    /// use drift::acp_server::AcpServer;
-    /// use drift_provider::DriftProviderConfig;
-    /// use drift_tools::ToolRegistry;
-    ///
-    /// let config = DriftProviderConfig::new("openai", "gpt-4o")
-    ///     .with_api_key("sk-...");
-    /// let tool_registry = ToolRegistry::new();
-    /// let server = AcpServer::new(config, tool_registry).unwrap();
-    /// ```
     pub fn new(
         provider_config: DriftProviderConfig,
         tool_registry: ToolRegistry,
+        session_manager: SessionManager,
     ) -> AcpServerResult<Self> {
         let provider = DriftProvider::new(provider_config)?;
         let loop_engine = LoopEngine::new();
@@ -150,15 +110,13 @@ impl AcpServer {
             loop_engine: Arc::new(Mutex::new(loop_engine)),
             provider: Arc::new(Mutex::new(provider)),
             tool_registry: Arc::new(tool_registry),
-            sessions: Arc::new(Mutex::new(HashMap::new())),
+            session_manager,
         };
 
         Ok(Self { state })
     }
 
     /// Runs the ACP server with stdio transport.
-    ///
-    /// This method blocks until the server is shutdown.
     pub async fn run(self) -> AcpServerResult<()> {
         info!("Starting Drift ACP server...");
 
@@ -238,13 +196,13 @@ impl AcpServer {
         _req: NewSessionRequest,
         responder: agent_client_protocol::Responder<NewSessionResponse>,
     ) {
-        let session_id = format!("session-{}", uuid::Uuid::new_v4());
-        info!("Creating new session: {}", session_id);
+        let session = state
+            .session_manager
+            .create_session("ACP Session".to_string())
+            .await;
+        info!("Creating new session: {}", session.id.0);
 
-        let mut sessions = state.sessions.lock().await;
-        sessions.insert(session_id.clone(), SessionState::new(session_id.clone()));
-
-        let acp_session_id: SessionId = session_id.clone().into();
+        let acp_session_id: SessionId = session.id.0.clone().into();
         let _ = responder.respond(NewSessionResponse::new(acp_session_id));
     }
 
@@ -255,17 +213,37 @@ impl AcpServer {
         responder: agent_client_protocol::Responder<PromptResponse>,
         connection: ConnectionTo<Client>,
     ) {
-        let session_id: String = req.session_id.0.to_string();
-        debug!("Received prompt request for session: {}", session_id);
+        let raw_id: String = req.session_id.0.to_string();
+        debug!("Received prompt request for session: {}", raw_id);
+
+        let session_id = DriftSessionId(raw_id.clone());
+
+        // Create session if it doesn't exist (or reuse existing)
+        if !state.session_manager.session_exists(&session_id).await {
+            state
+                .session_manager
+                .create_session_with_id(&raw_id, "ACP Session".to_string())
+                .await;
+        }
 
         let user_text = extract_text_from_prompt(&req.prompt);
-        {
-            let mut sessions = state.sessions.lock().await;
-            let session = sessions
-                .entry(session_id.clone())
-                .or_insert_with(|| SessionState::new(session_id.clone()));
-            session.add_message(Message::User(user_text.into()));
-        } // sessions lock released
+        state
+            .session_manager
+            .add_message(&session_id, Message::User(user_text.clone().into()))
+            .await
+            .ok();
+
+        // Record user trajectory event
+        let _ = state
+            .session_manager
+            .record_event(
+                &session_id,
+                TrajectoryEvent::User {
+                    timestamp: chrono::Utc::now().to_rfc3339(),
+                    content: user_text,
+                },
+            )
+            .await;
 
         match Self::run_tool_calling_loop(state.clone(), &session_id).await {
             Ok(final_response) => {
@@ -294,7 +272,7 @@ impl AcpServer {
     /// Runs the tool calling loop until completion.
     async fn run_tool_calling_loop(
         state: ServerState,
-        session_id: &str,
+        session_id: &DriftSessionId,
     ) -> AcpServerResult<String> {
         const MAX_TOOL_ITERATIONS: u32 = 10;
         let mut iteration = 0;
@@ -302,13 +280,10 @@ impl AcpServer {
         while iteration < MAX_TOOL_ITERATIONS {
             iteration += 1;
 
-            let messages = {
-                let sessions = state.sessions.lock().await;
-                let session = sessions
-                    .get(session_id)
-                    .ok_or_else(|| AcpServerError::SessionNotFound(session_id.to_string()))?;
-                session.get_messages().to_vec()
-            };
+            let messages = state
+                .session_manager
+                .get_messages(session_id)
+                .await?;
 
             let tool_list = create_tool_list_from_registry(&state.tool_registry);
 
@@ -320,25 +295,71 @@ impl AcpServer {
             };
 
             if response.is_finished || response.tool_calls.is_empty() {
-                let mut sessions = state.sessions.lock().await;
-                let session = sessions
-                    .get_mut(session_id)
-                    .ok_or_else(|| AcpServerError::SessionNotFound(session_id.to_string()))?;
-                session.add_message(Message::Assistant(response.text.clone().into()));
+                state
+                    .session_manager
+                    .add_message(session_id, Message::Assistant(response.text.clone().into()))
+                    .await?;
+
+                let _ = state
+                    .session_manager
+                    .record_event(
+                        session_id,
+                        TrajectoryEvent::Assistant {
+                            timestamp: chrono::Utc::now().to_rfc3339(),
+                            content: response.text.clone(),
+                        },
+                    )
+                    .await;
+
                 return Ok(response.text);
             }
 
-            let tool_results = Self::execute_tool_calls(&state.tool_registry, &response.tool_calls).await;
+            // Record tool use events before execution
+            for tc in &response.tool_calls {
+                let _ = state
+                    .session_manager
+                    .record_event(
+                        session_id,
+                        TrajectoryEvent::ToolUse {
+                            timestamp: chrono::Utc::now().to_rfc3339(),
+                            tool_name: tc.name.clone(),
+                            arguments: tc.arguments.clone(),
+                            tool_call_id: tc.id.clone(),
+                        },
+                    )
+                    .await;
+            }
 
-            let mut sessions = state.sessions.lock().await;
-            let session = sessions
-                .get_mut(session_id)
-                .ok_or_else(|| AcpServerError::SessionNotFound(session_id.to_string()))?;
+            let tool_results =
+                Self::execute_tool_calls(&state.tool_registry, &response.tool_calls).await;
 
-            session.add_message(Message::Assistant(response.text.clone().into()));
+            // Record tool result events
+            for result in &tool_results {
+                let _ = state
+                    .session_manager
+                    .record_event(
+                        session_id,
+                        TrajectoryEvent::ToolResult {
+                            timestamp: chrono::Utc::now().to_rfc3339(),
+                            tool_name: result.name.clone(),
+                            content: result.content.clone(),
+                            is_error: result.is_error,
+                            tool_call_id: result.id.clone(),
+                        },
+                    )
+                    .await;
+            }
+
+            state
+                .session_manager
+                .add_message(session_id, Message::Assistant(response.text.clone().into()))
+                .await?;
 
             for result in &tool_results {
-                session.add_message(Self::create_tool_message(result));
+                state
+                    .session_manager
+                    .add_message(session_id, Self::create_tool_message(result))
+                    .await?;
             }
         }
 
@@ -436,7 +457,10 @@ impl AcpServer {
         goal: &str,
         max_iterations: u32,
     ) -> AcpServerResult<String> {
-        info!("Starting agent loop for session {} with goal: {}", session_id, goal);
+        info!(
+            "Starting agent loop for session {} with goal: {}",
+            session_id, goal
+        );
 
         if max_iterations == 0 {
             return Err(AcpServerError::InvalidRequest(
@@ -451,7 +475,9 @@ impl AcpServer {
             tools: Vec::new(),
             mcp_tools: Vec::new(),
             progress_prompts: Vec::new(),
-            termination: vec![drift_core::TerminationConfig::MaxIterations { max: max_iterations }],
+            termination: vec![drift_core::TerminationConfig::MaxIterations {
+                max: max_iterations,
+            }],
         };
 
         let session_id_struct = DriftSessionId(session_id.to_string());
@@ -465,14 +491,25 @@ impl AcpServer {
              Provide your best response to help achieve this goal.",
             goal
         );
+
+        // Ensure session exists
+        if !state
+            .session_manager
+            .session_exists(&session_id_struct)
+            .await
         {
-            let mut sessions = state.sessions.lock().await;
-            let session = sessions
-                .entry(session_id.to_string())
-                .or_insert_with(|| SessionState::new(session_id.to_string()));
-            for msg in Message::builder().system(&system_prompt).user(goal).build() {
-                session.add_message(msg);
-            }
+            state
+                .session_manager
+                .create_session_with_id(session_id, "Agent Loop".to_string())
+                .await;
+        }
+
+        for msg in Message::builder().system(&system_prompt).user(goal).build() {
+            state
+                .session_manager
+                .add_message(&session_id_struct, msg)
+                .await
+                .ok();
         }
 
         let mut iteration = 0;
@@ -488,26 +525,23 @@ impl AcpServer {
                 break;
             }
 
-            let messages = {
-                let mut sessions = state.sessions.lock().await;
-                let session = sessions
-                    .entry(session_id.to_string())
-                    .or_insert_with(|| SessionState::new(session_id.to_string()));
-                session.get_messages().to_vec()
-            };
+            let messages = state
+                .session_manager
+                .get_messages(&session_id_struct)
+                .await?;
 
             let response = {
                 let mut provider = state.provider.lock().await;
                 provider.generate_text(messages, None).await?
             };
 
-            {
-                let mut sessions = state.sessions.lock().await;
-                let session = sessions
-                    .entry(session_id.to_string())
-                    .or_insert_with(|| SessionState::new(session_id.to_string()));
-                session.add_message(Message::Assistant(response.clone().into()));
-            }
+            state
+                .session_manager
+                .add_message(
+                    &session_id_struct,
+                    Message::Assistant(response.clone().into()),
+                )
+                .await?;
 
             final_response = response;
             iteration += 1;
@@ -551,10 +585,7 @@ mod tests {
             "A mock tool for testing"
         }
 
-        fn execute(
-            &self,
-            input: &Value,
-        ) -> Result<Value, Box<dyn Error + Send + Sync>> {
+        fn execute(&self, input: &Value) -> Result<Value, Box<dyn Error + Send + Sync>> {
             Ok(serde_json::json!({
                 "result": "success",
                 "input": input
@@ -562,41 +593,46 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_session_state_new() {
-        let session = SessionState::new("test-session".to_string());
-        assert_eq!(session.id, "test-session");
-        assert!(session.messages.is_empty());
+    fn make_session_manager() -> SessionManager {
+        SessionManager::new()
     }
 
-    #[test]
-    fn test_session_state_add_message() {
-        let mut session = SessionState::new("test".to_string());
-        let message = Message::User("Hello".into());
-        session.add_message(message.clone());
-        
-        assert_eq!(session.messages.len(), 1);
-        assert_eq!(session.get_messages().len(), 1);
+    #[tokio::test]
+    async fn test_session_manager_add_and_get_messages() {
+        let manager = make_session_manager();
+        let session = manager
+            .create_session_with_id("test-session", "Test".to_string())
+            .await;
+
+        manager
+            .add_message(&session.id, Message::User("Hello".into()))
+            .await
+            .unwrap();
+
+        let messages = manager.get_messages(&session.id).await.unwrap();
+        assert_eq!(messages.len(), 1);
     }
 
     #[test]
     fn test_acp_server_list_tools_empty() {
-        let config = DriftProviderConfig::new("openai", "gpt-4o")
-            .with_api_key("test-key");
+        let config =
+            DriftProviderConfig::new("openai", "gpt-4o").with_api_key("test-key");
         let registry = ToolRegistry::new();
-        
-        let server = AcpServer::new(config, registry).unwrap();
+        let session_manager = make_session_manager();
+
+        let server = AcpServer::new(config, registry, session_manager).unwrap();
         assert!(server.list_tools().is_empty());
     }
 
     #[test]
     fn test_acp_server_list_tools_with_tools() {
-        let config = DriftProviderConfig::new("openai", "gpt-4o")
-            .with_api_key("test-key");
+        let config =
+            DriftProviderConfig::new("openai", "gpt-4o").with_api_key("test-key");
         let mut registry = ToolRegistry::new();
         registry.register("mock_tool", MockTool);
-        
-        let server = AcpServer::new(config, registry).unwrap();
+        let session_manager = make_session_manager();
+
+        let server = AcpServer::new(config, registry, session_manager).unwrap();
         let tools = server.list_tools();
         assert_eq!(tools.len(), 1);
         assert!(tools.contains(&"mock_tool".to_string()));
@@ -604,11 +640,12 @@ mod tests {
 
     #[test]
     fn test_acp_server_state_access() {
-        let config = DriftProviderConfig::new("openai", "gpt-4o")
-            .with_api_key("test-key");
+        let config =
+            DriftProviderConfig::new("openai", "gpt-4o").with_api_key("test-key");
         let registry = ToolRegistry::new();
-        
-        let server = AcpServer::new(config, registry).unwrap();
+        let session_manager = make_session_manager();
+
+        let server = AcpServer::new(config, registry, session_manager).unwrap();
         let state = server.state();
         assert!(state.tool_registry.list().is_empty());
     }
@@ -625,28 +662,6 @@ mod tests {
         assert!(error.to_string().contains("bad request"));
     }
 
-    #[tokio::test]
-    async fn test_session_state_concurrent_access() {
-        let session = Arc::new(Mutex::new(SessionState::new("concurrent".to_string())));
-        
-        let mut handles = Vec::new();
-        for i in 0..5 {
-            let session_clone = session.clone();
-            handles.push(tokio::spawn(async move {
-                let mut s = session_clone.lock().await;
-                let msg = Message::User(format!("message {}", i).into());
-                s.add_message(msg);
-            }));
-        }
-
-        for handle in handles {
-            handle.await.unwrap();
-        }
-
-        let s = session.lock().await;
-        assert_eq!(s.messages.len(), 5);
-    }
-
     #[test]
     fn test_tool_error_display() {
         let error = AcpServerError::ToolError("execution failed".to_string());
@@ -660,7 +675,7 @@ mod tests {
             .user("Hello")
             .assistant("Hi there")
             .build();
-        
+
         assert_eq!(messages.len(), 3);
     }
 
@@ -796,9 +811,8 @@ mod tests {
 
     #[test]
     fn test_acp_server_error_max_iterations_display() {
-        let error = AcpServerError::InvalidRequest(
-            "Maximum tool iterations (10) exceeded".to_string(),
-        );
+        let error =
+            AcpServerError::InvalidRequest("Maximum tool iterations (10) exceeded".to_string());
         assert!(error.to_string().contains("10"));
     }
 

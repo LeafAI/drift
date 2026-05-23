@@ -7,6 +7,7 @@ pub mod acp_server;
 
 use acp_server::AcpServer;
 use clap::{Parser, Subcommand};
+use drift_core::SessionManager;
 use drift_provider::DriftProviderConfig;
 use drift_tools::{FileReadTool, FileWriteTool, ShellExecTool, ToolRegistry, WebFetchTool};
 use std::error::Error;
@@ -113,6 +114,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
 }
 
+fn derive_project_name() -> String {
+    std::env::current_dir()
+        .map(|p| p.to_string_lossy().replace('/', "-"))
+        .unwrap_or_else(|_| "unknown-project".to_string())
+}
+
 async fn run_serve(args: ServeArgs) -> Result<(), Box<dyn Error>> {
     tracing::info!("Starting Drift ACP server...");
     tracing::info!("Provider: {}, Model: {}", args.provider, args.model);
@@ -133,7 +140,13 @@ async fn run_serve(args: ServeArgs) -> Result<(), Box<dyn Error>> {
     tool_registry.register("shell/exec", ShellExecTool);
     tool_registry.register("web/fetch", WebFetchTool);
 
-    let server = AcpServer::new(config, tool_registry)
+    let project_name = derive_project_name();
+    let session_manager = SessionManager::with_persistence(
+        dirs::home_dir().ok_or("HOME directory not found")?.join(".drift"),
+        project_name,
+    );
+
+    let server = AcpServer::new(config, tool_registry, session_manager)
         .map_err(|e| format!("Failed to create ACP server: {}", e))?;
 
     tracing::info!("ACP server created, starting stdio transport...");
@@ -176,7 +189,13 @@ async fn run_loops(args: LoopsArgs) -> Result<(), Box<dyn Error>> {
         tool_registry.register("file/write", FileWriteTool);
         tool_registry.register("shell/exec", ShellExecTool);
         tool_registry.register("web/fetch", WebFetchTool);
-        let server = AcpServer::new(config, tool_registry)
+        let project_name = derive_project_name();
+        let session_manager = SessionManager::with_persistence(
+            dirs::home_dir().ok_or("HOME directory not found")?.join(".drift"),
+            project_name,
+        );
+
+        let server = AcpServer::new(config, tool_registry, session_manager)
             .map_err(|e| format!("Failed to create ACP server: {}", e))?;
 
         let result = acp_server::AcpServer::run_agent_loop(
