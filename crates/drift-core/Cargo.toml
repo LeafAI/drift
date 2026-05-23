@@ -13,6 +13,8 @@ aisdk = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 uuid = { version = "1", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+dirs = "5"
 
 [dev-dependencies]
 tempfile = "3"

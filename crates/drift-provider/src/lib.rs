@@ -6,7 +6,7 @@
 
 use aisdk::core::language_model::LanguageModelStreamChunkType;
 use aisdk::core::messages::Messages;
-use aisdk::core::tools::{Tool, ToolExecute, ToolList};
+use aisdk::core::tools::{ToolExecute, ToolList};
 use aisdk::core::DynamicModel;
 use aisdk::core::LanguageModel;
 use aisdk::error::Error as AiSdkError;
@@ -101,23 +101,33 @@ pub struct GenerateResponse {
     pub is_finished: bool,
 }
 
+/// Common wrapper for creating aisdk Tool from execute function and metadata.
+fn create_aisdk_tool(
+    name: String,
+    description: String,
+    input_schema: schemars::Schema,
+    execute_fn: impl Fn(serde_json::Value) -> Result<String, String> + Send + Sync + 'static,
+) -> aisdk::core::tools::Tool {
+    aisdk::core::tools::Tool {
+        name,
+        description,
+        input_schema,
+        execute: ToolExecute::new(Box::new(execute_fn)),
+    }
+}
+
 /// Converts a drift-tools Tool to an aisdk Tool.
-pub fn drift_tool_to_aisdk_tool<T: drift_tools::Tool + 'static>(drift_tool: T) -> Tool {
+pub fn drift_tool_to_aisdk_tool<T: drift_tools::Tool + 'static>(drift_tool: T) -> aisdk::core::tools::Tool {
     let name = drift_tool.name().to_string();
     let description = drift_tool.description().to_string();
     let input_schema = drift_tool.parameters_schema();
 
-    Tool {
-        name,
-        description,
-        input_schema,
-        execute: ToolExecute::new(Box::new(move |input| {
-            drift_tool
-                .execute(&input)
-                .map(|v| v.to_string())
-                .map_err(|e| e.to_string())
-        })),
-    }
+    create_aisdk_tool(name, description, input_schema, move |input| {
+        drift_tool
+            .execute(&input)
+            .map(|v| v.to_string())
+            .map_err(|e| e.to_string())
+    })
 }
 
 /// Creates a ToolList from drift-tools ToolRegistry.
@@ -132,20 +142,15 @@ pub fn create_tool_list_from_registry(registry: &std::sync::Arc<drift_tools::Too
             let tool_name_clone = tool_name.clone();
             let registry_arc = std::sync::Arc::clone(registry);
             
-            let aisdk_tool = Tool {
-                name,
-                description,
-                input_schema,
-                execute: ToolExecute::new(Box::new(move |input| {
-                    if let Some(t) = registry_arc.get(&tool_name_clone) {
-                        t.execute(&input)
-                            .map(|v| v.to_string())
-                            .map_err(|e| e.to_string())
-                    } else {
-                        Err(format!("Tool not found: {}", tool_name_clone))
-                    }
-                })),
-            };
+            let aisdk_tool = create_aisdk_tool(name, description, input_schema, move |input| {
+                if let Some(t) = registry_arc.get(&tool_name_clone) {
+                    t.execute(&input)
+                        .map(|v| v.to_string())
+                        .map_err(|e| e.to_string())
+                } else {
+                    Err(format!("Tool not found: {}", tool_name_clone))
+                }
+            });
             tools.push(aisdk_tool);
         }
     }
@@ -1182,6 +1187,49 @@ mod tests {
     }
 
     #[test]
+    fn test_create_tool_list_from_registry_with_tools() {
+        use drift_tools::ToolRegistry;
+        use std::sync::Arc;
+
+        struct TestTool1;
+        impl drift_tools::Tool for TestTool1 {
+            fn name(&self) -> &str { "test/tool1" }
+            fn description(&self) -> &str { "Test tool 1" }
+            fn execute(
+                &self,
+                _input: &serde_json::Value,
+            ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+                Ok(serde_json::json!({ "result": "tool1" }))
+            }
+        }
+
+        struct TestTool2;
+        impl drift_tools::Tool for TestTool2 {
+            fn name(&self) -> &str { "test/tool2" }
+            fn description(&self) -> &str { "Test tool 2" }
+            fn execute(
+                &self,
+                _input: &serde_json::Value,
+            ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+                Ok(serde_json::json!({ "result": "tool2" }))
+            }
+        }
+
+        let mut registry = ToolRegistry::new();
+        registry.register("tool1", TestTool1);
+        registry.register("tool2", TestTool2);
+        let registry = Arc::new(registry);
+
+        let tool_list = create_tool_list_from_registry(&registry);
+        let tools = tool_list.tools.lock().unwrap();
+
+        assert_eq!(tools.len(), 2);
+        let tool_names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
+        assert!(tool_names.contains(&"test/tool1"));
+        assert!(tool_names.contains(&"test/tool2"));
+    }
+
+    #[test]
     fn test_drift_tool_to_aisdk_tool() {
         struct TestTool;
         impl drift_tools::Tool for TestTool {
@@ -1202,5 +1250,34 @@ mod tests {
         let aisdk_tool = drift_tool_to_aisdk_tool(TestTool);
         assert_eq!(aisdk_tool.name, "test/tool");
         assert_eq!(aisdk_tool.description, "A test tool");
+    }
+
+    #[test]
+    fn test_drift_tool_to_aisdk_tool_with_parameters_schema() {
+        struct SchemaTool;
+        impl drift_tools::Tool for SchemaTool {
+            fn name(&self) -> &str { "schema-tool" }
+            fn description(&self) -> &str { "Tool with schema" }
+            fn parameters_schema(&self) -> schemars::Schema {
+                serde_json::from_value(serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "input": { "type": "string" }
+                    }
+                })).unwrap()
+            }
+            fn execute(
+                &self,
+                _input: &serde_json::Value,
+            ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+                Ok(serde_json::json!({}))
+            }
+        }
+
+        let aisdk_tool = drift_tool_to_aisdk_tool(SchemaTool);
+        assert_eq!(aisdk_tool.name, "schema-tool");
+        let schema_json = serde_json::to_value(&aisdk_tool.input_schema).unwrap();
+        assert_eq!(schema_json["type"], "object");
+        assert!(schema_json["properties"].is_object());
     }
 }
