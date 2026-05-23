@@ -10,6 +10,7 @@ path = "src/main.rs"
 [dependencies]
 clap = { workspace = true }
 tokio = { workspace = true }
+futures = "0.3"
 drift-core = { path = "../drift-core" }
 drift-provider = { path = "../drift-provider" }
 drift-tools = { path = "../drift-tools" }
