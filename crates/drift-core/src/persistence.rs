@@ -378,9 +378,7 @@ mod tests {
     fn test_load_metadata_not_found() {
         let dir = tempdir().unwrap();
         let store = make_store(dir.path());
-        // Remove metadata file that was created by new()
-        fs::remove_file(&store.metadata_path).unwrap();
-        // Don't write metadata
+        // load_metadata() on store without metadata should fail
         let result = store.load_metadata();
         assert!(result.is_err());
     }

@@ -45,15 +45,28 @@ impl Session {
         }
     }
 
+    pub fn with_id(id: String, name: String) -> Self {
+        let created_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+
+        Self {
+            id: SessionId(id),
+            name,
+            created_at,
+            loop_definition: None,
+            memory: MemoryManager::new(),
+            messages: Vec::new(),
+            store: None,
+        }
+    }
+
     pub fn with_loop_definition(mut self, loop_def: LoopDefinition) -> Self {
         self.loop_definition = Some(loop_def);
         self
     }
 
-    fn with_store(mut self, store: SessionStore) -> Self {
-        self.store = Some(Arc::new(store));
-        self
-    }
 }
 
 /// Configuration for persistent sessions.
@@ -86,23 +99,8 @@ impl SessionManager {
         }
     }
 
-    fn create_store_for_session(&self, session_id: &str) -> Result<SessionStore, CoreError> {
-        match &self.persistence {
-            Some(config) => SessionStore::new(
-                &config.base_dir,
-                &config.project_name,
-                session_id,
-            ),
-            None => Err(CoreError::MemoryError(
-                "Persistence not configured".to_string(),
-            )),
-        }
-    }
-
-    pub async fn create_session(&self, name: String) -> Session {
-        let mut session = Session::new(name);
-
-        if let Some(ref config) = &self.persistence {
+    fn setup_persistence(&self, session: &mut Session) {
+        if let Some(config) = &self.persistence {
             if let Ok(store) = SessionStore::new(
                 &config.base_dir,
                 &config.project_name,
@@ -117,9 +115,14 @@ impl SessionManager {
                     status: SessionStatus::Active,
                     project_name: config.project_name.clone(),
                 });
-                session = session.with_store(store);
+                session.store = Some(Arc::new(store));
             }
         }
+    }
+
+    pub async fn create_session(&self, name: String) -> Session {
+        let mut session = Session::new(name);
+        self.setup_persistence(&mut session);
 
         let id = session.id.clone();
         info!("Creating session: {} ({})", session.name, id.0);
@@ -129,31 +132,25 @@ impl SessionManager {
         session
     }
 
+    pub async fn create_session_with_id(&self, id: &str, name: String) -> Session {
+        let mut session = Session::with_id(id.to_string(), name);
+        self.setup_persistence(&mut session);
+
+        let sid = session.id.clone();
+        info!("Creating session with ID: {} ({})", session.name, sid.0);
+
+        let mut sessions = self.sessions.write().await;
+        sessions.insert(sid, session.clone());
+        session
+    }
+
     pub async fn create_session_with_loop(
         &self,
         name: String,
         loop_def: LoopDefinition,
     ) -> Session {
         let mut session = Session::new(name).with_loop_definition(loop_def);
-
-        if let Some(ref config) = &self.persistence {
-            if let Ok(store) = SessionStore::new(
-                &config.base_dir,
-                &config.project_name,
-                &session.id.0,
-            ) {
-                let now = chrono::Utc::now().to_rfc3339();
-                let _ = store.init_metadata(&SessionMetadata {
-                    id: session.id.0.clone(),
-                    name: session.name.clone(),
-                    created_at: now,
-                    model: None,
-                    status: SessionStatus::Active,
-                    project_name: config.project_name.clone(),
-                });
-                session = session.with_store(store);
-            }
-        }
+        self.setup_persistence(&mut session);
 
         let id = session.id.clone();
         info!(

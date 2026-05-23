@@ -8,12 +8,14 @@ use thiserror::Error;
 
 pub mod loop_engine;
 pub mod memory;
+pub mod persistence;
 pub mod session;
 
 pub use loop_engine::{
     ActiveLoop, LoopDefinition, LoopEngine, LoopOutcome, LoopState, MemoryEntry, TerminationConfig,
 };
 pub use memory::{MemoryManager, StoredMemory};
+pub use persistence::{SessionMetadata, SessionStatus, SessionStore, TrajectoryEvent};
 pub use session::{Session, SessionManager};
 
 #[derive(Error, Debug)]

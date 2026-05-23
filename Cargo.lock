@@ -641,7 +641,9 @@ version = "0.1.0"
 dependencies = [
  "agent-client-protocol",
  "aisdk",
+ "chrono",
  "clap",
+ "dirs",
  "drift-core",
  "drift-provider",
  "drift-tools",
