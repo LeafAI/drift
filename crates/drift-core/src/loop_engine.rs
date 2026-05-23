@@ -1,7 +1,9 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::{CoreError, SessionId};
 
@@ -55,6 +57,83 @@ impl LoopDefinition {
     pub fn from_yaml(yaml_str: &str) -> Result<Self, CoreError> {
         let def: LoopDefinition = serde_yaml::from_str(yaml_str)?;
         Ok(def)
+    }
+
+    pub fn from_file(path: &Path) -> Result<Self, CoreError> {
+        let content = fs::read_to_string(path)?;
+        Self::from_yaml(&content)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct LoopLoader {
+    loops_dir: PathBuf,
+}
+
+impl LoopLoader {
+    pub fn new<P: AsRef<Path>>(loops_dir: P) -> Self {
+        Self {
+            loops_dir: loops_dir.as_ref().to_path_buf(),
+        }
+    }
+
+    pub fn load_all(&self) -> Result<HashMap<String, LoopDefinition>, CoreError> {
+        let mut loops = HashMap::new();
+
+        if !self.loops_dir.exists() {
+            warn!("Loops directory does not exist: {:?}", self.loops_dir);
+            return Ok(loops);
+        }
+
+        for entry in fs::read_dir(&self.loops_dir)? {
+            let entry = entry?;
+            let path = entry.path();
+
+            if path.is_file() {
+                let extension = path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .unwrap_or("");
+
+                if extension == "yaml" || extension == "yml" {
+                    let file_stem = path
+                        .file_stem()
+                        .and_then(|stem| stem.to_str())
+                        .unwrap_or("")
+                        .to_string();
+
+                    match LoopDefinition::from_file(&path) {
+                        Ok(def) => {
+                            loops.insert(file_stem, def);
+                        }
+                        Err(e) => {
+                            warn!("Failed to load loop from {:?}: {}", path, e);
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(loops)
+    }
+
+    pub fn load(&self, name: &str) -> Result<LoopDefinition, CoreError> {
+        let yaml_path = self.loops_dir.join(format!("{}.yaml", name));
+        let yml_path = self.loops_dir.join(format!("{}.yml", name));
+
+        let path = if yaml_path.exists() {
+            yaml_path
+        } else if yml_path.exists() {
+            yml_path
+        } else {
+            return Err(CoreError::LoopNotFound(name.to_string()));
+        };
+
+        LoopDefinition::from_file(&path)
+    }
+
+    pub fn loops_dir(&self) -> &Path {
+        &self.loops_dir
     }
 }
 
@@ -571,5 +650,252 @@ termination:
 
         let result = engine.terminate_loop(&session_id);
         assert!(matches!(result, Err(CoreError::SessionNotFound(_))));
+    }
+
+    #[test]
+    fn test_loop_loader_new() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let loader = LoopLoader::new(temp_dir.path());
+        assert_eq!(loader.loops_dir(), temp_dir.path());
+    }
+
+    #[test]
+    fn test_loop_loader_load_all_nonexistent_dir() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let nonexistent = temp_dir.path().join("nonexistent");
+        let loader = LoopLoader::new(&nonexistent);
+        let result = loader.load_all();
+        assert!(result.is_ok());
+        assert!(result.unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_loop_loader_load_all_empty_dir() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let loader = LoopLoader::new(temp_dir.path());
+        let result = loader.load_all();
+        assert!(result.is_ok());
+        assert!(result.unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_loop_loader_load_all_valid_files() {
+        let temp_dir = tempfile::tempdir().unwrap();
+
+        let loop1_yaml = r#"
+name: test-loop-1
+description: Test loop 1
+goal: Test goal 1
+termination:
+  - type: MaxIterations
+    config:
+      max: 5
+"#;
+        std::fs::write(temp_dir.path().join("loop1.yaml"), loop1_yaml).unwrap();
+
+        let loop2_yml = r#"
+name: test-loop-2
+description: Test loop 2
+goal: Test goal 2
+termination:
+  - type: NoToolCalls
+"#;
+        std::fs::write(temp_dir.path().join("loop2.yml"), loop2_yml).unwrap();
+
+        let loader = LoopLoader::new(temp_dir.path());
+        let loops = loader.load_all().unwrap();
+
+        assert_eq!(loops.len(), 2);
+        assert!(loops.contains_key("loop1"));
+        assert!(loops.contains_key("loop2"));
+        assert_eq!(loops.get("loop1").unwrap().name, "test-loop-1");
+        assert_eq!(loops.get("loop2").unwrap().name, "test-loop-2");
+    }
+
+    #[test]
+    fn test_loop_loader_load_all_ignores_non_yaml_files() {
+        let temp_dir = tempfile::tempdir().unwrap();
+
+        let loop_yaml = r#"
+name: test-loop
+description: Test loop
+goal: Test goal
+termination:
+  - type: MaxIterations
+    config:
+      max: 5
+"#;
+        std::fs::write(temp_dir.path().join("valid.yaml"), loop_yaml).unwrap();
+        std::fs::write(temp_dir.path().join("invalid.txt"), "not yaml").unwrap();
+        std::fs::write(temp_dir.path().join("readme.md"), "# README").unwrap();
+
+        let loader = LoopLoader::new(temp_dir.path());
+        let loops = loader.load_all().unwrap();
+
+        assert_eq!(loops.len(), 1);
+        assert!(loops.contains_key("valid"));
+    }
+
+    #[test]
+    fn test_loop_loader_load_all_skips_invalid_yaml() {
+        let temp_dir = tempfile::tempdir().unwrap();
+
+        let valid_yaml = r#"
+name: valid-loop
+description: Valid loop
+goal: Test goal
+termination:
+  - type: MaxIterations
+    config:
+      max: 5
+"#;
+        std::fs::write(temp_dir.path().join("valid.yaml"), valid_yaml).unwrap();
+        std::fs::write(temp_dir.path().join("invalid.yaml"), "not: valid: yaml: {").unwrap();
+
+        let loader = LoopLoader::new(temp_dir.path());
+        let loops = loader.load_all().unwrap();
+
+        assert_eq!(loops.len(), 1);
+        assert!(loops.contains_key("valid"));
+    }
+
+    #[test]
+    fn test_loop_loader_load_by_name_yaml() {
+        let temp_dir = tempfile::tempdir().unwrap();
+
+        let loop_yaml = r#"
+name: test-loop
+description: Test loop
+goal: Test goal
+termination:
+  - type: MaxIterations
+    config:
+      max: 10
+"#;
+        std::fs::write(temp_dir.path().join("mytest.yaml"), loop_yaml).unwrap();
+
+        let loader = LoopLoader::new(temp_dir.path());
+        let def = loader.load("mytest").unwrap();
+
+        assert_eq!(def.name, "test-loop");
+        assert_eq!(def.description, "Test loop");
+    }
+
+    #[test]
+    fn test_loop_loader_load_by_name_yml() {
+        let temp_dir = tempfile::tempdir().unwrap();
+
+        let loop_yml = r#"
+name: test-loop-yml
+description: Test loop yml
+goal: Test goal yml
+termination:
+  - type: NoToolCalls
+"#;
+        std::fs::write(temp_dir.path().join("myloop.yml"), loop_yml).unwrap();
+
+        let loader = LoopLoader::new(temp_dir.path());
+        let def = loader.load("myloop").unwrap();
+
+        assert_eq!(def.name, "test-loop-yml");
+    }
+
+    #[test]
+    fn test_loop_loader_load_not_found() {
+        let temp_dir = tempfile::tempdir().unwrap();
+
+        let loop_yaml = r#"
+name: test-loop
+description: Test loop
+goal: Test goal
+termination:
+  - type: MaxIterations
+    config:
+      max: 5
+"#;
+        std::fs::write(temp_dir.path().join("exists.yaml"), loop_yaml).unwrap();
+
+        let loader = LoopLoader::new(temp_dir.path());
+        let result = loader.load("nonexistent");
+
+        assert!(result.is_err());
+        assert!(matches!(result.unwrap_err(), CoreError::LoopNotFound(_)));
+    }
+
+    #[test]
+    fn test_loop_loader_load_prefer_yaml_over_yml() {
+        let temp_dir = tempfile::tempdir().unwrap();
+
+        let yaml_content = r#"
+name: yaml-version
+description: From .yaml file
+goal: yaml goal
+termination:
+  - type: MaxIterations
+    config:
+      max: 5
+"#;
+        std::fs::write(temp_dir.path().join("myname.yaml"), yaml_content).unwrap();
+
+        let yml_content = r#"
+name: yml-version
+description: From .yml file
+goal: yml goal
+termination:
+  - type: NoToolCalls
+"#;
+        std::fs::write(temp_dir.path().join("myname.yml"), yml_content).unwrap();
+
+        let loader = LoopLoader::new(temp_dir.path());
+        let def = loader.load("myname").unwrap();
+
+        assert_eq!(def.name, "yaml-version");
+    }
+
+    #[test]
+    fn test_loop_definition_from_file() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("test.yaml");
+
+        let yaml = r#"
+name: file-test
+description: Test from file
+goal: File test goal
+tools:
+  - tool1
+  - tool2
+termination:
+  - type: MaxIterations
+    config:
+      max: 3
+"#;
+        std::fs::write(&file_path, yaml).unwrap();
+
+        let def = LoopDefinition::from_file(&file_path).unwrap();
+        assert_eq!(def.name, "file-test");
+        assert_eq!(def.tools, vec!["tool1", "tool2"]);
+        assert_eq!(def.termination.len(), 1);
+    }
+
+    #[test]
+    fn test_loop_definition_from_file_not_found() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("nonexistent.yaml");
+
+        let result = LoopDefinition::from_file(&file_path);
+        assert!(result.is_err());
+        assert!(matches!(result.unwrap_err(), CoreError::IoError(_)));
+    }
+
+    #[test]
+    fn test_loop_definition_from_file_invalid_yaml() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("invalid.yaml");
+
+        std::fs::write(&file_path, "not: valid: yaml: [").unwrap();
+
+        let result = LoopDefinition::from_file(&file_path);
+        assert!(result.is_err());
+        assert!(matches!(result.unwrap_err(), CoreError::YamlError(_)));
     }
 }
