@@ -1,0 +1,150 @@
+digraph AcpServerArchitecture {
+    rankdir=TB;
+    node [shape=box, style="rounded,filled", fontname="Arial"];
+    edge [fontname="Arial"];
+
+    // Colors
+    bgcolor="#f8f9fa";
+    node [fillcolor="#ffffff"];
+
+    // External Clients
+    subgraph cluster_clients {
+        label="External Clients";
+        style="rounded,dashed";
+        color="#6c757d";
+        fontcolor="#495057";
+
+        client [label="ACP Client\n(CLI / Editor)", fillcolor="#e3f2fd", color="#2196f3"];
+    }
+
+    // Transport Layer
+    subgraph cluster_transport {
+        label="Transport Layer";
+        style="rounded";
+        color="#00796b";
+        fontcolor="#004d40";
+        fillcolor="#e0f2f1";
+
+        stdio [label="StdioTransport", fillcolor="#b2dfdb"];
+        jsonrpc [label="JSON-RPC 2.0\nProtocol Handler", fillcolor="#80cbc4"];
+    }
+
+    // ACP Server Layer
+    subgraph cluster_acp_server {
+        label="ACP Server (drift/src/acp_server.rs)";
+        style="rounded";
+        color="#512da8";
+        fontcolor="#311b92";
+        fillcolor="#ede7f6";
+
+        acp_server [label="AcpServer", fillcolor="#9575cd"];
+        
+        subgraph cluster_handlers {
+            label="Request Handlers";
+            style="rounded,dashed";
+            color="#7e57c2";
+            
+            prompt_handler [label="PromptRequest Handler", fillcolor="#d1c4e9"];
+            tool_handler [label="ToolCall Handler", fillcolor="#d1c4e9"];
+            generic_handler [label="Generic Request\nHandler", fillcolor="#d1c4e9"];
+        }
+    }
+
+    // Core Layer
+    subgraph cluster_core {
+        label="Drift Core (drift-core)";
+        style="rounded";
+        color="#ef6c00";
+        fontcolor="#e65100";
+        fillcolor="#fff3e0";
+
+        loop_engine [label="LoopEngine", fillcolor="#ffcc80"];
+        session_manager [label="SessionManager", fillcolor="#ffcc80"];
+        memory_manager [label="MemoryManager", fillcolor="#ffcc80"];
+    }
+
+    // Provider Layer
+    subgraph cluster_provider {
+        label="Drift Provider (drift-provider)";
+        style="rounded";
+        color="#c62828";
+        fontcolor="#b71c1c";
+        fillcolor="#ffebee";
+
+        drift_provider [label="DriftProvider", fillcolor="#ef9a9a"];
+        provider_registry [label="ProviderRegistry", fillcolor="#ef9a9a"];
+        
+        subgraph cluster_llm {
+            label="LLM Providers";
+            style="rounded,dashed";
+            color="#e57373";
+            
+            openai [label="OpenAI", fillcolor="#ffcdd2"];
+            anthropic [label="Anthropic", fillcolor="#ffcdd2"];
+            deepseek [label="Deepseek", fillcolor="#ffcdd2"];
+            llama [label="Llama/Ollama", fillcolor="#ffcdd2"];
+        }
+    }
+
+    // Tools Layer
+    subgraph cluster_tools {
+        label="Drift Tools (drift-tools)";
+        style="rounded";
+        color="#2e7d32";
+        fontcolor="#1b5e20";
+        fillcolor="#e8f5e9";
+
+        tool_registry [label="ToolRegistry", fillcolor="#a5d6a7"];
+        tool_trait [label="Tool Trait", fillcolor="#a5d6a7"];
+    }
+
+    // AI SDK
+    aisdk [label="aisdk.rs\nv0.5.2", fillcolor="#fff9c4", color="#f9a825"];
+
+    // ACP Protocol
+    acp_protocol [label="agent-client-protocol\nv0.12.1", fillcolor="#fff9c4", color="#f9a825"];
+
+    // Connections
+    client -> stdio [label="stdio"];
+    stdio -> jsonrpc [label="JSON-RPC"];
+    jsonrpc -> acp_server [label="requests"];
+
+    acp_server -> prompt_handler;
+    acp_server -> tool_handler;
+    acp_server -> generic_handler;
+
+    prompt_handler -> loop_engine [label="execute loops"];
+    prompt_handler -> session_manager [label="manage sessions"];
+    prompt_handler -> drift_provider [label="generate text"];
+
+    tool_handler -> tool_registry [label="execute tools"];
+
+    acp_server -> loop_engine;
+    acp_server -> drift_provider;
+    acp_server -> tool_registry;
+
+    loop_engine -> memory_manager;
+    loop_engine -> session_manager;
+
+    drift_provider -> provider_registry;
+    provider_registry -> openai;
+    provider_registry -> anthropic;
+    provider_registry -> deepseek;
+    provider_registry -> llama;
+
+    drift_provider -> aisdk [label="uses"];
+    acp_server -> acp_protocol [label="uses"];
+
+    // Legend
+    subgraph cluster_legend {
+        label="Legend";
+        rank=sink;
+        style="rounded";
+        color="#6c757d";
+        fontcolor="#495057";
+        
+        legend_node1 [label="Public API", fillcolor="#bbdefb", shape=none]
+        legend_node2 [label="Core Component", fillcolor="#fff3e0", shape=none]
+        legend_node3 [label="External Dependency", fillcolor="#fff9c4", shape=none]
+    }
+}

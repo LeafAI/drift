@@ -1,0 +1,1218 @@
+//! Drift Provider - aisdk.rs Integration Layer
+//!
+//! A comprehensive integration layer for aisdk.rs supporting 70+ LLM providers.
+//! Provides DriftProvider, DriftProviderConfig, and ProviderRegistry for
+//! seamless AI agent integration.
+
+use aisdk::core::language_model::LanguageModelStreamChunkType;
+use aisdk::core::messages::Messages;
+use aisdk::core::tools::{Tool, ToolExecute, ToolList};
+use aisdk::core::DynamicModel;
+use aisdk::core::LanguageModel;
+use aisdk::error::Error as AiSdkError;
+use aisdk::providers::anthropic::Anthropic;
+use aisdk::providers::deepseek::Deepseek;
+use aisdk::providers::llama::Llama;
+use aisdk::providers::openai::OpenAI;
+use aisdk::providers::openai_compatible::OpenAICompatible;
+use futures::Stream;
+use futures::StreamExt;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::fmt;
+use std::pin::Pin;
+use thiserror::Error;
+
+// ============================================================================
+// Section: Error Types
+// ============================================================================
+
+/// Errors that can occur when working with DriftProvider.
+#[derive(Error, Debug)]
+pub enum DriftProviderError {
+    /// Provider initialization failed.
+    #[error("Provider initialization failed: {0}")]
+    InitializationError(String),
+
+    /// Provider type is not supported.
+    #[error("Provider type '{0}' is not supported")]
+    UnsupportedProviderType(String),
+
+    /// Provider was not found in the registry.
+    #[error("Provider '{0}' not found in registry")]
+    ProviderNotFound(String),
+
+    /// Invalid configuration provided.
+    #[error("Invalid configuration: {0}")]
+    InvalidConfig(String),
+
+    /// Missing required configuration field.
+    #[error("Missing required configuration field: {0}")]
+    MissingConfigField(String),
+
+    /// AI SDK error wrapper.
+    #[error("AI SDK error: {0}")]
+    AiSdkError(#[from] AiSdkError),
+
+    /// Serialization/deserialization error.
+    #[error("Serialization error: {0}")]
+    SerializationError(#[from] serde_json::Error),
+}
+
+/// Result type for DriftProvider operations.
+pub type DriftProviderResult<T> = Result<T, DriftProviderError>;
+
+// ============================================================================
+// Section: Tool Call Types
+// ============================================================================
+
+/// Represents a tool call request from the LLM.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolCall {
+    /// The name of the tool to call.
+    pub name: String,
+    /// The arguments to pass to the tool.
+    pub arguments: serde_json::Value,
+    /// Unique identifier for this tool call.
+    pub id: Option<String>,
+}
+
+/// Represents a tool call result after execution.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolResult {
+    /// The name of the tool that was called.
+    pub name: String,
+    /// The result of the tool execution.
+    pub content: serde_json::Value,
+    /// Whether the tool call was successful.
+    pub is_error: bool,
+    /// Unique identifier matching the original tool call.
+    pub id: Option<String>,
+}
+
+/// Response from generate_with_tools containing text and/or tool calls.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GenerateResponse {
+    /// Text content from the LLM.
+    pub text: String,
+    /// Tool calls requested by the LLM.
+    pub tool_calls: Vec<ToolCall>,
+    /// Whether the LLM has finished (no more tool calls expected).
+    pub is_finished: bool,
+}
+
+/// Converts a drift-tools Tool to an aisdk Tool.
+pub fn drift_tool_to_aisdk_tool<T: drift_tools::Tool + 'static>(drift_tool: T) -> Tool {
+    let name = drift_tool.name().to_string();
+    let description = drift_tool.description().to_string();
+    
+    let schema_value = serde_json::json!({
+        "type": "object",
+        "additionalProperties": true
+    });
+    let input_schema: schemars::Schema = serde_json::from_value(schema_value)
+        .unwrap_or_else(|_| serde_json::from_value(serde_json::json!(true)).unwrap());
+
+    Tool {
+        name,
+        description,
+        input_schema,
+        execute: ToolExecute::new(Box::new(move |input| {
+            drift_tool
+                .execute(&input)
+                .map(|v| v.to_string())
+                .map_err(|e| e.to_string())
+        })),
+    }
+}
+
+/// Creates a ToolList from drift-tools ToolRegistry.
+pub fn create_tool_list_from_registry(registry: &std::sync::Arc<drift_tools::ToolRegistry>) -> ToolList {
+    let mut tools = Vec::new();
+    for tool_name in registry.list() {
+        if let Some(tool) = registry.get(&tool_name) {
+            let name = tool.name().to_string();
+            let description = tool.description().to_string();
+            
+            let schema_value = serde_json::json!({
+                "type": "object",
+                "additionalProperties": true
+            });
+            let input_schema: schemars::Schema = serde_json::from_value(schema_value)
+                .unwrap_or_else(|_| serde_json::from_value(serde_json::json!(true)).unwrap());
+            
+            let tool_name_clone = tool_name.clone();
+            let registry_arc = std::sync::Arc::clone(registry);
+            
+            let aisdk_tool = Tool {
+                name,
+                description,
+                input_schema,
+                execute: ToolExecute::new(Box::new(move |input| {
+                    if let Some(t) = registry_arc.get(&tool_name_clone) {
+                        t.execute(&input)
+                            .map(|v| v.to_string())
+                            .map_err(|e| e.to_string())
+                    } else {
+                        Err(format!("Tool not found: {}", tool_name_clone))
+                    }
+                })),
+            };
+            tools.push(aisdk_tool);
+        }
+    }
+    ToolList::new(tools)
+}
+
+// ============================================================================
+// Section: Configuration Types
+// ============================================================================
+
+/// Configuration for creating a DriftProvider instance.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DriftProviderConfig {
+    /// The type of provider (e.g., "openai", "anthropic", "deepseek", "llama").
+    pub provider_type: String,
+
+    /// Optional API key. If not provided, will try to read from environment variables.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<String>,
+
+    /// Optional base URL for the API endpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+
+    /// The model name to use (e.g., "gpt-4o", "claude-3-opus").
+    pub model: String,
+
+    /// Optional maximum number of tokens to generate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u32>,
+
+    /// Optional temperature setting (0.0 - 1.0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f32>,
+}
+
+impl DriftProviderConfig {
+    /// Creates a new DriftProviderConfig with the minimal required fields.
+    pub fn new(provider_type: impl Into<String>, model: impl Into<String>) -> Self {
+        Self {
+            provider_type: provider_type.into(),
+            api_key: None,
+            base_url: None,
+            model: model.into(),
+            max_tokens: None,
+            temperature: None,
+        }
+    }
+
+    /// Sets the API key.
+    pub fn with_api_key(mut self, api_key: impl Into<String>) -> Self {
+        self.api_key = Some(api_key.into());
+        self
+    }
+
+    /// Sets the base URL.
+    pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
+        self.base_url = Some(base_url.into());
+        self
+    }
+
+    /// Sets the maximum tokens.
+    pub fn with_max_tokens(mut self, max_tokens: u32) -> Self {
+        self.max_tokens = Some(max_tokens);
+        self
+    }
+
+    /// Sets the temperature.
+    pub fn with_temperature(mut self, temperature: f32) -> Self {
+        self.temperature = Some(temperature);
+        self
+    }
+
+    /// Gets the API key from config or environment variable.
+    fn get_api_key(&self, env_var: &str) -> DriftProviderResult<String> {
+        self.api_key
+            .clone()
+            .or_else(|| std::env::var(env_var).ok())
+            .ok_or_else(|| {
+                DriftProviderError::MissingConfigField(format!(
+                    "api_key (or {env_var} environment variable)"
+                ))
+            })
+    }
+}
+
+// ============================================================================
+// Section: Provider Enum
+// ============================================================================
+
+/// Enum wrapping all supported provider types.
+#[derive(Debug, Clone)]
+enum ProviderEnum {
+    OpenAI(OpenAI<DynamicModel>),
+    Anthropic(Anthropic<DynamicModel>),
+    Deepseek(Deepseek<DynamicModel>),
+    Llama(Llama<DynamicModel>),
+    OpenAICompatible(OpenAICompatible<DynamicModel>),
+}
+
+impl ProviderEnum {
+    /// Returns the name of the provider/model.
+    fn name(&self) -> String {
+        match self {
+            ProviderEnum::OpenAI(p) => p.name(),
+            ProviderEnum::Anthropic(p) => p.name(),
+            ProviderEnum::Deepseek(p) => p.name(),
+            ProviderEnum::Llama(p) => p.name(),
+            ProviderEnum::OpenAICompatible(p) => p.name(),
+        }
+    }
+}
+
+// ============================================================================
+// Section: DriftProvider
+// ============================================================================
+
+/// The main DriftProvider struct that wraps an aisdk provider.
+#[derive(Clone)]
+pub struct DriftProvider {
+    /// The underlying provider implementation.
+    provider: ProviderEnum,
+
+    /// Configuration used to create this provider.
+    config: DriftProviderConfig,
+}
+
+impl fmt::Debug for DriftProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DriftProvider")
+            .field("name", &self.provider.name())
+            .field("config", &self.config)
+            .finish()
+    }
+}
+
+impl DriftProvider {
+    /// Creates a new DriftProvider from the given configuration.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use drift_provider::{DriftProvider, DriftProviderConfig};
+    ///
+    /// let config = DriftProviderConfig::new("openai", "gpt-4o")
+    ///     .with_api_key("sk-...");
+    /// let provider = DriftProvider::new(config).unwrap();
+    /// ```
+    pub fn new(config: DriftProviderConfig) -> DriftProviderResult<Self> {
+        let provider_type = config.provider_type.to_lowercase();
+        let provider = match provider_type.as_str() {
+            "openai" => Self::create_openai_provider(&config)?,
+            "anthropic" => Self::create_anthropic_provider(&config)?,
+            "deepseek" => Self::create_deepseek_provider(&config)?,
+            "llama" | "ollama" => Self::create_llama_provider(&config)?,
+            "openaicompatible" | "openai-compatible" => {
+                Self::create_openaicompatible_provider(&config)?
+            }
+            _ => {
+                return Err(DriftProviderError::UnsupportedProviderType(
+                    provider_type,
+                ));
+            }
+        };
+
+        Ok(Self { provider, config })
+    }
+
+    /// Creates an OpenAI provider.
+    fn create_openai_provider(config: &DriftProviderConfig) -> DriftProviderResult<ProviderEnum> {
+        let api_key = config.get_api_key("OPENAI_API_KEY")?;
+        let mut builder = OpenAI::<DynamicModel>::builder()
+            .model_name(config.model.clone())
+            .api_key(api_key);
+
+        if let Some(base_url) = &config.base_url {
+            builder = builder.base_url(base_url);
+        }
+
+        let inner = builder.build()?;
+        Ok(ProviderEnum::OpenAI(inner))
+    }
+
+    /// Creates an Anthropic provider.
+    fn create_anthropic_provider(config: &DriftProviderConfig) -> DriftProviderResult<ProviderEnum> {
+        let api_key = config.get_api_key("ANTHROPIC_API_KEY")?;
+        let mut builder = Anthropic::<DynamicModel>::builder()
+            .model_name(config.model.clone())
+            .api_key(api_key);
+
+        if let Some(base_url) = &config.base_url {
+            builder = builder.base_url(base_url);
+        }
+
+        let inner = builder.build()?;
+        Ok(ProviderEnum::Anthropic(inner))
+    }
+
+    /// Creates a Deepseek provider.
+    fn create_deepseek_provider(config: &DriftProviderConfig) -> DriftProviderResult<ProviderEnum> {
+        let api_key = config.get_api_key("DEEPSEEK_API_KEY")?;
+        let mut builder = Deepseek::<DynamicModel>::builder()
+            .model_name(config.model.clone())
+            .api_key(api_key);
+
+        if let Some(base_url) = &config.base_url {
+            builder = builder.base_url(base_url);
+        }
+
+        let inner = builder.build()?;
+        Ok(ProviderEnum::Deepseek(inner))
+    }
+
+    /// Creates a Llama provider.
+    fn create_llama_provider(config: &DriftProviderConfig) -> DriftProviderResult<ProviderEnum> {
+        let api_key = config
+            .get_api_key("LLAMA_API_KEY")
+            .unwrap_or_else(|_| "ollama".to_string());
+        let mut builder = Llama::<DynamicModel>::builder()
+            .model_name(config.model.clone())
+            .api_key(api_key);
+
+        if let Some(base_url) = &config.base_url {
+            builder = builder.base_url(base_url);
+        }
+
+        let inner = builder.build()?;
+        Ok(ProviderEnum::Llama(inner))
+    }
+
+    /// Creates an OpenAICompatible provider.
+    fn create_openaicompatible_provider(
+        config: &DriftProviderConfig,
+    ) -> DriftProviderResult<ProviderEnum> {
+        let api_key = config
+            .api_key
+            .clone()
+            .unwrap_or_else(|| "not-needed".to_string());
+        let base_url = config.base_url.clone().ok_or_else(|| {
+            DriftProviderError::MissingConfigField("base_url for OpenAICompatible provider".into())
+        })?;
+
+        let builder = OpenAICompatible::<DynamicModel>::builder()
+            .model_name(config.model.clone())
+            .api_key(api_key)
+            .base_url(base_url);
+
+        let inner = builder.build()?;
+        Ok(ProviderEnum::OpenAICompatible(inner))
+    }
+
+    /// Returns the name of the provider/model.
+    pub fn name(&self) -> String {
+        self.provider.name()
+    }
+
+    /// Returns a reference to the configuration.
+    pub fn config(&self) -> &DriftProviderConfig {
+        &self.config
+    }
+
+    /// Convenience method to generate text from messages.
+    ///
+    /// # Examples
+    ///
+    /// ```ignore
+    /// use aisdk::core::messages::Message;
+    ///
+    /// let messages = Message::conversation_builder()
+    ///     .user("Hello!")
+    ///     .build();
+    /// let response = provider.generate_text(messages, None).await.unwrap();
+    /// println!("Response: {}", response);
+    /// ```
+    pub async fn generate_text(
+        &mut self,
+        messages: Messages,
+        tools: Option<ToolList>,
+    ) -> DriftProviderResult<String> {
+
+        let response = match &mut self.provider {
+            ProviderEnum::OpenAI(p) => {
+                let mut builder = Self::build_request_builder(p.clone(), messages, &self.config);
+                if let Some(tool_list) = tools {
+                    let tools_guard = tool_list
+                        .tools
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    for tool in tools_guard.iter() {
+                        builder = builder.with_tool(tool.clone());
+                    }
+                }
+                let mut req = builder.build();
+                req.generate_text().await?
+            }
+            ProviderEnum::Anthropic(p) => {
+                let mut builder = Self::build_request_builder(p.clone(), messages, &self.config);
+                if let Some(tool_list) = tools {
+                    let tools_guard = tool_list
+                        .tools
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    for tool in tools_guard.iter() {
+                        builder = builder.with_tool(tool.clone());
+                    }
+                }
+                let mut req = builder.build();
+                req.generate_text().await?
+            }
+            ProviderEnum::Deepseek(p) => {
+                let mut builder = Self::build_request_builder(p.clone(), messages, &self.config);
+                if let Some(tool_list) = tools {
+                    let tools_guard = tool_list
+                        .tools
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    for tool in tools_guard.iter() {
+                        builder = builder.with_tool(tool.clone());
+                    }
+                }
+                let mut req = builder.build();
+                req.generate_text().await?
+            }
+            ProviderEnum::Llama(p) => {
+                let mut builder = Self::build_request_builder(p.clone(), messages, &self.config);
+                if let Some(tool_list) = tools {
+                    let tools_guard = tool_list
+                        .tools
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    for tool in tools_guard.iter() {
+                        builder = builder.with_tool(tool.clone());
+                    }
+                }
+                let mut req = builder.build();
+                req.generate_text().await?
+            }
+            ProviderEnum::OpenAICompatible(p) => {
+                let mut builder = Self::build_request_builder(p.clone(), messages, &self.config);
+                if let Some(tool_list) = tools {
+                    let tools_guard = tool_list
+                        .tools
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    for tool in tools_guard.iter() {
+                        builder = builder.with_tool(tool.clone());
+                    }
+                }
+                let mut req = builder.build();
+                req.generate_text().await?
+            }
+        };
+
+        Ok(response.text().unwrap_or_default())
+    }
+
+    /// Generates text with tool support, returning both text and tool calls.
+    ///
+    /// This method uses a stop hook to interrupt generation after the first LLM
+    /// response, before any tools are executed. This allows the caller to handle
+    /// tool execution and the conversation loop.
+    pub async fn generate_text_with_tools(
+        &mut self,
+        messages: Messages,
+        tools: Option<ToolList>,
+    ) -> DriftProviderResult<GenerateResponse> {
+        let response = match &mut self.provider {
+            ProviderEnum::OpenAI(p) => {
+                let mut builder = Self::build_request_builder(p.clone(), messages, &self.config);
+                if let Some(tool_list) = tools {
+                    let tools_guard = tool_list
+                        .tools
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    for tool in tools_guard.iter() {
+                        builder = builder.with_tool(tool.clone());
+                    }
+                }
+                builder = builder.stop_when(|_| true);
+                let mut req = builder.build();
+                req.generate_text().await?
+            }
+            ProviderEnum::Anthropic(p) => {
+                let mut builder = Self::build_request_builder(p.clone(), messages, &self.config);
+                if let Some(tool_list) = tools {
+                    let tools_guard = tool_list
+                        .tools
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    for tool in tools_guard.iter() {
+                        builder = builder.with_tool(tool.clone());
+                    }
+                }
+                builder = builder.stop_when(|_| true);
+                let mut req = builder.build();
+                req.generate_text().await?
+            }
+            ProviderEnum::Deepseek(p) => {
+                let mut builder = Self::build_request_builder(p.clone(), messages, &self.config);
+                if let Some(tool_list) = tools {
+                    let tools_guard = tool_list
+                        .tools
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    for tool in tools_guard.iter() {
+                        builder = builder.with_tool(tool.clone());
+                    }
+                }
+                builder = builder.stop_when(|_| true);
+                let mut req = builder.build();
+                req.generate_text().await?
+            }
+            ProviderEnum::Llama(p) => {
+                let mut builder = Self::build_request_builder(p.clone(), messages, &self.config);
+                if let Some(tool_list) = tools {
+                    let tools_guard = tool_list
+                        .tools
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    for tool in tools_guard.iter() {
+                        builder = builder.with_tool(tool.clone());
+                    }
+                }
+                builder = builder.stop_when(|_| true);
+                let mut req = builder.build();
+                req.generate_text().await?
+            }
+            ProviderEnum::OpenAICompatible(p) => {
+                let mut builder = Self::build_request_builder(p.clone(), messages, &self.config);
+                if let Some(tool_list) = tools {
+                    let tools_guard = tool_list
+                        .tools
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    for tool in tools_guard.iter() {
+                        builder = builder.with_tool(tool.clone());
+                    }
+                }
+                builder = builder.stop_when(|_| true);
+                let mut req = builder.build();
+                req.generate_text().await?
+            }
+        };
+
+        Self::extract_tool_calls_from_response(response)
+    }
+
+    /// Extracts tool calls from the generation response.
+    fn extract_tool_calls_from_response(
+        response: aisdk::core::language_model::generate_text::GenerateTextResponse,
+    ) -> DriftProviderResult<GenerateResponse> {
+        let tool_calls: Vec<ToolCall> = response
+            .tool_calls()
+            .map(|calls| {
+                calls
+                    .into_iter()
+                    .map(|info| ToolCall {
+                        name: info.tool.name,
+                        arguments: info.input,
+                        id: Some(info.tool.id),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let text = response.text().unwrap_or_default();
+        let is_finished = tool_calls.is_empty();
+
+        Ok(GenerateResponse {
+            text,
+            tool_calls,
+            is_finished,
+        })
+    }
+
+    /// Builds a LanguageModelRequest builder with common configuration.
+    fn build_request_builder<M: LanguageModel>(
+        model: M,
+        messages: Messages,
+        config: &DriftProviderConfig,
+    ) -> aisdk::core::language_model::request::LanguageModelRequestBuilder<
+        M,
+        aisdk::core::language_model::request::OptionsStage,
+    > {
+        use aisdk::core::LanguageModelRequest;
+
+        let mut builder = LanguageModelRequest::builder().model(model).messages(messages);
+
+        if let Some(max_tokens) = config.max_tokens {
+            builder.max_output_tokens = Some(max_tokens);
+        }
+
+        if let Some(temp) = config.temperature {
+            builder.temperature = Some((temp * 100.0) as u32);
+        }
+
+        builder
+    }
+
+    /// Convenience method to stream text from messages.
+    pub async fn stream_text(
+        &mut self,
+        messages: Messages,
+    ) -> DriftProviderResult<Pin<Box<dyn Stream<Item = Result<String, DriftProviderError>> + Send>>>
+    {
+        let response = match &mut self.provider {
+            ProviderEnum::OpenAI(p) => {
+                let builder = Self::build_request_builder(p.clone(), messages, &self.config);
+                let mut req = builder.build();
+                req.stream_text().await?
+            }
+            ProviderEnum::Anthropic(p) => {
+                let builder = Self::build_request_builder(p.clone(), messages, &self.config);
+                let mut req = builder.build();
+                req.stream_text().await?
+            }
+            ProviderEnum::Deepseek(p) => {
+                let builder = Self::build_request_builder(p.clone(), messages, &self.config);
+                let mut req = builder.build();
+                req.stream_text().await?
+            }
+            ProviderEnum::Llama(p) => {
+                let builder = Self::build_request_builder(p.clone(), messages, &self.config);
+                let mut req = builder.build();
+                req.stream_text().await?
+            }
+            ProviderEnum::OpenAICompatible(p) => {
+                let builder = Self::build_request_builder(p.clone(), messages, &self.config);
+                let mut req = builder.build();
+                req.stream_text().await?
+            }
+        };
+
+        let mapped_stream = response.stream.map(|chunk| match chunk {
+            LanguageModelStreamChunkType::Text(t) => Ok(t),
+            _ => Ok(String::new()),
+        });
+
+        Ok(Box::pin(mapped_stream))
+    }
+}
+
+// ============================================================================
+// Section: Provider Registry
+// ============================================================================
+
+/// A registry for managing multiple DriftProvider instances.
+#[derive(Debug, Default, Clone)]
+pub struct ProviderRegistry {
+    providers: HashMap<String, DriftProvider>,
+}
+
+impl ProviderRegistry {
+    /// Creates a new empty ProviderRegistry.
+    pub fn new() -> Self {
+        Self {
+            providers: HashMap::new(),
+        }
+    }
+
+    /// Registers a provider with the given name.
+    pub fn register(&mut self, name: impl Into<String>, provider: DriftProvider) {
+        self.providers.insert(name.into(), provider);
+    }
+
+    /// Gets a provider by name.
+    pub fn get(&self, name: &str) -> Option<&DriftProvider> {
+        self.providers.get(name)
+    }
+
+    /// Gets a mutable provider by name.
+    pub fn get_mut(&mut self, name: &str) -> Option<&mut DriftProvider> {
+        self.providers.get_mut(name)
+    }
+
+    /// Lists all registered provider names.
+    pub fn list(&self) -> Vec<String> {
+        self.providers.keys().cloned().collect()
+    }
+
+    /// Removes a provider from the registry.
+    pub fn remove(&mut self, name: &str) -> Option<DriftProvider> {
+        self.providers.remove(name)
+    }
+
+    /// Returns the number of registered providers.
+    pub fn len(&self) -> usize {
+        self.providers.len()
+    }
+
+    /// Returns true if the registry is empty.
+    pub fn is_empty(&self) -> bool {
+        self.providers.is_empty()
+    }
+
+    /// Creates and registers a provider from a config.
+    pub fn register_from_config(
+        &mut self,
+        name: impl Into<String>,
+        config: DriftProviderConfig,
+    ) -> DriftProviderResult<()> {
+        let provider = DriftProvider::new(config)?;
+        self.register(name, provider);
+        Ok(())
+    }
+}
+
+// ============================================================================
+// Section: Legacy Backward Compatibility
+// ============================================================================
+
+/// Legacy error type for backward compatibility.
+pub type ProviderError = DriftProviderError;
+
+/// Legacy config type for backward compatibility.
+pub type ProviderConfig = DriftProviderConfig;
+
+/// Legacy factory for backward compatibility.
+pub struct ProviderFactory;
+
+impl ProviderFactory {
+    /// Creates a new ProviderClient from a config (legacy API).
+    pub async fn create(config: &ProviderConfig) -> Result<ProviderClient, ProviderError> {
+        let provider = DriftProvider::new(config.clone())?;
+        Ok(ProviderClient { inner: provider })
+    }
+}
+
+/// Legacy client wrapper for backward compatibility.
+pub struct ProviderClient {
+    inner: DriftProvider,
+}
+
+impl ProviderClient {
+    /// Creates a new ProviderClient (legacy API).
+    pub fn new(config: &ProviderConfig) -> Self {
+        Self {
+            inner: DriftProvider::new(config.clone())
+                .unwrap_or_else(|_| panic!("Failed to create provider from config")),
+        }
+    }
+
+    /// Returns the config (legacy API).
+    pub fn config(&self) -> &ProviderConfig {
+        self.inner.config()
+    }
+}
+
+// ============================================================================
+// Section: Tests
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json;
+
+    // ========================================================================
+    // DriftProviderConfig Tests
+    // ========================================================================
+
+    #[test]
+    fn test_config_new() {
+        let config = DriftProviderConfig::new("openai", "gpt-4o");
+        assert_eq!(config.provider_type, "openai");
+        assert_eq!(config.model, "gpt-4o");
+        assert!(config.api_key.is_none());
+        assert!(config.base_url.is_none());
+        assert!(config.max_tokens.is_none());
+        assert!(config.temperature.is_none());
+    }
+
+    #[test]
+    fn test_config_builder_methods() {
+        let config = DriftProviderConfig::new("anthropic", "claude-3-opus")
+            .with_api_key("test-key")
+            .with_base_url("https://api.example.com")
+            .with_max_tokens(1000)
+            .with_temperature(0.7);
+
+        assert_eq!(config.provider_type, "anthropic");
+        assert_eq!(config.model, "claude-3-opus");
+        assert_eq!(config.api_key, Some("test-key".to_string()));
+        assert_eq!(config.base_url, Some("https://api.example.com".to_string()));
+        assert_eq!(config.max_tokens, Some(1000));
+        assert_eq!(config.temperature, Some(0.7));
+    }
+
+    #[test]
+    fn test_config_serialization() {
+        let config = DriftProviderConfig::new("openai", "gpt-4o")
+            .with_api_key("test-key")
+            .with_temperature(0.5);
+
+        let json = serde_json::to_string(&config).unwrap();
+        let deserialized: DriftProviderConfig = serde_json::from_str(&json).unwrap();
+
+        assert_eq!(deserialized.provider_type, "openai");
+        assert_eq!(deserialized.model, "gpt-4o");
+        assert_eq!(deserialized.api_key, Some("test-key".to_string()));
+        assert_eq!(deserialized.temperature, Some(0.5));
+    }
+
+    #[test]
+    fn test_config_serialization_skip_none() {
+        let config = DriftProviderConfig::new("openai", "gpt-4o");
+        let json = serde_json::to_string(&config).unwrap();
+
+        assert!(!json.contains("api_key"));
+        assert!(!json.contains("base_url"));
+        assert!(!json.contains("max_tokens"));
+        assert!(!json.contains("temperature"));
+    }
+
+    #[test]
+    fn test_config_get_api_key_from_config() {
+        let config = DriftProviderConfig::new("openai", "gpt-4o").with_api_key("config-key");
+
+        assert_eq!(
+            config.get_api_key("OPENAI_API_KEY").unwrap(),
+            "config-key"
+        );
+    }
+
+    #[test]
+    fn test_config_get_api_key_missing() {
+        let config = DriftProviderConfig::new("openai", "gpt-4o");
+        let result = config.get_api_key("NONEXISTENT_ENV_VAR_12345");
+
+        assert!(matches!(result, Err(DriftProviderError::MissingConfigField(_))));
+    }
+
+    // ========================================================================
+    // DriftProvider Tests
+    // ========================================================================
+
+    #[test]
+    fn test_provider_new_unsupported_type() {
+        let config = DriftProviderConfig::new("unsupported-provider", "test-model")
+            .with_api_key("test-key");
+
+        let result = DriftProvider::new(config);
+        assert!(matches!(
+            result,
+            Err(DriftProviderError::UnsupportedProviderType(_))
+        ));
+    }
+
+    #[test]
+    fn test_provider_new_missing_api_key() {
+        let config = DriftProviderConfig::new("openai", "gpt-4o");
+        let result = DriftProvider::new(config);
+        assert!(matches!(result, Err(DriftProviderError::MissingConfigField(_))));
+    }
+
+    #[test]
+    fn test_provider_clone() {
+        let config = DriftProviderConfig::new("openai", "gpt-4o").with_api_key("test-key");
+        let provider = DriftProvider::new(config).unwrap();
+        let cloned = provider.clone();
+
+        assert_eq!(provider.name(), cloned.name());
+    }
+
+    #[test]
+    fn test_provider_debug() {
+        let config = DriftProviderConfig::new("openai", "gpt-4o").with_api_key("test-key");
+        let provider = DriftProvider::new(config).unwrap();
+
+        let debug_str = format!("{:?}", provider);
+        assert!(debug_str.contains("DriftProvider"));
+        assert!(debug_str.contains("gpt-4o"));
+    }
+
+    #[test]
+    fn test_provider_config_access() {
+        let config = DriftProviderConfig::new("openai", "gpt-4o")
+            .with_api_key("test-key")
+            .with_temperature(0.8);
+        let provider = DriftProvider::new(config.clone()).unwrap();
+
+        assert_eq!(provider.config().provider_type, "openai");
+        assert_eq!(provider.config().model, "gpt-4o");
+        assert_eq!(provider.config().temperature, Some(0.8));
+    }
+
+    // ========================================================================
+    // ProviderRegistry Tests
+    // ========================================================================
+
+    #[test]
+    fn test_registry_new() {
+        let registry = ProviderRegistry::new();
+        assert!(registry.is_empty());
+        assert_eq!(registry.len(), 0);
+    }
+
+    #[test]
+    fn test_registry_register_and_get() {
+        let mut registry = ProviderRegistry::new();
+        let config = DriftProviderConfig::new("openai", "gpt-4o").with_api_key("test-key");
+        let provider = DriftProvider::new(config).unwrap();
+
+        registry.register("main", provider);
+        assert_eq!(registry.len(), 1);
+        assert!(!registry.is_empty());
+
+        let retrieved = registry.get("main");
+        assert!(retrieved.is_some());
+        assert_eq!(retrieved.unwrap().config().model, "gpt-4o");
+    }
+
+    #[test]
+    fn test_registry_get_nonexistent() {
+        let registry = ProviderRegistry::new();
+        assert!(registry.get("nonexistent").is_none());
+    }
+
+    #[test]
+    fn test_registry_list() {
+        let mut registry = ProviderRegistry::new();
+
+        let config1 = DriftProviderConfig::new("openai", "gpt-4o").with_api_key("test-key");
+        let provider1 = DriftProvider::new(config1).unwrap();
+        registry.register("openai", provider1);
+
+        let config2 = DriftProviderConfig::new("deepseek", "deepseek-chat").with_api_key("test-key");
+        let provider2 = DriftProvider::new(config2).unwrap();
+        registry.register("deepseek", provider2);
+
+        let list = registry.list();
+        assert_eq!(list.len(), 2);
+        assert!(list.contains(&"openai".to_string()));
+        assert!(list.contains(&"deepseek".to_string()));
+    }
+
+    #[test]
+    fn test_registry_remove() {
+        let mut registry = ProviderRegistry::new();
+        let config = DriftProviderConfig::new("openai", "gpt-4o").with_api_key("test-key");
+        let provider = DriftProvider::new(config).unwrap();
+
+        registry.register("test", provider);
+        assert_eq!(registry.len(), 1);
+
+        let removed = registry.remove("test");
+        assert!(removed.is_some());
+        assert_eq!(registry.len(), 0);
+        assert!(registry.is_empty());
+
+        let removed_again = registry.remove("test");
+        assert!(removed_again.is_none());
+    }
+
+    #[test]
+    fn test_registry_get_mut() {
+        let mut registry = ProviderRegistry::new();
+        let config = DriftProviderConfig::new("openai", "gpt-4o").with_api_key("test-key");
+        let provider = DriftProvider::new(config).unwrap();
+
+        registry.register("test", provider);
+        let retrieved = registry.get_mut("test");
+
+        assert!(retrieved.is_some());
+        assert_eq!(retrieved.unwrap().name(), "gpt-4o");
+    }
+
+    #[test]
+    fn test_registry_default() {
+        let registry: ProviderRegistry = Default::default();
+        assert!(registry.is_empty());
+    }
+
+    // ========================================================================
+    // Error Tests
+    // ========================================================================
+
+    #[test]
+    fn test_error_display() {
+        let error = DriftProviderError::ProviderNotFound("test-provider".to_string());
+        assert!(error.to_string().contains("test-provider"));
+    }
+
+    #[test]
+    fn test_error_unsupported_provider_display() {
+        let error = DriftProviderError::UnsupportedProviderType("unknown".to_string());
+        assert!(error.to_string().contains("unknown"));
+    }
+
+    // ========================================================================
+    // Legacy Backward Compatibility Tests
+    // ========================================================================
+
+    #[test]
+    fn test_legacy_config_alias() {
+        let config: ProviderConfig = ProviderConfig::new("openai", "gpt-4o");
+        assert_eq!(config.provider_type, "openai");
+    }
+
+    #[test]
+    fn test_provider_client_new() {
+        let config = ProviderConfig::new("openai", "gpt-4o").with_api_key("test-key");
+        let client = ProviderClient::new(&config);
+        assert_eq!(client.config().model, "gpt-4o");
+    }
+
+    // ========================================================================
+    // OpenAICompatible Tests
+    // ========================================================================
+
+    #[test]
+    fn test_openaicompatible_missing_base_url() {
+        let config = DriftProviderConfig::new("openai-compatible", "test-model")
+            .with_api_key("test-key");
+        let result = DriftProvider::new(config);
+        assert!(matches!(result, Err(DriftProviderError::MissingConfigField(_))));
+    }
+
+    // ========================================================================
+    // Case Insensitivity Tests
+    // ========================================================================
+
+    #[test]
+    fn test_provider_type_case_insensitive() {
+        let config = DriftProviderConfig::new("OPENAI", "gpt-4o").with_api_key("test-key");
+        let result = DriftProvider::new(config);
+        assert!(result.is_ok());
+        assert_eq!(result.unwrap().name(), "gpt-4o");
+    }
+
+    #[test]
+    fn test_provider_type_mixed_case() {
+        let config = DriftProviderConfig::new("Deepseek", "deepseek-chat").with_api_key("test-key");
+        let result = DriftProvider::new(config);
+        assert!(result.is_ok());
+    }
+
+    // ========================================================================
+    // Tool Call Types Tests
+    // ========================================================================
+
+    #[test]
+    fn test_tool_call_serialization() {
+        let tool_call = ToolCall {
+            name: "file/read".to_string(),
+            arguments: serde_json::json!({ "path": "/tmp/test.txt" }),
+            id: Some("call-123".to_string()),
+        };
+
+        let json = serde_json::to_string(&tool_call).unwrap();
+        let deserialized: ToolCall = serde_json::from_str(&json).unwrap();
+
+        assert_eq!(deserialized.name, "file/read");
+        assert_eq!(deserialized.arguments["path"], "/tmp/test.txt");
+        assert_eq!(deserialized.id, Some("call-123".to_string()));
+    }
+
+    #[test]
+    fn test_tool_result_serialization() {
+        let tool_result = ToolResult {
+            name: "file/read".to_string(),
+            content: serde_json::json!({ "content": "hello world" }),
+            is_error: false,
+            id: Some("call-123".to_string()),
+        };
+
+        let json = serde_json::to_string(&tool_result).unwrap();
+        let deserialized: ToolResult = serde_json::from_str(&json).unwrap();
+
+        assert_eq!(deserialized.name, "file/read");
+        assert_eq!(deserialized.content["content"], "hello world");
+        assert!(!deserialized.is_error);
+    }
+
+    #[test]
+    fn test_generate_response_serialization() {
+        let response = GenerateResponse {
+            text: "I'll read the file.".to_string(),
+            tool_calls: vec![ToolCall {
+                name: "file/read".to_string(),
+                arguments: serde_json::json!({ "path": "/tmp/test.txt" }),
+                id: Some("call-1".to_string()),
+            }],
+            is_finished: false,
+        };
+
+        let json = serde_json::to_string(&response).unwrap();
+        let deserialized: GenerateResponse = serde_json::from_str(&json).unwrap();
+
+        assert_eq!(deserialized.text, "I'll read the file.");
+        assert_eq!(deserialized.tool_calls.len(), 1);
+        assert!(!deserialized.is_finished);
+    }
+
+    #[test]
+    fn test_tool_call_defaults() {
+        let tool_call = ToolCall {
+            name: "test".to_string(),
+            arguments: serde_json::json!({}),
+            id: None,
+        };
+
+        assert_eq!(tool_call.name, "test");
+        assert!(tool_call.id.is_none());
+    }
+
+    #[test]
+    fn test_tool_result_error() {
+        let tool_result = ToolResult {
+            name: "test".to_string(),
+            content: serde_json::json!({ "error": "something went wrong" }),
+            is_error: true,
+            id: None,
+        };
+
+        assert!(tool_result.is_error);
+        assert!(tool_result.content["error"].is_string());
+    }
+
+    // ========================================================================
+    // Tool Conversion Tests
+    // ========================================================================
+
+    #[test]
+    fn test_create_tool_list_from_registry_empty() {
+        use drift_tools::ToolRegistry;
+        use std::sync::Arc;
+
+        let registry = Arc::new(ToolRegistry::new());
+        let tool_list = create_tool_list_from_registry(&registry);
+
+        let tools = tool_list.tools.lock().unwrap();
+        assert!(tools.is_empty());
+    }
+
+    #[test]
+    fn test_drift_tool_to_aisdk_tool() {
+        struct TestTool;
+        impl drift_tools::Tool for TestTool {
+            fn name(&self) -> &str {
+                "test/tool"
+            }
+            fn description(&self) -> &str {
+                "A test tool"
+            }
+            fn execute(
+                &self,
+                _input: &serde_json::Value,
+            ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+                Ok(serde_json::json!({ "result": "success" }))
+            }
+        }
+
+        let aisdk_tool = drift_tool_to_aisdk_tool(TestTool);
+        assert_eq!(aisdk_tool.name, "test/tool");
+        assert_eq!(aisdk_tool.description, "A test tool");
+    }
+}

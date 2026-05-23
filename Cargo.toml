@@ -1,0 +1,19 @@
+[workspace]
+members = ["crates/*"]
+resolver = "3"
+
+[workspace.dependencies]
+clap = { version = "4", features = ["derive"] }
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_yaml = { version = "0.9" }
+serde_json = { version = "1" }
+agent-client-protocol = { version = "0.12" }
+aisdk = { version = "0.5" }
+thiserror = { version = "1" }
+tracing = { version = "0.1" }
+tracing-subscriber = { version = "0.3" }
+schemars = { version = "1.0" }
+grep-regex = { version = "0.1" }
+grep-searcher = { version = "0.1" }
+lsp-types = { version = "0.95" }
