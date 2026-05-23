@@ -1,0 +1,319 @@
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::fs;
+use std::path::PathBuf;
+use tracing::info;
+
+use crate::loop_engine::MemoryEntry;
+use crate::CoreError;
+
+#[derive(Debug, Clone)]
+pub struct MemoryManager {
+    memories: Vec<MemoryEntry>,
+    seen_hashes: HashSet<u64>,
+    storage_path: Option<PathBuf>,
+}
+
+impl MemoryManager {
+    pub fn new() -> Self {
+        Self {
+            memories: Vec::new(),
+            seen_hashes: HashSet::new(),
+            storage_path: None,
+        }
+    }
+
+    pub fn with_storage(path: PathBuf) -> Self {
+        Self {
+            memories: Vec::new(),
+            seen_hashes: HashSet::new(),
+            storage_path: Some(path),
+        }
+    }
+
+    pub fn append(&mut self, entry: MemoryEntry) -> bool {
+        let hash = entry.content_hash();
+        if self.seen_hashes.contains(&hash) {
+            return false;
+        }
+        self.seen_hashes.insert(hash);
+        self.memories.push(entry);
+        true
+    }
+
+    pub fn append_content(&mut self, content: String) -> bool {
+        let entry = MemoryEntry::new(content);
+        self.append(entry)
+    }
+
+    pub fn save(&self) -> Result<(), CoreError> {
+        let path = self
+            .storage_path
+            .as_ref()
+            .ok_or_else(|| CoreError::MemoryError("No storage path configured".to_string()))?;
+
+        let json = serde_json::to_string_pretty(&self.memories)
+            .map_err(|e| CoreError::MemoryError(format!("Failed to serialize memories: {}", e)))?;
+
+        fs::write(path, json)
+            .map_err(|e| CoreError::MemoryError(format!("Failed to write memories: {}", e)))?;
+
+        info!("Saved {} memories to {:?}", self.memories.len(), path);
+        Ok(())
+    }
+
+    pub fn load(&mut self) -> Result<(), CoreError> {
+        let path = self
+            .storage_path
+            .clone()
+            .ok_or_else(|| CoreError::MemoryError("No storage path configured".to_string()))?;
+
+        if !path.exists() {
+            return Ok(());
+        }
+
+        let content = fs::read_to_string(&path)
+            .map_err(|e| CoreError::MemoryError(format!("Failed to read memories: {}", e)))?;
+
+        let loaded_memories: Vec<MemoryEntry> = serde_json::from_str(&content)
+            .map_err(|e| CoreError::MemoryError(format!("Failed to deserialize memories: {}", e)))?;
+
+        for entry in loaded_memories {
+            self.append(entry);
+        }
+
+        info!("Loaded {} memories from {:?}", self.memories.len(), path);
+        Ok(())
+    }
+
+    pub fn as_system_prompt(&self) -> String {
+        if self.memories.is_empty() {
+            return String::from("No previous memories.");
+        }
+
+        let mut prompt = String::from("Previous memories and context:\n\n");
+        for (i, entry) in self.memories.iter().enumerate() {
+            prompt.push_str(&format!("{}. {}\n", i + 1, entry.content));
+        }
+        prompt
+    }
+
+    pub fn get_all(&self) -> &[MemoryEntry] {
+        &self.memories
+    }
+
+    pub fn len(&self) -> usize {
+        self.memories.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.memories.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.memories.clear();
+        self.seen_hashes.clear();
+    }
+
+    pub fn contains(&self, content: &str) -> bool {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+        let mut hasher = DefaultHasher::new();
+        content.hash(&mut hasher);
+        let hash = hasher.finish();
+        self.seen_hashes.contains(&hash)
+    }
+}
+
+impl Default for MemoryManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct StoredMemory {
+    pub content: String,
+    pub timestamp: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn test_memory_manager_new() {
+        let manager = MemoryManager::new();
+        assert!(manager.is_empty());
+        assert_eq!(manager.len(), 0);
+    }
+
+    #[test]
+    fn test_memory_manager_append() {
+        let mut manager = MemoryManager::new();
+        let entry = MemoryEntry::new("test memory".to_string());
+
+        assert!(manager.append(entry));
+        assert_eq!(manager.len(), 1);
+        assert!(!manager.is_empty());
+    }
+
+    #[test]
+    fn test_memory_manager_append_content() {
+        let mut manager = MemoryManager::new();
+
+        assert!(manager.append_content("memory 1".to_string()));
+        assert!(manager.append_content("memory 2".to_string()));
+        assert_eq!(manager.len(), 2);
+    }
+
+    #[test]
+    fn test_memory_manager_deduplication() {
+        let mut manager = MemoryManager::new();
+
+        assert!(manager.append_content("same content".to_string()));
+        assert!(!manager.append_content("same content".to_string()));
+        assert_eq!(manager.len(), 1);
+    }
+
+    #[test]
+    fn test_memory_manager_deduplication_different_timestamps() {
+        let mut manager = MemoryManager::new();
+        let entry1 = MemoryEntry::new("same content".to_string());
+        let entry2 = MemoryEntry::new("same content".to_string());
+
+        assert!(manager.append(entry1));
+        assert!(!manager.append(entry2));
+        assert_eq!(manager.len(), 1);
+    }
+
+    #[test]
+    fn test_memory_manager_contains() {
+        let mut manager = MemoryManager::new();
+        manager.append_content("test content".to_string());
+
+        assert!(manager.contains("test content"));
+        assert!(!manager.contains("other content"));
+    }
+
+    #[test]
+    fn test_memory_manager_as_system_prompt_empty() {
+        let manager = MemoryManager::new();
+        assert_eq!(manager.as_system_prompt(), "No previous memories.");
+    }
+
+    #[test]
+    fn test_memory_manager_as_system_prompt_with_content() {
+        let mut manager = MemoryManager::new();
+        manager.append_content("First memory".to_string());
+        manager.append_content("Second memory".to_string());
+
+        let prompt = manager.as_system_prompt();
+        assert!(prompt.contains("Previous memories"));
+        assert!(prompt.contains("First memory"));
+        assert!(prompt.contains("Second memory"));
+        assert!(prompt.contains("1."));
+        assert!(prompt.contains("2."));
+    }
+
+    #[test]
+    fn test_memory_manager_get_all() {
+        let mut manager = MemoryManager::new();
+        manager.append_content("memory 1".to_string());
+        manager.append_content("memory 2".to_string());
+
+        let all = manager.get_all();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].content, "memory 1");
+        assert_eq!(all[1].content, "memory 2");
+    }
+
+    #[test]
+    fn test_memory_manager_clear() {
+        let mut manager = MemoryManager::new();
+        manager.append_content("memory 1".to_string());
+        manager.append_content("memory 2".to_string());
+
+        assert_eq!(manager.len(), 2);
+        manager.clear();
+        assert_eq!(manager.len(), 0);
+        assert!(manager.is_empty());
+    }
+
+    #[test]
+    fn test_memory_manager_save_and_load() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("memories.json");
+
+        let mut manager = MemoryManager::with_storage(path.clone());
+        manager.append_content("saved memory 1".to_string());
+        manager.append_content("saved memory 2".to_string());
+
+        manager.save().unwrap();
+        assert!(path.exists());
+
+        let mut loaded_manager = MemoryManager::with_storage(path);
+        loaded_manager.load().unwrap();
+
+        assert_eq!(loaded_manager.len(), 2);
+        assert!(loaded_manager.contains("saved memory 1"));
+        assert!(loaded_manager.contains("saved memory 2"));
+    }
+
+    #[test]
+    fn test_memory_manager_load_nonexistent() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("nonexistent.json");
+
+        let mut manager = MemoryManager::with_storage(path);
+        let result = manager.load();
+        assert!(result.is_ok());
+        assert!(manager.is_empty());
+    }
+
+    #[test]
+    fn test_memory_manager_save_without_path() {
+        let manager = MemoryManager::new();
+        let result = manager.save();
+        assert!(matches!(result, Err(CoreError::MemoryError(_))));
+    }
+
+    #[test]
+    fn test_memory_manager_load_without_path() {
+        let mut manager = MemoryManager::new();
+        let result = manager.load();
+        assert!(matches!(result, Err(CoreError::MemoryError(_))));
+    }
+
+    #[test]
+    fn test_memory_manager_default() {
+        let manager = MemoryManager::default();
+        assert!(manager.is_empty());
+    }
+
+    #[test]
+    fn test_memory_manager_with_storage() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("test.json");
+        let manager = MemoryManager::with_storage(path);
+        assert!(manager.storage_path.is_some());
+        assert!(manager.is_empty());
+    }
+
+    #[test]
+    fn test_memory_manager_deduplication_after_load() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("memories.json");
+
+        let mut manager1 = MemoryManager::with_storage(path.clone());
+        manager1.append_content("duplicate test".to_string());
+        manager1.save().unwrap();
+
+        let mut manager2 = MemoryManager::with_storage(path);
+        manager2.load().unwrap();
+
+        assert!(!manager2.append_content("duplicate test".to_string()));
+        assert_eq!(manager2.len(), 1);
+    }
+}
