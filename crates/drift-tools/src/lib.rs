@@ -9,6 +9,12 @@ use thiserror::Error;
 pub trait Tool: Sync + Send {
     fn name(&self) -> &str;
     fn description(&self) -> &str;
+    fn parameters_schema(&self) -> schemars::Schema {
+        serde_json::from_value(serde_json::json!({
+            "type": "object",
+            "additionalProperties": true
+        })).unwrap_or_else(|_| serde_json::from_value(serde_json::json!(true)).unwrap())
+    }
     fn execute(&self, input: &serde_json::Value) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>>;
 }
 

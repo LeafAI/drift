@@ -47,16 +47,19 @@ pub struct LoopConfig {
     pub steps: Vec<String>,
 }
 
+#[allow(dead_code)]
 pub struct LegacySessionManager {
     sessions: std::collections::HashMap<SessionId, LegacySessionData>,
 }
 
+#[allow(dead_code)]
 pub struct LegacySessionData {
     pub id: SessionId,
     pub loop_config: LoopConfig,
     pub memory: LegacyMemory,
 }
 
+#[allow(dead_code)]
 pub struct LegacyMemory {
     data: std::collections::HashMap<String, serde_json::Value>,
 }

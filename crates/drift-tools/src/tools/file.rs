@@ -12,7 +12,21 @@ impl Tool for FileReadTool {
     }
 
     fn description(&self) -> &str {
-        "Reads the contents of a file at the given path. Input: {\"path\": \"/path/to/file\"}"
+        "Reads the contents of a file at the given path."
+    }
+
+    fn parameters_schema(&self) -> schemars::Schema {
+        serde_json::from_value(serde_json::json!({
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Path to the file to read"
+                }
+            },
+            "required": ["path"],
+            "additionalProperties": false
+        })).unwrap()
     }
 
     fn execute(
@@ -57,7 +71,25 @@ impl Tool for FileWriteTool {
     }
 
     fn description(&self) -> &str {
-        "Writes content to a file. Creates parent directories if needed. Input: {\"path\": \"/path/to/file\", \"content\": \"file contents\"}"
+        "Writes content to a file. Creates parent directories if needed."
+    }
+
+    fn parameters_schema(&self) -> schemars::Schema {
+        serde_json::from_value(serde_json::json!({
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Path to the file to write"
+                },
+                "content": {
+                    "type": "string",
+                    "description": "Content to write to the file"
+                }
+            },
+            "required": ["path", "content"],
+            "additionalProperties": false
+        })).unwrap()
     }
 
     fn execute(
