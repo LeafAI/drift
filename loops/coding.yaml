@@ -1,0 +1,18 @@
+name: coding
+description: Code generation and analysis loop
+goal: Write high-quality, correct code that solves the specified problem
+tools:
+  - file/read
+  - file/write
+  - shell/exec
+progress_prompts:
+  - "What is your current implementation approach?"
+  - "What tests have you considered?"
+termination:
+  - type: MaxIterations
+    config:
+      max: 20
+  - type: NoToolCalls
+  - type: GoalCheck
+    config:
+      prompt: "Is the code complete, tested, and ready for review?"

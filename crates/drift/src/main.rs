@@ -7,7 +7,7 @@ pub mod acp_server;
 
 use acp_server::AcpServer;
 use clap::{Parser, Subcommand};
-use drift_core::SessionManager;
+use drift_core::{LoopLoader, SessionManager};
 use drift_provider::DriftProviderConfig;
 use drift_tools::{FileReadTool, FileWriteTool, ShellExecTool, ToolRegistry, WebFetchTool};
 use std::error::Error;
@@ -160,23 +160,52 @@ async fn run_serve(args: ServeArgs) -> Result<(), Box<dyn Error>> {
 }
 
 async fn run_loops(args: LoopsArgs) -> Result<(), Box<dyn Error>> {
+    let loops_dir = std::env::current_dir()?.join("loops");
+    let loop_loader = LoopLoader::new(&loops_dir);
+
     if args.list {
+        let loops = loop_loader.load_all()?;
+
+        if loops.is_empty() {
+            println!("No loops found in: {}", loops_dir.display());
+            return Ok(());
+        }
+
         println!("Available loops:");
-        println!("  - default: Basic agent loop with configurable goal");
-        println!("  - research: Research-focused loop with web browsing");
-        println!("  - coding: Code generation and analysis loop");
+        let mut names: Vec<_> = loops.keys().collect();
+        names.sort();
+
+        for name in names {
+            let def = loops.get(name).unwrap();
+            println!("  - {}: {}", name, def.description);
+        }
         return Ok(());
     }
 
     if let Some(loop_name) = args.run {
         tracing::info!("Running loop: {}", loop_name);
 
-        let goal = args.goal.unwrap_or_else(|| {
-            "Complete the assigned task to the best of your ability.".to_string()
-        });
+        let mut loop_def = loop_loader.load(&loop_name)?;
 
-        tracing::info!("Goal: {}", goal);
-        tracing::info!("Max iterations: {}", args.max_iterations);
+        if let Some(custom_goal) = args.goal {
+            tracing::info!("Overriding goal with: {}", custom_goal);
+            loop_def.goal = custom_goal;
+        }
+
+        if args.max_iterations != 10 {
+            tracing::info!("Overriding max iterations to: {}", args.max_iterations);
+            if let Some(term) = loop_def
+                .termination
+                .iter_mut()
+                .find(|t| matches!(t, drift_core::TerminationConfig::MaxIterations { .. }))
+            {
+                *term = drift_core::TerminationConfig::MaxIterations {
+                    max: args.max_iterations,
+                };
+            }
+        }
+
+        tracing::info!("Goal: {}", loop_def.goal);
 
         let mut config = DriftProviderConfig::new(args.provider, args.model);
 
@@ -198,11 +227,10 @@ async fn run_loops(args: LoopsArgs) -> Result<(), Box<dyn Error>> {
         let server = AcpServer::new(config, tool_registry, session_manager)
             .map_err(|e| format!("Failed to create ACP server: {}", e))?;
 
-        let result = acp_server::AcpServer::run_agent_loop(
+        let result = acp_server::AcpServer::run_agent_loop_with_definition(
             server.state().clone(),
             &loop_name,
-            &goal,
-            args.max_iterations,
+            loop_def,
         )
         .await
         .map_err(|e| format!("Loop execution error: {}", e))?;
@@ -216,8 +244,8 @@ async fn run_loops(args: LoopsArgs) -> Result<(), Box<dyn Error>> {
     println!("Options:");
     println!("  --list                List available loops");
     println!("  --run <NAME>          Run a specific loop");
-    println!("  --goal <TEXT>         Goal for the loop");
-    println!("  --max-iterations <N>  Maximum number of iterations");
+    println!("  --goal <TEXT>         Goal for the loop (overrides config)");
+    println!("  --max-iterations <N>  Maximum number of iterations (overrides config)");
     println!("  --provider <TYPE>     Provider type");
     println!("  --model <NAME>        Model name");
 
