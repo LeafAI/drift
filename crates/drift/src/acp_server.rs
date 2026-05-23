@@ -1,0 +1,840 @@
+//! ACP Server - Agent Client Protocol Server Implementation
+//!
+//! Implements the ACP server wiring layer for the Drift AI agent framework,
+//! handling stdio transport, prompt requests, and MCP tool registration.
+
+use agent_client_protocol::schema::{
+    AgentCapabilities, ContentBlock, ContentChunk, InitializeRequest, InitializeResponse,
+    NewSessionRequest, NewSessionResponse, PromptRequest, PromptResponse, SessionId,
+    SessionNotification, SessionUpdate, StopReason, TextContent,
+};
+use agent_client_protocol::{
+    Agent, Client, ConnectionTo, Dispatch, Error as AcpError, Stdio, on_receive_request,
+};
+use aisdk::core::messages::{Message, Messages};
+use aisdk::core::tools::ToolResultInfo as AisdkToolResultInfo;
+use drift_core::{LoopDefinition, LoopEngine, SessionId as DriftSessionId};
+use drift_provider::{
+    create_tool_list_from_registry, DriftProvider, DriftProviderConfig, ToolCall, ToolResult,
+};
+use drift_tools::ToolRegistry;
+use std::collections::HashMap;
+use std::sync::Arc;
+use thiserror::Error;
+use tokio::sync::Mutex;
+use tracing::{debug, error, info};
+
+/// Errors that can occur in the ACP server.
+#[derive(Error, Debug)]
+pub enum AcpServerError {
+    /// ACP protocol error.
+    #[error("ACP protocol error: {0}")]
+    ProtocolError(#[from] AcpError),
+
+    /// Provider error.
+    #[error("Provider error: {0}")]
+    ProviderError(#[from] drift_provider::DriftProviderError),
+
+    /// Core error.
+    #[error("Core error: {0}")]
+    CoreError(#[from] drift_core::CoreError),
+
+    /// Tool error.
+    #[error("Tool error: {0}")]
+    ToolError(String),
+
+    /// Session not found.
+    #[error("Session not found: {0}")]
+    SessionNotFound(String),
+
+    /// Serialization error.
+    #[error("Serialization error: {0}")]
+    SerializationError(#[from] serde_json::Error),
+
+    /// Invalid request.
+    #[error("Invalid request: {0}")]
+    InvalidRequest(String),
+}
+
+/// Result type for ACP server operations.
+pub type AcpServerResult<T> = Result<T, AcpServerError>;
+
+/// Shared state for the ACP server.
+#[derive(Clone)]
+pub struct ServerState {
+    /// Loop engine for managing agent loops.
+    pub loop_engine: Arc<Mutex<LoopEngine>>,
+    /// AI provider for text generation.
+    pub provider: Arc<Mutex<DriftProvider>>,
+    /// Registry of available tools.
+    pub tool_registry: Arc<ToolRegistry>,
+    /// Active sessions.
+    pub sessions: Arc<Mutex<HashMap<String, SessionState>>>,
+}
+
+/// State for an individual session.
+#[derive(Debug, Clone)]
+pub struct SessionState {
+    /// Session ID.
+    pub id: String,
+    /// Conversation history.
+    pub messages: Messages,
+}
+
+impl SessionState {
+    /// Creates a new session state.
+    pub fn new(id: String) -> Self {
+        Self {
+            id,
+            messages: Vec::new(),
+        }
+    }
+
+    /// Adds a message to the session history.
+    pub fn add_message(&mut self, message: Message) {
+        self.messages.push(message);
+    }
+
+    /// Gets all messages in the session.
+    pub fn get_messages(&self) -> &[Message] {
+        &self.messages
+    }
+}
+
+/// Extracts text content from a list of ContentBlocks.
+fn extract_text_from_prompt(blocks: &[ContentBlock]) -> String {
+    blocks
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Text(text_content) => Some(text_content.text.clone()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Creates a Text ContentBlock from a string.
+fn create_text_content_block(text: String) -> ContentBlock {
+    ContentBlock::Text(TextContent::new(text))
+}
+
+/// ACP Server for the Drift AI agent framework.
+pub struct AcpServer {
+    /// Shared server state.
+    state: ServerState,
+}
+
+impl AcpServer {
+    /// Creates a new AcpServer with the given configuration.
+    ///
+    /// # Examples
+    ///
+    /// ```ignore
+    /// use drift::acp_server::AcpServer;
+    /// use drift_provider::DriftProviderConfig;
+    /// use drift_tools::ToolRegistry;
+    ///
+    /// let config = DriftProviderConfig::new("openai", "gpt-4o")
+    ///     .with_api_key("sk-...");
+    /// let tool_registry = ToolRegistry::new();
+    /// let server = AcpServer::new(config, tool_registry).unwrap();
+    /// ```
+    pub fn new(
+        provider_config: DriftProviderConfig,
+        tool_registry: ToolRegistry,
+    ) -> AcpServerResult<Self> {
+        let provider = DriftProvider::new(provider_config)?;
+        let loop_engine = LoopEngine::new();
+
+        let state = ServerState {
+            loop_engine: Arc::new(Mutex::new(loop_engine)),
+            provider: Arc::new(Mutex::new(provider)),
+            tool_registry: Arc::new(tool_registry),
+            sessions: Arc::new(Mutex::new(HashMap::new())),
+        };
+
+        Ok(Self { state })
+    }
+
+    /// Runs the ACP server with stdio transport.
+    ///
+    /// This method blocks until the server is shutdown.
+    pub async fn run(self) -> AcpServerResult<()> {
+        info!("Starting Drift ACP server...");
+
+        let state = self.state.clone();
+        let state_init = state.clone();
+        let state_session = state.clone();
+        let state_prompt = state.clone();
+
+        Agent
+            .builder()
+            .name("drift-agent")
+            .on_receive_request(
+                move |initialize: InitializeRequest, responder, _connection| {
+                    let state = state_init.clone();
+                    async move {
+                        Self::handle_initialize(state, initialize, responder).await;
+                        Ok(())
+                    }
+                },
+                on_receive_request!(),
+            )
+            .on_receive_request(
+                move |new_session: NewSessionRequest, responder, _connection| {
+                    let state = state_session.clone();
+                    async move {
+                        Self::handle_new_session(state, new_session, responder).await;
+                        Ok(())
+                    }
+                },
+                on_receive_request!(),
+            )
+            .on_receive_request(
+                move |prompt: PromptRequest, responder, connection| {
+                    let state = state_prompt.clone();
+                    async move {
+                        Self::handle_prompt_request(state, prompt, responder, connection).await;
+                        Ok(())
+                    }
+                },
+                on_receive_request!(),
+            )
+            .on_receive_dispatch(
+                move |message: Dispatch, cx: ConnectionTo<Client>| {
+                    async move {
+                        message.respond_with_error(
+                            agent_client_protocol::util::internal_error("unhandled message"),
+                            cx,
+                        )
+                    }
+                },
+                agent_client_protocol::on_receive_dispatch!(),
+            )
+            .connect_to(Stdio::new())
+            .await
+            .map_err(AcpServerError::ProtocolError)?;
+
+        info!("Drift ACP server shutdown complete.");
+        Ok(())
+    }
+
+    /// Handles initialize request.
+    async fn handle_initialize(
+        _state: ServerState,
+        req: InitializeRequest,
+        responder: agent_client_protocol::Responder<InitializeResponse>,
+    ) {
+        info!("Received initialize request");
+        let _ = responder.respond(
+            InitializeResponse::new(req.protocol_version)
+                .agent_capabilities(AgentCapabilities::new()),
+        );
+    }
+
+    /// Handles new session request.
+    async fn handle_new_session(
+        state: ServerState,
+        _req: NewSessionRequest,
+        responder: agent_client_protocol::Responder<NewSessionResponse>,
+    ) {
+        let session_id = format!("session-{}", uuid::Uuid::new_v4());
+        info!("Creating new session: {}", session_id);
+
+        let mut sessions = state.sessions.lock().await;
+        sessions.insert(session_id.clone(), SessionState::new(session_id.clone()));
+
+        let acp_session_id: SessionId = session_id.clone().into();
+        let _ = responder.respond(NewSessionResponse::new(acp_session_id));
+    }
+
+    /// Handles a prompt request with tool calling support.
+    async fn handle_prompt_request(
+        state: ServerState,
+        req: PromptRequest,
+        responder: agent_client_protocol::Responder<PromptResponse>,
+        connection: ConnectionTo<Client>,
+    ) {
+        let session_id: String = req.session_id.0.to_string();
+        debug!("Received prompt request for session: {}", session_id);
+
+        let user_text = extract_text_from_prompt(&req.prompt);
+        {
+            let mut sessions = state.sessions.lock().await;
+            let session = sessions
+                .entry(session_id.clone())
+                .or_insert_with(|| SessionState::new(session_id.clone()));
+            session.add_message(Message::User(user_text.into()));
+        } // sessions lock released
+
+        match Self::run_tool_calling_loop(state.clone(), &session_id).await {
+            Ok(final_response) => {
+                let chunk = ContentChunk::new(create_text_content_block(final_response));
+                let notification = SessionNotification::new(
+                    req.session_id.clone(),
+                    SessionUpdate::AgentMessageChunk(chunk),
+                );
+
+                if let Err(e) = connection.send_notification(notification) {
+                    error!("Failed to send notification: {}", e);
+                }
+
+                let _ = responder.respond(PromptResponse::new(StopReason::EndTurn));
+            }
+            Err(e) => {
+                error!("Tool calling loop error: {}", e);
+                let _ = responder.respond_with_error(AcpError::new(
+                    -32603,
+                    format!("Failed to generate response: {}", e),
+                ));
+            }
+        }
+    }
+
+    /// Runs the tool calling loop until completion.
+    async fn run_tool_calling_loop(
+        state: ServerState,
+        session_id: &str,
+    ) -> AcpServerResult<String> {
+        const MAX_TOOL_ITERATIONS: u32 = 10;
+        let mut iteration = 0;
+
+        while iteration < MAX_TOOL_ITERATIONS {
+            iteration += 1;
+
+            let messages = {
+                let sessions = state.sessions.lock().await;
+                let session = sessions
+                    .get(session_id)
+                    .ok_or_else(|| AcpServerError::SessionNotFound(session_id.to_string()))?;
+                session.get_messages().to_vec()
+            };
+
+            let tool_list = create_tool_list_from_registry(&state.tool_registry);
+
+            let response = {
+                let mut provider = state.provider.lock().await;
+                provider
+                    .generate_text_with_tools(messages, Some(tool_list))
+                    .await?
+            };
+
+            if response.is_finished || response.tool_calls.is_empty() {
+                let mut sessions = state.sessions.lock().await;
+                let session = sessions
+                    .get_mut(session_id)
+                    .ok_or_else(|| AcpServerError::SessionNotFound(session_id.to_string()))?;
+                session.add_message(Message::Assistant(response.text.clone().into()));
+                return Ok(response.text);
+            }
+
+            let tool_results = Self::execute_tool_calls(&state.tool_registry, &response.tool_calls).await;
+
+            let mut sessions = state.sessions.lock().await;
+            let session = sessions
+                .get_mut(session_id)
+                .ok_or_else(|| AcpServerError::SessionNotFound(session_id.to_string()))?;
+
+            session.add_message(Message::Assistant(response.text.clone().into()));
+
+            for result in &tool_results {
+                session.add_message(Self::create_tool_message(result));
+            }
+        }
+
+        Err(AcpServerError::InvalidRequest(format!(
+            "Maximum tool iterations ({}) exceeded",
+            MAX_TOOL_ITERATIONS
+        )))
+    }
+
+    /// Executes tool calls and returns results.
+    async fn execute_tool_calls(
+        registry: &Arc<ToolRegistry>,
+        tool_calls: &[ToolCall],
+    ) -> Vec<ToolResult> {
+        let mut results = Vec::new();
+
+        for tool_call in tool_calls {
+            let result = match registry.get(&tool_call.name) {
+                Some(tool) => match tool.execute(&tool_call.arguments) {
+                    Ok(content) => ToolResult {
+                        name: tool_call.name.clone(),
+                        content,
+                        is_error: false,
+                        id: tool_call.id.clone(),
+                    },
+                    Err(e) => ToolResult {
+                        name: tool_call.name.clone(),
+                        content: serde_json::json!({ "error": e.to_string() }),
+                        is_error: true,
+                        id: tool_call.id.clone(),
+                    },
+                },
+                None => ToolResult {
+                    name: tool_call.name.clone(),
+                    content: serde_json::json!({ "error": format!("Tool not found: {}", tool_call.name) }),
+                    is_error: true,
+                    id: tool_call.id.clone(),
+                },
+            };
+            results.push(result);
+        }
+
+        results
+    }
+
+    /// Creates an aisdk Tool message from our ToolResult.
+    fn create_tool_message(result: &ToolResult) -> Message {
+        let mut tool_info = AisdkToolResultInfo::new(&result.name);
+        if let Some(id) = &result.id {
+            tool_info.id(id.clone());
+        }
+        if result.is_error {
+            tool_info.output(serde_json::json!({ "error": result.content }));
+        } else {
+            tool_info.output(result.content.clone());
+        }
+        Message::Tool(tool_info)
+    }
+
+    /// Runs an agent loop with the given goal.
+    pub async fn run_agent_loop(
+        state: ServerState,
+        session_id: &str,
+        goal: &str,
+        max_iterations: u32,
+    ) -> AcpServerResult<String> {
+        info!("Starting agent loop for session {} with goal: {}", session_id, goal);
+
+        if max_iterations == 0 {
+            return Err(AcpServerError::InvalidRequest(
+                "max_iterations must be greater than 0".to_string(),
+            ));
+        }
+
+        let loop_def = LoopDefinition {
+            name: format!("loop-{}", session_id),
+            description: format!("Agent loop for goal: {}", goal),
+            goal: goal.to_string(),
+            tools: Vec::new(),
+            mcp_tools: Vec::new(),
+            progress_prompts: Vec::new(),
+            termination: vec![drift_core::TerminationConfig::MaxIterations { max: max_iterations }],
+        };
+
+        let session_id_struct = DriftSessionId(session_id.to_string());
+        {
+            let mut loop_engine = state.loop_engine.lock().await;
+            loop_engine.start_loop(session_id_struct.clone(), loop_def)?;
+        }
+
+        let system_prompt = format!(
+            "You are an AI assistant working to accomplish the following goal: {}\n\n\
+             Provide your best response to help achieve this goal.",
+            goal
+        );
+        {
+            let mut sessions = state.sessions.lock().await;
+            let session = sessions
+                .entry(session_id.to_string())
+                .or_insert_with(|| SessionState::new(session_id.to_string()));
+            for msg in Message::builder().system(&system_prompt).user(goal).build() {
+                session.add_message(msg);
+            }
+        }
+
+        let mut iteration = 0;
+        let mut final_response = String::new();
+
+        while iteration < max_iterations {
+            let state_loop = {
+                let mut loop_engine = state.loop_engine.lock().await;
+                loop_engine.run_iteration(&session_id_struct)?
+            };
+
+            if state_loop == drift_core::LoopState::Terminated {
+                break;
+            }
+
+            let messages = {
+                let mut sessions = state.sessions.lock().await;
+                let session = sessions
+                    .entry(session_id.to_string())
+                    .or_insert_with(|| SessionState::new(session_id.to_string()));
+                session.get_messages().to_vec()
+            };
+
+            let response = {
+                let mut provider = state.provider.lock().await;
+                provider.generate_text(messages, None).await?
+            };
+
+            {
+                let mut sessions = state.sessions.lock().await;
+                let session = sessions
+                    .entry(session_id.to_string())
+                    .or_insert_with(|| SessionState::new(session_id.to_string()));
+                session.add_message(Message::Assistant(response.clone().into()));
+            }
+
+            final_response = response;
+            iteration += 1;
+        }
+
+        let outcome = {
+            let mut loop_engine = state.loop_engine.lock().await;
+            loop_engine.terminate_loop(&session_id_struct)?
+        };
+        info!("Agent loop completed: {}", outcome.summary);
+
+        Ok(final_response)
+    }
+
+    /// Gets a reference to the server state.
+    pub fn state(&self) -> &ServerState {
+        &self.state
+    }
+
+    /// Gets the list of registered tool names.
+    pub fn list_tools(&self) -> Vec<String> {
+        self.state.tool_registry.list()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use drift_tools::Tool as DriftTool;
+    use serde_json::Value;
+    use std::error::Error;
+
+    struct MockTool;
+
+    impl DriftTool for MockTool {
+        fn name(&self) -> &str {
+            "mock_tool"
+        }
+
+        fn description(&self) -> &str {
+            "A mock tool for testing"
+        }
+
+        fn execute(
+            &self,
+            input: &Value,
+        ) -> Result<Value, Box<dyn Error + Send + Sync>> {
+            Ok(serde_json::json!({
+                "result": "success",
+                "input": input
+            }))
+        }
+    }
+
+    #[test]
+    fn test_session_state_new() {
+        let session = SessionState::new("test-session".to_string());
+        assert_eq!(session.id, "test-session");
+        assert!(session.messages.is_empty());
+    }
+
+    #[test]
+    fn test_session_state_add_message() {
+        let mut session = SessionState::new("test".to_string());
+        let message = Message::User("Hello".into());
+        session.add_message(message.clone());
+        
+        assert_eq!(session.messages.len(), 1);
+        assert_eq!(session.get_messages().len(), 1);
+    }
+
+    #[test]
+    fn test_acp_server_list_tools_empty() {
+        let config = DriftProviderConfig::new("openai", "gpt-4o")
+            .with_api_key("test-key");
+        let registry = ToolRegistry::new();
+        
+        let server = AcpServer::new(config, registry).unwrap();
+        assert!(server.list_tools().is_empty());
+    }
+
+    #[test]
+    fn test_acp_server_list_tools_with_tools() {
+        let config = DriftProviderConfig::new("openai", "gpt-4o")
+            .with_api_key("test-key");
+        let mut registry = ToolRegistry::new();
+        registry.register("mock_tool", MockTool);
+        
+        let server = AcpServer::new(config, registry).unwrap();
+        let tools = server.list_tools();
+        assert_eq!(tools.len(), 1);
+        assert!(tools.contains(&"mock_tool".to_string()));
+    }
+
+    #[test]
+    fn test_acp_server_state_access() {
+        let config = DriftProviderConfig::new("openai", "gpt-4o")
+            .with_api_key("test-key");
+        let registry = ToolRegistry::new();
+        
+        let server = AcpServer::new(config, registry).unwrap();
+        let state = server.state();
+        assert!(state.tool_registry.list().is_empty());
+    }
+
+    #[test]
+    fn test_acp_server_error_display() {
+        let error = AcpServerError::SessionNotFound("test".to_string());
+        assert!(error.to_string().contains("test"));
+    }
+
+    #[test]
+    fn test_acp_server_error_invalid_request() {
+        let error = AcpServerError::InvalidRequest("bad request".to_string());
+        assert!(error.to_string().contains("bad request"));
+    }
+
+    #[tokio::test]
+    async fn test_session_state_concurrent_access() {
+        let session = Arc::new(Mutex::new(SessionState::new("concurrent".to_string())));
+        
+        let mut handles = Vec::new();
+        for i in 0..5 {
+            let session_clone = session.clone();
+            handles.push(tokio::spawn(async move {
+                let mut s = session_clone.lock().await;
+                let msg = Message::User(format!("message {}", i).into());
+                s.add_message(msg);
+            }));
+        }
+
+        for handle in handles {
+            handle.await.unwrap();
+        }
+
+        let s = session.lock().await;
+        assert_eq!(s.messages.len(), 5);
+    }
+
+    #[test]
+    fn test_tool_error_display() {
+        let error = AcpServerError::ToolError("execution failed".to_string());
+        assert!(error.to_string().contains("execution failed"));
+    }
+
+    #[test]
+    fn test_message_builder_creates_messages() {
+        let messages = Message::builder()
+            .system("You are helpful")
+            .user("Hello")
+            .assistant("Hi there")
+            .build();
+        
+        assert_eq!(messages.len(), 3);
+    }
+
+    #[test]
+    fn test_message_build_single() {
+        let message = Message::User("Test".into());
+        match message {
+            Message::User(_) => {}
+            _ => panic!("Expected User message"),
+        }
+    }
+
+    #[test]
+    fn test_extract_text_from_prompt_empty() {
+        let blocks = Vec::new();
+        let text = extract_text_from_prompt(&blocks);
+        assert!(text.is_empty());
+    }
+
+    #[test]
+    fn test_extract_text_from_prompt_with_text() {
+        let blocks = vec![
+            create_text_content_block("Hello".to_string()),
+            create_text_content_block("World".to_string()),
+        ];
+        let text = extract_text_from_prompt(&blocks);
+        assert_eq!(text, "Hello\nWorld");
+    }
+
+    #[test]
+    fn test_create_text_content_block() {
+        let block = create_text_content_block("test".to_string());
+        match block {
+            ContentBlock::Text(text_content) => {
+                assert_eq!(text_content.text, "test");
+            }
+            _ => panic!("Expected Text content block"),
+        }
+    }
+
+    // ========================================================================
+    // Tool Calling Tests
+    // ========================================================================
+
+    #[tokio::test]
+    async fn test_execute_tool_calls_empty() {
+        let registry = Arc::new(ToolRegistry::new());
+        let tool_calls: Vec<drift_provider::ToolCall> = Vec::new();
+
+        let results = AcpServer::execute_tool_calls(&registry, &tool_calls).await;
+        assert!(results.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_execute_tool_calls_with_tools() {
+        let mut registry = ToolRegistry::new();
+        registry.register("mock_tool", MockTool);
+        let registry = Arc::new(registry);
+
+        let tool_calls = vec![drift_provider::ToolCall {
+            name: "mock_tool".to_string(),
+            arguments: serde_json::json!({ "test": "value" }),
+            id: Some("call-1".to_string()),
+        }];
+
+        let results = AcpServer::execute_tool_calls(&registry, &tool_calls).await;
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].name, "mock_tool");
+        assert!(!results[0].is_error);
+        assert_eq!(results[0].id, Some("call-1".to_string()));
+    }
+
+    #[tokio::test]
+    async fn test_execute_tool_calls_tool_not_found() {
+        let registry = Arc::new(ToolRegistry::new());
+
+        let tool_calls = vec![drift_provider::ToolCall {
+            name: "nonexistent_tool".to_string(),
+            arguments: serde_json::json!({}),
+            id: None,
+        }];
+
+        let results = AcpServer::execute_tool_calls(&registry, &tool_calls).await;
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].name, "nonexistent_tool");
+        assert!(results[0].is_error);
+        assert!(results[0].content["error"].is_string());
+    }
+
+    #[tokio::test]
+    async fn test_execute_tool_calls_multiple_tools() {
+        struct EchoTool;
+        impl DriftTool for EchoTool {
+            fn name(&self) -> &str {
+                "echo_tool"
+            }
+            fn description(&self) -> &str {
+                "Echoes input"
+            }
+            fn execute(
+                &self,
+                input: &Value,
+            ) -> Result<Value, Box<dyn Error + Send + Sync>> {
+                Ok(input.clone())
+            }
+        }
+
+        let mut registry = ToolRegistry::new();
+        registry.register("mock_tool", MockTool);
+        registry.register("echo_tool", EchoTool);
+        let registry = Arc::new(registry);
+
+        let tool_calls = vec![
+            drift_provider::ToolCall {
+                name: "mock_tool".to_string(),
+                arguments: serde_json::json!({ "first": true }),
+                id: Some("call-1".to_string()),
+            },
+            drift_provider::ToolCall {
+                name: "echo_tool".to_string(),
+                arguments: serde_json::json!({ "second": true }),
+                id: Some("call-2".to_string()),
+            },
+        ];
+
+        let results = AcpServer::execute_tool_calls(&registry, &tool_calls).await;
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].name, "mock_tool");
+        assert_eq!(results[1].name, "echo_tool");
+        assert!(!results[0].is_error);
+        assert!(!results[1].is_error);
+    }
+
+    #[test]
+    fn test_acp_server_error_max_iterations_display() {
+        let error = AcpServerError::InvalidRequest(
+            "Maximum tool iterations (10) exceeded".to_string(),
+        );
+        assert!(error.to_string().contains("10"));
+    }
+
+    // ========================================================================
+    // Tool Message Conversion Tests
+    // ========================================================================
+
+    #[test]
+    fn test_create_tool_message_success() {
+        let tool_result = ToolResult {
+            name: "file/read".to_string(),
+            content: serde_json::json!({ "content": "hello world" }),
+            is_error: false,
+            id: Some("call-123".to_string()),
+        };
+
+        let message = AcpServer::create_tool_message(&tool_result);
+
+        match message {
+            Message::Tool(info) => {
+                assert_eq!(info.tool.name, "file/read");
+                assert_eq!(info.tool.id, "call-123");
+                assert!(info.output.is_ok());
+            }
+            _ => panic!("Expected Tool message"),
+        }
+    }
+
+    #[test]
+    fn test_create_tool_message_error() {
+        let tool_result = ToolResult {
+            name: "file/read".to_string(),
+            content: serde_json::json!({ "error": "file not found" }),
+            is_error: true,
+            id: Some("call-456".to_string()),
+        };
+
+        let message = AcpServer::create_tool_message(&tool_result);
+
+        match message {
+            Message::Tool(info) => {
+                assert_eq!(info.tool.name, "file/read");
+                assert!(info.output.is_ok());
+                let output = info.output.unwrap();
+                assert!(output["error"].is_object());
+            }
+            _ => panic!("Expected Tool message"),
+        }
+    }
+
+    #[test]
+    fn test_create_tool_message_without_id() {
+        let tool_result = ToolResult {
+            name: "shell/exec".to_string(),
+            content: serde_json::json!({ "output": "test" }),
+            is_error: false,
+            id: None,
+        };
+
+        let message = AcpServer::create_tool_message(&tool_result);
+
+        match message {
+            Message::Tool(info) => {
+                assert_eq!(info.tool.name, "shell/exec");
+                assert!(info.tool.id.is_empty());
+            }
+            _ => panic!("Expected Tool message"),
+        }
+    }
+}

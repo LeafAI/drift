@@ -1,0 +1,24 @@
+[package]
+name = "drift"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "drift"
+path = "src/main.rs"
+
+[dependencies]
+clap = { workspace = true }
+tokio = { workspace = true }
+drift-core = { path = "../drift-core" }
+drift-provider = { path = "../drift-provider" }
+drift-tools = { path = "../drift-tools" }
+agent-client-protocol = { workspace = true }
+aisdk = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+uuid = { version = "1", features = ["v4"] }
+schemars = "1.2"
