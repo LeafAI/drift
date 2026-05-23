@@ -12,7 +12,25 @@ impl Tool for ShellExecTool {
     }
 
     fn description(&self) -> &str {
-        "Executes a shell command. Input: {\"command\": \"ls -la\", \"cwd\": \"/optional/work/dir\"}"
+        "Executes a shell command and returns stdout, stderr, and exit code."
+    }
+
+    fn parameters_schema(&self) -> schemars::Schema {
+        serde_json::from_value(serde_json::json!({
+            "type": "object",
+            "properties": {
+                "command": {
+                    "type": "string",
+                    "description": "Shell command to execute"
+                },
+                "cwd": {
+                    "type": "string",
+                    "description": "Optional working directory for the command"
+                }
+            },
+            "required": ["command"],
+            "additionalProperties": false
+        })).unwrap()
     }
 
     fn execute(

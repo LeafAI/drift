@@ -105,13 +105,7 @@ pub struct GenerateResponse {
 pub fn drift_tool_to_aisdk_tool<T: drift_tools::Tool + 'static>(drift_tool: T) -> Tool {
     let name = drift_tool.name().to_string();
     let description = drift_tool.description().to_string();
-    
-    let schema_value = serde_json::json!({
-        "type": "object",
-        "additionalProperties": true
-    });
-    let input_schema: schemars::Schema = serde_json::from_value(schema_value)
-        .unwrap_or_else(|_| serde_json::from_value(serde_json::json!(true)).unwrap());
+    let input_schema = drift_tool.parameters_schema();
 
     Tool {
         name,
@@ -133,13 +127,7 @@ pub fn create_tool_list_from_registry(registry: &std::sync::Arc<drift_tools::Too
         if let Some(tool) = registry.get(&tool_name) {
             let name = tool.name().to_string();
             let description = tool.description().to_string();
-            
-            let schema_value = serde_json::json!({
-                "type": "object",
-                "additionalProperties": true
-            });
-            let input_schema: schemars::Schema = serde_json::from_value(schema_value)
-                .unwrap_or_else(|_| serde_json::from_value(serde_json::json!(true)).unwrap());
+            let input_schema = tool.parameters_schema();
             
             let tool_name_clone = tool_name.clone();
             let registry_arc = std::sync::Arc::clone(registry);

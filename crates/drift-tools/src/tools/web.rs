@@ -11,7 +11,21 @@ impl Tool for WebFetchTool {
     }
 
     fn description(&self) -> &str {
-        "Fetches content from a URL via HTTP GET. Input: {\"url\": \"https://example.com\"}"
+        "Fetches content from a URL via HTTP GET."
+    }
+
+    fn parameters_schema(&self) -> schemars::Schema {
+        serde_json::from_value(serde_json::json!({
+            "type": "object",
+            "properties": {
+                "url": {
+                    "type": "string",
+                    "description": "URL to fetch content from"
+                }
+            },
+            "required": ["url"],
+            "additionalProperties": false
+        })).unwrap()
     }
 
     fn execute(
