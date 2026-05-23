@@ -370,12 +370,14 @@ impl AcpServer {
     }
 
     /// Executes tool calls with timeout protection and returns results.
+    /// Tool calls are executed in parallel while maintaining result order.
     async fn execute_tool_calls(
         registry: &Arc<ToolRegistry>,
         tool_calls: &[ToolCall],
     ) -> Vec<ToolResult> {
         const DEFAULT_TOOL_TIMEOUT_SECS: u64 = 30;
-        let mut results = Vec::new();
+
+        let mut handles = Vec::with_capacity(tool_calls.len());
 
         for tool_call in tool_calls {
             let registry_arc = Arc::clone(registry);
@@ -383,57 +385,73 @@ impl AcpServer {
             let tool_args = tool_call.arguments.clone();
             let tool_id = tool_call.id.clone();
 
-            let result = tokio::time::timeout(
-                tokio::time::Duration::from_secs(DEFAULT_TOOL_TIMEOUT_SECS),
-                tokio::task::spawn_blocking(move || {
-                    match registry_arc.get(&tool_name) {
-                        Some(tool) => match tool.execute(&tool_args) {
-                            Ok(content) => ToolResult {
-                                name: tool_name.clone(),
-                                content,
-                                is_error: false,
-                                id: tool_id.clone(),
-                            },
-                            Err(e) => ToolResult {
-                                name: tool_name.clone(),
-                                content: serde_json::json!({ "error": e.to_string() }),
-                                is_error: true,
-                                id: tool_id.clone(),
-                            },
-                        },
-                        None => ToolResult {
-                            name: tool_name.clone(),
-                            content: serde_json::json!({ "error": format!("Tool not found: {}", tool_name) }),
-                            is_error: true,
-                            id: tool_id.clone(),
-                        },
-                    }
-                }),
-            )
-            .await;
+            let handle = tokio::spawn(async move {
+                let tool_name_inner = tool_name.clone();
+                let tool_id_inner = tool_id.clone();
 
-            match result {
-                Ok(Ok(tool_result)) => results.push(tool_result),
-                Ok(Err(join_error)) => {
-                    results.push(ToolResult {
-                        name: tool_call.name.clone(),
+                let result = tokio::time::timeout(
+                    tokio::time::Duration::from_secs(DEFAULT_TOOL_TIMEOUT_SECS),
+                    tokio::task::spawn_blocking(move || {
+                        match registry_arc.get(&tool_name_inner) {
+                            Some(tool) => match tool.execute(&tool_args) {
+                                Ok(content) => ToolResult {
+                                    name: tool_name_inner.clone(),
+                                    content,
+                                    is_error: false,
+                                    id: tool_id_inner.clone(),
+                                },
+                                Err(e) => ToolResult {
+                                    name: tool_name_inner.clone(),
+                                    content: serde_json::json!({ "error": e.to_string() }),
+                                    is_error: true,
+                                    id: tool_id_inner.clone(),
+                                },
+                            },
+                            None => ToolResult {
+                                name: tool_name_inner.clone(),
+                                content: serde_json::json!({ "error": format!("Tool not found: {}", tool_name_inner) }),
+                                is_error: true,
+                                id: tool_id_inner.clone(),
+                            },
+                        }
+                    }),
+                )
+                .await;
+
+                match result {
+                    Ok(Ok(tool_result)) => tool_result,
+                    Ok(Err(join_error)) => ToolResult {
+                        name: tool_name.clone(),
                         content: serde_json::json!({ "error": format!("Tool execution panicked: {}", join_error) }),
                         is_error: true,
-                        id: tool_call.id.clone(),
-                    });
-                }
-                Err(_timeout) => {
-                    results.push(ToolResult {
-                        name: tool_call.name.clone(),
+                        id: tool_id,
+                    },
+                    Err(_timeout) => ToolResult {
+                        name: tool_name.clone(),
                         content: serde_json::json!({ "error": format!("Tool execution timed out after {} seconds", DEFAULT_TOOL_TIMEOUT_SECS) }),
                         is_error: true,
-                        id: tool_call.id.clone(),
-                    });
+                        id: tool_id,
+                    },
                 }
-            }
+            });
+
+            handles.push(handle);
         }
 
+        let results = futures::future::join_all(handles).await;
+
         results
+            .into_iter()
+            .map(|result| match result {
+                Ok(tool_result) => tool_result,
+                Err(join_error) => ToolResult {
+                    name: "unknown".to_string(),
+                    content: serde_json::json!({ "error": format!("Tool task failed: {}", join_error) }),
+                    is_error: true,
+                    id: None,
+                },
+            })
+            .collect()
     }
 
     /// Creates an aisdk Tool message from our ToolResult.
@@ -907,5 +925,275 @@ mod tests {
             }
             _ => panic!("Expected Tool message"),
         }
+    }
+
+    // ========================================================================
+    // Parallel Tool Execution Tests
+    // ========================================================================
+
+    #[tokio::test]
+    async fn test_execute_tool_calls_parallel_execution() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        struct SlowTool {
+            counter: Arc<AtomicUsize>,
+            sleep_ms: u64,
+        }
+
+        impl DriftTool for SlowTool {
+            fn name(&self) -> &str {
+                "slow_tool"
+            }
+
+            fn description(&self) -> &str {
+                "A slow tool for testing parallel execution"
+            }
+
+            fn execute(
+                &self,
+                input: &Value,
+            ) -> Result<Value, Box<dyn Error + Send + Sync>> {
+                self.counter.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(self.sleep_ms));
+                Ok(serde_json::json!({
+                    "input": input,
+                    "count": self.counter.load(Ordering::SeqCst)
+                }))
+            }
+        }
+
+        let counter = Arc::new(AtomicUsize::new(0));
+        let mut registry = ToolRegistry::new();
+        registry.register("slow_tool", SlowTool {
+            counter: counter.clone(),
+            sleep_ms: 100,
+        });
+        let registry = Arc::new(registry);
+
+        let tool_calls = vec![
+            ToolCall {
+                name: "slow_tool".to_string(),
+                arguments: serde_json::json!({ "id": 1 }),
+                id: Some("call-1".to_string()),
+            },
+            ToolCall {
+                name: "slow_tool".to_string(),
+                arguments: serde_json::json!({ "id": 2 }),
+                id: Some("call-2".to_string()),
+            },
+            ToolCall {
+                name: "slow_tool".to_string(),
+                arguments: serde_json::json!({ "id": 3 }),
+                id: Some("call-3".to_string()),
+            },
+        ];
+
+        let start = std::time::Instant::now();
+        let results = AcpServer::execute_tool_calls(&registry, &tool_calls).await;
+        let elapsed = start.elapsed();
+
+        assert_eq!(results.len(), 3);
+        assert_eq!(counter.load(Ordering::SeqCst), 3);
+
+        assert!(
+            elapsed < Duration::from_millis(280),
+            "Parallel execution should take less than serial time (took {:?})",
+            elapsed
+        );
+    }
+
+    #[tokio::test]
+    async fn test_execute_tool_calls_order_preserved() {
+        struct IndexedTool;
+
+        impl DriftTool for IndexedTool {
+            fn name(&self) -> &str {
+                "indexed_tool"
+            }
+
+            fn description(&self) -> &str {
+                "Returns the index from arguments"
+            }
+
+            fn execute(
+                &self,
+                input: &Value,
+            ) -> Result<Value, Box<dyn Error + Send + Sync>> {
+                let index = input["index"].as_i64().unwrap_or(0);
+                let sleep_ms = (3 - index) * 50;
+                std::thread::sleep(std::time::Duration::from_millis(sleep_ms as u64));
+                Ok(serde_json::json!({ "index": index }))
+            }
+        }
+
+        let mut registry = ToolRegistry::new();
+        registry.register("indexed_tool", IndexedTool);
+        let registry = Arc::new(registry);
+
+        let tool_calls = vec![
+            ToolCall {
+                name: "indexed_tool".to_string(),
+                arguments: serde_json::json!({ "index": 0 }),
+                id: Some("call-0".to_string()),
+            },
+            ToolCall {
+                name: "indexed_tool".to_string(),
+                arguments: serde_json::json!({ "index": 1 }),
+                id: Some("call-1".to_string()),
+            },
+            ToolCall {
+                name: "indexed_tool".to_string(),
+                arguments: serde_json::json!({ "index": 2 }),
+                id: Some("call-2".to_string()),
+            },
+        ];
+
+        let results = AcpServer::execute_tool_calls(&registry, &tool_calls).await;
+
+        assert_eq!(results.len(), 3);
+        for (i, result) in results.iter().enumerate() {
+            assert_eq!(result.id, Some(format!("call-{}", i)));
+            assert!(!result.is_error);
+            assert_eq!(result.content["index"].as_i64().unwrap(), i as i64);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_execute_tool_calls_partial_failure() {
+        struct FailingTool {
+            should_fail: bool,
+        }
+
+        impl DriftTool for FailingTool {
+            fn name(&self) -> &str {
+                "failing_tool"
+            }
+
+            fn description(&self) -> &str {
+                "May fail depending on configuration"
+            }
+
+            fn execute(
+                &self,
+                input: &Value,
+            ) -> Result<Value, Box<dyn Error + Send + Sync>> {
+                if self.should_fail {
+                    Err("Intentional failure".into())
+                } else {
+                    Ok(serde_json::json!({ "success": true, "input": input }))
+                }
+            }
+        }
+
+        let mut registry = ToolRegistry::new();
+        registry.register("good_tool", FailingTool { should_fail: false });
+        registry.register("bad_tool", FailingTool { should_fail: true });
+        let registry = Arc::new(registry);
+
+        let tool_calls = vec![
+            ToolCall {
+                name: "good_tool".to_string(),
+                arguments: serde_json::json!({ "id": 1 }),
+                id: Some("call-1".to_string()),
+            },
+            ToolCall {
+                name: "bad_tool".to_string(),
+                arguments: serde_json::json!({ "id": 2 }),
+                id: Some("call-2".to_string()),
+            },
+            ToolCall {
+                name: "good_tool".to_string(),
+                arguments: serde_json::json!({ "id": 3 }),
+                id: Some("call-3".to_string()),
+            },
+            ToolCall {
+                name: "nonexistent".to_string(),
+                arguments: serde_json::json!({}),
+                id: Some("call-4".to_string()),
+            },
+        ];
+
+        let results = AcpServer::execute_tool_calls(&registry, &tool_calls).await;
+
+        assert_eq!(results.len(), 4);
+
+        assert_eq!(results[0].name, "good_tool");
+        assert!(!results[0].is_error);
+        assert_eq!(results[0].id, Some("call-1".to_string()));
+
+        assert_eq!(results[1].name, "bad_tool");
+        assert!(results[1].is_error);
+        assert_eq!(results[1].id, Some("call-2".to_string()));
+
+        assert_eq!(results[2].name, "good_tool");
+        assert!(!results[2].is_error);
+        assert_eq!(results[2].id, Some("call-3".to_string()));
+
+        assert_eq!(results[3].name, "nonexistent");
+        assert!(results[3].is_error);
+        assert_eq!(results[3].id, Some("call-4".to_string()));
+    }
+
+    #[tokio::test]
+    async fn test_execute_tool_calls_with_panic() {
+        struct PanicTool;
+
+        impl DriftTool for PanicTool {
+            fn name(&self) -> &str {
+                "panic_tool"
+            }
+
+            fn description(&self) -> &str {
+                "Panics when executed"
+            }
+
+            fn execute(
+                &self,
+                _input: &Value,
+            ) -> Result<Value, Box<dyn Error + Send + Sync>> {
+                panic!("Intentional panic for testing");
+            }
+        }
+
+        let mut registry = ToolRegistry::new();
+        registry.register("safe_tool", MockTool);
+        registry.register("panic_tool", PanicTool);
+        let registry = Arc::new(registry);
+
+        let tool_calls = vec![
+            ToolCall {
+                name: "safe_tool".to_string(),
+                arguments: serde_json::json!({ "id": 1 }),
+                id: Some("call-1".to_string()),
+            },
+            ToolCall {
+                name: "panic_tool".to_string(),
+                arguments: serde_json::json!({}),
+                id: Some("call-2".to_string()),
+            },
+            ToolCall {
+                name: "safe_tool".to_string(),
+                arguments: serde_json::json!({ "id": 3 }),
+                id: Some("call-3".to_string()),
+            },
+        ];
+
+        let results = AcpServer::execute_tool_calls(&registry, &tool_calls).await;
+
+        assert_eq!(results.len(), 3);
+
+        assert_eq!(results[0].name, "safe_tool");
+        assert!(!results[0].is_error);
+        assert_eq!(results[0].id, Some("call-1".to_string()));
+
+        assert_eq!(results[1].name, "panic_tool");
+        assert!(results[1].is_error);
+        assert!(results[1].content["error"].as_str().unwrap().contains("panicked"));
+        assert_eq!(results[1].id, Some("call-2".to_string()));
+
+        assert_eq!(results[2].name, "safe_tool");
+        assert!(!results[2].is_error);
+        assert_eq!(results[2].id, Some("call-3".to_string()));
     }
 }
