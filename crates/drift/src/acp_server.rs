@@ -348,37 +348,68 @@ impl AcpServer {
         )))
     }
 
-    /// Executes tool calls and returns results.
+    /// Executes tool calls with timeout protection and returns results.
     async fn execute_tool_calls(
         registry: &Arc<ToolRegistry>,
         tool_calls: &[ToolCall],
     ) -> Vec<ToolResult> {
+        const DEFAULT_TOOL_TIMEOUT_SECS: u64 = 30;
         let mut results = Vec::new();
 
         for tool_call in tool_calls {
-            let result = match registry.get(&tool_call.name) {
-                Some(tool) => match tool.execute(&tool_call.arguments) {
-                    Ok(content) => ToolResult {
+            let registry_arc = Arc::clone(registry);
+            let tool_name = tool_call.name.clone();
+            let tool_args = tool_call.arguments.clone();
+            let tool_id = tool_call.id.clone();
+
+            let result = tokio::time::timeout(
+                tokio::time::Duration::from_secs(DEFAULT_TOOL_TIMEOUT_SECS),
+                tokio::task::spawn_blocking(move || {
+                    match registry_arc.get(&tool_name) {
+                        Some(tool) => match tool.execute(&tool_args) {
+                            Ok(content) => ToolResult {
+                                name: tool_name.clone(),
+                                content,
+                                is_error: false,
+                                id: tool_id.clone(),
+                            },
+                            Err(e) => ToolResult {
+                                name: tool_name.clone(),
+                                content: serde_json::json!({ "error": e.to_string() }),
+                                is_error: true,
+                                id: tool_id.clone(),
+                            },
+                        },
+                        None => ToolResult {
+                            name: tool_name.clone(),
+                            content: serde_json::json!({ "error": format!("Tool not found: {}", tool_name) }),
+                            is_error: true,
+                            id: tool_id.clone(),
+                        },
+                    }
+                }),
+            )
+            .await;
+
+            match result {
+                Ok(Ok(tool_result)) => results.push(tool_result),
+                Ok(Err(join_error)) => {
+                    results.push(ToolResult {
                         name: tool_call.name.clone(),
-                        content,
-                        is_error: false,
-                        id: tool_call.id.clone(),
-                    },
-                    Err(e) => ToolResult {
-                        name: tool_call.name.clone(),
-                        content: serde_json::json!({ "error": e.to_string() }),
+                        content: serde_json::json!({ "error": format!("Tool execution panicked: {}", join_error) }),
                         is_error: true,
                         id: tool_call.id.clone(),
-                    },
-                },
-                None => ToolResult {
-                    name: tool_call.name.clone(),
-                    content: serde_json::json!({ "error": format!("Tool not found: {}", tool_call.name) }),
-                    is_error: true,
-                    id: tool_call.id.clone(),
-                },
-            };
-            results.push(result);
+                    });
+                }
+                Err(_timeout) => {
+                    results.push(ToolResult {
+                        name: tool_call.name.clone(),
+                        content: serde_json::json!({ "error": format!("Tool execution timed out after {} seconds", DEFAULT_TOOL_TIMEOUT_SECS) }),
+                        is_error: true,
+                        id: tool_call.id.clone(),
+                    });
+                }
+            }
         }
 
         results
