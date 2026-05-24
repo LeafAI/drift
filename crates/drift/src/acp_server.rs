@@ -594,19 +594,26 @@ impl AcpServer {
                     let mcp_tools = state.mcp_client_manager.list_tools().await.unwrap_or_default();
                     let mut tools = tool_list.tools.lock().unwrap();
                     for mcp_tool_name in &loop_def.mcp_tools {
-                        if mcp_tools.contains(mcp_tool_name) {
+                        let matched = mcp_tools.iter().find(|t| {
+                            if mcp_tool_name.contains("::") {
+                                *t == mcp_tool_name
+                            } else {
+                                t.ends_with(&format!("::{}", mcp_tool_name))
+                            }
+                        });
+                        if let Some(full_name) = matched {
                             let mcp_manager_clone = Arc::clone(&state.mcp_client_manager);
-                            let mcp_tool_name_clone = mcp_tool_name.clone();
+                            let full_name_clone = full_name.clone();
                             let aisdk_tool = create_aisdk_tool(
-                                mcp_tool_name.clone(),
-                                format!("MCP tool: {}", mcp_tool_name),
+                                full_name.clone(),
+                                format!("MCP tool: {}", full_name),
                                 serde_json::from_value(serde_json::json!({
                                     "type": "object",
                                     "additionalProperties": true
                                 })).unwrap(),
                                 move |input| {
                                     let mcp_manager = mcp_manager_clone.clone();
-                                    let tool_name = mcp_tool_name_clone.clone();
+                                    let tool_name = full_name_clone.clone();
                                     futures::executor::block_on(async move {
                                         match mcp_manager.execute_tool(&tool_name, input).await {
                                             Ok(result) => Ok(result.to_string()),
