@@ -700,6 +700,7 @@ name = "drift-provider"
 version = "0.1.0"
 dependencies = [
  "aisdk",
+ "async-trait",
  "drift-tools",
  "futures",
  "schemars 1.2.1",

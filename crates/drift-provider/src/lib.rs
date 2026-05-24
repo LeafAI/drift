@@ -172,6 +172,67 @@ pub fn create_filtered_tool_list_from_registry(
 }
 
 // ============================================================================
+// Section: TextGenerator Trait
+// ============================================================================
+
+/// Abstract trait for text generation with tool support.
+/// Enables mocking LLM responses in tests.
+#[async_trait::async_trait]
+pub trait TextGenerator: Send + Sync {
+    /// Generate text with optional tool support, returning both text and tool calls.
+    async fn generate_text_with_tools(
+        &mut self,
+        messages: Messages,
+        tools: Option<ToolList>,
+    ) -> DriftProviderResult<GenerateResponse>;
+}
+
+#[async_trait::async_trait]
+impl TextGenerator for DriftProvider {
+    async fn generate_text_with_tools(
+        &mut self,
+        messages: Messages,
+        tools: Option<ToolList>,
+    ) -> DriftProviderResult<GenerateResponse> {
+        DriftProvider::generate_text_with_tools(self, messages, tools).await
+    }
+}
+
+/// Mock provider that returns preset responses for testing.
+pub struct MockProvider {
+    responses: Vec<GenerateResponse>,
+    index: usize,
+}
+
+impl MockProvider {
+    /// Creates a new MockProvider with a sequence of preset responses.
+    pub fn new(responses: Vec<GenerateResponse>) -> Self {
+        Self {
+            responses,
+            index: 0,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl TextGenerator for MockProvider {
+    async fn generate_text_with_tools(
+        &mut self,
+        _messages: Messages,
+        _tools: Option<ToolList>,
+    ) -> DriftProviderResult<GenerateResponse> {
+        if self.index >= self.responses.len() {
+            return Err(DriftProviderError::InitializationError(
+                "no more mock responses — all preset responses exhausted".into(),
+            ));
+        }
+        let response = self.responses[self.index].clone();
+        self.index += 1;
+        Ok(response)
+    }
+}
+
+// ============================================================================
 // Section: Configuration Types
 // ============================================================================
 

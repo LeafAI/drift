@@ -18,7 +18,7 @@ use drift_core::{
 };
 use drift_provider::{
     create_filtered_tool_list_from_registry, create_tool_list_from_registry, DriftProvider,
-    DriftProviderConfig, ToolCall, ToolResult,
+    DriftProviderConfig, TextGenerator, ToolCall, ToolResult,
 };
 use drift_tools::ToolRegistry;
 use std::sync::Arc;
@@ -67,7 +67,7 @@ pub struct ServerState {
     /// Loop engine for managing agent loops.
     pub loop_engine: Arc<Mutex<LoopEngine>>,
     /// AI provider for text generation.
-    pub provider: Arc<Mutex<DriftProvider>>,
+    pub provider: Arc<Mutex<dyn TextGenerator>>,
     /// Registry of available tools.
     pub tool_registry: Arc<ToolRegistry>,
     /// Session manager with optional persistence.
@@ -109,7 +109,7 @@ impl AcpServer {
 
         let state = ServerState {
             loop_engine: Arc::new(Mutex::new(loop_engine)),
-            provider: Arc::new(Mutex::new(provider)),
+            provider: Arc::new(Mutex::new(provider)) as Arc<Mutex<dyn TextGenerator>>,
             tool_registry: Arc::new(tool_registry),
             session_manager,
         };
@@ -717,6 +717,7 @@ impl AcpServer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use drift_provider::{GenerateResponse, MockProvider};
     use drift_tools::Tool as DriftTool;
     use serde_json::Value;
     use std::error::Error;
@@ -1537,5 +1538,91 @@ termination:
         let def = LoopDefinition::from_yaml(yaml).unwrap();
 
         assert!(def.tools.is_empty());
+    }
+
+    // ========================================================================
+    // E2E Agent Loop with MockProvider
+    // ========================================================================
+
+    #[tokio::test]
+    async fn test_agent_loop_mock_e2e() {
+        let responses = vec![
+            GenerateResponse {
+                text: "Let me check something.".to_string(),
+                tool_calls: vec![ToolCall {
+                    name: "mock_tool".to_string(),
+                    arguments: serde_json::json!({"action": "check"}),
+                    id: Some("call-1".to_string()),
+                }],
+                is_finished: false,
+            },
+            GenerateResponse {
+                text: "Now let me write the result.".to_string(),
+                tool_calls: vec![ToolCall {
+                    name: "mock_tool".to_string(),
+                    arguments: serde_json::json!({"action": "write"}),
+                    id: Some("call-2".to_string()),
+                }],
+                is_finished: false,
+            },
+            GenerateResponse {
+                text: "Task completed successfully. All operations passed.".to_string(),
+                tool_calls: vec![],
+                is_finished: true,
+            },
+        ];
+
+        let mock = MockProvider::new(responses);
+        let provider: Arc<tokio::sync::Mutex<dyn TextGenerator>> =
+            Arc::new(tokio::sync::Mutex::new(mock));
+
+        let mut tool_registry = ToolRegistry::new();
+        tool_registry.register("mock_tool", MockTool);
+
+        let state = ServerState {
+            loop_engine: Arc::new(tokio::sync::Mutex::new(LoopEngine::new())),
+            provider,
+            tool_registry: Arc::new(tool_registry),
+            session_manager: make_session_manager(),
+        };
+
+        let yaml = r#"
+name: e2e_mock_test
+description: E2E test with MockProvider
+goal: Complete the task successfully
+tools:
+  - mock_tool
+termination:
+  - type: MaxIterations
+    config:
+      max: 1
+"#;
+        let loop_def = LoopDefinition::from_yaml(yaml).unwrap();
+
+        let state_check = state.clone();
+        let result = AcpServer::run_agent_loop_with_definition(
+            state,
+            "e2e-test-session",
+            loop_def,
+        )
+        .await;
+
+        assert!(
+            result.is_ok(),
+            "E2E agent loop should complete: {:?}",
+            result.err()
+        );
+        let text = result.unwrap();
+        assert!(
+            text.contains("Task completed successfully"),
+            "Final response should contain expected text, got: {}",
+            text
+        );
+
+        let engine = state_check.loop_engine.lock().await;
+        assert!(
+            engine.get_loop(&DriftSessionId("e2e-test-session".to_string())).is_none(),
+            "Loop should be removed after termination"
+        );
     }
 }
