@@ -4,8 +4,10 @@ use rmcp::service::{ClientInitializeError, RoleClient, RunningService, ServiceEr
 use rmcp::transport::child_process::TokioChildProcess;
 use rmcp::ErrorData as RmcpError;
 use serde_json::Value;
+use std::collections::HashMap;
 use std::fmt;
 use thiserror::Error;
+use tokio::sync::Mutex;
 
 #[derive(Error, Debug)]
 pub enum McpError {
@@ -61,16 +63,18 @@ impl fmt::Debug for DriftClientHandler {
 impl ClientHandler for DriftClientHandler {}
 
 pub struct McpClientManager {
-    servers: Vec<(String, RunningService<RoleClient, DriftClientHandler>)>,
+    servers: Mutex<Vec<(String, RunningService<RoleClient, DriftClientHandler>)>>,
 }
 
 impl McpClientManager {
     pub fn new() -> Self {
-        Self { servers: Vec::new() }
+        Self {
+            servers: Mutex::new(Vec::new()),
+        }
     }
 
     pub async fn add_server(
-        &mut self,
+        &self,
         name: String,
         command: String,
         args: Vec<String>,
@@ -81,14 +85,16 @@ impl McpClientManager {
         let handler = DriftClientHandler;
         let running_service = handler.serve(child).await?;
 
-        self.servers.push((name, running_service));
+        let mut servers = self.servers.lock().await;
+        servers.push((name, running_service));
         Ok(())
     }
 
     pub async fn list_tools(&self) -> Result<Vec<String>, McpError> {
         let mut all_tools = Vec::new();
 
-        for (_, running_service) in &self.servers {
+        let servers = self.servers.lock().await;
+        for (_, running_service) in servers.iter() {
             let tools = running_service.list_all_tools().await?;
             for tool in tools {
                 all_tools.push(tool.name.to_string());
@@ -118,18 +124,25 @@ impl McpClientManager {
             None
         };
 
-        for (_, running_service) in &self.servers {
+        let servers = self.servers.lock().await;
+        let mut tool_to_server: HashMap<String, usize> = HashMap::new();
+
+        for (server_idx, (_, running_service)) in servers.iter().enumerate() {
             let tools = running_service.list_all_tools().await?;
-
-            if tools.iter().any(|t| t.name == tool_name) {
-                let mut params = CallToolRequestParams::new(tool_name.to_string());
-                if let Some(args) = args_map {
-                    params = params.with_arguments(args);
-                }
-
-                let result = running_service.call_tool(params).await?;
-                return Ok(serde_json::to_value(result)?);
+            for tool in tools {
+                tool_to_server.insert(tool.name.to_string(), server_idx);
             }
+        }
+
+        if let Some(&server_idx) = tool_to_server.get(tool_name) {
+            let (_, running_service) = &servers[server_idx];
+            let mut params = CallToolRequestParams::new(tool_name.to_string());
+            if let Some(args) = args_map {
+                params = params.with_arguments(args);
+            }
+
+            let result = running_service.call_tool(params).await?;
+            return Ok(serde_json::to_value(result)?);
         }
 
         Err(McpError::ToolNotFound(tool_name.to_string()))
@@ -146,15 +159,15 @@ impl Default for McpClientManager {
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_mcp_client_manager_new() {
+    #[tokio::test]
+    async fn test_mcp_client_manager_new() {
         let manager = McpClientManager::new();
-        assert!(manager.servers.is_empty());
+        assert!(manager.servers.lock().await.is_empty());
     }
 
     #[tokio::test]
     async fn test_mcp_client_manager_add_server_failure() {
-        let mut manager = McpClientManager::new();
+        let manager = McpClientManager::new();
         let result = manager
             .add_server(
                 "test-server".to_string(),
@@ -182,9 +195,28 @@ mod tests {
         assert!(tools.is_empty());
     }
 
-    #[test]
-    fn test_mcp_client_manager_default() {
+    #[tokio::test]
+    async fn test_mcp_client_manager_default() {
         let manager = McpClientManager::default();
-        assert!(manager.servers.is_empty());
+        assert!(manager.servers.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_mcp_client_manager_arc_compatible() {
+        use std::sync::Arc;
+        let manager = Arc::new(McpClientManager::new());
+        let manager_clone = Arc::clone(&manager);
+
+        let result = manager_clone
+            .add_server(
+                "test-server".to_string(),
+                "nonexistent-command-xyz".to_string(),
+                vec![],
+            )
+            .await;
+        assert!(result.is_err());
+
+        let tools = manager.list_tools().await.unwrap();
+        assert!(tools.is_empty());
     }
 }
