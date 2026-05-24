@@ -4,8 +4,8 @@ use rmcp::service::{ClientInitializeError, RoleClient, RunningService, ServiceEr
 use rmcp::transport::child_process::TokioChildProcess;
 use rmcp::ErrorData as RmcpError;
 use serde_json::Value;
-use std::collections::HashMap;
 use std::fmt;
+use std::sync::Arc;
 use thiserror::Error;
 use tokio::sync::Mutex;
 
@@ -63,7 +63,7 @@ impl fmt::Debug for DriftClientHandler {
 impl ClientHandler for DriftClientHandler {}
 
 pub struct McpClientManager {
-    servers: Mutex<Vec<(String, RunningService<RoleClient, DriftClientHandler>)>>,
+    servers: Mutex<Vec<(String, Arc<RunningService<RoleClient, DriftClientHandler>>)>>,
 }
 
 impl McpClientManager {
@@ -86,7 +86,7 @@ impl McpClientManager {
         let running_service = handler.serve(child).await?;
 
         let mut servers = self.servers.lock().await;
-        servers.push((name, running_service));
+        servers.push((name, Arc::new(running_service)));
         Ok(())
     }
 
@@ -94,10 +94,28 @@ impl McpClientManager {
         let mut all_tools = Vec::new();
 
         let servers = self.servers.lock().await;
-        for (_, running_service) in servers.iter() {
-            let tools = running_service.list_all_tools().await?;
-            for tool in tools {
-                all_tools.push(tool.name.to_string());
+        let servers_clone: Vec<(String, Arc<RunningService<RoleClient, DriftClientHandler>>)> =
+            servers
+                .iter()
+                .map(|(name, service)| (name.clone(), Arc::clone(service)))
+                .collect();
+        drop(servers);
+
+        for (server_name, running_service) in servers_clone {
+            match running_service.list_all_tools().await {
+                Ok(tools) => {
+                    for tool in tools {
+                        all_tools.push(format!("{}::{}", server_name, tool.name));
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "Failed to list tools for server '{}': {}",
+                        server_name,
+                        e
+                    );
+                    continue;
+                }
             }
         }
 
@@ -109,6 +127,24 @@ impl McpClientManager {
         tool_name: &str,
         arguments: Value,
     ) -> Result<Value, McpError> {
+        let (server_name, actual_tool_name) = tool_name
+            .split_once("::")
+            .ok_or_else(|| {
+                McpError::ToolNotFound(format!(
+                    "Invalid tool name format: '{}'. Expected 'server_name::tool_name'",
+                    tool_name
+                ))
+            })?;
+
+        let running_service = {
+            let servers = self.servers.lock().await;
+            servers
+                .iter()
+                .find(|(name, _)| name == server_name)
+                .map(|(_, service)| Arc::clone(service))
+                .ok_or_else(|| McpError::ServerNotFound(server_name.to_string()))?
+        };
+
         let args_map = if arguments.is_object() {
             match arguments {
                 Value::Object(map) => {
@@ -124,28 +160,13 @@ impl McpClientManager {
             None
         };
 
-        let servers = self.servers.lock().await;
-        let mut tool_to_server: HashMap<String, usize> = HashMap::new();
-
-        for (server_idx, (_, running_service)) in servers.iter().enumerate() {
-            let tools = running_service.list_all_tools().await?;
-            for tool in tools {
-                tool_to_server.insert(tool.name.to_string(), server_idx);
-            }
+        let mut params = CallToolRequestParams::new(actual_tool_name.to_string());
+        if let Some(args) = args_map {
+            params = params.with_arguments(args);
         }
 
-        if let Some(&server_idx) = tool_to_server.get(tool_name) {
-            let (_, running_service) = &servers[server_idx];
-            let mut params = CallToolRequestParams::new(tool_name.to_string());
-            if let Some(args) = args_map {
-                params = params.with_arguments(args);
-            }
-
-            let result = running_service.call_tool(params).await?;
-            return Ok(serde_json::to_value(result)?);
-        }
-
-        Err(McpError::ToolNotFound(tool_name.to_string()))
+        let result = running_service.call_tool(params).await?;
+        Ok(serde_json::to_value(result)?)
     }
 }
 
@@ -218,5 +239,50 @@ mod tests {
 
         let tools = manager.list_tools().await.unwrap();
         assert!(tools.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_mcp_namespaced_tool_list() {
+        let manager = McpClientManager::new();
+
+        let tools = manager.list_tools().await.unwrap();
+        assert!(tools.is_empty());
+
+        let result = manager
+            .execute_tool("invalid-tool-name", serde_json::json!({}))
+            .await;
+        assert!(result.is_err());
+        assert!(matches!(result.unwrap_err(), McpError::ToolNotFound(_)));
+
+        let result = manager
+            .execute_tool("server::tool", serde_json::json!({}))
+            .await;
+        assert!(result.is_err());
+        assert!(matches!(result.unwrap_err(), McpError::ServerNotFound(_)));
+    }
+
+    #[tokio::test]
+    async fn test_mcp_server_failure_isolated() {
+        use std::sync::Arc;
+
+        let manager = Arc::new(McpClientManager::new());
+        let manager_clone = Arc::clone(&manager);
+
+        let tools = manager.list_tools().await.unwrap();
+        assert!(tools.is_empty());
+
+        let _ = manager_clone
+            .add_server(
+                "failing-server".to_string(),
+                "nonexistent-command-xyz".to_string(),
+                vec![],
+            )
+            .await;
+
+        let tools = manager.list_tools().await.unwrap();
+        assert!(tools.is_empty());
+
+        let tools2 = manager.list_tools().await.unwrap();
+        assert!(tools2.is_empty());
     }
 }
