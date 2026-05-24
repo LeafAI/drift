@@ -9,7 +9,12 @@ use acp_server::AcpServer;
 use clap::{Parser, Subcommand};
 use drift_core::{LoopLoader, SessionManager};
 use drift_provider::DriftProviderConfig;
-use drift_tools::{FileReadTool, FileWriteTool, ShellExecTool, ToolRegistry, WebFetchTool};
+use drift_tools::{
+    DirectoryCreateTool, DirectoryListTool, FileAppendTool, FileCopyTool, FileDeleteTool,
+    FileEditTool, FileExistsTool, FileGlobTool, FileGrepTool, FileInfoTool, FileMoveTool,
+    FileReadTool, FileSearchTool, FileWriteTool, ShellExecTool, ToolRegistry, WebDownloadTool,
+    WebFetchTool,
+};
 use std::error::Error;
 use tracing_subscriber;
 
@@ -120,6 +125,28 @@ fn derive_project_name() -> String {
         .unwrap_or_else(|_| "unknown-project".to_string())
 }
 
+fn build_tool_registry() -> ToolRegistry {
+    let mut tool_registry = ToolRegistry::new();
+    tool_registry.register("directory/create", DirectoryCreateTool);
+    tool_registry.register("directory/list", DirectoryListTool);
+    tool_registry.register("file/append", FileAppendTool);
+    tool_registry.register("file/copy", FileCopyTool);
+    tool_registry.register("file/delete", FileDeleteTool);
+    tool_registry.register("file/edit", FileEditTool);
+    tool_registry.register("file/exists", FileExistsTool);
+    tool_registry.register("file/glob", FileGlobTool);
+    tool_registry.register("file/grep", FileGrepTool);
+    tool_registry.register("file/info", FileInfoTool);
+    tool_registry.register("file/move", FileMoveTool);
+    tool_registry.register("file/read", FileReadTool);
+    tool_registry.register("file/search", FileSearchTool);
+    tool_registry.register("file/write", FileWriteTool);
+    tool_registry.register("shell/exec", ShellExecTool);
+    tool_registry.register("web/download", WebDownloadTool);
+    tool_registry.register("web/fetch", WebFetchTool);
+    tool_registry
+}
+
 async fn run_serve(args: ServeArgs) -> Result<(), Box<dyn Error>> {
     tracing::info!("Starting Drift ACP server...");
     tracing::info!("Provider: {}, Model: {}", args.provider, args.model);
@@ -134,11 +161,7 @@ async fn run_serve(args: ServeArgs) -> Result<(), Box<dyn Error>> {
         config = config.with_base_url(base_url);
     }
 
-    let mut tool_registry = ToolRegistry::new();
-    tool_registry.register("file/read", FileReadTool);
-    tool_registry.register("file/write", FileWriteTool);
-    tool_registry.register("shell/exec", ShellExecTool);
-    tool_registry.register("web/fetch", WebFetchTool);
+    let tool_registry = build_tool_registry();
 
     let project_name = derive_project_name();
     let session_manager = SessionManager::with_persistence(
@@ -213,11 +236,7 @@ async fn run_loops(args: LoopsArgs) -> Result<(), Box<dyn Error>> {
             config = config.with_api_key(api_key);
         }
 
-        let mut tool_registry = ToolRegistry::new();
-        tool_registry.register("file/read", FileReadTool);
-        tool_registry.register("file/write", FileWriteTool);
-        tool_registry.register("shell/exec", ShellExecTool);
-        tool_registry.register("web/fetch", WebFetchTool);
+        let tool_registry = build_tool_registry();
         let project_name = derive_project_name();
         let session_manager = SessionManager::with_persistence(
             dirs::home_dir().ok_or("HOME directory not found")?.join(".drift"),
@@ -266,5 +285,61 @@ mod tests {
     fn test_cli_default_log_level() {
         let cli = super::Cli::parse_from(["drift"]);
         assert_eq!(cli.log_level, "info");
+    }
+
+    #[test]
+    fn test_build_tool_registry_has_all_tools() {
+        let registry = super::build_tool_registry();
+        let tools = registry.list();
+
+        let expected_tools = vec![
+            "directory/create",
+            "directory/list",
+            "file/append",
+            "file/copy",
+            "file/delete",
+            "file/edit",
+            "file/exists",
+            "file/glob",
+            "file/grep",
+            "file/info",
+            "file/move",
+            "file/read",
+            "file/search",
+            "file/write",
+            "shell/exec",
+            "web/download",
+            "web/fetch",
+        ];
+
+        assert_eq!(
+            tools.len(),
+            expected_tools.len(),
+            "Expected {} tools, found {}",
+            expected_tools.len(),
+            tools.len()
+        );
+
+        for tool_name in expected_tools {
+            assert!(
+                tools.contains(&tool_name.to_string()),
+                "Missing tool: {}",
+                tool_name
+            );
+        }
+    }
+
+    #[test]
+    fn test_build_tool_registry_no_duplicates() {
+        let registry = super::build_tool_registry();
+        let tools = registry.list();
+        let mut sorted_tools = tools.clone();
+        sorted_tools.sort();
+        sorted_tools.dedup();
+        assert_eq!(
+            tools.len(),
+            sorted_tools.len(),
+            "Found duplicate tool registrations"
+        );
     }
 }

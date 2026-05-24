@@ -1,0 +1,28 @@
+name: example
+description: "Comprehensive demonstration of the Drift AI agent framework capabilities. Includes full file system operations (read, write, edit, search, grep, glob, copy, move, delete, append, exists, info), directory management (list, create), shell command execution, and web tools (fetch, download). This loop showcases the complete toolkit available for building intelligent agents."
+goal: "Perform an end-to-end exploration of the project structure: list directory contents, identify Rust source files using glob patterns, search for key function definitions with grep, read and analyze a core module, create a temporary analysis directory, write a summary report of findings, and verify all operations completed successfully."
+tools:
+  - directory/list
+  - directory/create
+  - file/read
+  - file/write
+  - file/edit
+  - file/search
+  - file/grep
+  - file/glob
+  - file/info
+  - file/copy
+  - file/move
+  - file/delete
+  - file/append
+  - file/exists
+  - shell/exec
+  - web/fetch
+  - web/download
+termination:
+  - type: MaxIterations
+    config:
+      max: 10
+  - type: GoalCheck
+    config:
+      prompt: "summary report"

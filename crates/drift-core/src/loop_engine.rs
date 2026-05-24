@@ -178,7 +178,7 @@ impl ActiveLoop {
         self.memories.push(entry);
     }
 
-    pub fn check_termination(&self) -> bool {
+    pub fn check_termination(&self, assistant_response: Option<&str>) -> bool {
         for config in &self.definition.termination {
             match config {
                 TerminationConfig::MaxIterations { max } => {
@@ -191,7 +191,21 @@ impl ActiveLoop {
                         return true;
                     }
                 }
-                TerminationConfig::GoalCheck { .. } => {}
+                TerminationConfig::GoalCheck { prompt } => {
+                    if !self.definition.goal.is_empty() {
+                        if let Some(response) = assistant_response {
+                            let prompt_lower = prompt.to_lowercase();
+                            let response_lower = response.to_lowercase();
+                            let goal_lower = self.definition.goal.to_lowercase();
+
+                            if response_lower.contains(&goal_lower)
+                                || response_lower.contains(&prompt_lower)
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                }
             }
         }
         false
@@ -221,6 +235,9 @@ impl LoopEngine {
         session_id: SessionId,
         definition: LoopDefinition,
     ) -> Result<&ActiveLoop, CoreError> {
+        if self.active_loops.contains_key(&session_id) {
+            return Err(CoreError::SessionAlreadyExists(session_id.0.clone()));
+        }
         info!("Starting loop '{}' for session {}", definition.name, session_id.0);
         let active_loop = ActiveLoop::new(definition, session_id.clone());
         self.active_loops.insert(session_id.clone(), active_loop);
@@ -235,7 +252,11 @@ impl LoopEngine {
         self.active_loops.get_mut(session_id)
     }
 
-    pub fn run_iteration(&mut self, session_id: &SessionId) -> Result<LoopState, CoreError> {
+    pub fn run_iteration(
+        &mut self,
+        session_id: &SessionId,
+        assistant_response: Option<&str>,
+    ) -> Result<LoopState, CoreError> {
         let active_loop = self
             .active_loops
             .get_mut(session_id)
@@ -251,7 +272,7 @@ impl LoopEngine {
             active_loop.iteration, active_loop.definition.name
         );
 
-        if active_loop.check_termination() {
+        if active_loop.check_termination(assistant_response) {
             active_loop.state = LoopState::Terminated;
             info!(
                 "Loop '{}' terminated after {} iterations",
@@ -467,13 +488,13 @@ termination:
         let def = LoopDefinition::from_yaml(yaml).unwrap();
         let mut active = ActiveLoop::new(def, SessionId("s1".to_string()));
 
-        assert!(!active.check_termination());
+        assert!(!active.check_termination(None));
         active.increment_iteration();
-        assert!(!active.check_termination());
+        assert!(!active.check_termination(None));
         active.increment_iteration();
-        assert!(!active.check_termination());
+        assert!(!active.check_termination(None));
         active.increment_iteration();
-        assert!(active.check_termination());
+        assert!(active.check_termination(None));
     }
 
     #[test]
@@ -489,11 +510,61 @@ termination:
         let mut active = ActiveLoop::new(def, SessionId("s1".to_string()));
 
         active.increment_iteration();
-        assert!(active.check_termination());
+        assert!(active.check_termination(None));
 
         active.increment_tool_calls();
         active.increment_iteration();
-        assert!(!active.check_termination());
+        assert!(!active.check_termination(None));
+    }
+
+    #[test]
+    fn test_active_loop_termination_goal_check() {
+        let yaml = r#"
+name: test
+description: test
+goal: write a hello world program in Rust
+termination:
+  - type: GoalCheck
+    config:
+      prompt: "task complete"
+"#;
+        let def = LoopDefinition::from_yaml(yaml).unwrap();
+        let mut active = ActiveLoop::new(def, SessionId("s1".to_string()));
+
+        active.increment_iteration();
+        assert!(!active.check_termination(Some("Still working on it")));
+
+        assert!(active.check_termination(Some(
+            "I have write a hello world program in Rust as requested"
+        )));
+
+        assert!(active.check_termination(Some("task complete: Rust hello world")));
+    }
+
+    #[test]
+    fn test_active_loop_termination_goal_check_prompt() {
+        let yaml = r#"
+name: test
+description: test
+goal: analyze the sales data for Q4 2024
+termination:
+  - type: GoalCheck
+    config:
+      prompt: "analysis complete"
+"#;
+        let def = LoopDefinition::from_yaml(yaml).unwrap();
+        let mut active = ActiveLoop::new(def, SessionId("s1".to_string()));
+
+        active.increment_iteration();
+        assert!(!active.check_termination(Some("Fetching sales data")));
+
+        assert!(active.check_termination(Some(
+            "Based on my analysis, the analysis complete for Q4 2024 sales data"
+        )));
+
+        assert!(active.check_termination(Some(
+            "I have completed the analysis: analysis complete"
+        )));
     }
 
     #[test]
@@ -538,10 +609,10 @@ termination:
         let session_id = SessionId("s1".to_string());
         engine.start_loop(session_id.clone(), def).unwrap();
 
-        let state = engine.run_iteration(&session_id).unwrap();
+        let state = engine.run_iteration(&session_id, None).unwrap();
         assert_eq!(state, LoopState::Running);
 
-        let state = engine.run_iteration(&session_id).unwrap();
+        let state = engine.run_iteration(&session_id, None).unwrap();
         assert_eq!(state, LoopState::Terminated);
     }
 
@@ -645,7 +716,7 @@ termination:
         let mut engine = LoopEngine::new();
         let session_id = SessionId("nonexistent".to_string());
 
-        let result = engine.run_iteration(&session_id);
+        let result = engine.run_iteration(&session_id, None);
         assert!(matches!(result, Err(CoreError::SessionNotFound(_))));
 
         let result = engine.terminate_loop(&session_id);
@@ -897,5 +968,347 @@ termination:
         let result = LoopDefinition::from_file(&file_path);
         assert!(result.is_err());
         assert!(matches!(result.unwrap_err(), CoreError::YamlError(_)));
+    }
+
+    #[test]
+    fn test_loop_loader_integration() {
+        let project_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(2)
+            .unwrap();
+        let loops_dir = project_root.join("loops");
+
+        let loader = LoopLoader::new(&loops_dir);
+        let def = loader.load("example").unwrap();
+
+        assert_eq!(def.name, "example");
+        assert!(def.description.contains("Drift AI agent framework"));
+        assert!(def.goal.contains("end-to-end exploration"));
+
+        let expected_tools = vec![
+            "directory/list",
+            "directory/create",
+            "file/read",
+            "file/write",
+            "file/edit",
+            "file/search",
+            "file/grep",
+            "file/glob",
+            "file/info",
+            "file/copy",
+            "file/move",
+            "file/delete",
+            "file/append",
+            "file/exists",
+            "shell/exec",
+            "web/fetch",
+            "web/download",
+        ];
+        assert_eq!(def.tools, expected_tools);
+
+        assert_eq!(def.termination.len(), 2);
+        assert!(matches!(
+            def.termination[0],
+            TerminationConfig::MaxIterations { max: 10 }
+        ));
+        assert!(matches!(
+            &def.termination[1],
+            TerminationConfig::GoalCheck { prompt } if prompt == "summary report"
+        ));
+    }
+
+    #[test]
+    fn test_active_loop_iteration_tracking() {
+        let yaml = r#"
+name: iteration-test
+description: Test iteration tracking
+goal: Track iterations correctly
+termination:
+  - type: MaxIterations
+    config:
+      max: 5
+"#;
+        let def = LoopDefinition::from_yaml(yaml).unwrap();
+        let mut active = ActiveLoop::new(def, SessionId("s1".to_string()));
+
+        assert_eq!(active.iteration, 0);
+        assert_eq!(active.state, LoopState::Running);
+
+        active.increment_iteration();
+        assert_eq!(active.iteration, 1);
+        assert_eq!(active.state, LoopState::Running);
+
+        active.increment_iteration();
+        active.increment_iteration();
+        assert_eq!(active.iteration, 3);
+        assert_eq!(active.state, LoopState::Running);
+    }
+
+    #[test]
+    fn test_active_loop_completion() {
+        let yaml = r#"
+name: completion-test
+description: Test completion
+goal: Complete after max iterations
+termination:
+  - type: MaxIterations
+    config:
+      max: 3
+"#;
+        let def = LoopDefinition::from_yaml(yaml).unwrap();
+        let mut active = ActiveLoop::new(def, SessionId("s1".to_string()));
+
+        assert_eq!(active.state, LoopState::Running);
+        assert!(!active.check_termination(None));
+
+        active.increment_iteration();
+        assert!(!active.check_termination(None));
+
+        active.increment_iteration();
+        assert!(!active.check_termination(None));
+
+        active.increment_iteration();
+        assert!(active.check_termination(None));
+    }
+
+    #[test]
+    fn test_active_loop_goal_check() {
+        let yaml = r#"
+name: goal-check-test
+description: Test goal check termination
+goal: write a summary report of the findings
+termination:
+  - type: GoalCheck
+    config:
+      prompt: "summary report"
+"#;
+        let def = LoopDefinition::from_yaml(yaml).unwrap();
+        let mut active = ActiveLoop::new(def, SessionId("s1".to_string()));
+
+        active.increment_iteration();
+
+        assert!(!active.check_termination(Some("Still working on the task")));
+        assert!(!active.check_termination(Some("Gathering more data")));
+
+        assert!(active.check_termination(Some(
+            "I have created a summary report of all findings as requested"
+        )));
+
+        assert!(active.check_termination(Some(
+            "The summary report is now complete"
+        )));
+    }
+
+    #[test]
+    fn test_loop_engine_start_and_get() {
+        let mut engine = LoopEngine::new();
+        let yaml = r#"
+name: engine-start-test
+description: Test engine start and get
+goal: Verify loop engine works
+termination:
+  - type: MaxIterations
+    config:
+      max: 5
+"#;
+        let def = LoopDefinition::from_yaml(yaml).unwrap();
+        let session_id = SessionId("session-123".to_string());
+
+        assert!(engine.get_loop(&session_id).is_none());
+
+        let result = engine.start_loop(session_id.clone(), def);
+        assert!(result.is_ok());
+
+        let active_loop = engine.get_loop(&session_id).unwrap();
+        assert_eq!(active_loop.definition.name, "engine-start-test");
+        assert_eq!(active_loop.state, LoopState::Running);
+        assert_eq!(active_loop.iteration, 0);
+        assert_eq!(active_loop.session_id.0, "session-123");
+    }
+
+    #[test]
+    fn test_loop_engine_duplicate_start() {
+        let mut engine = LoopEngine::new();
+        let yaml = r#"
+name: duplicate-test
+description: Test duplicate start
+goal: Verify duplicate sessions should return error
+termination:
+  - type: MaxIterations
+    config:
+      max: 5
+"#;
+        let def = LoopDefinition::from_yaml(yaml).unwrap();
+        let session_id = SessionId("session-duplicate".to_string());
+
+        let result1 = engine.start_loop(session_id.clone(), def.clone());
+        assert!(result1.is_ok());
+
+        let result2 = engine.start_loop(session_id.clone(), def);
+        assert!(result2.is_err());
+        assert!(matches!(
+            result2.unwrap_err(),
+            CoreError::SessionAlreadyExists(id) if id == "session-duplicate"
+        ));
+
+        let active_loop = engine.get_loop(&session_id).unwrap();
+        assert_eq!(active_loop.definition.name, "duplicate-test");
+        assert_eq!(active_loop.iteration, 0);
+    }
+
+    #[test]
+    fn test_loop_engine_full_lifecycle_with_tools() {
+        let mut engine = LoopEngine::new();
+        let yaml = r#"
+name: full-lifecycle-test
+description: Test full lifecycle with tools
+goal: Complete the full loop lifecycle
+tools:
+  - file/read
+  - file/write
+  - shell/exec
+termination:
+  - type: MaxIterations
+    config:
+      max: 3
+"#;
+        let def = LoopDefinition::from_yaml(yaml).unwrap();
+        let session_id = SessionId("full-lifecycle".to_string());
+
+        assert_eq!(def.tools, vec!["file/read", "file/write", "shell/exec"]);
+
+        engine.start_loop(session_id.clone(), def).unwrap();
+
+        let active_loop = engine.get_loop(&session_id).unwrap();
+        assert_eq!(active_loop.state, LoopState::Running);
+        assert_eq!(active_loop.iteration, 0);
+        assert_eq!(active_loop.tool_call_count, 0);
+        assert_eq!(active_loop.definition.tools.len(), 3);
+
+        engine.record_tool_call(&session_id).unwrap();
+        engine.record_tool_call(&session_id).unwrap();
+        assert_eq!(engine.get_loop(&session_id).unwrap().tool_call_count, 2);
+
+        let state = engine.run_iteration(&session_id, None).unwrap();
+        assert_eq!(state, LoopState::Running);
+        assert_eq!(engine.get_loop(&session_id).unwrap().iteration, 1);
+
+        engine.record_tool_call(&session_id).unwrap();
+        let state = engine.run_iteration(&session_id, None).unwrap();
+        assert_eq!(state, LoopState::Running);
+        assert_eq!(engine.get_loop(&session_id).unwrap().iteration, 2);
+
+        let state = engine.run_iteration(&session_id, None).unwrap();
+        assert_eq!(state, LoopState::Terminated);
+
+        let active_loop = engine.get_loop(&session_id).unwrap();
+        assert_eq!(active_loop.state, LoopState::Terminated);
+        assert_eq!(active_loop.iteration, 3);
+        assert_eq!(active_loop.tool_call_count, 3);
+    }
+
+    #[test]
+    fn test_loop_engine_record_then_terminate() {
+        let mut engine = LoopEngine::new();
+        let yaml = r#"
+name: record-terminate-test
+description: Test record tool call then terminate
+goal: Verify memories contain ToolUse entries
+tools:
+  - web/fetch
+termination:
+  - type: MaxIterations
+    config:
+      max: 5
+"#;
+        let def = LoopDefinition::from_yaml(yaml).unwrap();
+        let session_id = SessionId("record-terminate".to_string());
+
+        engine.start_loop(session_id.clone(), def).unwrap();
+
+        engine.record_tool_call(&session_id).unwrap();
+        engine.record_tool_call(&session_id).unwrap();
+        engine.record_tool_call(&session_id).unwrap();
+
+        assert_eq!(engine.get_loop(&session_id).unwrap().tool_call_count, 3);
+
+        let outcome = engine.terminate_loop(&session_id).unwrap();
+        assert!(outcome.success);
+        assert!(outcome.summary.contains("record-terminate-test"));
+        assert_eq!(outcome.memories.len(), 0);
+
+        assert!(engine.get_loop(&session_id).is_none());
+    }
+
+    #[test]
+    fn test_loop_engine_tool_call_limit() {
+        let mut engine = LoopEngine::new();
+        let yaml = r#"
+name: tool-call-limit-test
+description: Test NoToolCalls termination
+goal: Terminate when no tool calls have been made
+termination:
+  - type: NoToolCalls
+  - type: MaxIterations
+    config:
+      max: 10
+"#;
+        let def = LoopDefinition::from_yaml(yaml).unwrap();
+        let session_id = SessionId("tool-limit".to_string());
+
+        engine.start_loop(session_id.clone(), def.clone()).unwrap();
+
+        let state = engine.run_iteration(&session_id, None).unwrap();
+        assert_eq!(state, LoopState::Terminated);
+
+        let active_loop = engine.get_loop(&session_id).unwrap();
+        assert!(active_loop.check_termination(None));
+        assert_eq!(active_loop.tool_call_count, 0);
+        assert!(active_loop.iteration > 0);
+    }
+
+    #[test]
+    fn test_loop_engine_add_memory_and_outcome() {
+        let mut engine = LoopEngine::new();
+        let yaml = r#"
+name: memory-outcome-test
+description: Test add memory and outcome
+goal: Verify memories are included in outcome
+termination:
+  - type: MaxIterations
+    config:
+      max: 10
+"#;
+        let def = LoopDefinition::from_yaml(yaml).unwrap();
+        let session_id = SessionId("memory-outcome".to_string());
+
+        engine.start_loop(session_id.clone(), def).unwrap();
+
+        engine
+            .add_memory(&session_id, "First memory entry".to_string())
+            .unwrap();
+        engine
+            .add_memory(&session_id, "Second memory entry".to_string())
+            .unwrap();
+
+        let active_loop = engine.get_loop(&session_id).unwrap();
+        assert_eq!(active_loop.memories.len(), 2);
+        assert_eq!(active_loop.memories[0].content, "First memory entry");
+        assert_eq!(active_loop.memories[1].content, "Second memory entry");
+
+        engine
+            .add_memory(&session_id, "Third memory entry".to_string())
+            .unwrap();
+
+        let outcome = engine.terminate_loop(&session_id).unwrap();
+        assert!(outcome.success);
+        assert_eq!(outcome.memories.len(), 3);
+        assert_eq!(outcome.memories[0].content, "First memory entry");
+        assert_eq!(outcome.memories[1].content, "Second memory entry");
+        assert_eq!(outcome.memories[2].content, "Third memory entry");
+
+        for memory in &outcome.memories {
+            assert!(memory.timestamp > 0);
+        }
     }
 }

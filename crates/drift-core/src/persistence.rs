@@ -221,9 +221,17 @@ mod tests {
     #[test]
     fn test_session_store_creates_directory_structure() {
         let dir = tempdir().unwrap();
-        let store = make_store(dir.path());
+        let store = SessionStore::new(dir.path(), "test-project", "session-1").unwrap();
+        store.init_metadata(&make_metadata()).unwrap();
+        store
+            .append_event(&TrajectoryEvent::User {
+                timestamp: "2026-05-23T10:00:00Z".to_string(),
+                content: "test".to_string(),
+            })
+            .unwrap();
         assert!(store.session_dir().exists());
-        assert!(store.session_dir().join("trajectory.jsonl").parent().is_some());
+        assert!(store.session_dir().join("metadata.json").is_file());
+        assert!(store.session_dir().join("trajectory.jsonl").is_file());
     }
 
     #[test]
@@ -395,5 +403,120 @@ mod tests {
             TrajectoryEvent::User { content, .. } => assert_eq!(content, "Hello\nWorld"),
             _ => panic!("Expected User event"),
         }
+    }
+
+    #[test]
+    fn test_session_store_create() {
+        let dir = tempdir().unwrap();
+        let store = SessionStore::new(dir.path(), "test-project", "session-create").unwrap();
+        store.init_metadata(&make_metadata()).unwrap();
+        store
+            .append_event(&TrajectoryEvent::User {
+                timestamp: "2026-05-23T10:00:00Z".to_string(),
+                content: "test".to_string(),
+            })
+            .unwrap();
+
+        assert!(store.session_dir().exists());
+        assert!(store.session_dir().join("metadata.json").exists());
+        assert!(store.session_dir().join("metadata.json").is_file());
+        assert!(store.session_dir().join("trajectory.jsonl").exists());
+        assert!(store.session_dir().join("trajectory.jsonl").is_file());
+    }
+
+    #[test]
+    fn test_metadata_round_trip() {
+        let dir = tempdir().unwrap();
+        let store = SessionStore::new(dir.path(), "test-project", "session-roundtrip").unwrap();
+
+        let metadata = SessionMetadata {
+            id: "session-roundtrip".to_string(),
+            name: "Round Trip Test".to_string(),
+            created_at: "2026-05-24T12:00:00Z".to_string(),
+            model: Some("claude-3-opus".to_string()),
+            status: SessionStatus::Active,
+            project_name: "test-project".to_string(),
+        };
+
+        store.write_metadata(&metadata).unwrap();
+        let loaded = store.load_metadata().unwrap();
+
+        assert_eq!(loaded.id, metadata.id);
+        assert_eq!(loaded.name, metadata.name);
+        assert_eq!(loaded.created_at, metadata.created_at);
+        assert_eq!(loaded.model, metadata.model);
+        assert_eq!(loaded.status, metadata.status);
+        assert_eq!(loaded.project_name, metadata.project_name);
+    }
+
+    #[test]
+    fn test_trajectory_append_and_read() {
+        let dir = tempdir().unwrap();
+        let store = SessionStore::new(dir.path(), "test-project", "session-trajectory").unwrap();
+
+        let event1 = TrajectoryEvent::User {
+            timestamp: "2026-05-24T10:00:00Z".to_string(),
+            content: "First message".to_string(),
+        };
+        let event2 = TrajectoryEvent::Assistant {
+            timestamp: "2026-05-24T10:00:01Z".to_string(),
+            content: "First response".to_string(),
+        };
+        let event3 = TrajectoryEvent::ToolUse {
+            timestamp: "2026-05-24T10:00:02Z".to_string(),
+            tool_name: "file/read".to_string(),
+            arguments: serde_json::json!({ "path": "/test.txt" }),
+            tool_call_id: Some("call-1".to_string()),
+        };
+
+        store.append_event(&event1).unwrap();
+        store.append_event(&event2).unwrap();
+        store.append_event(&event3).unwrap();
+
+        let events = store.load_trajectory().unwrap();
+        assert_eq!(events.len(), 3);
+
+        match &events[0] {
+            TrajectoryEvent::User { timestamp, content } => {
+                assert_eq!(timestamp, "2026-05-24T10:00:00Z");
+                assert_eq!(content, "First message");
+            }
+            _ => panic!("Expected User event"),
+        }
+        match &events[1] {
+            TrajectoryEvent::Assistant { timestamp, content } => {
+                assert_eq!(timestamp, "2026-05-24T10:00:01Z");
+                assert_eq!(content, "First response");
+            }
+            _ => panic!("Expected Assistant event"),
+        }
+        match &events[2] {
+            TrajectoryEvent::ToolUse {
+                timestamp,
+                tool_name,
+                tool_call_id,
+                ..
+            } => {
+                assert_eq!(timestamp, "2026-05-24T10:00:02Z");
+                assert_eq!(tool_name, "file/read");
+                assert_eq!(tool_call_id.as_deref(), Some("call-1"));
+            }
+            _ => panic!("Expected ToolUse event"),
+        }
+    }
+
+    #[test]
+    fn test_list_sessions() {
+        let dir = tempdir().unwrap();
+
+        SessionStore::new(dir.path(), "list-project", "session-1").unwrap();
+        SessionStore::new(dir.path(), "list-project", "session-2").unwrap();
+        SessionStore::new(dir.path(), "list-project", "session-3").unwrap();
+
+        let mut sessions = SessionStore::list_sessions(dir.path(), "list-project").unwrap();
+        sessions.sort();
+
+        assert_eq!(sessions.len(), 3);
+        assert_eq!(sessions, vec!["session-1", "session-2", "session-3"]);
     }
 }

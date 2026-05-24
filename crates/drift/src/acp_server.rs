@@ -17,7 +17,8 @@ use drift_core::{
     LoopDefinition, LoopEngine, SessionId as DriftSessionId, SessionManager, TrajectoryEvent,
 };
 use drift_provider::{
-    create_tool_list_from_registry, DriftProvider, DriftProviderConfig, ToolCall, ToolResult,
+    create_filtered_tool_list_from_registry, create_tool_list_from_registry, DriftProvider,
+    DriftProviderConfig, ToolCall, ToolResult,
 };
 use drift_tools::ToolRegistry;
 use std::sync::Arc;
@@ -501,7 +502,7 @@ impl AcpServer {
         Self::run_agent_loop_with_definition(state, session_id, loop_def).await
     }
 
-    /// Runs an agent loop using a pre-defined LoopDefinition.
+    /// Runs an agent loop using a pre-defined LoopDefinition with tool calling support.
     pub async fn run_agent_loop_with_definition(
         state: ServerState,
         session_id: &str,
@@ -520,7 +521,7 @@ impl AcpServer {
 
         let system_prompt = format!(
             "You are an AI assistant working to accomplish the following goal: {}\n\n\
-             Provide your best response to help achieve this goal.",
+             Provide your best response to help achieve this goal. Use tools when helpful.",
             loop_def.goal
         );
 
@@ -556,38 +557,140 @@ impl AcpServer {
             })
             .unwrap_or(10);
 
+        const MAX_TOOL_ITERATIONS: u32 = 10;
         let mut iteration = 0;
         let mut final_response = String::new();
 
         while iteration < max_iterations {
+            let mut tool_iteration = 0;
+            let mut current_response_text = String::new();
+
+            while tool_iteration < MAX_TOOL_ITERATIONS {
+                let messages = state
+                    .session_manager
+                    .get_messages(&session_id_struct)
+                    .await?;
+
+                let tool_filter = if loop_def.tools.is_empty() {
+                    None
+                } else {
+                    Some(loop_def.tools.as_slice())
+                };
+                let tool_list = create_filtered_tool_list_from_registry(
+                    &state.tool_registry,
+                    tool_filter,
+                );
+                let tools_option = if tool_list.tools.lock().unwrap().is_empty() {
+                    None
+                } else {
+                    Some(tool_list)
+                };
+
+                let response = {
+                    let mut provider = state.provider.lock().await;
+                    provider
+                        .generate_text_with_tools(messages, tools_option)
+                        .await?
+                };
+
+                current_response_text = response.text.clone();
+
+                if response.is_finished || response.tool_calls.is_empty() {
+                    state
+                        .session_manager
+                        .add_message(
+                            &session_id_struct,
+                            Message::Assistant(response.text.clone().into()),
+                        )
+                        .await?;
+
+                    let _ = state
+                        .session_manager
+                        .record_event(
+                            &session_id_struct,
+                            TrajectoryEvent::Assistant {
+                                timestamp: chrono::Utc::now().to_rfc3339(),
+                                content: response.text.clone(),
+                            },
+                        )
+                        .await;
+
+                    break;
+                }
+
+                for tc in &response.tool_calls {
+                    let _ = state
+                        .session_manager
+                        .record_event(
+                            &session_id_struct,
+                            TrajectoryEvent::ToolUse {
+                                timestamp: chrono::Utc::now().to_rfc3339(),
+                                tool_name: tc.name.clone(),
+                                arguments: tc.arguments.clone(),
+                                tool_call_id: tc.id.clone(),
+                            },
+                        )
+                        .await;
+
+                    let mut loop_engine = state.loop_engine.lock().await;
+                    let _ = loop_engine.record_tool_call(&session_id_struct);
+                }
+
+                let tool_results =
+                    Self::execute_tool_calls(&state.tool_registry, &response.tool_calls).await;
+
+                for result in &tool_results {
+                    let _ = state
+                        .session_manager
+                        .record_event(
+                            &session_id_struct,
+                            TrajectoryEvent::ToolResult {
+                                timestamp: chrono::Utc::now().to_rfc3339(),
+                                tool_name: result.name.clone(),
+                                content: result.content.clone(),
+                                is_error: result.is_error,
+                                tool_call_id: result.id.clone(),
+                            },
+                        )
+                        .await;
+                }
+
+                state
+                    .session_manager
+                    .add_message(
+                        &session_id_struct,
+                        Message::Assistant(response.text.clone().into()),
+                    )
+                    .await?;
+
+                for result in &tool_results {
+                    state
+                        .session_manager
+                        .add_message(&session_id_struct, Self::create_tool_message(result))
+                        .await?;
+                }
+
+                tool_iteration += 1;
+            }
+
+            if tool_iteration >= MAX_TOOL_ITERATIONS {
+                return Err(AcpServerError::InvalidRequest(format!(
+                    "Maximum tool iterations ({}) exceeded",
+                    MAX_TOOL_ITERATIONS
+                )));
+            }
+
             let state_loop = {
                 let mut loop_engine = state.loop_engine.lock().await;
-                loop_engine.run_iteration(&session_id_struct)?
+                loop_engine.run_iteration(&session_id_struct, Some(&current_response_text))?
             };
 
             if state_loop == drift_core::LoopState::Terminated {
+                final_response = current_response_text;
                 break;
             }
 
-            let messages = state
-                .session_manager
-                .get_messages(&session_id_struct)
-                .await?;
-
-            let response = {
-                let mut provider = state.provider.lock().await;
-                provider.generate_text(messages, None).await?
-            };
-
-            state
-                .session_manager
-                .add_message(
-                    &session_id_struct,
-                    Message::Assistant(response.clone().into()),
-                )
-                .await?;
-
-            final_response = response;
+            final_response = current_response_text;
             iteration += 1;
         }
 
@@ -1195,5 +1298,244 @@ mod tests {
         assert_eq!(results[2].name, "safe_tool");
         assert!(!results[2].is_error);
         assert_eq!(results[2].id, Some("call-3".to_string()));
+    }
+
+    // ========================================================================
+    // Agent Loop with Tool Calling Tests
+    // ========================================================================
+
+    #[tokio::test]
+    async fn test_agent_loop_with_tools_filtering() {
+        struct FilteredTool1;
+        impl DriftTool for FilteredTool1 {
+            fn name(&self) -> &str {
+                "filtered_tool1"
+            }
+            fn description(&self) -> &str {
+                "First filtered tool"
+            }
+            fn execute(
+                &self,
+                input: &Value,
+            ) -> Result<Value, Box<dyn Error + Send + Sync>> {
+                Ok(serde_json::json!({ "tool": "tool1", "input": input }))
+            }
+        }
+
+        struct FilteredTool2;
+        impl DriftTool for FilteredTool2 {
+            fn name(&self) -> &str {
+                "filtered_tool2"
+            }
+            fn description(&self) -> &str {
+                "Second filtered tool"
+            }
+            fn execute(
+                &self,
+                input: &Value,
+            ) -> Result<Value, Box<dyn Error + Send + Sync>> {
+                Ok(serde_json::json!({ "tool": "tool2", "input": input }))
+            }
+        }
+
+        struct ExcludedTool;
+        impl DriftTool for ExcludedTool {
+            fn name(&self) -> &str {
+                "excluded_tool"
+            }
+            fn description(&self) -> &str {
+                "Excluded tool"
+            }
+            fn execute(
+                &self,
+                input: &Value,
+            ) -> Result<Value, Box<dyn Error + Send + Sync>> {
+                Ok(serde_json::json!({ "tool": "excluded", "input": input }))
+            }
+        }
+
+        let mut registry = ToolRegistry::new();
+        registry.register("filtered_tool1", FilteredTool1);
+        registry.register("filtered_tool2", FilteredTool2);
+        registry.register("excluded_tool", ExcludedTool);
+        let registry = Arc::new(registry);
+
+        let loop_def = LoopDefinition {
+            name: "test-loop".to_string(),
+            description: "Test loop".to_string(),
+            goal: "Test goal".to_string(),
+            tools: vec!["filtered_tool1".to_string(), "filtered_tool2".to_string()],
+            mcp_tools: Vec::new(),
+            progress_prompts: Vec::new(),
+            termination: vec![drift_core::TerminationConfig::MaxIterations { max: 1 }],
+        };
+
+        let tool_filter = if loop_def.tools.is_empty() {
+            None
+        } else {
+            Some(loop_def.tools.as_slice())
+        };
+        let tool_list = create_filtered_tool_list_from_registry(&registry, tool_filter);
+        let tools = tool_list.tools.lock().unwrap();
+
+        assert_eq!(tools.len(), 2);
+        let tool_names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
+        assert!(tool_names.contains(&"filtered_tool1"));
+        assert!(tool_names.contains(&"filtered_tool2"));
+        assert!(!tool_names.contains(&"excluded_tool"));
+    }
+
+    #[tokio::test]
+    async fn test_agent_loop_no_tools_fallback() {
+        let registry = Arc::new(ToolRegistry::new());
+
+        let _loop_def = LoopDefinition {
+            name: "test-loop".to_string(),
+            description: "Test loop".to_string(),
+            goal: "Test goal".to_string(),
+            tools: Vec::new(),
+            mcp_tools: Vec::new(),
+            progress_prompts: Vec::new(),
+            termination: vec![drift_core::TerminationConfig::MaxIterations { max: 1 }],
+        };
+
+        let tool_list = create_filtered_tool_list_from_registry(&registry, None);
+        let tools = tool_list.tools.lock().unwrap();
+
+        assert!(tools.is_empty());
+    }
+
+    #[test]
+    fn test_agent_loop_goal_check_termination() {
+        let loop_def = LoopDefinition {
+            name: "test-loop".to_string(),
+            description: "Test loop".to_string(),
+            goal: "write a Rust hello world program".to_string(),
+            tools: Vec::new(),
+            mcp_tools: Vec::new(),
+            progress_prompts: Vec::new(),
+            termination: vec![drift_core::TerminationConfig::GoalCheck {
+                prompt: "task complete".to_string(),
+            }],
+        };
+
+        let session_id = DriftSessionId("test-session".to_string());
+        let mut active_loop = drift_core::ActiveLoop::new(loop_def, session_id);
+        active_loop.increment_iteration();
+
+        assert!(!active_loop.check_termination(Some("I'm still working on it")));
+
+        assert!(active_loop
+            .check_termination(Some("I have write a Rust hello world program as requested")));
+
+        assert!(active_loop.check_termination(Some("task complete: Rust hello world")));
+    }
+
+    #[test]
+    fn test_agent_loop_goal_check_prompt_matching() {
+        let loop_def = LoopDefinition {
+            name: "test-loop".to_string(),
+            description: "Test loop".to_string(),
+            goal: "analyze Q4 2024 sales data report".to_string(),
+            tools: Vec::new(),
+            mcp_tools: Vec::new(),
+            progress_prompts: Vec::new(),
+            termination: vec![drift_core::TerminationConfig::GoalCheck {
+                prompt: "analysis done".to_string(),
+            }],
+        };
+
+        let session_id = DriftSessionId("test-session".to_string());
+        let mut active_loop = drift_core::ActiveLoop::new(loop_def, session_id);
+        active_loop.increment_iteration();
+
+        assert!(!active_loop.check_termination(Some("Fetching sales data")));
+
+        assert!(active_loop.check_termination(Some("The analysis done for Q4 2024 sales data report")));
+
+        assert!(active_loop.check_termination(Some(
+            "I have completed the analysis done for the Q4 2024 sales data report"
+        )));
+    }
+
+    #[test]
+    fn test_agent_loop_goal_check_empty_goal() {
+        let loop_def = LoopDefinition {
+            name: "test-loop".to_string(),
+            description: "Test loop".to_string(),
+            goal: "".to_string(),
+            tools: Vec::new(),
+            mcp_tools: Vec::new(),
+            progress_prompts: Vec::new(),
+            termination: vec![drift_core::TerminationConfig::GoalCheck {
+                prompt: "task complete".to_string(),
+            }],
+        };
+
+        let session_id = DriftSessionId("test-session".to_string());
+        let mut active_loop = drift_core::ActiveLoop::new(loop_def, session_id);
+        active_loop.increment_iteration();
+
+        assert!(!active_loop.check_termination(Some("task complete")));
+    }
+
+    #[test]
+    fn test_agent_loop_goal_check_no_response() {
+        let loop_def = LoopDefinition {
+            name: "test-loop".to_string(),
+            description: "Test loop".to_string(),
+            goal: "test goal".to_string(),
+            tools: Vec::new(),
+            mcp_tools: Vec::new(),
+            progress_prompts: Vec::new(),
+            termination: vec![drift_core::TerminationConfig::GoalCheck {
+                prompt: "done".to_string(),
+            }],
+        };
+
+        let session_id = DriftSessionId("test-session".to_string());
+        let mut active_loop = drift_core::ActiveLoop::new(loop_def, session_id);
+        active_loop.increment_iteration();
+
+        assert!(!active_loop.check_termination(None));
+    }
+
+    #[test]
+    fn test_loop_definition_tools_field() {
+        let yaml = r#"
+name: test_loop
+description: A test loop
+goal: Complete the task
+tools:
+  - tool1
+  - tool2
+  - tool3
+termination:
+  - type: MaxIterations
+    config:
+      max: 10
+"#;
+        let def = LoopDefinition::from_yaml(yaml).unwrap();
+
+        assert_eq!(def.tools.len(), 3);
+        assert_eq!(def.tools[0], "tool1");
+        assert_eq!(def.tools[1], "tool2");
+        assert_eq!(def.tools[2], "tool3");
+    }
+
+    #[test]
+    fn test_loop_definition_tools_empty_by_default() {
+        let yaml = r#"
+name: test_loop
+description: A test loop
+goal: Complete the task
+termination:
+  - type: MaxIterations
+    config:
+      max: 10
+"#;
+        let def = LoopDefinition::from_yaml(yaml).unwrap();
+
+        assert!(def.tools.is_empty());
     }
 }

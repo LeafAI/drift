@@ -1,0 +1,305 @@
+//! Directory tools for the Drift AI agent.
+
+use crate::{Tool, ToolError};
+use std::path::Path;
+
+/// Creates a directory (and parent directories if needed) at the given path.
+pub struct DirectoryCreateTool;
+
+impl Tool for DirectoryCreateTool {
+    fn name(&self) -> &str {
+        "directory/create"
+    }
+
+    fn description(&self) -> &str {
+        "Creates a directory at the specified path. Creates parent directories if they don't exist (mkdir -p behavior)."
+    }
+
+    fn parameters_schema(&self) -> schemars::Schema {
+        serde_json::from_value(serde_json::json!({
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Path to the directory to create"
+                }
+            },
+            "required": ["path"],
+            "additionalProperties": false
+        })).unwrap()
+    }
+
+    fn execute(
+        &self,
+        input: &serde_json::Value,
+    ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+        let path = input["path"]
+            .as_str()
+            .ok_or_else(|| ToolError::InvalidInput("missing 'path' field".into()))?;
+
+        let path = Path::new(path);
+
+        if path.exists() {
+            if path.is_dir() {
+                return Ok(serde_json::json!({
+                    "path": path.display().to_string(),
+                    "created": false,
+                    "already_exists": true,
+                    "is_directory": true
+                }));
+            } else {
+                return Err(Box::new(ToolError::ExecutionError(format!(
+                    "path exists but is not a directory: {}",
+                    path.display()
+                ))));
+            }
+        }
+
+        std::fs::create_dir_all(path).map_err(|e| {
+            ToolError::ExecutionError(format!(
+                "failed to create directory {}: {}",
+                path.display(),
+                e
+            ))
+        })?;
+
+        Ok(serde_json::json!({
+            "path": path.display().to_string(),
+            "created": true,
+            "already_exists": false,
+            "is_directory": true
+        }))
+    }
+}
+
+/// Lists the contents of a directory at the given path.
+pub struct DirectoryListTool;
+
+impl Tool for DirectoryListTool {
+    fn name(&self) -> &str {
+        "directory/list"
+    }
+
+    fn description(&self) -> &str {
+        "Lists the contents of a directory, returning file and subdirectory names."
+    }
+
+    fn parameters_schema(&self) -> schemars::Schema {
+        serde_json::from_value(serde_json::json!({
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Path to the directory to list"
+                }
+            },
+            "required": ["path"],
+            "additionalProperties": false
+        })).unwrap()
+    }
+
+    fn execute(
+        &self,
+        input: &serde_json::Value,
+    ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+        let path = input["path"]
+            .as_str()
+            .ok_or_else(|| ToolError::InvalidInput("missing 'path' field".into()))?;
+
+        let path = Path::new(path);
+        if !path.exists() {
+            return Err(Box::new(ToolError::ExecutionError(format!(
+                "directory not found: {}",
+                path.display()
+            ))));
+        }
+        if !path.is_dir() {
+            return Err(Box::new(ToolError::ExecutionError(format!(
+                "not a directory: {}",
+                path.display()
+            ))));
+        }
+
+        let entries = std::fs::read_dir(path).map_err(|e| {
+            ToolError::ExecutionError(format!(
+                "failed to read directory {}: {}",
+                path.display(),
+                e
+            ))
+        })?;
+
+        let mut files = Vec::new();
+        let mut directories = Vec::new();
+
+        for entry in entries {
+            let entry = entry.map_err(|e| {
+                ToolError::ExecutionError(format!(
+                    "failed to read entry in {}: {}",
+                    path.display(),
+                    e
+                ))
+            })?;
+            let file_name = entry.file_name().to_string_lossy().to_string();
+            let file_type = entry.file_type().map_err(|e| {
+                ToolError::ExecutionError(format!(
+                    "failed to get file type for {}: {}",
+                    file_name, e
+                ))
+            })?;
+
+            if file_type.is_dir() {
+                directories.push(file_name);
+            } else {
+                files.push(file_name);
+            }
+        }
+
+        files.sort();
+        directories.sort();
+
+        Ok(serde_json::json!({
+            "path": path.display().to_string(),
+            "files": files,
+            "directories": directories
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use tempfile::{tempdir, NamedTempFile};
+
+    #[test]
+    fn test_directory_create_tool_name() {
+        assert_eq!(DirectoryCreateTool.name(), "directory/create");
+    }
+
+    #[test]
+    fn test_directory_create_new_directory() {
+        let dir = tempdir().unwrap();
+        let new_dir_path = dir.path().join("new_directory");
+
+        let input = serde_json::json!({"path": new_dir_path.to_str().unwrap()});
+        let result = DirectoryCreateTool.execute(&input).unwrap();
+
+        assert_eq!(result["created"].as_bool().unwrap(), true);
+        assert_eq!(result["already_exists"].as_bool().unwrap(), false);
+        assert_eq!(result["is_directory"].as_bool().unwrap(), true);
+        assert!(new_dir_path.exists());
+        assert!(new_dir_path.is_dir());
+    }
+
+    #[test]
+    fn test_directory_create_nested_directories() {
+        let dir = tempdir().unwrap();
+        let nested_dir_path = dir.path().join("level1/level2/level3");
+
+        let input = serde_json::json!({"path": nested_dir_path.to_str().unwrap()});
+        let result = DirectoryCreateTool.execute(&input).unwrap();
+
+        assert_eq!(result["created"].as_bool().unwrap(), true);
+        assert!(nested_dir_path.exists());
+        assert!(nested_dir_path.is_dir());
+    }
+
+    #[test]
+    fn test_directory_create_already_exists() {
+        let dir = tempdir().unwrap();
+
+        let input = serde_json::json!({"path": dir.path().to_str().unwrap()});
+        let result = DirectoryCreateTool.execute(&input).unwrap();
+
+        assert_eq!(result["created"].as_bool().unwrap(), false);
+        assert_eq!(result["already_exists"].as_bool().unwrap(), true);
+        assert_eq!(result["is_directory"].as_bool().unwrap(), true);
+    }
+
+    #[test]
+    fn test_directory_create_path_is_file() {
+        let tmp = NamedTempFile::new().unwrap();
+
+        let input = serde_json::json!({"path": tmp.path().to_str().unwrap()});
+        let result = DirectoryCreateTool.execute(&input);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_directory_create_missing_path() {
+        let input = serde_json::json!({});
+        let result = DirectoryCreateTool.execute(&input);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_directory_list_tool_name() {
+        assert_eq!(DirectoryListTool.name(), "directory/list");
+    }
+
+    #[test]
+    fn test_directory_list_success() {
+        let dir = tempdir().unwrap();
+        let dir_path = dir.path();
+
+        fs::write(dir_path.join("file1.txt"), "content1").unwrap();
+        fs::write(dir_path.join("file2.txt"), "content2").unwrap();
+        fs::create_dir(dir_path.join("subdir")).unwrap();
+        fs::write(dir_path.join("subdir").join("nested.txt"), "nested").unwrap();
+
+        let input = serde_json::json!({"path": dir_path.to_str().unwrap()});
+        let result = DirectoryListTool.execute(&input).unwrap();
+
+        assert_eq!(
+            result["path"].as_str().unwrap(),
+            dir_path.to_str().unwrap()
+        );
+        assert_eq!(result["files"].as_array().unwrap().len(), 2);
+        assert_eq!(result["directories"].as_array().unwrap().len(), 1);
+        assert!(result["files"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("file1.txt")));
+        assert!(result["files"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("file2.txt")));
+        assert!(result["directories"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("subdir")));
+    }
+
+    #[test]
+    fn test_directory_list_empty_directory() {
+        let dir = tempdir().unwrap();
+
+        let input = serde_json::json!({"path": dir.path().to_str().unwrap()});
+        let result = DirectoryListTool.execute(&input).unwrap();
+
+        assert_eq!(result["files"].as_array().unwrap().len(), 0);
+        assert_eq!(result["directories"].as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn test_directory_list_missing_path() {
+        let input = serde_json::json!({});
+        let result = DirectoryListTool.execute(&input);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_directory_list_not_found() {
+        let input = serde_json::json!({"path": "/nonexistent/directory/path"});
+        let result = DirectoryListTool.execute(&input);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_directory_list_not_a_directory() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let input = serde_json::json!({"path": tmp.path().to_str().unwrap()});
+        let result = DirectoryListTool.execute(&input);
+        assert!(result.is_err());
+    }
+}
