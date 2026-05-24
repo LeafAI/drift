@@ -274,6 +274,7 @@ async fn run_loops(args: LoopsArgs) -> Result<(), Box<dyn Error>> {
 #[cfg(test)]
 mod tests {
     use clap::Parser;
+    use drift_core::LoopLoader;
 
     #[test]
     fn test_cli_parsing() {
@@ -341,5 +342,92 @@ mod tests {
             sorted_tools.len(),
             "Found duplicate tool registrations"
         );
+    }
+
+    #[test]
+    fn test_cli_serve_defaults() {
+        let cli = super::Cli::parse_from(["drift", "serve"]);
+
+        match cli.command {
+            Some(super::Commands::Serve(args)) => {
+                assert_eq!(args.provider, "openai");
+                assert_eq!(args.model, "gpt-4o");
+                assert_eq!(args.api_key, None);
+            }
+            _ => panic!("Expected Serve command"),
+        }
+    }
+
+    #[test]
+    fn test_cli_serve_custom() {
+        let cli = super::Cli::parse_from([
+            "drift",
+            "serve",
+            "--provider",
+            "anthropic",
+            "--model",
+            "claude-sonnet-4-6",
+            "--api-key",
+            "sk-test",
+        ]);
+
+        match cli.command {
+            Some(super::Commands::Serve(args)) => {
+                assert_eq!(args.provider, "anthropic");
+                assert_eq!(args.model, "claude-sonnet-4-6");
+                assert_eq!(args.api_key, Some("sk-test".to_string()));
+            }
+            _ => panic!("Expected Serve command"),
+        }
+    }
+
+    #[test]
+    fn test_cli_loops_list() {
+        let cli = super::Cli::parse_from(["drift", "loops", "--list"]);
+
+        match cli.command {
+            Some(super::Commands::Loops(args)) => {
+                assert!(args.list);
+            }
+            _ => panic!("Expected Loops command"),
+        }
+    }
+
+    #[test]
+    fn test_cli_loops_run() {
+        let cli = super::Cli::parse_from([
+            "drift",
+            "loops",
+            "--run",
+            "example",
+            "--provider",
+            "openai",
+            "--max-iterations",
+            "5",
+        ]);
+
+        match cli.command {
+            Some(super::Commands::Loops(args)) => {
+                assert_eq!(args.run, Some("example".to_string()));
+                assert_eq!(args.max_iterations, 5);
+                assert_eq!(args.provider, "openai");
+            }
+            _ => panic!("Expected Loops command"),
+        }
+    }
+
+    #[test]
+    fn test_run_loops_list_empty() {
+        let temp_dir = std::env::temp_dir().join(format!("drift_test_empty_{}", std::process::id()));
+        std::fs::create_dir_all(&temp_dir).expect("Failed to create temp directory");
+
+        let loader = LoopLoader::new(&temp_dir);
+        let result = loader.load_all();
+
+        assert!(result.is_ok(), "load_all() should not panic");
+        let loops = result.unwrap();
+        assert!(loops.is_empty(), "Expected empty map for directory without yaml files");
+
+        std::fs::remove_dir_all(&temp_dir).ok();
     }
 }
