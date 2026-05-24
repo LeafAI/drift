@@ -1,0 +1,1277 @@
+//! File operation tools for the Drift AI agent.
+
+use crate::{Tool, ToolError};
+use glob::glob;
+use std::path::Path;
+
+/// Searches for files matching a glob pattern.
+pub struct FileGlobTool;
+
+impl Tool for FileGlobTool {
+    fn name(&self) -> &str {
+        "file/glob"
+    }
+
+    fn description(&self) -> &str {
+        "Searches for files matching a glob pattern (e.g., '**/*.rs')."
+    }
+
+    fn parameters_schema(&self) -> schemars::Schema {
+        serde_json::from_value(serde_json::json!({
+            "type": "object",
+            "properties": {
+                "pattern": {
+                    "type": "string",
+                    "description": "Glob pattern to match files against (e.g., '**/*.rs')"
+                },
+                "working_dir": {
+                    "type": "string",
+                    "description": "Working directory for the glob search (defaults to current directory)"
+                }
+            },
+            "required": ["pattern"],
+            "additionalProperties": false
+        })).unwrap()
+    }
+
+    fn execute(
+        &self,
+        input: &serde_json::Value,
+    ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+        let pattern = input["pattern"]
+            .as_str()
+            .ok_or_else(|| ToolError::InvalidInput("missing 'pattern' field".into()))?;
+
+        let working_dir = input["working_dir"].as_str();
+
+        let base_path = if let Some(wd) = working_dir {
+            let wd_path = Path::new(wd);
+            if !wd_path.exists() {
+                return Err(Box::new(ToolError::ExecutionError(format!(
+                    "working directory not found: {}",
+                    wd_path.display()
+                ))));
+            }
+            if !wd_path.is_dir() {
+                return Err(Box::new(ToolError::ExecutionError(format!(
+                    "working directory is not a directory: {}",
+                    wd_path.display()
+                ))));
+            }
+            wd_path.to_path_buf()
+        } else {
+            std::env::current_dir().map_err(|e| {
+                ToolError::ExecutionError(format!("failed to get current directory: {}", e))
+            })?
+        };
+
+        let full_pattern = base_path.join(pattern);
+        let pattern_str = full_pattern.to_str().ok_or_else(|| {
+            ToolError::InvalidInput("failed to convert path to string".into())
+        })?;
+
+        let entries = glob(pattern_str).map_err(|e| {
+            ToolError::ExecutionError(format!("invalid glob pattern '{}': {}", pattern, e))
+        })?;
+
+        let mut matches = Vec::new();
+        for entry in entries {
+            match entry {
+                Ok(path) => {
+                    if let Ok(rel_path) = path.strip_prefix(&base_path) {
+                        matches.push(rel_path.display().to_string());
+                    } else {
+                        matches.push(path.display().to_string());
+                    }
+                }
+                Err(e) => {
+                    return Err(Box::new(ToolError::ExecutionError(format!(
+                        "glob traversal error: {}",
+                        e
+                    ))));
+                }
+            }
+        }
+
+        matches.sort();
+
+        Ok(serde_json::json!({
+            "pattern": pattern,
+            "working_dir": base_path.display().to_string(),
+            "matches": matches,
+            "count": matches.len()
+        }))
+    }
+}
+
+/// Deletes a file at the given path.
+pub struct FileDeleteTool;
+
+impl Tool for FileDeleteTool {
+    fn name(&self) -> &str {
+        "file/delete"
+    }
+
+    fn description(&self) -> &str {
+        "Deletes a file at the specified path."
+    }
+
+    fn parameters_schema(&self) -> schemars::Schema {
+        serde_json::from_value(serde_json::json!({
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Path to the file to delete"
+                }
+            },
+            "required": ["path"],
+            "additionalProperties": false
+        })).unwrap()
+    }
+
+    fn execute(
+        &self,
+        input: &serde_json::Value,
+    ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+        let path = input["path"]
+            .as_str()
+            .ok_or_else(|| ToolError::InvalidInput("missing 'path' field".into()))?;
+
+        let path = Path::new(path);
+        if !path.exists() {
+            return Err(Box::new(ToolError::ExecutionError(format!(
+                "file not found: {}",
+                path.display()
+            ))));
+        }
+        if path.is_dir() {
+            return Err(Box::new(ToolError::ExecutionError(format!(
+                "path is a directory, not a file: {}",
+                path.display()
+            ))));
+        }
+
+        std::fs::remove_file(path).map_err(|e| {
+            ToolError::ExecutionError(format!("failed to delete {}: {}", path.display(), e))
+        })?;
+
+        Ok(serde_json::json!({
+            "path": path.display().to_string(),
+            "deleted": true
+        }))
+    }
+}
+
+/// Appends content to a file at the given path.
+pub struct FileAppendTool;
+
+impl Tool for FileAppendTool {
+    fn name(&self) -> &str {
+        "file/append"
+    }
+
+    fn description(&self) -> &str {
+        "Appends content to a file. Creates the file if it does not exist."
+    }
+
+    fn parameters_schema(&self) -> schemars::Schema {
+        serde_json::from_value(serde_json::json!({
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Path to the file to append to"
+                },
+                "content": {
+                    "type": "string",
+                    "description": "Content to append to the file"
+                }
+            },
+            "required": ["path", "content"],
+            "additionalProperties": false
+        })).unwrap()
+    }
+
+    fn execute(
+        &self,
+        input: &serde_json::Value,
+    ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+        let path = input["path"]
+            .as_str()
+            .ok_or_else(|| ToolError::InvalidInput("missing 'path' field".into()))?;
+
+        let content = input["content"]
+            .as_str()
+            .ok_or_else(|| ToolError::InvalidInput("missing 'content' field".into()))?;
+
+        let path = Path::new(path);
+
+        if path.is_dir() {
+            return Err(Box::new(ToolError::ExecutionError(format!(
+                "path is a directory, not a file: {}",
+                path.display()
+            ))));
+        }
+
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    ToolError::ExecutionError(format!(
+                        "failed to create parent directories for {}: {}",
+                        path.display(),
+                        e
+                    ))
+                })?;
+            }
+        }
+
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .map_err(|e| {
+                ToolError::ExecutionError(format!("failed to open {}: {}", path.display(), e))
+            })?;
+
+        file.write_all(content.as_bytes()).map_err(|e| {
+            ToolError::ExecutionError(format!(
+                "failed to append to {}: {}",
+                path.display(),
+                e
+            ))
+        })?;
+
+        Ok(serde_json::json!({
+            "path": path.display().to_string(),
+            "bytes_appended": content.len()
+        }))
+    }
+}
+
+/// Copies a file from source to destination.
+pub struct FileCopyTool;
+
+impl Tool for FileCopyTool {
+    fn name(&self) -> &str {
+        "file/copy"
+    }
+
+    fn description(&self) -> &str {
+        "Copies a file from source to destination. Overwrites if destination exists."
+    }
+
+    fn parameters_schema(&self) -> schemars::Schema {
+        serde_json::from_value(serde_json::json!({
+            "type": "object",
+            "properties": {
+                "source": {
+                    "type": "string",
+                    "description": "Source file path to copy from"
+                },
+                "destination": {
+                    "type": "string",
+                    "description": "Destination file path to copy to"
+                }
+            },
+            "required": ["source", "destination"],
+            "additionalProperties": false
+        })).unwrap()
+    }
+
+    fn execute(
+        &self,
+        input: &serde_json::Value,
+    ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+        let source = input["source"]
+            .as_str()
+            .ok_or_else(|| ToolError::InvalidInput("missing 'source' field".into()))?;
+
+        let destination = input["destination"]
+            .as_str()
+            .ok_or_else(|| ToolError::InvalidInput("missing 'destination' field".into()))?;
+
+        let source_path = Path::new(source);
+        if !source_path.exists() {
+            return Err(Box::new(ToolError::ExecutionError(format!(
+                "source file not found: {}",
+                source_path.display()
+            ))));
+        }
+        if !source_path.is_file() {
+            return Err(Box::new(ToolError::ExecutionError(format!(
+                "source path is a directory, not a file: {}",
+                source_path.display()
+            ))));
+        }
+
+        let dest_path = Path::new(destination);
+        if dest_path.is_dir() {
+            return Err(Box::new(ToolError::ExecutionError(format!(
+                "destination path is a directory: {}",
+                dest_path.display()
+            ))));
+        }
+
+        if let Some(parent) = dest_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    ToolError::ExecutionError(format!(
+                        "failed to create parent directories for {}: {}",
+                        dest_path.display(),
+                        e
+                    ))
+                })?;
+            }
+        }
+
+        let bytes_copied = std::fs::copy(source_path, dest_path).map_err(|e| {
+            ToolError::ExecutionError(format!(
+                "failed to copy {} to {}: {}",
+                source_path.display(),
+                dest_path.display(),
+                e
+            ))
+        })?;
+
+        Ok(serde_json::json!({
+            "source": source_path.display().to_string(),
+            "destination": dest_path.display().to_string(),
+            "bytes_copied": bytes_copied,
+            "copied": true
+        }))
+    }
+}
+
+/// Moves a file from source to destination.
+pub struct FileMoveTool;
+
+impl Tool for FileMoveTool {
+    fn name(&self) -> &str {
+        "file/move"
+    }
+
+    fn description(&self) -> &str {
+        "Moves/renames a file from source to destination. Overwrites if destination exists."
+    }
+
+    fn parameters_schema(&self) -> schemars::Schema {
+        serde_json::from_value(serde_json::json!({
+            "type": "object",
+            "properties": {
+                "source": {
+                    "type": "string",
+                    "description": "Source file path to move from"
+                },
+                "destination": {
+                    "type": "string",
+                    "description": "Destination file path to move to"
+                }
+            },
+            "required": ["source", "destination"],
+            "additionalProperties": false
+        })).unwrap()
+    }
+
+    fn execute(
+        &self,
+        input: &serde_json::Value,
+    ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+        let source = input["source"]
+            .as_str()
+            .ok_or_else(|| ToolError::InvalidInput("missing 'source' field".into()))?;
+
+        let destination = input["destination"]
+            .as_str()
+            .ok_or_else(|| ToolError::InvalidInput("missing 'destination' field".into()))?;
+
+        let source_path = Path::new(source);
+        if !source_path.exists() {
+            return Err(Box::new(ToolError::ExecutionError(format!(
+                "source file not found: {}",
+                source_path.display()
+            ))));
+        }
+        if !source_path.is_file() {
+            return Err(Box::new(ToolError::ExecutionError(format!(
+                "source path is a directory, not a file: {}",
+                source_path.display()
+            ))));
+        }
+
+        let dest_path = Path::new(destination);
+        if dest_path.is_dir() {
+            return Err(Box::new(ToolError::ExecutionError(format!(
+                "destination path is a directory: {}",
+                dest_path.display()
+            ))));
+        }
+
+        if let Some(parent) = dest_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    ToolError::ExecutionError(format!(
+                        "failed to create parent directories for {}: {}",
+                        dest_path.display(),
+                        e
+                    ))
+                })?;
+            }
+        }
+
+        match std::fs::rename(source_path, dest_path) {
+            Ok(_) => {}
+            Err(_) => {
+                std::fs::copy(source_path, dest_path).map_err(|e| {
+                    ToolError::ExecutionError(format!(
+                        "failed to copy {} to {}: {}",
+                        source_path.display(),
+                        dest_path.display(),
+                        e
+                    ))
+                })?;
+                std::fs::remove_file(source_path).map_err(|e| {
+                    ToolError::ExecutionError(format!(
+                        "failed to remove source {} after copy: {}",
+                        source_path.display(),
+                        e
+                    ))
+                })?;
+            }
+        }
+
+        Ok(serde_json::json!({
+            "source": source_path.display().to_string(),
+            "destination": dest_path.display().to_string(),
+            "moved": true
+        }))
+    }
+}
+
+/// Checks if a path exists and returns type information.
+pub struct FileExistsTool;
+
+impl Tool for FileExistsTool {
+    fn name(&self) -> &str {
+        "file/exists"
+    }
+
+    fn description(&self) -> &str {
+        "Checks if a path exists and returns whether it is a file or directory."
+    }
+
+    fn parameters_schema(&self) -> schemars::Schema {
+        serde_json::from_value(serde_json::json!({
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Path to check for existence"
+                }
+            },
+            "required": ["path"],
+            "additionalProperties": false
+        })).unwrap()
+    }
+
+    fn execute(
+        &self,
+        input: &serde_json::Value,
+    ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+        let path = input["path"]
+            .as_str()
+            .ok_or_else(|| ToolError::InvalidInput("missing 'path' field".into()))?;
+
+        if path.is_empty() {
+            return Err(Box::new(ToolError::InvalidInput(
+                "path cannot be an empty string".into(),
+            )));
+        }
+
+        let path = Path::new(path);
+        let exists = path.exists();
+        let is_file = path.is_file();
+        let is_dir = path.is_dir();
+
+        Ok(serde_json::json!({
+            "path": path.display().to_string(),
+            "exists": exists,
+            "is_file": is_file,
+            "is_dir": is_dir
+        }))
+    }
+}
+
+/// Edits a file by replacing a range of lines with new content.
+pub struct FileEditTool;
+
+impl Tool for FileEditTool {
+    fn name(&self) -> &str {
+        "file/edit"
+    }
+
+    fn description(&self) -> &str {
+        "Edits a file by replacing a range of lines (1-based) with new content."
+    }
+
+    fn parameters_schema(&self) -> schemars::Schema {
+        serde_json::from_value(serde_json::json!({
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Path to the file to edit"
+                },
+                "start_line": {
+                    "type": "integer",
+                    "description": "Start line number (1-based, inclusive)"
+                },
+                "end_line": {
+                    "type": "integer",
+                    "description": "End line number (1-based, inclusive)"
+                },
+                "content": {
+                    "type": "string",
+                    "description": "New content to replace the line range with"
+                }
+            },
+            "required": ["path", "start_line", "end_line", "content"],
+            "additionalProperties": false
+        })).unwrap()
+    }
+
+    fn execute(
+        &self,
+        input: &serde_json::Value,
+    ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+        let path = input["path"]
+            .as_str()
+            .ok_or_else(|| ToolError::InvalidInput("missing 'path' field".into()))?;
+
+        let start_line = input["start_line"]
+            .as_u64()
+            .ok_or_else(|| ToolError::InvalidInput("missing or invalid 'start_line' field".into()))?
+            as usize;
+
+        let end_line = input["end_line"]
+            .as_u64()
+            .ok_or_else(|| ToolError::InvalidInput("missing or invalid 'end_line' field".into()))?
+            as usize;
+
+        let content = input["content"]
+            .as_str()
+            .ok_or_else(|| ToolError::InvalidInput("missing 'content' field".into()))?;
+
+        let path = Path::new(path);
+
+        if !path.exists() {
+            return Err(Box::new(ToolError::ExecutionError(format!(
+                "file not found: {}",
+                path.display()
+            ))));
+        }
+
+        if path.is_dir() {
+            return Err(Box::new(ToolError::ExecutionError(format!(
+                "path is a directory, not a file: {}",
+                path.display()
+            ))));
+        }
+
+        if start_line < 1 {
+            return Err(Box::new(ToolError::InvalidInput(
+                "start_line must be >= 1".into(),
+            )));
+        }
+
+        if start_line > end_line {
+            return Err(Box::new(ToolError::InvalidInput(
+                "start_line must be <= end_line".into(),
+            )));
+        }
+
+        let file_content = std::fs::read_to_string(path).map_err(|e| {
+            ToolError::ExecutionError(format!("failed to read {}: {}", path.display(), e))
+        })?;
+
+        let mut lines: Vec<String> = file_content.lines().map(|s| s.to_string()).collect();
+        let total_lines = lines.len();
+
+        let start_idx = start_line - 1;
+        let end_idx = std::cmp::min(end_line - 1, total_lines.saturating_sub(1));
+
+        if start_idx >= total_lines {
+            lines.extend(content.lines().map(|s| s.to_string()));
+        } else {
+            let new_lines: Vec<String> = content.lines().map(|s| s.to_string()).collect();
+            lines.splice(start_idx..=end_idx, new_lines);
+        }
+
+        let new_content = if file_content.ends_with('\n') || file_content.is_empty() {
+            lines.join("\n") + "\n"
+        } else {
+            lines.join("\n")
+        };
+
+        std::fs::write(path, &new_content).map_err(|e| {
+            ToolError::ExecutionError(format!("failed to write {}: {}", path.display(), e))
+        })?;
+
+        Ok(serde_json::json!({
+            "path": path.display().to_string(),
+            "start_line": start_line,
+            "end_line": end_line,
+            "actual_end_line": std::cmp::min(end_line, total_lines),
+            "total_lines_before": total_lines,
+            "total_lines_after": lines.len(),
+            "edited": true
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::io::Write;
+    use tempfile::{tempdir, NamedTempFile};
+
+    #[test]
+    fn test_file_glob_tool_name() {
+        assert_eq!(FileGlobTool.name(), "file/glob");
+    }
+
+    #[test]
+    fn test_file_glob_match_all_files() {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join("file1.txt"), "content1").unwrap();
+        fs::write(dir.path().join("file2.txt"), "content2").unwrap();
+        fs::write(dir.path().join("file3.log"), "content3").unwrap();
+
+        let input = serde_json::json!({
+            "pattern": "*.txt",
+            "working_dir": dir.path().to_str().unwrap()
+        });
+        let result = FileGlobTool.execute(&input).unwrap();
+
+        assert_eq!(result["count"].as_u64().unwrap(), 2);
+        assert_eq!(result["matches"].as_array().unwrap().len(), 2);
+        assert!(result["matches"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("file1.txt")));
+        assert!(result["matches"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("file2.txt")));
+    }
+
+    #[test]
+    fn test_file_glob_recursive_search() {
+        let dir = tempdir().unwrap();
+        let subdir = dir.path().join("subdir");
+        fs::create_dir(&subdir).unwrap();
+        fs::write(dir.path().join("root.txt"), "root").unwrap();
+        fs::write(subdir.join("nested.txt"), "nested").unwrap();
+
+        let input = serde_json::json!({
+            "pattern": "**/*.txt",
+            "working_dir": dir.path().to_str().unwrap()
+        });
+        let result = FileGlobTool.execute(&input).unwrap();
+
+        assert_eq!(result["count"].as_u64().unwrap(), 2);
+    }
+
+    #[test]
+    fn test_file_glob_no_matches() {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join("file.txt"), "content").unwrap();
+
+        let input = serde_json::json!({
+            "pattern": "*.rs",
+            "working_dir": dir.path().to_str().unwrap()
+        });
+        let result = FileGlobTool.execute(&input).unwrap();
+
+        assert_eq!(result["count"].as_u64().unwrap(), 0);
+        assert_eq!(result["matches"].as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn test_file_glob_invalid_pattern() {
+        let dir = tempdir().unwrap();
+
+        let input = serde_json::json!({
+            "pattern": "***.txt",
+            "working_dir": dir.path().to_str().unwrap()
+        });
+        let result = FileGlobTool.execute(&input);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_file_glob_missing_pattern() {
+        let input = serde_json::json!({});
+        let result = FileGlobTool.execute(&input);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_file_glob_working_dir_not_found() {
+        let input = serde_json::json!({
+            "pattern": "*.txt",
+            "working_dir": "/nonexistent/directory"
+        });
+        let result = FileGlobTool.execute(&input);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_file_glob_working_dir_is_file() {
+        let tmp = NamedTempFile::new().unwrap();
+
+        let input = serde_json::json!({
+            "pattern": "*.txt",
+            "working_dir": tmp.path().to_str().unwrap()
+        });
+        let result = FileGlobTool.execute(&input);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_file_edit_tool_name() {
+        assert_eq!(FileEditTool.name(), "file/edit");
+    }
+
+    #[test]
+    fn test_file_edit_replace_single_line() {
+        let mut tmp = NamedTempFile::new().unwrap();
+        writeln!(tmp, "line1").unwrap();
+        writeln!(tmp, "line2").unwrap();
+        writeln!(tmp, "line3").unwrap();
+
+        let input = serde_json::json!({
+            "path": tmp.path().to_str().unwrap(),
+            "start_line": 2,
+            "end_line": 2,
+            "content": "modified"
+        });
+        let result = FileEditTool.execute(&input).unwrap();
+
+        assert_eq!(result["edited"].as_bool().unwrap(), true);
+        assert_eq!(result["total_lines_before"].as_u64().unwrap(), 3);
+        assert_eq!(result["total_lines_after"].as_u64().unwrap(), 3);
+
+        let content = fs::read_to_string(tmp.path()).unwrap();
+        let lines: Vec<&str> = content.lines().collect();
+        assert_eq!(lines, vec!["line1", "modified", "line3"]);
+    }
+
+    #[test]
+    fn test_file_edit_replace_multiple_lines() {
+        let mut tmp = NamedTempFile::new().unwrap();
+        writeln!(tmp, "line1").unwrap();
+        writeln!(tmp, "line2").unwrap();
+        writeln!(tmp, "line3").unwrap();
+        writeln!(tmp, "line4").unwrap();
+
+        let input = serde_json::json!({
+            "path": tmp.path().to_str().unwrap(),
+            "start_line": 2,
+            "end_line": 3,
+            "content": "new\nlines"
+        });
+        let result = FileEditTool.execute(&input).unwrap();
+
+        assert_eq!(result["edited"].as_bool().unwrap(), true);
+        assert_eq!(result["total_lines_before"].as_u64().unwrap(), 4);
+        assert_eq!(result["total_lines_after"].as_u64().unwrap(), 4);
+
+        let content = fs::read_to_string(tmp.path()).unwrap();
+        let lines: Vec<&str> = content.lines().collect();
+        assert_eq!(lines, vec!["line1", "new", "lines", "line4"]);
+    }
+
+    #[test]
+    fn test_file_edit_end_line_exceeds_file_length() {
+        let mut tmp = NamedTempFile::new().unwrap();
+        writeln!(tmp, "line1").unwrap();
+        writeln!(tmp, "line2").unwrap();
+
+        let input = serde_json::json!({
+            "path": tmp.path().to_str().unwrap(),
+            "start_line": 2,
+            "end_line": 100,
+            "content": "end"
+        });
+        let result = FileEditTool.execute(&input).unwrap();
+
+        assert_eq!(result["edited"].as_bool().unwrap(), true);
+        assert_eq!(result["actual_end_line"].as_u64().unwrap(), 2);
+
+        let content = fs::read_to_string(tmp.path()).unwrap();
+        let lines: Vec<&str> = content.lines().collect();
+        assert_eq!(lines, vec!["line1", "end"]);
+    }
+
+    #[test]
+    fn test_file_edit_append_when_start_past_end() {
+        let mut tmp = NamedTempFile::new().unwrap();
+        writeln!(tmp, "line1").unwrap();
+        writeln!(tmp, "line2").unwrap();
+
+        let input = serde_json::json!({
+            "path": tmp.path().to_str().unwrap(),
+            "start_line": 10,
+            "end_line": 20,
+            "content": "appended"
+        });
+        let result = FileEditTool.execute(&input).unwrap();
+
+        assert_eq!(result["edited"].as_bool().unwrap(), true);
+
+        let content = fs::read_to_string(tmp.path()).unwrap();
+        let lines: Vec<&str> = content.lines().collect();
+        assert_eq!(lines, vec!["line1", "line2", "appended"]);
+    }
+
+    #[test]
+    fn test_file_edit_start_line_zero() {
+        let tmp = NamedTempFile::new().unwrap();
+
+        let input = serde_json::json!({
+            "path": tmp.path().to_str().unwrap(),
+            "start_line": 0,
+            "end_line": 1,
+            "content": "test"
+        });
+        let result = FileEditTool.execute(&input);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_file_edit_start_greater_than_end() {
+        let tmp = NamedTempFile::new().unwrap();
+
+        let input = serde_json::json!({
+            "path": tmp.path().to_str().unwrap(),
+            "start_line": 3,
+            "end_line": 1,
+            "content": "test"
+        });
+        let result = FileEditTool.execute(&input);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_file_edit_file_not_found() {
+        let input = serde_json::json!({
+            "path": "/nonexistent/file.txt",
+            "start_line": 1,
+            "end_line": 1,
+            "content": "test"
+        });
+        let result = FileEditTool.execute(&input);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_file_edit_path_is_directory() {
+        let dir = tempdir().unwrap();
+
+        let input = serde_json::json!({
+            "path": dir.path().to_str().unwrap(),
+            "start_line": 1,
+            "end_line": 1,
+            "content": "test"
+        });
+        let result = FileEditTool.execute(&input);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_file_edit_missing_path() {
+        let input = serde_json::json!({
+            "start_line": 1,
+            "end_line": 1,
+            "content": "test"
+        });
+        let result = FileEditTool.execute(&input);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_file_delete_tool_name() {
+        assert_eq!(FileDeleteTool.name(), "file/delete");
+    }
+
+    #[test]
+    fn test_file_delete_success() {
+        let tmp = NamedTempFile::new().unwrap();
+        let path_str = tmp.path().to_str().unwrap();
+
+        let input = serde_json::json!({"path": path_str});
+        let result = FileDeleteTool.execute(&input).unwrap();
+
+        assert_eq!(result["deleted"].as_bool().unwrap(), true);
+        assert!(!tmp.path().exists());
+    }
+
+    #[test]
+    fn test_file_delete_missing_path() {
+        let input = serde_json::json!({});
+        let result = FileDeleteTool.execute(&input);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_file_delete_not_found() {
+        let input = serde_json::json!({"path": "/nonexistent/file/path.txt"});
+        let result = FileDeleteTool.execute(&input);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_file_delete_is_directory() {
+        let dir = tempdir().unwrap();
+        let input = serde_json::json!({"path": dir.path().to_str().unwrap()});
+        let result = FileDeleteTool.execute(&input);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_file_append_tool_name() {
+        assert_eq!(FileAppendTool.name(), "file/append");
+    }
+
+    #[test]
+    fn test_file_append_existing_file() {
+        let mut tmp = NamedTempFile::new().unwrap();
+        write!(tmp, "initial content\n").unwrap();
+
+        let input = serde_json::json!({
+            "path": tmp.path().to_str().unwrap(),
+            "content": "appended content"
+        });
+        let result = FileAppendTool.execute(&input).unwrap();
+
+        assert_eq!(result["bytes_appended"].as_u64().unwrap(), 16);
+
+        let content = std::fs::read_to_string(tmp.path()).unwrap();
+        assert_eq!(content, "initial content\nappended content");
+    }
+
+    #[test]
+    fn test_file_append_create_new_file() {
+        let dir = tempdir().unwrap();
+        let file_path = dir.path().join("newfile.txt");
+
+        let input = serde_json::json!({
+            "path": file_path.to_str().unwrap(),
+            "content": "new content"
+        });
+        let _result = FileAppendTool.execute(&input).unwrap();
+
+        assert!(file_path.exists());
+        assert_eq!(std::fs::read_to_string(&file_path).unwrap(), "new content");
+    }
+
+    #[test]
+    fn test_file_append_missing_path() {
+        let input = serde_json::json!({"content": "test"});
+        let result = FileAppendTool.execute(&input);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_file_append_missing_content() {
+        let input = serde_json::json!({"path": "/tmp/test.txt"});
+        let result = FileAppendTool.execute(&input);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_file_append_is_directory() {
+        let dir = tempdir().unwrap();
+        let input = serde_json::json!({
+            "path": dir.path().to_str().unwrap(),
+            "content": "test"
+        });
+        let result = FileAppendTool.execute(&input);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_file_exists_tool_name() {
+        assert_eq!(FileExistsTool.name(), "file/exists");
+    }
+
+    #[test]
+    fn test_file_exists_file_true() {
+        let tmp = NamedTempFile::new().unwrap();
+
+        let input = serde_json::json!({"path": tmp.path().to_str().unwrap()});
+        let result = FileExistsTool.execute(&input).unwrap();
+
+        assert_eq!(result["exists"].as_bool().unwrap(), true);
+        assert_eq!(result["is_file"].as_bool().unwrap(), true);
+        assert_eq!(result["is_dir"].as_bool().unwrap(), false);
+    }
+
+    #[test]
+    fn test_file_exists_directory_true() {
+        let dir = tempdir().unwrap();
+
+        let input = serde_json::json!({"path": dir.path().to_str().unwrap()});
+        let result = FileExistsTool.execute(&input).unwrap();
+
+        assert_eq!(result["exists"].as_bool().unwrap(), true);
+        assert_eq!(result["is_file"].as_bool().unwrap(), false);
+        assert_eq!(result["is_dir"].as_bool().unwrap(), true);
+    }
+
+    #[test]
+    fn test_file_exists_not_found() {
+        let input = serde_json::json!({"path": "/nonexistent/path"});
+        let result = FileExistsTool.execute(&input).unwrap();
+
+        assert_eq!(result["exists"].as_bool().unwrap(), false);
+        assert_eq!(result["is_file"].as_bool().unwrap(), false);
+        assert_eq!(result["is_dir"].as_bool().unwrap(), false);
+    }
+
+    #[test]
+    fn test_file_exists_missing_path() {
+        let input = serde_json::json!({});
+        let result = FileExistsTool.execute(&input);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_file_exists_empty_path() {
+        let input = serde_json::json!({"path": ""});
+        let result = FileExistsTool.execute(&input);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_file_copy_tool_name() {
+        assert_eq!(FileCopyTool.name(), "file/copy");
+    }
+
+    #[test]
+    fn test_file_copy_success() {
+        let mut src = NamedTempFile::new().unwrap();
+        write!(src, "content to copy").unwrap();
+
+        let dir = tempdir().unwrap();
+        let dest_path = dir.path().join("dest.txt");
+
+        let input = serde_json::json!({
+            "source": src.path().to_str().unwrap(),
+            "destination": dest_path.to_str().unwrap()
+        });
+        let result = FileCopyTool.execute(&input).unwrap();
+
+        assert_eq!(result["copied"].as_bool().unwrap(), true);
+        assert_eq!(result["bytes_copied"].as_u64().unwrap(), 15);
+        assert!(dest_path.exists());
+        assert_eq!(std::fs::read_to_string(&dest_path).unwrap(), "content to copy");
+        assert!(src.path().exists());
+    }
+
+    #[test]
+    fn test_file_copy_overwrites_existing() {
+        let mut src = NamedTempFile::new().unwrap();
+        write!(src, "new content").unwrap();
+
+        let mut dest = NamedTempFile::new().unwrap();
+        write!(dest, "old content").unwrap();
+
+        let input = serde_json::json!({
+            "source": src.path().to_str().unwrap(),
+            "destination": dest.path().to_str().unwrap()
+        });
+        let result = FileCopyTool.execute(&input).unwrap();
+
+        assert_eq!(result["copied"].as_bool().unwrap(), true);
+        assert_eq!(std::fs::read_to_string(dest.path()).unwrap(), "new content");
+    }
+
+    #[test]
+    fn test_file_copy_missing_source() {
+        let input = serde_json::json!({"destination": "/tmp/dest.txt"});
+        let result = FileCopyTool.execute(&input);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_file_copy_missing_destination() {
+        let input = serde_json::json!({"source": "/tmp/src.txt"});
+        let result = FileCopyTool.execute(&input);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_file_copy_source_not_found() {
+        let input = serde_json::json!({
+            "source": "/nonexistent/source.txt",
+            "destination": "/tmp/dest.txt"
+        });
+        let result = FileCopyTool.execute(&input);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_file_copy_source_is_directory() {
+        let dir = tempdir().unwrap();
+        let input = serde_json::json!({
+            "source": dir.path().to_str().unwrap(),
+            "destination": "/tmp/dest.txt"
+        });
+        let result = FileCopyTool.execute(&input);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_file_copy_destination_is_directory() {
+        let src = NamedTempFile::new().unwrap();
+        let dest_dir = tempdir().unwrap();
+
+        let input = serde_json::json!({
+            "source": src.path().to_str().unwrap(),
+            "destination": dest_dir.path().to_str().unwrap()
+        });
+        let result = FileCopyTool.execute(&input);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_file_copy_creates_parent_dirs() {
+        let mut src = NamedTempFile::new().unwrap();
+        write!(src, "test content").unwrap();
+
+        let dir = tempdir().unwrap();
+        let dest_path = dir.path().join("nested/dir/dest.txt");
+
+        let input = serde_json::json!({
+            "source": src.path().to_str().unwrap(),
+            "destination": dest_path.to_str().unwrap()
+        });
+        let result = FileCopyTool.execute(&input).unwrap();
+
+        assert_eq!(result["copied"].as_bool().unwrap(), true);
+        assert!(dest_path.exists());
+    }
+
+    #[test]
+    fn test_file_move_tool_name() {
+        assert_eq!(FileMoveTool.name(), "file/move");
+    }
+
+    #[test]
+    fn test_file_move_success() {
+        let dir = tempdir().unwrap();
+        let src_path = dir.path().join("src.txt");
+        let dest_path = dir.path().join("dest.txt");
+        std::fs::write(&src_path, "content to move").unwrap();
+
+        let input = serde_json::json!({
+            "source": src_path.to_str().unwrap(),
+            "destination": dest_path.to_str().unwrap()
+        });
+        let result = FileMoveTool.execute(&input).unwrap();
+
+        assert_eq!(result["moved"].as_bool().unwrap(), true);
+        assert!(dest_path.exists());
+        assert!(!src_path.exists());
+        assert_eq!(std::fs::read_to_string(&dest_path).unwrap(), "content to move");
+    }
+
+    #[test]
+    fn test_file_move_overwrites_existing() {
+        let dir = tempdir().unwrap();
+        let src_path = dir.path().join("src.txt");
+        let dest_path = dir.path().join("dest.txt");
+        std::fs::write(&src_path, "new content").unwrap();
+        std::fs::write(&dest_path, "old content").unwrap();
+
+        let input = serde_json::json!({
+            "source": src_path.to_str().unwrap(),
+            "destination": dest_path.to_str().unwrap()
+        });
+        let result = FileMoveTool.execute(&input).unwrap();
+
+        assert_eq!(result["moved"].as_bool().unwrap(), true);
+        assert_eq!(std::fs::read_to_string(&dest_path).unwrap(), "new content");
+        assert!(!src_path.exists());
+    }
+
+    #[test]
+    fn test_file_move_missing_source() {
+        let input = serde_json::json!({"destination": "/tmp/dest.txt"});
+        let result = FileMoveTool.execute(&input);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_file_move_missing_destination() {
+        let input = serde_json::json!({"source": "/tmp/src.txt"});
+        let result = FileMoveTool.execute(&input);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_file_move_source_not_found() {
+        let input = serde_json::json!({
+            "source": "/nonexistent/source.txt",
+            "destination": "/tmp/dest.txt"
+        });
+        let result = FileMoveTool.execute(&input);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_file_move_source_is_directory() {
+        let dir = tempdir().unwrap();
+        let input = serde_json::json!({
+            "source": dir.path().to_str().unwrap(),
+            "destination": "/tmp/dest.txt"
+        });
+        let result = FileMoveTool.execute(&input);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_file_move_destination_is_directory() {
+        let src = NamedTempFile::new().unwrap();
+        let dest_dir = tempdir().unwrap();
+
+        let input = serde_json::json!({
+            "source": src.path().to_str().unwrap(),
+            "destination": dest_dir.path().to_str().unwrap()
+        });
+        let result = FileMoveTool.execute(&input);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_file_move_creates_parent_dirs() {
+        let dir = tempdir().unwrap();
+        let src_path = dir.path().join("src.txt");
+        let dest_path = dir.path().join("nested/dir/dest.txt");
+        std::fs::write(&src_path, "test content").unwrap();
+
+        let input = serde_json::json!({
+            "source": src_path.to_str().unwrap(),
+            "destination": dest_path.to_str().unwrap()
+        });
+        let result = FileMoveTool.execute(&input).unwrap();
+
+        assert_eq!(result["moved"].as_bool().unwrap(), true);
+        assert!(dest_path.exists());
+        assert!(!src_path.exists());
+    }
+}
