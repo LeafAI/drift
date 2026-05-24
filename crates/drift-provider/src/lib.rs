@@ -102,7 +102,7 @@ pub struct GenerateResponse {
 }
 
 /// Common wrapper for creating aisdk Tool from execute function and metadata.
-fn create_aisdk_tool(
+pub fn create_aisdk_tool(
     name: String,
     description: String,
     input_schema: schemars::Schema,

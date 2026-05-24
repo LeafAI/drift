@@ -49,7 +49,9 @@ pub struct ToolOutput {
     pub error: Option<String>,
 }
 
+pub mod mcp_client;
 pub mod tools;
+pub use mcp_client::McpClientManager;
 pub use tools::directory::{DirectoryCreateTool, DirectoryListTool};
 pub use tools::file::{FileGrepTool, FileInfoTool, FileReadTool, FileSearchTool, FileWriteTool};
 pub use tools::file_ops::{FileAppendTool, FileCopyTool, FileDeleteTool, FileEditTool, FileExistsTool, FileGlobTool, FileMoveTool};
