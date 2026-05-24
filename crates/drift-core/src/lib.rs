@@ -27,6 +27,9 @@ pub enum CoreError {
     #[error("Session not found: {0}")]
     SessionNotFound(String),
 
+    #[error("Session already exists: {0}")]
+    SessionAlreadyExists(String),
+
     #[error("Memory operation failed: {0}")]
     MemoryError(String),
 

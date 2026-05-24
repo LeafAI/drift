@@ -132,16 +132,30 @@ pub fn drift_tool_to_aisdk_tool<T: drift_tools::Tool + 'static>(drift_tool: T) -
 
 /// Creates a ToolList from drift-tools ToolRegistry.
 pub fn create_tool_list_from_registry(registry: &std::sync::Arc<drift_tools::ToolRegistry>) -> ToolList {
+    create_filtered_tool_list_from_registry(registry, None)
+}
+
+/// Creates a ToolList from drift-tools ToolRegistry with optional name filtering.
+/// If filter is None, all tools are included. If filter is Some, only tools with names in the filter are included.
+pub fn create_filtered_tool_list_from_registry(
+    registry: &std::sync::Arc<drift_tools::ToolRegistry>,
+    filter: Option<&[String]>,
+) -> ToolList {
     let mut tools = Vec::new();
     for tool_name in registry.list() {
+        if let Some(filter_names) = filter {
+            if !filter_names.contains(&tool_name) {
+                continue;
+            }
+        }
         if let Some(tool) = registry.get(&tool_name) {
             let name = tool.name().to_string();
             let description = tool.description().to_string();
             let input_schema = tool.parameters_schema();
-            
+
             let tool_name_clone = tool_name.clone();
             let registry_arc = std::sync::Arc::clone(registry);
-            
+
             let aisdk_tool = create_aisdk_tool(name, description, input_schema, move |input| {
                 if let Some(t) = registry_arc.get(&tool_name_clone) {
                     t.execute(&input)
@@ -1250,6 +1264,160 @@ mod tests {
         let aisdk_tool = drift_tool_to_aisdk_tool(TestTool);
         assert_eq!(aisdk_tool.name, "test/tool");
         assert_eq!(aisdk_tool.description, "A test tool");
+    }
+
+    #[test]
+    fn test_create_filtered_tool_list_from_registry_no_filter() {
+        use drift_tools::ToolRegistry;
+        use std::sync::Arc;
+
+        struct TestTool1;
+        impl drift_tools::Tool for TestTool1 {
+            fn name(&self) -> &str { "tool1" }
+            fn description(&self) -> &str { "Test tool 1" }
+            fn execute(
+                &self,
+                _input: &serde_json::Value,
+            ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+                Ok(serde_json::json!({ "result": "tool1" }))
+            }
+        }
+
+        struct TestTool2;
+        impl drift_tools::Tool for TestTool2 {
+            fn name(&self) -> &str { "tool2" }
+            fn description(&self) -> &str { "Test tool 2" }
+            fn execute(
+                &self,
+                _input: &serde_json::Value,
+            ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+                Ok(serde_json::json!({ "result": "tool2" }))
+            }
+        }
+
+        let mut registry = ToolRegistry::new();
+        registry.register("tool1", TestTool1);
+        registry.register("tool2", TestTool2);
+        let registry = Arc::new(registry);
+
+        let tool_list = create_filtered_tool_list_from_registry(&registry, None);
+        let tools = tool_list.tools.lock().unwrap();
+
+        assert_eq!(tools.len(), 2);
+    }
+
+    #[test]
+    fn test_create_filtered_tool_list_from_registry_with_filter() {
+        use drift_tools::ToolRegistry;
+        use std::sync::Arc;
+
+        struct TestTool1;
+        impl drift_tools::Tool for TestTool1 {
+            fn name(&self) -> &str { "tool1" }
+            fn description(&self) -> &str { "Test tool 1" }
+            fn execute(
+                &self,
+                _input: &serde_json::Value,
+            ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+                Ok(serde_json::json!({ "result": "tool1" }))
+            }
+        }
+
+        struct TestTool2;
+        impl drift_tools::Tool for TestTool2 {
+            fn name(&self) -> &str { "tool2" }
+            fn description(&self) -> &str { "Test tool 2" }
+            fn execute(
+                &self,
+                _input: &serde_json::Value,
+            ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+                Ok(serde_json::json!({ "result": "tool2" }))
+            }
+        }
+
+        struct TestTool3;
+        impl drift_tools::Tool for TestTool3 {
+            fn name(&self) -> &str { "tool3" }
+            fn description(&self) -> &str { "Test tool 3" }
+            fn execute(
+                &self,
+                _input: &serde_json::Value,
+            ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+                Ok(serde_json::json!({ "result": "tool3" }))
+            }
+        }
+
+        let mut registry = ToolRegistry::new();
+        registry.register("tool1", TestTool1);
+        registry.register("tool2", TestTool2);
+        registry.register("tool3", TestTool3);
+        let registry = Arc::new(registry);
+
+        let filter = vec!["tool1".to_string(), "tool3".to_string()];
+        let tool_list = create_filtered_tool_list_from_registry(&registry, Some(&filter));
+        let tools = tool_list.tools.lock().unwrap();
+
+        assert_eq!(tools.len(), 2);
+        let tool_names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
+        assert!(tool_names.contains(&"tool1"));
+        assert!(tool_names.contains(&"tool3"));
+        assert!(!tool_names.contains(&"tool2"));
+    }
+
+    #[test]
+    fn test_create_filtered_tool_list_from_registry_empty_filter() {
+        use drift_tools::ToolRegistry;
+        use std::sync::Arc;
+
+        struct TestTool;
+        impl drift_tools::Tool for TestTool {
+            fn name(&self) -> &str { "tool1" }
+            fn description(&self) -> &str { "Test tool" }
+            fn execute(
+                &self,
+                _input: &serde_json::Value,
+            ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+                Ok(serde_json::json!({ "result": "tool1" }))
+            }
+        }
+
+        let mut registry = ToolRegistry::new();
+        registry.register("tool1", TestTool);
+        let registry = Arc::new(registry);
+
+        let filter = Vec::new();
+        let tool_list = create_filtered_tool_list_from_registry(&registry, Some(&filter));
+        let tools = tool_list.tools.lock().unwrap();
+
+        assert!(tools.is_empty());
+    }
+
+    #[test]
+    fn test_create_filtered_tool_list_from_registry_nonexistent_filter() {
+        use drift_tools::ToolRegistry;
+        use std::sync::Arc;
+
+        struct TestTool;
+        impl drift_tools::Tool for TestTool {
+            fn name(&self) -> &str { "tool1" }
+            fn description(&self) -> &str { "Test tool" }
+            fn execute(
+                &self,
+                _input: &serde_json::Value,
+            ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+                Ok(serde_json::json!({ "result": "tool1" }))
+            }
+        }
+
+        let mut registry = ToolRegistry::new();
+        registry.register("tool1", TestTool);
+        let registry = Arc::new(registry);
+
+        let filter = vec!["nonexistent".to_string()];
+        let tool_list = create_filtered_tool_list_from_registry(&registry, Some(&filter));
+        let tools = tool_list.tools.lock().unwrap();
+
+        assert!(tools.is_empty());
     }
 
     #[test]

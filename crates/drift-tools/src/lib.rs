@@ -50,9 +50,11 @@ pub struct ToolOutput {
 }
 
 pub mod tools;
-pub use tools::file::{FileReadTool, FileWriteTool};
+pub use tools::directory::{DirectoryCreateTool, DirectoryListTool};
+pub use tools::file::{FileGrepTool, FileInfoTool, FileReadTool, FileSearchTool, FileWriteTool};
+pub use tools::file_ops::{FileAppendTool, FileCopyTool, FileDeleteTool, FileEditTool, FileExistsTool, FileGlobTool, FileMoveTool};
 pub use tools::shell::ShellExecTool;
-pub use tools::web::WebFetchTool;
+pub use tools::web::{WebDownloadTool, WebFetchTool};
 
 pub struct ToolRegistry {
     tools: std::collections::HashMap<String, Box<dyn Tool + Sync + Send>>,
