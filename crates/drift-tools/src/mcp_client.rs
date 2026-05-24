@@ -1,4 +1,10 @@
-use std::collections::HashMap;
+use rmcp::handler::client::ClientHandler;
+use rmcp::model::{CallToolRequestParams, JsonObject};
+use rmcp::service::{ClientInitializeError, RoleClient, RunningService, ServiceError, ServiceExt};
+use rmcp::transport::child_process::TokioChildProcess;
+use rmcp::ErrorData as RmcpError;
+use serde_json::Value;
+use std::fmt;
 use thiserror::Error;
 
 #[derive(Error, Debug)]
@@ -17,27 +23,50 @@ pub enum McpError {
 
     #[error("IO error: {0}")]
     IoError(#[from] std::io::Error),
+
+    #[error("MCP initialization error: {0}")]
+    InitializationError(String),
+
+    #[error("MCP service error: {0}")]
+    ServiceError(String),
 }
+
+impl From<RmcpError> for McpError {
+    fn from(err: RmcpError) -> Self {
+        McpError::ClientError(err.to_string())
+    }
+}
+
+impl From<ClientInitializeError> for McpError {
+    fn from(err: ClientInitializeError) -> Self {
+        McpError::InitializationError(err.to_string())
+    }
+}
+
+impl From<ServiceError> for McpError {
+    fn from(err: ServiceError) -> Self {
+        McpError::ServiceError(err.to_string())
+    }
+}
+
+#[derive(Clone)]
+struct DriftClientHandler;
+
+impl fmt::Debug for DriftClientHandler {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DriftClientHandler").finish()
+    }
+}
+
+impl ClientHandler for DriftClientHandler {}
 
 pub struct McpClientManager {
-    servers: HashMap<String, McpServerInfo>,
-}
-
-struct McpServerInfo {
-    #[allow(dead_code)]
-    name: String,
-    #[allow(dead_code)]
-    command: String,
-    #[allow(dead_code)]
-    args: Vec<String>,
-    tools: Vec<String>,
+    servers: Vec<(String, RunningService<RoleClient, DriftClientHandler>)>,
 }
 
 impl McpClientManager {
     pub fn new() -> Self {
-        Self {
-            servers: HashMap::new(),
-        }
+        Self { servers: Vec::new() }
     }
 
     pub async fn add_server(
@@ -46,40 +75,63 @@ impl McpClientManager {
         command: String,
         args: Vec<String>,
     ) -> Result<(), McpError> {
-        let tools = Vec::new();
+        let mut cmd = tokio::process::Command::new(command);
+        cmd.args(args);
+        let child = TokioChildProcess::new(cmd)?;
+        let handler = DriftClientHandler;
+        let running_service = handler.serve(child).await?;
 
-        let server_info = McpServerInfo {
-            name: name.clone(),
-            command,
-            args,
-            tools,
-        };
-
-        self.servers.insert(name, server_info);
+        self.servers.push((name, running_service));
         Ok(())
     }
 
-    pub fn list_tools(&self) -> Vec<String> {
-        self.servers
-            .values()
-            .flat_map(|server| server.tools.clone())
-            .collect()
+    pub async fn list_tools(&self) -> Result<Vec<String>, McpError> {
+        let mut all_tools = Vec::new();
+
+        for (_, running_service) in &self.servers {
+            let tools = running_service.list_all_tools().await?;
+            for tool in tools {
+                all_tools.push(tool.name.to_string());
+            }
+        }
+
+        Ok(all_tools)
     }
 
     pub async fn execute_tool(
         &self,
         tool_name: &str,
-        arguments: serde_json::Value,
-    ) -> Result<serde_json::Value, McpError> {
-        for (_, server) in &self.servers {
-            if server.tools.contains(&tool_name.to_string()) {
-                let _ = arguments;
-                return Ok(serde_json::json!({
-                    "status": "not_implemented",
-                    "message": "MCP tool execution requires real server connection"
-                }));
+        arguments: Value,
+    ) -> Result<Value, McpError> {
+        let args_map = if arguments.is_object() {
+            match arguments {
+                Value::Object(map) => {
+                    let mut json_obj = JsonObject::new();
+                    for (k, v) in map {
+                        json_obj.insert(k, v);
+                    }
+                    Some(json_obj)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        for (_, running_service) in &self.servers {
+            let tools = running_service.list_all_tools().await?;
+
+            if tools.iter().any(|t| t.name == tool_name) {
+                let mut params = CallToolRequestParams::new(tool_name.to_string());
+                if let Some(args) = args_map {
+                    params = params.with_arguments(args);
+                }
+
+                let result = running_service.call_tool(params).await?;
+                return Ok(serde_json::to_value(result)?);
             }
         }
+
         Err(McpError::ToolNotFound(tool_name.to_string()))
     }
 }
@@ -100,25 +152,34 @@ mod tests {
         assert!(manager.servers.is_empty());
     }
 
-    #[test]
-    fn test_mcp_client_manager_list_empty() {
-        let manager = McpClientManager::new();
-        let tools = manager.list_tools();
-        assert!(tools.is_empty());
-    }
-
     #[tokio::test]
-    async fn test_mcp_client_manager_add_server() {
+    async fn test_mcp_client_manager_add_server_failure() {
         let mut manager = McpClientManager::new();
         let result = manager
             .add_server(
                 "test-server".to_string(),
-                "node".to_string(),
-                vec!["server.js".to_string()],
+                "nonexistent-command-xyz".to_string(),
+                vec![],
             )
             .await;
-        assert!(result.is_ok());
-        assert_eq!(manager.servers.len(), 1);
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_mcp_client_manager_execute_nonexistent() {
+        let manager = McpClientManager::new();
+        let result = manager
+            .execute_tool("nonexistent-tool", serde_json::json!({}))
+            .await;
+        assert!(result.is_err());
+        assert!(matches!(result.unwrap_err(), McpError::ToolNotFound(_)));
+    }
+
+    #[tokio::test]
+    async fn test_mcp_client_manager_list_empty() {
+        let manager = McpClientManager::new();
+        let tools = manager.list_tools().await.unwrap();
+        assert!(tools.is_empty());
     }
 
     #[test]
