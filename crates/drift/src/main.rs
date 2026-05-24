@@ -12,7 +12,7 @@ use drift_provider::DriftProviderConfig;
 use drift_tools::{
     DirectoryCreateTool, DirectoryListTool, FileAppendTool, FileCopyTool, FileDeleteTool,
     FileEditTool, FileExistsTool, FileGlobTool, FileGrepTool, FileInfoTool, FileMoveTool,
-    FileReadTool, FileSearchTool, FileWriteTool, ShellExecTool, ToolRegistry, WebDownloadTool,
+    FileReadTool, FileSearchTool, FileWriteTool, McpClientManager, ShellExecTool, ToolRegistry, WebDownloadTool,
     WebFetchTool,
 };
 use std::error::Error;
@@ -169,7 +169,8 @@ async fn run_serve(args: ServeArgs) -> Result<(), Box<dyn Error>> {
         project_name,
     );
 
-    let server = AcpServer::new(config, tool_registry, session_manager)
+    let mcp_client_manager = McpClientManager::new();
+    let server = AcpServer::new(config, tool_registry, mcp_client_manager, session_manager)
         .map_err(|e| format!("Failed to create ACP server: {}", e))?;
 
     tracing::info!("ACP server created, starting stdio transport...");
@@ -243,7 +244,8 @@ async fn run_loops(args: LoopsArgs) -> Result<(), Box<dyn Error>> {
             project_name,
         );
 
-        let server = AcpServer::new(config, tool_registry, session_manager)
+        let mcp_client_manager = McpClientManager::new();
+        let server = AcpServer::new(config, tool_registry, mcp_client_manager, session_manager)
             .map_err(|e| format!("Failed to create ACP server: {}", e))?;
 
         let result = acp_server::AcpServer::run_agent_loop_with_definition(
