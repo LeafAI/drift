@@ -17,10 +17,10 @@ use drift_core::{
     LoopDefinition, LoopEngine, SessionId as DriftSessionId, SessionManager, TrajectoryEvent,
 };
 use drift_provider::{
-    create_filtered_tool_list_from_registry, create_tool_list_from_registry, DriftProvider,
-    DriftProviderConfig, TextGenerator, ToolCall, ToolResult,
+    create_aisdk_tool, create_filtered_tool_list_from_registry, create_tool_list_from_registry,
+    DriftProvider, DriftProviderConfig, TextGenerator, ToolCall, ToolResult,
 };
-use drift_tools::ToolRegistry;
+use drift_tools::{McpClientManager, ToolRegistry};
 use std::sync::Arc;
 use thiserror::Error;
 use tokio::sync::Mutex;
@@ -70,6 +70,8 @@ pub struct ServerState {
     pub provider: Arc<Mutex<dyn TextGenerator>>,
     /// Registry of available tools.
     pub tool_registry: Arc<ToolRegistry>,
+    /// Manager for MCP client connections.
+    pub mcp_client_manager: Arc<McpClientManager>,
     /// Session manager with optional persistence.
     pub session_manager: SessionManager,
 }
@@ -102,6 +104,7 @@ impl AcpServer {
     pub fn new(
         provider_config: DriftProviderConfig,
         tool_registry: ToolRegistry,
+        mcp_client_manager: McpClientManager,
         session_manager: SessionManager,
     ) -> AcpServerResult<Self> {
         let provider = DriftProvider::new(provider_config)?;
@@ -111,6 +114,7 @@ impl AcpServer {
             loop_engine: Arc::new(Mutex::new(loop_engine)),
             provider: Arc::new(Mutex::new(provider)) as Arc<Mutex<dyn TextGenerator>>,
             tool_registry: Arc::new(tool_registry),
+            mcp_client_manager: Arc::new(mcp_client_manager),
             session_manager,
         };
 
@@ -376,7 +380,10 @@ impl AcpServer {
         registry: &Arc<ToolRegistry>,
         tool_calls: &[ToolCall],
     ) -> Vec<ToolResult> {
+        #[cfg(not(test))]
         const DEFAULT_TOOL_TIMEOUT_SECS: u64 = 30;
+        #[cfg(test)]
+        const DEFAULT_TOOL_TIMEOUT_SECS: u64 = 1;
 
         let mut handles = Vec::with_capacity(tool_calls.len());
 
@@ -443,13 +450,14 @@ impl AcpServer {
 
         results
             .into_iter()
-            .map(|result| match result {
+            .zip(tool_calls.iter())
+            .map(|(result, tool_call)| match result {
                 Ok(tool_result) => tool_result,
                 Err(join_error) => ToolResult {
-                    name: "unknown".to_string(),
+                    name: tool_call.name.clone(),
                     content: serde_json::json!({ "error": format!("Tool task failed: {}", join_error) }),
                     is_error: true,
-                    id: None,
+                    id: tool_call.id.clone(),
                 },
             })
             .collect()
@@ -560,6 +568,7 @@ impl AcpServer {
         const MAX_TOOL_ITERATIONS: u32 = 10;
         let mut iteration = 0;
         let mut final_response = String::new();
+        let mut progress_prompt_index = 0;
 
         while iteration < max_iterations {
             let mut tool_iteration = 0;
@@ -580,6 +589,37 @@ impl AcpServer {
                     &state.tool_registry,
                     tool_filter,
                 );
+
+                if !loop_def.mcp_tools.is_empty() {
+                    let mcp_tools = state.mcp_client_manager.list_tools();
+                    let mut tools = tool_list.tools.lock().unwrap();
+                    for mcp_tool_name in &loop_def.mcp_tools {
+                        if mcp_tools.contains(mcp_tool_name) {
+                            let mcp_manager_clone = Arc::clone(&state.mcp_client_manager);
+                            let mcp_tool_name_clone = mcp_tool_name.clone();
+                            let aisdk_tool = create_aisdk_tool(
+                                mcp_tool_name.clone(),
+                                format!("MCP tool: {}", mcp_tool_name),
+                                serde_json::from_value(serde_json::json!({
+                                    "type": "object",
+                                    "additionalProperties": true
+                                })).unwrap(),
+                                move |input| {
+                                    let mcp_manager = mcp_manager_clone.clone();
+                                    let tool_name = mcp_tool_name_clone.clone();
+                                    futures::executor::block_on(async move {
+                                        match mcp_manager.execute_tool(&tool_name, input).await {
+                                            Ok(result) => Ok(result.to_string()),
+                                            Err(e) => Err(e.to_string()),
+                                        }
+                                    })
+                                },
+                            );
+                            tools.push(aisdk_tool);
+                        }
+                    }
+                }
+
                 let tools_option = if tool_list.tools.lock().unwrap().is_empty() {
                     None
                 } else {
@@ -680,18 +720,53 @@ impl AcpServer {
                 )));
             }
 
+            if !loop_def.progress_prompts.is_empty() {
+                let prompt = &loop_def.progress_prompts[progress_prompt_index % loop_def.progress_prompts.len()];
+                state
+                    .session_manager
+                    .add_message(&session_id_struct, Message::User(prompt.clone().into()))
+                    .await?;
+                progress_prompt_index += 1;
+            }
+
             let state_loop = {
                 let mut loop_engine = state.loop_engine.lock().await;
                 loop_engine.run_iteration(&session_id_struct, Some(&current_response_text))?
             };
 
             if state_loop == drift_core::LoopState::Terminated {
+                let has_goal_check = loop_def.termination.iter().any(|t| {
+                    matches!(t, drift_core::TerminationConfig::GoalCheck { .. })
+                });
+
+                if has_goal_check {
+                    let mut loop_engine = state.loop_engine.lock().await;
+                    loop_engine.request_confirmation(&session_id_struct)?;
+                    final_response = format!(
+                        "[CONFIRMATION REQUIRED] Goal completed: {}. Reply to confirm termination.",
+                        current_response_text
+                    );
+                    break;
+                }
+
                 final_response = current_response_text;
                 break;
             }
 
             final_response = current_response_text;
             iteration += 1;
+        }
+
+        let needs_confirmation = {
+            let loop_engine = state.loop_engine.lock().await;
+            loop_engine
+                .get_loop(&session_id_struct)
+                .map(|l| l.state == drift_core::LoopState::WaitingConfirm)
+                .unwrap_or(false)
+        };
+
+        if needs_confirmation {
+            return Ok(final_response);
         }
 
         let outcome = {
@@ -703,7 +778,20 @@ impl AcpServer {
         Ok(final_response)
     }
 
-    /// Gets a reference to the server state.
+    /// Confirms a loop that is waiting for human approval and completes it.
+    pub async fn confirm_agent_loop(
+        state: ServerState,
+        session_id: &str,
+    ) -> AcpServerResult<String> {
+        let session_id_struct = DriftSessionId(session_id.to_string());
+        let mut loop_engine = state.loop_engine.lock().await;
+        loop_engine.confirm_termination(&session_id_struct)?;
+        let outcome = loop_engine.terminate_loop(&session_id_struct)?;
+        info!("Agent loop confirmed and completed: {}", outcome.summary);
+        Ok(outcome.summary)
+    }
+
+    /// Gets the current state of an agent loop.
     pub fn state(&self) -> &ServerState {
         &self.state
     }
@@ -717,6 +805,7 @@ impl AcpServer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use drift_core::LoopState;
     use drift_provider::{GenerateResponse, MockProvider};
     use drift_tools::Tool as DriftTool;
     use serde_json::Value;
@@ -766,9 +855,10 @@ mod tests {
         let config =
             DriftProviderConfig::new("openai", "gpt-4o").with_api_key("test-key");
         let registry = ToolRegistry::new();
+        let mcp_manager = McpClientManager::new();
         let session_manager = make_session_manager();
 
-        let server = AcpServer::new(config, registry, session_manager).unwrap();
+        let server = AcpServer::new(config, registry, mcp_manager, session_manager).unwrap();
         assert!(server.list_tools().is_empty());
     }
 
@@ -778,9 +868,10 @@ mod tests {
             DriftProviderConfig::new("openai", "gpt-4o").with_api_key("test-key");
         let mut registry = ToolRegistry::new();
         registry.register("mock_tool", MockTool);
+        let mcp_manager = McpClientManager::new();
         let session_manager = make_session_manager();
 
-        let server = AcpServer::new(config, registry, session_manager).unwrap();
+        let server = AcpServer::new(config, registry, mcp_manager, session_manager).unwrap();
         let tools = server.list_tools();
         assert_eq!(tools.len(), 1);
         assert!(tools.contains(&"mock_tool".to_string()));
@@ -791,9 +882,10 @@ mod tests {
         let config =
             DriftProviderConfig::new("openai", "gpt-4o").with_api_key("test-key");
         let registry = ToolRegistry::new();
+        let mcp_manager = McpClientManager::new();
         let session_manager = make_session_manager();
 
-        let server = AcpServer::new(config, registry, session_manager).unwrap();
+        let server = AcpServer::new(config, registry, mcp_manager, session_manager).unwrap();
         let state = server.state();
         assert!(state.tool_registry.list().is_empty());
     }
@@ -1301,6 +1393,86 @@ mod tests {
         assert_eq!(results[2].id, Some("call-3".to_string()));
     }
 
+    #[tokio::test]
+    async fn test_execute_tool_calls_join_error_preserves_identity_fallback() {
+        let mut registry = ToolRegistry::new();
+        registry.register("mock_tool", MockTool);
+        let registry = Arc::new(registry);
+
+        let tool_calls = vec![
+            ToolCall {
+                name: "mock_tool".to_string(),
+                arguments: serde_json::json!({ "id": 1 }),
+                id: Some("call-1".to_string()),
+            },
+            ToolCall {
+                name: "mock_tool".to_string(),
+                arguments: serde_json::json!({ "id": 2 }),
+                id: Some("call-2".to_string()),
+            },
+        ];
+
+        let results = AcpServer::execute_tool_calls(&registry, &tool_calls).await;
+
+        assert_eq!(results.len(), 2);
+        for (i, result) in results.iter().enumerate() {
+            assert_eq!(result.name, "mock_tool");
+            assert_eq!(result.id, Some(format!("call-{}", i + 1)));
+            assert!(!result.is_error);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_execute_tool_calls_timeout_preserves_tool_identity() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct HangingTool {
+            started: Arc<AtomicBool>,
+        }
+
+        impl DriftTool for HangingTool {
+            fn name(&self) -> &str {
+                "hanging_tool"
+            }
+
+            fn description(&self) -> &str {
+                "Hangs to test timeout scenarios"
+            }
+
+            fn execute(
+                &self,
+                _input: &Value,
+            ) -> Result<Value, Box<dyn Error + Send + Sync>> {
+                self.started.store(true, Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_secs(5));
+                Ok(serde_json::json!({ "done": true }))
+            }
+        }
+
+        let started = Arc::new(AtomicBool::new(false));
+        let mut registry = ToolRegistry::new();
+        registry.register("hanging_tool", HangingTool {
+            started: started.clone(),
+        });
+        let registry = Arc::new(registry);
+
+        let tool_calls = vec![
+            ToolCall {
+                name: "hanging_tool".to_string(),
+                arguments: serde_json::json!({}),
+                id: Some("call-timeout-1".to_string()),
+            },
+        ];
+
+        let results = AcpServer::execute_tool_calls(&registry, &tool_calls).await;
+
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].name, "hanging_tool");
+        assert_eq!(results[0].id, Some("call-timeout-1".to_string()));
+        assert!(results[0].is_error);
+        assert!(results[0].content["error"].as_str().unwrap().contains("timed out"));
+    }
+
     // ========================================================================
     // Agent Loop with Tool Calling Tests
     // ========================================================================
@@ -1583,6 +1755,7 @@ termination:
             loop_engine: Arc::new(tokio::sync::Mutex::new(LoopEngine::new())),
             provider,
             tool_registry: Arc::new(tool_registry),
+            mcp_client_manager: Arc::new(McpClientManager::new()),
             session_manager: make_session_manager(),
         };
 
@@ -1623,6 +1796,412 @@ termination:
         assert!(
             engine.get_loop(&DriftSessionId("e2e-test-session".to_string())).is_none(),
             "Loop should be removed after termination"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_loop_engine_terminated_state() {
+        let mut engine = LoopEngine::new();
+        let yaml = r#"
+name: terminated_state_test
+description: Test loop engine Terminated state
+goal: Verify loop engine transitions to Terminated state
+tools:
+  - mock_tool
+termination:
+  - type: MaxIterations
+    config:
+      max: 2
+"#;
+        let loop_def = LoopDefinition::from_yaml(yaml).unwrap();
+        let session_id = DriftSessionId("terminated-state-test".to_string());
+
+        engine.start_loop(session_id.clone(), loop_def).unwrap();
+
+        let state1 = engine.run_iteration(&session_id, None).unwrap();
+        assert_eq!(state1, LoopState::Running);
+
+        let state2 = engine.run_iteration(&session_id, None).unwrap();
+        assert_eq!(state2, LoopState::Terminated);
+
+        let active_loop = engine.get_loop(&session_id).unwrap();
+        assert_eq!(active_loop.state, LoopState::Terminated);
+        assert_eq!(active_loop.iteration, 2);
+    }
+
+    #[tokio::test]
+    async fn test_agent_loop_with_progress_prompts() {
+        let responses = vec![
+            GenerateResponse {
+                text: "Iteration 1 complete.".to_string(),
+                tool_calls: vec![],
+                is_finished: true,
+            },
+            GenerateResponse {
+                text: "Iteration 2 complete.".to_string(),
+                tool_calls: vec![],
+                is_finished: true,
+            },
+            GenerateResponse {
+                text: "Iteration 3 complete.".to_string(),
+                tool_calls: vec![],
+                is_finished: true,
+            },
+        ];
+
+        let mock = MockProvider::new(responses);
+        let provider: Arc<tokio::sync::Mutex<dyn TextGenerator>> =
+            Arc::new(tokio::sync::Mutex::new(mock));
+
+        let tool_registry = ToolRegistry::new();
+        let session_manager = make_session_manager();
+        let session_id = "progress-prompts-test-session";
+
+        let state = ServerState {
+            loop_engine: Arc::new(tokio::sync::Mutex::new(LoopEngine::new())),
+            provider,
+            tool_registry: Arc::new(tool_registry),
+            mcp_client_manager: Arc::new(McpClientManager::new()),
+            session_manager: session_manager.clone(),
+        };
+
+        let progress_prompts = vec![
+            "Progress: Keep going, you're doing great!".to_string(),
+            "Progress: Almost there! One more step.".to_string(),
+        ];
+
+        let loop_def = LoopDefinition {
+            name: "progress-test-loop".to_string(),
+            description: "Test loop with progress prompts".to_string(),
+            goal: "Complete the task with progress prompts".to_string(),
+            tools: Vec::new(),
+            mcp_tools: Vec::new(),
+            progress_prompts: progress_prompts.clone(),
+            termination: vec![drift_core::TerminationConfig::MaxIterations { max: 3 }],
+        };
+
+        let result = AcpServer::run_agent_loop_with_definition(
+            state,
+            session_id,
+            loop_def,
+        )
+        .await;
+
+        assert!(
+            result.is_ok(),
+            "Agent loop should complete: {:?}",
+            result.err()
+        );
+
+        let messages = session_manager
+            .get_messages(&DriftSessionId(session_id.to_string()))
+            .await
+            .unwrap();
+
+        let user_message_count = messages
+            .iter()
+            .filter(|msg| matches!(msg, Message::User(_)))
+            .count();
+
+        let assistant_message_count = messages
+            .iter()
+            .filter(|msg| matches!(msg, Message::Assistant(_)))
+            .count();
+
+        assert_eq!(
+            user_message_count, 4,
+            "Should have 4 user messages (goal + 3 progress prompts), got: {}",
+            user_message_count
+        );
+        assert_eq!(
+            assistant_message_count, 3,
+            "Should have 3 assistant messages, got: {}",
+            assistant_message_count
+        );
+    }
+
+    #[tokio::test]
+    async fn test_agent_loop_progress_prompts_cycling() {
+        let responses = vec![
+            GenerateResponse {
+                text: "Iteration 1 done.".to_string(),
+                tool_calls: vec![],
+                is_finished: true,
+            },
+            GenerateResponse {
+                text: "Iteration 2 done.".to_string(),
+                tool_calls: vec![],
+                is_finished: true,
+            },
+            GenerateResponse {
+                text: "Iteration 3 done.".to_string(),
+                tool_calls: vec![],
+                is_finished: true,
+            },
+            GenerateResponse {
+                text: "Iteration 4 done.".to_string(),
+                tool_calls: vec![],
+                is_finished: true,
+            },
+        ];
+
+        let mock = MockProvider::new(responses);
+        let provider: Arc<tokio::sync::Mutex<dyn TextGenerator>> =
+            Arc::new(tokio::sync::Mutex::new(mock));
+
+        let tool_registry = ToolRegistry::new();
+        let session_manager = make_session_manager();
+        let session_id = "progress-cycling-test";
+
+        let state = ServerState {
+            loop_engine: Arc::new(tokio::sync::Mutex::new(LoopEngine::new())),
+            provider,
+            tool_registry: Arc::new(tool_registry),
+            mcp_client_manager: Arc::new(McpClientManager::new()),
+            session_manager: session_manager.clone(),
+        };
+
+        let progress_prompts = vec![
+            "Progress prompt A".to_string(),
+            "Progress prompt B".to_string(),
+        ];
+
+        let loop_def = LoopDefinition {
+            name: "cycling-test-loop".to_string(),
+            description: "Test progress prompt cycling".to_string(),
+            goal: "Test cycling through progress prompts".to_string(),
+            tools: Vec::new(),
+            mcp_tools: Vec::new(),
+            progress_prompts: progress_prompts.clone(),
+            termination: vec![drift_core::TerminationConfig::MaxIterations { max: 4 }],
+        };
+
+        let result = AcpServer::run_agent_loop_with_definition(
+            state,
+            session_id,
+            loop_def,
+        )
+        .await;
+
+        assert!(result.is_ok(), "Agent loop should complete");
+
+        let messages = session_manager
+            .get_messages(&DriftSessionId(session_id.to_string()))
+            .await
+            .unwrap();
+
+        let user_message_count = messages
+            .iter()
+            .filter(|msg| matches!(msg, Message::User(_)))
+            .count();
+
+        let assistant_message_count = messages
+            .iter()
+            .filter(|msg| matches!(msg, Message::Assistant(_)))
+            .count();
+
+        assert_eq!(
+            user_message_count, 5,
+            "Should have 5 user messages (goal + 4 progress prompts), got: {}",
+            user_message_count
+        );
+        assert_eq!(
+            assistant_message_count, 4,
+            "Should have 4 assistant messages, got: {}",
+            assistant_message_count
+        );
+    }
+
+    #[tokio::test]
+    async fn test_agent_loop_no_progress_prompts() {
+        let responses = vec![
+            GenerateResponse {
+                text: "Iteration 1 done.".to_string(),
+                tool_calls: vec![],
+                is_finished: true,
+            },
+            GenerateResponse {
+                text: "Iteration 2 done.".to_string(),
+                tool_calls: vec![],
+                is_finished: true,
+            },
+        ];
+
+        let mock = MockProvider::new(responses);
+        let provider: Arc<tokio::sync::Mutex<dyn TextGenerator>> =
+            Arc::new(tokio::sync::Mutex::new(mock));
+
+        let tool_registry = ToolRegistry::new();
+        let session_manager = make_session_manager();
+        let session_id = "no-progress-test";
+
+        let state = ServerState {
+            loop_engine: Arc::new(tokio::sync::Mutex::new(LoopEngine::new())),
+            provider,
+            tool_registry: Arc::new(tool_registry),
+            mcp_client_manager: Arc::new(McpClientManager::new()),
+            session_manager: session_manager.clone(),
+        };
+
+        let loop_def = LoopDefinition {
+            name: "no-progress-loop".to_string(),
+            description: "Test loop without progress prompts".to_string(),
+            goal: "Test no progress prompts".to_string(),
+            tools: Vec::new(),
+            mcp_tools: Vec::new(),
+            progress_prompts: Vec::new(),
+            termination: vec![drift_core::TerminationConfig::MaxIterations { max: 2 }],
+        };
+
+        let result = AcpServer::run_agent_loop_with_definition(
+            state,
+            session_id,
+            loop_def,
+        )
+        .await;
+
+        assert!(result.is_ok(), "Agent loop should complete");
+
+        let messages = session_manager
+            .get_messages(&DriftSessionId(session_id.to_string()))
+            .await
+            .unwrap();
+
+        let user_message_count = messages
+            .iter()
+            .filter(|msg| matches!(msg, Message::User(_)))
+            .count();
+
+        assert_eq!(
+            user_message_count, 1,
+            "Should have only 1 user message (goal, no progress prompts), got: {}",
+            user_message_count
+        );
+    }
+
+    // ========================================================================
+    // Human-in-the-Loop Confirmation Tests
+    // ========================================================================
+
+    #[tokio::test]
+    async fn test_agent_loop_confirmation_flow() {
+        let responses = vec![
+            GenerateResponse {
+                text: "I have write a hello world program in Rust as requested".to_string(),
+                tool_calls: vec![],
+                is_finished: true,
+            },
+        ];
+
+        let mock = MockProvider::new(responses);
+        let provider: Arc<tokio::sync::Mutex<dyn TextGenerator>> =
+            Arc::new(tokio::sync::Mutex::new(mock));
+
+        let state = ServerState {
+            loop_engine: Arc::new(tokio::sync::Mutex::new(LoopEngine::new())),
+            provider,
+            tool_registry: Arc::new(ToolRegistry::new()),
+            mcp_client_manager: Arc::new(McpClientManager::new()),
+            session_manager: make_session_manager(),
+        };
+
+        let loop_def = LoopDefinition {
+            name: "confirmation-test".to_string(),
+            description: "Test confirmation flow".to_string(),
+            goal: "write a hello world program in Rust".to_string(),
+            tools: Vec::new(),
+            mcp_tools: Vec::new(),
+            progress_prompts: Vec::new(),
+            termination: vec![
+                drift_core::TerminationConfig::GoalCheck {
+                    prompt: "task complete".to_string(),
+                },
+                drift_core::TerminationConfig::MaxIterations { max: 5 },
+            ],
+        };
+
+        let state_clone = state.clone();
+        let session_id = "confirmation-test-session";
+
+        let result = AcpServer::run_agent_loop_with_definition(
+            state_clone,
+            session_id,
+            loop_def,
+        )
+        .await;
+
+        assert!(result.is_ok(), "Loop should complete: {:?}", result.err());
+        let text = result.unwrap();
+        assert!(
+            text.contains("CONFIRMATION REQUIRED"),
+            "Should return confirmation prompt, got: {}",
+            text
+        );
+
+        let loop_state = {
+            let engine = state.loop_engine.lock().await;
+            engine
+                .get_loop(&DriftSessionId(session_id.to_string()))
+                .map(|l| l.state.clone())
+        };
+        assert_eq!(
+            loop_state,
+            Some(LoopState::WaitingConfirm),
+            "Loop should be WaitingConfirm state, got: {:?}",
+            loop_state
+        );
+
+        let confirmed = AcpServer::confirm_agent_loop(state, session_id).await;
+        assert!(confirmed.is_ok(), "Confirmation should succeed: {:?}", confirmed.err());
+        assert!(
+            confirmed.unwrap().contains("completed successfully"),
+            "Should return completion summary"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_agent_loop_confirmation_not_needed_without_goal_check() {
+        let responses = vec![GenerateResponse {
+            text: "Task done.".to_string(),
+            tool_calls: vec![],
+            is_finished: true,
+        }];
+
+        let mock = MockProvider::new(responses);
+        let provider: Arc<tokio::sync::Mutex<dyn TextGenerator>> =
+            Arc::new(tokio::sync::Mutex::new(mock));
+
+        let state = ServerState {
+            loop_engine: Arc::new(tokio::sync::Mutex::new(LoopEngine::new())),
+            provider,
+            tool_registry: Arc::new(ToolRegistry::new()),
+            mcp_client_manager: Arc::new(McpClientManager::new()),
+            session_manager: make_session_manager(),
+        };
+
+        let loop_def = LoopDefinition {
+            name: "no-confirmation-test".to_string(),
+            description: "Test without goal check".to_string(),
+            goal: "write a hello world program in Rust".to_string(),
+            tools: Vec::new(),
+            mcp_tools: Vec::new(),
+            progress_prompts: Vec::new(),
+            termination: vec![drift_core::TerminationConfig::MaxIterations { max: 1 }],
+        };
+
+        let result = AcpServer::run_agent_loop_with_definition(
+            state,
+            "no-confirm-session",
+            loop_def,
+        )
+        .await;
+
+        assert!(result.is_ok(), "Loop should complete: {:?}", result.err());
+        let text = result.unwrap();
+        assert!(
+            !text.contains("CONFIRMATION REQUIRED"),
+            "Should NOT require confirmation without GoalCheck, got: {}",
+            text
         );
     }
 }

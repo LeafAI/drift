@@ -11,12 +11,24 @@ for multi-provider LLM support (70+ providers).
 drift/
 ├── crates/
 │   ├── drift/          # Binary entrypoint + CLI (clap)
-│   ├── drift-core/     # Loop engine, session management, memory manager
-│   ├── drift-tools/    # 25 ACP-compatible built-in tools
+│   ├── drift-core/     # Loop engine, session management, persistence, memory
+│   ├── drift-tools/    # 17 ACP-compatible built-in tools + MCP client
 │   └── drift-provider/ # aisdk.rs integration layer + provider factory
 ├── Cargo.toml          # Workspace root
 └── rustfmt.toml
 ```
+
+### Built-in Tools (17)
+
+**File operations:**
+- `file/read`, `file/write`, `file/append`, `file/delete`, `file/copy`, `file/move`
+- `file/edit`, `file/exists`, `file/info`, `file/glob`, `file/grep`, `file/search`
+
+**Directory operations:**
+- `directory/create`, `directory/list`
+
+**Shell & Web:**
+- `shell/exec`, `web/fetch`, `web/download`
 
 ### Loop Engine
 
@@ -33,8 +45,8 @@ Loops are the atomic work units in Drift. Each loop is defined in YAML and conta
 ### Provider Bridge
 
 Drift wraps aisdk.rs to support 70+ LLM providers including OpenAI, Anthropic,
-DeepSeek, Ollama, and more. Provider selection follows a priority chain:
-environment variables → loop definition → global config.
+DeepSeek, Ollama, and more. Provider selection is configured via CLI arguments or
+environment variables.
 
 ## Quick Start
 
@@ -56,39 +68,88 @@ cargo test --workspace
 
 ### Run
 
+Start the ACP server (default mode):
+
 ```bash
 cargo run -- --log-level info
 ```
 
-## Configuration
+With custom provider:
 
-Drift reads configuration from `~/.config/drift.yml`:
-
-```yaml
-provider:
-  type: openai
-  model: gpt-4
-
-loops_dir: ~/.config/drift/
+```bash
+cargo run -- serve --provider anthropic --model claude-sonnet-4-6
 ```
 
-Loop definitions live in `~/.config/drift/` as YAML files:
+### Agent Loops
+
+List available loops:
+
+```bash
+cargo run -- loops --list
+```
+
+Run a loop with a custom goal:
+
+```bash
+cargo run -- loops --run code_review --goal "Review the src directory"
+```
+
+## Usage
+
+### Serve Command
+
+Starts the ACP server for agent-client communication over stdio.
+
+```
+drift serve [OPTIONS]
+
+Options:
+  --provider <TYPE>     Provider type (openai, anthropic, deepseek, llama)
+  --model <NAME>        Model name
+  --api-key <KEY>       API key (or use OPENAI_API_KEY env var)
+  --base-url <URL>      Base URL for the API
+```
+
+### Loops Command
+
+Manage and run pre-defined agent loops.
+
+```
+drift loops [OPTIONS]
+
+Options:
+  --list                List available loops
+  --run <NAME>          Run a specific loop
+  --goal <TEXT>         Goal for the loop (overrides config)
+  --max-iterations <N>  Maximum number of iterations
+  --provider <TYPE>     Provider type
+  --model <NAME>        Model name
+```
+
+### Loop Definitions
+
+Create loop definitions in a `loops/` directory as YAML files:
 
 ```yaml
 name: code_review
-description: Review a pull request
-goal: Identify bugs, security issues, and style violations
+description: Review source code for bugs and issues
+goal: Identify bugs, security issues, and style violations in the codebase
 tools:
   - file/read
-  - shell/grep
+  - file/grep
+  - shell/exec
 termination:
   - type: GoalCheck
     config:
-      prompt: "Have you found all issues?"
+      prompt: "Have you completed the review?"
   - type: MaxIterations
     config:
       max: 10
 ```
+
+## Data Persistence
+
+Session data is stored at `~/.drift/` with project-specific directories.
 
 ## License
 
