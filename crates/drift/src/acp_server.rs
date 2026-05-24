@@ -591,7 +591,7 @@ impl AcpServer {
                 );
 
                 if !loop_def.mcp_tools.is_empty() {
-                    let mcp_tools = state.mcp_client_manager.list_tools();
+                    let mcp_tools = state.mcp_client_manager.list_tools().await.unwrap_or_default();
                     let mut tools = tool_list.tools.lock().unwrap();
                     for mcp_tool_name in &loop_def.mcp_tools {
                         if mcp_tools.contains(mcp_tool_name) {
