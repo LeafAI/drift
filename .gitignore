@@ -17,3 +17,6 @@
 *.log
 
 **/.aia-pm/
+
+# Runtime data
+.drift/
