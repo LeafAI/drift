@@ -7,7 +7,7 @@ pub mod acp_server;
 
 use acp_server::AcpServer;
 use clap::{Parser, Subcommand};
-use drift_core::{SessionManager, WorkflowLoader, WorkflowSource};
+use drift_core::{validate_workflow, SessionManager, WorkflowLoader, WorkflowSource};
 use drift_provider::DriftProviderConfig;
 use drift_tools::{
     DirectoryCreateTool, DirectoryListTool, FileAppendTool, FileCopyTool, FileDeleteTool,
@@ -164,8 +164,18 @@ async fn run_serve(args: ServeArgs) -> Result<(), Box<dyn Error>> {
 
     let workflow_definition = match WorkflowLoader::new().load(&args.r#loop) {
         Ok(wf) => {
-            tracing::info!("Loaded workflow: {}", wf.name);
-            Some(wf)
+            if let Err(errors) = validate_workflow(&wf) {
+                let messages: Vec<String> = errors.iter().map(|e| e.to_string()).collect();
+                tracing::warn!(
+                    "Workflow '{}' failed validation: {}. Falling back to default mode.",
+                    args.r#loop,
+                    messages.join("; ")
+                );
+                None
+            } else {
+                tracing::info!("Loaded workflow: {}", wf.name);
+                Some(wf)
+            }
         }
         Err(e) => {
             tracing::warn!(
@@ -241,6 +251,15 @@ async fn run_loops(args: LoopsArgs) -> Result<(), Box<dyn Error>> {
         tracing::info!("Running workflow: {}", workflow_name);
 
         let workflow_def = workflow_loader.load(&workflow_name)?;
+
+        if let Err(errors) = validate_workflow(&workflow_def) {
+            let messages: Vec<String> = errors.iter().map(|e| e.to_string()).collect();
+            eprintln!(
+                "Workflow validation failed: {}",
+                messages.join("; ")
+            );
+            std::process::exit(1);
+        }
 
         let mut config = DriftProviderConfig::new(args.provider, args.model);
 

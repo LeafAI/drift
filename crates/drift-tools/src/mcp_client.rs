@@ -5,6 +5,8 @@ use rmcp::transport::child_process::TokioChildProcess;
 use rmcp::ErrorData as RmcpError;
 use serde_json::Value;
 use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use thiserror::Error;
 use tokio::sync::Mutex;
@@ -49,6 +51,14 @@ impl From<ServiceError> for McpError {
     fn from(err: ServiceError) -> Self {
         McpError::ServiceError(err.to_string())
     }
+}
+
+pub trait McpClientProvider: Send + Sync {
+    fn execute_tool<'a>(
+        &'a self,
+        tool_name: &'a str,
+        arguments: serde_json::Value,
+    ) -> Pin<Box<dyn Future<Output = Result<serde_json::Value, McpError>> + Send + 'a>>;
 }
 
 #[derive(Clone)]
@@ -185,6 +195,18 @@ impl McpClientManager {
 impl Default for McpClientManager {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl McpClientProvider for McpClientManager {
+    fn execute_tool<'a>(
+        &'a self,
+        tool_name: &'a str,
+        arguments: serde_json::Value,
+    ) -> Pin<Box<dyn Future<Output = Result<serde_json::Value, McpError>> + Send + 'a>> {
+        Box::pin(async move {
+            McpClientManager::execute_tool(self, tool_name, arguments).await
+        })
     }
 }
 

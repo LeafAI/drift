@@ -336,8 +336,13 @@ impl WorkflowLoader {
                     let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
                         continue;
                     };
-                    if let Ok(def) = WorkflowDefinition::from_file(&loop_yaml) {
-                        workflows.insert(name.to_string(), def);
+                    match self.load_and_validate(&loop_yaml) {
+                        Ok(def) => {
+                            workflows.insert(name.to_string(), def);
+                        }
+                        Err(e) => {
+                            tracing::warn!("Skipping invalid workflow '{}': {}", name, e);
+                        }
                     }
                 }
             }
@@ -350,8 +355,13 @@ impl WorkflowLoader {
                 let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
                     continue;
                 };
-                if let Ok(def) = WorkflowDefinition::from_file(&path) {
-                    workflows.insert(stem.to_string(), def);
+                match self.load_and_validate(&path) {
+                    Ok(def) => {
+                        workflows.insert(stem.to_string(), def);
+                    }
+                    Err(e) => {
+                        tracing::warn!("Skipping invalid workflow '{}': {}", stem, e);
+                    }
                 }
             }
         }
@@ -407,11 +417,20 @@ impl WorkflowLoader {
         Ok(workflows)
     }
 
+    fn load_and_validate(&self, path: &Path) -> Result<WorkflowDefinition, serde_yaml::Error> {
+        let workflow = WorkflowDefinition::from_file(path)?;
+        crate::workflow_validation::validate_workflow(&workflow).map_err(|errors| {
+            let messages: Vec<String> = errors.iter().map(|e| e.to_string()).collect();
+            serde_yaml::Error::custom(messages.join("; "))
+        })?;
+        Ok(workflow)
+    }
+
     pub fn load(&self, name: &str) -> Result<WorkflowDefinition, serde_yaml::Error> {
         if let Some(custom_dir) = &self.custom_loops_dir {
             let custom_new_path = custom_dir.join(name).join("loop.yaml");
             if custom_new_path.exists() {
-                return WorkflowDefinition::from_file(&custom_new_path);
+                return self.load_and_validate(&custom_new_path);
             }
         }
 
@@ -420,32 +439,32 @@ impl WorkflowLoader {
             .join(name)
             .join("loop.yaml");
         if project_new_path.exists() {
-            return WorkflowDefinition::from_file(&project_new_path);
+            return self.load_and_validate(&project_new_path);
         }
 
         let global_new_path = self.global_loops_dir.join(name).join("loop.yaml");
         if global_new_path.exists() {
-            return WorkflowDefinition::from_file(&global_new_path);
+            return self.load_and_validate(&global_new_path);
         }
 
         let project_legacy_yaml = self.project_loops_dir.join(format!("{}.yaml", name));
         let project_legacy_yml = self.project_loops_dir.join(format!("{}.yml", name));
 
         if project_legacy_yaml.exists() {
-            return WorkflowDefinition::from_file(&project_legacy_yaml);
+            return self.load_and_validate(&project_legacy_yaml);
         }
         if project_legacy_yml.exists() {
-            return WorkflowDefinition::from_file(&project_legacy_yml);
+            return self.load_and_validate(&project_legacy_yml);
         }
 
         let global_legacy_yaml = self.global_loops_dir.join(format!("{}.yaml", name));
         let global_legacy_yml = self.global_loops_dir.join(format!("{}.yml", name));
 
         if global_legacy_yaml.exists() {
-            return WorkflowDefinition::from_file(&global_legacy_yaml);
+            return self.load_and_validate(&global_legacy_yaml);
         }
         if global_legacy_yml.exists() {
-            return WorkflowDefinition::from_file(&global_legacy_yml);
+            return self.load_and_validate(&global_legacy_yml);
         }
 
         Err(serde_yaml::Error::custom(format!(
@@ -1056,6 +1075,18 @@ steps:
     type: initialize
     config:
       goal: "Test"
+    transitions:
+      - condition: on_complete
+        next: evaluate
+  - id: evaluate
+    type: evaluate
+    config:
+      goal_check_prompt: "Is the task complete?"
+    transitions:
+      - condition: terminated
+        next: end
+      - condition: continue
+        next: init
 "#,
             name
         )
