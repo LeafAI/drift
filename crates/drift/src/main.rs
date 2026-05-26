@@ -7,7 +7,7 @@ pub mod acp_server;
 
 use acp_server::AcpServer;
 use clap::{Parser, Subcommand};
-use drift_core::{LoopLoader, SessionManager};
+use drift_core::{SessionManager, WorkflowLoader, WorkflowSource};
 use drift_provider::DriftProviderConfig;
 use drift_tools::{
     DirectoryCreateTool, DirectoryListTool, FileAppendTool, FileCopyTool, FileDeleteTool,
@@ -54,6 +54,10 @@ struct ServeArgs {
     /// Base URL for the API
     #[arg(long)]
     base_url: Option<String>,
+
+    /// Workflow loop name to use (default: "default")
+    #[arg(long, default_value = "default")]
+    r#loop: String,
 }
 
 #[derive(Parser, Debug)]
@@ -66,6 +70,10 @@ struct LoopsArgs {
     #[arg(long)]
     run: Option<String>,
 
+    /// Custom loops directory
+    #[arg(long)]
+    loops_dir: Option<String>,
+
     /// Provider type (openai, anthropic, deepseek, llama)
     #[arg(long, default_value = "openai")]
     provider: String,
@@ -77,14 +85,6 @@ struct LoopsArgs {
     /// API key (or use environment variable)
     #[arg(long)]
     api_key: Option<String>,
-
-    /// Goal for the loop
-    #[arg(long)]
-    goal: Option<String>,
-
-    /// Maximum iterations
-    #[arg(long, default_value_t = 10)]
-    max_iterations: u32,
 }
 
 #[tokio::main]
@@ -113,6 +113,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 model: "gpt-4o".to_string(),
                 api_key: None,
                 base_url: None,
+                r#loop: "default".to_string(),
             })
             .await
         }
@@ -150,6 +151,7 @@ fn build_tool_registry() -> ToolRegistry {
 async fn run_serve(args: ServeArgs) -> Result<(), Box<dyn Error>> {
     tracing::info!("Starting Drift ACP server...");
     tracing::info!("Provider: {}, Model: {}", args.provider, args.model);
+    tracing::info!("Loop: {}", args.r#loop);
 
     let mut config = DriftProviderConfig::new(args.provider, args.model);
 
@@ -161,6 +163,21 @@ async fn run_serve(args: ServeArgs) -> Result<(), Box<dyn Error>> {
         config = config.with_base_url(base_url);
     }
 
+    let workflow_definition = match WorkflowLoader::new().load(&args.r#loop) {
+        Ok(wf) => {
+            tracing::info!("Loaded workflow: {}", wf.name);
+            Some(wf)
+        }
+        Err(e) => {
+            tracing::warn!(
+                "Failed to load workflow '{}': {}. Falling back to default mode.",
+                args.r#loop,
+                e
+            );
+            None
+        }
+    };
+
     let tool_registry = build_tool_registry();
 
     let project_name = derive_project_name();
@@ -170,8 +187,14 @@ async fn run_serve(args: ServeArgs) -> Result<(), Box<dyn Error>> {
     );
 
     let mcp_client_manager = McpClientManager::new();
-    let server = AcpServer::new(config, tool_registry, mcp_client_manager, session_manager)
-        .map_err(|e| format!("Failed to create ACP server: {}", e))?;
+    let server = AcpServer::new(
+        config,
+        tool_registry,
+        mcp_client_manager,
+        session_manager,
+        workflow_definition,
+    )
+    .map_err(|e| format!("Failed to create ACP server: {}", e))?;
 
     tracing::info!("ACP server created, starting stdio transport...");
 
@@ -184,52 +207,41 @@ async fn run_serve(args: ServeArgs) -> Result<(), Box<dyn Error>> {
 }
 
 async fn run_loops(args: LoopsArgs) -> Result<(), Box<dyn Error>> {
-    let loops_dir = std::env::current_dir()?.join("loops");
-    let loop_loader = LoopLoader::new(&loops_dir);
+    let workflow_loader = match &args.loops_dir {
+        Some(dir) => WorkflowLoader::with_custom_dir(dir),
+        None => WorkflowLoader::new(),
+    };
 
     if args.list {
-        let loops = loop_loader.load_all()?;
+        let workflows = workflow_loader.load_all_with_source()?;
 
-        if loops.is_empty() {
-            println!("No loops found in: {}", loops_dir.display());
+        if workflows.is_empty() {
+            println!("No workflows found.");
+            println!("  Project: {}", workflow_loader.project_loops_dir().display());
+            println!("  Global: {}", workflow_loader.global_loops_dir().display());
+            if let Some(custom) = workflow_loader.custom_loops_dir() {
+                println!("  Custom: {}", custom.display());
+            }
             return Ok(());
         }
 
-        println!("Available loops:");
-        let mut names: Vec<_> = loops.keys().collect();
-        names.sort();
-
-        for name in names {
-            let def = loops.get(name).unwrap();
-            println!("  - {}: {}", name, def.description);
+        println!("Available workflows:");
+        for (name, def, source) in workflows {
+            let desc = def.description.as_deref().unwrap_or("(no description)");
+            let source_tag = match source {
+                WorkflowSource::Custom => "[custom]",
+                WorkflowSource::Project => "[project]",
+                WorkflowSource::Global => "[global]",
+            };
+            println!("  - {} {}: {}", name, source_tag, desc);
         }
         return Ok(());
     }
 
-    if let Some(loop_name) = args.run {
-        tracing::info!("Running loop: {}", loop_name);
+    if let Some(workflow_name) = args.run {
+        tracing::info!("Running workflow: {}", workflow_name);
 
-        let mut loop_def = loop_loader.load(&loop_name)?;
-
-        if let Some(custom_goal) = args.goal {
-            tracing::info!("Overriding goal with: {}", custom_goal);
-            loop_def.goal = custom_goal;
-        }
-
-        if args.max_iterations != 10 {
-            tracing::info!("Overriding max iterations to: {}", args.max_iterations);
-            if let Some(term) = loop_def
-                .termination
-                .iter_mut()
-                .find(|t| matches!(t, drift_core::TerminationConfig::MaxIterations { .. }))
-            {
-                *term = drift_core::TerminationConfig::MaxIterations {
-                    max: args.max_iterations,
-                };
-            }
-        }
-
-        tracing::info!("Goal: {}", loop_def.goal);
+        let workflow_def = workflow_loader.load(&workflow_name)?;
 
         let mut config = DriftProviderConfig::new(args.provider, args.model);
 
@@ -245,28 +257,33 @@ async fn run_loops(args: LoopsArgs) -> Result<(), Box<dyn Error>> {
         );
 
         let mcp_client_manager = McpClientManager::new();
-        let server = AcpServer::new(config, tool_registry, mcp_client_manager, session_manager)
-            .map_err(|e| format!("Failed to create ACP server: {}", e))?;
+        let server = AcpServer::new(
+            config,
+            tool_registry,
+            mcp_client_manager,
+            session_manager,
+            None,
+        )
+        .map_err(|e| format!("Failed to create ACP server: {}", e))?;
 
-        let result = acp_server::AcpServer::run_agent_loop_with_definition(
+        let result = acp_server::AcpServer::run_workflow(
             server.state().clone(),
-            &loop_name,
-            loop_def,
+            &workflow_name,
+            &workflow_def,
         )
         .await
-        .map_err(|e| format!("Loop execution error: {}", e))?;
+        .map_err(|e| format!("Workflow execution error: {}", e))?;
 
-        println!("Loop result:\n{}", result);
+        println!("Workflow result:\n{}", result);
         return Ok(());
     }
 
     println!("Usage: drift loops [OPTIONS]");
     println!();
     println!("Options:");
-    println!("  --list                List available loops");
-    println!("  --run <NAME>          Run a specific loop");
-    println!("  --goal <TEXT>         Goal for the loop (overrides config)");
-    println!("  --max-iterations <N>  Maximum number of iterations (overrides config)");
+    println!("  --list                List available workflows");
+    println!("  --run <NAME>          Run a specific workflow");
+    println!("  --loops-dir <PATH>    Custom workflows directory");
     println!("  --provider <TYPE>     Provider type");
     println!("  --model <NAME>        Model name");
 
@@ -276,8 +293,6 @@ async fn run_loops(args: LoopsArgs) -> Result<(), Box<dyn Error>> {
 #[cfg(test)]
 mod tests {
     use clap::Parser;
-    use drift_core::LoopLoader;
-
     #[test]
     fn test_cli_parsing() {
         let cli = super::Cli::parse_from(["drift", "--log-level", "debug"]);
@@ -355,6 +370,7 @@ mod tests {
                 assert_eq!(args.provider, "openai");
                 assert_eq!(args.model, "gpt-4o");
                 assert_eq!(args.api_key, None);
+                assert_eq!(args.r#loop, "default");
             }
             _ => panic!("Expected Serve command"),
         }
@@ -371,6 +387,8 @@ mod tests {
             "claude-sonnet-4-6",
             "--api-key",
             "sk-test",
+            "--loop",
+            "coding",
         ]);
 
         match cli.command {
@@ -378,6 +396,27 @@ mod tests {
                 assert_eq!(args.provider, "anthropic");
                 assert_eq!(args.model, "claude-sonnet-4-6");
                 assert_eq!(args.api_key, Some("sk-test".to_string()));
+                assert_eq!(args.r#loop, "coding");
+            }
+            _ => panic!("Expected Serve command"),
+        }
+    }
+
+    #[test]
+    fn test_cli_serve_loop_default() {
+        let cli = super::Cli::parse_from(["drift", "serve"]);
+
+        match cli.command {
+            Some(super::Commands::Serve(args)) => {
+                assert_eq!(args.r#loop, "default");
+            }
+            _ => panic!("Expected Serve command"),
+        }
+
+        let cli_with_loop = super::Cli::parse_from(["drift", "serve", "--loop", "research"]);
+        match cli_with_loop.command {
+            Some(super::Commands::Serve(args)) => {
+                assert_eq!(args.r#loop, "research");
             }
             _ => panic!("Expected Serve command"),
         }
@@ -404,14 +443,11 @@ mod tests {
             "example",
             "--provider",
             "openai",
-            "--max-iterations",
-            "5",
         ]);
 
         match cli.command {
             Some(super::Commands::Loops(args)) => {
                 assert_eq!(args.run, Some("example".to_string()));
-                assert_eq!(args.max_iterations, 5);
                 assert_eq!(args.provider, "openai");
             }
             _ => panic!("Expected Loops command"),
@@ -419,17 +455,22 @@ mod tests {
     }
 
     #[test]
-    fn test_run_loops_list_empty() {
-        let temp_dir = std::env::temp_dir().join(format!("drift_test_empty_{}", std::process::id()));
-        std::fs::create_dir_all(&temp_dir).expect("Failed to create temp directory");
+    fn test_cli_loops_custom_dir() {
+        let cli = super::Cli::parse_from([
+            "drift",
+            "loops",
+            "--loops-dir",
+            "/custom/workflows",
+            "--list",
+        ]);
 
-        let loader = LoopLoader::new(&temp_dir);
-        let result = loader.load_all();
-
-        assert!(result.is_ok(), "load_all() should not panic");
-        let loops = result.unwrap();
-        assert!(loops.is_empty(), "Expected empty map for directory without yaml files");
-
-        std::fs::remove_dir_all(&temp_dir).ok();
+        match cli.command {
+            Some(super::Commands::Loops(args)) => {
+                assert!(args.list);
+                assert_eq!(args.loops_dir, Some("/custom/workflows".to_string()));
+            }
+            _ => panic!("Expected Loops command"),
+        }
     }
+
 }
