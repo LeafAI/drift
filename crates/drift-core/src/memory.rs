@@ -2,10 +2,34 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::info;
 
-use crate::loop_engine::MemoryEntry;
 use crate::CoreError;
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct MemoryEntry {
+    pub content: String,
+    pub timestamp: u64,
+}
+
+impl MemoryEntry {
+    pub fn new(content: String) -> Self {
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        Self { content, timestamp }
+    }
+
+    pub fn content_hash(&self) -> u64 {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+        let mut hasher = DefaultHasher::new();
+        self.content.hash(&mut hasher);
+        hasher.finish()
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct MemoryManager {

@@ -1,8 +1,0 @@
-name: default
-description: Basic agent loop with configurable goal
-goal: Complete the assigned task to the best of your ability
-termination:
-  - type: MaxIterations
-    config:
-      max: 10
-  - type: NoToolCalls

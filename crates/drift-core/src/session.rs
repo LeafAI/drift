@@ -7,9 +7,9 @@ use tokio::sync::RwLock;
 use tracing::info;
 use uuid::Uuid;
 
-use crate::loop_engine::LoopDefinition;
 use crate::memory::MemoryManager;
 use crate::persistence::{SessionMetadata, SessionStatus, SessionStore, TrajectoryEvent};
+use crate::workflow::WorkflowDefinition;
 use crate::{CoreError, SessionId};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -17,7 +17,7 @@ pub struct Session {
     pub id: SessionId,
     pub name: String,
     pub created_at: u64,
-    pub loop_definition: Option<LoopDefinition>,
+    pub workflow: Option<WorkflowDefinition>,
     #[serde(skip)]
     pub memory: MemoryManager,
     #[serde(skip)]
@@ -38,7 +38,7 @@ impl Session {
             id,
             name,
             created_at,
-            loop_definition: None,
+            workflow: None,
             memory: MemoryManager::new(),
             messages: Vec::new(),
             store: None,
@@ -55,15 +55,15 @@ impl Session {
             id: SessionId(id),
             name,
             created_at,
-            loop_definition: None,
+            workflow: None,
             memory: MemoryManager::new(),
             messages: Vec::new(),
             store: None,
         }
     }
 
-    pub fn with_loop_definition(mut self, loop_def: LoopDefinition) -> Self {
-        self.loop_definition = Some(loop_def);
+    pub fn with_workflow(mut self, workflow: WorkflowDefinition) -> Self {
+        self.workflow = Some(workflow);
         self
     }
 
@@ -144,12 +144,12 @@ impl SessionManager {
         session
     }
 
-    pub async fn create_session_with_loop(
+    pub async fn create_session_with_workflow(
         &self,
         name: String,
-        loop_def: LoopDefinition,
+        workflow: WorkflowDefinition,
     ) -> Session {
-        let mut session = Session::new(name).with_loop_definition(loop_def);
+        let mut session = Session::new(name).with_workflow(workflow);
         self.setup_persistence(&mut session);
 
         let id = session.id.clone();
@@ -160,6 +160,26 @@ impl SessionManager {
 
         let mut sessions = self.sessions.write().await;
         sessions.insert(id, session.clone());
+        session
+    }
+
+    pub async fn create_session_with_id_and_workflow(
+        &self,
+        id: &str,
+        name: String,
+        workflow: WorkflowDefinition,
+    ) -> Session {
+        let mut session = Session::with_id(id.to_string(), name).with_workflow(workflow);
+        self.setup_persistence(&mut session);
+
+        let sid = session.id.clone();
+        info!(
+            "Creating session with ID and loop: {} ({})",
+            session.name, sid.0
+        );
+
+        let mut sessions = self.sessions.write().await;
+        sessions.insert(sid, session.clone());
         session
     }
 
@@ -341,26 +361,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_create_session_with_loop() {
+    async fn test_create_session_with_workflow() {
         let manager = SessionManager::new();
         let yaml = r#"
 name: test_loop
 description: test
-goal: test
-termination:
-  - type: MaxIterations
+globals:
+  max_tool_iterations: 5
+steps:
+  - id: init
+    type: initialize
     config:
-      max: 5
+      goal: "test"
+    transitions:
+      - condition: on_complete
+        next: end
 "#;
-        let loop_def = LoopDefinition::from_yaml(yaml).unwrap();
+        let workflow = WorkflowDefinition::from_yaml(yaml).unwrap();
 
         let session = manager
-            .create_session_with_loop("Test With Loop".to_string(), loop_def)
+            .create_session_with_workflow("Test With Loop".to_string(), workflow)
             .await;
 
         assert_eq!(session.name, "Test With Loop");
-        assert!(session.loop_definition.is_some());
-        assert_eq!(session.loop_definition.unwrap().name, "test_loop");
+        assert!(session.workflow.is_some());
+        assert_eq!(session.workflow.unwrap().name, "test_loop");
     }
 
     #[tokio::test]
@@ -505,24 +530,29 @@ termination:
         let session = Session::new("Manual Session".to_string());
         assert_eq!(session.name, "Manual Session");
         assert!(!session.id.0.is_empty());
-        assert!(session.loop_definition.is_none());
+        assert!(session.workflow.is_none());
     }
 
     #[test]
-    fn test_session_with_loop_definition() {
+    fn test_session_with_workflow() {
         let yaml = r#"
 name: test_loop
 description: test
-goal: test
-termination:
-  - type: MaxIterations
+globals:
+  max_tool_iterations: 5
+steps:
+  - id: init
+    type: initialize
     config:
-      max: 5
+      goal: "test"
+    transitions:
+      - condition: on_complete
+        next: end
 "#;
-        let loop_def = LoopDefinition::from_yaml(yaml).unwrap();
-        let session = Session::new("With Loop".to_string()).with_loop_definition(loop_def);
+        let workflow = WorkflowDefinition::from_yaml(yaml).unwrap();
+        let session = Session::new("With Loop".to_string()).with_workflow(workflow);
 
-        assert!(session.loop_definition.is_some());
+        assert!(session.workflow.is_some());
     }
 
     #[tokio::test]
@@ -679,7 +709,7 @@ termination:
     }
 
     #[tokio::test]
-    async fn test_create_session_with_loop_persistence() {
+    async fn test_create_session_with_workflow_persistence() {
         let dir = tempfile::tempdir().unwrap();
         let manager =
             SessionManager::with_persistence(dir.path().to_path_buf(), "test-project".to_string());
@@ -687,16 +717,21 @@ termination:
         let yaml = r#"
 name: persistent_loop
 description: test
-goal: test
-termination:
-  - type: MaxIterations
+globals:
+  max_tool_iterations: 3
+steps:
+  - id: init
+    type: initialize
     config:
-      max: 3
+      goal: "test"
+    transitions:
+      - condition: on_complete
+        next: end
 "#;
-        let loop_def = LoopDefinition::from_yaml(yaml).unwrap();
+        let workflow = WorkflowDefinition::from_yaml(yaml).unwrap();
 
         let session = manager
-            .create_session_with_loop("Persistent Loop".to_string(), loop_def)
+            .create_session_with_workflow("Persistent Loop".to_string(), workflow)
             .await;
 
         let session_dir = dir
@@ -705,6 +740,6 @@ termination:
             .join("test-project")
             .join(&session.id.0);
         assert!(session_dir.exists());
-        assert!(session.loop_definition.is_some());
+        assert!(session.workflow.is_some());
     }
 }
