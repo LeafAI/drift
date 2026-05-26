@@ -104,7 +104,6 @@ pub struct StepOutput {
 pub struct ActiveWorkflow {
     pub session_id: SessionId,
     pub definition: WorkflowDefinition,
-    pub current_step_id: String,
     pub iteration_count: u32,
     pub step_outputs: HashMap<String, StepOutput>,
 }
@@ -151,15 +150,9 @@ impl WorkflowEngine {
         if self.active_workflows.contains_key(&session_id) {
             return Err(WorkflowError::SessionAlreadyActive(session_id));
         }
-        let first_step = definition
-            .steps
-            .first()
-            .map(|s| s.id.clone())
-            .unwrap_or_default();
         let workflow = ActiveWorkflow {
             session_id: session_id.clone(),
             definition,
-            current_step_id: first_step,
             iteration_count: 0,
             step_outputs: HashMap::new(),
         };
@@ -695,13 +688,13 @@ steps:
         let aw = ActiveWorkflow {
             session_id: SessionId("sess-1".into()),
             definition: def.clone(),
-            current_step_id: "init".into(),
             iteration_count: 0,
             step_outputs: HashMap::new(),
         };
         assert_eq!(aw.session_id, SessionId("sess-1".into()));
-        assert_eq!(aw.current_step_id, "init");
+        assert_eq!(aw.definition.name, "test");
         assert_eq!(aw.iteration_count, 0);
+        assert!(aw.step_outputs.is_empty());
     }
 
     #[test]
@@ -784,7 +777,11 @@ steps:
             .start_workflow(sid.clone(), make_definition("test"))
             .unwrap();
         assert!(engine.get_workflow(&sid).is_some());
-        assert_eq!(engine.get_workflow(&sid).unwrap().current_step_id, "init");
+        let workflow = engine.get_workflow(&sid).unwrap();
+        assert_eq!(workflow.session_id, sid);
+        assert_eq!(workflow.definition.name, "test");
+        assert_eq!(workflow.iteration_count, 0);
+        assert!(workflow.step_outputs.is_empty());
     }
 
     #[test]

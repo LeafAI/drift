@@ -58,6 +58,7 @@ pub use tools::file_ops::{FileAppendTool, FileCopyTool, FileDeleteTool, FileEdit
 pub use tools::shell::ShellExecTool;
 pub use tools::web::{WebDownloadTool, WebFetchTool};
 
+#[derive(Default)]
 pub struct ToolRegistry {
     tools: std::collections::HashMap<String, Box<dyn Tool + Sync + Send>>,
 }
@@ -73,8 +74,8 @@ impl ToolRegistry {
         self.tools.insert(name.to_string(), Box::new(tool));
     }
 
-    pub fn get(&self, name: &str) -> Option<&Box<dyn Tool + Sync + Send>> {
-        self.tools.get(name)
+    pub fn get(&self, name: &str) -> Option<&(dyn Tool + Sync + Send)> {
+        self.tools.get(name).map(|tool| tool.as_ref())
     }
 
     pub fn list(&self) -> Vec<String> {
@@ -138,6 +139,32 @@ mod tests {
         assert_eq!(tools.len(), 2);
         assert!(tools.contains(&"tool1".to_string()));
         assert!(tools.contains(&"tool2".to_string()));
+    }
+
+    #[test]
+    fn test_tool_registry_default() {
+        let registry = ToolRegistry::default();
+        assert!(registry.list().is_empty());
+    }
+
+    #[test]
+    fn test_tool_registry_get_returns_dyn_tool_ref() {
+        let mut registry = ToolRegistry::new();
+        
+        struct MockTool;
+        impl Tool for MockTool {
+            fn name(&self) -> &str { "mock" }
+            fn description(&self) -> &str { "A mock tool" }
+            fn execute(&self, _input: &serde_json::Value) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+                Ok(serde_json::json!("result"))
+            }
+        }
+        
+        registry.register("mock_tool", MockTool);
+        let tool = registry.get("mock_tool").expect("Tool should exist");
+        assert_eq!(tool.name(), "mock");
+        let result = tool.execute(&serde_json::json!({})).unwrap();
+        assert_eq!(result, serde_json::json!("result"));
     }
 
     #[test]

@@ -183,10 +183,10 @@ impl SessionStore {
             let entry = entry.map_err(|e| {
                 CoreError::MemoryError(format!("Failed to read dir entry: {}", e))
             })?;
-            if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                if let Some(name) = entry.file_name().to_str() {
-                    sessions.push(name.to_string());
-                }
+            if entry.file_type().map(|t| t.is_dir()).unwrap_or(false)
+                && let Some(name) = entry.file_name().to_str()
+            {
+                sessions.push(name.to_string());
             }
         }
         Ok(sessions)
