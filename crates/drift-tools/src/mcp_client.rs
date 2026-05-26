@@ -90,6 +90,16 @@ impl McpClientManager {
         Ok(())
     }
 
+    pub async fn remove_server(&self, name: &str) -> Result<(), McpError> {
+        let mut servers = self.servers.lock().await;
+        let index = servers
+            .iter()
+            .position(|(server_name, _)| server_name == name)
+            .ok_or_else(|| McpError::ServerNotFound(name.to_string()))?;
+        servers.remove(index);
+        Ok(())
+    }
+
     pub async fn list_tools(&self) -> Result<Vec<String>, McpError> {
         let mut all_tools = Vec::new();
 
@@ -284,5 +294,38 @@ mod tests {
 
         let tools2 = manager.list_tools().await.unwrap();
         assert!(tools2.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_remove_server_not_found() {
+        let manager = McpClientManager::new();
+        let result = manager.remove_server("nonexistent-server").await;
+        assert!(result.is_err());
+        assert!(matches!(
+            result.unwrap_err(),
+            McpError::ServerNotFound(name) if name == "nonexistent-server"
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_remove_server_after_failed_add() {
+        let manager = McpClientManager::new();
+
+        let _ = manager
+            .add_server(
+                "test-server".to_string(),
+                "nonexistent-command-xyz".to_string(),
+                vec![],
+            )
+            .await;
+
+        let result = manager.remove_server("test-server").await;
+        assert!(result.is_err());
+        assert!(matches!(
+            result.unwrap_err(),
+            McpError::ServerNotFound(name) if name == "test-server"
+        ));
+
+        assert!(manager.servers.lock().await.is_empty());
     }
 }
