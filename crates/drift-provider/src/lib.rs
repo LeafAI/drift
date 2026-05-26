@@ -179,6 +179,10 @@ pub fn create_filtered_tool_list_from_registry(
 /// Enables mocking LLM responses in tests.
 #[async_trait::async_trait]
 pub trait TextGenerator: Send + Sync {
+    /// Generate text without tool support, returning both text and tool calls.
+    /// This method does not add any tools to the request and does not use stop_when.
+    async fn generate_text(&mut self, messages: Messages) -> DriftProviderResult<GenerateResponse>;
+
     /// Generate text with optional tool support, returning both text and tool calls.
     async fn generate_text_with_tools(
         &mut self,
@@ -189,6 +193,10 @@ pub trait TextGenerator: Send + Sync {
 
 #[async_trait::async_trait]
 impl TextGenerator for DriftProvider {
+    async fn generate_text(&mut self, messages: Messages) -> DriftProviderResult<GenerateResponse> {
+        DriftProvider::generate_text(self, messages).await
+    }
+
     async fn generate_text_with_tools(
         &mut self,
         messages: Messages,
@@ -216,6 +224,17 @@ impl MockProvider {
 
 #[async_trait::async_trait]
 impl TextGenerator for MockProvider {
+    async fn generate_text(&mut self, _messages: Messages) -> DriftProviderResult<GenerateResponse> {
+        if self.index >= self.responses.len() {
+            return Err(DriftProviderError::InitializationError(
+                "no more mock responses — all preset responses exhausted".into(),
+            ));
+        }
+        let response = self.responses[self.index].clone();
+        self.index += 1;
+        Ok(response)
+    }
+
     async fn generate_text_with_tools(
         &mut self,
         _messages: Messages,
@@ -487,6 +506,46 @@ impl DriftProvider {
         &self.config
     }
 
+    /// Generates text without tool support, returning both text and tool calls.
+    ///
+    /// This method does not add any tools to the request and does not use stop_when.
+    /// It is useful for scenarios where tool calling is not desired, such as
+    /// simple evaluation or classification tasks.
+    pub async fn generate_text(
+        &mut self,
+        messages: Messages,
+    ) -> DriftProviderResult<GenerateResponse> {
+        let response = match &mut self.provider {
+            ProviderEnum::OpenAI(p) => {
+                let builder = Self::build_request_builder(p.clone(), messages, &self.config);
+                let mut req = builder.build();
+                req.generate_text().await?
+            }
+            ProviderEnum::Anthropic(p) => {
+                let builder = Self::build_request_builder(p.clone(), messages, &self.config);
+                let mut req = builder.build();
+                req.generate_text().await?
+            }
+            ProviderEnum::Deepseek(p) => {
+                let builder = Self::build_request_builder(p.clone(), messages, &self.config);
+                let mut req = builder.build();
+                req.generate_text().await?
+            }
+            ProviderEnum::Llama(p) => {
+                let builder = Self::build_request_builder(p.clone(), messages, &self.config);
+                let mut req = builder.build();
+                req.generate_text().await?
+            }
+            ProviderEnum::OpenAICompatible(p) => {
+                let builder = Self::build_request_builder(p.clone(), messages, &self.config);
+                let mut req = builder.build();
+                req.generate_text().await?
+            }
+        };
+
+        Self::extract_tool_calls_from_response(response)
+    }
+
     /// Convenience method to generate text from messages.
     ///
     /// # Examples
@@ -497,10 +556,10 @@ impl DriftProvider {
     /// let messages = Message::conversation_builder()
     ///     .user("Hello!")
     ///     .build();
-    /// let response = provider.generate_text(messages, None).await.unwrap();
+    /// let response = provider.generate_text_string(messages, None).await.unwrap();
     /// println!("Response: {}", response);
     /// ```
-    pub async fn generate_text(
+    pub async fn generate_text_string(
         &mut self,
         messages: Messages,
         tools: Option<ToolList>,
@@ -674,6 +733,8 @@ impl DriftProvider {
     }
 
     /// Extracts tool calls from the generation response.
+    /// is_finished indicates whether the LLM has completed its generation
+    /// and no further tool calls or text are expected from this turn.
     fn extract_tool_calls_from_response(
         response: aisdk::core::language_model::generate_text::GenerateTextResponse,
     ) -> DriftProviderResult<GenerateResponse> {
@@ -692,7 +753,7 @@ impl DriftProvider {
             .unwrap_or_default();
 
         let text = response.text().unwrap_or_default();
-        let is_finished = tool_calls.is_empty();
+        let is_finished = response.stop_reason().is_some();
 
         Ok(GenerateResponse {
             text,
@@ -761,7 +822,27 @@ impl DriftProvider {
 
         let mapped_stream = response.stream.map(|chunk| match chunk {
             LanguageModelStreamChunkType::Text(t) => Ok(t),
-            _ => Ok(String::new()),
+            LanguageModelStreamChunkType::ToolCall(_) => {
+                Ok(serde_json::json!({ "type": "tool_call_chunk" }).to_string())
+            }
+            LanguageModelStreamChunkType::Reasoning(_) => {
+                Ok(serde_json::json!({ "type": "reasoning_chunk" }).to_string())
+            }
+            LanguageModelStreamChunkType::End(_) => {
+                Ok(serde_json::json!({ "type": "end_chunk" }).to_string())
+            }
+            LanguageModelStreamChunkType::Start => {
+                Ok(serde_json::json!({ "type": "start_chunk" }).to_string())
+            }
+            LanguageModelStreamChunkType::Failed(_) => {
+                Ok(serde_json::json!({ "type": "failed_chunk" }).to_string())
+            }
+            LanguageModelStreamChunkType::Incomplete(_) => {
+                Ok(serde_json::json!({ "type": "incomplete_chunk" }).to_string())
+            }
+            LanguageModelStreamChunkType::NotSupported(_) => {
+                Ok(serde_json::json!({ "type": "not_supported_chunk" }).to_string())
+            }
         });
 
         Ok(Box::pin(mapped_stream))
@@ -861,11 +942,10 @@ pub struct ProviderClient {
 
 impl ProviderClient {
     /// Creates a new ProviderClient (legacy API).
-    pub fn new(config: &ProviderConfig) -> Self {
-        Self {
-            inner: DriftProvider::new(config.clone())
-                .unwrap_or_else(|_| panic!("Failed to create provider from config")),
-        }
+    pub fn new(config: &ProviderConfig) -> DriftProviderResult<Self> {
+        Ok(Self {
+            inner: DriftProvider::new(config.clone())?,
+        })
     }
 
     /// Returns the config (legacy API).
@@ -1128,7 +1208,7 @@ mod tests {
     #[test]
     fn test_provider_client_new() {
         let config = ProviderConfig::new("openai", "gpt-4o").with_api_key("test-key");
-        let client = ProviderClient::new(&config);
+        let client = ProviderClient::new(&config).unwrap();
         assert_eq!(client.config().model, "gpt-4o");
     }
 
