@@ -214,16 +214,14 @@ impl Tool for FileAppendTool {
             ))));
         }
 
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent).map_err(|e| {
-                    ToolError::ExecutionError(format!(
-                        "failed to create parent directories for {}: {}",
-                        path.display(),
-                        e
-                    ))
-                })?;
-            }
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                ToolError::ExecutionError(format!(
+                    "failed to create parent directories for {}: {}",
+                    path.display(),
+                    e
+                ))
+            })?;
         }
 
         use std::io::Write;
@@ -314,16 +312,14 @@ impl Tool for FileCopyTool {
             ))));
         }
 
-        if let Some(parent) = dest_path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent).map_err(|e| {
-                    ToolError::ExecutionError(format!(
-                        "failed to create parent directories for {}: {}",
-                        dest_path.display(),
-                        e
-                    ))
-                })?;
-            }
+        if let Some(parent) = dest_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                ToolError::ExecutionError(format!(
+                    "failed to create parent directories for {}: {}",
+                    dest_path.display(),
+                    e
+                ))
+            })?;
         }
 
         let bytes_copied = std::fs::copy(source_path, dest_path).map_err(|e| {
@@ -408,16 +404,14 @@ impl Tool for FileMoveTool {
             ))));
         }
 
-        if let Some(parent) = dest_path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent).map_err(|e| {
-                    ToolError::ExecutionError(format!(
-                        "failed to create parent directories for {}: {}",
-                        dest_path.display(),
-                        e
-                    ))
-                })?;
-            }
+        if let Some(parent) = dest_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                ToolError::ExecutionError(format!(
+                    "failed to create parent directories for {}: {}",
+                    dest_path.display(),
+                    e
+                ))
+            })?;
         }
 
         match std::fs::rename(source_path, dest_path) {
