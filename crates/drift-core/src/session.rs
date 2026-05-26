@@ -100,23 +100,23 @@ impl SessionManager {
     }
 
     fn setup_persistence(&self, session: &mut Session) {
-        if let Some(config) = &self.persistence {
-            if let Ok(store) = SessionStore::new(
+        if let Some(config) = &self.persistence
+            && let Ok(store) = SessionStore::new(
                 &config.base_dir,
                 &config.project_name,
                 &session.id.0,
-            ) {
-                let now = chrono::Utc::now().to_rfc3339();
-                let _ = store.init_metadata(&SessionMetadata {
-                    id: session.id.0.clone(),
-                    name: session.name.clone(),
-                    created_at: now,
-                    model: None,
-                    status: SessionStatus::Active,
-                    project_name: config.project_name.clone(),
-                });
-                session.store = Some(Arc::new(store));
-            }
+            )
+        {
+            let now = chrono::Utc::now().to_rfc3339();
+            let _ = store.init_metadata(&SessionMetadata {
+                id: session.id.0.clone(),
+                name: session.name.clone(),
+                created_at: now,
+                model: None,
+                status: SessionStatus::Active,
+                project_name: config.project_name.clone(),
+            });
+            session.store = Some(Arc::new(store));
         }
     }
 

@@ -62,8 +62,11 @@ impl fmt::Debug for DriftClientHandler {
 
 impl ClientHandler for DriftClientHandler {}
 
+type McpRunningService = RunningService<RoleClient, DriftClientHandler>;
+type McpServerEntry = (String, Arc<McpRunningService>);
+
 pub struct McpClientManager {
-    servers: Mutex<Vec<(String, Arc<RunningService<RoleClient, DriftClientHandler>>)>>,
+    servers: Mutex<Vec<McpServerEntry>>,
 }
 
 impl McpClientManager {
@@ -104,11 +107,10 @@ impl McpClientManager {
         let mut all_tools = Vec::new();
 
         let servers = self.servers.lock().await;
-        let servers_clone: Vec<(String, Arc<RunningService<RoleClient, DriftClientHandler>>)> =
-            servers
-                .iter()
-                .map(|(name, service)| (name.clone(), Arc::clone(service)))
-                .collect();
+        let servers_clone: Vec<McpServerEntry> = servers
+            .iter()
+            .map(|(name, service)| (name.clone(), Arc::clone(service)))
+            .collect();
         drop(servers);
 
         for (server_name, running_service) in servers_clone {

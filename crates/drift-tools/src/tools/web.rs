@@ -122,16 +122,14 @@ impl Tool for WebDownloadTool {
             ))));
         }
 
-        if let Some(parent) = dest_path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent).map_err(|e| {
-                    ToolError::ExecutionError(format!(
-                        "failed to create parent directories for {}: {}",
-                        dest_path.display(),
-                        e
-                    ))
-                })?;
-            }
+        if let Some(parent) = dest_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                ToolError::ExecutionError(format!(
+                    "failed to create parent directories for {}: {}",
+                    dest_path.display(),
+                    e
+                ))
+            })?;
         }
 
         let response = ureq::get(url).call().map_err(|e| {

@@ -16,7 +16,6 @@ use drift_tools::{
     WebFetchTool,
 };
 use std::error::Error;
-use tracing_subscriber;
 
 #[derive(Parser, Debug)]
 #[command(name = "drift", about = "Composable AI Agent Framework")]

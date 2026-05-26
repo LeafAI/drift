@@ -143,10 +143,8 @@ pub fn create_filtered_tool_list_from_registry(
 ) -> ToolList {
     let mut tools = Vec::new();
     for tool_name in registry.list() {
-        if let Some(filter_names) = filter {
-            if !filter_names.contains(&tool_name) {
-                continue;
-            }
+        if filter.is_some_and(|names| !names.contains(&tool_name)) {
+            continue;
         }
         if let Some(tool) = registry.get(&tool_name) {
             let name = tool.name().to_string();

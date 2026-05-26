@@ -912,7 +912,7 @@ impl AcpServer {
 
         Ok(StepOutput {
             step_id: step.id.clone(),
-            success: status >= 200 && status < 300,
+            success: (200..300).contains(&status),
             text,
             data: serde_json::json!({ "status": status }),
         })
