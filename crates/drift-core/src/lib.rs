@@ -10,11 +10,13 @@ pub mod memory;
 pub mod persistence;
 pub mod session;
 pub mod workflow;
+pub mod workflow_validation;
 
 pub use memory::{MemoryManager, StoredMemory};
 pub use persistence::{SessionMetadata, SessionStatus, SessionStore, TrajectoryEvent};
 pub use session::{Session, SessionManager};
 pub use workflow::{WorkflowDefinition, WorkflowLoader, WorkflowSource};
+pub use workflow_validation::validate_workflow;
 
 #[derive(Error, Debug)]
 pub enum CoreError {

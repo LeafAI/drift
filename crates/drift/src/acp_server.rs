@@ -23,7 +23,7 @@ use drift_provider::{
     create_filtered_tool_list_from_registry, create_tool_list_from_registry,
     DriftProvider, DriftProviderConfig, TextGenerator, ToolCall, ToolResult,
 };
-use drift_tools::{McpClientManager, ToolRegistry};
+use drift_tools::{McpClientManager, McpClientProvider, ToolRegistry};
 use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
@@ -73,7 +73,7 @@ pub struct ServerState {
     /// Registry of available tools.
     pub tool_registry: Arc<ToolRegistry>,
     /// Manager for MCP client connections.
-    pub mcp_client_manager: Arc<McpClientManager>,
+    pub mcp_client_manager: Arc<dyn McpClientProvider + Send + Sync>,
     /// Session manager with optional persistence.
     pub session_manager: SessionManager,
     /// Optional workflow definition to use for all sessions.
@@ -1052,7 +1052,12 @@ mod tests {
     use drift_provider::{GenerateResponse, MockProvider};
     use drift_tools::Tool as DriftTool;
     use serde_json::Value;
+    use serde_json::json;
     use std::error::Error;
+    use std::future::Future;
+    use std::pin::Pin;
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+    use wiremock::matchers::{method, path};
 
     struct MockTool;
 
@@ -2930,5 +2935,366 @@ steps:
             }
             e => panic!("Expected InvalidRequest error, got {:?}", e),
         }
+    }
+
+    // ========================================================================
+    // HTTP Call Tests
+    // ========================================================================
+
+    #[tokio::test]
+    async fn test_http_call_get_success() {
+        let mock_server = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .and(path("/test"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("hello"))
+            .mount(&mock_server)
+            .await;
+
+        let step = drift_core::workflow::Step {
+            id: "http_get".to_string(),
+            step_type: StepType::HttpCall,
+            config: serde_json::json!({
+                "url": format!("{}/test", mock_server.uri()),
+            }),
+            transitions: vec![],
+        };
+
+        let result = AcpServer::execute_http_call(&step).await;
+        assert!(result.is_ok());
+        let output = result.unwrap();
+        assert!(output.success);
+        assert_eq!(output.text, "hello");
+        assert_eq!(output.data["status"], 200);
+    }
+
+    #[tokio::test]
+    async fn test_http_call_post_with_body() {
+        let mock_server = MockServer::start().await;
+
+        Mock::given(method("POST"))
+            .and(path("/echo"))
+            .respond_with(|req: &Request| {
+                let body = String::from_utf8_lossy(&req.body);
+                ResponseTemplate::new(200).set_body_string(format!("echo: {}", body))
+            })
+            .mount(&mock_server)
+            .await;
+
+        let step = drift_core::workflow::Step {
+            id: "http_post".to_string(),
+            step_type: StepType::HttpCall,
+            config: serde_json::json!({
+                "url": format!("{}/echo", mock_server.uri()),
+                "method": "POST",
+                "body": "payload",
+            }),
+            transitions: vec![],
+        };
+
+        let result = AcpServer::execute_http_call(&step).await;
+        assert!(result.is_ok());
+        let output = result.unwrap();
+        assert!(output.success);
+        assert!(output.text.contains("payload"));
+    }
+
+    #[tokio::test]
+    async fn test_http_call_missing_url() {
+        let step = drift_core::workflow::Step {
+            id: "http_missing_url".to_string(),
+            step_type: StepType::HttpCall,
+            config: serde_json::json!({}),
+            transitions: vec![],
+        };
+
+        let result = AcpServer::execute_http_call(&step).await;
+        assert!(result.is_err());
+        match result.err().unwrap() {
+            AcpServerError::InvalidRequest(msg) => {
+                assert!(msg.contains("http_call requires 'url'"));
+            }
+            e => panic!("Expected InvalidRequest error, got {:?}", e),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_http_call_unsupported_method() {
+        let step = drift_core::workflow::Step {
+            id: "http_unsupported".to_string(),
+            step_type: StepType::HttpCall,
+            config: serde_json::json!({
+                "url": "http://example.com/",
+                "method": "PATCH",
+            }),
+            transitions: vec![],
+        };
+
+        let result = AcpServer::execute_http_call(&step).await;
+        assert!(result.is_err());
+        match result.err().unwrap() {
+            AcpServerError::InvalidRequest(msg) => {
+                assert!(msg.contains("unsupported"));
+            }
+            e => panic!("Expected InvalidRequest error, got {:?}", e),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_http_call_server_error() {
+        let mock_server = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .and(path("/fail"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("server error"))
+            .mount(&mock_server)
+            .await;
+
+        let step = drift_core::workflow::Step {
+            id: "http_server_error".to_string(),
+            step_type: StepType::HttpCall,
+            config: serde_json::json!({
+                "url": format!("{}/fail", mock_server.uri()),
+            }),
+            transitions: vec![],
+        };
+
+        let result = AcpServer::execute_http_call(&step).await;
+        assert!(result.is_ok());
+        let output = result.unwrap();
+        assert!(!output.success);
+        assert_eq!(output.text, "server error");
+        assert_eq!(output.data["status"], 500);
+    }
+
+    #[tokio::test]
+    async fn test_http_call_put_and_delete() {
+        let mock_server = MockServer::start().await;
+
+        Mock::given(method("PUT"))
+            .and(path("/resource"))
+            .respond_with(|req: &Request| {
+                let body = String::from_utf8_lossy(&req.body);
+                ResponseTemplate::new(200).set_body_string(format!("updated: {}", body))
+            })
+            .mount(&mock_server)
+            .await;
+
+        Mock::given(method("DELETE"))
+            .and(path("/resource"))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&mock_server)
+            .await;
+
+        let put_step = drift_core::workflow::Step {
+            id: "http_put".to_string(),
+            step_type: StepType::HttpCall,
+            config: serde_json::json!({
+                "url": format!("{}/resource", mock_server.uri()),
+                "method": "PUT",
+                "body": "new content",
+            }),
+            transitions: vec![],
+        };
+
+        let put_result = AcpServer::execute_http_call(&put_step).await;
+        assert!(put_result.is_ok());
+        let put_output = put_result.unwrap();
+        assert!(put_output.success);
+        assert!(put_output.text.contains("new content"));
+        assert_eq!(put_output.data["status"], 200);
+
+        let delete_step = drift_core::workflow::Step {
+            id: "http_delete".to_string(),
+            step_type: StepType::HttpCall,
+            config: serde_json::json!({
+                "url": format!("{}/resource", mock_server.uri()),
+                "method": "DELETE",
+            }),
+            transitions: vec![],
+        };
+
+        let delete_result = AcpServer::execute_http_call(&delete_step).await;
+        assert!(delete_result.is_ok());
+        let delete_output = delete_result.unwrap();
+        assert!(delete_output.success);
+        assert_eq!(delete_output.data["status"], 204);
+    }
+
+    // ========================================================================
+    // MCP Call Tests
+    // ========================================================================
+
+    struct MockMcpClientManager {
+        preset_result: std::sync::Mutex<Option<Result<Value, drift_tools::McpError>>>,
+        captured_tool_name: std::sync::Mutex<Option<String>>,
+        captured_arguments: std::sync::Mutex<Option<Value>>,
+    }
+
+    impl MockMcpClientManager {
+        fn new(result: Result<Value, drift_tools::McpError>) -> Self {
+            Self {
+                preset_result: std::sync::Mutex::new(Some(result)),
+                captured_tool_name: std::sync::Mutex::new(None),
+                captured_arguments: std::sync::Mutex::new(None),
+            }
+        }
+    }
+
+    impl McpClientProvider for MockMcpClientManager {
+        fn execute_tool<'a>(
+            &'a self,
+            tool_name: &'a str,
+            arguments: Value,
+        ) -> Pin<Box<dyn Future<Output = Result<Value, drift_tools::McpError>> + Send + 'a>> {
+            Box::pin(async move {
+                *self.captured_tool_name.lock().unwrap() = Some(tool_name.to_string());
+                *self.captured_arguments.lock().unwrap() = Some(arguments);
+                self.preset_result.lock().unwrap().take().unwrap_or(Ok(Value::Null))
+            })
+        }
+    }
+
+    fn make_server_state_with_mcp(
+        mock: MockMcpClientManager,
+    ) -> ServerState {
+        let mock_provider = MockProvider::new(vec![]);
+        let provider: Arc<Mutex<dyn TextGenerator>> = Arc::new(Mutex::new(mock_provider));
+        ServerState {
+            provider,
+            tool_registry: Arc::new(ToolRegistry::new()),
+            mcp_client_manager: Arc::new(mock),
+            session_manager: make_session_manager(),
+            workflow_definition: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_mcp_call_success() {
+        let mock = MockMcpClientManager::new(Ok(json!({"status": "ok"})));
+        let state = make_server_state_with_mcp(mock);
+
+        let step = drift_core::workflow::Step {
+            id: "test_step".to_string(),
+            step_type: StepType::McpCall,
+            config: json!({
+                "tool_name": "server::tool",
+                "arguments": {"key": "value"}
+            }),
+            transitions: vec![],
+        };
+
+        let result = AcpServer::execute_mcp_call(&state, &step).await;
+        assert!(result.is_ok());
+        let output = result.unwrap();
+        assert!(output.success);
+        assert_eq!(output.data["status"], "ok");
+        assert_eq!(output.step_id, "test_step");
+    }
+
+    #[tokio::test]
+    async fn test_mcp_call_missing_tool_name() {
+        let mock = MockMcpClientManager::new(Ok(Value::Null));
+        let state = make_server_state_with_mcp(mock);
+
+        let step = drift_core::workflow::Step {
+            id: "test_step".to_string(),
+            step_type: StepType::McpCall,
+            config: json!({}),
+            transitions: vec![],
+        };
+
+        let result = AcpServer::execute_mcp_call(&state, &step).await;
+        assert!(result.is_err());
+        match result.unwrap_err() {
+            AcpServerError::InvalidRequest(msg) => {
+                assert!(msg.contains("tool_name"));
+            }
+            e => panic!("expected InvalidRequest, got {:?}", e),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_mcp_call_invalid_format() {
+        let mock = MockMcpClientManager::new(Err(
+            drift_tools::McpError::ToolNotFound(
+                "Invalid tool name format: 'invalid'. Expected 'server_name::tool_name'".into(),
+            ),
+        ));
+        let state = make_server_state_with_mcp(mock);
+
+        let step = drift_core::workflow::Step {
+            id: "test_step".to_string(),
+            step_type: StepType::McpCall,
+            config: json!({
+                "tool_name": "invalid",
+                "arguments": {}
+            }),
+            transitions: vec![],
+        };
+
+        let result = AcpServer::execute_mcp_call(&state, &step).await;
+        assert!(result.is_err());
+        match result.unwrap_err() {
+            AcpServerError::ToolError(msg) => {
+                assert!(msg.contains("MCP call failed"));
+            }
+            e => panic!("expected ToolError, got {:?}", e),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_mcp_call_mock_error() {
+        let mock = MockMcpClientManager::new(Err(
+            drift_tools::McpError::ServerNotFound("mock-server".into()),
+        ));
+        let state = make_server_state_with_mcp(mock);
+
+        let step = drift_core::workflow::Step {
+            id: "test_step".to_string(),
+            step_type: StepType::McpCall,
+            config: json!({
+                "tool_name": "mock-server::tool",
+                "arguments": {}
+            }),
+            transitions: vec![],
+        };
+
+        let result = AcpServer::execute_mcp_call(&state, &step).await;
+        assert!(result.is_err());
+        match result.unwrap_err() {
+            AcpServerError::ToolError(msg) => {
+                assert!(msg.contains("MCP call failed"));
+                assert!(msg.contains("mock-server"));
+            }
+            e => panic!("expected ToolError, got {:?}", e),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_mcp_call_with_complex_arguments() {
+        let expected_args = json!({
+            "nested": {"key": "value"},
+            "array": [1, 2, 3],
+            "string": "hello"
+        });
+        let mock = MockMcpClientManager::new(Ok(json!({"result": "ok"})));
+        let state = make_server_state_with_mcp(mock);
+
+        let step = drift_core::workflow::Step {
+            id: "test_step".to_string(),
+            step_type: StepType::McpCall,
+            config: json!({
+                "tool_name": "server::tool",
+                "arguments": expected_args
+            }),
+            transitions: vec![],
+        };
+
+        let result = AcpServer::execute_mcp_call(&state, &step).await;
+        assert!(result.is_ok());
+        let output = result.unwrap();
+        assert!(output.success);
+        assert_eq!(output.data["result"], "ok");
     }
 }
