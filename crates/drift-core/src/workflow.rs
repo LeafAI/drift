@@ -697,6 +697,93 @@ steps:
     }
 
     #[test]
+    fn test_aia_pm_workflow_deserialize_and_validate() {
+        let yaml = include_str!("../../../.drift/loops/aia-pm/loop.yaml");
+        let wf = WorkflowDefinition::from_yaml(yaml).unwrap();
+        assert_eq!(wf.name, "aia-pm");
+        assert!(
+            wf.description.as_ref().is_some_and(|d| d.contains("PM")),
+            "Description should mention PM"
+        );
+        assert!(
+            wf.steps.len() >= 7,
+            "Should have at least 7 steps, got {}",
+            wf.steps.len()
+        );
+        // Verify required step types exist
+        let has_init = wf.steps.iter().any(|s| s.step_type == StepType::Initialize);
+        let has_eval = wf.steps.iter().any(|s| s.step_type == StepType::Evaluate);
+        let has_shell = wf.steps.iter().any(|s| s.step_type == StepType::ShellCommand);
+        let has_agent = wf.steps.iter().any(|s| s.step_type == StepType::AgentTurn);
+        let has_acp = wf.steps.iter().any(|s| s.step_type == StepType::AcpSession);
+        assert!(has_init, "Must have initialize step (init)");
+        assert!(has_eval, "Must have evaluate step");
+        assert!(has_shell, "Must have shell_command step (verify)");
+        assert!(has_agent, "Must have agent_turn steps (glance, do_work, record)");
+        assert!(has_acp, "Must have acp_session step (delegate to Trae CN)");
+        // Verify the delegate step routes to verify
+        let delegate = wf.steps.iter().find(|s| s.id == "delegate").unwrap();
+        assert_eq!(delegate.step_type, StepType::AcpSession);
+        assert!(
+            delegate.transitions.iter().any(|t| t.next == "verify"),
+            "delegate must transition to verify"
+        );
+        // Verify do_work is the fallback (verify failure → do_work)
+        let verify = wf.steps.iter().find(|s| s.id == "verify").unwrap();
+        assert!(
+            verify.transitions.iter().any(|t| t.next == "do_work"),
+            "verify must have fallback to do_work on failure"
+        );
+        // Validate
+        crate::workflow_validation::validate_workflow(&wf)
+            .expect("aia-pm workflow should pass validation");
+    }
+
+    #[test]
+    fn test_trae_delegate_workflow_deserialize_and_validate() {
+        let yaml = include_str!("../../../.drift/loops/trae-delegate/loop.yaml");
+        let wf = WorkflowDefinition::from_yaml(yaml).unwrap();
+        assert_eq!(wf.name, "trae-delegate");
+        assert!(
+            wf.description.as_ref().is_some_and(|d| d.contains("Trae CN")),
+            "Description should mention Trae CN"
+        );
+        assert!(
+            wf.steps.len() >= 6,
+            "Should have at least 6 steps, got {}",
+            wf.steps.len()
+        );
+        let has_init = wf.steps.iter().any(|s| s.step_type == StepType::Initialize);
+        let has_eval = wf.steps.iter().any(|s| s.step_type == StepType::Evaluate);
+        let has_shell = wf.steps.iter().any(|s| s.step_type == StepType::ShellCommand);
+        let has_agent = wf.steps.iter().any(|s| s.step_type == StepType::AgentTurn);
+        assert!(has_init, "Must have initialize step");
+        assert!(has_eval, "Must have evaluate step (monitor loop gate)");
+        assert!(has_shell, "Must have shell_command step (monitor check)");
+        assert!(has_agent, "Must have agent_turn steps (new_session, type_and_send)");
+        // Verify monitor→evaluate→monitor loop via shell_command success/failure
+        let monitor = wf.steps.iter().find(|s| s.id == "monitor").unwrap();
+        assert_eq!(monitor.step_type, StepType::ShellCommand);
+        assert!(
+            monitor.transitions.iter().any(|t| t.next == "evaluate"),
+            "monitor must transition to evaluate on both success and failure"
+        );
+        // Verify evaluate transitions: terminated→export, continue→monitor
+        let evaluate = wf.steps.iter().find(|s| s.id == "evaluate").unwrap();
+        assert_eq!(evaluate.step_type, StepType::Evaluate);
+        assert!(
+            evaluate.transitions.iter().any(|t| t.condition == "terminated" && t.next == "export"),
+            "evaluate must transition to export on terminated"
+        );
+        assert!(
+            evaluate.transitions.iter().any(|t| t.condition == "continue" && t.next == "monitor"),
+            "evaluate must loop back to monitor on continue"
+        );
+        crate::workflow_validation::validate_workflow(&wf)
+            .expect("trae-delegate workflow should pass validation");
+    }
+
+    #[test]
     fn test_active_workflow_construction() {
         let def = WorkflowDefinition {
             name: "test".into(),
