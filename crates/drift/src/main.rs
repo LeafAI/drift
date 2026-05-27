@@ -12,7 +12,7 @@ use drift_provider::DriftProviderConfig;
 use drift_tools::{
     DirectoryCreateTool, DirectoryListTool, FileAppendTool, FileCopyTool, FileDeleteTool,
     FileEditTool, FileExistsTool, FileGlobTool, FileGrepTool, FileInfoTool, FileMoveTool,
-    FileReadTool, FileSearchTool, FileWriteTool, McpClientManager, ShellExecTool, ToolRegistry, WebDownloadTool,
+    FileReadTool, FileSearchTool, FileWriteTool, McpClientManager, McpServersConfig, ShellExecTool, ToolRegistry, WebDownloadTool,
     WebFetchTool,
 };
 use std::error::Error;
@@ -34,6 +34,41 @@ enum Commands {
 
     /// Manage and run agent loops
     Loops(LoopsArgs),
+
+    /// Manage MCP server configurations
+    Mcp(McpArgs),
+}
+
+#[derive(Parser, Debug)]
+struct McpArgs {
+    #[command(subcommand)]
+    command: McpCommands,
+}
+
+#[derive(Subcommand, Debug)]
+enum McpCommands {
+    /// Add an MCP server configuration
+    Add {
+        /// Name of the MCP server
+        name: String,
+
+        /// Command to execute the MCP server
+        #[arg(long)]
+        command: String,
+
+        /// Arguments for the MCP server command
+        #[arg(long, num_args = 0..)]
+        args: Vec<String>,
+    },
+
+    /// Remove an MCP server configuration
+    Remove {
+        /// Name of the MCP server to remove
+        name: String,
+    },
+
+    /// List all configured MCP servers
+    List,
 }
 
 #[derive(Parser, Debug)]
@@ -105,6 +140,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     match cli.command {
         Some(Commands::Serve(args)) => run_serve(args).await,
         Some(Commands::Loops(args)) => run_loops(args).await,
+        Some(Commands::Mcp(args)) => run_mcp(args).await,
         None => {
             tracing::info!("Starting Drift AI Agent in serve mode...");
             run_serve(ServeArgs {
@@ -308,6 +344,53 @@ async fn run_loops(args: LoopsArgs) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+async fn run_mcp(args: McpArgs) -> Result<(), Box<dyn Error>> {
+    match args.command {
+        McpCommands::Add { name, command, args } => {
+            let mut config = McpServersConfig::load()?;
+            if config.servers.iter().any(|s| s.name == name) {
+                eprintln!("Error: Server '{}' already exists", name);
+                std::process::exit(1);
+            }
+            config.servers.push(drift_tools::McpServerConfig {
+                name: name.clone(),
+                command,
+                args,
+            });
+            config.save()?;
+            println!("Added MCP server '{}'", name);
+        }
+        McpCommands::Remove { name } => {
+            let mut config = McpServersConfig::load()?;
+            let initial_len = config.servers.len();
+            config.servers.retain(|s| s.name != name);
+            if config.servers.len() == initial_len {
+                eprintln!("Error: Server '{}' not found", name);
+                std::process::exit(1);
+            }
+            config.save()?;
+            println!("Removed MCP server '{}'", name);
+        }
+        McpCommands::List => {
+            let config = McpServersConfig::load()?;
+            if config.servers.is_empty() {
+                println!("No MCP servers configured.");
+                return Ok(());
+            }
+            println!("Configured MCP servers:");
+            for server in &config.servers {
+                let args_str = if server.args.is_empty() {
+                    String::new()
+                } else {
+                    format!(" {}", server.args.join(" "))
+                };
+                println!("  - {}: {}{}", server.name, server.command, args_str);
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use clap::Parser;
@@ -488,6 +571,60 @@ mod tests {
                 assert_eq!(args.loops_dir, Some("/custom/workflows".to_string()));
             }
             _ => panic!("Expected Loops command"),
+        }
+    }
+
+    #[test]
+    fn test_mcp_add_subcommand() {
+        let cli = super::Cli::parse_from([
+            "drift",
+            "mcp",
+            "add",
+            "my-server",
+            "--command",
+            "node",
+            "--args",
+            "app.js",
+        ]);
+
+        match cli.command {
+            Some(super::Commands::Mcp(args)) => match args.command {
+                super::McpCommands::Add { name, command, args } => {
+                    assert_eq!(name, "my-server");
+                    assert_eq!(command, "node");
+                    assert_eq!(args, vec!["app.js".to_string()]);
+                }
+                _ => panic!("Expected Add command"),
+            },
+            _ => panic!("Expected Mcp command"),
+        }
+    }
+
+    #[test]
+    fn test_mcp_remove_subcommand() {
+        let cli = super::Cli::parse_from(["drift", "mcp", "remove", "my-server"]);
+
+        match cli.command {
+            Some(super::Commands::Mcp(args)) => match args.command {
+                super::McpCommands::Remove { name } => {
+                    assert_eq!(name, "my-server");
+                }
+                _ => panic!("Expected Remove command"),
+            },
+            _ => panic!("Expected Mcp command"),
+        }
+    }
+
+    #[test]
+    fn test_mcp_list_subcommand() {
+        let cli = super::Cli::parse_from(["drift", "mcp", "list"]);
+
+        match cli.command {
+            Some(super::Commands::Mcp(args)) => match args.command {
+                super::McpCommands::List => {}
+                _ => panic!("Expected List command"),
+            },
+            _ => panic!("Expected Mcp command"),
         }
     }
 
