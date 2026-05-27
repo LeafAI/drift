@@ -7,6 +7,7 @@ edition = "2024"
 agent-client-protocol = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+serde_yaml = { workspace = true }
 tokio = { workspace = true }
 schemars = { workspace = true }
 grep-regex = { workspace = true }
