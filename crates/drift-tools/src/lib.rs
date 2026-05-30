@@ -53,7 +53,7 @@ pub mod mcp_client;
 pub mod mcp_config;
 pub mod tools;
 pub use mcp_client::{McpClientManager, McpClientProvider, McpError};
-pub use mcp_config::{McpConfigError, McpServerConfig, McpServersConfig};
+pub use mcp_config::{McpConfigError, McpConfigSource, McpServerConfig, McpServerWithSource, McpServersConfig, McpTransport};
 pub use tools::directory::{DirectoryCreateTool, DirectoryListTool};
 pub use tools::file::{FileGrepTool, FileInfoTool, FileReadTool, FileSearchTool, FileWriteTool};
 pub use tools::file_ops::{FileAppendTool, FileCopyTool, FileDeleteTool, FileEditTool, FileExistsTool, FileGlobTool, FileMoveTool};
