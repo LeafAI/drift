@@ -2,6 +2,8 @@ use rmcp::handler::client::ClientHandler;
 use rmcp::model::{CallToolRequestParams, JsonObject};
 use rmcp::service::{ClientInitializeError, RoleClient, RunningService, ServiceError, ServiceExt};
 use rmcp::transport::child_process::TokioChildProcess;
+use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
+use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::ErrorData as RmcpError;
 use serde_json::Value;
 use std::fmt;
@@ -15,6 +17,9 @@ use tokio::sync::Mutex;
 pub enum McpError {
     #[error("Server not found: {0}")]
     ServerNotFound(String),
+
+    #[error("Duplicate server name: {0}")]
+    DuplicateServer(String),
 
     #[error("Tool not found: {0}")]
     ToolNotFound(String),
@@ -86,12 +91,49 @@ impl McpClientManager {
         }
     }
 
+    pub async fn server_count(&self) -> usize {
+        self.servers.lock().await.len()
+    }
+
+    pub async fn list_servers(&self) -> Vec<String> {
+        self.servers
+            .lock()
+            .await
+            .iter()
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
+    pub async fn get_server_status(&self, name: &str) -> bool {
+        self.servers
+            .lock()
+            .await
+            .iter()
+            .any(|(n, _)| n == name)
+    }
+
     pub async fn add_server(
         &self,
         name: String,
         command: String,
         args: Vec<String>,
     ) -> Result<(), McpError> {
+        self.add_server_stdio(name, command, args).await
+    }
+
+    pub async fn add_server_stdio(
+        &self,
+        name: String,
+        command: String,
+        args: Vec<String>,
+    ) -> Result<(), McpError> {
+        {
+            let servers = self.servers.lock().await;
+            if servers.iter().any(|(n, _)| *n == name) {
+                return Err(McpError::DuplicateServer(name));
+            }
+        }
+
         let mut cmd = tokio::process::Command::new(command);
         cmd.args(args);
         let child = TokioChildProcess::new(cmd)?;
@@ -102,6 +144,33 @@ impl McpClientManager {
         servers.push((name, Arc::new(running_service)));
         Ok(())
     }
+
+    pub async fn add_server_http(
+        &self,
+        name: String,
+        url: String,
+        auth_header: Option<String>,
+    ) -> Result<(), McpError> {
+        {
+            let servers = self.servers.lock().await;
+            if servers.iter().any(|(n, _)| *n == name) {
+                return Err(McpError::DuplicateServer(name));
+            }
+        }
+
+        let mut config = StreamableHttpClientTransportConfig::with_uri(url);
+        if let Some(header) = auth_header {
+            config = config.auth_header(header);
+        }
+        let transport = StreamableHttpClientTransport::from_config(config);
+        let handler = DriftClientHandler;
+        let running_service = handler.serve(transport).await?;
+
+        let mut servers = self.servers.lock().await;
+        servers.push((name, Arc::new(running_service)));
+        Ok(())
+    }
+
 
     pub async fn remove_server(&self, name: &str) -> Result<(), McpError> {
         let mut servers = self.servers.lock().await;
@@ -142,6 +211,23 @@ impl McpClientManager {
         }
 
         Ok(all_tools)
+    }
+
+    pub async fn list_server_tools(&self, server_name: &str) -> Result<Vec<String>, McpError> {
+        let running_service = {
+            let servers = self.servers.lock().await;
+            servers
+                .iter()
+                .find(|(name, _)| name == server_name)
+                .map(|(_, service)| Arc::clone(service))
+                .ok_or_else(|| McpError::ServerNotFound(server_name.to_string()))?
+        };
+
+        let tools = running_service.list_all_tools().await.map_err(|e| {
+            McpError::ClientError(format!("Failed to list tools: {}", e))
+        })?;
+
+        Ok(tools.into_iter().map(|t| t.name.to_string()).collect())
     }
 
     pub async fn execute_tool(
@@ -218,6 +304,12 @@ mod tests {
     async fn test_mcp_client_manager_new() {
         let manager = McpClientManager::new();
         assert!(manager.servers.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_mcp_client_manager_server_count() {
+        let manager = McpClientManager::new();
+        assert_eq!(manager.server_count().await, 0);
     }
 
     #[tokio::test]
@@ -351,5 +443,29 @@ mod tests {
         ));
 
         assert!(manager.servers.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_list_servers_empty() {
+        let manager = McpClientManager::new();
+        assert!(manager.list_servers().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_get_server_status_false() {
+        let manager = McpClientManager::new();
+        assert!(!manager.get_server_status("nonexistent").await);
+    }
+
+    #[test]
+    fn test_duplicate_server_error_display() {
+        let err = McpError::DuplicateServer("test-srv".to_string());
+        assert_eq!(err.to_string(), "Duplicate server name: test-srv");
+    }
+
+    #[test]
+    fn test_duplicate_server_error_is_error() {
+        let err: Box<dyn std::error::Error> = McpError::DuplicateServer("dup".to_string()).into();
+        assert!(err.to_string().contains("dup"));
     }
 }
