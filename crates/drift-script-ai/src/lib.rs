@@ -138,6 +138,12 @@ impl DriftScriptAiBuilder {
         self
     }
 
+    /// Enables MCP bindings with a pre-configured `McpBinding`.
+    pub fn with_mcp_binding(mut self, binding: McpBinding) -> Self {
+        self.mcp = Some(binding);
+        self
+    }
+
     /// Enables LLM bindings with the given `TextGenerator`.
     pub fn with_llm(mut self, provider: Arc<Mutex<Box<dyn TextGenerator>>>) -> Self {
         self.llm = Some(LlmBinding::with_shared(provider));
