@@ -160,8 +160,8 @@ impl McpServersConfig {
         }
 
         let mut result: Vec<McpServerWithSource> = merged
-            .into_iter()
-            .map(|(_, config)| {
+            .into_values()
+            .map(|config| {
                 let source = source_map
                     .get(&config.name)
                     .copied()

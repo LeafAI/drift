@@ -83,18 +83,15 @@ fn extract_script_description(path: &std::path::Path) -> Option<String> {
             drift_script::Stmt::ExportDecl { decl } => decl.as_ref().clone(),
             other => other.clone(),
         };
-        if let drift_script::Stmt::VariableDecl { name, init, .. } = &inner {
-            if name == "config" {
-                if let Some(drift_script::Expr::Object(props)) = init {
-                    for (key, val) in props {
-                        if key == "description" {
-                            if let drift_script::Expr::String(s) = val {
-                                return Some(s.clone());
-                            }
-                        }
+        if let drift_script::Stmt::VariableDecl { name, init, .. } = &inner
+            && name == "config"
+            && let Some(drift_script::Expr::Object(props)) = init {
+                for (key, val) in props {
+                    if key == "description"
+                        && let drift_script::Expr::String(s) = val {
+                            return Some(s.clone());
                     }
                 }
-            }
         }
     }
     None
