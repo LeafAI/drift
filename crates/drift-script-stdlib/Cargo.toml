@@ -1,0 +1,18 @@
+[package]
+name = "drift-script-stdlib"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+drift-script = { path = "../drift-script" }
+tokio = { workspace = true, features = ["full"] }
+reqwest = { version = "0.12", features = ["json"] }
+glob = "0.3"
+ignore = "0.4"
+grep-regex = { workspace = true }
+grep-searcher = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"
+wiremock = "0.6"

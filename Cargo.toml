@@ -17,3 +17,6 @@ schemars = { version = "1.0" }
 grep-regex = { version = "0.1" }
 grep-searcher = { version = "0.1" }
 lsp-types = { version = "0.95" }
+oxc_parser = { version = "0.26" }
+oxc_ast = { version = "0.26" }
+oxc_span = { version = "0.26" }

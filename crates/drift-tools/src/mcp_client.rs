@@ -1,5 +1,5 @@
 use rmcp::handler::client::ClientHandler;
-use rmcp::model::{CallToolRequestParams, JsonObject};
+use rmcp::model::{CallToolRequestParams, JsonObject, ServerInfo};
 use rmcp::service::{ClientInitializeError, RoleClient, RunningService, ServiceError, ServiceExt};
 use rmcp::transport::child_process::TokioChildProcess;
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
@@ -110,6 +110,22 @@ impl McpClientManager {
             .await
             .iter()
             .any(|(n, _)| n == name)
+    }
+
+    pub async fn get_server_info(&self, name: &str) -> Result<ServerInfo, McpError> {
+        let running_service = {
+            let servers = self.servers.lock().await;
+            servers
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, service)| Arc::clone(service))
+                .ok_or_else(|| McpError::ServerNotFound(name.to_string()))?
+        };
+
+        running_service
+            .peer_info()
+            .cloned()
+            .ok_or_else(|| McpError::ClientError(format!("Server info not available for '{}'", name)))
     }
 
     pub async fn add_server(
@@ -468,4 +484,259 @@ mod tests {
         let err: Box<dyn std::error::Error> = McpError::DuplicateServer("dup".to_string()).into();
         assert!(err.to_string().contains("dup"));
     }
+
+    const E2E_MCP_SERVER_URL: &str = "http://127.0.0.1:1990";
+    const E2E_SERVER_NAME: &str = "e2e-test-server";
+
+    async fn is_server_reachable(url: &str) -> bool {
+        let addr = url
+            .trim_start_matches("http://")
+            .trim_start_matches("https://");
+        tokio::net::TcpStream::connect(addr)
+            .await
+            .is_ok()
+    }
+
+    macro_rules! e2e_test {
+        ($test_name:ident, $body:expr) => {
+            #[tokio::test]
+            async fn $test_name() {
+                if !is_server_reachable(E2E_MCP_SERVER_URL).await {
+                    eprintln!(
+                        "Skipping E2E test '{}': MCP server at {} is not reachable",
+                        stringify!($test_name),
+                        E2E_MCP_SERVER_URL
+                    );
+                    return;
+                }
+                $body
+            }
+        };
+    }
+
+    async fn setup_manager() -> McpClientManager {
+        let manager = McpClientManager::new();
+        manager
+            .add_server_http(
+                E2E_SERVER_NAME.to_string(),
+                E2E_MCP_SERVER_URL.to_string(),
+                None,
+            )
+            .await
+            .expect("Failed to connect to E2E MCP server");
+        manager
+    }
+
+    e2e_test!(e2e_initialize_server_info, {
+        let manager = setup_manager().await;
+
+        let info = manager
+            .get_server_info(E2E_SERVER_NAME)
+            .await
+            .expect("Failed to get server info");
+
+        assert!(
+            !info.server_info.name.is_empty(),
+            "server_info.name should not be empty"
+        );
+        assert!(
+            !info.server_info.version.is_empty(),
+            "server_info.version should not be empty"
+        );
+    });
+
+    e2e_test!(e2e_list_tools_returns_four_tools, {
+        let manager = setup_manager().await;
+
+        let tools = manager
+            .list_server_tools(E2E_SERVER_NAME)
+            .await
+            .expect("Failed to list tools");
+
+        assert_eq!(tools.len(), 4, "Expected exactly 4 tools from the server");
+
+        let expected = ["execute_tool", "get_tool", "search_tools", "status"];
+        for name in &expected {
+            assert!(
+                tools.iter().any(|t| t == *name),
+                "Expected tool '{}' to be present",
+                name
+            );
+        }
+    });
+
+    e2e_test!(e2e_call_status_tool, {
+        let manager = setup_manager().await;
+
+        let result = manager
+            .execute_tool(
+                &format!("{}::status", E2E_SERVER_NAME),
+                serde_json::json!({}),
+            )
+            .await
+            .expect("Failed to call status tool");
+
+        let result_str = serde_json::to_string(&result)
+            .expect("Failed to serialize result");
+        assert!(
+            !result_str.is_empty(),
+            "status tool should return a non-empty result"
+        );
+    });
+
+    e2e_test!(e2e_call_search_tools, {
+        let manager = setup_manager().await;
+
+        let result = manager
+            .execute_tool(
+                &format!("{}::search_tools", E2E_SERVER_NAME),
+                serde_json::json!({ "query": "click" }),
+            )
+            .await
+            .expect("Failed to call search_tools");
+
+        let result_str = serde_json::to_string(&result)
+            .expect("Failed to serialize result");
+        assert!(
+            result_str.to_lowercase().contains("tool_name"),
+            "search_tools result should contain tool_name entries"
+        );
+    });
+
+    e2e_test!(e2e_call_get_tool_schema, {
+        let manager = setup_manager().await;
+
+        let status_result = manager
+            .execute_tool(
+                &format!("{}::status", E2E_SERVER_NAME),
+                serde_json::json!({}),
+            )
+            .await
+            .expect("Failed to call status tool");
+
+        let content_text = status_result
+            .get("content")
+            .and_then(|c| c.as_array())
+            .and_then(|arr| arr.first())
+            .and_then(|item| item.get("text"))
+            .and_then(|t| t.as_str())
+            .expect("status result should have content text");
+
+        let servers: Vec<Value> = serde_json::from_str(content_text)
+            .expect("status content should be a JSON array");
+
+        let (server_name, tool_name) = servers
+            .iter()
+            .filter_map(|s| {
+                let name = s.get("name")?.as_str()?;
+                let status = s.get("status")?.as_str().unwrap_or("");
+                if status != "connected" {
+                    return None;
+                }
+                let tools = s.get("tools")?.as_array()?;
+                let first_tool = tools.first()?.get("name")?.as_str()?;
+                Some((name.to_string(), first_tool.to_string()))
+            })
+            .next()
+            .expect("At least one connected server with tools should exist");
+
+        let result = manager
+            .execute_tool(
+                &format!("{}::get_tool", E2E_SERVER_NAME),
+                serde_json::json!({ "server": server_name, "tool": tool_name }),
+            )
+            .await
+            .expect("Failed to call get_tool");
+
+        let result_str = serde_json::to_string(&result)
+            .expect("Failed to serialize result");
+        assert!(
+            result_str.contains(&tool_name),
+            "get_tool result should reference '{}'",
+            tool_name
+        );
+    });
+
+    e2e_test!(e2e_call_execute_tool, {
+        let manager = setup_manager().await;
+
+        let status_result = manager
+            .execute_tool(
+                &format!("{}::status", E2E_SERVER_NAME),
+                serde_json::json!({}),
+            )
+            .await
+            .expect("Failed to call status tool");
+
+        let content_text = status_result
+            .get("content")
+            .and_then(|c| c.as_array())
+            .and_then(|arr| arr.first())
+            .and_then(|item| item.get("text"))
+            .and_then(|t| t.as_str())
+            .expect("status result should have content text");
+
+        let servers: Vec<Value> = serde_json::from_str(content_text)
+            .expect("status content should be a JSON array");
+
+        let (server_name, tool_name) = servers
+            .iter()
+            .filter_map(|s| {
+                let name = s.get("name")?.as_str()?;
+                let status = s.get("status")?.as_str().unwrap_or("");
+                if status != "connected" {
+                    return None;
+                }
+                let tools = s.get("tools")?.as_array()?;
+                let first_tool = tools.first()?.get("name")?.as_str()?;
+                Some((name.to_string(), first_tool.to_string()))
+            })
+            .next()
+            .expect("At least one connected server with tools should exist");
+
+        let result = manager
+            .execute_tool(
+                &format!("{}::execute_tool", E2E_SERVER_NAME),
+                serde_json::json!({ "server": server_name, "tool": tool_name }),
+            )
+            .await;
+
+        match result {
+            Ok(val) => {
+                let result_str = serde_json::to_string(&val)
+                    .expect("Failed to serialize result");
+                assert!(
+                    !result_str.is_empty(),
+                    "execute_tool should return a non-empty result"
+                );
+            }
+            Err(_) => {}
+        }
+    });
+
+    e2e_test!(e2e_call_nonexistent_tool_returns_error, {
+        let manager = setup_manager().await;
+
+        let result = manager
+            .execute_tool(
+                &format!("{}::nonexistent_tool_xyz", E2E_SERVER_NAME),
+                serde_json::json!({}),
+            )
+            .await;
+
+        match result {
+            Err(_) => {}
+            Ok(val) => {
+                let is_error = val
+                    .get("is_error")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                assert!(
+                    is_error,
+                    "Calling a nonexistent tool should either return an error or a response with is_error=true, got: {:?}",
+                    val
+                );
+            }
+        }
+    });
 }

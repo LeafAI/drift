@@ -1,0 +1,281 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Drift Script",
+  "scopeName": "source.drift",
+  "fileTypes": ["drift"],
+  "patterns": [
+    {
+      "include": "#comments"
+    },
+    {
+      "include": "#keywords"
+    },
+    {
+      "include": "#types"
+    },
+    {
+      "include": "#strings"
+    },
+    {
+      "include": "#template-literals"
+    },
+    {
+      "include": "#numbers"
+    },
+    {
+      "include": "#punctuation"
+    },
+    {
+      "include": "#operators"
+    },
+    {
+      "include": "#identifiers"
+    }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "name": "comment.line.double-slash.drift",
+          "begin": "//",
+          "beginCaptures": {
+            "0": {
+              "name": "punctuation.definition.comment.drift"
+            }
+          },
+          "end": "$"
+        },
+        {
+          "name": "comment.block.drift",
+          "begin": "/\\*",
+          "beginCaptures": {
+            "0": {
+              "name": "punctuation.definition.comment.begin.drift"
+            }
+          },
+          "end": "\\*/",
+          "endCaptures": {
+            "0": {
+              "name": "punctuation.definition.comment.end.drift"
+            }
+          }
+        }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "name": "keyword.control.drift",
+          "match": "\\b(if|else|for|of|in|while|do|return|throw|try|catch|finally|break|continue)\\b"
+        },
+        {
+          "name": "keyword.declaration.drift",
+          "match": "\\b(let|const|function|async|await|import|export|from|as)\\b"
+        },
+        {
+          "name": "keyword.operator.unary.drift",
+          "match": "\\b(typeof|new|void|delete)\\b"
+        },
+        {
+          "name": "constant.language.boolean.drift",
+          "match": "\\b(true|false)\\b"
+        },
+        {
+          "name": "constant.language.null.drift",
+          "match": "\\b(null|undefined)\\b"
+        }
+      ]
+    },
+    "types": {
+      "patterns": [
+        {
+          "name": "storage.type.builtin.drift",
+          "match": "\\b(string|number|boolean|object|array|any|void)\\b"
+        }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        {
+          "name": "string.quoted.double.drift",
+          "begin": "\"",
+          "beginCaptures": {
+            "0": {
+              "name": "punctuation.definition.string.begin.drift"
+            }
+          },
+          "end": "\"",
+          "endCaptures": {
+            "0": {
+              "name": "punctuation.definition.string.end.drift"
+            }
+          },
+          "patterns": [
+            {
+              "name": "constant.character.escape.drift",
+              "match": "\\\\."
+            }
+          ]
+        },
+        {
+          "name": "string.quoted.single.drift",
+          "begin": "'",
+          "beginCaptures": {
+            "0": {
+              "name": "punctuation.definition.string.begin.drift"
+            }
+          },
+          "end": "'",
+          "endCaptures": {
+            "0": {
+              "name": "punctuation.definition.string.end.drift"
+            }
+          },
+          "patterns": [
+            {
+              "name": "constant.character.escape.drift",
+              "match": "\\\\."
+            }
+          ]
+        }
+      ]
+    },
+    "template-literals": {
+      "patterns": [
+        {
+          "name": "string.template.drift",
+          "begin": "`",
+          "beginCaptures": {
+            "0": {
+              "name": "punctuation.definition.string.template.begin.drift"
+            }
+          },
+          "end": "`",
+          "endCaptures": {
+            "0": {
+              "name": "punctuation.definition.string.template.end.drift"
+            }
+          },
+          "patterns": [
+            {
+              "name": "constant.character.escape.drift",
+              "match": "\\\\."
+            },
+            {
+              "name": "meta.template.expression.drift",
+              "begin": "\\$\\{",
+              "beginCaptures": {
+                "0": {
+                  "name": "punctuation.definition.template.expression.begin.drift"
+                }
+              },
+              "end": "\\}",
+              "endCaptures": {
+                "0": {
+                  "name": "punctuation.definition.template.expression.end.drift"
+                }
+              },
+              "patterns": [
+                {
+                  "include": "$self"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "name": "constant.numeric.hex.drift",
+          "match": "\\b0[xX][0-9a-fA-F]+\\b"
+        },
+        {
+          "name": "constant.numeric.binary.drift",
+          "match": "\\b0[bB][01]+\\b"
+        },
+        {
+          "name": "constant.numeric.octal.drift",
+          "match": "\\b0[oO][0-7]+\\b"
+        },
+        {
+          "name": "constant.numeric.decimal.drift",
+          "match": "\\b(\\d+(\\.\\d+)?([eE][+-]?\\d+)?|\\.\\d+([eE][+-]?\\d+)?)\\b"
+        }
+      ]
+    },
+    "punctuation": {
+      "patterns": [
+        {
+          "name": "punctuation.terminator.statement.drift",
+          "match": ";"
+        },
+        {
+          "name": "punctuation.separator.comma.drift",
+          "match": ","
+        },
+        {
+          "name": "punctuation.separator.delimiter.drift",
+          "match": ":"
+        },
+        {
+          "name": "punctuation.accessor.drift",
+          "match": "\\."
+        },
+        {
+          "name": "punctuation.definition.bracket.round.drift",
+          "match": "[()]"
+        },
+        {
+          "name": "punctuation.definition.bracket.square.drift",
+          "match": "[\\[\\]]"
+        },
+        {
+          "name": "punctuation.definition.bracket.curly.drift",
+          "match": "[{}]"
+        }
+      ]
+    },
+    "operators": {
+      "patterns": [
+        {
+          "name": "keyword.operator.comparison.drift",
+          "match": "(===|!==|==|!=|<=|>=|<|>)"
+        },
+        {
+          "name": "keyword.operator.logical.drift",
+          "match": "(&&|\\|\\||!|\\?|\\?\\?)"
+        },
+        {
+          "name": "keyword.operator.arithmetic.drift",
+          "match": "(\\+\\+|--|\\*\\*|[+\\-*/%])"
+        },
+        {
+          "name": "keyword.operator.bitwise.drift",
+          "match": "(&|\\||\\^|~|<<|>>>|>>)"
+        },
+        {
+          "name": "keyword.operator.assignment.drift",
+          "match": "(=|\\+=|-=|\\*=|/=|%=|\\*\\*=)"
+        },
+        {
+          "name": "keyword.operator.arrow.drift",
+          "match": "=>"
+        },
+        {
+          "name": "keyword.operator.spread.drift",
+          "match": "\\.\\.\\."
+        }
+      ]
+    },
+    "identifiers": {
+      "patterns": [
+        {
+          "name": "variable.other.drift",
+          "match": "\\b[a-zA-Z_$][a-zA-Z0-9_$]*\\b"
+        }
+      ]
+    }
+  }
+}
