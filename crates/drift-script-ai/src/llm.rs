@@ -992,11 +992,11 @@ mod tests {
             post_response: None,
         }]));
 
-        let mock: Box<dyn TextGenerator> = Box::new(MockProvider::new(responses));
-        let binding = LlmBinding::with_middleware(
-            Arc::new(Mutex::new(mock)),
-            middleware_hooks.clone(),
-        );
+        let mock = Arc::new(Mutex::new(MockProvider::new(responses)));
+        let mock_for_inspect = mock.clone();
+        let provider: Arc<Mutex<Box<dyn TextGenerator>>> =
+            Arc::new(Mutex::new(Box::new(mock)));
+        let binding = LlmBinding::with_middleware(provider, middleware_hooks.clone());
 
         let env = Arc::new(Environment::new());
         binding.inject(&env);
@@ -1028,9 +1028,29 @@ mod tests {
             }
         }
 
+        // Verify middleware is still registered
         let hooks = middleware_hooks.lock().await;
         assert_eq!(hooks.len(), 1);
         assert!(hooks[0].pre_request.is_some());
+        drop(hooks);
+
+        // Verify the pre_request hook actually modified messages sent to the provider
+        let captured = mock_for_inspect.lock().await.last_messages().cloned();
+        assert!(captured.is_some(), "Provider should have received messages");
+        let messages = captured.unwrap();
+        assert_eq!(messages.len(), 2, "Should have 2 messages: system + user");
+        match &messages[0] {
+            Message::System(sys) => {
+                assert_eq!(sys.content, "You are a helpful pirate assistant.");
+            }
+            other => panic!("Expected System message, got {other:?}"),
+        }
+        match &messages[1] {
+            Message::User(user) => {
+                assert_eq!(user.content, "Hello");
+            }
+            other => panic!("Expected User message, got {other:?}"),
+        }
     }
 
     #[tokio::test]
