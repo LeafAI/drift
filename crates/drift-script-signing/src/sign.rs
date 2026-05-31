@@ -109,7 +109,7 @@ fn base64_encode(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
     use crate::keygen::generate_keypair_at;
-    use ed25519_dalek::{SigningKey, Verifier, VerifyingKey};
+    use ed25519_dalek::{SigningKey, Verifier};
     use tempfile::tempdir;
 
     fn create_test_script(dir: &tempfile::TempDir, name: &str, content: &str) -> PathBuf {
