@@ -69,6 +69,29 @@ impl Interpreter {
         Ok(result)
     }
 
+    /// Evaluate using the bytecode compiler + VM (Phase 5a: sync-only).
+    /// Async functions gracefully fall back to the tree-walker.
+    pub fn evaluate_vm(&mut self, stmts: &[Stmt]) -> InterpretResult {
+        let chunk = crate::compiler::Compiler::new()
+            .compile_module(stmts)
+            .map_err(|e| RuntimeError::Syntax(format!("Compile error: {e}")))?;
+        let mut vm = crate::vm::Vm::new(self.env.clone());
+        let result = vm.run(std::sync::Arc::new(chunk));
+        match result {
+            crate::chunk::VmResult::Complete(v) => Ok(v),
+            crate::chunk::VmResult::Error(e) => Err(e),
+            crate::chunk::VmResult::DelegateToTreeWalker(data) => {
+                // Fall back to tree-walker for async calls
+                futures::executor::block_on(
+                    self.call_function(DriftValue::Function(data.func), data.args),
+                )
+            }
+            crate::chunk::VmResult::Suspended(_) => {
+                unreachable!("Phase 5a: VM is sync-only, await falls back to tree-walker")
+            }
+        }
+    }
+
     fn eval_stmt(&mut self, stmt: &Stmt) -> EvalStmtFuture {
         let stmt = stmt.clone();
         let env = self.env.clone();
@@ -110,6 +133,8 @@ impl Interpreter {
                     params: params.clone(),
                     body: body.clone(),
                     closure: self.env.clone(),
+                    compiled_chunk: None,
+                    compiled_upvalues: Vec::new(),
                 };
                 let value = DriftValue::Function(func);
                 self.env.define_const(name.clone(), value.clone());
@@ -309,6 +334,8 @@ impl Interpreter {
                     params: params.clone(),
                     body: body_stmts,
                     closure: self.env.clone(),
+                    compiled_chunk: None,
+                    compiled_upvalues: Vec::new(),
                 };
                 Ok(DriftValue::Function(func))
             }
@@ -859,5 +886,91 @@ mod tests {
     async fn test_type_error_add() {
         let result = run_script("null + 1").await;
         assert!(matches!(result, Err(RuntimeError::Type(_))));
+    }
+
+    // ── VM integration tests ──
+
+    fn run_script_vm(source: &str) -> InterpretResult {
+        let stmts = ScriptParser::new().parse(source).expect("parse failed");
+        let mut interp = Interpreter::new();
+        interp.evaluate_vm(&stmts)
+    }
+
+    #[tokio::test]
+    async fn test_vm_parity_arithmetic() {
+        let scripts = ["1 + 2 * 3", "10 - 5 / 2", "3 ** 4"];
+        for src in &scripts {
+            let tree = run_script(src).await.unwrap();
+            let vm = run_script_vm(src).unwrap();
+            assert_eq!(tree, vm, "parity mismatch for: {src}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_vm_parity_strings() {
+        let src = r#""hello" + " " + "world""#;
+        let tree = run_script(src).await.unwrap();
+        let vm = run_script_vm(src).unwrap();
+        assert_eq!(tree, vm, "string parity mismatch");
+    }
+
+    #[tokio::test]
+    async fn test_vm_parity_comparisons() {
+        let src = "5 > 3 && 2 < 4";
+        let tree = run_script(src).await.unwrap();
+        let vm = run_script_vm(src).unwrap();
+        assert_eq!(tree, vm, "comparison parity mismatch");
+    }
+
+    #[tokio::test]
+    async fn test_vm_parity_if_else() {
+        let src = "if (true) { 42; } else { 0; }";
+        let tree = run_script(src).await.unwrap();
+        let vm = run_script_vm(src).unwrap();
+        assert_eq!(tree, vm, "if/else parity mismatch");
+    }
+
+    #[tokio::test]
+    async fn test_vm_parity_while_loop() {
+        let src = "let x = 0; while (x < 5) { x = x + 1; } x;";
+        let tree = run_script(src).await.unwrap();
+        let vm = run_script_vm(src).unwrap();
+        assert_eq!(tree, vm, "while loop parity mismatch");
+    }
+
+    #[tokio::test]
+    async fn test_vm_parity_array_object() {
+        let src = "[1, 2, 3 + 4]";
+        let tree = run_script(src).await.unwrap();
+        let vm = run_script_vm(src).unwrap();
+        assert_eq!(tree, vm, "array parity mismatch");
+    }
+
+    #[tokio::test]
+    async fn test_vm_parity_const_decl() {
+        let src = "const x = 100; x;";
+        let tree = run_script(src).await.unwrap();
+        let vm = run_script_vm(src).unwrap();
+        assert_eq!(tree, vm, "const decl parity mismatch");
+    }
+
+    #[tokio::test]
+    async fn test_vm_parity_template_literal() {
+        let src = "const name = \"world\"; `hello ${name}`;";
+        let tree = run_script(src).await.unwrap();
+        let vm = run_script_vm(src).unwrap();
+        assert_eq!(tree, vm, "template parity mismatch");
+    }
+
+    #[tokio::test]
+    async fn test_vm_delegate_async_function() {
+        let src = "async function foo() { return 42; } foo();";
+        // Async functions delegate to tree-walker; the VM will return via DelegateToTreeWalker
+        let result = run_script_vm(src);
+        assert!(result.is_ok(), "async delegate should succeed: {:?}", result);
+        match result.unwrap() {
+            DriftValue::Promise(_) => {} // async returns a promise
+            other => panic!("expected Promise, got {other:?}"),
+        }
     }
 }
