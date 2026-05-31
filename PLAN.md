@@ -621,23 +621,22 @@ digraph execution_order {
 - Added `middleware_hooks: Option<Arc<Mutex<Vec<MiddlewareHook>>>>` field to `LlmBinding`
 - Added `run_pre_request_hooks()` and `run_post_response_hooks()` with error isolation
 - Builder auto-shares middleware_hooks from ExtensionsBinding to LlmBinding via `Arc::ptr_eq`
-- Files: `crates/drift-script-ai/src/llm.rs` (+793/-14), `crates/drift-script-ai/src/lib.rs`
-- Tests: 13 added, 794 total pass
+- MockProvider now captures last_messages for test inspection
+- Hardened test: pre_request hook verified to modify actual provider input
+- Files: `crates/drift-script-ai/src/llm.rs` (+793/-14), `crates/drift-provider/src/lib.rs`, `crates/drift-script-ai/src/lib.rs`
+- Tests: 794 pass
 
 **Issues:**
-- Test `test_chat_pre_request_modifies_messages` only checks response text, not actual message modification (evaluation: PARTIAL)
+- None
 
 **Next:**
-- Commit E1 middleware fix as first logical chunk
-- Then commit remaining accumulated work
+- All 14 workstreams + middleware fix complete and committed
 
 ### Issues
 
-- **All work uncommitted**: 15+ modified files + 5 new crates + extensions/ — needs commits.
-- **Middleware test assertion gap**: Task 55 test `test_chat_pre_request_modifies_messages` doesn't actually verify messages were modified — only checks response text. Non-blocking but should be hardened.
+- **All work committed**: 3 commits on `feature/middleware-hooks-fix`, clean working tree.
 
 ### Next
 
-1. Commit accumulated work in logical chunks (E1 middleware fix first, then remaining workstreams)
-2. Remove doc artifacts (DESIGN.md, FEATURES.md — superseded by PLAN.md)
-3. Harden middleware test assertions
+1. Merge middleware-hooks-fix into workflow-engine-phase1
+2. Remove unused import warning in `sign.rs` (VerifyingKey)
