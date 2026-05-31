@@ -44,6 +44,11 @@ impl Default for ScriptParser {
 
 fn lower_program(program: &Program) -> Result<Vec<Stmt>, LowerError> {
     let mut stmts = Vec::new();
+    for directive in &program.directives {
+        stmts.push(Stmt::Expr(Expr::String(
+            directive.expression.value.to_string(),
+        )));
+    }
     for stmt in &program.body {
         stmts.extend(lower_statement(stmt)?);
     }

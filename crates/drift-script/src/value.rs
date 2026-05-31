@@ -35,6 +35,8 @@ pub struct DriftFunction {
     pub params: Vec<Param>,
     pub body: Vec<Stmt>,
     pub closure: Arc<Environment>,
+    pub compiled_chunk: Option<Arc<crate::chunk::Chunk>>,
+    pub compiled_upvalues: Vec<Arc<std::sync::Mutex<crate::chunk::Upvalue>>>,
 }
 
 impl DriftValue {
