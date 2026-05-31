@@ -2,6 +2,7 @@
 //!
 //! Collection of 25+ ACP-compatible built-in tools for the Drift AI Agent framework.
 
+use drift_core::permissions::{Permission, PermissionError, PermissionSet};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -14,6 +15,9 @@ pub trait Tool: Sync + Send {
             "type": "object",
             "additionalProperties": true
         })).unwrap_or_else(|_| serde_json::from_value(serde_json::json!(true)).unwrap())
+    }
+    fn required_permissions(&self, _input: &serde_json::Value) -> Vec<Permission> {
+        Vec::new()
     }
     fn execute(&self, input: &serde_json::Value) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>>;
 }
@@ -63,13 +67,19 @@ pub use tools::web::{WebDownloadTool, WebFetchTool};
 #[derive(Default)]
 pub struct ToolRegistry {
     tools: std::collections::HashMap<String, Box<dyn Tool + Sync + Send>>,
+    permissions: Option<PermissionSet>,
 }
 
 impl ToolRegistry {
     pub fn new() -> Self {
         Self {
             tools: std::collections::HashMap::new(),
+            permissions: None,
         }
+    }
+
+    pub fn set_permissions(&mut self, permissions: PermissionSet) {
+        self.permissions = Some(permissions);
     }
 
     pub fn register<T: Tool + Sync + Send + 'static>(&mut self, name: &str, tool: T) {
@@ -82,6 +92,28 @@ impl ToolRegistry {
 
     pub fn list(&self) -> Vec<String> {
         self.tools.keys().cloned().collect()
+    }
+
+    pub fn check_tool_permissions(&self, name: &str, input: &serde_json::Value) -> Result<(), PermissionError> {
+        let tool = self.get(name).ok_or_else(|| {
+            PermissionError::Denied(format!("Tool not found: {}", name))
+        })?;
+
+        let required_permissions = tool.required_permissions(input);
+
+        if required_permissions.is_empty() {
+            return Ok(());
+        }
+
+        let permissions = self.permissions.as_ref().ok_or_else(|| {
+            PermissionError::Denied("No permissions configured".to_string())
+        })?;
+
+        for perm in required_permissions {
+            permissions.check(&perm)?;
+        }
+
+        Ok(())
     }
 }
 
@@ -181,5 +213,311 @@ mod tests {
         
         assert_eq!(deserialized.name, "test_tool");
         assert_eq!(deserialized.parameters["key"], "value");
+    }
+
+    #[test]
+    fn test_tool_without_required_permissions_passes() {
+        let mut registry = ToolRegistry::new();
+        
+        struct NoPermTool;
+        impl Tool for NoPermTool {
+            fn name(&self) -> &str { "no_perm" }
+            fn description(&self) -> &str { "No permissions needed" }
+            fn execute(&self, _input: &serde_json::Value) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+                Ok(serde_json::json!("ok"))
+            }
+        }
+        
+        registry.register("no_perm_tool", NoPermTool);
+        let result = registry.check_tool_permissions("no_perm_tool", &serde_json::json!({}));
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    fn test_tool_with_permissions_no_configured_permissions_fails() {
+        let mut registry = ToolRegistry::new();
+        
+        struct FsReadTool;
+        impl Tool for FsReadTool {
+            fn name(&self) -> &str { "fs_read" }
+            fn description(&self) -> &str { "Reads files" }
+            fn required_permissions(&self, _input: &serde_json::Value) -> Vec<Permission> {
+                vec![Permission::FsRead("/tmp/test".to_string())]
+            }
+            fn execute(&self, _input: &serde_json::Value) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+                Ok(serde_json::json!("ok"))
+            }
+        }
+        
+        registry.register("fs_read_tool", FsReadTool);
+        let result = registry.check_tool_permissions("fs_read_tool", &serde_json::json!({}));
+        assert!(result.is_err());
+        assert!(result.unwrap_err().to_string().contains("No permissions configured"));
+    }
+
+    #[test]
+    fn test_tool_with_permissions_allowed_passes() {
+        let mut registry = ToolRegistry::new();
+        
+        struct FsReadTool;
+        impl Tool for FsReadTool {
+            fn name(&self) -> &str { "fs_read" }
+            fn description(&self) -> &str { "Reads files" }
+            fn required_permissions(&self, _input: &serde_json::Value) -> Vec<Permission> {
+                vec![Permission::FsRead("/tmp/test".to_string())]
+            }
+            fn execute(&self, _input: &serde_json::Value) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+                Ok(serde_json::json!("ok"))
+            }
+        }
+        
+        let mut perms = PermissionSet::new();
+        perms.allow("fs:read:*");
+        registry.set_permissions(perms);
+        
+        registry.register("fs_read_tool", FsReadTool);
+        let result = registry.check_tool_permissions("fs_read_tool", &serde_json::json!({}));
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    fn test_tool_with_permissions_denied_fails() {
+        let mut registry = ToolRegistry::new();
+        
+        struct FsReadTool;
+        impl Tool for FsReadTool {
+            fn name(&self) -> &str { "fs_read" }
+            fn description(&self) -> &str { "Reads files" }
+            fn required_permissions(&self, _input: &serde_json::Value) -> Vec<Permission> {
+                vec![Permission::FsRead("/etc/passwd".to_string())]
+            }
+            fn execute(&self, _input: &serde_json::Value) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+                Ok(serde_json::json!("ok"))
+            }
+        }
+        
+        let mut perms = PermissionSet::new();
+        perms.allow("fs:read:*");
+        perms.deny("fs:read:/etc/*");
+        registry.set_permissions(perms);
+        
+        registry.register("fs_read_tool", FsReadTool);
+        let result = registry.check_tool_permissions("fs_read_tool", &serde_json::json!({}));
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_tool_with_multiple_permissions_all_allowed() {
+        let mut registry = ToolRegistry::new();
+        
+        struct MultiPermTool;
+        impl Tool for MultiPermTool {
+            fn name(&self) -> &str { "multi_perm" }
+            fn description(&self) -> &str { "Multiple permissions" }
+            fn required_permissions(&self, _input: &serde_json::Value) -> Vec<Permission> {
+                vec![
+                    Permission::FsRead("/tmp/file".to_string()),
+                    Permission::HttpFetch("https://api.example.com".to_string()),
+                ]
+            }
+            fn execute(&self, _input: &serde_json::Value) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+                Ok(serde_json::json!("ok"))
+            }
+        }
+        
+        let mut perms = PermissionSet::new();
+        perms.allow("fs:read:*");
+        perms.allow("http:fetch:*");
+        registry.set_permissions(perms);
+        
+        registry.register("multi_perm_tool", MultiPermTool);
+        let result = registry.check_tool_permissions("multi_perm_tool", &serde_json::json!({}));
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    fn test_tool_with_multiple_permissions_one_denied() {
+        let mut registry = ToolRegistry::new();
+        
+        struct MultiPermTool;
+        impl Tool for MultiPermTool {
+            fn name(&self) -> &str { "multi_perm" }
+            fn description(&self) -> &str { "Multiple permissions" }
+            fn required_permissions(&self, _input: &serde_json::Value) -> Vec<Permission> {
+                vec![
+                    Permission::FsRead("/tmp/file".to_string()),
+                    Permission::HttpFetch("https://api.example.com".to_string()),
+                ]
+            }
+            fn execute(&self, _input: &serde_json::Value) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+                Ok(serde_json::json!("ok"))
+            }
+        }
+        
+        let mut perms = PermissionSet::new();
+        perms.allow("fs:read:*");
+        perms.allow("http:fetch:https://trusted.com");
+        registry.set_permissions(perms);
+        
+        registry.register("multi_perm_tool", MultiPermTool);
+        let result = registry.check_tool_permissions("multi_perm_tool", &serde_json::json!({}));
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_tool_permissions_with_wildcard_patterns() {
+        let mut registry = ToolRegistry::new();
+        
+        struct ShellTool;
+        impl Tool for ShellTool {
+            fn name(&self) -> &str { "shell" }
+            fn description(&self) -> &str { "Shell commands" }
+            fn required_permissions(&self, _input: &serde_json::Value) -> Vec<Permission> {
+                vec![Permission::ShellExec("git status".to_string())]
+            }
+            fn execute(&self, _input: &serde_json::Value) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+                Ok(serde_json::json!("ok"))
+            }
+        }
+        
+        let mut perms = PermissionSet::new();
+        perms.allow("shell:exec:git*");
+        registry.set_permissions(perms);
+        
+        registry.register("shell_tool", ShellTool);
+        let result = registry.check_tool_permissions("shell_tool", &serde_json::json!({}));
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    fn test_tool_permissions_empty_permission_set_denies_all() {
+        let mut registry = ToolRegistry::new();
+        
+        struct FsReadTool;
+        impl Tool for FsReadTool {
+            fn name(&self) -> &str { "fs_read" }
+            fn description(&self) -> &str { "Reads files" }
+            fn required_permissions(&self, _input: &serde_json::Value) -> Vec<Permission> {
+                vec![Permission::FsRead("/tmp/test".to_string())]
+            }
+            fn execute(&self, _input: &serde_json::Value) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+                Ok(serde_json::json!("ok"))
+            }
+        }
+        
+        let perms = PermissionSet::new();
+        registry.set_permissions(perms);
+        
+        registry.register("fs_read_tool", FsReadTool);
+        let result = registry.check_tool_permissions("fs_read_tool", &serde_json::json!({}));
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_check_nonexistent_tool_permissions() {
+        let registry = ToolRegistry::new();
+        let result = registry.check_tool_permissions("nonexistent", &serde_json::json!({}));
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_llm_chat_permission() {
+        let mut registry = ToolRegistry::new();
+        
+        struct LlmChatTool;
+        impl Tool for LlmChatTool {
+            fn name(&self) -> &str { "llm_chat" }
+            fn description(&self) -> &str { "LLM Chat" }
+            fn required_permissions(&self, _input: &serde_json::Value) -> Vec<Permission> {
+                vec![Permission::LlmChat]
+            }
+            fn execute(&self, _input: &serde_json::Value) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+                Ok(serde_json::json!("ok"))
+            }
+        }
+        
+        let mut perms = PermissionSet::new();
+        perms.allow("llm:chat");
+        registry.set_permissions(perms);
+        
+        registry.register("llm_tool", LlmChatTool);
+        let result = registry.check_tool_permissions("llm_tool", &serde_json::json!({}));
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    fn test_acp_create_permission() {
+        let mut registry = ToolRegistry::new();
+        
+        struct AcpCreateTool;
+        impl Tool for AcpCreateTool {
+            fn name(&self) -> &str { "acp_create" }
+            fn description(&self) -> &str { "ACP Create" }
+            fn required_permissions(&self, _input: &serde_json::Value) -> Vec<Permission> {
+                vec![Permission::AcpCreate]
+            }
+            fn execute(&self, _input: &serde_json::Value) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+                Ok(serde_json::json!("ok"))
+            }
+        }
+        
+        let mut perms = PermissionSet::new();
+        perms.allow("acp:create");
+        registry.set_permissions(perms);
+        
+        registry.register("acp_tool", AcpCreateTool);
+        let result = registry.check_tool_permissions("acp_tool", &serde_json::json!({}));
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    fn test_mcp_connect_permission() {
+        let mut registry = ToolRegistry::new();
+        
+        struct McpConnectTool;
+        impl Tool for McpConnectTool {
+            fn name(&self) -> &str { "mcp_connect" }
+            fn description(&self) -> &str { "MCP Connect" }
+            fn required_permissions(&self, _input: &serde_json::Value) -> Vec<Permission> {
+                vec![Permission::McpConnect("trusted-server".to_string())]
+            }
+            fn execute(&self, _input: &serde_json::Value) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+                Ok(serde_json::json!("ok"))
+            }
+        }
+        
+        let mut perms = PermissionSet::new();
+        perms.allow("mcp:connect:trusted-*");
+        registry.set_permissions(perms);
+        
+        registry.register("mcp_tool", McpConnectTool);
+        let result = registry.check_tool_permissions("mcp_tool", &serde_json::json!({}));
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    fn test_deny_takes_priority_over_allow() {
+        let mut registry = ToolRegistry::new();
+        
+        struct ShellTool;
+        impl Tool for ShellTool {
+            fn name(&self) -> &str { "shell" }
+            fn description(&self) -> &str { "Shell commands" }
+            fn required_permissions(&self, _input: &serde_json::Value) -> Vec<Permission> {
+                vec![Permission::ShellExec("rm -rf /".to_string())]
+            }
+            fn execute(&self, _input: &serde_json::Value) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+                Ok(serde_json::json!("ok"))
+            }
+        }
+        
+        let mut perms = PermissionSet::new();
+        perms.allow("shell:exec:*");
+        perms.deny("shell:exec:rm*");
+        registry.set_permissions(perms);
+        
+        registry.register("shell_tool", ShellTool);
+        let result = registry.check_tool_permissions("shell_tool", &serde_json::json!({}));
+        assert!(result.is_err());
     }
 }

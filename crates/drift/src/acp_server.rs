@@ -14,7 +14,7 @@ use agent_client_protocol::{
 use aisdk::core::messages::Message;
 use aisdk::core::tools::ToolResultInfo as AisdkToolResultInfo;
 use drift_core::{
-    SessionId as DriftSessionId, SessionManager, TrajectoryEvent,
+    SessionId as DriftSessionId, SessionManager, StepContext, TrajectoryEvent,
     workflow::{
         StepOutput, StepType, WorkflowDefinition, WorkflowEngine, WorkflowGlobals,
     },
@@ -589,8 +589,13 @@ impl AcpServer {
                 None
             };
 
+            let context = StepContext {
+                iteration_count: workflow_ref.iteration_count,
+                total_iterations: total_iterations as u64,
+            };
+
             let output = if let Some(max) = early_terminate {
-                StepOutput {
+                let early_output = StepOutput {
                     step_id: step.id.clone(),
                     success: true,
                     text: format!(
@@ -598,22 +603,35 @@ impl AcpServer {
                         max
                     ),
                     data: serde_json::json!({"goal_met": true}),
-                }
+                };
+                engine
+                    .execute_step_with_observers(&sid, &step, &context, || async move {
+                        Ok::<_, AcpServerError>(early_output)
+                    })
+                    .await?
             } else {
-                match tokio::time::timeout(
-                    Duration::from_secs(timeout_secs),
-                    Self::execute_step(&state, &sid, &step, &definition.globals),
-                )
-                .await
-                {
-                    Ok(result) => result?,
-                    Err(_elapsed) => StepOutput {
-                        step_id: step.id.clone(),
-                        success: false,
-                        text: format!("step timeout after {}s", timeout_secs),
-                        data: serde_json::json!({"timeout": true}),
-                    },
-                }
+                let state_clone = state.clone();
+                let step_clone = step.clone();
+                let globals_clone = definition.globals.clone();
+                let sid_clone = sid.clone();
+                engine
+                    .execute_step_with_observers(&sid, &step, &context, || async move {
+                        match tokio::time::timeout(
+                            Duration::from_secs(timeout_secs),
+                            Self::execute_step(&state_clone, &sid_clone, &step_clone, &globals_clone),
+                        )
+                        .await
+                        {
+                            Ok(result) => result,
+                            Err(_elapsed) => Ok(StepOutput {
+                                step_id: step_clone.id.clone(),
+                                success: false,
+                                text: format!("step timeout after {}s", timeout_secs),
+                                data: serde_json::json!({"timeout": true}),
+                            }),
+                        }
+                    })
+                    .await?
             };
 
             final_text = output.text.clone();
@@ -875,26 +893,50 @@ impl AcpServer {
             .and_then(|v| v.as_str())
             .unwrap_or("GET");
 
-        let client = reqwest::Client::new();
-        let req = match method.to_uppercase().as_str() {
+        let timeout_secs = step
+            .config
+            .get("timeout_seconds")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(30);
+
+        let mut client_builder = reqwest::Client::builder()
+            .timeout(Duration::from_secs(timeout_secs));
+
+        if let Some(headers_val) = step.config.get("headers") {
+            if let Some(headers_obj) = headers_val.as_object() {
+                let mut headers = reqwest::header::HeaderMap::new();
+                for (key, value) in headers_obj {
+                    if let Some(value_str) = value.as_str() {
+                        let header_name = reqwest::header::HeaderName::try_from(key.as_str())
+                            .map_err(|e| AcpServerError::InvalidRequest(format!(
+                                "invalid header name '{}': {}",
+                                key, e
+                            )))?;
+                        let header_value = reqwest::header::HeaderValue::try_from(value_str)
+                            .map_err(|e| AcpServerError::InvalidRequest(format!(
+                                "invalid header value for '{}': {}",
+                                key, e
+                            )))?;
+                        headers.insert(header_name, header_value);
+                    }
+                }
+                client_builder = client_builder.default_headers(headers);
+            }
+        }
+
+        let client = client_builder
+            .build()
+            .map_err(|e| AcpServerError::ToolError(format!("failed to build HTTP client: {}", e)))?;
+
+        let method_upper = method.to_uppercase();
+        let mut req = match method_upper.as_str() {
             "GET" => client.get(url),
-            "POST" => {
-                let body = step
-                    .config
-                    .get("body")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                client.post(url).body(body.to_string())
-            }
-            "PUT" => {
-                let body = step
-                    .config
-                    .get("body")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                client.put(url).body(body.to_string())
-            }
+            "POST" => client.post(url),
+            "PUT" => client.put(url),
             "DELETE" => client.delete(url),
+            "PATCH" => client.patch(url),
+            "HEAD" => client.head(url),
+            "OPTIONS" => client.request(reqwest::Method::OPTIONS, url),
             m => {
                 return Err(AcpServerError::InvalidRequest(format!(
                     "unsupported HTTP method: {}",
@@ -902,6 +944,14 @@ impl AcpServer {
                 )))
             }
         };
+
+        if let Some(body_val) = step.config.get("body") {
+            if body_val.is_object() || body_val.is_array() {
+                req = req.json(body_val);
+            } else if let Some(body_str) = body_val.as_str() {
+                req = req.body(body_str.to_string());
+            }
+        }
 
         let response = req.send().await.map_err(|e| {
             AcpServerError::ToolError(format!("http call failed: {}", e))
@@ -963,40 +1013,88 @@ impl AcpServer {
             .and_then(|v| v.as_str())
             .unwrap_or("Complete the assigned task.");
 
-        // Create a sub-session and run a single agent turn
+        let system_prompt = step
+            .config
+            .get("system_prompt")
+            .and_then(|v| v.as_str());
+
+        let timeout_secs = step
+            .config
+            .get("timeout_seconds")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(300);
+
+        let prompt = if prompt.trim().is_empty() {
+            "Complete the assigned task."
+        } else {
+            prompt
+        };
+
         let sub_id = DriftSessionId(format!("sub-{}", uuid::Uuid::new_v4()));
         state
             .session_manager
             .create_session_with_id(&sub_id.0, "ACP Sub-Session".to_string())
             .await;
 
-        for msg in Message::builder().user(prompt).build() {
+        let messages = if let Some(sys) = system_prompt {
+            Message::builder().system(sys).user(prompt).build()
+        } else {
+            Message::builder().user(prompt).build()
+        };
+        for msg in messages {
             state.session_manager.add_message(&sub_id, msg).await.ok();
         }
 
-        let messages = state.session_manager.get_messages(&sub_id).await?;
-        let tool_list = create_tool_list_from_registry(&state.tool_registry);
-
-        let response = {
-            let mut provider = state.provider.lock().await;
-            provider
-                .generate_text_with_tools(
-                    messages,
-                    if tool_list.tools.lock().unwrap().is_empty() {
-                        None
-                    } else {
-                        Some(tool_list)
-                    },
-                )
-                .await?
+        let messages = match state.session_manager.get_messages(&sub_id).await {
+            Ok(m) => m,
+            Err(e) => {
+                return Ok(StepOutput {
+                    step_id: step.id.clone(),
+                    success: false,
+                    text: format!("Failed to retrieve messages: {}", e),
+                    data: serde_json::json!({}),
+                });
+            }
         };
 
-        Ok(StepOutput {
-            step_id: step.id.clone(),
-            success: true,
-            text: response.text,
-            data: serde_json::json!({}),
-        })
+        let tool_list = create_tool_list_from_registry(&state.tool_registry);
+        let tools_option = if tool_list.tools.lock().unwrap().is_empty() {
+            None
+        } else {
+            Some(tool_list)
+        };
+
+        let provider_result = tokio::time::timeout(
+            Duration::from_secs(timeout_secs),
+            async {
+                let mut provider = state.provider.lock().await;
+                provider
+                    .generate_text_with_tools(messages, tools_option)
+                    .await
+            },
+        )
+        .await;
+
+        match provider_result {
+            Ok(Ok(response)) => Ok(StepOutput {
+                step_id: step.id.clone(),
+                success: true,
+                text: response.text,
+                data: serde_json::json!({}),
+            }),
+            Ok(Err(e)) => Ok(StepOutput {
+                step_id: step.id.clone(),
+                success: false,
+                text: format!("Provider error: {}", e),
+                data: serde_json::json!({}),
+            }),
+            Err(_) => Ok(StepOutput {
+                step_id: step.id.clone(),
+                success: false,
+                text: format!("ACP session timed out after {}s", timeout_secs),
+                data: serde_json::json!({ "timeout": true }),
+            }),
+        }
     }
 
     /// Evaluates termination conditions for the workflow.
@@ -1049,6 +1147,9 @@ impl AcpServer {
 mod tests {
     use super::*;
 
+    use aisdk::core::messages::Messages;
+    use aisdk::core::tools::ToolList;
+    use async_trait::async_trait;
     use drift_provider::{GenerateResponse, MockProvider};
     use drift_tools::Tool as DriftTool;
     use serde_json::Value;
@@ -3025,7 +3126,7 @@ steps:
             step_type: StepType::HttpCall,
             config: serde_json::json!({
                 "url": "http://example.com/",
-                "method": "PATCH",
+                "method": "TRACE",
             }),
             transitions: vec![],
         };
@@ -3119,6 +3220,312 @@ steps:
         let delete_output = delete_result.unwrap();
         assert!(delete_output.success);
         assert_eq!(delete_output.data["status"], 204);
+    }
+
+    #[tokio::test]
+    async fn test_http_call_connection_failure() {
+        let step = drift_core::workflow::Step {
+            id: "http_conn_fail".to_string(),
+            step_type: StepType::HttpCall,
+            config: serde_json::json!({
+                "url": "http://127.0.0.1:1/nonexistent",
+                "timeout_seconds": 1,
+            }),
+            transitions: vec![],
+        };
+
+        let result = AcpServer::execute_http_call(&step).await;
+        assert!(result.is_err());
+        match result.err().unwrap() {
+            AcpServerError::ToolError(msg) => {
+                assert!(msg.contains("http call failed"));
+            }
+            e => panic!("Expected ToolError, got {:?}", e),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_http_call_with_headers() {
+        let mock_server = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .and(path("/auth"))
+            .and(wiremock::matchers::header("Authorization", "Bearer token123"))
+            .and(wiremock::matchers::header("X-Custom-Header", "custom-value"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("authorized"))
+            .mount(&mock_server)
+            .await;
+
+        let step = drift_core::workflow::Step {
+            id: "http_headers".to_string(),
+            step_type: StepType::HttpCall,
+            config: serde_json::json!({
+                "url": format!("{}/auth", mock_server.uri()),
+                "headers": {
+                    "Authorization": "Bearer token123",
+                    "X-Custom-Header": "custom-value"
+                }
+            }),
+            transitions: vec![],
+        };
+
+        let result = AcpServer::execute_http_call(&step).await;
+        assert!(result.is_ok());
+        let output = result.unwrap();
+        assert!(output.success);
+        assert_eq!(output.text, "authorized");
+        assert_eq!(output.data["status"], 200);
+    }
+
+    #[tokio::test]
+    async fn test_http_call_json_body() {
+        let mock_server = MockServer::start().await;
+
+        Mock::given(method("POST"))
+            .and(path("/api"))
+            .and(wiremock::matchers::header("Content-Type", "application/json"))
+            .respond_with(|req: &Request| {
+                let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                    "received": body,
+                    "success": true
+                }))
+            })
+            .mount(&mock_server)
+            .await;
+
+        let step = drift_core::workflow::Step {
+            id: "http_json".to_string(),
+            step_type: StepType::HttpCall,
+            config: serde_json::json!({
+                "url": format!("{}/api", mock_server.uri()),
+                "method": "POST",
+                "body": {
+                    "name": "test",
+                    "value": 123,
+                    "nested": {
+                        "key": "data"
+                    }
+                }
+            }),
+            transitions: vec![],
+        };
+
+        let result = AcpServer::execute_http_call(&step).await;
+        assert!(result.is_ok());
+        let output = result.unwrap();
+        assert!(output.success);
+        assert_eq!(output.data["status"], 201);
+
+        let response_body: serde_json::Value = serde_json::from_str(&output.text).unwrap();
+        assert_eq!(response_body["received"]["name"], "test");
+        assert_eq!(response_body["received"]["value"], 123);
+        assert_eq!(response_body["received"]["nested"]["key"], "data");
+        assert_eq!(response_body["success"], true);
+    }
+
+    #[tokio::test]
+    async fn test_http_call_patch_method() {
+        let mock_server = MockServer::start().await;
+
+        Mock::given(method("PATCH"))
+            .and(path("/resource"))
+            .respond_with(|req: &Request| {
+                let body = String::from_utf8_lossy(&req.body);
+                ResponseTemplate::new(200).set_body_string(format!("patched: {}", body))
+            })
+            .mount(&mock_server)
+            .await;
+
+        let step = drift_core::workflow::Step {
+            id: "http_patch".to_string(),
+            step_type: StepType::HttpCall,
+            config: serde_json::json!({
+                "url": format!("{}/resource", mock_server.uri()),
+                "method": "PATCH",
+                "body": "update content",
+            }),
+            transitions: vec![],
+        };
+
+        let result = AcpServer::execute_http_call(&step).await;
+        assert!(result.is_ok());
+        let output = result.unwrap();
+        assert!(output.success);
+        assert!(output.text.contains("update content"));
+        assert_eq!(output.data["status"], 200);
+    }
+
+    #[tokio::test]
+    async fn test_http_call_head_method() {
+        let mock_server = MockServer::start().await;
+
+        Mock::given(method("HEAD"))
+            .and(path("/resource"))
+            .respond_with(ResponseTemplate::new(200)
+                .insert_header("Content-Length", "100")
+                .insert_header("ETag", "\"abc123\""))
+            .mount(&mock_server)
+            .await;
+
+        let step = drift_core::workflow::Step {
+            id: "http_head".to_string(),
+            step_type: StepType::HttpCall,
+            config: serde_json::json!({
+                "url": format!("{}/resource", mock_server.uri()),
+                "method": "HEAD",
+            }),
+            transitions: vec![],
+        };
+
+        let result = AcpServer::execute_http_call(&step).await;
+        assert!(result.is_ok());
+        let output = result.unwrap();
+        assert!(output.success);
+        assert_eq!(output.text, "");
+        assert_eq!(output.data["status"], 200);
+    }
+
+    #[tokio::test]
+    async fn test_http_call_options_method() {
+        let mock_server = MockServer::start().await;
+
+        Mock::given(method("OPTIONS"))
+            .and(path("/resource"))
+            .respond_with(ResponseTemplate::new(204)
+                .insert_header("Allow", "GET, POST, PUT, DELETE, OPTIONS")
+                .insert_header("Access-Control-Allow-Origin", "*"))
+            .mount(&mock_server)
+            .await;
+
+        let step = drift_core::workflow::Step {
+            id: "http_options".to_string(),
+            step_type: StepType::HttpCall,
+            config: serde_json::json!({
+                "url": format!("{}/resource", mock_server.uri()),
+                "method": "OPTIONS",
+            }),
+            transitions: vec![],
+        };
+
+        let result = AcpServer::execute_http_call(&step).await;
+        assert!(result.is_ok());
+        let output = result.unwrap();
+        assert!(output.success);
+        assert_eq!(output.data["status"], 204);
+    }
+
+    #[tokio::test]
+    async fn test_http_call_invalid_header_name() {
+        let step = drift_core::workflow::Step {
+            id: "http_invalid_header".to_string(),
+            step_type: StepType::HttpCall,
+            config: serde_json::json!({
+                "url": "http://example.com/",
+                "headers": {
+                    "Invalid Header Name": "value"
+                }
+            }),
+            transitions: vec![],
+        };
+
+        let result = AcpServer::execute_http_call(&step).await;
+        assert!(result.is_err());
+        match result.err().unwrap() {
+            AcpServerError::InvalidRequest(msg) => {
+                assert!(msg.contains("invalid header name"));
+            }
+            e => panic!("Expected InvalidRequest, got {:?}", e),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_http_call_request_timeout() {
+        let mock_server = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .and(path("/slow"))
+            .respond_with(ResponseTemplate::new(200)
+                .set_delay(std::time::Duration::from_secs(2)))
+            .mount(&mock_server)
+            .await;
+
+        let step = drift_core::workflow::Step {
+            id: "http_timeout".to_string(),
+            step_type: StepType::HttpCall,
+            config: serde_json::json!({
+                "url": format!("{}/slow", mock_server.uri()),
+                "timeout_seconds": 1,
+            }),
+            transitions: vec![],
+        };
+
+        let start = std::time::Instant::now();
+        let result = AcpServer::execute_http_call(&step).await;
+        let elapsed = start.elapsed();
+
+        assert!(result.is_err());
+        match result.err().unwrap() {
+            AcpServerError::ToolError(msg) => {
+                assert!(msg.contains("http call failed"));
+            }
+            e => panic!("Expected ToolError, got {:?}", e),
+        }
+        assert!(elapsed < std::time::Duration::from_secs(3),
+            "Request should timeout in ~1s, took {:?}", elapsed);
+    }
+
+    #[tokio::test]
+    async fn test_http_call_redirect_2xx() {
+        let mock_server = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .and(path("/redirect"))
+            .respond_with(ResponseTemplate::new(299).set_body_string("late 2xx"))
+            .mount(&mock_server)
+            .await;
+
+        let step = drift_core::workflow::Step {
+            id: "http_299".to_string(),
+            step_type: StepType::HttpCall,
+            config: serde_json::json!({
+                "url": format!("{}/redirect", mock_server.uri()),
+            }),
+            transitions: vec![],
+        };
+
+        let result = AcpServer::execute_http_call(&step).await;
+        assert!(result.is_ok());
+        let output = result.unwrap();
+        assert!(output.success);
+        assert_eq!(output.data["status"], 299);
+    }
+
+    #[tokio::test]
+    async fn test_http_call_client_error_4xx() {
+        let mock_server = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .and(path("/forbidden"))
+            .respond_with(ResponseTemplate::new(403).set_body_string("forbidden"))
+            .mount(&mock_server)
+            .await;
+
+        let step = drift_core::workflow::Step {
+            id: "http_403".to_string(),
+            step_type: StepType::HttpCall,
+            config: serde_json::json!({
+                "url": format!("{}/forbidden", mock_server.uri()),
+            }),
+            transitions: vec![],
+        };
+
+        let result = AcpServer::execute_http_call(&step).await;
+        assert!(result.is_ok());
+        let output = result.unwrap();
+        assert!(!output.success);
+        assert_eq!(output.text, "forbidden");
+        assert_eq!(output.data["status"], 403);
     }
 
     // ========================================================================
@@ -3296,5 +3703,337 @@ steps:
         let output = result.unwrap();
         assert!(output.success);
         assert_eq!(output.data["result"], "ok");
+    }
+
+    // ========================================================================
+    // ACP Session Step Tests
+    // ========================================================================
+
+    struct SlowMockProvider {
+        sleep_ms: u64,
+    }
+
+    #[async_trait]
+    impl TextGenerator for SlowMockProvider {
+        async fn generate_text(
+            &mut self,
+            _messages: Messages,
+        ) -> drift_provider::DriftProviderResult<GenerateResponse> {
+            tokio::time::sleep(Duration::from_millis(self.sleep_ms)).await;
+            Ok(GenerateResponse {
+                text: "slow response".to_string(),
+                tool_calls: vec![],
+                is_finished: true,
+            })
+        }
+
+        async fn generate_text_with_tools(
+            &mut self,
+            _messages: Messages,
+            _tools: Option<ToolList>,
+        ) -> drift_provider::DriftProviderResult<GenerateResponse> {
+            tokio::time::sleep(Duration::from_millis(self.sleep_ms)).await;
+            Ok(GenerateResponse {
+                text: "slow response with tools".to_string(),
+                tool_calls: vec![],
+                is_finished: true,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn test_execute_acp_session_success() {
+        let responses = vec![GenerateResponse {
+            text: "Task completed successfully.".to_string(),
+            tool_calls: vec![],
+            is_finished: true,
+        }];
+        let mock = MockProvider::new(responses);
+        let provider: Arc<Mutex<dyn TextGenerator>> = Arc::new(Mutex::new(mock));
+
+        let state = ServerState {
+            provider,
+            tool_registry: Arc::new(ToolRegistry::new()),
+            mcp_client_manager: Arc::new(McpClientManager::new()),
+            session_manager: make_session_manager(),
+            workflow_definition: None,
+        };
+
+        let session_id = DriftSessionId("parent-session".to_string());
+
+        let step = drift_core::workflow::Step {
+            id: "acp_step".to_string(),
+            step_type: StepType::AcpSession,
+            config: json!({
+                "prompt": "What is 2 + 2?",
+            }),
+            transitions: vec![],
+        };
+
+        let result = AcpServer::execute_acp_session(&state, &session_id, &step).await;
+        assert!(result.is_ok());
+        let output = result.unwrap();
+        assert_eq!(output.step_id, "acp_step");
+        assert!(output.success);
+        assert_eq!(output.text, "Task completed successfully.");
+    }
+
+    #[tokio::test]
+    async fn test_execute_acp_session_provider_error() {
+        let responses = vec![];
+        let mock = MockProvider::new(responses);
+        let provider: Arc<Mutex<dyn TextGenerator>> = Arc::new(Mutex::new(mock));
+
+        let state = ServerState {
+            provider,
+            tool_registry: Arc::new(ToolRegistry::new()),
+            mcp_client_manager: Arc::new(McpClientManager::new()),
+            session_manager: make_session_manager(),
+            workflow_definition: None,
+        };
+
+        let session_id = DriftSessionId("parent-session-error".to_string());
+
+        let step = drift_core::workflow::Step {
+            id: "acp_step_error".to_string(),
+            step_type: StepType::AcpSession,
+            config: json!({
+                "prompt": "This will fail",
+            }),
+            transitions: vec![],
+        };
+
+        let result = AcpServer::execute_acp_session(&state, &session_id, &step).await;
+        assert!(result.is_ok());
+        let output = result.unwrap();
+        assert_eq!(output.step_id, "acp_step_error");
+        assert!(!output.success);
+        assert!(output.text.contains("Provider error"));
+    }
+
+    #[tokio::test]
+    async fn test_execute_acp_session_timeout() {
+        let slow_mock = SlowMockProvider { sleep_ms: 2000 };
+        let provider: Arc<Mutex<dyn TextGenerator>> = Arc::new(Mutex::new(slow_mock));
+
+        let state = ServerState {
+            provider,
+            tool_registry: Arc::new(ToolRegistry::new()),
+            mcp_client_manager: Arc::new(McpClientManager::new()),
+            session_manager: make_session_manager(),
+            workflow_definition: None,
+        };
+
+        let session_id = DriftSessionId("parent-session-timeout".to_string());
+
+        let step = drift_core::workflow::Step {
+            id: "acp_step_timeout".to_string(),
+            step_type: StepType::AcpSession,
+            config: json!({
+                "prompt": "This will timeout",
+                "timeout_seconds": 1,
+            }),
+            transitions: vec![],
+        };
+
+        let start = std::time::Instant::now();
+        let result = AcpServer::execute_acp_session(&state, &session_id, &step).await;
+        let elapsed = start.elapsed();
+
+        assert!(result.is_ok());
+        let output = result.unwrap();
+        assert_eq!(output.step_id, "acp_step_timeout");
+        assert!(!output.success);
+        assert!(output.text.contains("timed out after 1s"));
+        assert!(output.data["timeout"].as_bool().unwrap_or(false));
+        assert!(
+            elapsed < Duration::from_millis(1500),
+            "Timeout should fire in ~1s, took {:?}",
+            elapsed
+        );
+    }
+
+    #[tokio::test]
+    async fn test_execute_acp_session_empty_prompt() {
+        let responses = vec![GenerateResponse {
+            text: "Default prompt response.".to_string(),
+            tool_calls: vec![],
+            is_finished: true,
+        }];
+        let mock = MockProvider::new(responses);
+        let provider: Arc<Mutex<dyn TextGenerator>> = Arc::new(Mutex::new(mock));
+
+        let state = ServerState {
+            provider,
+            tool_registry: Arc::new(ToolRegistry::new()),
+            mcp_client_manager: Arc::new(McpClientManager::new()),
+            session_manager: make_session_manager(),
+            workflow_definition: None,
+        };
+
+        let session_id = DriftSessionId("parent-session-empty".to_string());
+
+        let step = drift_core::workflow::Step {
+            id: "acp_step_empty".to_string(),
+            step_type: StepType::AcpSession,
+            config: json!({
+                "prompt": "",
+            }),
+            transitions: vec![],
+        };
+
+        let result = AcpServer::execute_acp_session(&state, &session_id, &step).await;
+        assert!(result.is_ok());
+        let output = result.unwrap();
+        assert!(output.success);
+        assert_eq!(output.text, "Default prompt response.");
+    }
+
+    #[tokio::test]
+    async fn test_execute_acp_session_with_system_prompt() {
+        let responses = vec![GenerateResponse {
+            text: "System prompt respected.".to_string(),
+            tool_calls: vec![],
+            is_finished: true,
+        }];
+        let mock = MockProvider::new(responses);
+        let provider: Arc<Mutex<dyn TextGenerator>> = Arc::new(Mutex::new(mock));
+
+        let state = ServerState {
+            provider,
+            tool_registry: Arc::new(ToolRegistry::new()),
+            mcp_client_manager: Arc::new(McpClientManager::new()),
+            session_manager: make_session_manager(),
+            workflow_definition: None,
+        };
+
+        let session_id = DriftSessionId("parent-session-sys".to_string());
+
+        let step = drift_core::workflow::Step {
+            id: "acp_step_sys".to_string(),
+            step_type: StepType::AcpSession,
+            config: json!({
+                "prompt": "Hello",
+                "system_prompt": "You are a helpful assistant.",
+            }),
+            transitions: vec![],
+        };
+
+        let result = AcpServer::execute_acp_session(&state, &session_id, &step).await;
+        assert!(result.is_ok());
+        let output = result.unwrap();
+        assert!(output.success);
+        assert_eq!(output.text, "System prompt respected.");
+    }
+
+    #[tokio::test]
+    async fn test_execute_acp_session_default_timeout() {
+        let responses = vec![GenerateResponse {
+            text: "Fast response".to_string(),
+            tool_calls: vec![],
+            is_finished: true,
+        }];
+        let mock = MockProvider::new(responses);
+        let provider: Arc<Mutex<dyn TextGenerator>> = Arc::new(Mutex::new(mock));
+
+        let state = ServerState {
+            provider,
+            tool_registry: Arc::new(ToolRegistry::new()),
+            mcp_client_manager: Arc::new(McpClientManager::new()),
+            session_manager: make_session_manager(),
+            workflow_definition: None,
+        };
+
+        let session_id = DriftSessionId("parent-session-default-timeout".to_string());
+
+        let step = drift_core::workflow::Step {
+            id: "acp_step_default_timeout".to_string(),
+            step_type: StepType::AcpSession,
+            config: json!({
+                "prompt": "Hello",
+            }),
+            transitions: vec![],
+        };
+
+        let result = AcpServer::execute_acp_session(&state, &session_id, &step).await;
+        assert!(result.is_ok());
+        let output = result.unwrap();
+        assert!(output.success);
+        assert_eq!(output.text, "Fast response");
+    }
+
+    #[tokio::test]
+    async fn test_execute_acp_session_with_tools() {
+        let responses = vec![GenerateResponse {
+            text: "Used tools successfully.".to_string(),
+            tool_calls: vec![],
+            is_finished: true,
+        }];
+        let mock = MockProvider::new(responses);
+        let provider: Arc<Mutex<dyn TextGenerator>> = Arc::new(Mutex::new(mock));
+
+        let mut tool_registry = ToolRegistry::new();
+        tool_registry.register("mock_tool", MockTool);
+
+        let state = ServerState {
+            provider,
+            tool_registry: Arc::new(tool_registry),
+            mcp_client_manager: Arc::new(McpClientManager::new()),
+            session_manager: make_session_manager(),
+            workflow_definition: None,
+        };
+
+        let session_id = DriftSessionId("parent-session-tools".to_string());
+
+        let step = drift_core::workflow::Step {
+            id: "acp_step_tools".to_string(),
+            step_type: StepType::AcpSession,
+            config: json!({
+                "prompt": "Use the mock tool",
+            }),
+            transitions: vec![],
+        };
+
+        let result = AcpServer::execute_acp_session(&state, &session_id, &step).await;
+        assert!(result.is_ok());
+        let output = result.unwrap();
+        assert!(output.success);
+        assert_eq!(output.text, "Used tools successfully.");
+    }
+
+    #[tokio::test]
+    async fn test_execute_acp_session_whitespace_prompt() {
+        let responses = vec![GenerateResponse {
+            text: "Handled whitespace prompt.".to_string(),
+            tool_calls: vec![],
+            is_finished: true,
+        }];
+        let mock = MockProvider::new(responses);
+        let provider: Arc<Mutex<dyn TextGenerator>> = Arc::new(Mutex::new(mock));
+
+        let state = ServerState {
+            provider,
+            tool_registry: Arc::new(ToolRegistry::new()),
+            mcp_client_manager: Arc::new(McpClientManager::new()),
+            session_manager: make_session_manager(),
+            workflow_definition: None,
+        };
+
+        let session_id = DriftSessionId("parent-session-whitespace".to_string());
+
+        let step = drift_core::workflow::Step {
+            id: "acp_step_whitespace".to_string(),
+            step_type: StepType::AcpSession,
+            config: json!({
+                "prompt": "   \n\t  ",
+            }),
+            transitions: vec![],
+        };
+
+        let result = AcpServer::execute_acp_session(&state, &session_id, &step).await;
+        assert!(result.is_ok());
+        let output = result.unwrap();
+        assert!(output.success);
+        assert_eq!(output.text, "Handled whitespace prompt.");
     }
 }

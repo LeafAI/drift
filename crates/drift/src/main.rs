@@ -4,10 +4,12 @@
 //! agent, communicating over stdio using the official Rust ACP SDK.
 
 pub mod acp_server;
+pub mod run;
 
 use acp_server::AcpServer;
 use clap::{Parser, Subcommand};
-use drift_core::{validate_workflow, SessionManager, WorkflowLoader, WorkflowSource};
+use drift_core::{validate_workflow, ExportFormat, SessionManager, SessionStore, WorkflowLoader, WorkflowSource};
+use drift_script_signing::{generate_keypair, sign_script, KeyError, SignError};
 use drift_provider::DriftProviderConfig;
 use drift_tools::{
     DirectoryCreateTool, DirectoryListTool, FileAppendTool, FileCopyTool, FileDeleteTool,
@@ -37,6 +39,51 @@ enum Commands {
 
     /// Manage MCP server configurations
     Mcp(McpArgs),
+
+    /// Run a Drift Script file
+    Run(run::RunArgs),
+
+    /// Manage session trajectories
+    Session(SessionArgs),
+
+    /// Generate Ed25519 key pair for script signing
+    Keygen,
+
+    /// Sign a Drift Script file
+    Sign(SignArgs),
+}
+
+#[derive(Parser, Debug)]
+struct SignArgs {
+    /// Path to the .drift script file to sign
+    pub script: std::path::PathBuf,
+}
+
+#[derive(Parser, Debug)]
+struct SessionArgs {
+    #[command(subcommand)]
+    command: SessionCommands,
+}
+
+#[derive(Subcommand, Debug)]
+enum SessionCommands {
+    /// Export a session trajectory
+    Export {
+        /// Session ID to export
+        id: String,
+
+        /// Output format: jsonl (default) or md
+        #[arg(long, default_value = "jsonl")]
+        format: String,
+
+        /// Project name (defaults to current directory)
+        #[arg(long)]
+        project: Option<String>,
+
+        /// Output file path (defaults to stdout)
+        #[arg(long, short)]
+        output: Option<String>,
+    },
 }
 
 #[derive(Parser, Debug)]
@@ -177,6 +224,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
         Some(Commands::Serve(args)) => run_serve(args).await,
         Some(Commands::Loops(args)) => run_loops(args).await,
         Some(Commands::Mcp(args)) => run_mcp(args).await,
+        Some(Commands::Run(args)) => run::run_script(args).await,
+        Some(Commands::Session(args)) => run_session(args).await,
+        Some(Commands::Keygen) => run_keygen().await,
+        Some(Commands::Sign(args)) => run_sign(args).await,
         None => {
             tracing::info!("Starting Drift AI Agent in serve mode...");
             run_serve(ServeArgs {
@@ -479,6 +530,47 @@ fn toggle_enabled_at(
     Ok(())
 }
 
+async fn run_session(args: SessionArgs) -> Result<(), Box<dyn Error>> {
+    match args.command {
+        SessionCommands::Export {
+            id,
+            format,
+            project,
+            output,
+        } => {
+            let export_format = match format.as_str() {
+                "jsonl" => ExportFormat::Jsonl,
+                "md" | "markdown" => ExportFormat::Markdown,
+                _ => {
+                    eprintln!("Error: Invalid format '{}'. Use 'jsonl' or 'md'.", format);
+                    std::process::exit(1);
+                }
+            };
+
+            let project_name = project.unwrap_or_else(derive_project_name);
+            let base_dir = dirs::home_dir()
+                .ok_or("HOME directory not found")?
+                .join(".drift");
+
+            let store = SessionStore::new(&base_dir, &project_name, &id)?;
+            let content = store.export_trajectory(export_format)?;
+
+            match output {
+                Some(path) => {
+                    std::fs::write(&path, &content).map_err(|e| {
+                        format!("Failed to write output file '{}': {}", path, e)
+                    })?;
+                    println!("Exported session '{}' to '{}' in {} format", id, path, export_format);
+                }
+                None => {
+                    print!("{}", content);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn run_mcp(args: McpArgs) -> Result<(), Box<dyn Error>> {
     match args.command {
         McpCommands::Add {
@@ -644,6 +736,62 @@ async fn run_mcp(args: McpArgs) -> Result<(), Box<dyn Error>> {
         }
     }
     Ok(())
+}
+
+async fn run_keygen() -> Result<(), Box<dyn Error>> {
+    match generate_keypair() {
+        Ok((private_path, public_path)) => {
+            println!("Generated Ed25519 key pair:");
+            println!("  Private key: {}", private_path.display());
+            println!("  Public key:  {}", public_path.display());
+            Ok(())
+        }
+        Err(KeyError::KeyAlreadyExists(path)) => {
+            eprintln!("Error: Key pair already exists at {}", path.display());
+            eprintln!("  Remove the existing keys or use a custom location.");
+            std::process::exit(1);
+        }
+        Err(e) => {
+            eprintln!("Error generating key pair: {}", e);
+            std::process::exit(1);
+        }
+    }
+}
+
+async fn run_sign(args: SignArgs) -> Result<(), Box<dyn Error>> {
+    if !args.script.exists() {
+        eprintln!("Error: Script file '{}' not found.", args.script.display());
+        std::process::exit(1);
+    }
+
+    match sign_script(&args.script) {
+        Ok(()) => {
+            println!("Signed script: {}", args.script.display());
+            Ok(())
+        }
+        Err(SignError::EmptyScript) => {
+            eprintln!("Error: Script has no content to sign.");
+            std::process::exit(1);
+        }
+        Err(SignError::KeyLoadFailed(KeyError::HomeDirNotFound)) => {
+            eprintln!("Error: Home directory not found.");
+            std::process::exit(1);
+        }
+        Err(SignError::KeyLoadFailed(KeyError::ReadFailed(path, _))) => {
+            eprintln!("Error: No signing key found at {}", path.display());
+            eprintln!("  Run 'drift keygen' first to generate a key pair.");
+            std::process::exit(1);
+        }
+        Err(SignError::KeyLoadFailed(KeyError::InvalidPrivateKey(_))) => {
+            eprintln!("Error: Invalid signing key format.");
+            eprintln!("  Run 'drift keygen' to regenerate a key pair.");
+            std::process::exit(1);
+        }
+        Err(e) => {
+            eprintln!("Error signing script: {}", e);
+            std::process::exit(1);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1289,4 +1437,331 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_session_export_default_format() {
+        let cli = super::Cli::parse_from([
+            "drift",
+            "session",
+            "export",
+            "session-123",
+        ]);
+
+        match cli.command {
+            Some(super::Commands::Session(args)) => match args.command {
+                super::SessionCommands::Export { id, format, project, output } => {
+                    assert_eq!(id, "session-123");
+                    assert_eq!(format, "jsonl");
+                    assert_eq!(project, None);
+                    assert_eq!(output, None);
+                }
+            },
+            _ => panic!("Expected Session command"),
+        }
+    }
+
+    #[test]
+    fn test_session_export_markdown_format() {
+        let cli = super::Cli::parse_from([
+            "drift",
+            "session",
+            "export",
+            "session-456",
+            "--format",
+            "md",
+        ]);
+
+        match cli.command {
+            Some(super::Commands::Session(args)) => match args.command {
+                super::SessionCommands::Export { id, format, .. } => {
+                    assert_eq!(id, "session-456");
+                    assert_eq!(format, "md");
+                }
+            },
+            _ => panic!("Expected Session command"),
+        }
+    }
+
+    #[test]
+    fn test_session_export_with_output_long() {
+        let cli = super::Cli::parse_from([
+            "drift",
+            "session",
+            "export",
+            "session-789",
+            "--output",
+            "/tmp/output.md",
+        ]);
+
+        match cli.command {
+            Some(super::Commands::Session(args)) => match args.command {
+                super::SessionCommands::Export { id, output, .. } => {
+                    assert_eq!(id, "session-789");
+                    assert_eq!(output, Some("/tmp/output.md".to_string()));
+                }
+            },
+            _ => panic!("Expected Session command"),
+        }
+    }
+
+    #[test]
+    fn test_session_export_with_output_short() {
+        let cli = super::Cli::parse_from([
+            "drift",
+            "session",
+            "export",
+            "session-abc",
+            "-o",
+            "/tmp/out.md",
+        ]);
+
+        match cli.command {
+            Some(super::Commands::Session(args)) => match args.command {
+                super::SessionCommands::Export { id, output, .. } => {
+                    assert_eq!(id, "session-abc");
+                    assert_eq!(output, Some("/tmp/out.md".to_string()));
+                }
+            },
+            _ => panic!("Expected Session command"),
+        }
+    }
+
+    #[test]
+    fn test_session_export_with_project() {
+        let cli = super::Cli::parse_from([
+            "drift",
+            "session",
+            "export",
+            "session-abc",
+            "--project",
+            "my-project",
+        ]);
+
+        match cli.command {
+            Some(super::Commands::Session(args)) => match args.command {
+                super::SessionCommands::Export { id, project, .. } => {
+                    assert_eq!(id, "session-abc");
+                    assert_eq!(project, Some("my-project".to_string()));
+                }
+            },
+            _ => panic!("Expected Session command"),
+        }
+    }
+
+    #[test]
+    fn test_session_export_full_options() {
+        let cli = super::Cli::parse_from([
+            "drift",
+            "session",
+            "export",
+            "session-full",
+            "--format",
+            "jsonl",
+            "--project",
+            "custom-project",
+            "--output",
+            "output.jsonl",
+        ]);
+
+        match cli.command {
+            Some(super::Commands::Session(args)) => match args.command {
+                super::SessionCommands::Export { id, format, project, output } => {
+                    assert_eq!(id, "session-full");
+                    assert_eq!(format, "jsonl");
+                    assert_eq!(project, Some("custom-project".to_string()));
+                    assert_eq!(output, Some("output.jsonl".to_string()));
+                }
+            },
+            _ => panic!("Expected Session command"),
+        }
+    }
+
+    // --- Run subcommand tests ---
+
+    #[test]
+    fn test_run_subcommand_basic() {
+        let cli = super::Cli::parse_from(["drift", "run", "script.drift"]);
+
+        match cli.command {
+            Some(super::Commands::Run(args)) => {
+                assert_eq!(args.script, Some(std::path::PathBuf::from("script.drift")));
+                assert!(!args.check);
+                assert!(!args.list);
+            }
+            _ => panic!("Expected Run command"),
+        }
+    }
+
+    #[test]
+    fn test_run_check_flag() {
+        let cli = super::Cli::parse_from(["drift", "run", "script.drift", "--check"]);
+
+        match cli.command {
+            Some(super::Commands::Run(args)) => {
+                assert!(args.check);
+                assert_eq!(args.script, Some(std::path::PathBuf::from("script.drift")));
+            }
+            _ => panic!("Expected Run command"),
+        }
+    }
+
+    #[test]
+    fn test_run_list_flag() {
+        let cli = super::Cli::parse_from(["drift", "run", "--list"]);
+
+        match cli.command {
+            Some(super::Commands::Run(args)) => {
+                assert!(args.list);
+                assert!(args.script.is_none());
+            }
+            _ => panic!("Expected Run command"),
+        }
+    }
+
+    #[test]
+    fn test_run_provider_and_model() {
+        let cli = super::Cli::parse_from([
+            "drift",
+            "run",
+            "script.drift",
+            "--provider",
+            "anthropic",
+            "--model",
+            "claude-sonnet-4-6",
+        ]);
+
+        match cli.command {
+            Some(super::Commands::Run(args)) => {
+                assert_eq!(args.provider, "anthropic");
+                assert_eq!(args.model, "claude-sonnet-4-6");
+            }
+            _ => panic!("Expected Run command"),
+        }
+    }
+
+    #[test]
+    fn test_run_default_provider() {
+        let cli = super::Cli::parse_from(["drift", "run", "script.drift"]);
+
+        match cli.command {
+            Some(super::Commands::Run(args)) => {
+                assert_eq!(args.provider, "openai");
+                assert_eq!(args.model, "gpt-4o");
+            }
+            _ => panic!("Expected Run command"),
+        }
+    }
+
+    #[test]
+    fn test_run_env_vars() {
+        let cli = super::Cli::parse_from([
+            "drift",
+            "run",
+            "script.drift",
+            "--env",
+            "KEY1=val1",
+            "KEY2=val2",
+        ]);
+
+        match cli.command {
+            Some(super::Commands::Run(args)) => {
+                assert_eq!(args.env_vars, vec!["KEY1=val1", "KEY2=val2"]);
+            }
+            _ => panic!("Expected Run command"),
+        }
+    }
+
+    #[test]
+    fn test_run_watch_flag() {
+        let cli = super::Cli::parse_from(["drift", "run", "script.drift", "--watch"]);
+
+        match cli.command {
+            Some(super::Commands::Run(args)) => {
+                assert!(args.watch);
+            }
+            _ => panic!("Expected Run command"),
+        }
+    }
+
+    #[test]
+    fn test_run_inspect_flag() {
+        let cli = super::Cli::parse_from(["drift", "run", "script.drift", "--inspect"]);
+
+        match cli.command {
+            Some(super::Commands::Run(args)) => {
+                assert!(args.inspect);
+            }
+            _ => panic!("Expected Run command"),
+        }
+    }
+
+    // --- Script signing subcommand tests ---
+
+    #[test]
+    fn test_keygen_subcommand() {
+        let cli = super::Cli::parse_from(["drift", "keygen"]);
+
+        match cli.command {
+            Some(super::Commands::Keygen) => {}
+            _ => panic!("Expected Keygen command"),
+        }
+    }
+
+    #[test]
+    fn test_sign_subcommand() {
+        let cli = super::Cli::parse_from(["drift", "sign", "script.drift"]);
+
+        match cli.command {
+            Some(super::Commands::Sign(args)) => {
+                assert_eq!(args.script, std::path::PathBuf::from("script.drift"));
+            }
+            _ => panic!("Expected Sign command"),
+        }
+    }
+
+    #[test]
+    fn test_run_allow_untrusted_flag() {
+        let cli = super::Cli::parse_from(["drift", "run", "script.drift", "--allow-untrusted"]);
+
+        match cli.command {
+            Some(super::Commands::Run(args)) => {
+                assert!(args.allow_untrusted);
+                assert_eq!(args.script, Some(std::path::PathBuf::from("script.drift")));
+            }
+            _ => panic!("Expected Run command"),
+        }
+    }
+
+    #[test]
+    fn test_run_allow_untrusted_default_false() {
+        let cli = super::Cli::parse_from(["drift", "run", "script.drift"]);
+
+        match cli.command {
+            Some(super::Commands::Run(args)) => {
+                assert!(!args.allow_untrusted);
+            }
+            _ => panic!("Expected Run command"),
+        }
+    }
+
+    #[test]
+    fn test_run_allow_untrusted_with_other_flags() {
+        let cli = super::Cli::parse_from([
+            "drift",
+            "run",
+            "script.drift",
+            "--check",
+            "--allow-untrusted",
+            "--provider",
+            "anthropic",
+        ]);
+
+        match cli.command {
+            Some(super::Commands::Run(args)) => {
+                assert!(args.allow_untrusted);
+                assert!(args.check);
+                assert_eq!(args.provider, "anthropic");
+            }
+            _ => panic!("Expected Run command"),
+        }
+    }
 }

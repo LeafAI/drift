@@ -1,0 +1,107 @@
+{
+  "name": "vscode-drift",
+  "displayName": "Drift Script",
+  "description": "VSCode extension for Drift Script language support with syntax highlighting, snippets, and LSP integration.",
+  "version": "0.1.0",
+  "publisher": "drift-ai",
+  "engines": {
+    "vscode": "^1.80.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Snippets",
+    "Linters",
+    "Formatters"
+  ],
+  "keywords": [
+    "drift",
+    "drift-script",
+    "ai",
+    "agent",
+    "lsp"
+  ],
+  "activationEvents": [
+    "onLanguage:drift"
+  ],
+  "main": "./out/extension.js",
+  "contributes": {
+    "languages": [
+      {
+        "id": "drift",
+        "aliases": [
+          "Drift Script",
+          "drift"
+        ],
+        "extensions": [
+          ".drift"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "drift",
+        "scopeName": "source.drift",
+        "path": "./syntaxes/drift.tmLanguage.json"
+      }
+    ],
+    "snippets": [
+      {
+        "language": "drift",
+        "path": "./snippets/drift.json"
+      }
+    ],
+    "configuration": {
+      "title": "Drift Script",
+      "properties": {
+        "drift.lsp.port": {
+          "type": "number",
+          "default": 2099,
+          "description": "TCP port for Drift LSP server"
+        },
+        "drift.lsp.host": {
+          "type": "string",
+          "default": "127.0.0.1",
+          "description": "Host address for Drift LSP server"
+        }
+      }
+    }
+  },
+  "scripts": {
+    "vscode:prepublish": "npm run compile",
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./",
+    "pretest": "npm run compile && npm run lint",
+    "lint": "eslint src --ext ts",
+    "test": "node ./out/test/runTest.js",
+    "package": "vsce package",
+    "publish": "vsce publish"
+  },
+  "devDependencies": {
+    "@types/vscode": "^1.80.0",
+    "@types/node": "^18.0.0",
+    "@types/mocha": "^10.0.0",
+    "@types/glob": "^8.0.0",
+    "@typescript-eslint/eslint-plugin": "^5.0.0",
+    "@typescript-eslint/parser": "^5.0.0",
+    "eslint": "^8.0.0",
+    "glob": "^8.0.0",
+    "mocha": "^10.0.0",
+    "typescript": "^5.0.0",
+    "vscode-test": "^1.5.0",
+    "vsce": "^2.0.0"
+  },
+  "dependencies": {
+    "vscode-languageclient": "^9.0.0",
+    "net": "^1.0.2"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/drift-ai/drift.git"
+  },
+  "license": "MIT",
+  "bugs": {
+    "url": "https://github.com/drift-ai/drift/issues"
+  },
+  "homepage": "https://github.com/drift-ai/drift#readme"
+}

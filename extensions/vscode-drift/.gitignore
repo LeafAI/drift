@@ -1,0 +1,6 @@
+.vscode-test/
+*.vsix
+node_modules/
+out/
+npm-debug.log
+.DS_Store
