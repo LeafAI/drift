@@ -1,0 +1,64 @@
+digraph ExtensionsArchitecture {
+    rankdir=TB;
+    node [shape=box, style=filled, fillcolor=lightblue];
+    edge [color=gray50];
+
+    subgraph cluster_drift_script_ai {
+        label = "drift-script-ai";
+        style = filled;
+        fillcolor = lightgray;
+
+        DriftScriptAi [label="DriftScriptAi\n(Main Entry)"];
+        DriftScriptAiBuilder [label="DriftScriptAiBuilder"];
+        ExtensionsBinding [label="ExtensionsBinding\n(extensions.rs)"];
+        LlmBinding [label="LlmBinding\n(llm.rs)"];
+        AcpBinding [label="AcpBinding\n(acp.rs)"];
+        McpBinding [label="McpBinding\n(mcp.rs)"];
+        WorkflowBinding [label="WorkflowBinding\n(workflow.rs)"];
+
+        DriftScriptAiBuilder -> DriftScriptAi [label="build()"];
+        DriftScriptAiBuilder -> ExtensionsBinding [label="with_extensions()\nwith_tool_registry()"];
+    }
+
+    subgraph cluster_external {
+        label = "External Crates";
+        style = filled;
+        fillcolor = honeydew;
+
+        ToolRegistry [label="ToolRegistry\n(drift-tools)"];
+        ProviderRegistry [label="ProviderRegistry\n(drift-provider)"];
+        Environment [label="Environment\n(drift-script)"];
+    }
+
+    ExtensionsBinding -> ToolRegistry [label="Arc<Mutex<>>"];
+    ExtensionsBinding -> ProviderRegistry [label="Arc<Mutex<>>"];
+    ExtensionsBinding -> MiddlewareHooks [label="Vec<MiddlewareHook>"];
+
+    subgraph cluster_apis {
+        label = "Script APIs (extensions.*)";
+        style = filled;
+        fillcolor = beige;
+
+        ToolRegister [label="tool.register(name, handler)"];
+        ProviderRegister [label="provider.register(name, config)"];
+        LlmUse [label="llm.use(middleware)"];
+    }
+
+    DriftScriptAi -> Environment [label="inject_all()"];
+    ExtensionsBinding -> Environment [label="inject()"];
+
+    ExtensionsBinding -> ToolRegister;
+    ExtensionsBinding -> ProviderRegister;
+    ExtensionsBinding -> LlmUse;
+
+    ToolRegister -> ScriptTool [label="creates"];
+    ScriptTool -> ToolRegistry [label="registers"];
+
+    ProviderRegister -> ProviderRegistry [label="register_from_config()"];
+
+    LlmUse -> MiddlewareHooks [label="adds hook"];
+
+    node [shape=ellipse, style=filled, fillcolor=white];
+    ScriptTool [label="ScriptTool\n(implements Tool trait)"];
+    MiddlewareHooks [label="MiddlewareHooks\npre_request / post_response"];
+}
