@@ -902,8 +902,8 @@ impl AcpServer {
         let mut client_builder = reqwest::Client::builder()
             .timeout(Duration::from_secs(timeout_secs));
 
-        if let Some(headers_val) = step.config.get("headers") {
-            if let Some(headers_obj) = headers_val.as_object() {
+        if let Some(headers_val) = step.config.get("headers")
+            && let Some(headers_obj) = headers_val.as_object() {
                 let mut headers = reqwest::header::HeaderMap::new();
                 for (key, value) in headers_obj {
                     if let Some(value_str) = value.as_str() {
@@ -921,7 +921,6 @@ impl AcpServer {
                     }
                 }
                 client_builder = client_builder.default_headers(headers);
-            }
         }
 
         let client = client_builder

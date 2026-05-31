@@ -37,7 +37,7 @@ impl WorkflowBinding {
             Box::pin(async move {
                 let name = args
                     .first()
-                    .and_then(|v| extract_string(v))
+                    .and_then(extract_string)
                     .unwrap_or_default();
 
                 if name.is_empty() {
@@ -68,7 +68,7 @@ impl WorkflowBinding {
                     _ => WorkflowGlobals::default(),
                 };
 
-                let description = args.get(3).and_then(|v| extract_string(v));
+                let description = args.get(3).and_then(extract_string);
 
                 let definition = WorkflowDefinition {
                     name: name.clone(),
@@ -103,7 +103,7 @@ impl WorkflowBinding {
             Box::pin(async move {
                 let path = args
                     .first()
-                    .and_then(|v| extract_string(v))
+                    .and_then(extract_string)
                     .unwrap_or_default();
 
                 if path.is_empty() {
@@ -148,7 +148,7 @@ impl WorkflowBinding {
             Box::pin(async move {
                 let name = args
                     .first()
-                    .and_then(|v| extract_string(v))
+                    .and_then(extract_string)
                     .unwrap_or_default();
 
                 if name.is_empty() {
@@ -301,7 +301,7 @@ impl WorkflowBinding {
             Box::pin(async move {
                 let name = args
                     .first()
-                    .and_then(|v| extract_string(v))
+                    .and_then(extract_string)
                     .unwrap_or_default();
 
                 if name.is_empty() {
@@ -433,7 +433,7 @@ fn parse_step(val: &DriftValue) -> Result<Step, String> {
 
     let config = obj
         .get("config")
-        .map(|v| crate::mcp::drift_value_to_json(v))
+        .map(crate::mcp::drift_value_to_json)
         .unwrap_or(serde_json::Value::Object(serde_json::Map::new()));
 
     let transitions = match obj.get("transitions") {

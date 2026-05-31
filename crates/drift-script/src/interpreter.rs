@@ -117,14 +117,12 @@ impl Interpreter {
             }
             Stmt::ExportDecl { decl } => {
                 let result = self.eval_stmt(decl).await?;
-                if let Stmt::VariableDecl { name, .. } = decl.as_ref() {
-                    if let Some(value) = self.env.get(name) {
+                if let Stmt::VariableDecl { name, .. } = decl.as_ref()
+                    && let Some(value) = self.env.get(name) {
                         self.env.mark_exported(name.clone(), value);
-                    }
-                } else if let Stmt::FunctionDecl { name, .. } = decl.as_ref() {
-                    if let Some(value) = self.env.get(name) {
+                } else if let Stmt::FunctionDecl { name, .. } = decl.as_ref()
+                    && let Some(value) = self.env.get(name) {
                         self.env.mark_exported(name.clone(), value);
-                    }
                 }
                 Ok(result)
             }
