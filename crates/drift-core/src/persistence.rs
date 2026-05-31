@@ -30,6 +30,22 @@ pub enum SessionStatus {
     Failed,
 }
 
+/// Output format for trajectory export.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportFormat {
+    Jsonl,
+    Markdown,
+}
+
+impl std::fmt::Display for ExportFormat {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ExportFormat::Jsonl => write!(f, "jsonl"),
+            ExportFormat::Markdown => write!(f, "md"),
+        }
+    }
+}
+
 /// A single event in the session trajectory, written as one JSON line in `trajectory.jsonl`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
@@ -195,6 +211,118 @@ impl SessionStore {
     /// Returns the session directory path.
     pub fn session_dir(&self) -> &Path {
         &self.session_dir
+    }
+
+    /// Exports the trajectory in the specified format.
+    pub fn export_trajectory(&self, format: ExportFormat) -> Result<String, CoreError> {
+        let metadata = self.load_metadata()?;
+        let events = self.load_trajectory()?;
+
+        match format {
+            ExportFormat::Jsonl => self.export_jsonl(&events),
+            ExportFormat::Markdown => self.export_markdown(&metadata, &events),
+        }
+    }
+
+    /// Exports trajectory as raw JSONL (one JSON object per line).
+    fn export_jsonl(&self, events: &[TrajectoryEvent]) -> Result<String, CoreError> {
+        let mut output = String::new();
+        for event in events {
+            let line = serde_json::to_string(event).map_err(|e| {
+                CoreError::MemoryError(format!("Failed to serialize event: {}", e))
+            })?;
+            output.push_str(&line);
+            output.push('\n');
+        }
+        Ok(output)
+    }
+
+    /// Exports trajectory as human-readable Markdown with metadata header.
+    fn export_markdown(
+        &self,
+        metadata: &SessionMetadata,
+        events: &[TrajectoryEvent],
+    ) -> Result<String, CoreError> {
+        let mut output = String::new();
+
+        output.push_str("# Session Trajectory\n\n");
+
+        output.push_str("## Metadata\n\n");
+        output.push_str(&format!("- **Name:** {}\n", metadata.name));
+        output.push_str(&format!("- **ID:** {}\n", metadata.id));
+        output.push_str(&format!(
+            "- **Model:** {}\n",
+            metadata.model.as_deref().unwrap_or("(none)")
+        ));
+        output.push_str(&format!("- **Status:** {:?}\n", metadata.status));
+        output.push_str(&format!("- **Created:** {}\n", metadata.created_at));
+        output.push_str(&format!("- **Project:** {}\n\n", metadata.project_name));
+
+        output.push_str("## Conversation\n\n");
+
+        for event in events {
+            match event {
+                TrajectoryEvent::User {
+                    timestamp,
+                    content,
+                } => {
+                    output.push_str(&format!("### User ({})\n\n", timestamp));
+                    output.push_str(content);
+                    output.push_str("\n\n");
+                }
+                TrajectoryEvent::Assistant {
+                    timestamp,
+                    content,
+                } => {
+                    output.push_str(&format!("### Assistant ({})\n\n", timestamp));
+                    output.push_str(content);
+                    output.push_str("\n\n");
+                }
+                TrajectoryEvent::ToolUse {
+                    timestamp,
+                    tool_name,
+                    arguments,
+                    tool_call_id,
+                } => {
+                    output.push_str(&format!("### Tool Use: {} ({})\n\n", tool_name, timestamp));
+                    if let Some(id) = tool_call_id {
+                        output.push_str(&format!("**Call ID:** {}\n\n", id));
+                    }
+                    output.push_str("**Arguments:**\n\n```json\n");
+                    output.push_str(&serde_json::to_string_pretty(arguments).map_err(|e| {
+                        CoreError::MemoryError(format!("Failed to serialize arguments: {}", e))
+                    })?);
+                    output.push_str("\n```\n\n");
+                }
+                TrajectoryEvent::ToolResult {
+                    timestamp,
+                    tool_name,
+                    content,
+                    is_error,
+                    tool_call_id,
+                } => {
+                    let status = if *is_error { "Error" } else { "Result" };
+                    output.push_str(&format!(
+                        "### Tool {}: {} ({})\n\n",
+                        status, tool_name, timestamp
+                    ));
+                    if let Some(id) = tool_call_id {
+                        output.push_str(&format!("**Call ID:** {}\n\n", id));
+                    }
+                    output.push_str("**Content:**\n\n```\n");
+                    let content_str = match content {
+                        serde_json::Value::String(s) => s.clone(),
+                        _ => serde_json::to_string_pretty(content).map_err(|e| {
+                            CoreError::MemoryError(format!("Failed to serialize content: {}", e))
+                        })?,
+                    };
+                    output.push_str(&content_str);
+                    output.push_str("\n```\n\n");
+                }
+            }
+        }
+
+        Ok(output)
     }
 }
 
@@ -518,5 +646,167 @@ mod tests {
 
         assert_eq!(sessions.len(), 3);
         assert_eq!(sessions, vec!["session-1", "session-2", "session-3"]);
+    }
+
+    #[test]
+    fn test_export_jsonl_format() {
+        let dir = tempdir().unwrap();
+        let store = make_store(dir.path());
+        store.init_metadata(&make_metadata()).unwrap();
+
+        store
+            .append_event(&TrajectoryEvent::User {
+                timestamp: "2026-05-24T10:00:00Z".to_string(),
+                content: "Hello".to_string(),
+            })
+            .unwrap();
+        store
+            .append_event(&TrajectoryEvent::Assistant {
+                timestamp: "2026-05-24T10:00:01Z".to_string(),
+                content: "Hi there!".to_string(),
+            })
+            .unwrap();
+
+        let jsonl = store.export_trajectory(ExportFormat::Jsonl).unwrap();
+        let lines: Vec<&str> = jsonl.lines().collect();
+        assert_eq!(lines.len(), 2);
+
+        let event1: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(event1["type"], "user");
+        assert_eq!(event1["content"], "Hello");
+
+        let event2: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
+        assert_eq!(event2["type"], "assistant");
+        assert_eq!(event2["content"], "Hi there!");
+    }
+
+    #[test]
+    fn test_export_markdown_metadata() {
+        let dir = tempdir().unwrap();
+        let store = make_store(dir.path());
+        store.init_metadata(&make_metadata()).unwrap();
+
+        let md = store.export_trajectory(ExportFormat::Markdown).unwrap();
+
+        assert!(md.contains("# Session Trajectory"));
+        assert!(md.contains("## Metadata"));
+        assert!(md.contains("**Name:** Test Session"));
+        assert!(md.contains("**ID:** session-1"));
+        assert!(md.contains("**Model:** gpt-4o"));
+        assert!(md.contains("**Status:** Active"));
+        assert!(md.contains("**Created:** 2026-05-23T10:00:00Z"));
+        assert!(md.contains("**Project:** test-project"));
+        assert!(md.contains("## Conversation"));
+    }
+
+    #[test]
+    fn test_export_markdown_conversation() {
+        let dir = tempdir().unwrap();
+        let store = make_store(dir.path());
+        store.init_metadata(&make_metadata()).unwrap();
+
+        store
+            .append_event(&TrajectoryEvent::User {
+                timestamp: "2026-05-24T10:00:00Z".to_string(),
+                content: "Hello, AI!".to_string(),
+            })
+            .unwrap();
+        store
+            .append_event(&TrajectoryEvent::Assistant {
+                timestamp: "2026-05-24T10:00:01Z".to_string(),
+                content: "Hello human!".to_string(),
+            })
+            .unwrap();
+
+        let md = store.export_trajectory(ExportFormat::Markdown).unwrap();
+
+        assert!(md.contains("### User (2026-05-24T10:00:00Z)"));
+        assert!(md.contains("Hello, AI!"));
+        assert!(md.contains("### Assistant (2026-05-24T10:00:01Z)"));
+        assert!(md.contains("Hello human!"));
+    }
+
+    #[test]
+    fn test_export_markdown_tool_events() {
+        let dir = tempdir().unwrap();
+        let store = make_store(dir.path());
+        store.init_metadata(&make_metadata()).unwrap();
+
+        store
+            .append_event(&TrajectoryEvent::ToolUse {
+                timestamp: "2026-05-24T10:00:02Z".to_string(),
+                tool_name: "file/read".to_string(),
+                arguments: serde_json::json!({ "path": "/tmp/test.txt" }),
+                tool_call_id: Some("call-1".to_string()),
+            })
+            .unwrap();
+        store
+            .append_event(&TrajectoryEvent::ToolResult {
+                timestamp: "2026-05-24T10:00:03Z".to_string(),
+                tool_name: "file/read".to_string(),
+                content: serde_json::json!({ "content": "file contents" }),
+                is_error: false,
+                tool_call_id: Some("call-1".to_string()),
+            })
+            .unwrap();
+
+        let md = store.export_trajectory(ExportFormat::Markdown).unwrap();
+
+        assert!(md.contains("### Tool Use: file/read (2026-05-24T10:00:02Z)"));
+        assert!(md.contains("**Call ID:** call-1"));
+        assert!(md.contains("**Arguments:**"));
+        assert!(md.contains("### Tool Result: file/read (2026-05-24T10:00:03Z)"));
+        assert!(md.contains("file contents"));
+    }
+
+    #[test]
+    fn test_export_markdown_tool_error() {
+        let dir = tempdir().unwrap();
+        let store = make_store(dir.path());
+        store.init_metadata(&make_metadata()).unwrap();
+
+        store
+            .append_event(&TrajectoryEvent::ToolResult {
+                timestamp: "2026-05-24T10:00:04Z".to_string(),
+                tool_name: "file/write".to_string(),
+                content: serde_json::json!({ "error": "Permission denied" }),
+                is_error: true,
+                tool_call_id: Some("call-2".to_string()),
+            })
+            .unwrap();
+
+        let md = store.export_trajectory(ExportFormat::Markdown).unwrap();
+
+        assert!(md.contains("### Tool Error: file/write (2026-05-24T10:00:04Z)"));
+    }
+
+    #[test]
+    fn test_export_jsonl_empty_trajectory() {
+        let dir = tempdir().unwrap();
+        let store = make_store(dir.path());
+        store.init_metadata(&make_metadata()).unwrap();
+
+        let jsonl = store.export_trajectory(ExportFormat::Jsonl).unwrap();
+
+        assert!(jsonl.is_empty());
+    }
+
+    #[test]
+    fn test_export_markdown_no_model() {
+        let dir = tempdir().unwrap();
+        let store = make_store(dir.path());
+        let mut metadata = make_metadata();
+        metadata.model = None;
+        store.init_metadata(&metadata).unwrap();
+
+        let md = store.export_trajectory(ExportFormat::Markdown).unwrap();
+
+        assert!(md.contains("**Model:** (none)"));
+    }
+
+    #[test]
+    fn test_export_format_display() {
+        assert_eq!(ExportFormat::Jsonl.to_string(), "jsonl");
+        assert_eq!(ExportFormat::Markdown.to_string(), "md");
     }
 }

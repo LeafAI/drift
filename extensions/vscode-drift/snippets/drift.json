@@ -1,0 +1,161 @@
+{
+  "Let Statement": {
+    "prefix": "let",
+    "body": [
+      "let ${1:name} = ${2:value};"
+    ],
+    "description": "Declare a block-scoped variable"
+  },
+  "Const Statement": {
+    "prefix": "const",
+    "body": [
+      "const ${1:name} = ${2:value};"
+    ],
+    "description": "Declare a block-scoped constant"
+  },
+  "Function Declaration": {
+    "prefix": "function",
+    "body": [
+      "function ${1:name}(${2:params}) {",
+      "\t${0:// body}",
+      "}"
+    ],
+    "description": "Declare a function"
+  },
+  "Async Function Declaration": {
+    "prefix": "async function",
+    "body": [
+      "async function ${1:name}(${2:params}) {",
+      "\t${0:// body}",
+      "}"
+    ],
+    "description": "Declare an async function"
+  },
+  "If Statement": {
+    "prefix": "if",
+    "body": [
+      "if (${1:condition}) {",
+      "\t${0:// body}",
+      "}"
+    ],
+    "description": "If statement"
+  },
+  "If-Else Statement": {
+    "prefix": "if-else",
+    "body": [
+      "if (${1:condition}) {",
+      "\t${2:// then}",
+      "} else {",
+      "\t${0:// else}",
+      "}"
+    ],
+    "description": "If-else statement"
+  },
+  "For-Of Loop": {
+    "prefix": "for-of",
+    "body": [
+      "for (const ${1:item} of ${2:iterable}) {",
+      "\t${0:// body}",
+      "}"
+    ],
+    "description": "For-of loop"
+  },
+  "While Loop": {
+    "prefix": "while",
+    "body": [
+      "while (${1:condition}) {",
+      "\t${0:// body}",
+      "}"
+    ],
+    "description": "While loop"
+  },
+  "Try-Catch": {
+    "prefix": "try-catch",
+    "body": [
+      "try {",
+      "\t${1:// try}",
+      "} catch (${2:e}) {",
+      "\t${0:// catch}",
+      "}"
+    ],
+    "description": "Try-catch block"
+  },
+  "Try-Catch-Finally": {
+    "prefix": "try-catch-finally",
+    "body": [
+      "try {",
+      "\t${1:// try}",
+      "} catch (${2:e}) {",
+      "\t${3:// catch}",
+      "} finally {",
+      "\t${0:// finally}",
+      "}"
+    ],
+    "description": "Try-catch-finally block"
+  },
+  "Import Statement": {
+    "prefix": "import",
+    "body": [
+      "import { ${1:module} } from '${2:source}';"
+    ],
+    "description": "Import statement"
+  },
+  "Export Statement": {
+    "prefix": "export",
+    "body": [
+      "export const ${1:name} = ${2:value};"
+    ],
+    "description": "Export a constant"
+  },
+  "Export Function": {
+    "prefix": "export function",
+    "body": [
+      "export function ${1:name}(${2:params}) {",
+      "\t${0:// body}",
+      "}"
+    ],
+    "description": "Export a function"
+  },
+  "Console Log": {
+    "prefix": "console.log",
+    "body": [
+      "console.log(${1:value});"
+    ],
+    "description": "Console log statement"
+  },
+  "Return Statement": {
+    "prefix": "return",
+    "body": [
+      "return ${1:value};"
+    ],
+    "description": "Return statement"
+  },
+  "Throw Statement": {
+    "prefix": "throw",
+    "body": [
+      "throw ${1:error};"
+    ],
+    "description": "Throw statement"
+  },
+  "Await Expression": {
+    "prefix": "await",
+    "body": [
+      "await ${1:expression}"
+    ],
+    "description": "Await expression"
+  },
+  "Arrow Function": {
+    "prefix": "arrow",
+    "body": [
+      "(${1:params}) => ${2:body}"
+    ],
+    "description": "Arrow function"
+  },
+  "Async Arrow Function": {
+    "prefix": "async arrow",
+    "body": [
+      "async (${1:params}) => ${2:body}"
+    ],
+    "description": "Async arrow function"
+  }
+}

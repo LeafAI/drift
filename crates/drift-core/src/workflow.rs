@@ -12,7 +12,9 @@ use std::collections::HashMap;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
+use crate::observers::{StepContext, StepObserver};
 use crate::SessionId;
 
 /// The seven supported step types in a workflow.
@@ -129,15 +131,100 @@ impl fmt::Display for WorkflowError {
 impl std::error::Error for WorkflowError {}
 
 /// Manages the lifecycle of active workflow instances.
-#[derive(Debug, Clone, Default)]
+#[derive(Default)]
 pub struct WorkflowEngine {
     pub active_workflows: HashMap<SessionId, ActiveWorkflow>,
+    observers: Vec<Box<dyn StepObserver>>,
+}
+
+impl fmt::Debug for WorkflowEngine {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WorkflowEngine")
+            .field("active_workflows", &self.active_workflows)
+            .field("observer_count", &self.observers.len())
+            .finish()
+    }
 }
 
 impl WorkflowEngine {
     pub fn new() -> Self {
         Self {
             active_workflows: HashMap::new(),
+            observers: Vec::new(),
+        }
+    }
+
+    /// Registers a new observer to receive step lifecycle callbacks.
+    ///
+    /// Observers are called in registration order during step execution.
+    /// A panic in one observer will not affect other observers.
+    pub fn register_observer(&mut self, observer: Box<dyn StepObserver>) {
+        self.observers.push(observer);
+    }
+
+    /// Removes all registered observers.
+    pub fn clear_observers(&mut self) {
+        self.observers.clear();
+    }
+
+    /// Returns the number of registered observers.
+    pub fn observer_count(&self) -> usize {
+        self.observers.len()
+    }
+
+    fn notify_step_start(&self, session_id: &SessionId, step: &Step, context: &StepContext) {
+        for observer in &self.observers {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                observer.on_step_start(session_id, step, context);
+            }));
+            if let Err(e) = result {
+                tracing::error!(
+                    "Observer panicked in on_step_start: {:?}",
+                    e
+                );
+            }
+        }
+    }
+
+    fn notify_step_end(
+        &self,
+        session_id: &SessionId,
+        step: &Step,
+        output: &StepOutput,
+        duration: Duration,
+        context: &StepContext,
+    ) {
+        for observer in &self.observers {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                observer.on_step_end(session_id, step, output, duration, context);
+            }));
+            if let Err(e) = result {
+                tracing::error!(
+                    "Observer panicked in on_step_end: {:?}",
+                    e
+                );
+            }
+        }
+    }
+
+    fn notify_step_error(
+        &self,
+        session_id: &SessionId,
+        step: &Step,
+        error: &dyn fmt::Display,
+        duration: Duration,
+        context: &StepContext,
+    ) {
+        for observer in &self.observers {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                observer.on_step_error(session_id, step, error, duration, context);
+            }));
+            if let Err(e) = result {
+                tracing::error!(
+                    "Observer panicked in on_step_error: {:?}",
+                    e
+                );
+            }
         }
     }
 
@@ -173,6 +260,50 @@ impl WorkflowEngine {
     /// Remove and return a completed / cancelled workflow.
     pub fn remove_workflow(&mut self, session_id: &SessionId) -> Option<ActiveWorkflow> {
         self.active_workflows.remove(session_id)
+    }
+
+    /// Executes a step with observer notifications, ensuring panic isolation.
+    ///
+    /// This method wraps the provided executor function with observer lifecycle
+    /// callbacks. All observer calls are wrapped in `catch_unwind` to ensure
+    /// a panic in one observer does not affect step execution or other observers.
+    ///
+    /// # Arguments
+    /// * `session_id` - The session identifier
+    /// * `step` - The step to execute
+    /// * `context` - Execution context for observers
+    /// * `executor` - Async function that performs the actual step execution
+    ///
+    /// # Returns
+    /// The step output on success, or the error on failure.
+    pub async fn execute_step_with_observers<F, Fut, E>(
+        &self,
+        session_id: &SessionId,
+        step: &Step,
+        context: &StepContext,
+        executor: F,
+    ) -> Result<StepOutput, E>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<StepOutput, E>>,
+        E: fmt::Display,
+    {
+        self.notify_step_start(session_id, step, context);
+
+        let start = Instant::now();
+        let result = executor().await;
+        let duration = start.elapsed();
+
+        match &result {
+            Ok(output) => {
+                self.notify_step_end(session_id, step, output, duration, context);
+            }
+            Err(error) => {
+                self.notify_step_error(session_id, step, error, duration, context);
+            }
+        }
+
+        result
     }
 
     /// Evaluate transition rules in order against `output`. Returns the first
@@ -1536,5 +1667,495 @@ steps:
             retrieved.step_outputs["test_step"].data["key"],
             serde_json::json!("value")
         );
+    }
+
+    // ============================================================================
+    // Observer tests
+    // ============================================================================
+
+    use crate::observers::{StepContext, StepObserver};
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    #[derive(Default)]
+    struct TestObserver {
+        start_calls: AtomicU32,
+        end_calls: AtomicU32,
+        error_calls: AtomicU32,
+        last_duration_ms: Arc<std::sync::Mutex<u64>>,
+    }
+
+    impl StepObserver for TestObserver {
+        fn on_step_start(
+            &self,
+            _session_id: &SessionId,
+            _step: &Step,
+            _context: &StepContext,
+        ) {
+            self.start_calls.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn on_step_end(
+            &self,
+            _session_id: &SessionId,
+            _step: &Step,
+            _output: &StepOutput,
+            duration: Duration,
+            _context: &StepContext,
+        ) {
+            self.end_calls.fetch_add(1, Ordering::SeqCst);
+            *self.last_duration_ms.lock().unwrap() = duration.as_millis() as u64;
+        }
+
+        fn on_step_error(
+            &self,
+            _session_id: &SessionId,
+            _step: &Step,
+            _error: &dyn std::fmt::Display,
+            duration: Duration,
+            _context: &StepContext,
+        ) {
+            self.error_calls.fetch_add(1, Ordering::SeqCst);
+            *self.last_duration_ms.lock().unwrap() = duration.as_millis() as u64;
+        }
+    }
+
+    struct PanickingObserver {
+        should_panic: bool,
+        call_count: Arc<AtomicU32>,
+    }
+
+    impl StepObserver for PanickingObserver {
+        fn on_step_start(
+            &self,
+            _session_id: &SessionId,
+            _step: &Step,
+            _context: &StepContext,
+        ) {
+            self.call_count.fetch_add(1, Ordering::SeqCst);
+            if self.should_panic {
+                panic!("intentional panic from observer");
+            }
+        }
+
+        fn on_step_end(
+            &self,
+            _session_id: &SessionId,
+            _step: &Step,
+            _output: &StepOutput,
+            _duration: Duration,
+            _context: &StepContext,
+        ) {
+            self.call_count.fetch_add(1, Ordering::SeqCst);
+            if self.should_panic {
+                panic!("intentional panic from observer on_step_end");
+            }
+        }
+
+        fn on_step_error(
+            &self,
+            _session_id: &SessionId,
+            _step: &Step,
+            _error: &dyn std::fmt::Display,
+            _duration: Duration,
+            _context: &StepContext,
+        ) {
+            self.call_count.fetch_add(1, Ordering::SeqCst);
+            if self.should_panic {
+                panic!("intentional panic from observer on_step_error");
+            }
+        }
+    }
+
+    fn make_observer_test_step() -> Step {
+        Step {
+            id: "observer_test".into(),
+            step_type: StepType::AgentTurn,
+            config: serde_json::json!({"prompt": "test"}),
+            transitions: vec![],
+        }
+    }
+
+    #[test]
+    fn test_register_and_clear_observers() {
+        let mut engine = WorkflowEngine::new();
+        assert_eq!(engine.observer_count(), 0);
+
+        engine.register_observer(Box::new(TestObserver::default()));
+        assert_eq!(engine.observer_count(), 1);
+
+        engine.register_observer(Box::new(TestObserver::default()));
+        assert_eq!(engine.observer_count(), 2);
+
+        engine.clear_observers();
+        assert_eq!(engine.observer_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_observer_receives_correct_callbacks_on_success() {
+        let mut engine = WorkflowEngine::new();
+        let observer = Arc::new(TestObserver::default());
+        engine.register_observer(Box::new(observer.clone()));
+
+        let session_id = SessionId("test-session".into());
+        let step = make_observer_test_step();
+        let context = StepContext {
+            iteration_count: 1,
+            total_iterations: 5,
+        };
+
+        let expected_output = StepOutput {
+            step_id: step.id.clone(),
+            success: true,
+            text: "success".into(),
+            data: serde_json::json!({}),
+        };
+        let output_clone = expected_output.clone();
+
+        let result = engine
+            .execute_step_with_observers(&session_id, &step, &context, || async move {
+                Ok::<_, String>(output_clone)
+            })
+            .await;
+
+        assert!(result.is_ok());
+        assert_eq!(observer.start_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(observer.end_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(observer.error_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn test_observer_receives_error_callback_on_failure() {
+        let mut engine = WorkflowEngine::new();
+        let observer = Arc::new(TestObserver::default());
+        engine.register_observer(Box::new(observer.clone()));
+
+        let session_id = SessionId("test-session".into());
+        let step = make_observer_test_step();
+        let context = StepContext {
+            iteration_count: 0,
+            total_iterations: 0,
+        };
+
+        let result = engine
+            .execute_step_with_observers(&session_id, &step, &context, || async move {
+                Err::<StepOutput, _>("something went wrong")
+            })
+            .await;
+
+        assert!(result.is_err());
+        assert_eq!(observer.start_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(observer.end_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(observer.error_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn test_multiple_observers_all_receive_callbacks() {
+        let mut engine = WorkflowEngine::new();
+        let observer1 = Arc::new(TestObserver::default());
+        let observer2 = Arc::new(TestObserver::default());
+        let observer3 = Arc::new(TestObserver::default());
+
+        engine.register_observer(Box::new(observer1.clone()));
+        engine.register_observer(Box::new(observer2.clone()));
+        engine.register_observer(Box::new(observer3.clone()));
+
+        let session_id = SessionId("test".into());
+        let step = make_observer_test_step();
+        let context = StepContext {
+            iteration_count: 0,
+            total_iterations: 0,
+        };
+
+        let expected_output = StepOutput {
+            step_id: step.id.clone(),
+            success: true,
+            text: "done".into(),
+            data: serde_json::json!({}),
+        };
+        let output_clone = expected_output.clone();
+
+        engine
+            .execute_step_with_observers(&session_id, &step, &context, || async move {
+                Ok::<_, String>(output_clone)
+            })
+            .await
+            .unwrap();
+
+        for (i, obs) in [observer1, observer2, observer3].iter().enumerate() {
+            assert_eq!(
+                obs.start_calls.load(Ordering::SeqCst),
+                1,
+                "Observer {} should have 1 start call",
+                i + 1
+            );
+            assert_eq!(
+                obs.end_calls.load(Ordering::SeqCst),
+                1,
+                "Observer {} should have 1 end call",
+                i + 1
+            );
+            assert_eq!(
+                obs.error_calls.load(Ordering::SeqCst),
+                0,
+                "Observer {} should have 0 error calls",
+                i + 1
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_panic_in_one_observer_does_not_affect_others() {
+        let mut engine = WorkflowEngine::new();
+
+        let panicking_count = Arc::new(AtomicU32::new(0));
+        let normal_count = Arc::new(AtomicU32::new(0));
+
+        let panicking_observer = PanickingObserver {
+            should_panic: true,
+            call_count: panicking_count.clone(),
+        };
+
+        let normal_observer = PanickingObserver {
+            should_panic: false,
+            call_count: normal_count.clone(),
+        };
+
+        engine.register_observer(Box::new(panicking_observer));
+        engine.register_observer(Box::new(normal_observer));
+
+        let session_id = SessionId("test".into());
+        let step = make_observer_test_step();
+        let context = StepContext {
+            iteration_count: 0,
+            total_iterations: 0,
+        };
+
+        let expected_output = StepOutput {
+            step_id: step.id.clone(),
+            success: true,
+            text: "done".into(),
+            data: serde_json::json!({}),
+        };
+        let output_clone = expected_output.clone();
+
+        let result = engine
+            .execute_step_with_observers(&session_id, &step, &context, || async move {
+                Ok::<_, String>(output_clone)
+            })
+            .await;
+
+        assert!(result.is_ok(), "Step should succeed despite observer panic");
+        assert_eq!(
+            panicking_count.load(Ordering::SeqCst),
+            2,
+            "Panicking observer should be called for start and end before panicking"
+        );
+        assert_eq!(
+            normal_count.load(Ordering::SeqCst),
+            2,
+            "Normal observer should still receive both callbacks"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_panic_isolation_on_error_path() {
+        let mut engine = WorkflowEngine::new();
+
+        let panicking_count = Arc::new(AtomicU32::new(0));
+        let normal_count = Arc::new(AtomicU32::new(0));
+
+        let panicking_observer = PanickingObserver {
+            should_panic: true,
+            call_count: panicking_count.clone(),
+        };
+
+        let normal_observer = PanickingObserver {
+            should_panic: false,
+            call_count: normal_count.clone(),
+        };
+
+        engine.register_observer(Box::new(panicking_observer));
+        engine.register_observer(Box::new(normal_observer));
+
+        let session_id = SessionId("test".into());
+        let step = make_observer_test_step();
+        let context = StepContext {
+            iteration_count: 0,
+            total_iterations: 0,
+        };
+
+        let result = engine
+            .execute_step_with_observers(&session_id, &step, &context, || async move {
+                Err::<StepOutput, _>("test error")
+            })
+            .await;
+
+        assert!(result.is_err());
+        assert_eq!(
+            panicking_count.load(Ordering::SeqCst),
+            2,
+            "Panicking observer should be called for start and error before panicking"
+        );
+        assert_eq!(
+            normal_count.load(Ordering::SeqCst),
+            2,
+            "Normal observer should still receive both callbacks"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_duration_is_non_zero_after_sleep() {
+        let mut engine = WorkflowEngine::new();
+        let observer = Arc::new(TestObserver::default());
+        engine.register_observer(Box::new(observer.clone()));
+
+        let session_id = SessionId("test".into());
+        let step = make_observer_test_step();
+        let context = StepContext {
+            iteration_count: 0,
+            total_iterations: 0,
+        };
+
+        let expected_output = StepOutput {
+            step_id: step.id.clone(),
+            success: true,
+            text: "done".into(),
+            data: serde_json::json!({}),
+        };
+        let output_clone = expected_output.clone();
+
+        engine
+            .execute_step_with_observers(&session_id, &step, &context, || async move {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                Ok::<_, String>(output_clone)
+            })
+            .await
+            .unwrap();
+
+        let duration_ms = *observer.last_duration_ms.lock().unwrap();
+        assert!(
+            duration_ms >= 10,
+            "Duration should be at least 10ms, got {}ms",
+            duration_ms
+        );
+        assert!(duration_ms > 0, "Duration should be non-zero");
+    }
+
+    #[tokio::test]
+    async fn test_step_context_passed_correctly() {
+        struct ContextCheckingObserver {
+            received_context: Arc<std::sync::Mutex<Option<StepContext>>>,
+        }
+
+        impl StepObserver for ContextCheckingObserver {
+            fn on_step_start(
+                &self,
+                _session_id: &SessionId,
+                _step: &Step,
+                context: &StepContext,
+            ) {
+                *self.received_context.lock().unwrap() = Some(context.clone());
+            }
+        }
+
+        let mut engine = WorkflowEngine::new();
+        let received_context = Arc::new(std::sync::Mutex::new(None));
+        engine.register_observer(Box::new(ContextCheckingObserver {
+            received_context: received_context.clone(),
+        }));
+
+        let session_id = SessionId("test".into());
+        let step = make_observer_test_step();
+        let expected_context = StepContext {
+            iteration_count: 42,
+            total_iterations: 99,
+        };
+
+        let expected_output = StepOutput {
+            step_id: step.id.clone(),
+            success: true,
+            text: "done".into(),
+            data: serde_json::json!({}),
+        };
+        let output_clone = expected_output.clone();
+
+        engine
+            .execute_step_with_observers(&session_id, &step, &expected_context, || async move {
+                Ok::<_, String>(output_clone)
+            })
+            .await
+            .unwrap();
+
+        let ctx = received_context.lock().unwrap().take().unwrap();
+        assert_eq!(ctx.iteration_count, 42);
+        assert_eq!(ctx.total_iterations, 99);
+    }
+
+    #[tokio::test]
+    async fn test_no_observers_does_not_panic() {
+        let engine = WorkflowEngine::new();
+        assert_eq!(engine.observer_count(), 0);
+
+        let session_id = SessionId("test".into());
+        let step = make_observer_test_step();
+        let context = StepContext {
+            iteration_count: 0,
+            total_iterations: 0,
+        };
+
+        let expected_output = StepOutput {
+            step_id: step.id.clone(),
+            success: true,
+            text: "done".into(),
+            data: serde_json::json!({}),
+        };
+        let output_clone = expected_output.clone();
+
+        let result = engine
+            .execute_step_with_observers(&session_id, &step, &context, || async move {
+                Ok::<_, String>(output_clone)
+            })
+            .await;
+
+        assert!(result.is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_clear_observers_stops_callbacks() {
+        let mut engine = WorkflowEngine::new();
+        let observer = Arc::new(TestObserver::default());
+        engine.register_observer(Box::new(observer.clone()));
+        assert_eq!(engine.observer_count(), 1);
+
+        engine.clear_observers();
+        assert_eq!(engine.observer_count(), 0);
+
+        let session_id = SessionId("test".into());
+        let step = make_observer_test_step();
+        let context = StepContext {
+            iteration_count: 0,
+            total_iterations: 0,
+        };
+
+        let expected_output = StepOutput {
+            step_id: step.id.clone(),
+            success: true,
+            text: "done".into(),
+            data: serde_json::json!({}),
+        };
+        let output_clone = expected_output.clone();
+
+        engine
+            .execute_step_with_observers(&session_id, &step, &context, || async move {
+                Ok::<_, String>(output_clone)
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(observer.start_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(observer.end_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(observer.error_calls.load(Ordering::SeqCst), 0);
     }
 }

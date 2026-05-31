@@ -7,15 +7,19 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub mod memory;
+pub mod observers;
 pub mod persistence;
+pub mod permissions;
 pub mod session;
 pub mod workflow;
 pub mod workflow_validation;
 
 pub use memory::{MemoryManager, StoredMemory};
-pub use persistence::{SessionMetadata, SessionStatus, SessionStore, TrajectoryEvent};
+pub use observers::{LoggingObserver, StepContext, StepObserver};
+pub use persistence::{ExportFormat, SessionMetadata, SessionStatus, SessionStore, TrajectoryEvent};
+pub use permissions::{Permission, PermissionError, PermissionSet};
 pub use session::{Session, SessionManager};
-pub use workflow::{WorkflowDefinition, WorkflowLoader, WorkflowSource};
+pub use workflow::{WorkflowDefinition, WorkflowEngine, WorkflowLoader, WorkflowSource};
 pub use workflow_validation::validate_workflow;
 
 #[derive(Error, Debug)]
