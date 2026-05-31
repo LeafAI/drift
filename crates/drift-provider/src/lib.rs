@@ -21,7 +21,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fmt;
 use std::pin::Pin;
+use std::sync::Arc;
 use thiserror::Error;
+use tokio::sync::Mutex;
 
 // ============================================================================
 // Section: Error Types
@@ -208,6 +210,7 @@ impl TextGenerator for DriftProvider {
 pub struct MockProvider {
     responses: Vec<GenerateResponse>,
     index: usize,
+    last_messages: Option<Messages>,
 }
 
 impl MockProvider {
@@ -216,13 +219,20 @@ impl MockProvider {
         Self {
             responses,
             index: 0,
+            last_messages: None,
         }
+    }
+
+    /// Returns the messages from the most recent `generate_text` call.
+    pub fn last_messages(&self) -> Option<&Messages> {
+        self.last_messages.as_ref()
     }
 }
 
 #[async_trait::async_trait]
 impl TextGenerator for MockProvider {
-    async fn generate_text(&mut self, _messages: Messages) -> DriftProviderResult<GenerateResponse> {
+    async fn generate_text(&mut self, messages: Messages) -> DriftProviderResult<GenerateResponse> {
+        self.last_messages = Some(messages);
         if self.index >= self.responses.len() {
             return Err(DriftProviderError::InitializationError(
                 "no more mock responses — all preset responses exhausted".into(),
@@ -235,9 +245,10 @@ impl TextGenerator for MockProvider {
 
     async fn generate_text_with_tools(
         &mut self,
-        _messages: Messages,
+        messages: Messages,
         _tools: Option<ToolList>,
     ) -> DriftProviderResult<GenerateResponse> {
+        self.last_messages = Some(messages);
         if self.index >= self.responses.len() {
             return Err(DriftProviderError::InitializationError(
                 "no more mock responses — all preset responses exhausted".into(),
@@ -246,6 +257,22 @@ impl TextGenerator for MockProvider {
         let response = self.responses[self.index].clone();
         self.index += 1;
         Ok(response)
+    }
+}
+
+/// Enables tests to share a MockProvider via `Arc<Mutex<>>` and inspect captured messages.
+#[async_trait::async_trait]
+impl TextGenerator for Arc<Mutex<MockProvider>> {
+    async fn generate_text(&mut self, messages: Messages) -> DriftProviderResult<GenerateResponse> {
+        self.lock().await.generate_text(messages).await
+    }
+
+    async fn generate_text_with_tools(
+        &mut self,
+        messages: Messages,
+        tools: Option<ToolList>,
+    ) -> DriftProviderResult<GenerateResponse> {
+        self.lock().await.generate_text_with_tools(messages, tools).await
     }
 }
 
