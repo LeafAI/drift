@@ -4,6 +4,8 @@
 //! for Drift Script, which is a JavaScript-like language designed for writing
 //! AI agent workflows and tool calls.
 
+pub mod chunk;
+pub mod compiler;
 pub mod environment;
 pub mod error;
 pub mod hir;
@@ -12,6 +14,7 @@ pub mod module;
 pub mod parser;
 pub mod promise;
 pub mod value;
+pub mod vm;
 
 pub use environment::{Binding, BindingProvider, BindingRegistry, Environment};
 pub use error::{LowerError, ParseError};
