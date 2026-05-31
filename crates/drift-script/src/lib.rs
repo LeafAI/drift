@@ -16,7 +16,7 @@ pub mod value;
 pub use environment::{Binding, BindingProvider, BindingRegistry, Environment};
 pub use error::{LowerError, ParseError};
 pub use hir::*;
-pub use interpreter::{Interpreter, RuntimeError};
+pub use interpreter::{InterpretResult, Interpreter, RuntimeError};
 pub use module::{Module, ModuleError, ModuleLoader};
 pub use parser::ScriptParser;
 pub use promise::{promise_all, promise_race, PromiseHandle};
