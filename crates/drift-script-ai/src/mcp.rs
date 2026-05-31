@@ -14,6 +14,7 @@ use drift_tools::McpClientManager;
 #[derive(Clone)]
 pub struct McpBinding {
     manager: Arc<McpClientManager>,
+    mock_tools: Option<Arc<HashMap<String, NativeFn>>>,
 }
 
 impl McpBinding {
@@ -21,6 +22,7 @@ impl McpBinding {
     pub fn new() -> Self {
         Self {
             manager: Arc::new(McpClientManager::new()),
+            mock_tools: None,
         }
     }
 
@@ -28,12 +30,40 @@ impl McpBinding {
     pub fn with_manager(manager: McpClientManager) -> Self {
         Self {
             manager: Arc::new(manager),
+            mock_tools: None,
         }
     }
 
     /// Creates a new McpBinding with a shared MCP client manager.
     pub fn with_shared(manager: Arc<McpClientManager>) -> Self {
-        Self { manager }
+        Self {
+            manager,
+            mock_tools: None,
+        }
+    }
+
+    /// Creates a new McpBinding with mock tools for testing.
+    ///
+    /// Mock tools are directly accessible as `mcp.tool_name()` in scripts.
+    pub fn with_mock_tools(tools: Vec<(String, NativeFn)>) -> Self {
+        let mut tool_map = HashMap::new();
+        for (name, handler) in tools {
+            tool_map.insert(name, handler);
+        }
+        Self {
+            manager: Arc::new(McpClientManager::new()),
+            mock_tools: Some(Arc::new(tool_map)),
+        }
+    }
+
+    /// Returns a reference to the mock tools, if configured.
+    pub fn mock_tools(&self) -> Option<&Arc<HashMap<String, NativeFn>>> {
+        self.mock_tools.as_ref()
+    }
+
+    /// Returns a reference to the shared MCP client manager.
+    pub fn manager(&self) -> &Arc<McpClientManager> {
+        &self.manager
     }
 
     /// Creates a `connect` native function that connects to an MCP server.
@@ -153,18 +183,39 @@ impl McpBinding {
     /// Creates a `listTools` native function that lists all available MCP tools.
     fn list_tools_fn(&self) -> NativeFn {
         let manager = Arc::clone(&self.manager);
+        let mock_tools = self.mock_tools.clone();
         Arc::new(move |_args| {
             let manager = Arc::clone(&manager);
+            let mock_tools = mock_tools.clone();
             Box::pin(async move {
+                let mut all_tools = Vec::new();
+
+                if let Some(mock) = &mock_tools {
+                    for name in mock.keys() {
+                        all_tools.push(format!("mock::{}", name));
+                    }
+                }
+
                 match manager.list_tools().await {
                     Ok(tools) => {
-                        let tool_values: Vec<DriftValue> = tools
+                        all_tools.extend(tools);
+                        let tool_values: Vec<DriftValue> = all_tools
                             .into_iter()
                             .map(|t| DriftValue::String(Arc::new(t)))
                             .collect();
                         DriftValue::Array(tool_values)
                     }
-                    Err(e) => make_error(&e.to_string()),
+                    Err(e) => {
+                        if !all_tools.is_empty() {
+                            let tool_values: Vec<DriftValue> = all_tools
+                                .into_iter()
+                                .map(|t| DriftValue::String(Arc::new(t)))
+                                .collect();
+                            DriftValue::Array(tool_values)
+                        } else {
+                            make_error(&e.to_string())
+                        }
+                    }
                 }
             })
         })
@@ -173,8 +224,10 @@ impl McpBinding {
     /// Creates a `call` native function that calls an MCP tool.
     fn call_fn(&self) -> NativeFn {
         let manager = Arc::clone(&self.manager);
+        let mock_tools = self.mock_tools.clone();
         Arc::new(move |args| {
             let manager = Arc::clone(&manager);
+            let mock_tools = mock_tools.clone();
             Box::pin(async move {
                 let tool_name = args
                     .first()
@@ -187,10 +240,22 @@ impl McpBinding {
 
                 let arguments = args
                     .get(1)
-                    .map(|v| drift_value_to_json(v))
-                    .unwrap_or(serde_json::Value::Null);
+                    .cloned()
+                    .unwrap_or(DriftValue::Null);
 
-                match manager.execute_tool(&tool_name, arguments).await {
+                if let Some(mock) = &mock_tools {
+                    if let Some((_, actual_name)) = tool_name.split_once("::") {
+                        if let Some(handler) = mock.get(actual_name) {
+                            return handler(vec![arguments]).await;
+                        }
+                    }
+                    if let Some(handler) = mock.get(&tool_name) {
+                        return handler(vec![arguments]).await;
+                    }
+                }
+
+                let arguments_json = drift_value_to_json(&arguments);
+                match manager.execute_tool(&tool_name, arguments_json).await {
                     Ok(result) => json_to_drift_value(&result),
                     Err(e) => make_error(&e.to_string()),
                 }
@@ -252,6 +317,16 @@ impl BindingProvider for McpBinding {
             "listServers".to_string(),
             DriftValue::NativeFunction(self.list_servers_fn()),
         );
+
+        if let Some(mock_tools) = &self.mock_tools {
+            for (name, handler) in mock_tools.as_ref() {
+                mcp_obj.insert(
+                    name.clone(),
+                    DriftValue::NativeFunction(handler.clone()),
+                );
+            }
+        }
+
         env.define_const("mcp".to_string(), DriftValue::Object(mcp_obj));
     }
 }

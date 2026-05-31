@@ -593,7 +593,7 @@ digraph execution_order {
 
 ## Progress Log
 
-> Last updated: 2026-05-31. Branch: `feature/workflow-engine-phase1`. Tests: 874 pass.
+> Last updated: 2026-05-31. Branch: `feature/workflow-engine-phase1`. Tests: 899 pass.
 
 ### Completed
 
@@ -667,12 +667,26 @@ digraph execution_order {
 **Next:**
 - Consider exporting `InterpretResult` from drift-script crate
 
+### 2026-05-31 — Task 58: AI Bindings E2E Integration Tests
+
+**Completed:**
+- Created `crates/drift/tests/ai_bindings_integration.rs` (1182 lines, 25 tests)
+- Cat 1: LLM integration — mock response, object fields, multi-turn, messages array, streaming, stream deltas, mock exhaustion, tool_calls response (8 tests)
+- Cat 2: MCP integration — direct tool call via `mcp.tool_name()`, call via `mcp.call()`, multiple mock tools, tool listing, invocation tracking (5 tests)
+- Cat 3: Workflow integration — define/run simple, multi-step, input data, list, get definition, nonexistent error (6 tests)
+- Cat 4: Middleware integration — pre_request message modification + MockProvider verification, post_response modification, both hooks chain with shared state, stream triggers hooks, hook ordering, no extensions (6 tests)
+- Enhanced `McpBinding`: added `mock_tools` field, `with_mock_tools()` constructor, `manager()` public getter, mock tool injection as `mcp.tool_name()`
+- Added `with_mcp_binding()` to `DriftScriptAiBuilder` for pre-configured MCP bindings
+- File: `crates/drift/tests/ai_bindings_integration.rs`
+- Files modified: `crates/drift-script-ai/src/mcp.rs` (+87/-6), `crates/drift-script-ai/src/lib.rs` (+6)
+- Tests: 25 added, 899 total pass, 0 warnings
+
 ### Issues
 
-- **Project substantially complete**: All 14 workstreams + 3 enhancement tasks done. 874 tests pass.
-- **Minor API gap**: `InterpretResult` not publicly exported from drift-script.
+- **Project substantially complete**: All 14 workstreams + 4 enhancement tasks done. 899 tests pass.
+- **Minor API gap**: `InterpretResult` now publicly exported from drift-script (fixed in Task 57 follow-up).
 
 ### Next
 
-1. Export `InterpretResult` from drift-script (one-line fix)
-2. Consider Phase 5 (bytecode compiler + register VM) if compute-bound workloads emerge
+1. Consider Phase 5 (bytecode compiler + register VM) if compute-bound workloads emerge
+2. MCP management hardening (config fields, global/CLI, client enhancements) — plan exists in `.aia-pm/`
