@@ -147,10 +147,9 @@ impl Backend {
 
     fn find_import_source(stmts: &[Stmt], _target_line: u32, source: &str) -> Option<String> {
         for stmt in stmts {
-            if let Stmt::ImportDecl { source: src, .. } = stmt {
-                if source.contains(src) {
+            if let Stmt::ImportDecl { source: src, .. } = stmt
+                && source.contains(src) {
                     return Some(src.clone());
-                }
             }
         }
         None
@@ -235,10 +234,9 @@ impl LanguageServer for Backend {
         let uri = params.text_document_position_params.text_document.uri;
         let position = params.text_document_position_params.position;
 
-        if let Some(text) = self.documents.read().unwrap().get(&uri) {
-            if let Some(ident) = self.get_identifier_at_position(text, position) {
+        if let Some(text) = self.documents.read().unwrap().get(&uri)
+            && let Some(ident) = self.get_identifier_at_position(text, position) {
                 return Ok(Self::get_hover_for_identifier(&ident));
-            }
         }
 
         Ok(None)
@@ -251,22 +249,18 @@ impl LanguageServer for Backend {
         let uri = params.text_document_position_params.text_document.uri;
         let position = params.text_document_position_params.position;
 
-        if let Some(text) = self.documents.read().unwrap().get(&uri) {
-            if let Ok(stmts) = self.parser.parse(text) {
-                if let Some(source) = Self::find_import_source(&stmts, position.line, text) {
-                    if let Some(base_path) = uri.to_file_path().ok().and_then(|p| p.parent().map(|p| p.to_path_buf())) {
-                        let target_path = base_path.join(&source);
-                        if target_path.exists() {
-                            if let Ok(target_uri) = Url::from_file_path(target_path) {
-                                return Ok(Some(GotoDefinitionResponse::Scalar(Location {
-                                    uri: target_uri,
-                                    range: Range::default(),
-                                })));
-                            }
-                        }
-                    }
+        if let Some(text) = self.documents.read().unwrap().get(&uri)
+            && let Ok(stmts) = self.parser.parse(text)
+            && let Some(source) = Self::find_import_source(&stmts, position.line, text)
+            && let Some(base_path) = uri.to_file_path().ok().and_then(|p| p.parent().map(|p| p.to_path_buf())) {
+                let target_path = base_path.join(&source);
+                if target_path.exists()
+                    && let Ok(target_uri) = Url::from_file_path(target_path) {
+                        return Ok(Some(GotoDefinitionResponse::Scalar(Location {
+                            uri: target_uri,
+                            range: Range::default(),
+                        })));
                 }
-            }
         }
 
         Ok(None)
@@ -278,11 +272,10 @@ impl LanguageServer for Backend {
     ) -> Result<Option<DocumentSymbolResponse>> {
         let uri = params.text_document.uri;
 
-        if let Some(text) = self.documents.read().unwrap().get(&uri) {
-            if let Ok(stmts) = self.parser.parse(text) {
+        if let Some(text) = self.documents.read().unwrap().get(&uri)
+            && let Ok(stmts) = self.parser.parse(text) {
                 let symbols = Self::collect_document_symbols(&stmts);
                 return Ok(Some(DocumentSymbolResponse::Nested(symbols)));
-            }
         }
 
         Ok(Some(DocumentSymbolResponse::Nested(Vec::new())))

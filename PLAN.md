@@ -593,7 +593,7 @@ digraph execution_order {
 
 ## Progress Log
 
-> Last updated: 2026-05-31. Branch: `feature/workflow-engine-phase1`. Tests: 899 pass.
+> Last updated: 2026-05-31. Branch: `feature/workflow-engine-phase1`. Tests: 899 pass. Clippy: 0 warnings.
 
 ### Completed
 
@@ -681,12 +681,23 @@ digraph execution_order {
 - Files modified: `crates/drift-script-ai/src/mcp.rs` (+87/-6), `crates/drift-script-ai/src/lib.rs` (+6)
 - Tests: 25 added, 899 total pass, 0 warnings
 
+### 2026-05-31 — Task 59: Fix All Clippy Warnings
+
+**Completed:**
+- Fixed all 36 clippy warnings across 10 files (64 insertions, 86 deletions: net -22 lines)
+- Cat 1: collapsible if (20x) — simplified nested `if let` blocks using `&&` chains in permissions.rs, server.rs, mcp.rs, workflow.rs, fs.rs, interpreter.rs, parser.rs, acp_server.rs, run.rs
+- Cat 2: redundant closure (13x) — replaced `\|v\| extract_string(v)` with direct function references in mcp.rs, workflow.rs
+- Cat 3: manual strip suffix (2x) — replaced `pattern[..pattern.len()-1]` with `pattern.strip_suffix('*')` in permissions.rs
+- Cat 4: iterating on map values (1x) — switched `.into_iter().map(|(_, config)|...)` to `.into_values().map(|config|...)` in mcp_config.rs
+- Cat 5: unneeded return (1x) — removed `return` keyword before `Err(...)` in parser.rs
+- Verified: `cargo clippy --workspace` → 0 errors, 0 warnings; `cargo test --workspace` → 899 pass
+- Files: 10 modified (permissions.rs, server.rs, mcp.rs, workflow.rs, fs.rs, interpreter.rs, parser.rs, mcp_config.rs, acp_server.rs, run.rs)
+
 ### Issues
 
-- **Project substantially complete**: All 14 workstreams + 4 enhancement tasks done. 899 tests pass.
-- **Minor API gap**: `InterpretResult` now publicly exported from drift-script (fixed in Task 57 follow-up).
+- **Project substantially complete**: All 14 workstreams + 5 enhancement tasks done. 899 tests pass, 0 clippy warnings.
+- **Code quality**: Clean production code across entire workspace.
 
 ### Next
 
 1. Consider Phase 5 (bytecode compiler + register VM) if compute-bound workloads emerge
-2. MCP management hardening (config fields, global/CLI, client enhancements) — plan exists in `.aia-pm/`

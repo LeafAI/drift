@@ -403,10 +403,9 @@ fn lower_export_default_declaration(decl: &ExportDefaultDeclaration) -> Result<S
     match &decl.declaration {
         ExportDefaultDeclarationKind::FunctionDeclaration(func) => {
             let mut func_stmt = lower_function_declaration(func)?;
-            if let Stmt::FunctionDecl { ref mut name, .. } = func_stmt {
-                if name.is_empty() {
+            if let Stmt::FunctionDecl { ref mut name, .. } = func_stmt
+                && name.is_empty() {
                     *name = "default".to_string();
-                }
             }
             Ok(Stmt::ExportDecl {
                 decl: Box::new(func_stmt),
@@ -586,9 +585,9 @@ fn lower_member_expression(expr: &MemberExpression) -> Result<Expr, LowerError> 
     let object = lower_expression(expr.object())?;
 
     if expr.is_computed() {
-        return Err(LowerError::UnsupportedSyntax(
+        Err(LowerError::UnsupportedSyntax(
             "computed member access not supported".to_string(),
-        ));
+        ))
     } else {
         let property = match expr.static_property_name() {
             Some(name) => name.to_string(),

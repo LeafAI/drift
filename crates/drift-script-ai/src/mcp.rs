@@ -74,7 +74,7 @@ impl McpBinding {
             Box::pin(async move {
                 let name = args
                     .first()
-                    .and_then(|v| extract_string(v))
+                    .and_then(extract_string)
                     .unwrap_or_default();
 
                 if name.is_empty() {
@@ -84,11 +84,11 @@ impl McpBinding {
                 let result = if args.len() >= 3 {
                     let command = args
                         .get(1)
-                        .and_then(|v| extract_string(v))
+                        .and_then(extract_string)
                         .unwrap_or_default();
                     let args_list = args
                         .get(2)
-                        .and_then(|v| extract_string_array(v))
+                        .and_then(extract_string_array)
                         .unwrap_or_default();
                     manager
                         .add_server_stdio(name.clone(), command, args_list)
@@ -96,9 +96,9 @@ impl McpBinding {
                 } else if args.len() >= 2 {
                     let url = args
                         .get(1)
-                        .and_then(|v| extract_string(v))
+                        .and_then(extract_string)
                         .unwrap_or_default();
-                    let auth_header = args.get(2).and_then(|v| extract_string(v));
+                    let auth_header = args.get(2).and_then(extract_string);
                     manager
                         .add_server_http(name.clone(), url, auth_header)
                         .await
@@ -130,7 +130,7 @@ impl McpBinding {
             Box::pin(async move {
                 let name = args
                     .first()
-                    .and_then(|v| extract_string(v))
+                    .and_then(extract_string)
                     .unwrap_or_default();
 
                 if name.is_empty() {
@@ -231,7 +231,7 @@ impl McpBinding {
             Box::pin(async move {
                 let tool_name = args
                     .first()
-                    .and_then(|v| extract_string(v))
+                    .and_then(extract_string)
                     .unwrap_or_default();
 
                 if tool_name.is_empty() {
@@ -244,10 +244,9 @@ impl McpBinding {
                     .unwrap_or(DriftValue::Null);
 
                 if let Some(mock) = &mock_tools {
-                    if let Some((_, actual_name)) = tool_name.split_once("::") {
-                        if let Some(handler) = mock.get(actual_name) {
+                    if let Some((_, actual_name)) = tool_name.split_once("::")
+                        && let Some(handler) = mock.get(actual_name) {
                             return handler(vec![arguments]).await;
-                        }
                     }
                     if let Some(handler) = mock.get(&tool_name) {
                         return handler(vec![arguments]).await;

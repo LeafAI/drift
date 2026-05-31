@@ -64,13 +64,12 @@ fn native_fs_write() -> NativeFn {
             };
 
             let p = Path::new(&path);
-            if let Some(parent) = p.parent() {
-                if let Err(e) = std::fs::create_dir_all(parent) {
+            if let Some(parent) = p.parent()
+                && let Err(e) = std::fs::create_dir_all(parent) {
                     return error_object(&format!(
                         "fs.write: failed to create parent directories for '{}': {}",
                         path, e
                     ));
-                }
             }
 
             match std::fs::write(&path, &content) {
@@ -102,13 +101,12 @@ fn native_fs_append() -> NativeFn {
             };
 
             let p = Path::new(&path);
-            if let Some(parent) = p.parent() {
-                if let Err(e) = std::fs::create_dir_all(parent) {
+            if let Some(parent) = p.parent()
+                && let Err(e) = std::fs::create_dir_all(parent) {
                     return error_object(&format!(
                         "fs.append: failed to create parent directories for '{}': {}",
                         path, e
                     ));
-                }
             }
 
             match std::fs::OpenOptions::new().create(true).append(true).open(&path) {
@@ -152,13 +150,12 @@ fn native_fs_copy() -> NativeFn {
             };
 
             let dst_path = Path::new(&dst);
-            if let Some(parent) = dst_path.parent() {
-                if let Err(e) = std::fs::create_dir_all(parent) {
+            if let Some(parent) = dst_path.parent()
+                && let Err(e) = std::fs::create_dir_all(parent) {
                     return error_object(&format!(
                         "fs.copy: failed to create parent directories for '{}': {}",
                         dst, e
                     ));
-                }
             }
 
             match std::fs::copy(&src, &dst) {
@@ -191,13 +188,12 @@ fn native_fs_move() -> NativeFn {
             };
 
             let dst_path = Path::new(&dst);
-            if let Some(parent) = dst_path.parent() {
-                if let Err(e) = std::fs::create_dir_all(parent) {
+            if let Some(parent) = dst_path.parent()
+                && let Err(e) = std::fs::create_dir_all(parent) {
                     return error_object(&format!(
                         "fs.move: failed to create parent directories for '{}': {}",
                         dst, e
                     ));
-                }
             }
 
             match std::fs::rename(&src, &dst) {

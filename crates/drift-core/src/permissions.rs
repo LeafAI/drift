@@ -76,12 +76,10 @@ fn pattern_matches(s: &str, pattern: &str) -> bool {
         }
     }
 
-    if pattern_parts.len() < s_parts.len() {
-        if let Some(last) = pattern_parts.last() {
-            if *last != "*" {
-                return false;
-            }
-        }
+    if pattern_parts.len() < s_parts.len()
+        && let Some(last) = pattern_parts.last()
+        && *last != "*" {
+            return false;
     }
 
     true
@@ -92,8 +90,7 @@ fn pattern_part_matches(s: &str, pattern: &str) -> bool {
         return true;
     }
 
-    if pattern.ends_with('*') {
-        let prefix = &pattern[..pattern.len() - 1];
+    if let Some(prefix) = pattern.strip_suffix('*') {
         return s.starts_with(prefix);
     }
 
