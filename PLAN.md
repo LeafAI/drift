@@ -593,7 +593,7 @@ digraph execution_order {
 
 ## Progress Log
 
-> Last updated: 2026-05-31. Branch: `feature/workflow-engine-phase1`. Tests: 794 pass.
+> Last updated: 2026-05-31. Branch: `feature/workflow-engine-phase1`. Tests: 811 pass.
 
 ### Completed
 
@@ -632,11 +632,28 @@ digraph execution_order {
 **Next:**
 - All 14 workstreams + middleware fix complete and committed
 
+### 2026-05-31 — Task 56: Workflow Engine Integration Tests
+
+**Completed:**
+- Created `crates/drift/tests/workflow_engine_integration.rs` (713 lines, 17 tests)
+- Test 1: workflow YAML loading, execution engine lifecycle, YAML roundtrip
+- Test 2: observer callbacks (start/end/error), panic isolation, multiple observers
+- Test 3: permission allow/deny, wildcard patterns, deny override, comment parsing
+- Integration: SessionManager + WorkflowEngine multi-session test
+- File: `crates/drift/tests/workflow_engine_integration.rs`, `crates/drift/Cargo.toml`
+- Tests: 17 added, 811 total pass, 0 new clippy warnings
+
+**Issues:**
+- None
+
+**Next:**
+- Project foundation complete — 811 tests, 0 TODOs, clean codebase
+
 ### Issues
 
-- **All work committed**: 3 commits on `feature/middleware-hooks-fix`, clean working tree.
+- **Project complete**: All 14 workstreams + middleware + integration tests done. 811 tests pass.
 
 ### Next
 
-1. Merge middleware-hooks-fix into workflow-engine-phase1
-2. Remove unused import warning in `sign.rs` (VerifyingKey)
+1. Consider Phase 5 (bytecode compiler + register VM) if compute-bound workloads emerge
+2. Consider real-world agent workflows for dogfooding
