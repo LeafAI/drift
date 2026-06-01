@@ -198,6 +198,19 @@ impl McpClientManager {
         Ok(())
     }
 
+    /// Gracefully shut down all connected servers.
+    pub async fn shutdown(&self) {
+        let servers = {
+            let mut locked = self.servers.lock().await;
+            std::mem::take(&mut *locked)
+        };
+        for (_name, service) in servers {
+            if let Ok(svc) = Arc::try_unwrap(service) {
+                let _ = svc.cancel().await;
+            }
+        }
+    }
+
     pub async fn list_tools(&self) -> Result<Vec<String>, McpError> {
         let mut all_tools = Vec::new();
 

@@ -4,6 +4,7 @@
 //! agent, communicating over stdio using the official Rust ACP SDK.
 
 pub mod acp_server;
+pub mod config;
 pub mod run;
 
 use acp_server::AcpServer;
@@ -156,19 +157,19 @@ enum McpCommands {
 
 #[derive(Parser, Debug)]
 struct ServeArgs {
-    /// Provider type (openai, anthropic, deepseek, llama)
-    #[arg(long, default_value = "openai")]
-    provider: String,
+    /// Provider type (openai, anthropic, deepseek, llama). Uses config default if omitted.
+    #[arg(long)]
+    provider: Option<String>,
 
-    /// Model name to use
-    #[arg(long, default_value = "gpt-4o")]
-    model: String,
+    /// Model name. Uses provider's configured model if omitted.
+    #[arg(long)]
+    model: Option<String>,
 
-    /// API key (or use environment variable)
+    /// API key. Uses provider config or env var if omitted.
     #[arg(long)]
     api_key: Option<String>,
 
-    /// Base URL for the API
+    /// Base URL for the API. Uses provider config if omitted.
     #[arg(long)]
     base_url: Option<String>,
 
@@ -191,15 +192,15 @@ struct LoopsArgs {
     #[arg(long)]
     loops_dir: Option<String>,
 
-    /// Provider type (openai, anthropic, deepseek, llama)
-    #[arg(long, default_value = "openai")]
-    provider: String,
+    /// Provider type (openai, anthropic, deepseek, llama). Uses config default if omitted.
+    #[arg(long)]
+    provider: Option<String>,
 
-    /// Model name to use
-    #[arg(long, default_value = "gpt-4o")]
-    model: String,
+    /// Model name. Uses provider's configured model if omitted.
+    #[arg(long)]
+    model: Option<String>,
 
-    /// API key (or use environment variable)
+    /// API key. Uses provider config or env var if omitted.
     #[arg(long)]
     api_key: Option<String>,
 }
@@ -231,8 +232,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
         None => {
             tracing::info!("Starting Drift AI Agent in serve mode...");
             run_serve(ServeArgs {
-                provider: "openai".to_string(),
-                model: "gpt-4o".to_string(),
+                provider: None,
+                model: None,
                 api_key: None,
                 base_url: None,
                 r#loop: "default".to_string(),
@@ -307,18 +308,29 @@ async fn auto_connect_mcp_servers(mcp_client_manager: &McpClientManager) {
 }
 
 async fn run_serve(args: ServeArgs) -> Result<(), Box<dyn Error>> {
+    let cfg = config::DriftConfig::load();
+    let provider_name = cfg.resolve_provider(args.provider.as_deref());
+    let provider_type = cfg
+        .providers
+        .get(&provider_name)
+        .map(|pc| pc.effective_type(&provider_name))
+        .unwrap_or_else(|| provider_name.clone());
+    let model = cfg.resolve_model(&provider_name, args.model.as_deref());
+    let api_key = cfg.resolve_api_key(&provider_name, args.api_key.as_deref());
+    let base_url = cfg.resolve_base_url(&provider_name, args.base_url.as_deref());
+
     tracing::info!("Starting Drift ACP server...");
-    tracing::info!("Provider: {}, Model: {}", args.provider, args.model);
+    tracing::info!("Provider: {}, Model: {}", provider_name, model);
     tracing::info!("Loop: {}", args.r#loop);
 
-    let mut config = DriftProviderConfig::new(args.provider, args.model);
+    let mut provider_config = DriftProviderConfig::new(provider_type, model);
 
-    if let Some(api_key) = args.api_key {
-        config = config.with_api_key(api_key);
+    if let Some(k) = api_key {
+        provider_config = provider_config.with_api_key(k);
     }
 
-    if let Some(base_url) = args.base_url {
-        config = config.with_base_url(base_url);
+    if let Some(url) = base_url {
+        provider_config = provider_config.with_base_url(url);
     }
 
     let workflow_definition = match WorkflowLoader::new().load(&args.r#loop) {
@@ -357,7 +369,7 @@ async fn run_serve(args: ServeArgs) -> Result<(), Box<dyn Error>> {
     let mcp_client_manager = McpClientManager::new();
     auto_connect_mcp_servers(&mcp_client_manager).await;
     let server = AcpServer::new(
-        config,
+        provider_config,
         tool_registry,
         mcp_client_manager,
         session_manager,
@@ -421,10 +433,20 @@ async fn run_loops(args: LoopsArgs) -> Result<(), Box<dyn Error>> {
             std::process::exit(1);
         }
 
-        let mut config = DriftProviderConfig::new(args.provider, args.model);
+        let cfg = config::DriftConfig::load();
+        let provider_name = cfg.resolve_provider(args.provider.as_deref());
+        let provider_type = cfg
+            .providers
+            .get(&provider_name)
+            .map(|pc| pc.effective_type(&provider_name))
+            .unwrap_or_else(|| provider_name.clone());
+        let model = cfg.resolve_model(&provider_name, args.model.as_deref());
+        let api_key = cfg.resolve_api_key(&provider_name, args.api_key.as_deref());
 
-        if let Some(api_key) = args.api_key {
-            config = config.with_api_key(api_key);
+        let mut provider_config = DriftProviderConfig::new(provider_type, model);
+
+        if let Some(k) = api_key {
+            provider_config = provider_config.with_api_key(k);
         }
 
         let tool_registry = build_tool_registry();
@@ -437,7 +459,7 @@ async fn run_loops(args: LoopsArgs) -> Result<(), Box<dyn Error>> {
         let mcp_client_manager = McpClientManager::new();
         auto_connect_mcp_servers(&mcp_client_manager).await;
         let server = AcpServer::new(
-            config,
+            provider_config,
             tool_registry,
             mcp_client_manager,
             session_manager,
@@ -707,10 +729,33 @@ async fn run_mcp(args: McpArgs) -> Result<(), Box<dyn Error>> {
             }
 
             let manager = McpClientManager::new();
-            manager
-                .add_server(name.clone(), s.command.clone(), s.args.clone())
-                .await
-                .map_err(|e| format!("Failed to connect to MCP server '{}': {}", name, e))?;
+            match s.transport {
+                drift_tools::McpTransport::Http => {
+                    let url = s
+                        .url
+                        .as_deref()
+                        .ok_or_else(|| {
+                            format!(
+                                "Error: Server '{}' has HTTP transport but no URL configured",
+                                name
+                            )
+                        })?;
+                    manager
+                        .add_server_http(name.clone(), url.to_string(), s.auth_header.clone())
+                        .await
+                        .map_err(|e| {
+                            format!("Failed to connect to MCP server '{}': {}", name, e)
+                        })?;
+                }
+                drift_tools::McpTransport::Stdio => {
+                    manager
+                        .add_server(name.clone(), s.command.clone(), s.args.clone())
+                        .await
+                        .map_err(|e| {
+                            format!("Failed to connect to MCP server '{}': {}", name, e)
+                        })?;
+                }
+            }
 
             match manager.list_server_tools(&name).await {
                 Ok(tools) => {
@@ -732,7 +777,7 @@ async fn run_mcp(args: McpArgs) -> Result<(), Box<dyn Error>> {
                 }
             }
 
-            let _ = manager.remove_server(&name).await;
+            manager.shutdown().await;
         }
     }
     Ok(())
@@ -871,8 +916,8 @@ mod tests {
 
         match cli.command {
             Some(super::Commands::Serve(args)) => {
-                assert_eq!(args.provider, "openai");
-                assert_eq!(args.model, "gpt-4o");
+                assert_eq!(args.provider, None);
+                assert_eq!(args.model, None);
                 assert_eq!(args.api_key, None);
                 assert_eq!(args.r#loop, "default");
             }
@@ -897,8 +942,8 @@ mod tests {
 
         match cli.command {
             Some(super::Commands::Serve(args)) => {
-                assert_eq!(args.provider, "anthropic");
-                assert_eq!(args.model, "claude-sonnet-4-6");
+                assert_eq!(args.provider.as_deref(), Some("anthropic"));
+                assert_eq!(args.model.as_deref(), Some("claude-sonnet-4-6"));
                 assert_eq!(args.api_key, Some("sk-test".to_string()));
                 assert_eq!(args.r#loop, "coding");
             }
@@ -952,7 +997,7 @@ mod tests {
         match cli.command {
             Some(super::Commands::Loops(args)) => {
                 assert_eq!(args.run, Some("example".to_string()));
-                assert_eq!(args.provider, "openai");
+                assert_eq!(args.provider.as_deref(), Some("openai"));
             }
             _ => panic!("Expected Loops command"),
         }
@@ -1631,8 +1676,8 @@ mod tests {
 
         match cli.command {
             Some(super::Commands::Run(args)) => {
-                assert_eq!(args.provider, "anthropic");
-                assert_eq!(args.model, "claude-sonnet-4-6");
+                assert_eq!(args.provider.as_deref(), Some("anthropic"));
+                assert_eq!(args.model.as_deref(), Some("claude-sonnet-4-6"));
             }
             _ => panic!("Expected Run command"),
         }
@@ -1644,8 +1689,8 @@ mod tests {
 
         match cli.command {
             Some(super::Commands::Run(args)) => {
-                assert_eq!(args.provider, "openai");
-                assert_eq!(args.model, "gpt-4o");
+                assert_eq!(args.provider, None);
+                assert_eq!(args.model, None);
             }
             _ => panic!("Expected Run command"),
         }
@@ -1759,7 +1804,7 @@ mod tests {
             Some(super::Commands::Run(args)) => {
                 assert!(args.allow_untrusted);
                 assert!(args.check);
-                assert_eq!(args.provider, "anthropic");
+                assert_eq!(args.provider.as_deref(), Some("anthropic"));
             }
             _ => panic!("Expected Run command"),
         }

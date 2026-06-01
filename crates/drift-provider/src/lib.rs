@@ -15,9 +15,12 @@ use aisdk::providers::deepseek::Deepseek;
 use aisdk::providers::llama::Llama;
 use aisdk::providers::openai::OpenAI;
 use aisdk::providers::openai_compatible::OpenAICompatible;
+use anthropic_compat::AnthropicCompatClient;
 use futures::Stream;
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
+
+mod anthropic_compat;
 use std::collections::HashMap;
 use std::fmt;
 use std::pin::Pin;
@@ -368,6 +371,7 @@ enum ProviderEnum {
     Deepseek(Deepseek<DynamicModel>),
     Llama(Llama<DynamicModel>),
     OpenAICompatible(OpenAICompatible<DynamicModel>),
+    AnthropicCompatible(AnthropicCompatClient),
 }
 
 impl ProviderEnum {
@@ -379,6 +383,7 @@ impl ProviderEnum {
             ProviderEnum::Deepseek(p) => p.name(),
             ProviderEnum::Llama(p) => p.name(),
             ProviderEnum::OpenAICompatible(p) => p.name(),
+            ProviderEnum::AnthropicCompatible(c) => c.name(),
         }
     }
 }
@@ -425,8 +430,11 @@ impl DriftProvider {
             "anthropic" => Self::create_anthropic_provider(&config)?,
             "deepseek" => Self::create_deepseek_provider(&config)?,
             "llama" | "ollama" => Self::create_llama_provider(&config)?,
-            "openaicompatible" | "openai-compatible" => {
+            "openai-compatible" => {
                 Self::create_openaicompatible_provider(&config)?
+            }
+            "anthropic-compatible" => {
+                Self::create_anthropic_compatible_provider(&config)?
             }
             _ => {
                 return Err(DriftProviderError::UnsupportedProviderType(
@@ -521,6 +529,28 @@ impl DriftProvider {
         Ok(ProviderEnum::OpenAICompatible(inner))
     }
 
+    /// Creates an AnthropicCompatible provider.
+    fn create_anthropic_compatible_provider(
+        config: &DriftProviderConfig,
+    ) -> DriftProviderResult<ProviderEnum> {
+        let api_key = config
+            .api_key
+            .clone()
+            .ok_or_else(|| {
+                DriftProviderError::MissingConfigField(
+                    "api_key for AnthropicCompatible provider".into(),
+                )
+            })?;
+        let base_url = config.base_url.clone().ok_or_else(|| {
+            DriftProviderError::MissingConfigField(
+                "base_url for AnthropicCompatible provider".into(),
+            )
+        })?;
+
+        let client = AnthropicCompatClient::new(base_url, api_key, config.model.clone());
+        Ok(ProviderEnum::AnthropicCompatible(client))
+    }
+
     /// Returns the name of the provider/model.
     pub fn name(&self) -> String {
         self.provider.name()
@@ -565,6 +595,11 @@ impl DriftProvider {
                 let builder = Self::build_request_builder(p.clone(), messages, &self.config);
                 let mut req = builder.build();
                 req.generate_text().await?
+            }
+            ProviderEnum::AnthropicCompatible(client) => {
+                return client
+                    .generate_text(&messages, None, self.config.max_tokens, self.config.temperature)
+                    .await;
             }
         };
 
@@ -661,6 +696,12 @@ impl DriftProvider {
                 let mut req = builder.build();
                 req.generate_text().await?
             }
+            ProviderEnum::AnthropicCompatible(client) => {
+                return client
+                    .generate_text(&messages, tools.as_ref(), self.config.max_tokens, self.config.temperature)
+                    .await
+                    .map(|r| r.text);
+            }
         };
 
         Ok(response.text().unwrap_or_default())
@@ -752,6 +793,11 @@ impl DriftProvider {
                 let mut req = builder.build();
                 req.generate_text().await?
             }
+            ProviderEnum::AnthropicCompatible(client) => {
+                return client
+                    .generate_text(&messages, tools.as_ref(), self.config.max_tokens, self.config.temperature)
+                    .await;
+            }
         };
 
         Self::extract_tool_calls_from_response(response)
@@ -842,6 +888,11 @@ impl DriftProvider {
                 let builder = Self::build_request_builder(p.clone(), messages, &self.config);
                 let mut req = builder.build();
                 req.stream_text().await?
+            }
+            ProviderEnum::AnthropicCompatible(_client) => {
+                return Err(DriftProviderError::InitializationError(
+                    "streaming not yet supported for AnthropicCompatible provider".to_string(),
+                ));
             }
         };
 
