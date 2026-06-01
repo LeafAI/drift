@@ -246,6 +246,14 @@ impl AcpServer {
                     .session_manager
                     .create_session_with_id(&raw_id, "ACP Session".to_string())
                     .await;
+                state
+                    .session_manager
+                    .add_message(
+                        &session_id,
+                        Message::System("You are a helpful AI assistant. Respond concisely and accurately.".into()),
+                    )
+                    .await
+                    .ok();
             }
         }
 
