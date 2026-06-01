@@ -198,12 +198,25 @@ fn lower_formal_params(params: &FormalParameters) -> Result<Vec<Param>, LowerErr
     let mut result = Vec::new();
 
     for param in &params.items {
-        let ident = param.pattern.get_binding_identifier().ok_or_else(|| {
-            LowerError::InvalidPattern("complex parameter patterns not supported".to_string())
-        })?;
-        let name = ident.name.to_string();
+        let (name, default) = match &param.pattern.kind {
+            BindingPatternKind::BindingIdentifier(ident) => (ident.name.to_string(), None),
+            BindingPatternKind::AssignmentPattern(assign) => {
+                let ident = assign.left.get_binding_identifier().ok_or_else(|| {
+                    LowerError::InvalidPattern(
+                        "complex default parameter patterns not supported".to_string(),
+                    )
+                })?;
+                let default_expr = lower_expression(&assign.right)?;
+                (ident.name.to_string(), Some(default_expr))
+            }
+            _ => {
+                return Err(LowerError::InvalidPattern(
+                    "complex parameter patterns not supported".to_string(),
+                ))
+            }
+        };
 
-        result.push(Param { name, default: None });
+        result.push(Param { name, default });
     }
 
     Ok(result)
