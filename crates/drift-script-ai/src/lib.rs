@@ -13,12 +13,14 @@ use drift_tools::McpClientManager;
 use tokio::sync::Mutex;
 
 pub mod acp;
+pub mod conversation;
 pub mod extensions;
 pub mod llm;
 pub mod mcp;
 pub mod workflow;
 
 pub use acp::AcpBinding;
+pub use conversation::{Conversation, ConversationMessage};
 pub use extensions::{ExtensionsBinding, MiddlewareHook};
 pub use llm::LlmBinding;
 pub use mcp::McpBinding;
@@ -182,11 +184,31 @@ impl DriftScriptAiBuilder {
     pub fn build(self) -> DriftScriptAi {
         let llm = match (self.llm, &self.extensions) {
             (Some(llm_binding), Some(extensions)) => {
-                if llm_binding.middleware_hooks().is_none() {
-                    let middleware_hooks = extensions.middleware_hooks();
-                    Some(LlmBinding::with_middleware(llm_binding.provider(), middleware_hooks))
+                let middleware_hooks = if llm_binding.middleware_hooks().is_none() {
+                    Some(extensions.middleware_hooks())
                 } else {
-                    Some(llm_binding)
+                    llm_binding.middleware_hooks()
+                };
+                let tool_registry = if llm_binding.tool_registry().is_none() {
+                    Some(extensions.tool_registry())
+                } else {
+                    llm_binding.tool_registry()
+                };
+                match (middleware_hooks, tool_registry) {
+                    (Some(hooks), Some(reg)) => {
+                        Some(LlmBinding::with_middleware_and_registry(
+                            llm_binding.provider(),
+                            hooks,
+                            reg,
+                        ))
+                    }
+                    (Some(hooks), None) => {
+                        Some(LlmBinding::with_middleware(llm_binding.provider(), hooks))
+                    }
+                    (None, Some(reg)) => {
+                        Some(LlmBinding::with_tool_registry(llm_binding.provider(), reg))
+                    }
+                    (None, None) => Some(llm_binding),
                 }
             }
             (llm, _) => llm,

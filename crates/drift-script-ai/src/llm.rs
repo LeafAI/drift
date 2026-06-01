@@ -11,6 +11,7 @@ use aisdk::core::messages::{Message, Messages};
 use drift_provider::{GenerateResponse, MockProvider, TextGenerator};
 use drift_script::{BindingProvider, Environment};
 use drift_script::value::{DriftValue, NativeFn};
+use drift_tools::ToolRegistry;
 use tokio::sync::Mutex;
 
 use crate::extensions::MiddlewareHook;
@@ -20,6 +21,7 @@ use crate::extensions::MiddlewareHook;
 pub struct LlmBinding {
     provider: Arc<Mutex<Box<dyn TextGenerator>>>,
     middleware_hooks: Option<Arc<Mutex<Vec<MiddlewareHook>>>>,
+    tool_registry: Option<Arc<Mutex<ToolRegistry>>>,
 }
 
 impl LlmBinding {
@@ -28,23 +30,22 @@ impl LlmBinding {
         Self {
             provider: Arc::new(Mutex::new(Box::new(provider))),
             middleware_hooks: None,
+            tool_registry: None,
         }
     }
 
-    /// Creates a new LlmBinding with a mock provider for testing.
     pub fn with_mock(responses: Vec<GenerateResponse>) -> Self {
         Self::new(MockProvider::new(responses))
     }
 
-    /// Creates a new LlmBinding with a shared text generator.
     pub fn with_shared(provider: Arc<Mutex<Box<dyn TextGenerator>>>) -> Self {
         Self {
             provider,
             middleware_hooks: None,
+            tool_registry: None,
         }
     }
 
-    /// Creates a new LlmBinding with shared middleware hooks.
     pub fn with_middleware(
         provider: Arc<Mutex<Box<dyn TextGenerator>>>,
         middleware_hooks: Arc<Mutex<Vec<MiddlewareHook>>>,
@@ -52,6 +53,30 @@ impl LlmBinding {
         Self {
             provider,
             middleware_hooks: Some(middleware_hooks),
+            tool_registry: None,
+        }
+    }
+
+    pub fn with_tool_registry(
+        provider: Arc<Mutex<Box<dyn TextGenerator>>>,
+        tool_registry: Arc<Mutex<ToolRegistry>>,
+    ) -> Self {
+        Self {
+            provider,
+            middleware_hooks: None,
+            tool_registry: Some(tool_registry),
+        }
+    }
+
+    pub fn with_middleware_and_registry(
+        provider: Arc<Mutex<Box<dyn TextGenerator>>>,
+        middleware_hooks: Arc<Mutex<Vec<MiddlewareHook>>>,
+        tool_registry: Arc<Mutex<ToolRegistry>>,
+    ) -> Self {
+        Self {
+            provider,
+            middleware_hooks: Some(middleware_hooks),
+            tool_registry: Some(tool_registry),
         }
     }
 
@@ -60,9 +85,12 @@ impl LlmBinding {
         Arc::clone(&self.provider)
     }
 
-    /// Returns a reference to the middleware hooks, if any.
     pub fn middleware_hooks(&self) -> Option<Arc<Mutex<Vec<MiddlewareHook>>>> {
         self.middleware_hooks.clone()
+    }
+
+    pub fn tool_registry(&self) -> Option<Arc<Mutex<ToolRegistry>>> {
+        self.tool_registry.clone()
     }
 
     /// Runs pre-request middleware hooks, allowing them to modify messages.
@@ -537,11 +565,18 @@ impl BindingProvider for LlmBinding {
             "countTokens".to_string(),
             DriftValue::NativeFunction(self.count_tokens_fn()),
         );
+        llm_obj.insert(
+            "conversation".to_string(),
+            DriftValue::NativeFunction(crate::conversation::conversation_fn(
+                Arc::clone(&self.provider),
+                self.tool_registry.clone(),
+            )),
+        );
         env.define_const("llm".to_string(), DriftValue::Object(llm_obj));
     }
 }
 
-fn build_messages(arr: &[DriftValue]) -> Messages {
+pub fn build_messages(arr: &[DriftValue]) -> Messages {
     let mut messages = Vec::new();
     for v in arr {
         if let DriftValue::Object(obj) = v {
@@ -576,7 +611,7 @@ fn build_messages(arr: &[DriftValue]) -> Messages {
     messages
 }
 
-fn tool_calls_to_drift(calls: &[drift_provider::ToolCall]) -> DriftValue {
+pub fn tool_calls_to_drift(calls: &[drift_provider::ToolCall]) -> DriftValue {
     let result: Vec<DriftValue> = calls
         .iter()
         .map(|call| {
