@@ -34,13 +34,13 @@ pub struct RunArgs {
     #[arg(long)]
     pub inspect: bool,
 
-    /// Provider type (openai, anthropic, deepseek, llama)
-    #[arg(long, default_value = "openai")]
-    pub provider: String,
+    /// Provider type (openai, anthropic, deepseek, llama). Uses config default if omitted.
+    #[arg(long)]
+    pub provider: Option<String>,
 
-    /// Model name to use
-    #[arg(long, default_value = "gpt-4o")]
-    pub model: String,
+    /// Model name. Uses provider's configured model if omitted.
+    #[arg(long)]
+    pub model: Option<String>,
 
     /// Environment variables to pass to the script (KEY=VALUE format)
     #[arg(long = "env", num_args = 0..)]
@@ -175,7 +175,22 @@ pub async fn run_script(args: RunArgs) -> Result<(), Box<dyn std::error::Error>>
     let env = Arc::new(Environment::new());
 
     // B2: AI primitive bindings (acp, mcp, llm, workflow)
-    let provider = DriftProvider::new(DriftProviderConfig::new(&args.provider, &args.model))?;
+    let cfg = crate::config::DriftConfig::load();
+    let provider_name = cfg.resolve_provider(args.provider.as_deref());
+    let provider_config = cfg.providers.get(&provider_name);
+    let provider_type = provider_config
+        .map(|pc| pc.effective_type(&provider_name))
+        .unwrap_or_else(|| provider_name.clone());
+    let model = cfg.resolve_model(&provider_name, args.model.as_deref());
+
+    let mut provider_builder = DriftProviderConfig::new(provider_type, model);
+    if let Some(api_key) = cfg.resolve_api_key(&provider_name, None) {
+        provider_builder = provider_builder.with_api_key(api_key);
+    }
+    if let Some(base_url) = cfg.resolve_base_url(&provider_name, None) {
+        provider_builder = provider_builder.with_base_url(base_url);
+    }
+    let provider = DriftProvider::new(provider_builder)?;
     let ai = DriftScriptAi::with_defaults(provider);
     ai.inject_all(&env);
 
@@ -277,8 +292,8 @@ export const config = {
             list: false,
             watch: false,
             inspect: false,
-            provider: "openai".to_string(),
-            model: "gpt-4o".to_string(),
+            provider: Some("openai".to_string()),
+            model: Some("gpt-4o".to_string()),
             env_vars: vec![],
             allow_untrusted: true,
         };
@@ -301,8 +316,8 @@ export const config = {
             list: false,
             watch: false,
             inspect: false,
-            provider: "openai".to_string(),
-            model: "gpt-4o".to_string(),
+            provider: Some("openai".to_string()),
+            model: Some("gpt-4o".to_string()),
             env_vars: vec![],
             allow_untrusted: false,
         };
@@ -318,13 +333,13 @@ export const config = {
             list: false,
             watch: false,
             inspect: false,
-            provider: "openai".to_string(),
-            model: "gpt-4o".to_string(),
+            provider: Some("openai".to_string()),
+            model: Some("gpt-4o".to_string()),
             env_vars: vec![],
             allow_untrusted: false,
         };
-        assert_eq!(args.provider, "openai");
-        assert_eq!(args.model, "gpt-4o");
+        assert_eq!(args.provider.as_deref(), Some("openai"));
+        assert_eq!(args.model.as_deref(), Some("gpt-4o"));
         assert!(!args.check);
         assert!(!args.list);
         assert!(!args.watch);
@@ -428,8 +443,8 @@ function main(ctx) {
             list: false,
             watch: false,
             inspect: false,
-            provider: "openai".to_string(),
-            model: "gpt-4o".to_string(),
+            provider: Some("openai".to_string()),
+            model: Some("gpt-4o".to_string()),
             env_vars: vec![],
             allow_untrusted: false,
         };
@@ -444,8 +459,8 @@ function main(ctx) {
             list: false,
             watch: false,
             inspect: false,
-            provider: "openai".to_string(),
-            model: "gpt-4o".to_string(),
+            provider: Some("openai".to_string()),
+            model: Some("gpt-4o".to_string()),
             env_vars: vec![],
             allow_untrusted: true,
         };
