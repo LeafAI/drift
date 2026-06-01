@@ -6,7 +6,10 @@
 use crate::{DriftProviderError, DriftProviderResult, GenerateResponse, ToolCall};
 use aisdk::core::messages::Messages;
 use aisdk::core::tools::ToolList;
+use futures::Stream;
+use futures::StreamExt;
 use serde::{Deserialize, Serialize};
+use std::pin::Pin;
 
 /// Relaxed Anthropic-compatible client.
 #[derive(Debug, Clone)]
@@ -67,6 +70,70 @@ impl AnthropicCompatClient {
         })?;
 
         Ok(self.response_to_generate_response(&response))
+    }
+
+    pub async fn stream_text(
+        &self,
+        messages: &Messages,
+        tools: Option<&ToolList>,
+        max_tokens: Option<u32>,
+        temperature: Option<f32>,
+    ) -> DriftProviderResult<Pin<Box<dyn Stream<Item = Result<String, DriftProviderError>> + Send>>>
+    {
+        let request = self.build_request(messages, tools, true, max_tokens, temperature);
+        let url = format!("{}/messages", self.base_url.trim_end_matches('/'));
+
+        let client = reqwest::Client::new();
+        let resp = client
+            .post(&url)
+            .header("x-api-key", &self.api_key)
+            .header("anthropic-version", "2023-06-01")
+            .header("content-type", "application/json")
+            .json(&request)
+            .send()
+            .await
+            .map_err(|e| DriftProviderError::InitializationError(format!("HTTP error: {e}")))?;
+
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.map_err(|e| {
+                DriftProviderError::InitializationError(format!("Failed to read response: {e}"))
+            })?;
+            return Err(DriftProviderError::InitializationError(format!(
+                "API error: {status} - {body}"
+            )));
+        }
+
+        let byte_stream = resp.bytes_stream();
+        let mapped_stream = byte_stream
+            .map(|bytes_result| {
+                bytes_result.map_err(|e| {
+                    DriftProviderError::InitializationError(format!("Stream error: {e}"))
+                })
+            })
+            .scan(SseParserState::default(), |state, bytes| {
+                let bytes = match bytes {
+                    Ok(b) => b,
+                    Err(e) => return futures::future::ready(Some(Err(e))),
+                };
+
+                state.buffer.extend_from_slice(&bytes);
+
+                let mut results = Vec::new();
+                while let Some((event, data)) = parse_next_sse_event(&mut state.buffer) {
+                    if let Some(text) = handle_sse_event(&event, &data) {
+                        results.push(Ok(text));
+                    }
+                }
+
+                if results.is_empty() {
+                    futures::future::ready(None)
+                } else {
+                    futures::future::ready(Some(results.remove(0)))
+                }
+            });
+
+        Ok(Box::pin(mapped_stream))
     }
 
     fn build_request(
@@ -185,6 +252,80 @@ impl AnthropicCompatClient {
 }
 
 // ---------------------------------------------------------------------------
+// SSE Streaming Support
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct SseParserState {
+    buffer: Vec<u8>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SseContentBlockDelta {
+    #[serde(default)]
+    delta: SseTextDelta,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct SseTextDelta {
+    #[serde(default)]
+    text: String,
+}
+
+fn parse_next_sse_event(buffer: &mut Vec<u8>) -> Option<(String, String)> {
+    let mut event_name = String::new();
+    let mut data = String::new();
+    let mut event_found = false;
+    let mut data_found = false;
+    let mut i = 0;
+
+    while i < buffer.len().saturating_sub(1) {
+        if buffer[i] == b'\n' && buffer[i + 1] == b'\n' {
+            let event_end = i + 2;
+            let event_bytes = &buffer[..event_end];
+            let event_str = String::from_utf8_lossy(event_bytes);
+
+            for line in event_str.split('\n') {
+                if let Some(rest) = line.strip_prefix("event: ") {
+                    event_name = rest.trim().to_string();
+                    event_found = true;
+                } else if let Some(rest) = line.strip_prefix("data: ") {
+                    data.push_str(rest.trim());
+                    data_found = true;
+                }
+            }
+
+            buffer.drain(..event_end);
+
+            if event_found && data_found {
+                return Some((event_name, data));
+            }
+
+            return None;
+        }
+        i += 1;
+    }
+
+    None
+}
+
+fn handle_sse_event(event: &str, data: &str) -> Option<String> {
+    match event {
+        "content_block_delta" => {
+            if let Ok(delta) = serde_json::from_str::<SseContentBlockDelta>(data)
+                && !delta.delta.text.is_empty()
+            {
+                return Some(delta.delta.text);
+            }
+            None
+        }
+        "message_start" | "content_block_start" | "content_block_stop"
+        | "message_delta" | "message_stop" | "ping" => None,
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Relaxed request types
 // ---------------------------------------------------------------------------
 
@@ -285,4 +426,126 @@ where
     D: serde::Deserializer<'de>,
 {
     Option::<T>::deserialize(d).map(|o| o.unwrap_or_default())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_next_sse_event_single_event() {
+        let sse_data = b"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"Hello\"}}\n\n";
+        let mut buffer = sse_data.to_vec();
+
+        let result = parse_next_sse_event(&mut buffer);
+        assert!(result.is_some());
+        let (event, data) = result.unwrap();
+        assert_eq!(event, "content_block_delta");
+        assert!(data.contains("\"text\":\"Hello\""));
+        assert!(buffer.is_empty());
+    }
+
+    #[test]
+    fn test_parse_next_sse_event_multiple_events() {
+        let sse_data = b"event: message_start\ndata: {\"type\":\"message_start\"}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"World\"}}\n\n";
+        let mut buffer = sse_data.to_vec();
+
+        let result1 = parse_next_sse_event(&mut buffer);
+        assert!(result1.is_some());
+        let (event1, data1) = result1.unwrap();
+        assert_eq!(event1, "message_start");
+        assert!(data1.contains("message_start"));
+
+        let result2 = parse_next_sse_event(&mut buffer);
+        assert!(result2.is_some());
+        let (event2, data2) = result2.unwrap();
+        assert_eq!(event2, "content_block_delta");
+        assert!(data2.contains("\"text\":\"World\""));
+        assert!(buffer.is_empty());
+    }
+
+    #[test]
+    fn test_parse_next_sse_event_incomplete_event() {
+        let sse_data = b"event: content_block_delta\ndata: {\"type\":\"content_block_delta\"";
+        let mut buffer = sse_data.to_vec();
+
+        let result = parse_next_sse_event(&mut buffer);
+        assert!(result.is_none());
+        assert_eq!(buffer.len(), sse_data.len());
+    }
+
+    #[test]
+    fn test_parse_next_sse_event_partial_event_then_complete() {
+        let partial = b"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"Hi\"}}\n";
+        let mut buffer = partial.to_vec();
+
+        let result = parse_next_sse_event(&mut buffer);
+        assert!(result.is_none());
+
+        buffer.extend_from_slice(b"\n");
+
+        let result = parse_next_sse_event(&mut buffer);
+        assert!(result.is_some());
+        let (event, data) = result.unwrap();
+        assert_eq!(event, "content_block_delta");
+        assert!(data.contains("\"text\":\"Hi\""));
+    }
+
+    #[test]
+    fn test_handle_sse_event_content_block_delta() {
+        let data = "{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"Hello World\"}}";
+        let result = handle_sse_event("content_block_delta", data);
+        assert_eq!(result, Some("Hello World".to_string()));
+    }
+
+    #[test]
+    fn test_handle_sse_event_empty_text() {
+        let data = "{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"\"}}";
+        let result = handle_sse_event("content_block_delta", data);
+        assert_eq!(result, None);
+    }
+
+    #[test]
+    fn test_handle_sse_event_other_events() {
+        let events = ["message_start", "content_block_start", "content_block_stop", "message_delta", "message_stop", "ping", "unknown_event"];
+        for event in events.iter() {
+            let result = handle_sse_event(event, "{}");
+            assert_eq!(result, None);
+        }
+    }
+
+    #[test]
+    fn test_handle_sse_event_invalid_json() {
+        let result = handle_sse_event("content_block_delta", "invalid json");
+        assert_eq!(result, None);
+    }
+
+    #[test]
+    fn test_handle_sse_event_missing_delta() {
+        let data = "{\"type\":\"content_block_delta\"}";
+        let result = handle_sse_event("content_block_delta", data);
+        assert_eq!(result, None);
+    }
+
+    #[test]
+    fn test_sse_parser_state_default() {
+        let state = SseParserState::default();
+        assert!(state.buffer.is_empty());
+    }
+
+    #[test]
+    fn test_build_request_stream_flag() {
+        let client = AnthropicCompatClient::new(
+            "https://api.example.com".to_string(),
+            "test-key".to_string(),
+            "test-model".to_string(),
+        );
+
+        let messages = Messages::new();
+        let request = client.build_request(&messages, None, true, None, None);
+        assert_eq!(request.stream, Some(true));
+
+        let request2 = client.build_request(&messages, None, false, None, None);
+        assert_eq!(request2.stream, Some(false));
+    }
 }
