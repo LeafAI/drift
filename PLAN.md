@@ -729,4 +729,23 @@ digraph execution_order {
 - Builder creates new LlmBinding even when existing one would suffice (minor inefficiency, no functional impact)
 
 **Next:**
-1. Implement SSE streaming in AnthropicCompatClient (Task 62)
+1. ~~Implement SSE streaming in AnthropicCompatClient (Task 62)~~ ✅ DONE (PARTIAL)
+2. Fix lib.rs tools forwarding in AnthropicCompatible stream_text arm (Task 63)
+
+### 2026-06-01 — Task 62: SSE streaming for AnthropicCompatClient
+
+**Completed:**
+- Implemented `stream_text()` in `anthropic_compat.rs`: SSE event parser with `bytes_stream()`, `scan()`, handles content_block_delta extraction
+- Added `SseParserState`, `parse_next_sse_event()`, `handle_sse_event()` for SSE protocol parsing
+- Updated `lib.rs` AnthropicCompatible stream arm from error to `client.stream_text()` call
+- Added 9 SSE unit tests: single/multiple events, incomplete, partial-then-complete, empty text, invalid JSON, missing delta
+- 988 workspace tests pass, 0 clippy
+
+**Issues (from evaluate-agent):**
+- `lib.rs:894` passes `None` for tools — config tools not forwarded during streaming (CA-04)
+- `ping` event handled but not tested (OQ-09)
+- 4 verification rounds (cargo test → clippy fail → fix → clippy pass) — low fix efficiency (EH-08)
+- Verdict: PARTIAL
+
+**Next:**
+1. Fix tools forwarding: extract tools from config and pass to stream_text() (Task 63)

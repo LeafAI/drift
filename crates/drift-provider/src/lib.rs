@@ -889,10 +889,10 @@ impl DriftProvider {
                 let mut req = builder.build();
                 req.stream_text().await?
             }
-            ProviderEnum::AnthropicCompatible(_client) => {
-                return Err(DriftProviderError::InitializationError(
-                    "streaming not yet supported for AnthropicCompatible provider".to_string(),
-                ));
+            ProviderEnum::AnthropicCompatible(client) => {
+                return client
+                    .stream_text(&messages, None, self.config.max_tokens, self.config.temperature)
+                    .await;
             }
         };
 
@@ -1037,7 +1037,6 @@ impl ProviderClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json;
 
     // ========================================================================
     // DriftProviderConfig Tests
