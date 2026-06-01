@@ -37,6 +37,9 @@ pub enum RuntimeError {
 
     #[error("User error: {0}")]
     User(DriftValue),
+
+    #[error("Return: {0:?}")]
+    Return(DriftValue),
 }
 
 pub type InterpretResult = Result<DriftValue, RuntimeError>;
@@ -148,6 +151,9 @@ impl Interpreter {
                 } else if let Stmt::FunctionDecl { name, .. } = decl.as_ref()
                     && let Some(value) = self.env.get(name) {
                         self.env.mark_exported(name.clone(), value);
+                } else if let Stmt::Expr(_) = decl.as_ref() {
+                    self.env.define_const("default".to_string(), result.clone());
+                    self.env.mark_exported("default".to_string(), result.clone());
                 }
                 Ok(result)
             }
@@ -222,7 +228,7 @@ impl Interpreter {
                 } else {
                     DriftValue::Undefined
                 };
-                Ok(value)
+                Err(RuntimeError::Return(value))
             }
             Stmt::Throw { value } => {
                 let value = self.eval_expr_inner(value).await?;
@@ -246,6 +252,14 @@ impl Interpreter {
                             finally_interp.evaluate(finally_stmts).await?;
                         }
                         Ok(v)
+                    }
+                    Err(RuntimeError::Return(v)) => {
+                        if let Some(finally_stmts) = finally {
+                            let finally_env = self.env.child_scope();
+                            let mut finally_interp = Interpreter::with_env(finally_env);
+                            finally_interp.evaluate(finally_stmts).await?;
+                        }
+                        Err(RuntimeError::Return(v))
                     }
                     Err(e) => {
                         if catch_body.is_some() {
@@ -501,14 +515,14 @@ impl Interpreter {
                         }
 
                         impl Future for PromiseFuture {
-                            type Output = DriftValue;
+                            type Output = Result<DriftValue, DriftValue>;
 
                             fn poll(
                                 self: Pin<&mut Self>,
                                 cx: &mut Context<'_>,
                             ) -> Poll<Self::Output> {
-                                if let Some(value) = self.handle.get_value() {
-                                    Poll::Ready(value)
+                                if let Some(result) = self.handle.get_result() {
+                                    Poll::Ready(result)
                                 } else {
                                     let waker = cx.waker().clone();
                                     let handle = self.handle.clone();
@@ -521,7 +535,11 @@ impl Interpreter {
                             }
                         }
 
-                        Ok(PromiseFuture { handle }.await)
+                        let fut = PromiseFuture { handle };
+                        match fut.await {
+                            Ok(v) => Ok(v),
+                            Err(e) => Err(RuntimeError::User(e)),
+                        }
                     }
                     _ => Ok(value),
                 }
@@ -595,59 +613,73 @@ impl Interpreter {
         Ok(DriftValue::Number(f(a_num, b_num)))
     }
 
-    async fn call_function(
-        &mut self,
+    fn call_function<'a>(
+        &'a mut self,
         func: DriftValue,
         args: Vec<DriftValue>,
-    ) -> InterpretResult {
-        match func {
-            DriftValue::Function(f) => {
-                let func_env = f.closure.child_scope();
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = InterpretResult> + Send + 'a>> {
+        Box::pin(async move {
+            match func {
+                DriftValue::Function(f) => {
+                    let mut evaluated_args = Vec::with_capacity(f.params.len());
+                    for (i, param) in f.params.iter().enumerate() {
+                        let value = if i < args.len() {
+                            args[i].clone()
+                        } else if let Some(default_expr) = &param.default {
+                            let mut default_interp = Interpreter::with_env(f.closure.clone());
+                            default_interp.eval_expr_inner(default_expr).await?
+                        } else {
+                            DriftValue::Undefined
+                        };
+                        evaluated_args.push((param.name.clone(), value));
+                    }
 
-                for (i, param) in f.params.iter().enumerate() {
-                    let value = args.get(i).cloned().unwrap_or(DriftValue::Undefined);
-                    func_env.define_let(param.name.clone(), value);
-                }
+                    if f.async_ {
+                        let promise = PromiseHandle::new();
+                        let promise_clone = promise.clone();
+                        let body = f.body.clone();
+                        let env = f.closure.clone();
 
-                let mut func_interp = Interpreter::with_env(func_env);
-
-                if f.async_ {
-                    let promise = PromiseHandle::new();
-                    let promise_clone = promise.clone();
-                    let body = f.body.clone();
-                    let env = f.closure.clone();
-                    let params = f.params.clone();
-                    let args_clone = args.clone();
-
-                    tokio::spawn(async move {
-                        let interp_env = env.child_scope();
-                        for (i, param) in params.iter().enumerate() {
-                            let value = args_clone.get(i).cloned().unwrap_or(DriftValue::Undefined);
-                            interp_env.define_let(param.name.clone(), value);
-                        }
-                        let mut interp = Interpreter::with_env(interp_env);
-                        let result = interp.evaluate(&body).await;
-                        match result {
-                            Ok(v) => promise_clone.resolve(v),
-                            Err(e) => {
-                                promise_clone.reject(DriftValue::String(Arc::new(e.to_string())))
+                        tokio::spawn(async move {
+                            let interp_env = env.child_scope();
+                            for (name, value) in evaluated_args {
+                                interp_env.define_let(name, value);
                             }
-                        }
-                    });
+                            let mut interp = Interpreter::with_env(interp_env);
+                            let result = interp.evaluate(&body).await;
+                            match result {
+                                Ok(v) => promise_clone.resolve(v),
+                                Err(RuntimeError::Return(v)) => promise_clone.resolve(v),
+                                Err(RuntimeError::User(v)) => promise_clone.reject(v),
+                                Err(e) => {
+                                    promise_clone.reject(DriftValue::String(Arc::new(e.to_string())))
+                                }
+                            }
+                        });
 
-                    Ok(DriftValue::Promise(promise))
-                } else {
-                    func_interp.evaluate(&f.body).await
+                        Ok(DriftValue::Promise(promise))
+                    } else {
+                        let func_env = f.closure.child_scope();
+                        for (name, value) in evaluated_args {
+                            func_env.define_let(name, value);
+                        }
+                        let mut func_interp = Interpreter::with_env(func_env);
+                        match func_interp.evaluate(&f.body).await {
+                            Ok(v) => Ok(v),
+                            Err(RuntimeError::Return(v)) => Ok(v),
+                            Err(e) => Err(e),
+                        }
+                    }
                 }
+                DriftValue::NativeFunction(f) => {
+                    let future = f(args);
+                    Ok(future.await)
+                }
+                _ => Err(RuntimeError::Type(
+                    "cannot call non-function value".to_string(),
+                )),
             }
-            DriftValue::NativeFunction(f) => {
-                let future = f(args);
-                Ok(future.await)
-            }
-            _ => Err(RuntimeError::Type(
-                "cannot call non-function value".to_string(),
-            )),
-        }
+        })
     }
 
     pub fn register_native_fn(&self, name: String, func: NativeFn) {

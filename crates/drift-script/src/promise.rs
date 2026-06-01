@@ -102,6 +102,14 @@ impl PromiseHandle {
             _ => None,
         }
     }
+
+    pub fn get_result(&self) -> Option<Result<DriftValue, DriftValue>> {
+        match &*self.state.lock().unwrap() {
+            PromiseState::Resolved(v) => Some(Ok(v.clone())),
+            PromiseState::Rejected(v) => Some(Err(v.clone())),
+            _ => None,
+        }
+    }
 }
 
 impl Default for PromiseHandle {

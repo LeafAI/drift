@@ -749,3 +749,28 @@ digraph execution_order {
 
 **Next:**
 - All major workstreams complete. Consider: ACP event streaming, tool streaming support, or Phase 6 (optimizations).
+
+### 2026-06-01 — Task 63: Comprehensive Drift Script integration tests
+
+**Completed:**
+- Created `crates/drift/tests/drift_script_comprehensive.rs` (959 lines, 56 tests across 8 categories)
+- Category 1: operators (===, !==, +=, -=, *=, /=, **=, **, unary +, -, !)
+- Category 2: control flow (throw, try-catch, try-finally, nested if-else, for-of, while)
+- Category 3: functions (recursive factorial, nested closures, arrow expr/block, default params, HOF)
+- Category 4: async/promises (async/await, promise_all, promise_race, sequential await)
+- Category 5: modules (import * as, import default, re-export, circular dep detection)
+- Category 6: bytecode VM (arithmetic, functions, closures, for-of, conditionals, while, parity)
+- Category 7: stdlib (fs read/write/delete/exists/glob/readLines, shell exec, console, log)
+- Category 8: combined (closure factory, async+try-catch, objects+functions, deep import chain)
+- Fixed parser.rs: default parameter parsing (AssignmentPattern support)
+- Fixed interpreter.rs: recursive function support, Return-as-control-flow, export default, promise rejection
+- Fixed promise.rs: added get_result() for proper rejection handling
+- 1044 workspace tests pass, 0 clippy
+
+**Issues (from evaluate-agent):**
+- 5 tests initially failed due to missing engine features — agent should have audited before writing
+- Fix process scattered across 3 core files discovered reactively (EH-08, CA-04)
+- Verdict: PARTIAL
+
+**Next:**
+- Engine improvements surfaced by these tests are now in place
