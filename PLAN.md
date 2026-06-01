@@ -698,6 +698,35 @@ digraph execution_order {
 - **Project substantially complete**: All 14 workstreams + 5 enhancement tasks done. 899 tests pass, 0 clippy warnings.
 - **Code quality**: Clean production code across entire workspace.
 
-### Next
+### 2026-06-01 — Task 60: Conversation struct + Drift Script binding
 
-1. Consider Phase 5 (bytecode compiler + register VM) if compute-bound workloads emerge
+**Completed:**
+- Created `conversation.rs` (342 lines): Conversation struct, send() with tool loop, append(), history(), clear()
+- Modified `lib.rs` (+2): pub mod conversation, exported Conversation + ConversationMessage
+- Modified `llm.rs` (+8/-2): made helpers public, added llm.conversation() binding
+- Created `conversation_tests.rs` (516 lines): 18 tests, all 110 tests pass, 0 clippy
+- Branch: `feature/conversation-binding`
+
+**Issues:**
+- `parse_tools()` creates empty ToolList — tool specs from script never forwarded to LLM
+
+**Next:**
+1. ~~Fix parse_tools to properly construct ToolList (Task 61)~~ ✅ DONE
+2. Implement SSE streaming in AnthropicCompatClient (Task 62)
+
+### 2026-06-01 — Task 61: Fix parse_tools ToolList resolution
+
+**Completed:**
+- Fixed `parse_tools()` in `conversation.rs`: resolves tool names via ToolRegistry, builds real ToolList with `create_aisdk_tool` closures
+- Added `tool_registry` field + `with_tool_registry()` / `with_middleware_and_registry()` constructors to LlmBinding
+- Added `tool_registry()` getter to LlmBinding
+- Updated `DriftScriptAiBuilder` to wire tool_registry from ExtensionsBinding into LlmBinding
+- Made `build_messages()` and `tool_calls_to_drift()` public for conversation.rs use
+- Added 8 new tests: tool resolution, filtering, no-registry, nonexistent tool, parse edge cases, LlmBinding wiring
+- 977 tests pass, 0 clippy
+
+**Issues:**
+- Builder creates new LlmBinding even when existing one would suffice (minor inefficiency, no functional impact)
+
+**Next:**
+1. Implement SSE streaming in AnthropicCompatClient (Task 62)
