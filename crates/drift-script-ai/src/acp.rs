@@ -1,6 +1,8 @@
 //! ACP (Agent Client Protocol) bindings for Drift Script.
 //!
-//! Provides script access to ACP server functionality including session management.
+//! Provides script access to ACP server functionality including session
+//! management and bidirectional message passing via `acp.send()` and
+//! `acp.receive()`.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -8,11 +10,19 @@ use std::sync::Arc;
 use drift_core::SessionManager;
 use drift_script::{BindingProvider, Environment};
 use drift_script::value::{DriftValue, NativeFn};
+use tokio::sync::{Mutex, mpsc};
 
-/// ACP binding provider that wraps session management functionality.
+/// ACP binding provider that wraps session management and channel IO.
 #[derive(Clone)]
 pub struct AcpBinding {
     session_manager: Arc<SessionManager>,
+    /// Channel sender for `acp.send()` — pushed to by scripts, consumed by
+    /// the ACP server's notification loop.  `None` when not inside a
+    /// request-handler context.
+    outbox: Arc<Mutex<Option<mpsc::UnboundedSender<String>>>>,
+    /// The text of the current user prompt, set before script execution
+    /// and cleared afterwards.  Used by `acp.receive()`.
+    inbox: Arc<Mutex<Option<String>>>,
 }
 
 impl AcpBinding {
@@ -20,12 +30,33 @@ impl AcpBinding {
     pub fn new(session_manager: SessionManager) -> Self {
         Self {
             session_manager: Arc::new(session_manager),
+            outbox: Arc::new(Mutex::new(None)),
+            inbox: Arc::new(Mutex::new(None)),
         }
     }
 
     /// Creates a new AcpBinding with a shared session manager.
     pub fn with_shared(session_manager: Arc<SessionManager>) -> Self {
-        Self { session_manager }
+        Self {
+            session_manager,
+            outbox: Arc::new(Mutex::new(None)),
+            inbox: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// Set the per-request channel for outgoing messages and the current
+    /// user-prompt text.  Call before running a script inside an ACP
+    /// request handler.
+    pub async fn set_session_context(&self, sender: mpsc::UnboundedSender<String>, input: String) {
+        *self.outbox.lock().await = Some(sender);
+        *self.inbox.lock().await = Some(input);
+    }
+
+    /// Clear per-request state.  Call after the script / tool-calling
+    /// loop finishes.
+    pub async fn clear_session_context(&self) {
+        *self.outbox.lock().await = None;
+        *self.inbox.lock().await = None;
     }
 
     /// Creates a `create` native function that creates a new session.
@@ -123,6 +154,66 @@ impl AcpBinding {
             })
         })
     }
+
+    /// Creates a `send` native function that sends a message to the ACP client.
+    fn send_fn(&self) -> NativeFn {
+        let outbox = Arc::clone(&self.outbox);
+        Arc::new(move |args| {
+            let outbox = Arc::clone(&outbox);
+            Box::pin(async move {
+                let text = args
+                    .first()
+                    .and_then(|v| match v {
+                        DriftValue::String(s) => Some(s.as_ref().clone()),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+
+                let mut result = HashMap::new();
+                if let Some(sender) = outbox.lock().await.as_ref() {
+                    match sender.send(text) {
+                        Ok(()) => {
+                            result.insert("success".to_string(), DriftValue::Bool(true));
+                        }
+                        Err(_) => {
+                            result.insert("success".to_string(), DriftValue::Bool(false));
+                            result.insert(
+                                "error".to_string(),
+                                DriftValue::String(Arc::new("channel closed".to_string())),
+                            );
+                        }
+                    }
+                } else {
+                    result.insert("success".to_string(), DriftValue::Bool(false));
+                    result.insert(
+                        "error".to_string(),
+                        DriftValue::String(Arc::new(
+                            "not connected to ACP channel".to_string(),
+                        )),
+                    );
+                }
+                DriftValue::Object(result)
+            })
+        })
+    }
+
+    /// Creates a `receive` native function that returns the current user
+    /// prompt text (what the user sent to trigger this execution).
+    fn receive_fn(&self) -> NativeFn {
+        let inbox = Arc::clone(&self.inbox);
+        Arc::new(move |_args| {
+            let inbox = Arc::clone(&inbox);
+            Box::pin(async move {
+                let mut result = HashMap::new();
+                let text = inbox.lock().await.clone().unwrap_or_default();
+                result.insert(
+                    "text".to_string(),
+                    DriftValue::String(Arc::new(text)),
+                );
+                DriftValue::Object(result)
+            })
+        })
+    }
 }
 
 impl BindingProvider for AcpBinding {
@@ -141,6 +232,8 @@ impl BindingProvider for AcpBinding {
             "closeAll".to_string(),
             DriftValue::NativeFunction(self.close_all_fn()),
         );
+        acp_obj.insert("send".to_string(), DriftValue::NativeFunction(self.send_fn()));
+        acp_obj.insert("receive".to_string(), DriftValue::NativeFunction(self.receive_fn()));
         env.define_const("acp".to_string(), DriftValue::Object(acp_obj));
     }
 }

@@ -216,14 +216,14 @@ mod tests {
 
     #[test]
     fn test_extract_signature_from_end() {
-        let content = "const x = 42;\nconsole.log(x);\n# drift-sig: abc123\n";
+        let content = "const x = 42;\nconsole.log(x);\n// drift-sig: abc123\n";
         let sig = extract_signature(content).unwrap();
         assert_eq!(sig, "abc123");
     }
 
     #[test]
     fn test_extract_signature_with_whitespace() {
-        let content = "const x = 42;\n# drift-sig:   abc123   \n";
+        let content = "const x = 42;\n// drift-sig:   abc123   \n";
         let sig = extract_signature(content).unwrap();
         assert_eq!(sig, "abc123");
     }
@@ -237,14 +237,14 @@ mod tests {
     #[test]
     fn test_extract_signature_multiple_signatures_takes_last() {
         let content =
-            "# drift-sig: first\nconst x = 42;\n# drift-sig: second\nconsole.log(x);\n# drift-sig: third\n";
+            "// drift-sig: first\nconst x = 42;\n// drift-sig: second\nconsole.log(x);\n// drift-sig: third\n";
         let sig = extract_signature(content).unwrap();
         assert_eq!(sig, "third");
     }
 
     #[test]
     fn test_extract_content_and_signature_valid() {
-        let content = "const x = 42;\nconsole.log(x);\n# drift-sig: abc123\n";
+        let content = "const x = 42;\nconsole.log(x);\n// drift-sig: abc123\n";
         let (signable, sig) = extract_content_and_signature(content).unwrap();
         assert_eq!(sig, "abc123");
         assert!(signable.contains("const x = 42;"));
@@ -261,7 +261,7 @@ mod tests {
 
     #[test]
     fn test_extract_content_and_signature_empty_sig() {
-        let content = "const x = 42;\n# drift-sig: \n";
+        let content = "const x = 42;\n// drift-sig: \n";
         let result = extract_content_and_signature(content);
         assert!(matches!(result, Err(VerifyError::InvalidSignatureFormat(_))));
     }
@@ -447,14 +447,14 @@ mod tests {
     #[test]
     fn test_signature_line_extraction_boundary_cases() {
         let test_cases = vec![
-            ("# drift-sig: valid", Some("valid")),
-            ("# drift-sig:", Some("")),
-            ("# drift-sig:  ", Some("")),
-            ("#drift-sig: invalid", None),
-            ("## drift-sig: invalid", None),
-            (" # drift-sig: invalid", None),
-            ("# DRIFT-SIG: invalid", None),
-            ("# drift-sig: abc=123", Some("abc=123")),
+            ("// drift-sig: valid", Some("valid")),
+            ("// drift-sig:", Some("")),
+            ("// drift-sig:  ", Some("")),
+            ("//drift-sig: invalid", None),
+            ("/// drift-sig: invalid", None),
+            (" // drift-sig: invalid", None),
+            ("// DRIFT-SIG: invalid", None),
+            ("// drift-sig: abc=123", Some("abc=123")),
         ];
 
         for (input, expected) in test_cases {
@@ -486,7 +486,7 @@ mod tests {
         let signing_key = generate_test_keypair(&dir, "test");
         let verifying_key = signing_key.verifying_key();
 
-        let script_path = create_test_script(&dir, "test.drift", "# drift-sig: abc123\n");
+        let script_path = create_test_script(&dir, "test.drift", "// drift-sig: abc123\n");
 
         let result = verify_script_with_key(&script_path, &verifying_key);
         assert!(matches!(result, Err(VerifyError::EmptyScript)));

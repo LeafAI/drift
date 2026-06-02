@@ -34,15 +34,24 @@ fn native_shell_exec() -> NativeFn {
                 _ => None,
             };
 
-            let mut cmd = std::process::Command::new("sh");
-            cmd.arg("-c").arg(&command);
+            let output = tokio::task::spawn_blocking({
+                let command = command.clone();
+                let cwd = cwd.clone();
+                move || {
+                    let mut cmd = std::process::Command::new("sh");
+                    cmd.arg("-c").arg(&command);
 
-            if let Some(dir) = cwd {
-                cmd.current_dir(&dir);
-            }
+                    if let Some(dir) = cwd {
+                        cmd.current_dir(&dir);
+                    }
 
-            match cmd.output() {
-                Ok(output) => {
+                    cmd.output()
+                }
+            })
+            .await;
+
+            match output {
+                Ok(Ok(output)) => {
                     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
                     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
                     let code = output.status.code();
@@ -62,8 +71,12 @@ fn native_shell_exec() -> NativeFn {
                     );
                     DriftValue::Object(map)
                 }
-                Err(e) => error_object(&format!(
+                Ok(Err(e)) => error_object(&format!(
                     "shell.exec: failed to execute command: {}",
+                    e
+                )),
+                Err(e) => error_object(&format!(
+                    "shell.exec: spawn_blocking failed: {}",
                     e
                 )),
             }

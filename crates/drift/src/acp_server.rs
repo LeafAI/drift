@@ -23,6 +23,8 @@ use drift_provider::{
     create_filtered_tool_list_from_registry, create_tool_list_from_registry,
     DriftProvider, DriftProviderConfig, TextGenerator, ToolCall, ToolResult,
 };
+use drift_script::{BindingProvider, Environment, Interpreter, ScriptParser};
+use drift_script_ai::{AcpBinding, DriftScriptAi};
 use drift_tools::{McpClientManager, McpClientProvider, ToolRegistry};
 use std::sync::Arc;
 use std::time::Duration;
@@ -76,6 +78,8 @@ pub struct ServerState {
     pub mcp_client_manager: Arc<dyn McpClientProvider + Send + Sync>,
     /// Session manager with optional persistence.
     pub session_manager: SessionManager,
+    /// ACP binding for script-to-client bidirectional messaging.
+    pub acp_binding: AcpBinding,
     /// Optional workflow definition to use for all sessions.
     pub workflow_definition: Option<WorkflowDefinition>,
 }
@@ -113,12 +117,14 @@ impl AcpServer {
         workflow_definition: Option<WorkflowDefinition>,
     ) -> AcpServerResult<Self> {
         let provider = DriftProvider::new(provider_config)?;
+        let acp_binding = AcpBinding::with_shared(Arc::new(session_manager.clone()));
 
         let state = ServerState {
             provider: Arc::new(Mutex::new(provider)) as Arc<Mutex<dyn TextGenerator>>,
             tool_registry: Arc::new(tool_registry),
             mcp_client_manager: Arc::new(mcp_client_manager),
             session_manager,
+            acp_binding,
             workflow_definition,
         };
 
@@ -266,6 +272,10 @@ impl AcpServer {
             tracing::warn!("Failed to add message for session {}: {}", session_id.0, e);
         }
 
+        // Set up ACP session context so scripts can use acp.send() / acp.receive()
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        state.acp_binding.set_session_context(tx, user_text.clone()).await;
+
         // Record user trajectory event
         if let Err(e) = state
             .session_manager
@@ -281,6 +291,23 @@ impl AcpServer {
             tracing::warn!("Failed to record user event for session {}: {}", session_id.0, e);
         }
 
+        // Spawn a task that forwards outbox messages as SessionNotifications
+        let notify_session_id = req.session_id.clone();
+        let notify_connection = connection.clone();
+        let notify_handle = tokio::spawn(async move {
+            while let Some(msg) = rx.recv().await {
+                let chunk = ContentChunk::new(create_text_content_block(msg));
+                let notification = SessionNotification::new(
+                    notify_session_id.clone(),
+                    SessionUpdate::AgentMessageChunk(chunk),
+                );
+                if let Err(e) = notify_connection.send_notification(notification) {
+                    error!("Failed to send script notification: {}", e);
+                    break;
+                }
+            }
+        });
+
         // Check if session has a workflow
         let result = match state.session_manager.get_session(&session_id).await {
             Ok(session) => {
@@ -292,6 +319,11 @@ impl AcpServer {
             }
             Err(e) => Err(AcpServerError::CoreError(e)),
         };
+
+        // Clean up session context — drops the sender so notify task exits
+        state.acp_binding.clear_session_context().await;
+        // Wait for any pending outbox messages to flush
+        let _ = notify_handle.await;
 
         match result {
             Ok(final_response) => {
@@ -689,6 +721,7 @@ impl AcpServer {
             StepType::McpCall => Self::execute_mcp_call(state, step).await,
             StepType::AcpSession => Self::execute_acp_session(state, session_id, step).await,
             StepType::Evaluate => Self::execute_evaluate(state, session_id, step).await,
+            StepType::Script => Self::execute_script(state, step).await,
         }
     }
 
@@ -1148,6 +1181,51 @@ impl AcpServer {
             data: serde_json::json!({"goal_met": goal_met}),
         })
     }
+
+    /// Executes an inline Drift Script with AI/ACP/stdlib bindings.
+    async fn execute_script(
+        state: &ServerState,
+        step: &drift_core::workflow::Step,
+    ) -> AcpServerResult<StepOutput> {
+        let source = step
+            .config
+            .get("source")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| {
+                AcpServerError::InvalidRequest("script step requires 'source' in config".into())
+            })?;
+
+        let stmts = ScriptParser::new().parse(source).map_err(|e| {
+            AcpServerError::InvalidRequest(format!("script parse error: {}", e))
+        })?;
+
+        let env = Arc::new(Environment::new());
+
+        // Inject shared ACP binding so scripts can use acp.send() / acp.receive()
+        state.acp_binding.inject(&env);
+
+        // Inject workflow binding
+        let workflow_ai = DriftScriptAi::builder().with_workflow().build();
+        workflow_ai.inject_all(&env);
+
+        let mut interpreter = Interpreter::with_env(env);
+        drift_script_stdlib::BindingRegistry::new().register_to(&interpreter);
+
+        match interpreter.evaluate(&stmts).await {
+            Ok(_) => Ok(StepOutput {
+                step_id: step.id.clone(),
+                success: true,
+                text: "script executed successfully".into(),
+                data: serde_json::json!({"executed": true}),
+            }),
+            Err(e) => Ok(StepOutput {
+                step_id: step.id.clone(),
+                success: false,
+                text: format!("script error: {}", e),
+                data: serde_json::json!({"error": e.to_string()}),
+            }),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1188,6 +1266,10 @@ mod tests {
 
     fn make_session_manager() -> SessionManager {
         SessionManager::new()
+    }
+
+    fn make_acp_binding() -> AcpBinding {
+        AcpBinding::new(make_session_manager())
     }
 
     #[tokio::test]
@@ -1932,6 +2014,7 @@ mod tests {
             tool_registry: Arc::new(ToolRegistry::new()),
             mcp_client_manager: Arc::new(McpClientManager::new()),
             session_manager: make_session_manager(),
+            acp_binding: make_acp_binding(),
             workflow_definition: None,
         };
 
@@ -1978,6 +2061,7 @@ mod tests {
             tool_registry: Arc::new(ToolRegistry::new()),
             mcp_client_manager: Arc::new(McpClientManager::new()),
             session_manager: make_session_manager(),
+            acp_binding: make_acp_binding(),
             workflow_definition: None,
         };
 
@@ -2024,6 +2108,7 @@ mod tests {
             tool_registry: Arc::new(ToolRegistry::new()),
             mcp_client_manager: Arc::new(McpClientManager::new()),
             session_manager: make_session_manager(),
+            acp_binding: make_acp_binding(),
             workflow_definition: None,
         };
 
@@ -2073,6 +2158,7 @@ mod tests {
             tool_registry: Arc::new(ToolRegistry::new()),
             mcp_client_manager: Arc::new(McpClientManager::new()),
             session_manager: make_session_manager(),
+            acp_binding: make_acp_binding(),
             workflow_definition: None,
         };
 
@@ -2121,6 +2207,7 @@ mod tests {
             tool_registry: Arc::new(ToolRegistry::new()),
             mcp_client_manager: Arc::new(McpClientManager::new()),
             session_manager: make_session_manager(),
+            acp_binding: make_acp_binding(),
             workflow_definition: None,
         };
 
@@ -2197,6 +2284,7 @@ mod tests {
             tool_registry: Arc::new(tool_registry),
             mcp_client_manager: Arc::new(McpClientManager::new()),
             session_manager: make_session_manager(),
+            acp_binding: make_acp_binding(),
             workflow_definition: None,
         };
 
@@ -2304,6 +2392,7 @@ steps:
             tool_registry: Arc::new(tool_registry),
             mcp_client_manager: Arc::new(McpClientManager::new()),
             session_manager: session_manager.clone(),
+            acp_binding: AcpBinding::new(make_session_manager()),
             workflow_definition: None,
         };
 
@@ -2334,6 +2423,7 @@ steps:
             tool_registry: Arc::new(ToolRegistry::new()),
             mcp_client_manager: Arc::new(McpClientManager::new()),
             session_manager: make_session_manager(),
+            acp_binding: make_acp_binding(),
             workflow_definition: None,
         }
     }
@@ -2500,6 +2590,7 @@ steps:
             tool_registry: Arc::new(ToolRegistry::new()),
             mcp_client_manager: Arc::new(McpClientManager::new()),
             session_manager: make_session_manager(),
+            acp_binding: make_acp_binding(),
             workflow_definition: None,
         };
 
@@ -2595,6 +2686,7 @@ steps:
             tool_registry: Arc::new(ToolRegistry::new()),
             mcp_client_manager: Arc::new(McpClientManager::new()),
             session_manager: make_session_manager(),
+            acp_binding: make_acp_binding(),
             workflow_definition: None,
         };
 
@@ -2706,6 +2798,7 @@ steps:
             tool_registry: Arc::new(tool_registry),
             mcp_client_manager: Arc::new(McpClientManager::new()),
             session_manager: make_session_manager(),
+            acp_binding: make_acp_binding(),
             workflow_definition: None,
         };
 
@@ -2770,6 +2863,7 @@ steps:
             tool_registry: Arc::new(ToolRegistry::new()),
             mcp_client_manager: Arc::new(McpClientManager::new()),
             session_manager: make_session_manager(),
+            acp_binding: make_acp_binding(),
             workflow_definition: None,
         };
 
@@ -2839,6 +2933,7 @@ steps:
             tool_registry: Arc::new(ToolRegistry::new()),
             mcp_client_manager: Arc::new(McpClientManager::new()),
             session_manager: make_session_manager(),
+            acp_binding: make_acp_binding(),
             workflow_definition: None,
         };
 
@@ -2902,6 +2997,7 @@ steps:
             tool_registry: Arc::new(ToolRegistry::new()),
             mcp_client_manager: Arc::new(McpClientManager::new()),
             session_manager: make_session_manager(),
+            acp_binding: make_acp_binding(),
             workflow_definition: None,
         };
 
@@ -2947,6 +3043,7 @@ steps:
             tool_registry: Arc::new(ToolRegistry::new()),
             mcp_client_manager: Arc::new(McpClientManager::new()),
             session_manager: make_session_manager(),
+            acp_binding: make_acp_binding(),
             workflow_definition: None,
         };
 
@@ -3579,6 +3676,7 @@ steps:
             tool_registry: Arc::new(ToolRegistry::new()),
             mcp_client_manager: Arc::new(mock),
             session_manager: make_session_manager(),
+            acp_binding: make_acp_binding(),
             workflow_definition: None,
         }
     }
@@ -3763,6 +3861,7 @@ steps:
             tool_registry: Arc::new(ToolRegistry::new()),
             mcp_client_manager: Arc::new(McpClientManager::new()),
             session_manager: make_session_manager(),
+            acp_binding: make_acp_binding(),
             workflow_definition: None,
         };
 
@@ -3796,6 +3895,7 @@ steps:
             tool_registry: Arc::new(ToolRegistry::new()),
             mcp_client_manager: Arc::new(McpClientManager::new()),
             session_manager: make_session_manager(),
+            acp_binding: make_acp_binding(),
             workflow_definition: None,
         };
 
@@ -3828,6 +3928,7 @@ steps:
             tool_registry: Arc::new(ToolRegistry::new()),
             mcp_client_manager: Arc::new(McpClientManager::new()),
             session_manager: make_session_manager(),
+            acp_binding: make_acp_binding(),
             workflow_definition: None,
         };
 
@@ -3875,6 +3976,7 @@ steps:
             tool_registry: Arc::new(ToolRegistry::new()),
             mcp_client_manager: Arc::new(McpClientManager::new()),
             session_manager: make_session_manager(),
+            acp_binding: make_acp_binding(),
             workflow_definition: None,
         };
 
@@ -3911,6 +4013,7 @@ steps:
             tool_registry: Arc::new(ToolRegistry::new()),
             mcp_client_manager: Arc::new(McpClientManager::new()),
             session_manager: make_session_manager(),
+            acp_binding: make_acp_binding(),
             workflow_definition: None,
         };
 
@@ -3948,6 +4051,7 @@ steps:
             tool_registry: Arc::new(ToolRegistry::new()),
             mcp_client_manager: Arc::new(McpClientManager::new()),
             session_manager: make_session_manager(),
+            acp_binding: make_acp_binding(),
             workflow_definition: None,
         };
 
@@ -3987,6 +4091,7 @@ steps:
             tool_registry: Arc::new(tool_registry),
             mcp_client_manager: Arc::new(McpClientManager::new()),
             session_manager: make_session_manager(),
+            acp_binding: make_acp_binding(),
             workflow_definition: None,
         };
 
@@ -4023,6 +4128,7 @@ steps:
             tool_registry: Arc::new(ToolRegistry::new()),
             mcp_client_manager: Arc::new(McpClientManager::new()),
             session_manager: make_session_manager(),
+            acp_binding: make_acp_binding(),
             workflow_definition: None,
         };
 

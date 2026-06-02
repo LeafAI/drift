@@ -8,8 +8,11 @@
 pub mod console;
 pub mod fs;
 pub mod http;
+pub mod json;
 pub mod log;
+pub mod os;
 pub mod shell;
+pub mod string;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -30,7 +33,10 @@ impl BindingRegistry {
         registry.register_fs();
         registry.register_shell();
         registry.register_http();
+        registry.register_json();
         registry.register_log();
+        registry.register_os();
+        registry.register_string();
         registry.register_console();
         registry
     }
@@ -75,12 +81,24 @@ impl BindingRegistry {
         self.register_module("shell", shell::all_bindings());
     }
 
+    fn register_string(&mut self) {
+        self.register_module("string", string::all_bindings());
+    }
+
     fn register_http(&mut self) {
         self.register_module("http", http::all_bindings());
     }
 
+    fn register_json(&mut self) {
+        self.register_module("json", json::all_bindings());
+    }
+
     fn register_log(&mut self) {
         self.register_module("log", log::all_bindings());
+    }
+
+    fn register_os(&mut self) {
+        self.register_module("os", os::all_bindings());
     }
 
     fn register_console(&mut self) {

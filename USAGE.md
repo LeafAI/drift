@@ -1,0 +1,1124 @@
+# Drift Usage Guide
+
+Drift is a composable AI agent framework in Rust. It speaks the Agent Client Protocol (ACP), runs YAML-defined agent workflows, executes Drift Script (a JavaScript-like DSL with AI primitives), and manages MCP tool servers — all from a single binary.
+
+## Quick Start
+
+```bash
+# Build
+cargo build --release
+
+# Start the agent server (OpenAI by default)
+drift serve
+
+# Use Anthropic instead
+drift serve --provider anthropic --model claude-sonnet-4-6
+
+# Run a script
+drift run ./scripts/hello.drift
+
+# List available workflows
+drift loops --list
+
+# Run a specific workflow
+drift loops --run coding
+```
+
+**API keys** are read from environment variables:
+- `OPENAI_API_KEY` for OpenAI
+- `ANTHROPIC_API_KEY` for Anthropic
+- `DEEPSEEK_API_KEY` for DeepSeek
+- `LLAMA_API_KEY` for Ollama-compatible endpoints
+
+## CLI Reference
+
+```
+drift [--log-level <LEVEL>] [COMMAND]
+
+Commands:
+  serve     Start the ACP agent server (default command)
+  loops     List and run YAML workflows
+  mcp       Manage MCP server configurations
+  run       Execute a Drift Script file (.drift)
+  session   Export session trajectories
+  keygen    Generate Ed25519 signing keys
+  sign      Sign a Drift Script file
+```
+
+### Global Flag
+
+| Flag | Default | Values |
+|------|---------|--------|
+| `--log-level` | `info` | `trace`, `debug`, `info`, `warn`, `error` |
+
+### `drift serve` — Start the Agent Server
+
+```
+drift serve [OPTIONS]
+```
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `--provider` | `openai` | `openai`, `anthropic`, `deepseek`, `llama` |
+| `--model` | `gpt-4o` | Model identifier |
+| `--api-key` | env var | Override API key |
+| `--base-url` | — | Custom API base URL |
+| `--loop` | `default` | Workflow to use for each session |
+
+The server communicates over stdio using the [Agent Client Protocol](https://github.com/agentclientprotocol). Connect any ACP-compatible client to its stdin/stdout.
+
+### `drift run` — Execute a Drift Script
+
+```
+drift run [OPTIONS] <SCRIPT.drift|NAME>
+
+Options:
+  --check           Parse and validate only, do not execute
+  --list            List all .drift files (local + global)
+  --provider        Provider for AI primitives (default: openai)
+  --model           Model name (default: gpt-4o)
+  --env KEY=VALUE   Environment variable for process.env (repeatable)
+  --allow-untrusted Skip script signature verification
+```
+
+The `<SCRIPT>` argument is resolved in this order:
+
+1. **Exact path** — absolute or relative to the current directory
+2. **Global by name** — `~/.drift/scripts/<name>`
+3. **Global with extension** — `~/.drift/scripts/<name>.drift` (auto-appended)
+
+This means you can run globally installed scripts by name without specifying the full path.
+
+**Examples:**
+
+```bash
+# Run a script by path (anywhere on disk)
+drift run ./tools/analyze.drift
+
+# Run a global script by name (looked up in ~/.drift/scripts/)
+drift run hello           # resolves to ~/.drift/scripts/hello or ~/.drift/scripts/hello.drift
+
+# Run a global script in a subdirectory
+drift run utils/helper    # resolves to ~/.drift/scripts/utils/helper.drift
+
+# Validate syntax without running
+drift run --check ./tools/analyze.drift
+
+# Discover all scripts (local CWD + global ~/.drift/scripts/)
+drift run --list
+
+# Pass environment variables
+drift run --env API_URL=https://api.example.com ./deploy.drift
+
+# Run with a different model
+drift run --provider anthropic --model claude-sonnet-4-6 ./research.drift
+```
+
+### `drift loops` — Workflow Management
+
+```
+drift loops [OPTIONS]
+
+Options:
+  --list             List all available workflows
+  --run <NAME>       Execute a specific workflow
+  --loops-dir <DIR>  Custom workflows directory
+  --provider <TYPE>  Provider override
+  --model <NAME>     Model override
+  --api-key <KEY>    API key override
+```
+
+### `drift mcp` — MCP Server Management
+
+```
+drift mcp add <NAME> --transport stdio --command <CMD> [--args ...]
+drift mcp add <NAME> --transport http --url <URL>
+drift mcp remove <NAME>
+drift mcp list
+drift mcp show <NAME>
+drift mcp enable <NAME>
+drift mcp disable <NAME>
+drift mcp tools <NAME>
+
+# --global applies to ~/.drift/mcp_servers.yaml instead of .drift/mcp_servers.yaml
+```
+
+**Examples:**
+
+```bash
+# Add a stdio-based MCP server
+drift mcp add filesystem \
+  --transport stdio \
+  --command npx \
+  --args -y @modelcontextprotocol/server-filesystem .
+
+# Add an HTTP-based MCP server
+drift mcp add my-api \
+  --transport http \
+  --url https://mcp.example.com/api
+
+# List tools exposed by a server
+drift mcp tools filesystem
+
+# Enable/disable globally
+drift mcp enable filesystem --global
+```
+
+MCP servers configured this way auto-connect when `drift serve` starts.
+
+### `drift session export` — Export Trajectories
+
+```
+drift session export [OPTIONS] <SESSION_ID>
+
+Options:
+  --format <FMT>   jsonl (default) or md / markdown
+  --project <NAME> Project name (defaults to CWD basename)
+  -o, --output     Output file (defaults to stdout)
+```
+
+### `drift keygen` / `drift sign` — Script Signing
+
+```bash
+# Generate a signing key pair
+drift keygen
+# Creates: ~/.drift/keys/drift.key (private)
+#          ~/.drift/keys/drift.key.pub (public)
+
+# Sign a script (appends signature as comment)
+drift sign ./scripts/my-tool.drift
+# Writes: # drift-sig: <base64-signature>
+
+# Trust another developer's key
+cp their-key.pub ~/.drift/keys/trusted/
+
+# Run with signature verification (default) or skip it
+drift run ./scripts/my-tool.drift               # verifies
+drift run --allow-untrusted ./scripts/my-tool.drift  # skips verification
+```
+
+## Configuration Files
+
+| File | Purpose | Scope |
+|------|---------|-------|
+| `.drift/mcp_servers.yaml` | MCP server configs | Per-project |
+| `~/.drift/mcp_servers.yaml` | MCP server configs | Global |
+| `.drift/loops/<name>/loop.yaml` | Workflow definitions | Per-project |
+| `~/.drift/loops/<name>/loop.yaml` | Workflow definitions | Global |
+| `~/.drift/keys/drift.key` | Signing private key | Global |
+| `~/.drift/keys/trusted/*.pub` | Trusted public keys | Global |
+
+Project-level configs override global configs. MCP servers are merged by name; workflows are searched project-first.
+
+### MCP Server Config (`mcp_servers.yaml`)
+
+```yaml
+servers:
+  - name: filesystem
+    transport: stdio
+    command: npx
+    args: ["-y", "@modelcontextprotocol/server-filesystem", "."]
+    description: "Local filesystem access"
+    enabled: true
+    env:
+      NODE_ENV: production
+
+  - name: remote-api
+    transport: http
+    url: https://mcp.example.com/api
+    auth_header: "Bearer sk-xxx"
+    description: "Remote MCP API"
+    enabled: true
+```
+
+You can also edit this file directly — the `drift mcp` commands are shortcuts.
+
+## Workflows
+
+Workflows are YAML files that define multi-step agent loops. Each step has a type, configuration, and transition rules that route to the next step.
+
+### Workflow Structure
+
+```yaml
+name: my-workflow
+description: "What this workflow does"
+globals:
+  tools: [file/read, file/write, shell/exec]  # tool whitelist
+  max_tool_iterations: 20                      # default: 5
+  timeout_seconds: 300                         # per-step timeout
+steps:
+  - id: step-1
+    type: initialize
+    config:
+      goal: "Complete the assigned task"
+      system_prompt: "You are a helpful assistant."
+    transitions:
+      - condition: on_complete
+        next: step-2
+
+  - id: step-2
+    type: agent_turn
+    config:
+      prompt: "Summarize the current state."
+      max_tool_iterations: 10
+    transitions:
+      - condition: on_success
+        next: step-3
+      - condition: on_failure
+        next: end
+
+  - id: step-3
+    type: evaluate
+    config:
+      goal_check_prompt: "Has the goal been met?"
+    transitions:
+      - condition: terminated
+        next: end
+      - condition: continue
+        next: step-2
+```
+
+### Step Types
+
+| Type | Purpose | Key Config |
+|------|---------|------------|
+| `initialize` | Set goal and system prompt | `goal`, `system_prompt` |
+| `agent_turn` | LLM interaction with tools | `prompt`, `tools`, `max_tool_iterations` |
+| `shell_command` | Run a shell command | `command`, `args`, `cwd` |
+| `http_call` | Make an HTTP request | `url`, `method`, `headers`, `body` |
+| `mcp_call` | Call a tool on an MCP server | `tool_name`, `arguments` |
+| `acp_session` | Spawn an ACP sub-session | `prompt`, `system_prompt` |
+| `evaluate` | Check if the goal is met | `goal_check_prompt` |
+
+### Transition Conditions
+
+Transitions are evaluated in order — the first match wins.
+
+| Condition | Matches when |
+|-----------|-------------|
+| `on_complete` | Step finished (always) |
+| `on_success` | `output.success == true` |
+| `on_failure` | `output.success == false` |
+| `on_timeout` | Output contains "timeout" |
+| `terminated` | Goal-met signal or output contains "complete"/"finished" |
+| `continue` | Always (catch-all, use last) |
+| `field == value` | Exact field match on step output data |
+| `/regex/` | Regex match against output text |
+
+### Built-in Workflows
+
+Drift ships with example workflows in `.drift/loops/`:
+
+| Workflow | Purpose |
+|----------|---------|
+| `default` | Generic 3-step: initialize → agent → evaluate |
+| `coding` | Code generation: init → approach → tests → evaluate |
+| `research` | Research: init → learned → needs → evaluate |
+| `aia-pm` | PM orchestration: init → glance → delegate → verify → record → evaluate |
+| `trae-delegate` | Trae CN delegation loop with session monitoring |
+
+**Load a custom workflow:**
+
+```bash
+# Put your workflow here
+cp my-workflow.yaml .drift/loops/my-workflow/loop.yaml
+
+# Run it
+drift loops --run my-workflow
+```
+
+## Drift Script
+
+Drift Script is a JavaScript-like DSL with first-class AI primitives. Files use the `.drift` extension.
+
+### Language Basics
+
+```javascript
+// Variables
+let counter = 0;
+const name = "Drift";
+
+// Functions (sync and async)
+function add(a, b) {
+    return a + b;
+}
+
+async function fetchData(url) {
+    const result = await http.get(url);
+    return result.body;
+}
+
+// Control flow
+if (counter < 10) {
+    counter = counter + 1;
+}
+
+while (counter < 5) {
+    counter = counter + 1;
+}
+
+for (const item of [1, 2, 3]) {
+    console.log(item);
+}
+
+// Try/catch
+try {
+    const data = fs.read("/nonexistent");
+} catch (e) {
+    console.error("File not found");
+}
+
+// Template literals
+const greeting = `Hello, ${name}!`;
+```
+
+### Standard Library (B1)
+
+**File system (`fs`):**
+
+```javascript
+const content = fs.read("./config.json");
+fs.write("./output.txt", "generated content");
+fs.append("./log.txt", "new entry\n");
+fs.copy("./src.txt", "./dest.txt");
+fs.move("./old.txt", "./new.txt");
+fs.delete("./temp.txt");
+const exists = fs.exists("./file.txt");        // boolean
+const info = fs.info("./file.txt");            // { size, modified, ... }
+const files = fs.glob("**/*.rs");              // string[]
+const matches = fs.grep("TODO", "./src/");     // { file, line, text }[]
+const lines = fs.readLines("./data.csv");      // string[]
+```
+
+**Shell (`shell`):**
+
+```javascript
+const result = shell.exec("git status");
+// { stdout: "...", stderr: "...", code: 0 }
+```
+
+**HTTP (`http`):**
+
+```javascript
+const res = http.get("https://api.example.com/data");
+// { status: 200, headers: {...}, body: "..." }
+
+const res = http.post("https://api.example.com/submit");
+const res = http.fetch("https://api.example.com/data", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ key: "value" })
+});
+```
+
+**Logging (`console` / `log`):**
+
+```javascript
+console.log("Info message");
+console.error("Error message");
+log.info("Structured log");
+log.warn("Warning");
+log.error("Error");
+log.debug("Debug detail");
+```
+
+### AI Primitives (B2)
+
+These require a running agent or provider context. The `llm` object is the primary AI interface.
+
+| Method | Returns | Description |
+|--------|---------|-------------|
+| `llm.chat(messages)` | `{ text, finished, tool_calls }` | Single-turn text generation |
+| `llm.stream(messages)` | `{ text, chunks }` | Streaming generation with character chunks |
+| `llm.structured(prompt, schema?)` | `{ data, raw, schema? }` | JSON-structured output via system prompt injection |
+| `llm.embed(texts)` | `{ embeddings, model, dimensions }` | Embedding vectors (hash-based mock) |
+| `llm.countTokens(messages)` | `{ total, per_message }` | Rough token count estimate |
+| `llm.conversation()` | `Conversation` | Stateful multi-turn chat with tool-calling support |
+
+```javascript
+// Simple chat
+const reply = await llm.chat([
+    { role: "system", content: "You are helpful." },
+    { role: "user", content: "Explain Rust ownership." }
+]);
+console.log(reply.text);
+
+// Structured output (JSON schema)
+const parsed = await llm.structured(
+    "Extract name and age from: Alice is 30 years old.",
+    { type: "object", properties: { name: { type: "string" }, age: { type: "number" } } }
+);
+// parsed.data.name === "Alice"
+
+// Stateful conversation with tool calling (see Tools section below)
+const conv = llm.conversation();
+const result = conv.send(
+    [{ role: "user", content: "Read Cargo.toml and list the dependencies" }],
+    ["file/read"]
+);
+
+// MCP tool calls
+const tools = mcp.listTools();
+const result = await mcp.call("server-name.tool-name", { arg: "value" });
+
+// ACP sub-sessions
+const session = await acp.create("Refactor this module for better performance");
+
+// Workflow execution
+await workflow.run("coding");
+```
+
+### Script Metadata
+
+Scripts can export a `config` object used by `drift run --list`:
+
+```javascript
+export const config = {
+    description: "Analyzes a codebase and generates a summary report",
+    version: "1.0.0",
+};
+```
+
+### Imports
+
+```javascript
+import { helper } from "./utils.drift";
+import { format as fmt } from "../lib/formatting.drift";
+
+const result = helper();
+const text = fmt("hello");
+```
+
+### Script Signing
+
+```bash
+# Generate keys (once)
+drift keygen
+
+# Sign a script
+drift sign ./tools/my-tool.drift
+
+# Verify and run (default behavior)
+drift run ./tools/my-tool.drift
+
+# Skip verification (development only)
+drift run --allow-untrusted ./tools/my-tool.drift
+```
+
+## Tools
+
+Drift has three tool systems that serve different purposes. Understanding how they connect is key to building effective agents.
+
+### Architecture
+
+```
+┌─ Drift Script ─────────────────────────────────────────────┐
+│                                                            │
+│  extensions.tool.register()   ──>  ToolRegistry <──┐       │
+│  mcp.call()                   ──>  McpClient       │       │
+│  llm.conversation().send()    ──>  provider ───────┘       │
+│                                                            │
+└────────────────────────────────────────────────────────────┘
+```
+
+- **ToolRegistry** — Rust-native tools (`file/read`, `shell/exec`, etc.) plus script-registered tools
+- **McpClient** — external MCP server processes (stdio or HTTP)
+- **Provider** — the LLM (OpenAI, Anthropic, etc.) that decides *which* tools to call
+
+### 1. Built-in Agent Tools
+
+These are registered in the ToolRegistry at build time and available in server/workflow mode:
+
+| Tool | Description |
+|------|-------------|
+| `file/read` | Read file contents |
+| `file/write` | Write or create a file |
+| `file/edit` | Apply a string replacement |
+| `file/append` | Append to a file |
+| `file/delete` | Delete a file |
+| `file/copy` | Copy a file |
+| `file/move` | Move or rename a file |
+| `file/exists` | Check if a file exists |
+| `file/info` | Get file metadata |
+| `file/glob` | Match files by glob pattern |
+| `file/grep` | Search file contents with regex |
+| `file/search` | Full-text search across files |
+| `directory/list` | List directory contents |
+| `directory/create` | Create a directory |
+| `shell/exec` | Execute a shell command |
+| `web/fetch` | Fetch a URL |
+| `web/download` | Download a file from URL |
+
+Tool access can be restricted per-workflow via `globals.tools` in the loop YAML.
+
+### 2. LLM-Driven Tool Calling (Conversation)
+
+`llm.conversation()` returns a stateful `Conversation` object that lets the LLM decide which tools to call, executes them, and loops until resolved:
+
+```javascript
+const conv = llm.conversation();
+
+// Send messages with a tool whitelist — the LLM picks tools from this list
+const result = conv.send(
+    [{ role: "user", content: "Find all TODO comments in the Rust source files" }],
+    ["file/glob", "file/read", "file/grep"]
+);
+// result: { text, finished, tool_calls, iterations }
+
+// Continue the conversation — history is preserved
+const followup = conv.send(
+    [{ role: "user", content: "Now summarize them by category" }],
+    ["file/read"]
+);
+
+// Inspect full conversation history
+const history = conv.history();
+
+// Manually append to history
+conv.append("system", "New context here");
+
+// Reset
+conv.clear();
+```
+
+| Conversation method | Returns | Description |
+|---------------------|---------|-------------|
+| `.send(messages, tools?)` | `{ text, finished, tool_calls, iterations }` | Sends messages, resolving tools by name from the ToolRegistry. Runs a multi-turn tool-calling loop (max 10 iterations by default). |
+| `.append(role, content)` | `{ success }` | Appends a message to conversation history without LLM interaction. |
+| `.history()` | `Message[]` | Returns the full message history. |
+| `.clear()` | `{ success }` | Clears conversation history. |
+
+**Key difference**: `llm.chat()` is single-turn — the LLM responds once and stops. `llm.conversation().send()` is multi-turn — the LLM can request tool calls, the system executes them, feeds results back, and repeats until the LLM produces a final text response.
+
+### 3. Direct MCP Tool Calls
+
+Call MCP tools directly from scripts without involving the LLM. Useful for deterministic operations:
+
+```javascript
+// List all tools across connected MCP servers
+const tools = mcp.listTools();
+
+// Call a tool by "server::tool" name
+const result = await mcp.call("filesystem::read_file", { path: "/tmp/data.json" });
+
+// Manage connections
+mcp.connect("my-server", "https://mcp.example.com/api");     // HTTP
+mcp.connect("local-tool", "npx", ["-y", "@scope/package"]);  // stdio
+mcp.disconnect("my-server");
+mcp.disconnectAll();
+```
+
+| MCP method | Description |
+|------------|-------------|
+| `mcp.listServers()` | List connected server names |
+| `mcp.listTools()` | List all tools across all servers |
+| `mcp.call(name, args)` | Execute a tool by `"server::tool"` name |
+| `mcp.connect(name, url)` | Connect HTTP-based MCP server |
+| `mcp.connect(name, command, args?)` | Connect stdio-based MCP server |
+| `mcp.disconnect(name)` | Disconnect a server |
+| `mcp.disconnectAll()` | Disconnect all servers |
+
+### 4. Custom Tools (extensions.tool)
+
+Register script-defined functions as tools in the shared ToolRegistry. Once registered, they appear alongside built-in tools for `conversation.send()`:
+
+```javascript
+// Register a simple tool
+extensions.tool.register("get_weather", (args) => {
+    return `Weather for ${args.city}: sunny, 22C`;
+});
+
+// Register a tool that uses stdlib
+extensions.tool.register("count_lines", (args) => {
+    const result = fs.readLines(args.path);
+    return `File ${args.path} has ${result.count} lines`;
+});
+
+// Now the LLM can use them
+const conv = llm.conversation();
+conv.send(
+    [{ role: "user", content: "What's the weather in Tokyo and how long is Cargo.toml?" }],
+    ["get_weather", "count_lines", "file/read"]
+);
+```
+
+The tool handler receives a single DriftValue argument (the input the LLM passes) and returns a DriftValue. If the function throws, the error becomes the tool result shown to the LLM.
+
+### 5. LLM Middleware (extensions.llm.use)
+
+Intercept requests before they reach the LLM and responses before they return to the script:
+
+```javascript
+extensions.llm.use({
+    pre_request: (ctx) => {
+        // ctx: { provider, model, messages }
+        // Append a system instruction to every request
+        const systemMsg = { role: "system", content: "Always respond in Chinese." };
+        return { ...ctx, messages: [systemMsg, ...ctx.messages] };
+    },
+    post_response: (ctx) => {
+        // ctx: { provider, model, messages, response }
+        // Redact sensitive patterns from the LLM output
+        const cleaned = ctx.response.replace(/API_KEY_\w+/g, "***");
+        return { ...ctx, response: cleaned };
+    }
+});
+```
+
+| Hook | Receives | Must return | Purpose |
+|------|----------|-------------|---------|
+| `pre_request` | `{ provider, model, messages }` | Modified context | Transform messages before LLM call |
+| `post_response` | `{ provider, model, messages, response }` | Modified context | Transform LLM output |
+
+### 6. Custom Providers (extensions.provider)
+
+Register new LLM providers at runtime:
+
+```javascript
+extensions.provider.register("my-llm", {
+    type: "openai",
+    model: "gpt-4o-mini",
+    api_key: process.env.MY_API_KEY,
+    base_url: "https://api.example.com/v1",
+    max_tokens: 4096,
+    temperature: 0.7,
+});
+```
+
+### Quick Reference
+
+| Goal | Use |
+|------|-----|
+| Simple LLM question | `llm.chat(messages)` |
+| LLM that uses tools | `llm.conversation().send(messages, ["tool1", "tool2"])` |
+| Direct tool execution (no LLM) | `mcp.call("server::tool", args)` |
+| Define a new tool for LLM | `extensions.tool.register("name", handler)` |
+| Intercept/modify LLM I/O | `extensions.llm.use({ pre_request, post_response })` |
+| Add an LLM provider | `extensions.provider.register("name", config)` |
+
+## Common Patterns
+
+### Pattern: Code Review Bot
+
+```yaml
+# .drift/loops/code-review/loop.yaml
+name: code-review
+description: "Reviews code changes and suggests improvements"
+globals:
+  tools: [file/read, file/grep, file/glob, shell/exec]
+steps:
+  - id: init
+    type: initialize
+    config:
+      goal: "Review the staged changes and report issues"
+    transitions:
+      - condition: on_complete
+        next: gather
+
+  - id: gather
+    type: shell_command
+    config:
+      command: git
+      args: ["diff", "--staged"]
+    transitions:
+      - condition: on_success
+        next: review
+      - condition: on_failure
+        next: end
+
+  - id: review
+    type: agent_turn
+    config:
+      prompt: "Review the git diff above. Check for bugs, security issues, and style problems."
+    transitions:
+      - condition: on_complete
+        next: evaluate
+
+  - id: evaluate
+    type: evaluate
+    config:
+      goal_check_prompt: "Has the review been completed?"
+    transitions:
+      - condition: terminated
+        next: end
+      - condition: continue
+        next: review
+```
+
+### Pattern: Daily Standup Script
+
+```javascript
+// standup.drift
+export const config = {
+    description: "Generates a daily standup summary from git history",
+};
+
+const today = shell.exec('git log --since="midnight" --format="%h %s" --author="$(git config user.name)"');
+const yesterday = shell.exec('git log --since="yesterday.midnight" --until="midnight" --format="%h %s" --author="$(git config user.name)"');
+
+const prompt = `Generate a standup update from this git activity:
+
+Yesterday:
+${yesterday.stdout}
+
+Today (so far):
+${today.stdout}
+
+Format: "Yesterday I... Today I... Blockers: none"`;
+
+const standup = await llm.chat([{ role: "user", content: prompt }]);
+console.log(standup);
+```
+
+### Pattern: Bulk File Processor
+
+```javascript
+// process-files.drift
+export const config = {
+    description: "Process all .md files in a directory",
+};
+
+const files = fs.glob("docs/**/*.md");
+
+for (const file of files) {
+    const content = fs.read(file);
+    // Process each file
+    const processed = content.replace(/old-pattern/g, "new-pattern");
+    if (processed !== content) {
+        fs.write(file, processed);
+        console.log(`Updated: ${file}`);
+    }
+}
+
+console.log(`Processed ${files.length} files`);
+```
+
+## Comprehensive Example: Project Analyzer
+
+This is a complete, runnable `.drift` script demonstrating how Drift Script features compose in practice. It scans a project's source files, measures line counts, fetches git history, assesses health via a scoring rubric, calls an LLM for AI analysis, and writes a structured markdown report — all in a single cohesive tool.
+
+```javascript
+// Project Analyzer — comprehensive Drift Script example
+export const config = {
+    description: "Analyzes a project and generates a structured report",
+    version: "1.0.0",
+};
+
+// ---- Language Feature Demonstrations ----
+
+// 1. Arrow function with expression body
+const greet = (name) => `Hello, ${name}!`;
+
+// 2. Closure factory (captures outer variable)
+function makeCounter(start) {
+    let n = start;
+    return () => { n = n + 1; return n; };
+}
+
+// 3. Default parameters
+function describe(count, noun = "item") {
+    if (count === 1) { return `1 ${noun}`; }
+    return `${count} ${noun}s`;
+}
+
+// 4. Recursive function
+function factorial(n) {
+    if (n <= 1) { return 1; }
+    return n * factorial(n - 1);
+}
+
+// 5. Higher-order function (takes function, returns value)
+function twice(fn, x) {
+    return fn(fn(x));
+}
+
+// 6. Arrow function with block body
+const isEven = (n) => {
+    if (n % 2 === 0) { return true; }
+    return false;
+};
+
+// ---- Analysis Logic ----
+
+// 7. Count files matching a glob pattern
+function countFiles(pattern) {
+    let count = 0;
+    try {
+        const result = fs.glob(pattern);
+        const files = result.matches;
+        for (const f of files) {
+            count = count + 1;
+        }
+    } catch (e) {
+        console.error(`Cannot glob ${pattern}: ${e}`);
+    }
+    return count;
+}
+
+// 8. Count lines across all matching files
+function countLines(pattern) {
+    let total = 0;
+    try {
+        const globResult = fs.glob(pattern);
+        const files = globResult.matches;
+        for (const file of files) {
+            try {
+                const fileResult = fs.readLines(file);
+                const lines = fileResult.lines;
+                for (const line of lines) {
+                    total = total + 1;
+                }
+            } catch (e) {
+                // Skip unreadable files
+            }
+        }
+    } catch (e) {
+        console.error(`Line scan failed: ${e}`);
+    }
+    return total;
+}
+
+// 9. Check if a file exists (ternary operator)
+function fileStatus(path) {
+    return fs.exists(path) ? "exists" : "missing";
+}
+
+// ---- Risk Assessment ----
+
+// 10. Nested if/else with compound assignment
+function assessHealth(sourceCount, lineCount, testCount) {
+    let score = 100;
+    let grade = "F";
+
+    if (sourceCount === 0) {
+        score = 0;
+        grade = "F";
+    } else {
+        if (lineCount > 10000) {
+            score -= 20;
+        } else {
+            if (lineCount > 5000) {
+                score -= 10;
+            }
+        }
+
+        if (testCount === 0) {
+            score -= 25;
+        } else {
+            if (testCount < 3) {
+                score -= 10;
+            }
+        }
+    }
+
+    if (score < 0) { score = 0; }
+    if (score > 100) { score = 100; }
+
+    if (grade === "F") {
+        if (sourceCount > 0) {
+            if (score >= 80) { grade = "A"; }
+            else { if (score >= 60) { grade = "B"; }
+            else { if (score >= 40) { grade = "C"; }
+            else { grade = "D"; } } }
+        }
+    }
+
+    return { health_score: score, health_grade: grade };
+}
+
+// ---- Report Generation ----
+
+// 11. Build report using template literals
+function makeReport(sourceCount, testCount, lineCount, health, gitOutput, aiOutput) {
+    const counter = makeCounter(0);
+    const n1 = counter();
+    const n2 = counter();
+    const n3 = counter();
+
+    const r = `# Project Analysis Report
+
+## Summary
+- Source files: ${sourceCount}
+- Test files: ${testCount}
+- Lines scanned: ${lineCount}
+- Health: ${health.health_score}/100 (Grade ${health.health_grade})
+
+## Feature Showcase
+- Closure counter: ${n1}, ${n2}, ${n3}
+- Arrow: ${greet("Drift")}
+- Default params: ${describe(3)} | ${describe(1, "file")}
+- Recursive 5! = ${factorial(5)}
+- Higher-order twice(inc, 3): ${twice((x) => x + 1, 3)}
+- isEven(7) = ${isEven(7)}, isEven(8) = ${isEven(8)}
+- Type checks: number=${typeof 42}, string=${typeof "hi"}, bool=${typeof true}
+
+## Git Activity
+${gitOutput}
+
+## AI Analysis
+${aiOutput}
+`;
+    return r;
+}
+
+// ---- Main Orchestration ----
+
+async function main() {
+    console.log("=== Drift Project Analyzer ===");
+
+    let outputPath = "health-report.md";
+
+    try {
+        // Phase 1: Scan source files
+        const sourceCount = countFiles("**/*.rs");
+        const testCount = countFiles("**/*test*.rs");
+        console.log(`${sourceCount} source files, ${testCount} test files`);
+
+        // Phase 2: Count lines
+        const lineCount = countLines("**/*.rs");
+        console.log(`${lineCount} lines scanned`);
+
+        // Phase 3: Git history
+        let gitOutput = "(no git available)";
+        try {
+            const gitResult = shell.exec("git log --oneline -5");
+            gitOutput = gitResult.stdout;
+        } catch (e) {
+            console.error(`Git failed: ${e}`);
+        }
+
+        // Phase 4: Health assessment
+        const health = assessHealth(sourceCount, lineCount, testCount);
+        console.log(`Health: ${health.health_score}/100 (${health.health_grade})`);
+
+        // Phase 5: AI analysis (with graceful fallback)
+        let aiText = "(AI not configured — set OPENAI_API_KEY or ANTHROPIC_API_KEY)";
+        try {
+            const aiResult = await llm.chat([
+                { role: "system", content: "You analyze codebases. Be concise." },
+                { role: "user", content: `Analyze: ${sourceCount} .rs files, ${testCount} tests, ${lineCount} lines, grade ${health.health_grade}.` }
+            ]);
+            aiText = aiResult.text;
+        } catch (e) {
+            console.error(`LLM unavailable: ${e}`);
+        }
+
+        // Phase 6: Build and write report
+        const report = makeReport(sourceCount, testCount, lineCount, health, gitOutput, aiText);
+        fs.write(outputPath, report);
+    } catch (e) {
+        console.error(`Analysis failed: ${e}`);
+        outputPath = null;
+    } finally {
+        if (outputPath !== null) {
+            console.log(`Report: ${fileStatus(outputPath)}`);
+        }
+    }
+
+    return outputPath;
+}
+
+// Entry point
+const out = await main();
+if (out !== null) {
+    console.log(`Done: ${out}`);
+} else {
+    console.log("Failed to generate report.");
+}
+```
+
+**Sample output** (run inside the drift repo):
+
+```
+=== Drift Project Analyzer ===
+69 source files, 1 test files
+38857 lines scanned
+Health: 70/100 (B)
+```
+
+The generated `health-report.md` includes the full AI analysis, git history, and a feature showcase section proving every language feature is exercised.
+
+### Feature traceability
+
+| Feature | Where used |
+|---------|------------|
+| `const` / `let` | `greet`, `isEven`, all counters, `main` locals |
+| Arrow function (expression body) | `greet = (name) => ...` |
+| Arrow function (block body) | `isEven = (n) => { ... }` |
+| Default parameters | `describe(count, noun = "item")` |
+| Closure over captured variable | `makeCounter()` returns `() => { n = n + 1 }` |
+| Higher-order function | `twice(fn, x)` calls `fn(fn(x))` |
+| Recursive function | `factorial(n)` calls `factorial(n - 1)` |
+| `if`/`else` chains | `assessHealth()`, `isEven()` |
+| Nested `if`/`else` | `assessHealth()` grading logic |
+| `for-of` over `fs.glob().matches` | `countFiles()`, `countLines()` |
+| `for-of` over `fs.readLines().lines` | `countLines()` |
+| Compound assignment (`+=`, `-=`) | `assessHealth()` scoring |
+| `===` and `!==` strict equality | `count === 1`, `out !== null` |
+| `typeof` operator | `makeReport()` showcase |
+| Template literals | `makeReport()`, all `console.log()` calls |
+| Ternary operator (`? :`) | `fileStatus()` return expression |
+| `try`/`catch` | `countFiles()`, `countLines()`, `main()` inner LLM call |
+| `try`/`catch`/`finally` | `main()` top-level orchestration |
+| `export const config` | Top of file — `drift run --list` metadata |
+| Object creation `{ k: v }` | `assessHealth()` return, `llm.chat` messages |
+| Object property access `.prop` | `result.matches`, `aiResult.text`, `gitResult.stdout` |
+| `fs.glob` → `.matches` array | `countFiles()`, `countLines()` |
+| `fs.readLines` → `.lines` array | `countLines()` |
+| `fs.write` | `main()` report output |
+| `fs.exists` | `fileStatus()` verification |
+| `shell.exec` → `.stdout` | `main()` git history |
+| `console.log` / `console.error` | Progress and error reporting throughout |
+| `llm.chat` (async AI primitive) | `main()` with graceful API-key fallback |
+| `async` function + `await` | `main()` awaits `llm.chat()` |
+
+## Project Layout Conventions
+
+### Project-local
+
+```
+my-project/
+├── .drift/
+│   ├── mcp_servers.yaml       # Project MCP servers
+│   └── loops/
+│       ├── default/
+│       │   └── loop.yaml      # Default workflow
+│       └── custom/
+│           └── loop.yaml      # Custom workflow
+├── scripts/
+│   ├── deploy.drift           # Deploy script (run with: drift run ./scripts/deploy.drift)
+│   └── analyze.drift          # Analysis script
+└── src/
+    └── ...
+```
+
+### Global (`~/.drift/`)
+
+```
+~/.drift/
+├── config.yaml                # Provider configuration
+├── mcp_servers.yaml           # Global MCP servers
+├── keys/
+│   ├── drift.key              # Signing private key
+│   ├── drift.key.pub          # Default public key
+│   └── trusted/               # Trusted third-party public keys
+├── loops/                     # Global workflows
+│   └── <name>/
+│       └── loop.yaml
+├── scripts/                   # Global scripts (resolvable by name)
+│   ├── hello.drift            #   drift run hello
+│   ├── deploy.drift           #   drift run deploy
+│   └── utils/
+│       └── helper.drift       #   drift run utils/helper
+└── sessions/                  # Session persistence
+```
+
+## Environment Variables
+
+| Variable | Used by |
+|----------|---------|
+| `OPENAI_API_KEY` | OpenAI provider |
+| `ANTHROPIC_API_KEY` | Anthropic provider |
+| `DEEPSEEK_API_KEY` | DeepSeek provider |
+| `LLAMA_API_KEY` | Ollama provider |
+| `DRIFT_LOOPS_DIR` | Workflow search path (overrides default) |
