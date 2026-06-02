@@ -129,6 +129,7 @@ impl Interpreter {
                 async_,
                 params,
                 body,
+                ..
             } => {
                 let func = DriftFunction {
                     name: Some(name.clone()),
@@ -143,7 +144,7 @@ impl Interpreter {
                 self.env.define_const(name.clone(), value.clone());
                 Ok(DriftValue::Undefined)
             }
-            Stmt::ExportDecl { decl } => {
+            Stmt::ExportDecl { decl, .. } => {
                 let result = self.eval_stmt(decl).await?;
                 if let Stmt::VariableDecl { name, .. } = decl.as_ref()
                     && let Some(value) = self.env.get(name) {
@@ -151,7 +152,7 @@ impl Interpreter {
                 } else if let Stmt::FunctionDecl { name, .. } = decl.as_ref()
                     && let Some(value) = self.env.get(name) {
                         self.env.mark_exported(name.clone(), value);
-                } else if let Stmt::Expr(_) = decl.as_ref() {
+                } else if let Stmt::Expr { .. } = decl.as_ref() {
                     self.env.define_const("default".to_string(), result.clone());
                     self.env.mark_exported("default".to_string(), result.clone());
                 }
@@ -163,6 +164,7 @@ impl Interpreter {
                 cond,
                 then_branch,
                 else_branch,
+                ..
             } => {
                 let cond_value = self.eval_expr_inner(cond).await?;
                 if cond_value.is_truthy() {
@@ -181,6 +183,7 @@ impl Interpreter {
                 var,
                 iterable,
                 body,
+                ..
             } => {
                 let iterable_value = self.eval_expr_inner(iterable).await?;
                 let items = match iterable_value {
@@ -209,7 +212,7 @@ impl Interpreter {
                 }
                 Ok(result)
             }
-            Stmt::While { cond, body } => {
+            Stmt::While { cond, body, .. } => {
                 let mut result = DriftValue::Undefined;
                 loop {
                     let cond_value = self.eval_expr_inner(cond).await?;
@@ -222,7 +225,7 @@ impl Interpreter {
                 }
                 Ok(result)
             }
-            Stmt::Return { value } => {
+            Stmt::Return { value, .. } => {
                 let value = if let Some(expr) = value {
                     self.eval_expr_inner(expr).await?
                 } else {
@@ -230,7 +233,7 @@ impl Interpreter {
                 };
                 Err(RuntimeError::Return(value))
             }
-            Stmt::Throw { value } => {
+            Stmt::Throw { value, .. } => {
                 let value = self.eval_expr_inner(value).await?;
                 Err(RuntimeError::User(value))
             }
@@ -239,6 +242,7 @@ impl Interpreter {
                 catch_var,
                 catch_body,
                 finally,
+                ..
             } => {
                 let try_env = self.env.child_scope();
                 let mut try_interp = Interpreter::with_env(try_env);
@@ -290,12 +294,12 @@ impl Interpreter {
                     }
                 }
             }
-            Stmt::Block(stmts) => {
+            Stmt::Block { body, .. } => {
                 let block_env = self.env.child_scope();
                 let mut block_interp = Interpreter::with_env(block_env);
-                block_interp.evaluate(stmts).await
+                block_interp.evaluate(body).await
             }
-            Stmt::Expr(expr) => self.eval_expr_inner(expr).await,
+            Stmt::Expr { expr, .. } => self.eval_expr_inner(expr).await,
         }
     }
 
@@ -339,7 +343,10 @@ impl Interpreter {
                 body,
             } => {
                 let body_stmts = match body {
-                    LambdaBody::Expr(e) => vec![Stmt::Expr(*e.clone())],
+                    LambdaBody::Expr(e) => vec![Stmt::Expr {
+                        expr: *e.clone(),
+                        span: Span::default(),
+                    }],
                     LambdaBody::Block(stmts) => stmts.clone(),
                 };
                 let func = DriftFunction {
@@ -364,15 +371,10 @@ impl Interpreter {
             Expr::Member { object, property } => {
                 let obj_value = self.eval_expr(object).await?;
                 match obj_value {
-                    DriftValue::Object(map) => map
+                    DriftValue::Object(map) => Ok(map
                         .get(property)
                         .cloned()
-                        .ok_or_else(|| {
-                            RuntimeError::Reference(format!(
-                                "property '{}' not found",
-                                property
-                            ))
-                        }),
+                        .unwrap_or(DriftValue::Undefined)),
                     _ => Err(RuntimeError::Type(
                         "cannot access property on non-object value".to_string(),
                     )),

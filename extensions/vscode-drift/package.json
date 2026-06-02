@@ -3,6 +3,7 @@
   "displayName": "Drift Script",
   "description": "VSCode extension for Drift Script language support with syntax highlighting, snippets, and LSP integration.",
   "version": "0.1.0",
+  "icon": "assets/icon.png",
   "publisher": "drift-ai",
   "engines": {
     "vscode": "^1.80.0"
@@ -20,9 +21,7 @@
     "agent",
     "lsp"
   ],
-  "activationEvents": [
-    "onLanguage:drift"
-  ],
+  "activationEvents": [],
   "main": "./out/extension.js",
   "contributes": {
     "languages": [
@@ -63,12 +62,100 @@
           "type": "string",
           "default": "127.0.0.1",
           "description": "Host address for Drift LSP server"
+        },
+        "drift.binaryPath": {
+          "type": "string",
+          "default": "drift",
+          "description": "Path to the drift CLI binary for run/check commands"
         }
       }
+    },
+    "commands": [
+      {
+        "command": "drift.startLsp",
+        "title": "Start LSP Server",
+        "category": "Drift"
+      },
+      {
+        "command": "drift.stopLsp",
+        "title": "Stop LSP Server",
+        "category": "Drift"
+      },
+      {
+        "command": "drift.restartLsp",
+        "title": "Restart LSP Server",
+        "category": "Drift"
+      },
+      {
+        "command": "drift.check",
+        "title": "Check Script",
+        "category": "Drift"
+      },
+      {
+        "command": "drift.run",
+        "title": "Run Script",
+        "category": "Drift"
+      },
+      {
+        "command": "drift.format",
+        "title": "Format Document",
+        "category": "Drift"
+      },
+      {
+        "command": "drift.showOutput",
+        "title": "Show Output",
+        "category": "Drift"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "drift.run",
+        "key": "ctrl+shift+f5",
+        "when": "editorLangId == drift"
+      },
+      {
+        "command": "drift.check",
+        "key": "ctrl+shift+v",
+        "when": "editorLangId == drift"
+      }
+    ],
+    "menus": {
+      "editor/context": [
+        {
+          "command": "drift.run",
+          "when": "editorLangId == drift",
+          "group": "drift@1"
+        },
+        {
+          "command": "drift.check",
+          "when": "editorLangId == drift",
+          "group": "drift@2"
+        },
+        {
+          "command": "drift.format",
+          "when": "editorLangId == drift",
+          "group": "drift@3"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "drift.restartLsp",
+          "when": "editorLangId == drift"
+        },
+        {
+          "command": "drift.startLsp",
+          "when": "editorLangId == drift"
+        },
+        {
+          "command": "drift.stopLsp",
+          "when": "editorLangId == drift"
+        }
+      ]
     }
   },
   "scripts": {
-    "vscode:prepublish": "npm run compile",
+    "vscode:prepublish": "npm run bundle:binary && npm run compile",
+    "bundle:binary": "cargo build --release -p drift-lsp && node -e \"const fs=require('fs');const p=require('path');const d=p.join(__dirname,'bin');fs.mkdirSync(d,{recursive:true});const src=p.join(__dirname,'..','..','target','release',process.platform==='win32'?'drift-lsp.exe':'drift-lsp');fs.copyFileSync(src,p.join(d,process.platform==='win32'?'drift-lsp.exe':'drift-lsp'));fs.chmodSync(p.join(d,'drift-lsp'),0o755);\"",
     "compile": "tsc -p ./",
     "watch": "tsc -watch -p ./",
     "pretest": "npm run compile && npm run lint",
@@ -78,30 +165,29 @@
     "publish": "vsce publish"
   },
   "devDependencies": {
-    "@types/vscode": "^1.80.0",
-    "@types/node": "^18.0.0",
-    "@types/mocha": "^10.0.0",
     "@types/glob": "^8.0.0",
+    "@types/mocha": "^10.0.0",
+    "@types/node": "^18.0.0",
+    "@types/vscode": "^1.80.0",
     "@typescript-eslint/eslint-plugin": "^5.0.0",
     "@typescript-eslint/parser": "^5.0.0",
     "eslint": "^8.0.0",
     "glob": "^8.0.0",
     "mocha": "^10.0.0",
     "typescript": "^5.0.0",
-    "vscode-test": "^1.5.0",
-    "vsce": "^2.0.0"
+    "vsce": "^2.0.0",
+    "vscode-test": "^1.5.0"
   },
   "dependencies": {
-    "vscode-languageclient": "^9.0.0",
-    "net": "^1.0.2"
+    "vscode-languageclient": "^9.0.0"
   },
   "repository": {
     "type": "git",
-    "url": "https://github.com/drift-ai/drift.git"
+    "url": "https://github.com/LeafAI/Drift.git"
   },
   "license": "MIT",
   "bugs": {
-    "url": "https://github.com/drift-ai/drift/issues"
+    "url": "https://github.com/LeafAI/Drift/issues"
   },
-  "homepage": "https://github.com/drift-ai/drift#readme"
+  "homepage": "https://github.com/LeafAI/Drift#readme"
 }

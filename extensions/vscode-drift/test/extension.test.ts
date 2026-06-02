@@ -189,13 +189,16 @@ suite('Drift Script VSCode Extension Tests', () => {
     assert.ok(extContent.includes('export function deactivate'), 'Should export deactivate function');
   });
 
-  test('LSP Activation: Extension should connect to TCP port 2099 by default', () => {
+  test('LSP Activation: Extension should spawn bundled binary or fall back to TCP', () => {
     const extPath = path.join(extensionRoot, 'src/extension.ts');
     const extContent = fs.readFileSync(extPath, 'utf8');
 
     assert.ok(extContent.includes('2099'), 'Should reference default port 2099');
     assert.ok(extContent.includes('net.connect'), 'Should use net.connect for TCP connection');
     assert.ok(extContent.includes('LanguageClient'), 'Should use LanguageClient');
+    assert.ok(extContent.includes('child_process'), 'Should use child_process for spawning binary');
+    assert.ok(extContent.includes('getBinaryPath'), 'Should resolve bundled binary path');
+    assert.ok(extContent.includes('findFreePort'), 'Should find a free port dynamically');
   });
 
   test('Extension Packaging: package.json should have required fields', () => {

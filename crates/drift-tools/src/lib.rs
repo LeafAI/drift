@@ -61,6 +61,7 @@ pub use mcp_config::{McpConfigError, McpConfigSource, McpServerConfig, McpServer
 pub use tools::directory::{DirectoryCreateTool, DirectoryListTool};
 pub use tools::file::{FileGrepTool, FileInfoTool, FileReadTool, FileSearchTool, FileWriteTool};
 pub use tools::file_ops::{FileAppendTool, FileCopyTool, FileDeleteTool, FileEditTool, FileExistsTool, FileGlobTool, FileMoveTool};
+pub use tools::script::ScriptExecTool;
 pub use tools::shell::ShellExecTool;
 pub use tools::web::{WebDownloadTool, WebFetchTool};
 

@@ -5,6 +5,8 @@ edition = "2024"
 
 [dependencies]
 drift-core = { path = "../drift-core" }
+drift-script = { path = "../drift-script" }
+drift-script-stdlib = { path = "../drift-script-stdlib" }
 agent-client-protocol = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

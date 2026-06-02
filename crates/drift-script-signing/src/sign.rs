@@ -13,7 +13,7 @@ use thiserror::Error;
 use crate::keygen::{load_signing_key, KeyError};
 
 /// The prefix used for signature lines in Drift script files.
-pub const SIGNATURE_PREFIX: &str = "# drift-sig:";
+pub const SIGNATURE_PREFIX: &str = "// drift-sig:";
 
 /// Errors that can occur during script signing operations.
 #[derive(Error, Debug)]
@@ -127,7 +127,7 @@ mod tests {
 
     #[test]
     fn test_extract_signable_content_removes_signature() {
-        let content = "const x = 42;\nconsole.log(x);\n# drift-sig: abc123\n";
+        let content = "const x = 42;\nconsole.log(x);\n// drift-sig: abc123\n";
         let result = extract_signable_content(content);
         assert!(!result.contains(SIGNATURE_PREFIX));
         assert!(result.contains("const x = 42;"));
@@ -143,7 +143,7 @@ mod tests {
 
     #[test]
     fn test_extract_signable_content_multiple_signatures() {
-        let content = "const x = 42;\n# drift-sig: first\nconsole.log(x);\n# drift-sig: second\n";
+        let content = "const x = 42;\n// drift-sig: first\nconsole.log(x);\n// drift-sig: second\n";
         let result = extract_signable_content(content);
         assert!(!result.contains("first"));
         assert!(!result.contains("second"));
@@ -210,7 +210,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let signing_key = generate_test_keypair(&dir);
 
-        let original_sig = "# drift-sig: OLD_SIGNATURE\n";
+        let original_sig = "// drift-sig: OLD_SIGNATURE\n";
         let script_content = "const x = 42;\nconsole.log(x);\n".to_string() + original_sig;
         let script_path = create_test_script(&dir, "test.drift", &script_content);
 
@@ -241,7 +241,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let signing_key = generate_test_keypair(&dir);
 
-        let script_path = create_test_script(&dir, "only_sig.drift", "# drift-sig: abc\n");
+        let script_path = create_test_script(&dir, "only_sig.drift", "// drift-sig: abc\n");
         let result = sign_script_with_key(&script_path, &signing_key);
         assert!(matches!(result, Err(SignError::EmptyScript)));
     }
@@ -284,14 +284,14 @@ mod tests {
     #[test]
     fn test_signature_line_extraction_boundary() {
         let tests = vec![
-            ("# drift-sig: abc", true),
-            ("#drift-sig: abc", false),
-            ("# drift-sig:abc", true),
-            ("## drift-sig: abc", false),
-            (" # drift-sig: abc", false),
-            ("# drift-sig: ", true),
-            ("# DRIFT-SIG: abc", false),
-            ("# drift-sig:", true),
+            ("// drift-sig: abc", true),
+            ("//drift-sig: abc", false),
+            ("// drift-sig:abc", true),
+            ("/// drift-sig: abc", false),
+            (" // drift-sig: abc", false),
+            ("// drift-sig: ", true),
+            ("// DRIFT-SIG: abc", false),
+            ("// drift-sig:", true),
         ];
 
         for (input, expected) in tests {

@@ -100,13 +100,14 @@ impl Compiler {
                 async_,
                 params,
                 body,
+                ..
             } => {
                 let func_idx = self.compile_named_function(name, *async_, params, body)?;
                 let slot = self.add_local(name.clone());
                 self.emit(OpCode::NewFunction, func_idx);
                 self.emit(OpCode::StoreLocal, slot);
             }
-            Stmt::ExportDecl { decl } => {
+            Stmt::ExportDecl { decl, .. } => {
                 self.compile_stmt(decl)?;
                 match decl.as_ref() {
                     Stmt::VariableDecl { name, .. } | Stmt::FunctionDecl { name, .. } => {
@@ -124,6 +125,7 @@ impl Compiler {
                 cond,
                 then_branch,
                 else_branch,
+                ..
             } => {
                 self.compile_expr(cond)?;
                 let jump_to_else = self.emit_jump(OpCode::JumpIfFalse);
@@ -141,10 +143,11 @@ impl Compiler {
                 var,
                 iterable,
                 body,
+                ..
             } => {
                 self.compile_for_of(var, iterable, body)?;
             }
-            Stmt::While { cond, body } => {
+            Stmt::While { cond, body, .. } => {
                 let loop_start = self.current_offset();
                 self.compile_expr(cond)?;
                 let exit_jump = self.emit_jump(OpCode::JumpIfFalse);
@@ -152,10 +155,10 @@ impl Compiler {
                 self.emit_jump_back(OpCode::Jump, loop_start);
                 self.patch_jump(exit_jump);
             }
-            Stmt::Return { value } => {
+            Stmt::Return { value, .. } => {
                 self.compile_return(value.as_ref())?;
             }
-            Stmt::Throw { value } => {
+            Stmt::Throw { value, .. } => {
                 self.compile_expr(value)?;
                 self.emit_no_op(OpCode::Throw);
             }
@@ -164,15 +167,16 @@ impl Compiler {
                 catch_var,
                 catch_body,
                 finally,
+                ..
             } => {
                 self.compile_try(body, catch_var, catch_body, finally)?;
             }
-            Stmt::Block(stmts) => {
+            Stmt::Block { body, .. } => {
                 self.begin_scope();
-                self.compile_block(stmts)?;
+                self.compile_block(body)?;
                 self.end_scope();
             }
-            Stmt::Expr(expr) => {
+            Stmt::Expr { expr, .. } => {
                 self.compile_expr(expr)?;
             }
         }
@@ -406,6 +410,7 @@ impl Compiler {
         let body_stmts = match body {
             LambdaBody::Expr(e) => vec![Stmt::Return {
                 value: Some(*e.clone()),
+                span: Span::default(),
             }],
             LambdaBody::Block(stmts) => stmts.clone(),
         };

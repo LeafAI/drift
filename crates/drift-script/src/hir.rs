@@ -2,6 +2,31 @@
 
 use serde::{Deserialize, Serialize};
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Default)]
+pub struct Span {
+    pub start: u32,
+    pub end: u32,
+}
+
+impl Span {
+    pub const fn new(start: u32, end: u32) -> Self {
+        Self { start, end }
+    }
+
+    pub fn is_synthetic(&self) -> bool {
+        self.start == 0 && self.end == 0
+    }
+}
+
+impl From<oxc_span::Span> for Span {
+    fn from(s: oxc_span::Span) -> Self {
+        Self {
+            start: s.start,
+            end: s.end,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum Stmt {
     VariableDecl {
@@ -9,52 +34,89 @@ pub enum Stmt {
         mutable: bool,
         type_ann: Option<Type>,
         init: Option<Expr>,
+        span: Span,
     },
     FunctionDecl {
         name: String,
         async_: bool,
         params: Vec<Param>,
         body: Vec<Stmt>,
+        span: Span,
     },
     ExportDecl {
         decl: Box<Stmt>,
+        span: Span,
     },
     ImportDecl {
         specifiers: Vec<ImportSpec>,
         source: String,
+        span: Span,
     },
     ReExportDecl {
         specifiers: Vec<ImportSpec>,
         source: String,
+        span: Span,
     },
     If {
         cond: Expr,
         then_branch: Vec<Stmt>,
         else_branch: Option<Vec<Stmt>>,
+        span: Span,
     },
     ForOf {
         var: Box<Stmt>,
         iterable: Expr,
         body: Vec<Stmt>,
+        span: Span,
     },
     While {
         cond: Expr,
         body: Vec<Stmt>,
+        span: Span,
     },
     Return {
         value: Option<Expr>,
+        span: Span,
     },
     Throw {
         value: Expr,
+        span: Span,
     },
     Try {
         body: Vec<Stmt>,
         catch_var: Option<String>,
         catch_body: Option<Vec<Stmt>>,
         finally: Option<Vec<Stmt>>,
+        span: Span,
     },
-    Block(Vec<Stmt>),
-    Expr(Expr),
+    Block {
+        body: Vec<Stmt>,
+        span: Span,
+    },
+    Expr {
+        expr: Expr,
+        span: Span,
+    },
+}
+
+impl Stmt {
+    pub fn span(&self) -> Span {
+        match self {
+            Stmt::VariableDecl { span, .. }
+            | Stmt::FunctionDecl { span, .. }
+            | Stmt::ExportDecl { span, .. }
+            | Stmt::ImportDecl { span, .. }
+            | Stmt::ReExportDecl { span, .. }
+            | Stmt::If { span, .. }
+            | Stmt::ForOf { span, .. }
+            | Stmt::While { span, .. }
+            | Stmt::Return { span, .. }
+            | Stmt::Throw { span, .. }
+            | Stmt::Try { span, .. }
+            | Stmt::Block { span, .. }
+            | Stmt::Expr { span, .. } => *span,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

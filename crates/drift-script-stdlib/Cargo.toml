@@ -7,6 +7,7 @@ edition = "2024"
 drift-script = { path = "../drift-script" }
 tokio = { workspace = true, features = ["full"] }
 reqwest = { version = "0.12", features = ["json"] }
+serde_json = "1"
 glob = "0.3"
 ignore = "0.4"
 grep-regex = { workspace = true }
