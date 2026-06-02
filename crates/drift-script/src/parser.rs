@@ -45,9 +45,10 @@ impl Default for ScriptParser {
 fn lower_program(program: &Program) -> Result<Vec<Stmt>, LowerError> {
     let mut stmts = Vec::new();
     for directive in &program.directives {
-        stmts.push(Stmt::Expr(Expr::String(
-            directive.expression.value.to_string(),
-        )));
+        stmts.push(Stmt::Expr {
+            expr: Expr::String(directive.expression.value.to_string()),
+            span: directive.span.into(),
+        });
     }
     for stmt in &program.body {
         stmts.extend(lower_statement(stmt)?);
@@ -96,11 +97,17 @@ fn lower_statement(stmt: &Statement) -> Result<Vec<Stmt>, LowerError> {
         }
         Statement::BlockStatement(block) => {
             let stmts = lower_block_statement(block)?;
-            Ok(vec![Stmt::Block(stmts)])
+            Ok(vec![Stmt::Block {
+                body: stmts,
+                span: block.span.into(),
+            }])
         }
         Statement::ExpressionStatement(stmt) => {
             let expr = lower_expression(&stmt.expression)?;
-            Ok(vec![Stmt::Expr(expr)])
+            Ok(vec![Stmt::Expr {
+                expr,
+                span: stmt.span.into(),
+            }])
         }
         Statement::ImportDeclaration(decl) => {
             let stmt = lower_import_declaration(decl)?;
@@ -156,6 +163,7 @@ fn lower_variable_declaration(decl: &VariableDeclaration) -> Result<Vec<Stmt>, L
             mutable,
             type_ann: None,
             init,
+            span: declarator.span.into(),
         });
     }
 
@@ -179,6 +187,7 @@ fn lower_function_declaration(decl: &Function) -> Result<Stmt, LowerError> {
         async_,
         params,
         body,
+        span: decl.span.into(),
     })
 }
 
@@ -235,6 +244,7 @@ fn lower_if_statement(stmt: &IfStatement) -> Result<Stmt, LowerError> {
         cond,
         then_branch,
         else_branch,
+        span: stmt.span.into(),
     })
 }
 
@@ -279,6 +289,7 @@ fn lower_for_of_statement(stmt: &ForOfStatement) -> Result<Stmt, LowerError> {
         var: Box::new(var_stmt),
         iterable,
         body,
+        span: stmt.span.into(),
     })
 }
 
@@ -286,14 +297,22 @@ fn lower_while_statement(stmt: &WhileStatement) -> Result<Stmt, LowerError> {
     let cond = lower_expression(&stmt.test)?;
     let body = lower_statement_as_block(&stmt.body)?;
 
-    Ok(Stmt::While { cond, body })
+    Ok(Stmt::While {
+        cond,
+        body,
+        span: stmt.span.into(),
+    })
 }
 
 fn lower_do_while_statement(stmt: &DoWhileStatement) -> Result<Stmt, LowerError> {
     let cond = lower_expression(&stmt.test)?;
     let body = lower_statement_as_block(&stmt.body)?;
 
-    Ok(Stmt::While { cond, body })
+    Ok(Stmt::While {
+        cond,
+        body,
+        span: stmt.span.into(),
+    })
 }
 
 fn lower_return_statement(stmt: &ReturnStatement) -> Result<Stmt, LowerError> {
@@ -303,12 +322,18 @@ fn lower_return_statement(stmt: &ReturnStatement) -> Result<Stmt, LowerError> {
         .map(|e| lower_expression(e))
         .transpose()?;
 
-    Ok(Stmt::Return { value })
+    Ok(Stmt::Return {
+        value,
+        span: stmt.span.into(),
+    })
 }
 
 fn lower_throw_statement(stmt: &ThrowStatement) -> Result<Stmt, LowerError> {
     let value = lower_expression(&stmt.argument)?;
-    Ok(Stmt::Throw { value })
+    Ok(Stmt::Throw {
+        value,
+        span: stmt.span.into(),
+    })
 }
 
 fn lower_try_statement(stmt: &TryStatement) -> Result<Stmt, LowerError> {
@@ -333,6 +358,7 @@ fn lower_try_statement(stmt: &TryStatement) -> Result<Stmt, LowerError> {
         catch_var,
         catch_body,
         finally,
+        span: stmt.span.into(),
     })
 }
 
@@ -362,7 +388,11 @@ fn lower_import_declaration(decl: &ImportDeclaration) -> Result<Stmt, LowerError
         }
     }
 
-    Ok(Stmt::ImportDecl { specifiers, source })
+    Ok(Stmt::ImportDecl {
+        specifiers,
+        source,
+        span: decl.span.into(),
+    })
 }
 
 fn lower_export_named_declaration(decl: &ExportNamedDeclaration) -> Result<Vec<Stmt>, LowerError> {
@@ -384,12 +414,14 @@ fn lower_export_named_declaration(decl: &ExportNamedDeclaration) -> Result<Vec<S
         Ok(vec![Stmt::ReExportDecl {
             specifiers,
             source: source_str,
+            span: decl.span.into(),
         }])
     } else if let Some(declaration) = &decl.declaration {
         let stmts = lower_declaration(declaration)?;
         if stmts.len() == 1 {
             Ok(vec![Stmt::ExportDecl {
                 decl: Box::new(stmts.into_iter().next().unwrap()),
+                span: decl.span.into(),
             }])
         } else {
             Err(LowerError::InvalidExportDeclaration(
@@ -427,13 +459,18 @@ fn lower_export_default_declaration(decl: &ExportDefaultDeclaration) -> Result<S
             }
             Ok(Stmt::ExportDecl {
                 decl: Box::new(func_stmt),
+                span: decl.span.into(),
             })
         }
         _ => {
             if let Some(expr) = decl.declaration.as_expression() {
                 let expr = lower_expression(expr)?;
                 Ok(Stmt::ExportDecl {
-                    decl: Box::new(Stmt::Expr(expr)),
+                    decl: Box::new(Stmt::Expr {
+                        expr,
+                        span: decl.span.into(),
+                    }),
+                    span: decl.span.into(),
                 })
             } else {
                 Err(LowerError::InvalidExportDeclaration(
@@ -600,25 +637,26 @@ fn lower_call_expression(expr: &CallExpression) -> Result<Expr, LowerError> {
 }
 
 fn lower_member_expression(expr: &MemberExpression) -> Result<Expr, LowerError> {
-    let object = lower_expression(expr.object())?;
-
-    if expr.is_computed() {
-        Err(LowerError::UnsupportedSyntax(
-            "computed member access not supported".to_string(),
-        ))
-    } else {
-        let property = match expr.static_property_name() {
-            Some(name) => name.to_string(),
-            None => {
-                return Err(LowerError::UnsupportedSyntax(
-                    "invalid member expression".to_string(),
-                ))
-            }
-        };
-        Ok(Expr::Member {
-            object: Box::new(object),
-            property,
-        })
+    match expr {
+        MemberExpression::ComputedMemberExpression(computed) => {
+            let object = lower_expression(&computed.object)?;
+            let index = lower_expression(&computed.expression)?;
+            Ok(Expr::Index {
+                object: Box::new(object),
+                index: Box::new(index),
+            })
+        }
+        MemberExpression::StaticMemberExpression(static_expr) => {
+            let object = lower_expression(&static_expr.object)?;
+            let property = static_expr.property.name.to_string();
+            Ok(Expr::Member {
+                object: Box::new(object),
+                property,
+            })
+        }
+        MemberExpression::PrivateFieldExpression(_) => Err(LowerError::UnsupportedSyntax(
+            "private field access not supported".to_string(),
+        )),
     }
 }
 
@@ -920,12 +958,26 @@ mod tests {
     #[test]
     fn test_parse_assignment() {
         let stmts = parse("x += 1;");
-        assert!(matches!(stmts[0], Stmt::Expr(Expr::Assign { .. })));
+        assert!(matches!(stmts[0], Stmt::Expr { expr: Expr::Assign { .. }, .. }));
     }
 
     #[test]
     fn test_parse_try_catch() {
         let stmts = parse("try { foo(); } catch (e) { bar(e); }");
         assert!(matches!(stmts[0], Stmt::Try { .. }));
+    }
+
+    #[test]
+    fn test_parse_computed_member_access() {
+        // process.args[0] — static member access chained with computed index
+        let stmts = parse("process.args[0];");
+        assert!(matches!(stmts[0], Stmt::Expr { .. }));
+    }
+
+    #[test]
+    fn test_parse_computed_member_access_with_var() {
+        // arr[i] — computed index with variable
+        let stmts = parse("arr[i];");
+        assert!(matches!(stmts[0], Stmt::Expr { .. }));
     }
 }

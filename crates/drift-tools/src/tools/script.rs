@@ -1,0 +1,133 @@
+//! Drift Script execution tool for the Drift AI agent.
+//!
+//! Enables the LLM to execute inline Drift Script code as a tool call,
+//! with access to the full B1 stdlib (fs, shell, http, log, console).
+
+use crate::{Tool, ToolError};
+
+/// Executes an inline Drift Script and returns the result.
+pub struct ScriptExecTool;
+
+impl Tool for ScriptExecTool {
+    fn name(&self) -> &str {
+        "script/exec"
+    }
+
+    fn description(&self) -> &str {
+        "Executes an inline Drift Script and returns the result. \
+         The script runs with access to the B1 standard library (fs, shell, http, log, console). \
+         Use this for complex multi-step operations, conditional logic, or data processing."
+    }
+
+    fn parameters_schema(&self) -> schemars::Schema {
+        serde_json::from_value(serde_json::json!({
+            "type": "object",
+            "properties": {
+                "source": {
+                    "type": "string",
+                    "description": "Drift Script source code to execute"
+                }
+            },
+            "required": ["source"],
+            "additionalProperties": false
+        }))
+        .unwrap()
+    }
+
+    fn execute(
+        &self,
+        input: &serde_json::Value,
+    ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+        let source = input["source"]
+            .as_str()
+            .ok_or_else(|| ToolError::InvalidInput("missing 'source' field".into()))?;
+
+        if source.trim().is_empty() {
+            return Err(Box::new(ToolError::InvalidInput(
+                "source must not be empty".into(),
+            )));
+        }
+
+        let rt = tokio::runtime::Runtime::new().map_err(|e| {
+            ToolError::ExecutionError(format!("failed to create runtime: {}", e))
+        })?;
+
+        rt.block_on(async {
+            let stmts = drift_script::ScriptParser::new()
+                .parse(source)
+                .map_err(|e| ToolError::InvalidInput(format!("parse error: {}", e)))?;
+
+            let env = std::sync::Arc::new(drift_script::Environment::new());
+            let mut interpreter = drift_script::Interpreter::with_env(env);
+            drift_script_stdlib::BindingRegistry::new().register_to(&interpreter);
+
+            interpreter.evaluate(&stmts).await.map_err(|e| {
+                ToolError::ExecutionError(format!("script execution error: {}", e))
+            })?;
+
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
+                serde_json::json!({"executed": true}),
+            )
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_script_exec_name() {
+        assert_eq!(ScriptExecTool.name(), "script/exec");
+    }
+
+    #[test]
+    fn test_script_exec_simple_expression() {
+        let input = serde_json::json!({
+            "source": "console.log(\"hello from script\");"
+        });
+        let result = ScriptExecTool.execute(&input).unwrap();
+        assert_eq!(result["executed"], true);
+    }
+
+    #[test]
+    fn test_script_exec_multiple_statements() {
+        let input = serde_json::json!({
+            "source": "let x = 1 + 2;\nconsole.log(x);"
+        });
+        let result = ScriptExecTool.execute(&input).unwrap();
+        assert_eq!(result["executed"], true);
+    }
+
+    #[test]
+    fn test_script_exec_missing_source() {
+        let input = serde_json::json!({});
+        let result = ScriptExecTool.execute(&input);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_script_exec_empty_source() {
+        let input = serde_json::json!({"source": "   "});
+        let result = ScriptExecTool.execute(&input);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_script_exec_syntax_error() {
+        let input = serde_json::json!({
+            "source": "let x = ;"
+        });
+        let result = ScriptExecTool.execute(&input);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_script_exec_fs_read() {
+        let input = serde_json::json!({
+            "source": r#"console.log(fs.read("Cargo.toml"));"#
+        });
+        let result = ScriptExecTool.execute(&input).unwrap();
+        assert_eq!(result["executed"], true);
+    }
+}

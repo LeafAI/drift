@@ -577,7 +577,7 @@ async fn execute_step(step: &Step, input: &DriftValue) -> Result<StepOutput, Str
                 data: serde_json::json!({ "status": 200, "url": url }),
             })
         }
-        StepType::AgentTurn | StepType::McpCall | StepType::AcpSession => {
+        StepType::AgentTurn | StepType::McpCall | StepType::AcpSession | StepType::Script => {
             let description = format!("Step {} executed", step.id);
             Ok(StepOutput {
                 step_id: step.id.clone(),

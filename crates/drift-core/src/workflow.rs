@@ -35,6 +35,8 @@ pub enum StepType {
     AcpSession,
     /// Check termination criteria, route to next step or end.
     Evaluate,
+    /// Execute an inline Drift Script with full AI/ACP bindings.
+    Script,
 }
 
 /// Ordered first-match routing rule. Built-in conditions (`on_complete`,
@@ -635,6 +637,7 @@ mod tests {
             StepType::McpCall,
             StepType::AcpSession,
             StepType::Evaluate,
+            StepType::Script,
         ] {
             let json = serde_json::to_string(&ty).unwrap();
             let back: StepType = serde_json::from_str(&json).unwrap();

@@ -1,7 +1,7 @@
 //! Filesystem module bindings for Drift Script.
 //!
 //! Provides: `read`, `write`, `append`, `copy`, `move`, `delete`,
-//! `exists`, `info`, `glob`, `grep`, `readLines`.
+//! `exists`, `info`, `glob`, `grep`, `readLines`, `join`.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -24,6 +24,7 @@ pub fn all_bindings() -> Vec<(&'static str, NativeFn)> {
         ("glob", native_fs_glob()),
         ("grep", native_fs_grep()),
         ("readLines", native_fs_read_lines()),
+        ("join", native_fs_join()),
     ]
 }
 
@@ -466,6 +467,34 @@ fn native_fs_read_lines() -> NativeFn {
                     path, e
                 )),
             }
+        })
+    })
+}
+
+fn native_fs_join() -> NativeFn {
+    Arc::new(|args| {
+        Box::pin(async move {
+            if args.is_empty() {
+                return error_object("fs.join: expected at least 1 argument");
+            }
+
+            let mut path = std::path::PathBuf::new();
+            for (i, arg) in args.iter().enumerate() {
+                match arg {
+                    DriftValue::String(s) => {
+                        path.push(s.as_str());
+                    }
+                    other => {
+                        return error_object(&format!(
+                            "fs.join: argument {} must be a string, got {}",
+                            i + 1,
+                            other.type_name()
+                        ));
+                    }
+                }
+            }
+
+            DriftValue::String(Arc::new(path.to_string_lossy().to_string()))
         })
     })
 }
@@ -950,5 +979,71 @@ mod tests {
             panic!("expected object");
         }
         assert_eq!(std::fs::read_to_string(&file_path).unwrap(), "appended");
+    }
+
+    #[tokio::test]
+    async fn test_fs_join_two_parts() {
+        let result = call_native(
+            &native_fs_join(),
+            vec![
+                DriftValue::String(Arc::new("/home/user".to_string())),
+                DriftValue::String(Arc::new("file.txt".to_string())),
+            ],
+        )
+        .await;
+
+        if let DriftValue::String(s) = result {
+            assert!(s.contains("file.txt"));
+        } else {
+            panic!("expected string, got {:?}", result);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_fs_join_multiple_parts() {
+        let result = call_native(
+            &native_fs_join(),
+            vec![
+                DriftValue::String(Arc::new("/home".to_string())),
+                DriftValue::String(Arc::new("user".to_string())),
+                DriftValue::String(Arc::new("docs".to_string())),
+                DriftValue::String(Arc::new("file.txt".to_string())),
+            ],
+        )
+        .await;
+
+        if let DriftValue::String(s) = result {
+            let expected = std::path::Path::new("/home/user/docs/file.txt");
+            assert_eq!(s.as_str(), expected.to_string_lossy());
+        } else {
+            panic!("expected string, got {:?}", result);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_fs_join_empty_args() {
+        let result = call_native(&native_fs_join(), vec![]).await;
+        if let DriftValue::Object(map) = result {
+            assert!(map.get("error").is_some());
+        } else {
+            panic!("expected error object");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_fs_join_wrong_type() {
+        let result = call_native(
+            &native_fs_join(),
+            vec![
+                DriftValue::String(Arc::new("/tmp".to_string())),
+                DriftValue::Number(42.0),
+            ],
+        )
+        .await;
+        if let DriftValue::Object(map) = result {
+            assert!(map.get("error").is_some());
+        } else {
+            panic!("expected error object");
+        }
     }
 }

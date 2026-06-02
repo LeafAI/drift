@@ -225,6 +225,7 @@ impl ModuleLoader {
             if let Stmt::ImportDecl {
                 specifiers,
                 source,
+                ..
             } = stmt
             {
                 let module_path = Self::resolve_module_path(source, referrer)?;
@@ -277,6 +278,7 @@ impl ModuleLoader {
             if let Stmt::ReExportDecl {
                 specifiers,
                 source,
+                ..
             } = stmt
             {
                 let module_path = Self::resolve_module_path(source, referrer)?;
