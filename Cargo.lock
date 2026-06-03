@@ -951,6 +951,7 @@ dependencies = [
  "tempfile",
  "thiserror 1.0.69",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -967,6 +968,7 @@ dependencies = [
  "drift-tools",
  "futures",
  "rmcp",
+ "schemars 1.2.1",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -1002,6 +1004,7 @@ dependencies = [
  "grep-regex",
  "grep-searcher",
  "ignore",
+ "regex",
  "reqwest 0.12.28",
  "serde_json",
  "tempfile",

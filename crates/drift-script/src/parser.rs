@@ -17,7 +17,7 @@ impl ScriptParser {
 
     pub fn parse(&self, source: &str) -> Result<Vec<Stmt>, ParseError> {
         let allocator = Allocator::default();
-        let source_type = SourceType::default().with_module(true).with_jsx(false);
+        let source_type = SourceType::default().with_module(true).with_typescript(true);
         let parser = Parser::new(&allocator, source, source_type);
         let result = parser.parse();
 
@@ -500,6 +500,10 @@ fn lower_expression(expr: &Expression) -> Result<Expr, LowerError> {
         Expression::AssignmentExpression(expr) => lower_assignment_expression(expr),
         Expression::AwaitExpression(expr) => lower_await_expression(expr),
         Expression::TemplateLiteral(expr) => lower_template_literal(expr),
+        Expression::RegExpLiteral(lit) => Ok(Expr::Regex {
+            pattern: lit.regex.pattern.to_string(),
+            flags: lit.regex.flags.to_string(),
+        }),
         Expression::SequenceExpression(expr) => {
             if expr.expressions.is_empty() {
                 Err(LowerError::UnexpectedExpression(
@@ -544,12 +548,20 @@ fn lower_expression(expr: &Expression) -> Result<Expr, LowerError> {
 fn lower_array_expression(expr: &ArrayExpression) -> Result<Expr, LowerError> {
     let mut elements = Vec::new();
     for elem in &expr.elements {
-        if let Some(e) = elem.as_expression() {
-            elements.push(lower_expression(e)?);
-        } else {
-            return Err(LowerError::UnsupportedSyntax(
-                "spread or elision in array literal not supported".to_string(),
-            ));
+        match elem {
+            oxc_ast::ast::ArrayExpressionElement::SpreadElement(spread) => {
+                let value = lower_expression(&spread.argument)?;
+                elements.push(crate::hir::ArrayElement::Spread(value));
+            }
+            _ => {
+                if let Some(e) = elem.as_expression() {
+                    elements.push(crate::hir::ArrayElement::Expr(lower_expression(e)?));
+                } else {
+                    return Err(LowerError::UnsupportedSyntax(
+                        "elision in array literal not supported".to_string(),
+                    ));
+                }
+            }
         }
     }
     Ok(Expr::Array(elements))
@@ -568,12 +580,11 @@ fn lower_object_expression(expr: &ObjectExpression) -> Result<Expr, LowerError> 
                     ));
                 };
                 let value = lower_expression(&p.value)?;
-                properties.push((key, value));
+                properties.push(crate::hir::ObjectProperty::KeyValue(key, value));
             }
-            ObjectPropertyKind::SpreadProperty(_) => {
-                return Err(LowerError::UnsupportedSyntax(
-                    "spread in object literal not supported".to_string(),
-                ))
+            ObjectPropertyKind::SpreadProperty(p) => {
+                let value = lower_expression(&p.argument)?;
+                properties.push(crate::hir::ObjectProperty::Spread(value));
             }
         }
     }

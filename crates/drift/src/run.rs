@@ -92,6 +92,14 @@ pub struct RunArgs {
     #[arg(long)]
     pub allow_untrusted: bool,
 
+    /// Trace each statement execution with results (like `set -x`)
+    #[arg(long)]
+    pub trace: bool,
+
+    /// Show full JSON for trace results instead of truncated summaries
+    #[arg(long)]
+    pub trace_json: bool,
+
     /// Arguments passed to the script (accessible via process.args)
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
     pub script_args: Vec<String>,
@@ -103,19 +111,33 @@ pub struct RunArgs {
 pub fn list_scripts() -> Result<(), Box<dyn std::error::Error>> {
     let mut found = false;
 
+    let print_script = |name: &str, tag: &str, cfg: Option<ScriptConfig>| {
+        let desc = cfg.as_ref()
+            .and_then(|c| c.description.as_deref())
+            .unwrap_or("(no description)");
+        let version = cfg.as_ref()
+            .and_then(|c| c.version.as_deref())
+            .map(|v| format!(" [v{}]", v))
+            .unwrap_or_default();
+        println!("  [{}]  {}  {}{}", tag, name, desc, version);
+        if let Some(cfg) = cfg {
+            for (arg_name, arg_desc) in &cfg.arguments {
+                if arg_desc.is_empty() {
+                    println!("           {}", arg_name);
+                } else {
+                    println!("           {}  {}", arg_name, arg_desc);
+                }
+            }
+        }
+    };
+
     // Local scripts (CWD)
     for entry in glob::glob("**/*.drift")? {
         let path = entry?;
         if !path.is_file() { continue; }
         found = true;
         let name = path.display().to_string();
-        let desc = extract_script_description(&path).unwrap_or_default();
-        let desc_display = if desc.is_empty() {
-            "(no description)"
-        } else {
-            &desc
-        };
-        println!("  [local]  {} — {}", name, desc_display);
+        print_script(&name, "local", extract_script_config(&path));
     }
 
     // Global scripts (~/.drift/scripts/)
@@ -131,13 +153,7 @@ pub fn list_scripts() -> Result<(), Box<dyn std::error::Error>> {
                 .unwrap_or(&path)
                 .display()
                 .to_string();
-            let desc = extract_script_description(&path).unwrap_or_default();
-            let desc_display = if desc.is_empty() {
-                "(no description)"
-            } else {
-                &desc
-            };
-            println!("  [global] {} — {}", name, desc_display);
+            print_script(&name, "global", extract_script_config(&path));
         }
     }
 
@@ -147,9 +163,14 @@ pub fn list_scripts() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// Extract a description from a script by parsing its HIR and looking
-/// for `export const config = { description: "..." }`.
-fn extract_script_description(path: &std::path::Path) -> Option<String> {
+struct ScriptConfig {
+    description: Option<String>,
+    version: Option<String>,
+    arguments: Vec<(String, String)>,
+}
+
+/// Extract script metadata from `export const config = { ... }`.
+fn extract_script_config(path: &std::path::Path) -> Option<ScriptConfig> {
     let source = std::fs::read_to_string(path).ok()?;
     let stmts = ScriptParser::new().parse(&source).ok()?;
     for stmt in &stmts {
@@ -159,16 +180,70 @@ fn extract_script_description(path: &std::path::Path) -> Option<String> {
         };
         if let drift_script::Stmt::VariableDecl { name, init, .. } = &inner
             && name == "config"
-            && let Some(drift_script::Expr::Object(props)) = init {
-                for (key, val) in props {
-                    if key == "description"
-                        && let drift_script::Expr::String(s) = val {
-                            return Some(s.clone());
+            && let Some(drift_script::Expr::Object(props)) = init
+        {
+            let mut description = None;
+            let mut version = None;
+            let mut arguments = Vec::new();
+
+            for prop in props {
+                if let drift_script::ObjectProperty::KeyValue(key, val) = prop {
+                    match key.as_str() {
+                        "description" => {
+                            if let drift_script::Expr::String(s) = val {
+                                description = Some(s.clone());
+                            }
+                        }
+                        "version" => {
+                            if let drift_script::Expr::String(s) = val {
+                                version = Some(s.clone());
+                            }
+                        }
+                        "arguments" => {
+                            if let drift_script::Expr::Array(items) = val {
+                                for item in items {
+                                    if let drift_script::ArrayElement::Expr(drift_script::Expr::Object(fields)) = item {
+                                        let name = fields.iter()
+                                            .filter_map(|p| match p {
+                                                drift_script::ObjectProperty::KeyValue(k, v) => Some((k.as_str(), v)),
+                                                _ => None,
+                                            })
+                                            .find(|(k, _)| *k == "name")
+                                            .and_then(|(_, v)| match v {
+                                                drift_script::Expr::String(s) => Some(s.clone()),
+                                                _ => None,
+                                            })
+                                            .unwrap_or_default();
+                                        let desc = fields.iter()
+                                            .filter_map(|p| match p {
+                                                drift_script::ObjectProperty::KeyValue(k, v) => Some((k.as_str(), v)),
+                                                _ => None,
+                                            })
+                                            .find(|(k, _)| *k == "description")
+                                            .and_then(|(_, v)| match v {
+                                                drift_script::Expr::String(s) => Some(s.clone()),
+                                                _ => None,
+                                            })
+                                            .unwrap_or_default();
+                                        arguments.push((name, desc));
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
+            }
+
+            return Some(ScriptConfig { description, version, arguments });
         }
     }
     None
+}
+
+#[allow(dead_code)]
+fn extract_script_description(path: &std::path::Path) -> Option<String> {
+    extract_script_config(path).and_then(|c| c.description)
 }
 
 /// Run a Drift Script file.
@@ -273,12 +348,15 @@ pub async fn run_script(args: RunArgs) -> Result<(), Box<dyn std::error::Error>>
     let boxed: Box<dyn TextGenerator> = Box::new(provider);
     let mcp_manager = Arc::new(McpClientManager::new());
     super::auto_connect_mcp_servers(&mcp_manager).await;
+    let tool_registry = Arc::new(tokio::sync::Mutex::new(
+        super::build_tool_registry(),
+    ));
     let ai = DriftScriptAi::builder()
         .with_acp(Arc::new(drift_core::SessionManager::new()))
         .with_mcp(mcp_manager)
         .with_llm(Arc::new(tokio::sync::Mutex::new(boxed)))
         .with_workflow()
-        .with_extensions()
+        .with_tool_registry(Arc::clone(&tool_registry))
         .build();
     ai.inject_all(&env);
 
@@ -286,7 +364,7 @@ pub async fn run_script(args: RunArgs) -> Result<(), Box<dyn std::error::Error>>
     inject_process(&env, &args.env_vars, &args.script_args);
 
     // Build interpreter and register B1 stdlib bindings (fs, shell, http, log, console)
-    let mut interpreter = Interpreter::with_env(env);
+    let mut interpreter = Interpreter::with_env(env).with_trace(args.trace).with_trace_json(args.trace_json);
     drift_script_stdlib::BindingRegistry::new().register_to(&interpreter);
 
     tracing::info!(
@@ -403,6 +481,8 @@ export const config = {
             model: Some("gpt-4o".to_string()),
             env_vars: vec![],
             allow_untrusted: true,
+            trace: false,
+            trace_json: false,
             script_args: vec![],
         };
         run_script(args).await.unwrap();
@@ -428,6 +508,8 @@ export const config = {
             model: Some("gpt-4o".to_string()),
             env_vars: vec![],
             allow_untrusted: false,
+            trace: false,
+            trace_json: false,
             script_args: vec![],
         };
         // Should panic due to process::exit(1) — test via direct existence check
@@ -446,6 +528,8 @@ export const config = {
             model: Some("gpt-4o".to_string()),
             env_vars: vec![],
             allow_untrusted: false,
+            trace: false,
+            trace_json: false,
             script_args: vec![],
         };
         assert_eq!(args.provider.as_deref(), Some("openai"));
@@ -578,6 +662,8 @@ function main(ctx) {
             model: Some("gpt-4o".to_string()),
             env_vars: vec![],
             allow_untrusted: false,
+            trace: false,
+            trace_json: false,
             script_args: vec![],
         };
         assert!(!args.allow_untrusted);
@@ -595,6 +681,8 @@ function main(ctx) {
             model: Some("gpt-4o".to_string()),
             env_vars: vec![],
             allow_untrusted: true,
+            trace: false,
+            trace_json: false,
             script_args: vec![],
         };
         assert!(args.allow_untrusted);

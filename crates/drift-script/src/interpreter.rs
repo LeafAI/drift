@@ -9,6 +9,7 @@ use thiserror::Error;
 
 use crate::environment::Environment;
 use crate::hir::*;
+use crate::hir::TemplatePart;
 use crate::promise::PromiseHandle;
 use crate::value::{DriftFunction, DriftValue, NativeFn};
 
@@ -49,15 +50,31 @@ type EvalStmtFuture = Pin<Box<dyn Future<Output = InterpretResult> + Send>>;
 
 pub struct Interpreter {
     env: Arc<Environment>,
+    trace: bool,
+    trace_json: bool,
 }
 
 impl Interpreter {
     pub fn new() -> Self {
-        Self::with_env(Arc::new(Environment::new()))
+        Self {
+            env: Arc::new(Environment::new()),
+            trace: false,
+            trace_json: false,
+        }
     }
 
     pub fn with_env(env: Arc<Environment>) -> Self {
-        Self { env }
+        Self { env, trace: false, trace_json: false }
+    }
+
+    pub fn with_trace(mut self, trace: bool) -> Self {
+        self.trace = trace;
+        self
+    }
+
+    pub fn with_trace_json(mut self, json: bool) -> Self {
+        self.trace_json = json;
+        self
     }
 
     pub fn env(&self) -> Arc<Environment> {
@@ -67,7 +84,17 @@ impl Interpreter {
     pub async fn evaluate(&mut self, stmts: &[Stmt]) -> InterpretResult {
         let mut result = DriftValue::Undefined;
         for stmt in stmts {
+            if self.trace {
+                tracing::info!("[trace] {}", stmt_display(stmt));
+            }
             result = self.eval_stmt(stmt).await?;
+            if self.trace {
+                if self.trace_json {
+                    tracing::info!("[trace]   => {}", value_json(&result));
+                } else {
+                    tracing::info!("[trace]   => {}", value_display(&result));
+                }
+            }
         }
         Ok(result)
     }
@@ -98,8 +125,10 @@ impl Interpreter {
     fn eval_stmt(&mut self, stmt: &Stmt) -> EvalStmtFuture {
         let stmt = stmt.clone();
         let env = self.env.clone();
+        let trace = self.trace;
+        let trace_json = self.trace_json;
         Box::pin(async move {
-            let mut interp = Interpreter::with_env(env);
+            let mut interp = Interpreter::with_env(env).with_trace(trace).with_trace_json(trace_json);
             interp.eval_stmt_inner(&stmt).await
         })
     }
@@ -169,11 +198,11 @@ impl Interpreter {
                 let cond_value = self.eval_expr_inner(cond).await?;
                 if cond_value.is_truthy() {
                     let then_env = self.env.child_scope();
-                    let mut then_interp = Interpreter::with_env(then_env);
+                    let mut then_interp = Interpreter::with_env(then_env).with_trace(self.trace).with_trace_json(self.trace_json);
                     then_interp.evaluate(then_branch).await
                 } else if let Some(else_branch) = else_branch {
                     let else_env = self.env.child_scope();
-                    let mut else_interp = Interpreter::with_env(else_env);
+                    let mut else_interp = Interpreter::with_env(else_env).with_trace(self.trace).with_trace_json(self.trace_json);
                     else_interp.evaluate(else_branch).await
                 } else {
                     Ok(DriftValue::Undefined)
@@ -198,7 +227,7 @@ impl Interpreter {
                 let mut result = DriftValue::Undefined;
                 for item in items {
                     let loop_env = self.env.child_scope();
-                    let mut loop_interp = Interpreter::with_env(loop_env);
+                    let mut loop_interp = Interpreter::with_env(loop_env).with_trace(self.trace).with_trace_json(self.trace_json);
 
                     if let Stmt::VariableDecl { name, mutable, .. } = var.as_ref() {
                         if *mutable {
@@ -220,7 +249,7 @@ impl Interpreter {
                         break;
                     }
                     let loop_env = self.env.child_scope();
-                    let mut loop_interp = Interpreter::with_env(loop_env);
+                    let mut loop_interp = Interpreter::with_env(loop_env).with_trace(self.trace).with_trace_json(self.trace_json);
                     result = loop_interp.evaluate(body).await?;
                 }
                 Ok(result)
@@ -245,14 +274,14 @@ impl Interpreter {
                 ..
             } => {
                 let try_env = self.env.child_scope();
-                let mut try_interp = Interpreter::with_env(try_env);
+                let mut try_interp = Interpreter::with_env(try_env).with_trace(self.trace).with_trace_json(self.trace_json);
                 let result = try_interp.evaluate(body).await;
 
                 match result {
                     Ok(v) => {
                         if let Some(finally_stmts) = finally {
                             let finally_env = self.env.child_scope();
-                            let mut finally_interp = Interpreter::with_env(finally_env);
+                            let mut finally_interp = Interpreter::with_env(finally_env).with_trace(self.trace).with_trace_json(self.trace_json);
                             finally_interp.evaluate(finally_stmts).await?;
                         }
                         Ok(v)
@@ -260,7 +289,7 @@ impl Interpreter {
                     Err(RuntimeError::Return(v)) => {
                         if let Some(finally_stmts) = finally {
                             let finally_env = self.env.child_scope();
-                            let mut finally_interp = Interpreter::with_env(finally_env);
+                            let mut finally_interp = Interpreter::with_env(finally_env).with_trace(self.trace).with_trace_json(self.trace_json);
                             finally_interp.evaluate(finally_stmts).await?;
                         }
                         Err(RuntimeError::Return(v))
@@ -275,18 +304,18 @@ impl Interpreter {
                                 };
                                 catch_env.define_var(var_name.clone(), error_value);
                             }
-                            let mut catch_interp = Interpreter::with_env(catch_env);
+                            let mut catch_interp = Interpreter::with_env(catch_env).with_trace(self.trace).with_trace_json(self.trace_json);
                             let catch_result = catch_interp.evaluate(catch_body.as_ref().unwrap()).await?;
                             if let Some(finally_stmts) = finally {
                                 let finally_env = self.env.child_scope();
-                                let mut finally_interp = Interpreter::with_env(finally_env);
+                                let mut finally_interp = Interpreter::with_env(finally_env).with_trace(self.trace).with_trace_json(self.trace_json);
                                 finally_interp.evaluate(finally_stmts).await?;
                             }
                             Ok(catch_result)
                         } else {
                             if let Some(finally_stmts) = finally {
                                 let finally_env = self.env.child_scope();
-                                let mut finally_interp = Interpreter::with_env(finally_env);
+                                let mut finally_interp = Interpreter::with_env(finally_env).with_trace(self.trace).with_trace_json(self.trace_json);
                                 finally_interp.evaluate(finally_stmts).await?;
                             }
                             Err(e)
@@ -296,7 +325,7 @@ impl Interpreter {
             }
             Stmt::Block { body, .. } => {
                 let block_env = self.env.child_scope();
-                let mut block_interp = Interpreter::with_env(block_env);
+                let mut block_interp = Interpreter::with_env(block_env).with_trace(self.trace).with_trace_json(self.trace_json);
                 block_interp.evaluate(body).await
             }
             Stmt::Expr { expr, .. } => self.eval_expr_inner(expr).await,
@@ -306,8 +335,10 @@ impl Interpreter {
     fn eval_expr(&mut self, expr: &Expr) -> EvalExprFuture {
         let expr = expr.clone();
         let env = self.env.clone();
+        let trace = self.trace;
+        let trace_json = self.trace_json;
         Box::pin(async move {
-            let mut interp = Interpreter::with_env(env);
+            let mut interp = Interpreter::with_env(env).with_trace(trace).with_trace_json(trace_json);
             interp.eval_expr_inner(&expr).await
         })
     }
@@ -319,6 +350,10 @@ impl Interpreter {
             Expr::Bool(b) => Ok(DriftValue::Bool(*b)),
             Expr::Null => Ok(DriftValue::Null),
             Expr::Undefined => Ok(DriftValue::Undefined),
+            Expr::Regex { pattern, flags } => Ok(DriftValue::Regex {
+                pattern: pattern.clone(),
+                flags: flags.clone(),
+            }),
             Expr::Ident(name) => self
                 .env
                 .get(name)
@@ -326,14 +361,32 @@ impl Interpreter {
             Expr::Array(elements) => {
                 let mut values = Vec::new();
                 for elem in elements {
-                    values.push(self.eval_expr(elem).await?);
+                    match elem {
+                        ArrayElement::Expr(e) => values.push(self.eval_expr(e).await?),
+                        ArrayElement::Spread(e) => {
+                            if let DriftValue::Array(arr) = self.eval_expr(e).await? {
+                                values.extend(arr);
+                            }
+                        }
+                    }
                 }
                 Ok(DriftValue::Array(values))
             }
             Expr::Object(properties) => {
                 let mut map = HashMap::new();
-                for (key, value) in properties {
-                    map.insert(key.clone(), self.eval_expr(value).await?);
+                for prop in properties {
+                    match prop {
+                        ObjectProperty::KeyValue(key, value) => {
+                            map.insert(key.clone(), self.eval_expr(value).await?);
+                        }
+                        ObjectProperty::Spread(expr) => {
+                            if let DriftValue::Object(spread_map) = self.eval_expr(expr).await? {
+                                for (k, v) in spread_map {
+                                    map.insert(k, v);
+                                }
+                            }
+                        }
+                    }
                 }
                 Ok(DriftValue::Object(map))
             }
@@ -370,6 +423,14 @@ impl Interpreter {
             }
             Expr::Member { object, property } => {
                 let obj_value = self.eval_expr(object).await?;
+                if property == "length" {
+                    match &obj_value {
+                        DriftValue::Array(arr) => return Ok(DriftValue::Number(arr.len() as f64)),
+                        DriftValue::String(s) => return Ok(DriftValue::Number(s.chars().count() as f64)),
+                        DriftValue::Object(map) => return Ok(DriftValue::Number(map.len() as f64)),
+                        _ => {}
+                    }
+                }
                 match obj_value {
                     DriftValue::Object(map) => Ok(map
                         .get(property)
@@ -620,6 +681,8 @@ impl Interpreter {
         func: DriftValue,
         args: Vec<DriftValue>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = InterpretResult> + Send + 'a>> {
+        let trace = self.trace;
+        let trace_json = self.trace_json;
         Box::pin(async move {
             match func {
                 DriftValue::Function(f) => {
@@ -628,7 +691,8 @@ impl Interpreter {
                         let value = if i < args.len() {
                             args[i].clone()
                         } else if let Some(default_expr) = &param.default {
-                            let mut default_interp = Interpreter::with_env(f.closure.clone());
+                            let mut default_interp =
+                                Interpreter::with_env(f.closure.clone()).with_trace(trace).with_trace_json(trace_json);
                             default_interp.eval_expr_inner(default_expr).await?
                         } else {
                             DriftValue::Undefined
@@ -647,7 +711,7 @@ impl Interpreter {
                             for (name, value) in evaluated_args {
                                 interp_env.define_let(name, value);
                             }
-                            let mut interp = Interpreter::with_env(interp_env);
+                            let mut interp = Interpreter::with_env(interp_env).with_trace(trace).with_trace_json(trace_json);
                             let result = interp.evaluate(&body).await;
                             match result {
                                 Ok(v) => promise_clone.resolve(v),
@@ -665,7 +729,7 @@ impl Interpreter {
                         for (name, value) in evaluated_args {
                             func_env.define_let(name, value);
                         }
-                        let mut func_interp = Interpreter::with_env(func_env);
+                        let mut func_interp = Interpreter::with_env(func_env).with_trace(trace).with_trace_json(trace_json);
                         match func_interp.evaluate(&f.body).await {
                             Ok(v) => Ok(v),
                             Err(RuntimeError::Return(v)) => Ok(v),
@@ -701,6 +765,168 @@ impl Interpreter {
 impl Default for Interpreter {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+fn stmt_display(stmt: &Stmt) -> String {
+    match stmt {
+        Stmt::VariableDecl { name, init, .. } => {
+            if let Some(init) = init {
+                format!("const {} = {};", name, expr_short(init))
+            } else {
+                format!("const {};", name)
+            }
+        }
+        Stmt::FunctionDecl { name, async_, .. } => {
+            let prefix = if *async_ { "async function" } else { "function" };
+            format!("{} {}() {{ ... }}", prefix, name)
+        }
+        Stmt::Expr { expr, .. } => expr_short(expr),
+        Stmt::Return { value: Some(expr), .. } => format!("return {};", expr_short(expr)),
+        Stmt::Return { value: None, .. } => "return;".to_string(),
+        Stmt::If { cond, .. } => format!("if ({}) {{ ... }}", expr_short(cond)),
+        Stmt::While { cond, .. } => format!("while ({}) {{ ... }}", expr_short(cond)),
+        Stmt::ForOf { var, iterable, .. } => {
+            format!("for ({} of {}) {{ ... }}", stmt_display(var), expr_short(iterable))
+        }
+        Stmt::Block { .. } => "{ ... }".to_string(),
+        Stmt::ExportDecl { decl, .. } => format!("export {}", stmt_display(decl)),
+        Stmt::ImportDecl { source, .. } => {
+            format!("import {{ ... }} from \"{}\";", source)
+        }
+        Stmt::Throw { value, .. } => format!("throw {};", expr_short(value)),
+        Stmt::Try { .. } => "try {{ ... }}".to_string(),
+        _ => format!("{:?}", stmt),
+    }
+}
+
+fn expr_short(expr: &Expr) -> String {
+    match expr {
+        Expr::String(s) => format!("\"{}\"", truncate(s, 40)),
+        Expr::Number(n) => format!("{}", n),
+        Expr::Bool(b) => format!("{}", b),
+        Expr::Null => "null".to_string(),
+        Expr::Ident(name) => name.clone(),
+        Expr::Member { object, property } => format!("{}.{}", expr_short(object), property),
+        Expr::Index { object, index } => format!("{}[{}]", expr_short(object), expr_short(index)),
+        Expr::Call { callee, args } => {
+            let callee_str = expr_short(callee);
+            let args_str = match args.len() {
+                0 => String::new(),
+                1 => format!("{}", expr_short(&args[0])),
+                _ => format!("{}, ...", expr_short(&args[0])),
+            };
+            format!("{}(", callee_str) + &args_str + ")"
+        }
+        Expr::Template(parts) => {
+            let preview: String = parts
+                .iter()
+                .map(|p| match p {
+                    TemplatePart::String(s) => s.clone(),
+                    TemplatePart::Expr(e) => format!("${{{}}}", expr_short(e)),
+                })
+                .collect();
+            format!("`{}`", truncate(&preview, 30))
+        }
+        Expr::Object(_) => "{ ... }".to_string(),
+        Expr::Array(items) => {
+            format!("[{}]", match items.len() {
+                0 => String::new(),
+                1 => match &items[0] {
+                    ArrayElement::Expr(e) => expr_short(e),
+                    ArrayElement::Spread(e) => format!("...{}", expr_short(e)),
+                },
+                _ => match &items[0] {
+                    ArrayElement::Expr(e) => format!("{}, ...", expr_short(e)),
+                    ArrayElement::Spread(e) => format!("...{}, ...", expr_short(e)),
+                },
+            })
+        }
+        Expr::Binary { op, left, right } => {
+            format!("{} {:?} {}", expr_short(left), op, expr_short(right))
+        }
+        Expr::Unary { op, operand } => {
+            format!("{:?}{}", op, expr_short(operand))
+        }
+        Expr::Conditional { cond, then, else_ } => {
+            format!("{} ? {} : {}", expr_short(cond), expr_short(then), expr_short(else_))
+        }
+        Expr::Assign { target, op, value } => {
+            format!("{} {:?} {}", expr_short(target), op, expr_short(value))
+        }
+        Expr::Await(inner) => format!("await {}", expr_short(inner)),
+        Expr::Lambda { .. } => "() => { ... }".to_string(),
+        Expr::Regex { pattern, flags } => format!("/{}/{}", pattern, flags),
+        Expr::Undefined => "undefined".to_string(),
+    }
+}
+
+fn value_display(v: &DriftValue) -> String {
+    match v {
+        DriftValue::Null => "null".to_string(),
+        DriftValue::Undefined => "undefined".to_string(),
+        DriftValue::Bool(b) => b.to_string(),
+        DriftValue::Number(n) => {
+            if n.fract() == 0.0 {
+                format!("{}", *n as i64)
+            } else {
+                format!("{}", n)
+            }
+        }
+        DriftValue::String(s) => format!("\"{}\"", truncate(s, 60)),
+        DriftValue::Array(arr) => format!("[{} items]", arr.len()),
+        DriftValue::Object(obj) => format!("{{{} keys}}", obj.len()),
+        DriftValue::Function(f) => {
+            format!("function {}()", f.name.as_deref().unwrap_or("<anon>"))
+        }
+        DriftValue::NativeFunction(_) => "<native fn>".to_string(),
+        DriftValue::Promise(_) => "<promise>".to_string(),
+        DriftValue::Regex { pattern, flags } => format!("/{}/{}", pattern, flags),
+    }
+}
+
+fn value_json(v: &DriftValue) -> String {
+    match v {
+        DriftValue::Null => "null".to_string(),
+        DriftValue::Undefined => "null".to_string(),
+        DriftValue::Bool(b) => b.to_string(),
+        DriftValue::Number(n) => {
+            if n.fract() == 0.0 && n.is_finite() {
+                format!("{}", *n as i64)
+            } else {
+                format!("{}", n)
+            }
+        }
+        DriftValue::String(s) => {
+            let escaped = s.replace('\\', "\\\\").replace('"', "\\\"")
+                .replace('\n', "\\n").replace('\r', "\\r").replace('\t', "\\t");
+            format!("\"{}\"", escaped)
+        }
+        DriftValue::Array(arr) => {
+            let items: Vec<String> = arr.iter().map(value_json).collect();
+            format!("[{}]", items.join(", "))
+        }
+        DriftValue::Object(obj) => {
+            let mut items: Vec<String> = obj.iter()
+                .map(|(k, v)| format!("\"{}\":{}", k, value_json(v)))
+                .collect();
+            items.sort(); // stable key order
+            format!("{{{}}}", items.join(", "))
+        }
+        DriftValue::Function(f) => {
+            format!("\"[Function: {}]\"", f.name.as_deref().unwrap_or("anonymous"))
+        }
+        DriftValue::NativeFunction(_) => "\"[Function: native]\"".to_string(),
+        DriftValue::Promise(_) => "\"[Promise]\"".to_string(),
+        DriftValue::Regex { pattern, flags } => format!("\"/{}/{}\"", pattern, flags),
+    }
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        s.to_string()
+    } else {
+        format!("{}...", &s[..max])
     }
 }
 

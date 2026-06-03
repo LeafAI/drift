@@ -456,10 +456,57 @@ fn native_fs_read_lines() -> NativeFn {
                         .lines()
                         .map(|line| DriftValue::String(Arc::new(line.to_string())))
                         .collect();
+                    let total = lines.len() as i64;
+
+                    // Resolve negative index to positive: -1 -> total-1, -5 -> total-5
+                    let resolve = |n: i64| -> Option<usize> {
+                        if n >= 0 {
+                            Some((n as usize).min(total as usize))
+                        } else {
+                            let resolved = total + n;
+                            if resolved < 0 { None } else { Some(resolved as usize) }
+                        }
+                    };
+
+                    let sliced = match args.get(1).cloned() {
+                        // fs.readLines(path, N) — first/last N lines
+                        Some(DriftValue::Number(n)) if n.fract() == 0.0 => {
+                            let n = n as i64;
+                            if n >= 0 {
+                                let end = resolve(n).unwrap_or(lines.len());
+                                lines[..end.min(lines.len())].to_vec()
+                            } else {
+                                let start = resolve(n).unwrap_or(0);
+                                lines[start..].to_vec()
+                            }
+                        }
+                        // fs.readLines(path, [start, end]) — range slice
+                        Some(DriftValue::Array(range)) => {
+                            let parse_bound = |v: Option<&DriftValue>| -> Option<usize> {
+                                match v {
+                                    Some(DriftValue::Number(n)) if n.fract() == 0.0 => {
+                                        resolve(*n as i64)
+                                    }
+                                    _ => None, // null or missing → unbound
+                                }
+                            };
+                            let start = parse_bound(range.first()).unwrap_or(0);
+                            let end = parse_bound(range.get(1));
+
+                            match end {
+                                Some(e) if e > start => lines[start..e.min(lines.len())].to_vec(),
+                                None if start < lines.len() => lines[start..].to_vec(),
+                                _ => vec![],
+                            }
+                        }
+                        // fs.readLines(path) — all lines
+                        _ => lines.clone(),
+                    };
+
                     let mut map = HashMap::new();
                     map.insert("path".to_string(), DriftValue::String(Arc::new(path)));
-                    map.insert("lines".to_string(), DriftValue::Array(lines.clone()));
-                    map.insert("count".to_string(), DriftValue::Number(lines.len() as f64));
+                    map.insert("lines".to_string(), DriftValue::Array(sliced.clone()));
+                    map.insert("count".to_string(), DriftValue::Number(sliced.len() as f64));
                     DriftValue::Object(map)
                 }
                 Err(e) => error_object(&format!(
@@ -843,6 +890,135 @@ mod tests {
             assert!(map.get("error").is_some());
         } else {
             panic!("expected error object");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_fs_read_lines_first_n() {
+        let mut tmp = NamedTempFile::new().unwrap();
+        for i in 1..=5 {
+            writeln!(tmp, "line{}", i).unwrap();
+        }
+
+        let result = call_native(
+            &native_fs_read_lines(),
+            vec![
+                DriftValue::String(Arc::new(tmp.path().to_str().unwrap().to_string())),
+                DriftValue::Number(2.0),
+            ],
+        )
+        .await;
+
+        if let DriftValue::Object(map) = result {
+            assert!(matches!(map.get("count"), Some(DriftValue::Number(n)) if *n == 2.0));
+            if let Some(DriftValue::Array(lines)) = map.get("lines") {
+                assert_eq!(lines.len(), 2);
+                assert!(matches!(&lines[0], DriftValue::String(s) if s.as_str() == "line1"));
+                assert!(matches!(&lines[1], DriftValue::String(s) if s.as_str() == "line2"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_fs_read_lines_last_n() {
+        let mut tmp = NamedTempFile::new().unwrap();
+        for i in 1..=5 {
+            writeln!(tmp, "line{}", i).unwrap();
+        }
+
+        let result = call_native(
+            &native_fs_read_lines(),
+            vec![
+                DriftValue::String(Arc::new(tmp.path().to_str().unwrap().to_string())),
+                DriftValue::Number(-2.0),
+            ],
+        )
+        .await;
+
+        if let DriftValue::Object(map) = result {
+            assert!(matches!(map.get("count"), Some(DriftValue::Number(n)) if *n == 2.0));
+            if let Some(DriftValue::Array(lines)) = map.get("lines") {
+                assert_eq!(lines.len(), 2);
+                assert!(matches!(&lines[0], DriftValue::String(s) if s.as_str() == "line4"));
+                assert!(matches!(&lines[1], DriftValue::String(s) if s.as_str() == "line5"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_fs_read_lines_range_array() {
+        let mut tmp = NamedTempFile::new().unwrap();
+        for i in 1..=5 {
+            writeln!(tmp, "line{}", i).unwrap();
+        }
+
+        let result = call_native(
+            &native_fs_read_lines(),
+            vec![
+                DriftValue::String(Arc::new(tmp.path().to_str().unwrap().to_string())),
+                DriftValue::Array(vec![DriftValue::Number(1.0), DriftValue::Number(3.0)]),
+            ],
+        )
+        .await;
+
+        if let DriftValue::Object(map) = result {
+            assert!(matches!(map.get("count"), Some(DriftValue::Number(n)) if *n == 2.0));
+            if let Some(DriftValue::Array(lines)) = map.get("lines") {
+                assert_eq!(lines.len(), 2);
+                assert!(matches!(&lines[0], DriftValue::String(s) if s.as_str() == "line2"));
+                assert!(matches!(&lines[1], DriftValue::String(s) if s.as_str() == "line3"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_fs_read_lines_start_to_end() {
+        let mut tmp = NamedTempFile::new().unwrap();
+        for i in 1..=5 {
+            writeln!(tmp, "line{}", i).unwrap();
+        }
+
+        let result = call_native(
+            &native_fs_read_lines(),
+            vec![
+                DriftValue::String(Arc::new(tmp.path().to_str().unwrap().to_string())),
+                DriftValue::Array(vec![DriftValue::Number(3.0), DriftValue::Null]),
+            ],
+        )
+        .await;
+
+        if let DriftValue::Object(map) = result {
+            assert!(matches!(map.get("count"), Some(DriftValue::Number(n)) if *n == 2.0));
+            if let Some(DriftValue::Array(lines)) = map.get("lines") {
+                assert_eq!(lines.len(), 2);
+                assert!(matches!(&lines[0], DriftValue::String(s) if s.as_str() == "line4"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_fs_read_lines_negative_range() {
+        let mut tmp = NamedTempFile::new().unwrap();
+        for i in 1..=5 {
+            writeln!(tmp, "line{}", i).unwrap();
+        }
+
+        // [-3, null] → last 3 lines
+        let result = call_native(
+            &native_fs_read_lines(),
+            vec![
+                DriftValue::String(Arc::new(tmp.path().to_str().unwrap().to_string())),
+                DriftValue::Array(vec![DriftValue::Number(-3.0), DriftValue::Null]),
+            ],
+        )
+        .await;
+
+        if let DriftValue::Object(map) = result {
+            assert!(matches!(map.get("count"), Some(DriftValue::Number(n)) if *n == 3.0));
+            if let Some(DriftValue::Array(lines)) = map.get("lines") {
+                assert_eq!(lines.len(), 3);
+                assert!(matches!(&lines[0], DriftValue::String(s) if s.as_str() == "line3"));
+            }
         }
     }
 

@@ -529,7 +529,7 @@ async fn test_mcp_list_tools_includes_mock_tools() {
     let ai = DriftScriptAi::builder().with_mcp_binding(mcp_binding).build();
 
     let source = r#"
-        const tools = await mcp.listTools();
+        const tools = await mcp.tools();
         tools;
     "#;
 

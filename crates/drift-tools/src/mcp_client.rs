@@ -5,6 +5,7 @@ use rmcp::transport::child_process::TokioChildProcess;
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::ErrorData as RmcpError;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fmt;
 use std::future::Future;
@@ -12,6 +13,14 @@ use std::pin::Pin;
 use std::sync::Arc;
 use thiserror::Error;
 use tokio::sync::Mutex;
+
+/// Summary info for an MCP tool including its schema.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpToolInfo {
+    pub name: String,
+    pub description: Option<String>,
+    pub input_schema: Value,
+}
 
 #[derive(Error, Debug)]
 pub enum McpError {
@@ -226,6 +235,42 @@ impl McpClientManager {
                 Ok(tools) => {
                     for tool in tools {
                         all_tools.push(format!("{}::{}", server_name, tool.name));
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "Failed to list tools for server '{}': {}",
+                        server_name,
+                        e
+                    );
+                    continue;
+                }
+            }
+        }
+
+        Ok(all_tools)
+    }
+
+    /// Lists all MCP tools with full schema information (name, description, input_schema).
+    pub async fn list_tools_with_schema(&self) -> Result<Vec<McpToolInfo>, McpError> {
+        let mut all_tools = Vec::new();
+
+        let servers = self.servers.lock().await;
+        let servers_clone: Vec<McpServerEntry> = servers
+            .iter()
+            .map(|(name, service)| (name.clone(), Arc::clone(service)))
+            .collect();
+        drop(servers);
+
+        for (server_name, running_service) in servers_clone {
+            match running_service.list_all_tools().await {
+                Ok(tools) => {
+                    for tool in tools {
+                        all_tools.push(McpToolInfo {
+                            name: format!("{}::{}", server_name, tool.name),
+                            description: tool.description.as_ref().map(|d| d.to_string()),
+                            input_schema: tool.schema_as_json_value(),
+                        });
                     }
                 }
                 Err(e) => {
