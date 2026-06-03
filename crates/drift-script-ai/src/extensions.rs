@@ -99,8 +99,52 @@ impl ExtensionsBinding {
                     }
                 };
 
+                let options = match args.get(2) {
+                    Some(DriftValue::Object(o)) => o.clone(),
+                    _ => HashMap::new(),
+                };
+
+                let description = options
+                    .get("description")
+                    .and_then(|v| match v {
+                        DriftValue::String(s) => Some(s.as_ref().clone()),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| "Custom script-defined tool".to_string());
+
+                let version = options
+                    .get("version")
+                    .and_then(|v| match v {
+                        DriftValue::String(s) => Some(s.as_ref().clone()),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| "0.1.0".to_string());
+
+                let params_schema: Option<schemars::Schema> =
+                    options.get("arguments").and_then(|v| match v {
+                        DriftValue::Object(props) => {
+                            let mut properties = serde_json::Map::new();
+                            let mut required = Vec::new();
+                            for (key, val) in props {
+                                let schema_json = drift_value_to_json(val);
+                                properties.insert(key.clone(), schema_json);
+                                required.push(serde_json::Value::String(key.clone()));
+                            }
+                            let schema_json = serde_json::json!({
+                                "type": "object",
+                                "properties": properties,
+                                "required": required,
+                            });
+                            serde_json::from_value(schema_json).ok()
+                        }
+                        _ => None,
+                    });
+
                 struct ScriptTool {
                     name: String,
+                    description: String,
+                    version: String,
+                    params_schema: Option<schemars::Schema>,
                     handler: NativeFn,
                 }
 
@@ -111,7 +155,20 @@ impl ExtensionsBinding {
                     }
 
                     fn description(&self) -> &str {
-                        "Custom script-defined tool"
+                        &self.description
+                    }
+
+                    fn version(&self) -> &str {
+                        &self.version
+                    }
+
+                    fn parameters_schema(&self) -> schemars::Schema {
+                        self.params_schema.clone().unwrap_or_else(|| {
+                            serde_json::from_value(serde_json::json!({
+                                "type": "object",
+                                "additionalProperties": true
+                            })).unwrap()
+                        })
                     }
 
                     fn execute(
@@ -130,6 +187,9 @@ impl ExtensionsBinding {
 
                 let tool = ScriptTool {
                     name: name.clone(),
+                    description,
+                    version,
+                    params_schema,
                     handler,
                 };
 
@@ -354,7 +414,8 @@ fn drift_value_to_json(value: &DriftValue) -> serde_json::Value {
                 .map(|(k, v)| (k.clone(), drift_value_to_json(v)))
                 .collect(),
         ),
-        DriftValue::Function(_) | DriftValue::NativeFunction(_) | DriftValue::Promise(_) => {
+        DriftValue::Function(_) | DriftValue::NativeFunction(_) | DriftValue::Promise(_)
+        | DriftValue::Regex { .. } => {
             serde_json::Value::Null
         }
     }

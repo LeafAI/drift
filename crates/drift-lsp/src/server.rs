@@ -120,14 +120,44 @@ fn global_bindings() -> &'static [GlobalBinding] {
             members: &[
                 BindingMember {
                     name: "chat",
-                    detail: "fn(prompt: string) -> object",
-                    documentation: "Sends a chat prompt to the LLM and returns the response. Returns `{ text, tool_calls? }`.",
+                    detail: "fn(messages: string | object[]) -> object",
+                    documentation: "Sends a single-turn chat prompt and returns `{ text, finished, tool_calls }`. Does not support tools — use conversation.send() for tool calling.",
                     kind: CompletionItemKind::FUNCTION,
                 },
                 BindingMember {
-                    name: "chatWithTools",
-                    detail: "fn(prompt: string, tools: object[]) -> object",
-                    documentation: "Sends a chat prompt with available tools to the LLM. Returns `{ text, tool_calls? }`.",
+                    name: "stream",
+                    detail: "fn(messages: string | object[]) -> object",
+                    documentation: "Streams a chat response token by token. Returns `{ stream, finished }`.",
+                    kind: CompletionItemKind::FUNCTION,
+                },
+                BindingMember {
+                    name: "structured",
+                    detail: "fn(messages: string | object[], schema: object) -> object",
+                    documentation: "Generates structured output matching the provided JSON schema. Returns `{ structured, finished }`.",
+                    kind: CompletionItemKind::FUNCTION,
+                },
+                BindingMember {
+                    name: "embed",
+                    detail: "fn(text: string) -> object",
+                    documentation: "Generates embeddings for the input text. Returns `{ embedding, tokens }`.",
+                    kind: CompletionItemKind::FUNCTION,
+                },
+                BindingMember {
+                    name: "countTokens",
+                    detail: "fn(messages: string | object[]) -> object",
+                    documentation: "Counts the estimated token usage for the given messages. Returns `{ total, per_message }`.",
+                    kind: CompletionItemKind::FUNCTION,
+                },
+                BindingMember {
+                    name: "conversation",
+                    detail: "fn() -> object",
+                    documentation: "Creates a stateful conversation with send/append/history/clear methods. `send()` supports optional tools list and auto-loops on tool calls.",
+                    kind: CompletionItemKind::FUNCTION,
+                },
+                BindingMember {
+                    name: "tools",
+                    detail: "fn(detailed?: bool) -> string[] | object[]",
+                    documentation: "Returns all available tool names. When `detailed=true`, returns full schema objects with `name`, `description`, `inputSchema`.",
                     kind: CompletionItemKind::FUNCTION,
                 },
             ],
@@ -162,9 +192,9 @@ fn global_bindings() -> &'static [GlobalBinding] {
                     kind: CompletionItemKind::FUNCTION,
                 },
                 BindingMember {
-                    name: "listTools",
-                    detail: "fn() -> string[]",
-                    documentation: "Lists all available tools from all connected MCP servers.",
+                    name: "tools",
+                    detail: "fn(detailed?: bool) -> string[] | object[]",
+                    documentation: "Lists all available tools from all connected MCP servers. When `detailed=true`, returns full schema objects with `name`, `description`, `inputSchema`.",
                     kind: CompletionItemKind::FUNCTION,
                 },
                 BindingMember {
@@ -172,6 +202,31 @@ fn global_bindings() -> &'static [GlobalBinding] {
                     detail: "fn(toolName: string, args?: object) -> object",
                     documentation: "Calls a tool on a connected MCP server. `toolName` format: `server::tool`. Returns the tool's result.",
                     kind: CompletionItemKind::FUNCTION,
+                },
+            ],
+        },
+        GlobalBinding {
+            name: "extensions",
+            detail: "object",
+            documentation: "Extension APIs for dynamic tool registration, provider registration, and LLM middleware hooks.",
+            members: &[
+                BindingMember {
+                    name: "tool",
+                    detail: "object",
+                    documentation: "Tool registration. `extensions.tool.register(name, handler, options?)` — registers a script function as a tool.",
+                    kind: CompletionItemKind::MODULE,
+                },
+                BindingMember {
+                    name: "provider",
+                    detail: "object",
+                    documentation: "Provider registration. `extensions.provider.register(name, config)` — registers a custom LLM provider.",
+                    kind: CompletionItemKind::MODULE,
+                },
+                BindingMember {
+                    name: "llm",
+                    detail: "object",
+                    documentation: "LLM middleware. `extensions.llm.use({ pre_request?, post_response? })` — registers middleware hooks for LLM calls.",
+                    kind: CompletionItemKind::MODULE,
                 },
             ],
         },
@@ -255,8 +310,8 @@ fn global_bindings() -> &'static [GlobalBinding] {
                 },
                 BindingMember {
                     name: "readLines",
-                    detail: "fn(path: string) -> object",
-                    documentation: "Reads a file line by line. Returns `{ path, lines, count }`.",
+                    detail: "fn(path: string, range?: number | [number, number | null]) -> object",
+                    documentation: "Reads a file line by line. `range` can be a number (first/last N, negative counts from end) or `[start, end]` (negative indices from end, `null` = to end). Returns `{ path, lines, count }`.",
                     kind: CompletionItemKind::FUNCTION,
                 },
                 BindingMember {
@@ -339,12 +394,18 @@ fn global_bindings() -> &'static [GlobalBinding] {
         GlobalBinding {
             name: "os",
             detail: "object",
-            documentation: "Operating system utilities — sleep, timing, and process control.",
+            documentation: "Operating system utilities — sleep, exit, and process control.",
             members: &[
                 BindingMember {
                     name: "sleep",
                     detail: "fn(ms: number) -> object",
                     documentation: "Pauses execution for the given number of milliseconds. Returns `{ slept }`.",
+                    kind: CompletionItemKind::FUNCTION,
+                },
+                BindingMember {
+                    name: "exit",
+                    detail: "fn(code?: number) -> void",
+                    documentation: "Exits the process immediately with the given exit code (default 0).",
                     kind: CompletionItemKind::FUNCTION,
                 },
             ],
@@ -400,6 +461,18 @@ fn global_bindings() -> &'static [GlobalBinding] {
                     name: "replaceAll",
                     detail: "fn(str: string, from: string, to: string) -> string",
                     documentation: "Replaces all occurrences of `from` with `to`.",
+                    kind: CompletionItemKind::FUNCTION,
+                },
+                BindingMember {
+                    name: "replaceRegex",
+                    detail: "fn(str: string, regex: regex, replacement: string) -> string",
+                    documentation: "Replaces the first regex match in `str` with `replacement`.",
+                    kind: CompletionItemKind::FUNCTION,
+                },
+                BindingMember {
+                    name: "replaceAllRegex",
+                    detail: "fn(str: string, regex: regex, replacement: string) -> string",
+                    documentation: "Replaces all regex matches in `str` with `replacement`.",
                     kind: CompletionItemKind::FUNCTION,
                 },
                 BindingMember {
@@ -610,6 +683,9 @@ impl Backend {
 
     fn byte_offset_to_position(source: &str, offset: u32) -> Position {
         let offset = (offset as usize).min(source.len());
+        // Snap to a valid UTF-8 char boundary — parser spans may split
+        // multi-byte characters, and slicing mid-codepoint panics.
+        let offset = source.floor_char_boundary(offset);
         let prefix = &source[..offset];
         let line = prefix.bytes().filter(|&b| b == b'\n').count() as u32;
         let last_newline = prefix.rfind('\n').map(|i| i + 1).unwrap_or(0);
@@ -881,18 +957,56 @@ impl LanguageServer for Backend {
         let uri = params.text_document_position_params.text_document.uri;
         let position = params.text_document_position_params.position;
 
-        if let Some(text) = self.documents.read().unwrap().get(&uri)
-            && let Ok(stmts) = self.parser.parse(text)
-            && let Some(source) = Self::find_import_source(&stmts, position.line, text)
-            && let Some(base_path) = uri.to_file_path().ok().and_then(|p| p.parent().map(|p| p.to_path_buf())) {
-                let target_path = base_path.join(&source);
-                if target_path.exists()
-                    && let Ok(target_uri) = Url::from_file_path(target_path) {
-                        return Ok(Some(GotoDefinitionResponse::Scalar(Location {
-                            uri: target_uri,
-                            range: Range::default(),
-                        })));
-                }
+        let text = match self.documents.read().unwrap().get(&uri) {
+            Some(t) => t.clone(),
+            None => return Ok(None),
+        };
+        let stmts = match self.parser.parse(&text) {
+            Ok(s) => s,
+            Err(_) => return Ok(None),
+        };
+
+        // 1) Import source jump — click on "./foo.drift" in `import {...} from "./foo.drift"`
+        if let Some(source) = Self::find_import_source(&stmts, position.line, &text)
+            && let Some(base_path) =
+                uri.to_file_path().ok().and_then(|p| p.parent().map(|p| p.to_path_buf()))
+        {
+            let target_path = base_path.join(&source);
+            if target_path.exists()
+                && let Ok(target_uri) = Url::from_file_path(target_path)
+            {
+                return Ok(Some(GotoDefinitionResponse::Scalar(Location {
+                    uri: target_uri,
+                    range: Range::default(),
+                })));
+            }
+        }
+
+        // 2) Symbol definition — click on variable/function/param reference
+        if let Some(ident) = self.get_identifier_at_position(&text, position) {
+            let cursor_offset = position_to_byte_offset(&text, &position) as u32;
+            let file_len = text.len() as u32;
+            let defs = collect_definitions(&stmts, &text, 0, file_len);
+
+            let mut matches: Vec<&DefEntry> = defs
+                .iter()
+                .filter(|d| {
+                    d.name == ident
+                        && cursor_offset >= d.scope_start
+                        && cursor_offset <= d.scope_end
+                })
+                .collect();
+
+            // Pick the innermost scope (smallest range)
+            matches.sort_by_key(|d| d.scope_end - d.scope_start);
+
+            if let Some(def) = matches.first() {
+                let target_pos = Self::byte_offset_to_position(&text, def.def_offset);
+                return Ok(Some(GotoDefinitionResponse::Scalar(Location {
+                    uri: uri.clone(),
+                    range: Range::new(target_pos, target_pos),
+                })));
+            }
         }
 
         Ok(None)
@@ -912,6 +1026,155 @@ impl LanguageServer for Backend {
 
         Ok(Some(DocumentSymbolResponse::Nested(Vec::new())))
     }
+}
+
+// ── Goto-definition symbol index ──────────────────────────────────────
+
+struct DefEntry {
+    name: String,
+    /// Byte offset where the name is defined in source.
+    def_offset: u32,
+    /// Byte range where this definition is visible (inclusive).
+    scope_start: u32,
+    scope_end: u32,
+}
+
+/// Find the byte offset of a whole-word identifier within a source range.
+fn find_name_offset(source: &str, search_start: u32, search_end: u32, name: &str) -> Option<u32> {
+    let start = search_start as usize;
+    let end = (search_end as usize).min(source.len());
+    let region = &source[start..end];
+    let mut pos = 0;
+    while pos < region.len() {
+        let found = region[pos..].find(name)?;
+        let abs = start + pos + found;
+        let abs_end = abs + name.len();
+        let before = abs == 0 || {
+            let c = source.as_bytes()[abs - 1];
+            !c.is_ascii_alphanumeric() && c != b'_' && c != b'$'
+        };
+        let after = abs_end >= source.len() || {
+            let c = source.as_bytes()[abs_end];
+            !c.is_ascii_alphanumeric() && c != b'_' && c != b'$'
+        };
+        if before && after {
+            return Some(abs as u32);
+        }
+        pos += found + name.len();
+    }
+    None
+}
+
+fn position_to_byte_offset(source: &str, position: &Position) -> usize {
+    let mut bytes = 0;
+    for (line_idx, line) in source.lines().enumerate() {
+        if line_idx == position.line as usize {
+            bytes += (position.character as usize).min(line.len());
+            return bytes;
+        }
+        bytes += line.len() + 1;
+    }
+    bytes
+}
+
+fn collect_definitions(
+    stmts: &[Stmt],
+    source: &str,
+    scope_start: u32,
+    scope_end: u32,
+) -> Vec<DefEntry> {
+    let mut defs = Vec::new();
+
+    for stmt in stmts {
+        match stmt {
+            Stmt::VariableDecl { name, span, .. } => {
+                if let Some(offset) = find_name_offset(source, span.start, span.end, name) {
+                    defs.push(DefEntry {
+                        name: name.clone(),
+                        def_offset: offset,
+                        scope_start,
+                        scope_end,
+                    });
+                }
+            }
+            Stmt::FunctionDecl {
+                name, params, body, span, ..
+            } => {
+                if let Some(offset) = find_name_offset(source, span.start, span.end, name) {
+                    defs.push(DefEntry {
+                        name: name.clone(),
+                        def_offset: offset,
+                        scope_start,
+                        scope_end,
+                    });
+                }
+                // Params are visible within the function body
+                for param in params {
+                    if let Some(offset) = find_name_offset(source, span.start, span.end, &param.name) {
+                        defs.push(DefEntry {
+                            name: param.name.clone(),
+                            def_offset: offset,
+                            scope_start: span.start,
+                            scope_end: span.end,
+                        });
+                    }
+                }
+                defs.extend(collect_definitions(body, source, span.start, span.end));
+            }
+            Stmt::ExportDecl { decl, .. } => {
+                defs.extend(collect_definitions(&[*decl.clone()], source, scope_start, scope_end));
+            }
+            Stmt::Block { body, span } => {
+                defs.extend(collect_definitions(body, source, span.start, span.end));
+            }
+            Stmt::If {
+                then_branch,
+                else_branch,
+                span,
+                ..
+            } => {
+                defs.extend(collect_definitions(then_branch, source, span.start, span.end));
+                if let Some(else_body) = else_branch {
+                    defs.extend(collect_definitions(else_body, source, span.start, span.end));
+                }
+            }
+            Stmt::ForOf { var, body, span, .. } => {
+                defs.extend(collect_definitions(&[*var.clone()], source, span.start, span.end));
+                defs.extend(collect_definitions(body, source, span.start, span.end));
+            }
+            Stmt::While { body, span, .. } => {
+                defs.extend(collect_definitions(body, source, span.start, span.end));
+            }
+            Stmt::Try {
+                body,
+                catch_var,
+                catch_body,
+                finally,
+                span,
+            } => {
+                defs.extend(collect_definitions(body, source, span.start, span.end));
+                if let Some(name) = catch_var {
+                    if let Some(offset) = find_name_offset(source, span.start, span.end, name) {
+                        defs.push(DefEntry {
+                            name: name.clone(),
+                            def_offset: offset,
+                            scope_start: span.start,
+                            scope_end: span.end,
+                        });
+                    }
+                }
+                if let Some(cb) = catch_body {
+                    defs.extend(collect_definitions(cb, source, span.start, span.end));
+                }
+                if let Some(fin) = finally {
+                    defs.extend(collect_definitions(fin, source, span.start, span.end));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    defs
 }
 
 impl Backend {
@@ -934,8 +1197,8 @@ mod tests {
     #[test]
     fn test_completion_includes_keywords_and_globals() {
         let items = Backend::get_completion_items();
-        // 21 keywords + 13 global bindings
-        assert_eq!(items.len(), 34);
+        // 21 keywords + 14 global bindings
+        assert_eq!(items.len(), 35);
     }
 
     #[test]
@@ -1125,5 +1388,126 @@ mod tests {
         assert_eq!(symbols.len(), 1);
         assert!(symbols[0].name.contains("export"));
         assert_ne!(symbols[0].range, Range::default());
+    }
+
+    // ── Goto-definition: symbol index ──────────────────────────────
+
+    #[test]
+    fn test_find_name_offset_simple() {
+        let source = "let foo = 42;";
+        let offset = find_name_offset(source, 0, source.len() as u32, "foo");
+        assert_eq!(offset, Some(4));
+    }
+
+    #[test]
+    fn test_find_name_offset_whole_word_only() {
+        let source = "let foobar = 1; foo = 2;";
+        // Searching for "foo" should not match "foobar"
+        let offset = find_name_offset(source, 0, source.len() as u32, "foo");
+        // "foo" appears at byte offset after "foobar": "let foobar = 1; foo"
+        assert!(offset.is_some());
+        // The match should be the standalone "foo", not inside "foobar"
+        let off = offset.unwrap() as usize;
+        assert!(&source[off..].starts_with("foo"));
+        // Verify it's not "foobar"
+        assert!(!&source[off..].starts_with("foobar"));
+    }
+
+    #[test]
+    fn test_find_name_offset_not_found() {
+        let source = "let x = 1;";
+        let offset = find_name_offset(source, 0, source.len() as u32, "y");
+        assert_eq!(offset, None);
+    }
+
+    #[test]
+    fn test_position_to_byte_offset_basic() {
+        let source = "line1\nline2\nline3";
+        // line2 starts at byte 6 (l+i+n+e+1+\n = 6)
+        let pos = Position { line: 1, character: 0 };
+        assert_eq!(position_to_byte_offset(source, &pos), 6);
+        // "line2" character 2 = 'n'
+        let pos = Position { line: 1, character: 2 };
+        assert_eq!(position_to_byte_offset(source, &pos), 8);
+    }
+
+    #[test]
+    fn test_collect_definitions_top_level() {
+        let parser = ScriptParser::new();
+        let source = "const x = 42;\nfunction foo() { return 1; }";
+        let stmts = parser.parse(source).unwrap();
+        let file_len = source.len() as u32;
+        let defs = collect_definitions(&stmts, source, 0, file_len);
+
+        let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
+        assert!(names.contains(&"x"));
+        assert!(names.contains(&"foo"));
+        // Both should be visible at file scope
+        for def in &defs {
+            assert_eq!(def.scope_start, 0);
+            assert_eq!(def.scope_end, file_len);
+        }
+    }
+
+    #[test]
+    fn test_collect_definitions_function_params() {
+        let parser = ScriptParser::new();
+        let source = "function add(x, y) { return x + y; }";
+        let stmts = parser.parse(source).unwrap();
+        let file_len = source.len() as u32;
+        let defs = collect_definitions(&stmts, source, 0, file_len);
+
+        let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
+        assert!(names.contains(&"add"));
+        assert!(names.contains(&"x"));
+        assert!(names.contains(&"y"));
+        // Function params are scoped to the function body
+        for def in &defs {
+            if def.name == "add" {
+                assert_eq!(def.scope_start, 0);
+                assert_eq!(def.scope_end, file_len);
+            }
+        }
+    }
+
+    #[test]
+    fn test_collect_definitions_block_scope() {
+        let parser = ScriptParser::new();
+        // Block nested inside a function — inner should have tighter scope
+        let source = "function outer() {\n  let a = 1;\n  {\n    let b = 2;\n  }\n}";
+        let stmts = parser.parse(source).unwrap();
+        let defs = collect_definitions(&stmts, source, 0, source.len() as u32);
+
+        // "b" is scoped to the inner block, narrower than "a"
+        let b = defs.iter().find(|d| d.name == "b").unwrap();
+        let a = defs.iter().find(|d| d.name == "a").unwrap();
+        assert!(b.scope_end - b.scope_start < a.scope_end - a.scope_start,
+            "inner block variable 'b' should have narrower scope than 'a'");
+    }
+
+    #[test]
+    fn test_collect_definitions_if_else() {
+        let parser = ScriptParser::new();
+        let source = "if (true) { let a = 1; } else { let b = 2; }";
+        let stmts = parser.parse(source).unwrap();
+        let file_len = source.len() as u32;
+        let defs = collect_definitions(&stmts, source, 0, file_len);
+
+        let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
+        assert!(names.contains(&"a"));
+        assert!(names.contains(&"b"));
+    }
+
+    #[test]
+    fn test_collect_definitions_export_unwrap() {
+        let parser = ScriptParser::new();
+        let source = "export const x = 1;\nexport function bar() {}";
+        let stmts = parser.parse(source).unwrap();
+        let file_len = source.len() as u32;
+        let defs = collect_definitions(&stmts, source, 0, file_len);
+
+        let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
+        assert!(names.contains(&"x"));
+        assert!(names.contains(&"bar"));
     }
 }

@@ -26,6 +26,7 @@ pub enum DriftValue {
     Function(DriftFunction),
     NativeFunction(NativeFn),
     Promise(PromiseHandle),
+    Regex { pattern: String, flags: String },
 }
 
 #[derive(Clone)]
@@ -50,7 +51,8 @@ impl DriftValue {
             | DriftValue::Object(_)
             | DriftValue::Function(_)
             | DriftValue::NativeFunction(_)
-            | DriftValue::Promise(_) => true,
+            | DriftValue::Promise(_)
+            | DriftValue::Regex { .. } => true,
         }
     }
 
@@ -66,6 +68,7 @@ impl DriftValue {
             DriftValue::Function(_) => "function",
             DriftValue::NativeFunction(_) => "function",
             DriftValue::Promise(_) => "promise",
+            DriftValue::Regex { .. } => "regex",
         }
     }
 
@@ -103,6 +106,7 @@ impl DriftValue {
             }
             DriftValue::NativeFunction(_) => "[Function: native]".to_string(),
             DriftValue::Promise(_) => "[object Promise]".to_string(),
+            DriftValue::Regex { pattern, flags } => format!("/{}/{}", pattern, flags),
         }
     }
 }
@@ -124,6 +128,7 @@ impl fmt::Debug for DriftValue {
             ),
             DriftValue::NativeFunction(_) => write!(f, "NativeFunction"),
             DriftValue::Promise(_) => write!(f, "Promise"),
+            DriftValue::Regex { pattern, flags } => write!(f, "/{}/{}", pattern, flags),
         }
     }
 }

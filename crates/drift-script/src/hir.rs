@@ -120,6 +120,18 @@ impl Stmt {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub enum ObjectProperty {
+    KeyValue(String, Expr),
+    Spread(Expr),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub enum ArrayElement {
+    Expr(Expr),
+    Spread(Expr),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum Expr {
     Number(f64),
     String(String),
@@ -127,8 +139,8 @@ pub enum Expr {
     Null,
     Undefined,
     Ident(String),
-    Array(Vec<Expr>),
-    Object(Vec<(String, Expr)>),
+    Array(Vec<ArrayElement>),
+    Object(Vec<ObjectProperty>),
     Lambda {
         async_: bool,
         params: Vec<Param>,
@@ -167,6 +179,7 @@ pub enum Expr {
     },
     Await(Box<Expr>),
     Template(Vec<TemplatePart>),
+    Regex { pattern: String, flags: String },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

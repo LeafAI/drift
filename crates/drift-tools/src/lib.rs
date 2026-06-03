@@ -10,6 +10,9 @@ use thiserror::Error;
 pub trait Tool: Sync + Send {
     fn name(&self) -> &str;
     fn description(&self) -> &str;
+    fn version(&self) -> &str {
+        "0.1.0"
+    }
     fn parameters_schema(&self) -> schemars::Schema {
         serde_json::from_value(serde_json::json!({
             "type": "object",
@@ -56,7 +59,7 @@ pub struct ToolOutput {
 pub mod mcp_client;
 pub mod mcp_config;
 pub mod tools;
-pub use mcp_client::{McpClientManager, McpClientProvider, McpError};
+pub use mcp_client::{McpClientManager, McpClientProvider, McpError, McpToolInfo};
 pub use mcp_config::{McpConfigError, McpConfigSource, McpServerConfig, McpServerWithSource, McpServersConfig, McpTransport};
 pub use tools::directory::{DirectoryCreateTool, DirectoryListTool};
 pub use tools::file::{FileGrepTool, FileInfoTool, FileReadTool, FileSearchTool, FileWriteTool};
