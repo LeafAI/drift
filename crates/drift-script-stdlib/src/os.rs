@@ -1,6 +1,6 @@
 //! OS module bindings for Drift Script.
 //!
-//! Provides: `sleep`.
+//! Provides: `sleep`, `exit`.
 
 use std::sync::Arc;
 
@@ -9,7 +9,7 @@ use drift_script::{DriftValue, NativeFn};
 use crate::error_object;
 
 pub fn all_bindings() -> Vec<(&'static str, NativeFn)> {
-    vec![("sleep", native_os_sleep())]
+    vec![("sleep", native_os_sleep()), ("exit", native_os_exit())]
 }
 
 fn native_os_sleep() -> NativeFn {
@@ -31,6 +31,21 @@ fn native_os_sleep() -> NativeFn {
             let mut map = std::collections::HashMap::new();
             map.insert("slept".to_string(), DriftValue::Number(ms));
             DriftValue::Object(map)
+        })
+    })
+}
+
+fn native_os_exit() -> NativeFn {
+    Arc::new(|args| {
+        Box::pin(async move {
+            let code = match args.first() {
+                Some(DriftValue::Number(n)) => *n as i32,
+                None => 0,
+                _ => {
+                    return error_object("os.exit: expected number argument (exit code)");
+                }
+            };
+            std::process::exit(code);
         })
     })
 }

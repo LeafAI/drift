@@ -212,13 +212,25 @@ impl Conversation {
 
     async fn parse_tools(&self, tools: Option<DriftValue>) -> Option<ToolList> {
         let tool_names: Vec<String> = match tools {
-            Some(DriftValue::Array(arr)) if !arr.is_empty() => arr
+            Some(DriftValue::Array(arr)) => arr
                 .iter()
                 .filter_map(|v| match v {
                     DriftValue::String(s) => Some(s.as_ref().clone()),
                     _ => None,
                 })
                 .collect(),
+            None => {
+                let registry = match &self.tool_registry {
+                    Some(r) => r,
+                    None => return None,
+                };
+                let guard = registry.lock().await;
+                let names: Vec<String> = guard.list();
+                if names.is_empty() {
+                    return None;
+                }
+                names
+            }
             _ => return None,
         };
 

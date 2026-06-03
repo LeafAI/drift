@@ -536,6 +536,66 @@ impl LlmBinding {
             })
         })
     }
+
+    fn tools_fn(&self) -> NativeFn {
+        let registry = self.tool_registry.clone();
+        Arc::new(move |args| {
+            let registry = registry.clone();
+            Box::pin(async move {
+                let detailed = args
+                    .first()
+                    .and_then(|v| match v {
+                        DriftValue::Bool(b) => Some(*b),
+                        _ => None,
+                    })
+                    .unwrap_or(false);
+
+                let registry = match &registry {
+                    Some(r) => r,
+                    None => return DriftValue::Array(vec![]),
+                };
+
+                let guard = registry.lock().await;
+
+                if detailed {
+                    let tools: Vec<DriftValue> = guard
+                        .list()
+                        .into_iter()
+                        .filter_map(|name| {
+                            let tool = guard.get(&name)?;
+                            let schema = tool.parameters_schema();
+                            let schema_json =
+                                serde_json::to_value(&schema).ok()?;
+                            let mut obj = HashMap::new();
+                            obj.insert(
+                                "name".to_string(),
+                                DriftValue::String(Arc::new(name)),
+                            );
+                            obj.insert(
+                                "description".to_string(),
+                                DriftValue::String(Arc::new(
+                                    tool.description().to_string(),
+                                )),
+                            );
+                            obj.insert(
+                                "inputSchema".to_string(),
+                                crate::mcp::json_to_drift_value(&schema_json),
+                            );
+                            Some(DriftValue::Object(obj))
+                        })
+                        .collect();
+                    DriftValue::Array(tools)
+                } else {
+                    let names: Vec<DriftValue> = guard
+                        .list()
+                        .into_iter()
+                        .map(|name| DriftValue::String(Arc::new(name)))
+                        .collect();
+                    DriftValue::Array(names)
+                }
+            })
+        })
+    }
 }
 
 impl BindingProvider for LlmBinding {
@@ -571,6 +631,10 @@ impl BindingProvider for LlmBinding {
                 Arc::clone(&self.provider),
                 self.tool_registry.clone(),
             )),
+        );
+        llm_obj.insert(
+            "tools".to_string(),
+            DriftValue::NativeFunction(self.tools_fn()),
         );
         env.define_const("llm".to_string(), DriftValue::Object(llm_obj));
     }
@@ -1436,5 +1500,70 @@ mod tests {
     fn test_new_has_no_middleware() {
         let binding = LlmBinding::new(MockProvider::new(vec![]));
         assert!(binding.middleware_hooks().is_none());
+    }
+
+    #[tokio::test]
+    async fn test_tools_returns_names() {
+        let mut registry = ToolRegistry::new();
+        registry.register("file/read", drift_tools::FileReadTool);
+        let registry = Arc::new(Mutex::new(registry));
+        let provider = Arc::new(Mutex::new(Box::new(MockProvider::new(vec![]))
+            as Box<dyn TextGenerator>));
+        let binding = LlmBinding::with_tool_registry(provider, registry);
+        let env = Arc::new(Environment::new());
+        binding.inject(&env);
+
+        let tools_fn = env.get("llm").and_then(|v| match v {
+            DriftValue::Object(obj) => obj.get("tools").cloned(),
+            _ => None,
+        });
+
+        if let DriftValue::NativeFunction(f) = tools_fn.unwrap() {
+            let result = f(vec![]).await;
+            if let DriftValue::Array(arr) = result {
+                assert_eq!(arr.len(), 1);
+                if let DriftValue::String(name) = &arr[0] {
+                    assert_eq!(name.as_ref(), "file/read");
+                }
+            } else {
+                panic!("Expected array, got {:?}", result);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_tools_detailed_returns_schema() {
+        let mut registry = ToolRegistry::new();
+        registry.register("file/read", drift_tools::FileReadTool);
+        let registry = Arc::new(Mutex::new(registry));
+        let provider = Arc::new(Mutex::new(Box::new(MockProvider::new(vec![]))
+            as Box<dyn TextGenerator>));
+        let binding = LlmBinding::with_tool_registry(provider, registry);
+        let env = Arc::new(Environment::new());
+        binding.inject(&env);
+
+        let tools_fn = env.get("llm").and_then(|v| match v {
+            DriftValue::Object(obj) => obj.get("tools").cloned(),
+            _ => None,
+        });
+
+        if let DriftValue::NativeFunction(f) = tools_fn.unwrap() {
+            let result = f(vec![DriftValue::Bool(true)]).await;
+            if let DriftValue::Array(arr) = result {
+                assert_eq!(arr.len(), 1);
+                if let DriftValue::Object(obj) = &arr[0] {
+                    assert!(obj.contains_key("name"));
+                    assert!(obj.contains_key("description"));
+                    assert!(obj.contains_key("inputSchema"));
+                    if let DriftValue::String(name) = &obj["name"] {
+                        assert_eq!(name.as_ref(), "file/read");
+                    }
+                } else {
+                    panic!("Expected object in detailed mode");
+                }
+            } else {
+                panic!("Expected array, got {:?}", result);
+            }
+        }
     }
 }

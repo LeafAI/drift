@@ -80,6 +80,9 @@ fn drift_to_json(value: &DriftValue) -> Result<serde_json::Value, String> {
         DriftValue::Promise(_) => {
             Err("json.stringify: cannot serialize promise".to_string())
         }
+        DriftValue::Regex { pattern, flags } => {
+            Ok(serde_json::Value::String(format!("/{}/{}", pattern, flags)))
+        }
     }
 }
 

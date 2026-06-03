@@ -211,18 +211,72 @@ impl Compiler {
                 self.compile_ident(name)?;
             }
             Expr::Array(elements) => {
+                let mut pending: u16 = 0;
+                let mut has_base = false;
                 for elem in elements {
-                    self.compile_expr(elem)?;
+                    match elem {
+                        ArrayElement::Expr(e) => {
+                            self.compile_expr(e)?;
+                            pending += 1;
+                        }
+                        ArrayElement::Spread(e) => {
+                            if pending > 0 {
+                                self.emit(OpCode::NewArray, pending);
+                                pending = 0;
+                                if has_base {
+                                    self.emit(OpCode::MergeArray, 0);
+                                }
+                                has_base = true;
+                            }
+                            self.compile_expr(e)?;
+                            if has_base {
+                                self.emit(OpCode::MergeArray, 0);
+                            }
+                            has_base = true;
+                        }
+                    }
                 }
-                self.emit(OpCode::NewArray, elements.len() as u16);
+                if pending > 0 {
+                    self.emit(OpCode::NewArray, pending);
+                    if has_base {
+                        self.emit(OpCode::MergeArray, 0);
+                    }
+                }
             }
             Expr::Object(properties) => {
-                for (key, value) in properties {
-                    let idx = self.add_constant(DriftValue::String(Arc::new(key.clone())));
-                    self.emit(OpCode::PushConst, idx);
-                    self.compile_expr(value)?;
+                let mut pending_pairs: u16 = 0;
+                let mut has_base = false;
+                for prop in properties {
+                    match prop {
+                        ObjectProperty::KeyValue(key, value) => {
+                            let idx = self.add_constant(DriftValue::String(Arc::new(key.clone())));
+                            self.emit(OpCode::PushConst, idx);
+                            self.compile_expr(value)?;
+                            pending_pairs += 1;
+                        }
+                        ObjectProperty::Spread(expr) => {
+                            if pending_pairs > 0 {
+                                self.emit(OpCode::NewObject, pending_pairs);
+                                pending_pairs = 0;
+                                if has_base {
+                                    self.emit(OpCode::MergeObject, 0);
+                                }
+                                has_base = true;
+                            }
+                            self.compile_expr(expr)?;
+                            if has_base {
+                                self.emit(OpCode::MergeObject, 0);
+                            }
+                            has_base = true;
+                        }
+                    }
                 }
-                self.emit(OpCode::NewObject, properties.len() as u16);
+                if pending_pairs > 0 {
+                    self.emit(OpCode::NewObject, pending_pairs);
+                    if has_base {
+                        self.emit(OpCode::MergeObject, 0);
+                    }
+                }
             }
             Expr::Lambda {
                 async_,
@@ -312,6 +366,13 @@ impl Compiler {
             }
             Expr::Template(parts) => {
                 self.compile_template(parts)?;
+            }
+            Expr::Regex { pattern, flags } => {
+                let p_idx = self.add_constant(DriftValue::String(Arc::new(pattern.clone())));
+                let f_idx = self.add_constant(DriftValue::String(Arc::new(flags.clone())));
+                self.emit(OpCode::PushConst, p_idx);
+                self.emit(OpCode::PushConst, f_idx);
+                self.emit(OpCode::NewRegex, 0);
             }
         }
         Ok(())

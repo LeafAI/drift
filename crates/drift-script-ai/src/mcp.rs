@@ -180,40 +180,98 @@ impl McpBinding {
         })
     }
 
-    /// Creates a `listTools` native function that lists all available MCP tools.
-    fn list_tools_fn(&self) -> NativeFn {
+    /// Creates a `tools` native function that lists all available MCP tools.
+    /// When `detailed` is true, returns full schema objects instead of just names.
+    fn tools_fn(&self) -> NativeFn {
         let manager = Arc::clone(&self.manager);
         let mock_tools = self.mock_tools.clone();
-        Arc::new(move |_args| {
+        Arc::new(move |args| {
             let manager = Arc::clone(&manager);
             let mock_tools = mock_tools.clone();
             Box::pin(async move {
-                let mut all_tools = Vec::new();
+                let detailed = args
+                    .first()
+                    .and_then(|v| match v {
+                        DriftValue::Bool(b) => Some(*b),
+                        _ => None,
+                    })
+                    .unwrap_or(false);
 
-                if let Some(mock) = &mock_tools {
-                    for name in mock.keys() {
-                        all_tools.push(format!("mock::{}", name));
-                    }
-                }
+                if detailed {
+                    let mut result = Vec::new();
 
-                match manager.list_tools().await {
-                    Ok(tools) => {
-                        all_tools.extend(tools);
-                        let tool_values: Vec<DriftValue> = all_tools
-                            .into_iter()
-                            .map(|t| DriftValue::String(Arc::new(t)))
-                            .collect();
-                        DriftValue::Array(tool_values)
+                    if let Some(mock) = &mock_tools {
+                        for name in mock.keys() {
+                            let mut obj = HashMap::new();
+                            obj.insert(
+                                "name".to_string(),
+                                DriftValue::String(Arc::new(format!("mock::{}", name))),
+                            );
+                            obj.insert("description".to_string(), DriftValue::Null);
+                            obj.insert("inputSchema".to_string(), DriftValue::Null);
+                            result.push(DriftValue::Object(obj));
+                        }
                     }
-                    Err(e) => {
-                        if !all_tools.is_empty() {
+
+                    match manager.list_tools_with_schema().await {
+                        Ok(tools) => {
+                            for tool in tools {
+                                let mut obj = HashMap::new();
+                                obj.insert(
+                                    "name".to_string(),
+                                    DriftValue::String(Arc::new(tool.name)),
+                                );
+                                obj.insert(
+                                    "description".to_string(),
+                                    match tool.description {
+                                        Some(d) => DriftValue::String(Arc::new(d)),
+                                        None => DriftValue::Null,
+                                    },
+                                );
+                                obj.insert(
+                                    "inputSchema".to_string(),
+                                    json_to_drift_value(&tool.input_schema),
+                                );
+                                result.push(DriftValue::Object(obj));
+                            }
+                            DriftValue::Array(result)
+                        }
+                        Err(e) => {
+                            if !result.is_empty() {
+                                DriftValue::Array(result)
+                            } else {
+                                make_error(&e.to_string())
+                            }
+                        }
+                    }
+                } else {
+                    let mut all_tools = Vec::new();
+
+                    if let Some(mock) = &mock_tools {
+                        for name in mock.keys() {
+                            all_tools.push(format!("mock::{}", name));
+                        }
+                    }
+
+                    match manager.list_tools().await {
+                        Ok(tools) => {
+                            all_tools.extend(tools);
                             let tool_values: Vec<DriftValue> = all_tools
                                 .into_iter()
                                 .map(|t| DriftValue::String(Arc::new(t)))
                                 .collect();
                             DriftValue::Array(tool_values)
-                        } else {
-                            make_error(&e.to_string())
+                        }
+                        Err(e) => {
+                            if !all_tools.is_empty() {
+                                let tool_values: Vec<DriftValue> = all_tools
+                                    .into_iter()
+                                    .map(|t| DriftValue::String(Arc::new(t)))
+                                    .collect();
+                                DriftValue::Array(tool_values)
+                            } else {
+                                make_error(&e.to_string())
+                            }
                         }
                     }
                 }
@@ -305,8 +363,8 @@ impl BindingProvider for McpBinding {
             DriftValue::NativeFunction(self.disconnect_all_fn()),
         );
         mcp_obj.insert(
-            "listTools".to_string(),
-            DriftValue::NativeFunction(self.list_tools_fn()),
+            "tools".to_string(),
+            DriftValue::NativeFunction(self.tools_fn()),
         );
         mcp_obj.insert(
             "call".to_string(),
@@ -473,7 +531,7 @@ mod tests {
         binding.inject(&env);
 
         let list_fn = env.get("mcp").and_then(|v| match v {
-            DriftValue::Object(obj) => obj.get("listTools").cloned(),
+            DriftValue::Object(obj) => obj.get("tools").cloned(),
             _ => None,
         });
 
@@ -624,6 +682,28 @@ mod tests {
         match json_to_drift_value(&serde_json::json!("hello")) {
             DriftValue::String(s) => assert_eq!(s.as_ref(), "hello"),
             _ => panic!("Expected String"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_mcp_tools_detailed_empty() {
+        let binding = McpBinding::new();
+        let env = Arc::new(Environment::new());
+        binding.inject(&env);
+
+        let tools_fn = env.get("mcp").and_then(|v| match v {
+            DriftValue::Object(obj) => obj.get("tools").cloned(),
+            _ => None,
+        });
+
+        if let DriftValue::NativeFunction(f) = tools_fn.unwrap() {
+            let result = f(vec![DriftValue::Bool(true)]).await;
+            // With no MCP servers connected, `list_tools_with_schema` returns an empty Vec
+            if let DriftValue::Array(arr) = result {
+                assert_eq!(arr.len(), 0);
+            } else {
+                panic!("Expected empty array, got {:?}", result);
+            }
         }
     }
 }

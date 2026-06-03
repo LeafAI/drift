@@ -1,12 +1,13 @@
 //! String utility bindings for Drift Script.
 //!
 //! Provides: `indexOf`, `contains`, `split`, `trim`, `startsWith`,
-//! `endsWith`, `replace`, `replaceAll`, `slice`, `length`,
-//! `toLowerCase`, `toUpperCase`.
+//! `endsWith`, `replace`, `replaceAll`, `replaceRegex`, `replaceAllRegex`,
+//! `slice`, `length`, `toLowerCase`, `toUpperCase`.
 
 use std::sync::Arc;
 
 use drift_script::{DriftValue, NativeFn};
+use regex::Regex;
 
 use crate::{error_object, require_string};
 
@@ -20,6 +21,8 @@ pub fn all_bindings() -> Vec<(&'static str, NativeFn)> {
         ("endsWith", native_ends_with()),
         ("replace", native_replace()),
         ("replaceAll", native_replace_all()),
+        ("replaceRegex", native_replace_regex()),
+        ("replaceAllRegex", native_replace_all_regex()),
         ("slice", native_slice()),
         ("length", native_length()),
         ("toLowerCase", native_to_lower_case()),
@@ -173,6 +176,54 @@ fn native_replace_all() -> NativeFn {
                 Err(e) => return e,
             };
             DriftValue::String(Arc::new(s.replace(&from, &to)))
+        })
+    })
+}
+
+fn native_replace_regex() -> NativeFn {
+    Arc::new(|args| {
+        Box::pin(async move {
+            let s = match require_string(&args, 0, "string.replaceRegex") {
+                Ok(s) => s,
+                Err(e) => return e,
+            };
+            let pattern = match args.get(1) {
+                Some(DriftValue::Regex { pattern, .. }) => pattern.clone(),
+                Some(DriftValue::String(p)) => p.to_string(),
+                _ => return error_object("string.replaceRegex: second argument must be a regex or string"),
+            };
+            let replacement = match require_string(&args, 2, "string.replaceRegex") {
+                Ok(s) => s,
+                Err(e) => return e,
+            };
+            match Regex::new(&pattern) {
+                Ok(re) => DriftValue::String(Arc::new(re.replace(&s, &replacement).to_string())),
+                Err(e) => error_object(&format!("string.replaceRegex: invalid regex: {}", e)),
+            }
+        })
+    })
+}
+
+fn native_replace_all_regex() -> NativeFn {
+    Arc::new(|args| {
+        Box::pin(async move {
+            let s = match require_string(&args, 0, "string.replaceAllRegex") {
+                Ok(s) => s,
+                Err(e) => return e,
+            };
+            let pattern = match args.get(1) {
+                Some(DriftValue::Regex { pattern, .. }) => pattern.clone(),
+                Some(DriftValue::String(p)) => p.to_string(),
+                _ => return error_object("string.replaceAllRegex: second argument must be a regex or string"),
+            };
+            let replacement = match require_string(&args, 2, "string.replaceAllRegex") {
+                Ok(s) => s,
+                Err(e) => return e,
+            };
+            match Regex::new(&pattern) {
+                Ok(re) => DriftValue::String(Arc::new(re.replace_all(&s, &replacement).to_string())),
+                Err(e) => error_object(&format!("string.replaceAllRegex: invalid regex: {}", e)),
+            }
         })
     })
 }

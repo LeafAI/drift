@@ -54,6 +54,9 @@ pub enum OpCode {
     Await = 28,
     // Module-level init
     ModuleInit = 29,
+    MergeObject = 30,
+    MergeArray = 31,
+    NewRegex = 32,
 }
 
 impl OpCode {
@@ -89,6 +92,9 @@ impl OpCode {
             27 => Some(Self::NewLambda),
             28 => Some(Self::Await),
             29 => Some(Self::ModuleInit),
+            30 => Some(Self::MergeObject),
+            31 => Some(Self::MergeArray),
+            32 => Some(Self::NewRegex),
             _ => None,
         }
     }

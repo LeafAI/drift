@@ -249,7 +249,7 @@ fn derive_project_name() -> String {
         .unwrap_or_else(|_| "unknown-project".to_string())
 }
 
-fn build_tool_registry() -> ToolRegistry {
+pub(crate) fn build_tool_registry() -> ToolRegistry {
     let mut tool_registry = ToolRegistry::new();
     tool_registry.register("directory/create", DirectoryCreateTool);
     tool_registry.register("directory/list", DirectoryListTool);

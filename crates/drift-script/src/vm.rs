@@ -242,6 +242,33 @@ impl Vm {
                     }
                     self.stack.push(DriftValue::Object(map));
                 }
+                OpCode::MergeObject => {
+                    let source = self.stack.pop().unwrap_or(DriftValue::Null);
+                    let mut base = self.stack.pop().unwrap_or(DriftValue::Null);
+                    if let (DriftValue::Object(base_map), DriftValue::Object(source_map)) = (&mut base, &source) {
+                        for (k, v) in source_map {
+                            base_map.insert(k.clone(), v.clone());
+                        }
+                    }
+                    self.stack.push(base);
+                }
+                OpCode::MergeArray => {
+                    let source = self.stack.pop().unwrap_or(DriftValue::Null);
+                    let base = self.stack.pop().unwrap_or(DriftValue::Null);
+                    let merged = match (base, source) {
+                        (DriftValue::Array(mut base_arr), DriftValue::Array(source_arr)) => {
+                            base_arr.extend(source_arr);
+                            DriftValue::Array(base_arr)
+                        }
+                        (base_val, _) => base_val,
+                    };
+                    self.stack.push(merged);
+                }
+                OpCode::NewRegex => {
+                    let flags = self.stack.pop().unwrap_or(DriftValue::Null).to_string_value();
+                    let pattern = self.stack.pop().unwrap_or(DriftValue::Null).to_string_value();
+                    self.stack.push(DriftValue::Regex { pattern, flags });
+                }
                 OpCode::GetMember => {
                     let idx = inst.operand() as usize;
                     let name_val = chunk.constants.get(idx).cloned();
