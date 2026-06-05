@@ -234,7 +234,7 @@ impl McpClientManager {
             match running_service.list_all_tools().await {
                 Ok(tools) => {
                     for tool in tools {
-                        all_tools.push(format!("{}::{}", server_name, tool.name));
+                        all_tools.push(format!("{}__{}", server_name, tool.name));
                     }
                 }
                 Err(e) => {
@@ -267,7 +267,7 @@ impl McpClientManager {
                 Ok(tools) => {
                     for tool in tools {
                         all_tools.push(McpToolInfo {
-                            name: format!("{}::{}", server_name, tool.name),
+                            name: format!("{}__{}", server_name, tool.name),
                             description: tool.description.as_ref().map(|d| d.to_string()),
                             input_schema: tool.schema_as_json_value(),
                         });
@@ -310,10 +310,10 @@ impl McpClientManager {
         arguments: Value,
     ) -> Result<Value, McpError> {
         let (server_name, actual_tool_name) = tool_name
-            .split_once("::")
+            .split_once("__")
             .ok_or_else(|| {
                 McpError::ToolNotFound(format!(
-                    "Invalid tool name format: '{}'. Expected 'server_name::tool_name'",
+                    "Invalid tool name format: '{}'. Expected 'server_name__tool_name'",
                     tool_name
                 ))
             })?;
@@ -455,7 +455,7 @@ mod tests {
         assert!(matches!(result.unwrap_err(), McpError::ToolNotFound(_)));
 
         let result = manager
-            .execute_tool("server::tool", serde_json::json!({}))
+            .execute_tool("server__tool", serde_json::json!({}))
             .await;
         assert!(result.is_err());
         assert!(matches!(result.unwrap_err(), McpError::ServerNotFound(_)));
@@ -628,7 +628,7 @@ mod tests {
 
         let result = manager
             .execute_tool(
-                &format!("{}::status", E2E_SERVER_NAME),
+                &format!("{}__status", E2E_SERVER_NAME),
                 serde_json::json!({}),
             )
             .await
@@ -647,7 +647,7 @@ mod tests {
 
         let result = manager
             .execute_tool(
-                &format!("{}::search_tools", E2E_SERVER_NAME),
+                &format!("{}__search_tools", E2E_SERVER_NAME),
                 serde_json::json!({ "query": "click" }),
             )
             .await
@@ -666,7 +666,7 @@ mod tests {
 
         let status_result = manager
             .execute_tool(
-                &format!("{}::status", E2E_SERVER_NAME),
+                &format!("{}__status", E2E_SERVER_NAME),
                 serde_json::json!({}),
             )
             .await
@@ -700,7 +700,7 @@ mod tests {
 
         let result = manager
             .execute_tool(
-                &format!("{}::get_tool", E2E_SERVER_NAME),
+                &format!("{}__get_tool", E2E_SERVER_NAME),
                 serde_json::json!({ "server": server_name, "tool": tool_name }),
             )
             .await
@@ -720,7 +720,7 @@ mod tests {
 
         let status_result = manager
             .execute_tool(
-                &format!("{}::status", E2E_SERVER_NAME),
+                &format!("{}__status", E2E_SERVER_NAME),
                 serde_json::json!({}),
             )
             .await
@@ -754,7 +754,7 @@ mod tests {
 
         let result = manager
             .execute_tool(
-                &format!("{}::execute_tool", E2E_SERVER_NAME),
+                &format!("{}__execute_tool", E2E_SERVER_NAME),
                 serde_json::json!({ "server": server_name, "tool": tool_name }),
             )
             .await;
@@ -777,7 +777,7 @@ mod tests {
 
         let result = manager
             .execute_tool(
-                &format!("{}::nonexistent_tool_xyz", E2E_SERVER_NAME),
+                &format!("{}__nonexistent_tool_xyz", E2E_SERVER_NAME),
                 serde_json::json!({}),
             )
             .await;

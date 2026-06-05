@@ -8,6 +8,8 @@ use std::sync::Arc;
 
 use aisdk::core::language_model::LanguageModelResponseContentType;
 use aisdk::core::messages::{Message, Messages};
+use aisdk::core::tools::{ToolDetails, ToolResultInfo};
+use drift_core::MemoryManager;
 use drift_provider::{GenerateResponse, MockProvider, TextGenerator};
 use drift_script::{BindingProvider, Environment};
 use drift_script::value::{DriftValue, NativeFn};
@@ -22,6 +24,8 @@ pub struct LlmBinding {
     provider: Arc<Mutex<Box<dyn TextGenerator>>>,
     middleware_hooks: Option<Arc<Mutex<Vec<MiddlewareHook>>>>,
     tool_registry: Option<Arc<Mutex<ToolRegistry>>>,
+    user_memory: Option<Arc<Mutex<MemoryManager>>>,
+    project_memory: Option<Arc<Mutex<MemoryManager>>>,
 }
 
 impl LlmBinding {
@@ -31,6 +35,8 @@ impl LlmBinding {
             provider: Arc::new(Mutex::new(Box::new(provider))),
             middleware_hooks: None,
             tool_registry: None,
+            user_memory: None,
+            project_memory: None,
         }
     }
 
@@ -43,6 +49,8 @@ impl LlmBinding {
             provider,
             middleware_hooks: None,
             tool_registry: None,
+            user_memory: None,
+            project_memory: None,
         }
     }
 
@@ -54,6 +62,8 @@ impl LlmBinding {
             provider,
             middleware_hooks: Some(middleware_hooks),
             tool_registry: None,
+            user_memory: None,
+            project_memory: None,
         }
     }
 
@@ -65,6 +75,8 @@ impl LlmBinding {
             provider,
             middleware_hooks: None,
             tool_registry: Some(tool_registry),
+            user_memory: None,
+            project_memory: None,
         }
     }
 
@@ -77,7 +89,20 @@ impl LlmBinding {
             provider,
             middleware_hooks: Some(middleware_hooks),
             tool_registry: Some(tool_registry),
+            user_memory: None,
+            project_memory: None,
         }
+    }
+
+    /// Sets memory managers for auto-injection of memories into LLM calls.
+    pub fn with_memory(
+        mut self,
+        user_memory: Arc<Mutex<MemoryManager>>,
+        project_memory: Arc<Mutex<MemoryManager>>,
+    ) -> Self {
+        self.user_memory = Some(user_memory);
+        self.project_memory = Some(project_memory);
+        self
     }
 
     /// Returns a reference to the provider.
@@ -91,6 +116,72 @@ impl LlmBinding {
 
     pub fn tool_registry(&self) -> Option<Arc<Mutex<ToolRegistry>>> {
         self.tool_registry.clone()
+    }
+
+    pub fn user_memory(&self) -> Option<Arc<Mutex<MemoryManager>>> {
+        self.user_memory.clone()
+    }
+
+    pub fn project_memory(&self) -> Option<Arc<Mutex<MemoryManager>>> {
+        self.project_memory.clone()
+    }
+
+    /// Builds memory system messages from user and project memory managers.
+    /// Returns deduplicated memory entries as system message DriftValues.
+    async fn build_memory_messages(
+        user_memory: &Option<Arc<Mutex<MemoryManager>>>,
+        project_memory: &Option<Arc<Mutex<MemoryManager>>>,
+    ) -> Vec<DriftValue> {
+        use std::collections::HashSet;
+
+        let mut seen = HashSet::new();
+        let mut memory_parts = Vec::new();
+
+        if let Some(um) = user_memory {
+            let mgr = um.lock().await;
+            let contents: Vec<String> = mgr
+                .list()
+                .iter()
+                .map(|e| e.content.clone())
+                .collect();
+            drop(mgr);
+            for content in contents {
+                if seen.insert(content.clone()) {
+                    memory_parts.push(format!("- {}", content));
+                }
+            }
+        }
+
+        if let Some(pm) = project_memory {
+            let mgr = pm.lock().await;
+            let contents: Vec<String> = mgr
+                .list()
+                .iter()
+                .map(|e| e.content.clone())
+                .collect();
+            drop(mgr);
+            for content in contents {
+                if seen.insert(content.clone()) {
+                    memory_parts.push(format!("- {}", content));
+                }
+            }
+        }
+
+        if memory_parts.is_empty() {
+            return Vec::new();
+        }
+
+        let content = format!("Relevant memories:\n{}", memory_parts.join("\n"));
+        let mut msg_obj = HashMap::new();
+        msg_obj.insert(
+            "role".to_string(),
+            DriftValue::String(Arc::new("system".to_string())),
+        );
+        msg_obj.insert(
+            "content".to_string(),
+            DriftValue::String(Arc::new(content)),
+        );
+        vec![DriftValue::Object(msg_obj)]
     }
 
     /// Runs pre-request middleware hooks, allowing them to modify messages.
@@ -186,20 +277,28 @@ impl LlmBinding {
     fn chat_fn(&self) -> NativeFn {
         let provider = Arc::clone(&self.provider);
         let middleware_hooks = self.middleware_hooks.clone();
+        let user_memory = self.user_memory.clone();
+        let project_memory = self.project_memory.clone();
         Arc::new(move |args| {
             let provider = Arc::clone(&provider);
             let middleware_hooks = middleware_hooks.clone();
+            let user_memory = user_memory.clone();
+            let project_memory = project_memory.clone();
             Box::pin(async move {
                 let (messages, messages_drift) = match args.first() {
                     Some(DriftValue::Array(arr)) => {
-                        let messages = build_messages(arr);
-                        let messages_drift = DriftValue::Array(arr.clone());
+                        let memory_msgs =
+                            Self::build_memory_messages(&user_memory, &project_memory).await;
+                        let mut combined = memory_msgs;
+                        combined.extend(arr.clone());
+                        let messages = build_messages(&combined);
+                        let messages_drift = DriftValue::Array(combined);
                         (messages, messages_drift)
                     }
                     Some(DriftValue::String(s)) => {
-                        let messages = vec![Message::User(aisdk::core::UserMessage {
-                            content: s.as_ref().clone(),
-                        })];
+                        let memory_msgs =
+                            Self::build_memory_messages(&user_memory, &project_memory).await;
+                        let mut combined = memory_msgs;
                         let mut msg_obj = HashMap::new();
                         msg_obj.insert(
                             "role".to_string(),
@@ -209,7 +308,9 @@ impl LlmBinding {
                             "content".to_string(),
                             DriftValue::String(Arc::new(s.as_ref().clone())),
                         );
-                        let messages_drift = DriftValue::Array(vec![DriftValue::Object(msg_obj)]);
+                        combined.push(DriftValue::Object(msg_obj));
+                        let messages = build_messages(&combined);
+                        let messages_drift = DriftValue::Array(combined);
                         (messages, messages_drift)
                     }
                     _ => {
@@ -263,20 +364,28 @@ impl LlmBinding {
     fn stream_fn(&self) -> NativeFn {
         let provider = Arc::clone(&self.provider);
         let middleware_hooks = self.middleware_hooks.clone();
+        let user_memory = self.user_memory.clone();
+        let project_memory = self.project_memory.clone();
         Arc::new(move |args| {
             let provider = Arc::clone(&provider);
             let middleware_hooks = middleware_hooks.clone();
+            let user_memory = user_memory.clone();
+            let project_memory = project_memory.clone();
             Box::pin(async move {
                 let (messages, messages_drift) = match args.first() {
                     Some(DriftValue::Array(arr)) => {
-                        let messages = build_messages(arr);
-                        let messages_drift = DriftValue::Array(arr.clone());
+                        let memory_msgs =
+                            Self::build_memory_messages(&user_memory, &project_memory).await;
+                        let mut combined = memory_msgs;
+                        combined.extend(arr.clone());
+                        let messages = build_messages(&combined);
+                        let messages_drift = DriftValue::Array(combined);
                         (messages, messages_drift)
                     }
                     Some(DriftValue::String(s)) => {
-                        let messages = vec![Message::User(aisdk::core::UserMessage {
-                            content: s.as_ref().clone(),
-                        })];
+                        let memory_msgs =
+                            Self::build_memory_messages(&user_memory, &project_memory).await;
+                        let mut combined = memory_msgs;
                         let mut msg_obj = HashMap::new();
                         msg_obj.insert(
                             "role".to_string(),
@@ -286,7 +395,9 @@ impl LlmBinding {
                             "content".to_string(),
                             DriftValue::String(Arc::new(s.as_ref().clone())),
                         );
-                        let messages_drift = DriftValue::Array(vec![DriftValue::Object(msg_obj)]);
+                        combined.push(DriftValue::Object(msg_obj));
+                        let messages = build_messages(&combined);
+                        let messages_drift = DriftValue::Array(combined);
                         (messages, messages_drift)
                     }
                     _ => {
@@ -349,10 +460,18 @@ impl LlmBinding {
     /// Creates a `structured` native function that generates structured JSON output.
     fn structured_fn(&self) -> NativeFn {
         let provider = Arc::clone(&self.provider);
+        let user_memory = self.user_memory.clone();
+        let project_memory = self.project_memory.clone();
         Arc::new(move |args| {
             let provider = Arc::clone(&provider);
+            let user_memory = user_memory.clone();
+            let project_memory = project_memory.clone();
             Box::pin(async move {
-                let (messages, schema) = match (args.first(), args.get(1)) {
+                let memory_msgs =
+                    Self::build_memory_messages(&user_memory, &project_memory).await;
+                let memory_aisdk: Messages = build_messages(&memory_msgs);
+
+                let (mut messages, schema) = match (args.first(), args.get(1)) {
                     (Some(DriftValue::String(prompt)), Some(schema_val)) => {
                         let schema_str = match schema_val {
                             DriftValue::String(s) => s.as_ref().clone(),
@@ -390,8 +509,11 @@ impl LlmBinding {
                     }
                 };
 
+                let mut all_messages = memory_aisdk;
+                all_messages.append(&mut messages);
+
                 let mut provider_lock = provider.lock().await;
-                match provider_lock.generate_text(messages).await {
+                match provider_lock.generate_text(all_messages).await {
                     Ok(response) => {
                         let parsed = serde_json::from_str::<serde_json::Value>(&response.text)
                             .unwrap_or(serde_json::json!({ "raw": response.text }));
@@ -661,12 +783,112 @@ pub fn build_messages(arr: &[DriftValue]) -> Messages {
                     "user" => messages.push(Message::User(aisdk::core::UserMessage {
                         content,
                     })),
-                    "assistant" => messages.push(Message::Assistant(
-                        aisdk::core::AssistantMessage {
-                            content: LanguageModelResponseContentType::Text(content),
-                            usage: None,
-                        },
-                    )),
+                    "assistant" => {
+                        if let Some(DriftValue::String(reasoning)) = obj.get("reasoning_content") {
+                            // Emit ONE message with reasoning + text + all tool_calls.
+                            let tool_infos: Vec<aisdk::core::tools::ToolCallInfo> = obj
+                                .get("tool_calls")
+                                .and_then(|v| match v {
+                                    DriftValue::Array(arr) => Some(arr),
+                                    _ => None,
+                                })
+                                .map(|tcs| {
+                                    tcs.iter()
+                                        .filter_map(|tc| {
+                                            if let DriftValue::Object(tc_obj) = tc {
+                                                let tc_name = tc_obj.get("name").and_then(|v| match v {
+                                                    DriftValue::String(s) => Some(s.as_ref().clone()),
+                                                    _ => None,
+                                                })?;
+                                                let tc_id = tc_obj.get("id").and_then(|v| match v {
+                                                    DriftValue::String(s) => Some(s.as_ref().clone()),
+                                                    _ => None,
+                                                });
+                                                let args_str = tc_obj.get("arguments").map(|v| {
+                                                    serde_json::to_string(&crate::mcp::drift_value_to_json(v))
+                                                        .unwrap_or_default()
+                                                }).unwrap_or_default();
+                                                let mut tool_info = aisdk::core::tools::ToolCallInfo::new(tc_name);
+                                                tool_info.id(tc_id.unwrap_or_default());
+                                                if let Ok(args) = serde_json::from_str(&args_str) {
+                                                    tool_info.input(args);
+                                                }
+                                                Some(tool_info)
+                                            } else {
+                                                None
+                                            }
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            messages.push(Message::Assistant(
+                                aisdk::core::AssistantMessage {
+                                    content: LanguageModelResponseContentType::ReasonedResponse {
+                                        reasoning: reasoning.as_ref().clone(),
+                                        text: content,
+                                        tool_calls: tool_infos,
+                                        extensions: aisdk::extensions::Extensions::default(),
+                                    },
+                                    usage: None,
+                                },
+                            ));
+                        } else {
+                            messages.push(Message::Assistant(
+                                aisdk::core::AssistantMessage {
+                                    content: LanguageModelResponseContentType::Text(content),
+                                    usage: None,
+                                },
+                            ));
+                            if let Some(DriftValue::Array(tool_calls)) = obj.get("tool_calls") {
+                                for tc in tool_calls {
+                                    if let DriftValue::Object(tc_obj) = tc {
+                                        let tc_name = tc_obj.get("name").and_then(|v| match v {
+                                            DriftValue::String(s) => Some(s.as_ref().clone()),
+                                            _ => None,
+                                        });
+                                        let tc_id = tc_obj.get("id").and_then(|v| match v {
+                                            DriftValue::String(s) => Some(s.as_ref().clone()),
+                                            _ => None,
+                                        });
+                                        let args_str = tc_obj.get("arguments").map(|v| {
+                                            serde_json::to_string(&crate::mcp::drift_value_to_json(v))
+                                                .unwrap_or_default()
+                                        }).unwrap_or_default();
+                                        if let Some(tc_name) = tc_name {
+                                            let mut tool_info = aisdk::core::tools::ToolCallInfo::new(tc_name);
+                                            tool_info.id(tc_id.unwrap_or_default());
+                                            if let Ok(args) = serde_json::from_str(&args_str) {
+                                                tool_info.input(args);
+                                            }
+                                            messages.push(Message::Assistant(
+                                                aisdk::core::AssistantMessage {
+                                                    content: LanguageModelResponseContentType::ToolCall(tool_info),
+                                                    usage: None,
+                                                },
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    "tool" => {
+                        let tool_call_id = obj.get("tool_call_id").and_then(|v| match v {
+                            DriftValue::String(s) => Some(s.as_ref().clone()),
+                            _ => None,
+                        }).unwrap_or_default();
+                        let tool_name = obj.get("name").and_then(|v| match v {
+                            DriftValue::String(s) => Some(s.as_ref().clone()),
+                            _ => None,
+                        }).unwrap_or_else(|| "unknown".to_string());
+                        messages.push(Message::Tool(ToolResultInfo {
+                            tool: ToolDetails {
+                                name: tool_name,
+                                id: tool_call_id,
+                            },
+                            output: Ok(serde_json::json!({"content": content})),
+                        }));
+                    }
                     _ => {}
                 }
             }
@@ -738,6 +960,7 @@ mod tests {
             text: "Hello! How can I help?".to_string(),
             tool_calls: vec![],
             is_finished: true,
+            ..Default::default()
         }];
         let binding = LlmBinding::with_mock(responses);
         let env = Arc::new(Environment::new());
@@ -770,6 +993,7 @@ mod tests {
             text: "I'm doing well, thanks!".to_string(),
             tool_calls: vec![],
             is_finished: true,
+            ..Default::default()
         }];
         let binding = LlmBinding::with_mock(responses);
         let env = Arc::new(Environment::new());
@@ -814,6 +1038,7 @@ mod tests {
             text: "Let me check the weather.".to_string(),
             tool_calls: vec![tool_call],
             is_finished: false,
+            ..Default::default()
         }];
         let binding = LlmBinding::with_mock(responses);
         let env = Arc::new(Environment::new());
@@ -846,6 +1071,7 @@ mod tests {
             text: "Hello world".to_string(),
             tool_calls: vec![],
             is_finished: true,
+            ..Default::default()
         }];
         let binding = LlmBinding::with_mock(responses);
         let env = Arc::new(Environment::new());
@@ -877,6 +1103,7 @@ mod tests {
             text: "{\"name\": \"John\", \"age\": 30}".to_string(),
             tool_calls: vec![],
             is_finished: true,
+            ..Default::default()
         }];
         let binding = LlmBinding::with_mock(responses);
         let env = Arc::new(Environment::new());
@@ -1029,6 +1256,7 @@ mod tests {
             text: "Hello! How can I help?".to_string(),
             tool_calls: vec![],
             is_finished: true,
+            ..Default::default()
         }];
         let binding = LlmBinding::with_mock(responses);
         let env = Arc::new(Environment::new());
@@ -1058,6 +1286,7 @@ mod tests {
             text: "Mock response".to_string(),
             tool_calls: vec![],
             is_finished: true,
+            ..Default::default()
         }];
 
         let pre: NativeFn = Arc::new(|args| {
@@ -1158,6 +1387,7 @@ mod tests {
             text: "Original response".to_string(),
             tool_calls: vec![],
             is_finished: true,
+            ..Default::default()
         }];
 
         let post: NativeFn = Arc::new(|args| {
@@ -1214,6 +1444,7 @@ mod tests {
             text: "Response".to_string(),
             tool_calls: vec![],
             is_finished: true,
+            ..Default::default()
         }];
 
         let pre1: NativeFn = Arc::new(|args| {
@@ -1340,6 +1571,7 @@ mod tests {
             text: "Success response".to_string(),
             tool_calls: vec![],
             is_finished: true,
+            ..Default::default()
         }];
 
         let bad_pre: NativeFn = Arc::new(|_args| {
@@ -1411,6 +1643,7 @@ mod tests {
             text: "Stream response".to_string(),
             tool_calls: vec![],
             is_finished: true,
+            ..Default::default()
         }];
 
         let post: NativeFn = Arc::new(|args| {
@@ -1468,6 +1701,7 @@ mod tests {
             text: "Test".to_string(),
             tool_calls: vec![],
             is_finished: true,
+            ..Default::default()
         }];
 
         let middleware_hooks = Arc::new(Mutex::new(vec![MiddlewareHook {
@@ -1505,7 +1739,7 @@ mod tests {
     #[tokio::test]
     async fn test_tools_returns_names() {
         let mut registry = ToolRegistry::new();
-        registry.register("file/read", drift_tools::FileReadTool);
+        registry.register("file_read", drift_tools::FileReadTool);
         let registry = Arc::new(Mutex::new(registry));
         let provider = Arc::new(Mutex::new(Box::new(MockProvider::new(vec![]))
             as Box<dyn TextGenerator>));
@@ -1523,7 +1757,7 @@ mod tests {
             if let DriftValue::Array(arr) = result {
                 assert_eq!(arr.len(), 1);
                 if let DriftValue::String(name) = &arr[0] {
-                    assert_eq!(name.as_ref(), "file/read");
+                    assert_eq!(name.as_ref(), "file_read");
                 }
             } else {
                 panic!("Expected array, got {:?}", result);
@@ -1534,7 +1768,7 @@ mod tests {
     #[tokio::test]
     async fn test_tools_detailed_returns_schema() {
         let mut registry = ToolRegistry::new();
-        registry.register("file/read", drift_tools::FileReadTool);
+        registry.register("file_read", drift_tools::FileReadTool);
         let registry = Arc::new(Mutex::new(registry));
         let provider = Arc::new(Mutex::new(Box::new(MockProvider::new(vec![]))
             as Box<dyn TextGenerator>));
@@ -1556,13 +1790,173 @@ mod tests {
                     assert!(obj.contains_key("description"));
                     assert!(obj.contains_key("inputSchema"));
                     if let DriftValue::String(name) = &obj["name"] {
-                        assert_eq!(name.as_ref(), "file/read");
+                        assert_eq!(name.as_ref(), "file_read");
                     }
                 } else {
                     panic!("Expected object in detailed mode");
                 }
             } else {
                 panic!("Expected array, got {:?}", result);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_chat_injects_memories() {
+        use drift_core::MemoryManager;
+        use tempfile::tempdir;
+
+        let dir = tempdir().unwrap();
+        let user_path = dir.path().join("user.yaml");
+        let project_path = dir.path().join("project.yaml");
+
+        let mut user_mgr = MemoryManager::with_storage(user_path);
+        user_mgr.append_content("User prefers concise answers".to_string());
+        user_mgr.save().unwrap();
+
+        let mut project_mgr = MemoryManager::with_storage(project_path);
+        project_mgr.append_content("This project uses Rust".to_string());
+        project_mgr.save().unwrap();
+
+        let responses = vec![GenerateResponse {
+            text: "OK".to_string(),
+            tool_calls: vec![],
+            is_finished: true,
+            ..Default::default()
+        }];
+        let mock = Arc::new(Mutex::new(MockProvider::new(responses)));
+        let mock_for_inspect = mock.clone();
+        let provider: Arc<Mutex<Box<dyn TextGenerator>>> =
+            Arc::new(Mutex::new(Box::new(mock)));
+
+        let binding = LlmBinding::with_shared(Arc::clone(&provider))
+            .with_memory(
+                Arc::new(Mutex::new(user_mgr)),
+                Arc::new(Mutex::new(project_mgr)),
+            );
+        let env = Arc::new(Environment::new());
+        binding.inject(&env);
+
+        let chat_fn = env.get("llm").and_then(|v| match v {
+            DriftValue::Object(obj) => obj.get("chat").cloned(),
+            _ => None,
+        });
+
+        if let DriftValue::NativeFunction(f) = chat_fn.unwrap() {
+            let result = f(vec![DriftValue::String(Arc::new("Hello".to_string()))]).await;
+            assert!(matches!(result, DriftValue::Object(_)));
+
+            let captured = mock_for_inspect.lock().await.last_messages().cloned();
+            assert!(captured.is_some());
+            let messages = captured.unwrap();
+            assert!(messages.len() >= 2, "Expected at least 2 messages (memory system + user), got {}", messages.len());
+            match &messages[0] {
+                Message::System(sys) => {
+                    assert!(sys.content.contains("User prefers concise answers"));
+                    assert!(sys.content.contains("This project uses Rust"));
+                }
+                other => panic!("Expected System message first, got {:?}", other),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_chat_memory_deduplication() {
+        use drift_core::MemoryManager;
+        use tempfile::tempdir;
+
+        let dir = tempdir().unwrap();
+        let user_path = dir.path().join("user.yaml");
+        let project_path = dir.path().join("project.yaml");
+
+        let mut user_mgr = MemoryManager::with_storage(user_path);
+        user_mgr.append_content("Shared memory".to_string());
+
+        let mut project_mgr = MemoryManager::with_storage(project_path);
+        project_mgr.append_content("Shared memory".to_string());
+
+        let responses = vec![GenerateResponse {
+            text: "OK".to_string(),
+            tool_calls: vec![],
+            is_finished: true,
+            ..Default::default()
+        }];
+        let mock = Arc::new(Mutex::new(MockProvider::new(responses)));
+        let mock_for_inspect = mock.clone();
+        let provider: Arc<Mutex<Box<dyn TextGenerator>>> =
+            Arc::new(Mutex::new(Box::new(mock)));
+
+        let binding = LlmBinding::with_shared(Arc::clone(&provider))
+            .with_memory(
+                Arc::new(Mutex::new(user_mgr)),
+                Arc::new(Mutex::new(project_mgr)),
+            );
+        let env = Arc::new(Environment::new());
+        binding.inject(&env);
+
+        let chat_fn = env.get("llm").and_then(|v| match v {
+            DriftValue::Object(obj) => obj.get("chat").cloned(),
+            _ => None,
+        });
+
+        if let DriftValue::NativeFunction(f) = chat_fn.unwrap() {
+            f(vec![DriftValue::String(Arc::new("Hi".to_string()))]).await;
+
+            let messages = mock_for_inspect.lock().await.last_messages().cloned().unwrap();
+            match &messages[0] {
+                Message::System(sys) => {
+                    let count = sys.content.matches("Shared memory").count();
+                    assert_eq!(count, 1, "Memory should be deduplicated");
+                }
+                other => panic!("Expected System message, got {:?}", other),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_chat_no_memory_when_empty() {
+        use drift_core::MemoryManager;
+        use tempfile::tempdir;
+
+        let dir = tempdir().unwrap();
+        let user_path = dir.path().join("user.yaml");
+        let project_path = dir.path().join("project.yaml");
+
+        let user_mgr = MemoryManager::with_storage(user_path);
+        let project_mgr = MemoryManager::with_storage(project_path);
+
+        let responses = vec![GenerateResponse {
+            text: "OK".to_string(),
+            tool_calls: vec![],
+            is_finished: true,
+            ..Default::default()
+        }];
+        let mock = Arc::new(Mutex::new(MockProvider::new(responses)));
+        let mock_for_inspect = mock.clone();
+        let provider: Arc<Mutex<Box<dyn TextGenerator>>> =
+            Arc::new(Mutex::new(Box::new(mock)));
+
+        let binding = LlmBinding::with_shared(Arc::clone(&provider))
+            .with_memory(
+                Arc::new(Mutex::new(user_mgr)),
+                Arc::new(Mutex::new(project_mgr)),
+            );
+        let env = Arc::new(Environment::new());
+        binding.inject(&env);
+
+        let chat_fn = env.get("llm").and_then(|v| match v {
+            DriftValue::Object(obj) => obj.get("chat").cloned(),
+            _ => None,
+        });
+
+        if let DriftValue::NativeFunction(f) = chat_fn.unwrap() {
+            f(vec![DriftValue::String(Arc::new("Hi".to_string()))]).await;
+
+            let messages = mock_for_inspect.lock().await.last_messages().cloned().unwrap();
+            assert_eq!(messages.len(), 1);
+            match &messages[0] {
+                Message::User(user) => assert_eq!(user.content, "Hi"),
+                other => panic!("Expected User message, got {:?}", other),
             }
         }
     }

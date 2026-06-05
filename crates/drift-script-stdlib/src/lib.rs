@@ -10,7 +10,9 @@ pub mod fs;
 pub mod http;
 pub mod json;
 pub mod log;
+pub mod object;
 pub mod os;
+pub mod process;
 pub mod shell;
 pub mod string;
 
@@ -36,6 +38,8 @@ impl BindingRegistry {
         registry.register_json();
         registry.register_log();
         registry.register_os();
+        registry.register_process();
+        registry.register_object();
         registry.register_string();
         registry.register_console();
         registry
@@ -99,6 +103,14 @@ impl BindingRegistry {
 
     fn register_os(&mut self) {
         self.register_module("os", os::all_bindings());
+    }
+
+    fn register_process(&mut self) {
+        self.register_module("process", process::all_bindings());
+    }
+
+    fn register_object(&mut self) {
+        self.register_module("Object", object::all_bindings());
     }
 
     fn register_console(&mut self) {

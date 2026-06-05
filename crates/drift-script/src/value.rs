@@ -47,8 +47,11 @@ impl DriftValue {
             DriftValue::Bool(b) => *b,
             DriftValue::Number(n) => !n.is_nan() && *n != 0.0,
             DriftValue::String(s) => !s.is_empty(),
+            DriftValue::Object(obj) => {
+                // Error objects { success: false, ... } are falsy
+                !matches!(obj.get("success"), Some(DriftValue::Bool(false)))
+            }
             DriftValue::Array(_)
-            | DriftValue::Object(_)
             | DriftValue::Function(_)
             | DriftValue::NativeFunction(_)
             | DriftValue::Promise(_)

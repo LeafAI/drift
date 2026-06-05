@@ -65,6 +65,7 @@ async fn test_conversation_send_string_input() {
         text: "Hello from mock!".to_string(),
         tool_calls: vec![],
         is_finished: true,
+        ..Default::default()
     }];
     let mock: Box<dyn TextGenerator> = Box::new(MockProvider::new(responses));
     let conv = Conversation::new(Arc::new(Mutex::new(mock)));
@@ -99,6 +100,7 @@ async fn test_conversation_send_messages_array() {
         text: "I'm doing well, thanks!".to_string(),
         tool_calls: vec![],
         is_finished: true,
+        ..Default::default()
     }];
     let mock: Box<dyn TextGenerator> = Box::new(MockProvider::new(responses));
     let conv = Conversation::new(Arc::new(Mutex::new(mock)));
@@ -155,11 +157,13 @@ async fn test_conversation_multiple_send_maintains_history() {
             text: "Hello!".to_string(),
             tool_calls: vec![],
             is_finished: true,
+            ..Default::default()
         },
         GenerateResponse {
             text: "How can I help?".to_string(),
             tool_calls: vec![],
             is_finished: true,
+            ..Default::default()
         },
     ];
     let mock: Box<dyn TextGenerator> = Box::new(MockProvider::new(responses));
@@ -197,11 +201,13 @@ async fn test_conversation_send_with_tool_calls() {
             text: "Let me check the weather.".to_string(),
             tool_calls: vec![tool_call],
             is_finished: false,
+            ..Default::default()
         },
         GenerateResponse {
             text: "The weather in NYC is sunny.".to_string(),
             tool_calls: vec![],
             is_finished: true,
+            ..Default::default()
         },
     ];
     let mock: Box<dyn TextGenerator> = Box::new(MockProvider::new(responses));
@@ -244,16 +250,19 @@ async fn test_conversation_max_iterations_stops_loop() {
             text: "Calling tool...".to_string(),
             tool_calls: vec![tool_call.clone()],
             is_finished: false,
+            ..Default::default()
         },
         GenerateResponse {
             text: "Calling tool again...".to_string(),
             tool_calls: vec![tool_call.clone()],
             is_finished: false,
+            ..Default::default()
         },
         GenerateResponse {
             text: "Calling tool again...".to_string(),
             tool_calls: vec![tool_call.clone()],
             is_finished: false,
+            ..Default::default()
         },
     ];
     let mock: Box<dyn TextGenerator> = Box::new(MockProvider::new(responses));
@@ -287,6 +296,7 @@ async fn test_llm_conversation_binding_exists() {
         text: "Hello!".to_string(),
         tool_calls: vec![],
         is_finished: true,
+        ..Default::default()
     }];
     let binding = LlmBinding::with_mock(responses);
     let env = Arc::new(Environment::new());
@@ -307,6 +317,7 @@ async fn test_llm_conversation_binding_returns_conversation_object() {
         text: "Hello!".to_string(),
         tool_calls: vec![],
         is_finished: true,
+        ..Default::default()
     }];
     let binding = LlmBinding::with_mock(responses);
     let env = Arc::new(Environment::new());
@@ -336,6 +347,7 @@ async fn test_conversation_object_send_works() {
         text: "Hello from binding!".to_string(),
         tool_calls: vec![],
         is_finished: true,
+        ..Default::default()
     }];
     let binding = LlmBinding::with_mock(responses);
     let env = Arc::new(Environment::new());
@@ -573,11 +585,13 @@ async fn test_conversation_with_registry_resolves_tools() {
             text: "Let me check the weather.".to_string(),
             tool_calls: vec![tool_call],
             is_finished: false,
+            ..Default::default()
         },
         GenerateResponse {
             text: "The weather in NYC is sunny and 72F.".to_string(),
             tool_calls: vec![],
             is_finished: true,
+            ..Default::default()
         },
     ];
     let mock: Box<dyn TextGenerator> = Box::new(MockProvider::new(responses));
@@ -622,6 +636,7 @@ async fn test_conversation_with_registry_filters_tools() {
         text: "I only have weather info.".to_string(),
         tool_calls: vec![],
         is_finished: true,
+        ..Default::default()
     }];
     let mock: Box<dyn TextGenerator> = Box::new(MockProvider::new(responses));
     let conv = Conversation::with_registry(
@@ -660,11 +675,13 @@ async fn test_conversation_without_registry_no_tools_resolved() {
             text: "I need to check the weather.".to_string(),
             tool_calls: vec![tool_call],
             is_finished: false,
+            ..Default::default()
         },
         GenerateResponse {
             text: "The weather is sunny.".to_string(),
             tool_calls: vec![],
             is_finished: true,
+            ..Default::default()
         },
     ];
     let mock: Box<dyn TextGenerator> = Box::new(MockProvider::new(responses));
@@ -699,6 +716,7 @@ async fn test_conversation_with_registry_nonexistent_tool() {
         text: "I don't have that tool.".to_string(),
         tool_calls: vec![],
         is_finished: true,
+        ..Default::default()
     }];
     let mock: Box<dyn TextGenerator> = Box::new(MockProvider::new(responses));
     let conv = Conversation::with_registry(
@@ -741,11 +759,13 @@ async fn test_conversation_with_max_iterations_and_registry() {
             text: "Checking...".to_string(),
             tool_calls: vec![tool_call.clone()],
             is_finished: false,
+            ..Default::default()
         },
         GenerateResponse {
             text: "Still checking...".to_string(),
             tool_calls: vec![tool_call],
             is_finished: false,
+            ..Default::default()
         },
     ];
     let mock: Box<dyn TextGenerator> = Box::new(MockProvider::new(responses));
@@ -793,11 +813,13 @@ async fn test_llm_binding_with_tool_registry_passes_to_conversation() {
             text: "Checking weather...".to_string(),
             tool_calls: vec![tool_call],
             is_finished: false,
+            ..Default::default()
         },
         GenerateResponse {
             text: "LA is 80F and clear.".to_string(),
             tool_calls: vec![],
             is_finished: true,
+            ..Default::default()
         },
     ];
     let mock: Box<dyn TextGenerator> = Box::new(MockProvider::new(responses));
@@ -852,6 +874,7 @@ async fn test_conversation_parse_tools_empty_names_returns_none() {
         text: "No tools specified.".to_string(),
         tool_calls: vec![],
         is_finished: true,
+        ..Default::default()
     }];
     let mock: Box<dyn TextGenerator> = Box::new(MockProvider::new(responses));
     let conv = Conversation::with_registry(
@@ -886,6 +909,7 @@ async fn test_conversation_parse_tools_non_string_names_ignored() {
         text: "No valid tool names.".to_string(),
         tool_calls: vec![],
         is_finished: true,
+        ..Default::default()
     }];
     let mock: Box<dyn TextGenerator> = Box::new(MockProvider::new(responses));
     let conv = Conversation::with_registry(
@@ -907,5 +931,527 @@ async fn test_conversation_parse_tools_non_string_names_ignored() {
             }
         }
         _ => panic!("Expected Object result"),
+    }
+}
+
+#[tokio::test]
+async fn test_conversation_message_has_id_and_timestamp() {
+    let msg = ConversationMessage::new("user", "Hello");
+    assert!(!msg.id.is_empty());
+    assert!(msg.timestamp > 0);
+    assert!(msg.compactable);
+}
+
+#[tokio::test]
+async fn test_conversation_message_with_compactable_false() {
+    let msg = ConversationMessage::with_compactable("system", "Important", false);
+    assert!(!msg.compactable);
+}
+
+#[tokio::test]
+async fn test_conversation_messages_returns_full_fields() {
+    let mock: Box<dyn TextGenerator> = Box::new(MockProvider::new(vec![]));
+    let conv = Conversation::new(Arc::new(Mutex::new(mock)));
+
+    conv.append("user", "Hello").await;
+
+    let messages = conv.history().await;
+    assert_eq!(messages.len(), 1);
+    assert!(!messages[0].id.is_empty());
+    assert_eq!(messages[0].role, "user");
+    assert_eq!(messages[0].content, "Hello");
+    assert!(messages[0].compactable);
+    assert!(messages[0].timestamp > 0);
+}
+
+#[tokio::test]
+async fn test_conversation_mark_uncompactable() {
+    let mock: Box<dyn TextGenerator> = Box::new(MockProvider::new(vec![]));
+    let conv = Conversation::new(Arc::new(Mutex::new(mock)));
+
+    conv.append("user", "Important context").await;
+    let id = conv.history().await[0].id.clone();
+
+    assert!(conv.mark_uncompactable(&id).await);
+    assert!(!conv.history().await[0].compactable);
+}
+
+#[tokio::test]
+async fn test_conversation_mark_compactable() {
+    let mock: Box<dyn TextGenerator> = Box::new(MockProvider::new(vec![]));
+    let conv = Conversation::new(Arc::new(Mutex::new(mock)));
+
+    conv.append_with_opts("system", "Config", false).await;
+    let id = conv.history().await[0].id.clone();
+
+    assert!(conv.mark_compactable(&id).await);
+    assert!(conv.history().await[0].compactable);
+}
+
+#[tokio::test]
+async fn test_conversation_mark_nonexistent_returns_false() {
+    let mock: Box<dyn TextGenerator> = Box::new(MockProvider::new(vec![]));
+    let conv = Conversation::new(Arc::new(Mutex::new(mock)));
+
+    assert!(!conv.mark_uncompactable("nonexistent").await);
+    assert!(!conv.mark_compactable("nonexistent").await);
+}
+
+#[tokio::test]
+async fn test_conversation_context_usage() {
+    let mock: Box<dyn TextGenerator> = Box::new(MockProvider::new(vec![]));
+    let conv = Conversation::new(Arc::new(Mutex::new(mock)));
+
+    conv.append("user", "Hello world").await;
+    conv.append("assistant", "Hi there").await;
+
+    let (count, tokens) = conv.context_usage().await;
+    assert_eq!(count, 2);
+    assert!(tokens > 0);
+}
+
+#[tokio::test]
+async fn test_conversation_compact_preserves_uncompactable() {
+    let mock: Box<dyn TextGenerator> = Box::new(MockProvider::new(vec![]));
+    let conv = Conversation::new(Arc::new(Mutex::new(mock)));
+
+    // Add 15 messages
+    for i in 0..15 {
+        conv.append("user", format!("Message {}", i)).await;
+    }
+
+    // Mark first as uncompactable
+    let id = conv.history().await[0].id.clone();
+    conv.mark_uncompactable(&id).await;
+
+    // Compact keeping last 5
+    let compacted = conv.compact(5, true).await;
+    assert!(compacted > 0);
+
+    let history = conv.history().await;
+    // Should have: uncompactable msg + summary system msg + last 5 msgs
+    assert!(history.len() < 15);
+    assert!(history.iter().any(|m| m.id == id));
+}
+
+#[tokio::test]
+async fn test_conversation_compact_keeps_system_when_requested() {
+    let mock: Box<dyn TextGenerator> = Box::new(MockProvider::new(vec![]));
+    let conv = Conversation::new(Arc::new(Mutex::new(mock)));
+
+    conv.append("system", "You are helpful").await;
+    for i in 0..15 {
+        conv.append("user", format!("Message {}", i)).await;
+    }
+
+    let compacted = conv.compact(5, true).await;
+    assert!(compacted > 0);
+
+    let history = conv.history().await;
+    assert!(history.iter().any(|m| m.role == "system" && m.content == "You are helpful"));
+}
+
+#[tokio::test]
+async fn test_conversation_compact_removes_system_when_not_requested() {
+    let mock: Box<dyn TextGenerator> = Box::new(MockProvider::new(vec![]));
+    let conv = Conversation::new(Arc::new(Mutex::new(mock)));
+
+    conv.append("system", "Old system").await;
+    for i in 0..15 {
+        conv.append("user", format!("Message {}", i)).await;
+    }
+
+    let compacted = conv.compact(5, false).await;
+    assert!(compacted > 0);
+
+    let history = conv.history().await;
+    // The old system message should be compacted (not preserved)
+    let old_systems: Vec<_> = history.iter().filter(|m| m.role == "system" && m.content == "Old system").collect();
+    assert!(old_systems.is_empty());
+}
+
+#[tokio::test]
+async fn test_conversation_compact_noop_when_few_messages() {
+    let mock: Box<dyn TextGenerator> = Box::new(MockProvider::new(vec![]));
+    let conv = Conversation::new(Arc::new(Mutex::new(mock)));
+
+    conv.append("user", "Hello").await;
+    conv.append("assistant", "Hi").await;
+
+    let compacted = conv.compact(10, true).await;
+    assert_eq!(compacted, 0);
+    assert_eq!(conv.history().await.len(), 2);
+}
+
+#[tokio::test]
+async fn test_conversation_set_context_limit() {
+    let responses = vec![GenerateResponse {
+        text: "OK".to_string(),
+        tool_calls: vec![],
+        is_finished: true,
+        ..Default::default()
+    }];
+    let mock: Box<dyn TextGenerator> = Box::new(MockProvider::new(responses));
+    let conv = Conversation::new(Arc::new(Mutex::new(mock)));
+
+    // Add messages that exceed a small limit
+    for i in 0..30 {
+        conv.append("user", format!("Message {} with content to increase token count", i)).await;
+    }
+
+    // Set limit very low so auto-compact triggers
+    conv.set_context_limit(5).await;
+
+    let result = conv.send(DriftValue::String(Arc::new("Hi".to_string())), None).await;
+    match result {
+        DriftValue::Object(obj) => {
+            if let DriftValue::Bool(compacted) = obj.get("compacted").unwrap() {
+                assert!(*compacted, "Should have auto-compacted due to low context limit");
+            }
+        }
+        _ => panic!("Expected Object result"),
+    }
+}
+
+#[tokio::test]
+async fn test_conversation_send_empty_array_uses_history() {
+    let responses = vec![GenerateResponse {
+        text: "Response from history".to_string(),
+        tool_calls: vec![],
+        is_finished: true,
+        ..Default::default()
+    }];
+    let mock: Box<dyn TextGenerator> = Box::new(MockProvider::new(responses));
+    let conv = Conversation::new(Arc::new(Mutex::new(mock)));
+
+    conv.append("user", "Previous message").await;
+
+    let result = conv.send(DriftValue::Array(vec![]), None).await;
+    match result {
+        DriftValue::Object(obj) => {
+            if let DriftValue::String(text) = obj.get("text").unwrap() {
+                assert_eq!(text.as_ref(), "Response from history");
+            }
+        }
+        _ => panic!("Expected Object result"),
+    }
+}
+
+#[tokio::test]
+async fn test_conversation_send_null_uses_history() {
+    let responses = vec![GenerateResponse {
+        text: "Using history".to_string(),
+        tool_calls: vec![],
+        is_finished: true,
+        ..Default::default()
+    }];
+    let mock: Box<dyn TextGenerator> = Box::new(MockProvider::new(responses));
+    let conv = Conversation::new(Arc::new(Mutex::new(mock)));
+
+    conv.append("user", "Context message").await;
+
+    let result = conv.send(DriftValue::Null, None).await;
+    match result {
+        DriftValue::Object(obj) => {
+            if let DriftValue::String(text) = obj.get("text").unwrap() {
+                assert_eq!(text.as_ref(), "Using history");
+            }
+        }
+        _ => panic!("Expected Object result"),
+    }
+}
+
+#[tokio::test]
+async fn test_conversation_send_response_has_compacted_field() {
+    let responses = vec![GenerateResponse {
+        text: "OK".to_string(),
+        tool_calls: vec![],
+        is_finished: true,
+        ..Default::default()
+    }];
+    let mock: Box<dyn TextGenerator> = Box::new(MockProvider::new(responses));
+    let conv = Conversation::new(Arc::new(Mutex::new(mock)));
+
+    let result = conv.send(DriftValue::String(Arc::new("Hi".to_string())), None).await;
+    match result {
+        DriftValue::Object(obj) => {
+            assert!(obj.contains_key("compacted"));
+            if let DriftValue::Bool(compacted) = obj.get("compacted").unwrap() {
+                assert!(!compacted);
+            }
+        }
+        _ => panic!("Expected Object result"),
+    }
+}
+
+#[tokio::test]
+async fn test_conversation_auto_compact_on_context_limit() {
+    let responses = vec![GenerateResponse {
+        text: "Response".to_string(),
+        tool_calls: vec![],
+        is_finished: true,
+        ..Default::default()
+    }];
+    let mock: Box<dyn TextGenerator> = Box::new(MockProvider::new(responses));
+    let conv = Conversation::new(Arc::new(Mutex::new(mock)));
+
+    // Add many messages to exceed the low token limit
+    for i in 0..50 {
+        conv.append("user", format!("This is message number {} with some content to use tokens", i)).await;
+    }
+
+    // Set a very low context limit
+    conv.set_context_limit(10).await;
+
+    let result = conv.send(DriftValue::String(Arc::new("Hi".to_string())), None).await;
+    match result {
+        DriftValue::Object(obj) => {
+            if let DriftValue::Bool(compacted) = obj.get("compacted").unwrap() {
+                assert!(*compacted);
+            }
+        }
+        _ => panic!("Expected Object result"),
+    }
+}
+
+#[tokio::test]
+async fn test_conversation_object_has_cache_methods() {
+    let mock: Box<dyn TextGenerator> = Box::new(MockProvider::new(vec![]));
+    let binding = LlmBinding::with_shared(Arc::new(Mutex::new(mock)));
+    let env = Arc::new(Environment::new());
+    binding.inject(&env);
+
+    let llm_obj = env.get("llm").unwrap();
+    if let DriftValue::Object(obj) = llm_obj {
+        let conv_fn = obj.get("conversation").unwrap();
+        if let DriftValue::NativeFunction(f) = conv_fn {
+            let conv_result = f(vec![]).await;
+            if let DriftValue::Object(conv_obj) = conv_result {
+                assert!(
+                    conv_obj.contains_key("clearFileReadCache"),
+                    "conversation object should have clearFileReadCache method"
+                );
+                assert!(
+                    conv_obj.contains_key("fileReadCacheStats"),
+                    "conversation object should have fileReadCacheStats method"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_conversation_file_read_cache_stats() {
+    let mock: Box<dyn TextGenerator> = Box::new(MockProvider::new(vec![]));
+    let binding = LlmBinding::with_shared(Arc::new(Mutex::new(mock)));
+    let env = Arc::new(Environment::new());
+    binding.inject(&env);
+
+    let llm_obj = env.get("llm").unwrap();
+    if let DriftValue::Object(obj) = llm_obj {
+        let conv_fn = obj.get("conversation").unwrap();
+        if let DriftValue::NativeFunction(f) = conv_fn {
+            let conv_result = f(vec![]).await;
+            if let DriftValue::Object(conv_obj) = conv_result {
+                let stats_fn = conv_obj.get("fileReadCacheStats").unwrap();
+                if let DriftValue::NativeFunction(stats) = stats_fn {
+                    let result = stats(vec![]).await;
+                    match result {
+                        DriftValue::Object(res_obj) => {
+                            assert!(
+                                res_obj.contains_key("hits"),
+                                "stats should have hits field"
+                            );
+                            assert!(
+                                res_obj.contains_key("misses"),
+                                "stats should have misses field"
+                            );
+                            if let DriftValue::Number(hits) = res_obj.get("hits").unwrap() {
+                                assert_eq!(*hits, 0.0, "initial hits should be 0");
+                            }
+                            if let DriftValue::Number(misses) = res_obj.get("misses").unwrap() {
+                                assert_eq!(*misses, 0.0, "initial misses should be 0");
+                            }
+                        }
+                        _ => panic!("Expected Object result from fileReadCacheStats"),
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_conversation_clear_file_read_cache() {
+    let mock: Box<dyn TextGenerator> = Box::new(MockProvider::new(vec![]));
+    let binding = LlmBinding::with_shared(Arc::new(Mutex::new(mock)));
+    let env = Arc::new(Environment::new());
+    binding.inject(&env);
+
+    let llm_obj = env.get("llm").unwrap();
+    if let DriftValue::Object(obj) = llm_obj {
+        let conv_fn = obj.get("conversation").unwrap();
+        if let DriftValue::NativeFunction(f) = conv_fn {
+            let conv_result = f(vec![]).await;
+            if let DriftValue::Object(conv_obj) = conv_result {
+                let clear_fn = conv_obj.get("clearFileReadCache").unwrap();
+                if let DriftValue::NativeFunction(clear) = clear_fn {
+                    let result = clear(vec![]).await;
+                    match result {
+                        DriftValue::Object(res_obj) => {
+                            if let DriftValue::Bool(success) = res_obj.get("success").unwrap() {
+                                assert!(*success);
+                            }
+                        }
+                        _ => panic!("Expected Object result from clearFileReadCache"),
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_conversation_cache_lifecycle_via_direct_methods() {
+    let mock: Box<dyn TextGenerator> = Box::new(MockProvider::new(vec![]));
+    let conv = Conversation::new(Arc::new(Mutex::new(mock)));
+
+    let (hits, misses) = conv.file_read_cache_stats();
+    assert_eq!(hits, 0);
+    assert_eq!(misses, 0);
+
+    conv.clear_file_read_cache();
+
+    let (hits, misses) = conv.file_read_cache_stats();
+    assert_eq!(hits, 0);
+    assert_eq!(misses, 0);
+}
+
+#[tokio::test]
+async fn test_conversation_object_has_read_method() {
+    let mock: Box<dyn TextGenerator> = Box::new(MockProvider::new(vec![]));
+    let binding = LlmBinding::with_shared(Arc::new(Mutex::new(mock)));
+    let env = Arc::new(Environment::new());
+    binding.inject(&env);
+
+    let llm_obj = env.get("llm").unwrap();
+    if let DriftValue::Object(obj) = llm_obj {
+        let conv_fn = obj.get("conversation").unwrap();
+        if let DriftValue::NativeFunction(f) = conv_fn {
+            let conv_result = f(vec![]).await;
+            if let DriftValue::Object(conv_obj) = conv_result {
+                assert!(
+                    conv_obj.contains_key("read"),
+                    "conversation object should have read method"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_conversation_read_contents() {
+    let dir = std::env::temp_dir();
+    let file_path = dir.join("drift_read_test.txt");
+    std::fs::write(&file_path, b"line1\nline2\nline3\nline4\nline5\n").unwrap();
+
+    let mock: Box<dyn TextGenerator> = Box::new(MockProvider::new(vec![]));
+    let conv = Conversation::new(Arc::new(Mutex::new(mock)));
+
+    let result = conv
+        .read(file_path.to_str().unwrap(), 2, 4)
+        .await;
+
+    match result {
+        DriftValue::Object(obj) => {
+            assert!(matches!(obj.get("success"), Some(DriftValue::Bool(true))));
+            let result_val = obj.get("result").unwrap();
+            if let DriftValue::Object(res_obj) = result_val {
+                if let DriftValue::String(content) = res_obj.get("content").unwrap() {
+                    assert_eq!(content.as_ref(), "line2\nline3\nline4");
+                }
+                if let DriftValue::Number(total) = res_obj.get("total_lines").unwrap() {
+                    assert_eq!(*total, 5.0);
+                }
+            }
+        }
+        _ => panic!("Expected Object result from read"),
+    }
+
+    std::fs::remove_file(&file_path).unwrap();
+}
+
+#[tokio::test]
+async fn test_conversation_read_cache_hits() {
+    let dir = std::env::temp_dir();
+    let file_path = dir.join("drift_cache_hit_test.txt");
+    std::fs::write(
+        &file_path,
+        b"line1\nline2\nline3\nline4\nline5\nline6\nline7\n",
+    )
+    .unwrap();
+
+    let mock: Box<dyn TextGenerator> = Box::new(MockProvider::new(vec![]));
+    let conv = Conversation::new(Arc::new(Mutex::new(mock)));
+
+    // First read: cache miss, returns content (lines 1-5 inclusive = lines[0..5])
+    let result1 = conv.read(file_path.to_str().unwrap(), 1, 5).await;
+    match &result1 {
+        DriftValue::Object(obj) => {
+            assert!(matches!(obj.get("success"), Some(DriftValue::Bool(true))));
+            let result_val = obj.get("result").unwrap();
+            if let DriftValue::Object(res_obj) = result_val {
+                assert!(!res_obj.contains_key("cached"), "first read should NOT be cached");
+                if let DriftValue::String(content) = res_obj.get("content").unwrap() {
+                    assert_eq!(content.as_ref(), "line1\nline2\nline3\nline4\nline5");
+                }
+            }
+        }
+        _ => panic!("Expected Object from first read"),
+    }
+
+    // Second read within range: cache hit, returns hint
+    let result2 = conv.read(file_path.to_str().unwrap(), 2, 4).await;
+    match &result2 {
+        DriftValue::Object(obj) => {
+            assert!(matches!(obj.get("success"), Some(DriftValue::Bool(true))));
+            let result_val = obj.get("result").unwrap();
+            if let DriftValue::Object(res_obj) = result_val {
+                assert!(
+                    res_obj.contains_key("cached"),
+                    "second read within range should be cached"
+                );
+                if let DriftValue::Bool(cached) = res_obj.get("cached").unwrap() {
+                    assert!(*cached);
+                }
+                if let DriftValue::String(content) = res_obj.get("content").unwrap() {
+                    assert!(
+                        content.contains("already read"),
+                        "cache hit should return hint message"
+                    );
+                }
+            }
+        }
+        _ => panic!("Expected Object from second read"),
+    }
+
+    std::fs::remove_file(&file_path).unwrap();
+}
+
+#[tokio::test]
+async fn test_conversation_read_errors() {
+    let mock: Box<dyn TextGenerator> = Box::new(MockProvider::new(vec![]));
+    let conv = Conversation::new(Arc::new(Mutex::new(mock)));
+
+    // Non-existent file
+    let result = conv.read("/nonexistent/file.rs", 1, 10).await;
+    match result {
+        DriftValue::Object(obj) => {
+            if let DriftValue::Bool(success) = obj.get("success").unwrap() {
+                assert!(!*success);
+            }
+            assert!(obj.get("error").is_some());
+        }
+        _ => panic!("Expected error Object"),
     }
 }

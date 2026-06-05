@@ -8,7 +8,7 @@ pub struct ShellExecTool;
 
 impl Tool for ShellExecTool {
     fn name(&self) -> &str {
-        "shell/exec"
+        "shell_exec"
     }
 
     fn description(&self) -> &str {
@@ -80,7 +80,7 @@ mod tests {
 
     #[test]
     fn test_shell_exec_name() {
-        assert_eq!(ShellExecTool.name(), "shell/exec");
+        assert_eq!(ShellExecTool.name(), "shell_exec");
     }
 
     #[test]

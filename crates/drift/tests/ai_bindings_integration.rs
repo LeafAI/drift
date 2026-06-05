@@ -83,6 +83,7 @@ async fn test_llm_chat_basic_mock_response() {
         text: "Hello from mock LLM!".to_string(),
         tool_calls: vec![],
         is_finished: true,
+        ..Default::default()
     };
     let llm_binding = LlmBinding::with_mock(vec![mock_response]);
 
@@ -108,6 +109,7 @@ async fn test_llm_chat_returns_object_with_text_field() {
         text: "Response text here".to_string(),
         tool_calls: vec![],
         is_finished: true,
+        ..Default::default()
     };
     let llm_binding = LlmBinding::with_mock(vec![mock_response]);
 
@@ -142,16 +144,19 @@ async fn test_llm_chat_multiple_turns() {
             text: "Hi there!".to_string(),
             tool_calls: vec![],
             is_finished: true,
+            ..Default::default()
         },
         GenerateResponse {
             text: "I'm doing great, thanks for asking!".to_string(),
             tool_calls: vec![],
             is_finished: true,
+            ..Default::default()
         },
         GenerateResponse {
             text: "The weather is sunny today.".to_string(),
             tool_calls: vec![],
             is_finished: true,
+            ..Default::default()
         },
     ];
     let llm_binding = LlmBinding::with_mock(responses);
@@ -193,6 +198,7 @@ async fn test_llm_chat_with_messages_array() {
         text: "Multi-message response".to_string(),
         tool_calls: vec![],
         is_finished: true,
+        ..Default::default()
     };
     let llm_binding = LlmBinding::with_mock(vec![mock_response]);
 
@@ -221,6 +227,7 @@ async fn test_llm_stream_returns_chunks_and_text() {
         text: "Streaming response text".to_string(),
         tool_calls: vec![],
         is_finished: true,
+        ..Default::default()
     };
     let llm_binding = LlmBinding::with_mock(vec![mock_response]);
 
@@ -261,6 +268,7 @@ async fn test_llm_stream_chunks_have_delta() {
         text: "Hello".to_string(),
         tool_calls: vec![],
         is_finished: true,
+        ..Default::default()
     };
     let llm_binding = LlmBinding::with_mock(vec![mock_response]);
 
@@ -300,6 +308,7 @@ async fn test_llm_exhausts_mock_responses() {
         text: "Only response".to_string(),
         tool_calls: vec![],
         is_finished: true,
+        ..Default::default()
     }]);
 
     let ai = DriftScriptAi::builder().with_llm(llm_binding.provider()).build();
@@ -330,6 +339,7 @@ async fn test_llm_chat_with_tool_calls_response() {
         text: "Let me check the weather for you.".to_string(),
         tool_calls: vec![tool_call],
         is_finished: false,
+        ..Default::default()
     };
     let llm_binding = LlmBinding::with_mock(vec![mock_response]);
 
@@ -458,7 +468,7 @@ async fn test_mcp_mock_tool_call_via_call_method() {
     let ai = DriftScriptAi::builder().with_mcp_binding(mcp_binding).build();
 
     let source = r#"
-        const result = await mcp.call("mock::echo", { message: "Hello MCP" });
+        const result = await mcp.call("mock__echo", { message: "Hello MCP" });
         result;
     "#;
 
@@ -817,6 +827,7 @@ async fn test_middleware_pre_request_modifies_messages() {
         text: "Mock response".to_string(),
         tool_calls: vec![],
         is_finished: true,
+        ..Default::default()
     };
     let mock_provider = Arc::new(Mutex::new(MockProvider::new(vec![mock_response])));
     let mock_provider_clone = mock_provider.clone();
@@ -891,6 +902,7 @@ async fn test_middleware_post_response_modifies_response() {
         text: "Original response text".to_string(),
         tool_calls: vec![],
         is_finished: true,
+        ..Default::default()
     };
     let llm_binding = LlmBinding::with_mock(vec![mock_response]);
 
@@ -950,6 +962,7 @@ async fn test_middleware_both_hooks_chain() {
         text: "LLM response".to_string(),
         tool_calls: vec![],
         is_finished: true,
+        ..Default::default()
     };
     let mock_provider = Arc::new(Mutex::new(MockProvider::new(vec![mock_response])));
     let mock_provider_clone = mock_provider.clone();
@@ -1012,6 +1025,7 @@ async fn test_middleware_stream_triggers_hooks() {
         text: "Stream content".to_string(),
         tool_calls: vec![],
         is_finished: true,
+        ..Default::default()
     };
     let llm_binding = LlmBinding::with_mock(vec![mock_response]);
 
@@ -1079,6 +1093,7 @@ async fn test_middleware_multiple_hooks_order() {
         text: "base".to_string(),
         tool_calls: vec![],
         is_finished: true,
+        ..Default::default()
     };
     let llm_binding = LlmBinding::with_mock(vec![mock_response]);
 
@@ -1160,6 +1175,7 @@ async fn test_middleware_without_extensions_no_hooks() {
         text: "No middleware applied".to_string(),
         tool_calls: vec![],
         is_finished: true,
+        ..Default::default()
     };
     let llm_binding = LlmBinding::with_mock(vec![mock_response]);
 

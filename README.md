@@ -21,14 +21,14 @@ drift/
 ### Built-in Tools (17)
 
 **File operations:**
-- `file/read`, `file/write`, `file/append`, `file/delete`, `file/copy`, `file/move`
-- `file/edit`, `file/exists`, `file/info`, `file/glob`, `file/grep`, `file/search`
+- `file_read`, `file_write`, `file_append`, `file_delete`, `file_copy`, `file_move`
+- `file_edit`, `file_exists`, `file_info`, `file_glob`, `file_grep`, `file_search`
 
 **Directory operations:**
-- `directory/create`, `directory/list`
+- `directory_create`, `directory_list`
 
 **Shell & Web:**
-- `shell/exec`, `web/fetch`, `web/download`
+- `shell_exec`, `web_fetch`, `web_download`
 
 ### Loop Engine
 
@@ -135,9 +135,9 @@ name: code_review
 description: Review source code for bugs and issues
 goal: Identify bugs, security issues, and style violations in the codebase
 tools:
-  - file/read
-  - file/grep
-  - shell/exec
+  - file_read
+  - file_grep
+  - shell_exec
 termination:
   - type: GoalCheck
     config:

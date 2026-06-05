@@ -247,6 +247,7 @@ impl AnthropicCompatClient {
                 .stop_reason
                 .as_deref()
                 .is_some_and(|r| r == "end_turn" || r == "stop_sequence"),
+            ..Default::default()
         }
     }
 }
