@@ -9,7 +9,7 @@ pub struct FileGlobTool;
 
 impl Tool for FileGlobTool {
     fn name(&self) -> &str {
-        "file/glob"
+        "file_glob"
     }
 
     fn description(&self) -> &str {
@@ -109,7 +109,7 @@ pub struct FileDeleteTool;
 
 impl Tool for FileDeleteTool {
     fn name(&self) -> &str {
-        "file/delete"
+        "file_delete"
     }
 
     fn description(&self) -> &str {
@@ -168,7 +168,7 @@ pub struct FileAppendTool;
 
 impl Tool for FileAppendTool {
     fn name(&self) -> &str {
-        "file/append"
+        "file_append"
     }
 
     fn description(&self) -> &str {
@@ -253,7 +253,7 @@ pub struct FileCopyTool;
 
 impl Tool for FileCopyTool {
     fn name(&self) -> &str {
-        "file/copy"
+        "file_copy"
     }
 
     fn description(&self) -> &str {
@@ -345,7 +345,7 @@ pub struct FileMoveTool;
 
 impl Tool for FileMoveTool {
     fn name(&self) -> &str {
-        "file/move"
+        "file_move"
     }
 
     fn description(&self) -> &str {
@@ -448,7 +448,7 @@ pub struct FileExistsTool;
 
 impl Tool for FileExistsTool {
     fn name(&self) -> &str {
-        "file/exists"
+        "file_exists"
     }
 
     fn description(&self) -> &str {
@@ -502,7 +502,7 @@ pub struct FileEditTool;
 
 impl Tool for FileEditTool {
     fn name(&self) -> &str {
-        "file/edit"
+        "file_edit"
     }
 
     fn description(&self) -> &str {
@@ -633,7 +633,7 @@ mod tests {
 
     #[test]
     fn test_file_glob_tool_name() {
-        assert_eq!(FileGlobTool.name(), "file/glob");
+        assert_eq!(FileGlobTool.name(), "file_glob");
     }
 
     #[test]
@@ -736,7 +736,7 @@ mod tests {
 
     #[test]
     fn test_file_edit_tool_name() {
-        assert_eq!(FileEditTool.name(), "file/edit");
+        assert_eq!(FileEditTool.name(), "file_edit");
     }
 
     #[test]
@@ -898,7 +898,7 @@ mod tests {
 
     #[test]
     fn test_file_delete_tool_name() {
-        assert_eq!(FileDeleteTool.name(), "file/delete");
+        assert_eq!(FileDeleteTool.name(), "file_delete");
     }
 
     #[test]
@@ -937,7 +937,7 @@ mod tests {
 
     #[test]
     fn test_file_append_tool_name() {
-        assert_eq!(FileAppendTool.name(), "file/append");
+        assert_eq!(FileAppendTool.name(), "file_append");
     }
 
     #[test]
@@ -999,7 +999,7 @@ mod tests {
 
     #[test]
     fn test_file_exists_tool_name() {
-        assert_eq!(FileExistsTool.name(), "file/exists");
+        assert_eq!(FileExistsTool.name(), "file_exists");
     }
 
     #[test]
@@ -1052,7 +1052,7 @@ mod tests {
 
     #[test]
     fn test_file_copy_tool_name() {
-        assert_eq!(FileCopyTool.name(), "file/copy");
+        assert_eq!(FileCopyTool.name(), "file_copy");
     }
 
     #[test]
@@ -1162,7 +1162,7 @@ mod tests {
 
     #[test]
     fn test_file_move_tool_name() {
-        assert_eq!(FileMoveTool.name(), "file/move");
+        assert_eq!(FileMoveTool.name(), "file_move");
     }
 
     #[test]

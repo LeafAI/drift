@@ -9,7 +9,7 @@ Drift is a composable AI agent framework written in pure Rust. This document cov
 | `drift-core` | Session management, workflow engine, memory, permissions |
 | `drift-script` | Embedded scripting language (parser, HIR, interpreter, bytecode VM) |
 | `drift-script-ai` | AI bindings — LLM, ACP, MCP, workflow, extensions for Drift Script |
-| `drift-script-stdlib` | Standard library — fs, shell, http, json, log, os, string, console |
+| `drift-script-stdlib` | Standard library — fs, shell, http, json, log, os, process, string, object, console |
 | `drift-script-signing` | Ed25519 script signing and verification |
 | `drift-tools` | 18 built-in ACP-compatible tools + MCP client management |
 | `drift-provider` | LLM provider abstraction via aisdk.rs (70+ providers) |
@@ -107,15 +107,39 @@ impl PermissionSet {
 }
 ```
 
+### MemoryEntry
+
+```rust
+impl MemoryEntry {
+    pub fn new(content: String) -> Self;     // UUIDv4 id, current timestamp
+    pub fn content_hash(&self) -> u64;
+}
+// Fields: id: String, content: String, timestamp: u64
+```
+
 ### MemoryManager
 
 ```rust
 impl MemoryManager {
-    pub fn store(&mut self, key: String, value: String);
-    pub fn retrieve(&self, key: &str) -> Option<&StoredMemory>;
-    pub fn search(&self, query: &str) -> Vec<&StoredMemory>;
-    pub fn delete(&mut self, key: &str) -> bool;
+    pub fn new() -> Self;
+    pub fn with_storage(path: PathBuf) -> Self;
+    pub fn append(&mut self, entry: MemoryEntry) -> bool;       // false if duplicate
+    pub fn append_content(&mut self, content: String) -> bool;   // convenience wrapper
+    pub fn get(&self, id: &str) -> Option<&MemoryEntry>;
+    pub fn update(&mut self, id: &str, content: String) -> bool;
+    pub fn delete(&mut self, id: &str) -> bool;
+    pub fn list(&self) -> &[MemoryEntry];
+    pub fn get_all(&self) -> &[MemoryEntry];
+    pub fn len(&self) -> usize;
+    pub fn is_empty(&self) -> bool;
+    pub fn contains(&self, content: &str) -> bool;
+    pub fn clear(&mut self);
+    pub fn save(&self) -> Result<(), CoreError>;
+    pub fn load(&mut self) -> Result<(), CoreError>;
+    pub fn as_system_prompt(&self) -> String;
 }
+
+impl Default for MemoryManager { fn default() -> Self; }
 ```
 
 ### Types
@@ -215,8 +239,15 @@ impl Environment {
     pub fn depth(&self) -> usize;
 }
 
-pub trait BindingProvider { fn bind(&self, environment: &Environment); }
-pub struct BindingRegistry { /* collects BindingProviders */ }
+pub trait BindingProvider: Send + Sync {
+    fn name(&self) -> &str;
+    fn inject(&self, env: &Arc<Environment>);
+}
+pub struct BindingRegistry {
+    pub fn new() -> Self;
+    pub fn register<T: BindingProvider + Clone + 'static>(&mut self, provider: T);
+    pub fn inject_all(&self, env: &Arc<Environment>);
+}
 ```
 
 ### ModuleLoader
@@ -340,12 +371,17 @@ impl DriftScriptAi {
 ```rust
 impl DriftScriptAiBuilder {
     pub fn new() -> Self;
-    pub fn with_acp(self, acp: AcpBinding) -> Self;
-    pub fn with_mcp(self, mcp: McpBinding) -> Self;
-    pub fn with_llm(self, llm: LlmBinding) -> Self;
+    pub fn with_acp(self, session_manager: Arc<SessionManager>) -> Self;
+    pub fn with_mcp(self, manager: Arc<McpClientManager>) -> Self;
+    pub fn with_mcp_binding(self, binding: McpBinding) -> Self;
+    pub fn with_llm(self, provider: Arc<Mutex<Box<dyn TextGenerator>>>) -> Self;
+    pub fn with_llm_and_middleware(self, provider: Arc<Mutex<Box<dyn TextGenerator>>>,
+        middleware_hooks: Arc<Mutex<Vec<MiddlewareHook>>>) -> Self;
     pub fn with_workflow(self) -> Self;
     pub fn with_extensions(self) -> Self;
     pub fn with_tool_registry(self, registry: Arc<ToolRegistry>) -> Self;
+    pub fn with_memory(self) -> Self;                                 // auto-resolves paths
+    pub fn with_memory_binding(self, binding: MemoryBinding) -> Self; // explicit managers
     pub fn build(self) -> DriftScriptAi;
 }
 ```
@@ -364,6 +400,21 @@ impl DriftScriptAiBuilder {
 | `llm.conversation` | `()` | Create a stateful conversation |
 | `llm.tools` | `()` | List all registered tool names |
 
+**`tools`** (global object):
+
+| Method | Signature | Description |
+|--------|-----------|-------------|
+| `tools.call` | `(name, args?)` | Call a built-in or custom tool. Returns `{ success, result }` or `{ success, error }` |
+| `tools.list` | `(detailed?)` | List available tools. Returns `["name1", "name2"]` or detailed `[{ name, description, inputSchema }]` |
+
+**`Object`** (global module):
+
+| Method | Signature | Description |
+|--------|-----------|-------------|
+| `Object.keys` | `(obj)` | Returns array of key strings |
+| `Object.values` | `(obj)` | Returns array of values |
+| `Object.entries` | `(obj)` | Returns array of `{ key, value }` objects |
+
 **`mcp`** (global object):
 
 | Method | Signature | Description |
@@ -372,7 +423,7 @@ impl DriftScriptAiBuilder {
 | `mcp.disconnect` | `(name)` | Disconnect from an MCP server |
 | `mcp.disconnectAll` | `()` | Disconnect all servers |
 | `mcp.tools` | `()` | List available MCP tools |
-| `mcp.call` | `(toolName, args)` | Call an MCP tool |
+| `mcp.call` | `(toolName, args)` | Call an MCP tool. Returns `{ success, result }` on success, `{ success, error }` on failure |
 | `mcp.listServers` | `()` | List connected servers |
 
 **`acp`** (global object):
@@ -395,6 +446,15 @@ impl DriftScriptAiBuilder {
 | `workflow.list` | `()` | List available workflows |
 | `workflow.get` | `(name)` | Get workflow details |
 
+**`memory`** (global object):
+
+| Scope | Methods | Description |
+|-------|---------|-------------|
+| `memory.user` | `add(content)`, `list()`, `get(id)`, `update(id, content)`, `delete(id)` | Cross-project user memory (`~/.drift/memories.yaml`) |
+| `memory.project` | `add(content)`, `list()`, `get(id)`, `update(id, content)`, `delete(id)` | Per-project memory (`~/.drift/projects/<sanitized>/memories.yaml`) |
+
+Memories are auto-injected as system context before each LLM call (deduplicated across user + project scopes).
+
 **`extensions`** (global object):
 
 | Method | Signature | Description |
@@ -403,22 +463,66 @@ impl DriftScriptAiBuilder {
 | `extensions.provider.register` | `(name, provider)` | Register a custom provider |
 | `extensions.llm.use` | `(hook)` | Register LLM middleware hook |
 
+### ConversationMessage
+
+```rust
+pub struct ConversationMessage {
+    pub id: String,          // UUIDv4
+    pub role: String,        // "system", "user", "assistant", "tool"
+    pub content: String,
+    pub compactable: bool,   // true by default
+    pub timestamp: u64,      // unix epoch seconds
+}
+
+impl ConversationMessage {
+    pub fn new(role: impl Into<String>, content: impl Into<String>) -> Self;
+    pub fn with_compactable(role: impl Into<String>, content: impl Into<String>, compactable: bool) -> Self;
+}
+```
+
 ### Conversation
 
 ```rust
 impl Conversation {
-    pub fn new(provider: Arc<Mutex<dyn TextGenerator>>) -> Self;
-    pub async fn send(&mut self, message: &str, tools: Option<DriftValue>) -> Result<DriftValue, ...>;
-    pub fn append(&mut self, role: &str, content: &str);
-    pub fn history(&self) -> &[ConversationMessage];
-    pub fn clear(&mut self);
+    pub fn new(provider: Arc<Mutex<Box<dyn TextGenerator>>>) -> Self;
+    pub fn with_registry(provider: ..., tool_registry: Option<Arc<Mutex<ToolRegistry>>>) -> Self;
+    pub fn with_max_iterations(provider: ..., max: u32) -> Self;
+
+    // Message management
+    pub async fn append(&self, role: impl Into<String>, content: impl Into<String>);
+    pub async fn append_with_opts(&self, role, content, compactable: bool);
+    pub async fn history(&self) -> Vec<ConversationMessage>;    // alias: messages()
+    pub async fn clear(&self);
+
+    // Compaction control
+    pub async fn mark_uncompactable(&self, id: &str) -> bool;
+    pub async fn mark_compactable(&self, id: &str) -> bool;
+    pub async fn compact(&self, keep_recent: usize, keep_system: bool) -> usize;
+    pub async fn context_usage(&self) -> (usize, usize);        // (message_count, estimated_tokens)
+    pub async fn set_context_limit(&self, limit: usize);
+
+    // Send messages (handles tool-call loop, auto-compaction, memory injection)
+    pub async fn send(&self, messages: DriftValue, tools: Option<DriftValue>) -> DriftValue;
 }
+
 ```
 
-### MiddlewareHook
+**Script API:**
 
-```rust
-pub struct MiddlewareHook {
+| Method | Signature | Description |
+|--------|-----------|-------------|
+| `.send` | `(messages, tools?)` | Send messages, run tool-call loop, auto-compact. Returns `{ text, finished, tool_calls, iterations, compacted }` |
+| `.append` | `(role, content, opts?)` | Append a message to history. Returns `{ success }` |
+| `.messages` | `()` | Get messages with full fields (id, role, content, compactable, timestamp) |
+| `.history` | `()` | Get simple messages (role, content) |
+| `.clear` | `()` | Clear conversation history. Returns `{ success }` |
+| `.markUncompactable` | `(id)` | Protect a message from being compacted. Returns `{ success }` |
+| `.markCompactable` | `(id)` | Allow compaction on a previously protected message. Returns `{ success }` |
+| `.compact` | `(opts?)` | Compact history (keepRecent, keepSystem). Returns `{ compacted }` |
+| `.contextUsage` | `()` | Get context usage. Returns `{ messageCount, estimatedTokens }` |
+| `.setContextLimit` | `(n)` | Set auto-compaction threshold. Returns `{ success }` |
+
+### MiddlewareHook
     pub pre_request: Option<PreRequestFn>,
     pub post_response: Option<PostResponseFn>,
 }
@@ -489,6 +593,17 @@ impl BindingRegistry {
 - `os.sleep(ms)` — returns `{slept}`
 - `os.exit(code?)` — exits the process immediately (default code 0)
 
+**`process`** module:
+- `process.cwd()` — returns `{cwd: "/path/to/current"}`
+- `process.chdir(path)` — changes working directory, returns `{cwd: "/new/path"}`
+- `process.args` — string array of script arguments
+- `process.env` — object of environment variables
+
+**`object`** module:
+- `Object.keys(obj)` → array of key strings
+- `Object.values(obj)` → array of values
+- `Object.entries(obj)` → array of `{ key, value }` objects
+
 **`string`** module:
 - `string.indexOf(str, search)` → number
 - `string.contains(str, search)` → boolean
@@ -541,24 +656,24 @@ impl ToolRegistry {
 
 | Tool Name | Required Input | Returns |
 |-----------|---------------|---------|
-| `file/read` | path | path, content |
-| `file/write` | path, content | path, bytes_written |
-| `file/append` | path, content | path, bytes_appended |
-| `file/delete` | path | path, deleted |
-| `file/copy` | source, destination | source, destination, bytes_copied |
-| `file/move` | source, destination | source, destination, moved |
-| `file/exists` | path | path, exists, is_file, is_dir |
-| `file/info` | path | size, modified, is_directory, is_file |
-| `file/glob` | pattern, working_dir? | pattern, working_dir, matches, count |
-| `file/grep` | path, pattern | files, total_files, total_matches |
-| `file/search` | path, pattern | path, pattern, matches, count |
-| `file/edit` | path, start_line, end_line, content | edited, start_line, end_line, actual_end_line |
-| `directory/create` | path | created, already_exists, is_directory |
-| `directory/list` | path | files, directories |
-| `shell/exec` | command, cwd? | stdout, stderr, exit_code |
-| `script/exec` | source | executed |
-| `web/fetch` | url | url, status, body |
-| `web/download` | url, destination | url, destination, status, bytes_downloaded |
+| `file_read` | path, start_line, end_line | path, content, total_lines, start_line, end_line |
+| `file_write` | path, content | path, bytes_written |
+| `file_append` | path, content | path, bytes_appended |
+| `file_delete` | path | path, deleted |
+| `file_copy` | source, destination | source, destination, bytes_copied |
+| `file_move` | source, destination | source, destination, moved |
+| `file_exists` | path | path, exists, is_file, is_dir |
+| `file_info` | path | size, modified, is_directory, is_file |
+| `file_glob` | pattern, working_dir? | pattern, working_dir, matches, count |
+| `file_grep` | path, pattern | files, total_files, total_matches |
+| `file_search` | path, pattern | path, pattern, matches, count |
+| `file_edit` | path, start_line, end_line, content | edited, start_line, end_line, actual_end_line |
+| `directory_create` | path | created, already_exists, is_directory |
+| `directory_list` | path | files, directories |
+| `shell_exec` | command, cwd? | stdout, stderr, exit_code |
+| `script_exec` | source | executed |
+| `web_fetch` | url | url, status, body |
+| `web_download` | url, destination | url, destination, status, bytes_downloaded |
 
 ### McpClientManager
 
@@ -573,7 +688,7 @@ impl McpClientManager {
     pub fn add_server_http(&mut self, name: &str, url: &str, auth_header: Option<String>) -> Result<(), McpError>;
     pub fn remove_server(&mut self, name: &str) -> Result<(), McpError>;
     pub fn shutdown(&mut self);
-    pub fn list_tools(&self) -> Vec<String>; // format: "server::tool"
+    pub fn list_tools(&self) -> Vec<String>; // format: "server__tool"
     pub fn list_server_tools(&self, server_name: &str) -> Vec<String>;
     pub async fn execute_tool(&self, tool_name: &str, arguments: serde_json::Value) -> Result<serde_json::Value, McpError>;
 }

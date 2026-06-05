@@ -22,7 +22,7 @@ fn json_to_drift(value: serde_json::Value) -> DriftValue {
         serde_json::Value::Null => DriftValue::Null,
         serde_json::Value::Bool(b) => DriftValue::Bool(b),
         serde_json::Value::Number(n) => {
-            n.as_f64().map_or(DriftValue::Null, |f| DriftValue::Number(f))
+            n.as_f64().map_or(DriftValue::Null, DriftValue::Number)
         }
         serde_json::Value::String(s) => DriftValue::String(Arc::new(s)),
         serde_json::Value::Array(arr) => {

@@ -29,8 +29,20 @@ fn global_bindings() -> &'static [GlobalBinding] {
         GlobalBinding {
             name: "process",
             detail: "object",
-            documentation: "Runtime process information. Provides access to command-line arguments and environment variables.",
+            documentation: "Runtime process information. Provides cwd/chdir, command-line arguments, and environment variables.",
             members: &[
+                BindingMember {
+                    name: "cwd",
+                    detail: "fn() -> object",
+                    documentation: "Returns the current working directory as `{ cwd: string }`.",
+                    kind: CompletionItemKind::FUNCTION,
+                },
+                BindingMember {
+                    name: "chdir",
+                    detail: "fn(path: string) -> object",
+                    documentation: "Changes the current working directory. Returns `{ cwd: string }` on success, or `{ error: string }` on failure. Affects all relative path resolution in tools.call and file operations.",
+                    kind: CompletionItemKind::FUNCTION,
+                },
                 BindingMember {
                     name: "args",
                     detail: "string[]",
@@ -200,7 +212,7 @@ fn global_bindings() -> &'static [GlobalBinding] {
                 BindingMember {
                     name: "call",
                     detail: "fn(toolName: string, args?: object) -> object",
-                    documentation: "Calls a tool on a connected MCP server. `toolName` format: `server::tool`. Returns the tool's result.",
+                    documentation: "Calls a tool on a connected MCP server. `toolName` format: `server__tool`. Returns the tool's result.",
                     kind: CompletionItemKind::FUNCTION,
                 },
             ],
@@ -239,6 +251,25 @@ fn global_bindings() -> &'static [GlobalBinding] {
                     name: "define",
                     detail: "fn(name: string, steps: object[]) -> object",
                     documentation: "Defines a new workflow with the given name and step definitions. Returns `{ success }`.",
+                    kind: CompletionItemKind::FUNCTION,
+                },
+            ],
+        },
+        GlobalBinding {
+            name: "tools",
+            detail: "object",
+            documentation: "Local tool invocation. `tools.call(name, args)` executes a tool; `tools.list(detailed?)` lists all registered tools.",
+            members: &[
+                BindingMember {
+                    name: "call",
+                    detail: "fn(name: string, args?: any) -> object",
+                    documentation: "Calls a local tool by name with optional arguments. Returns `{ success, result?, error? }`.",
+                    kind: CompletionItemKind::FUNCTION,
+                },
+                BindingMember {
+                    name: "list",
+                    detail: "fn(detailed?: bool) -> string[] | object[]",
+                    documentation: "Lists all registered local tools. When `detailed=true`, returns full schema objects with `name`, `description`, `inputSchema`.",
                     kind: CompletionItemKind::FUNCTION,
                 },
             ],
@@ -520,6 +551,25 @@ fn global_bindings() -> &'static [GlobalBinding] {
                 },
             ],
         },
+        GlobalBinding {
+            name: "memory",
+            detail: "object",
+            documentation: "Persistent memory storage for user-level and project-level context. User memories are shared across projects; project memories are scoped to the current working directory.",
+            members: &[
+                BindingMember {
+                    name: "user",
+                    detail: "object",
+                    documentation: "User-level memory store. Persists across all projects at ~/.drift/memories.yaml.",
+                    kind: CompletionItemKind::PROPERTY,
+                },
+                BindingMember {
+                    name: "project",
+                    detail: "object",
+                    documentation: "Project-level memory store. Scoped to the current working directory at ~/.drift/projects/<sanitized-path>/memories.yaml.",
+                    kind: CompletionItemKind::PROPERTY,
+                },
+            ],
+        },
     ]
 }
 
@@ -796,7 +846,7 @@ impl Backend {
     /// detecting whether the cursor is after a `.` and what the parent is.
     fn get_text_before_cursor(text: &str, position: &Position) -> String {
         let lines: Vec<&str> = text.lines().collect();
-        let line = lines.get(position.line as usize).map(|l| *l).unwrap_or("");
+        let line = lines.get(position.line as usize).copied().unwrap_or("");
         let col = (position.character as usize).min(line.len());
         line[..col].to_string()
     }
@@ -1197,8 +1247,8 @@ mod tests {
     #[test]
     fn test_completion_includes_keywords_and_globals() {
         let items = Backend::get_completion_items();
-        // 21 keywords + 14 global bindings
-        assert_eq!(items.len(), 35);
+        // 21 keywords + 18 global bindings
+        assert_eq!(items.len(), 37);
     }
 
     #[test]
@@ -1236,8 +1286,10 @@ mod tests {
     #[test]
     fn test_member_completions_for_process() {
         let members = Backend::get_member_completions("process").unwrap();
-        assert_eq!(members.len(), 2);
+        assert_eq!(members.len(), 4);
         let names: Vec<&str> = members.iter().map(|m| m.label.as_str()).collect();
+        assert!(names.contains(&"cwd"));
+        assert!(names.contains(&"chdir"));
         assert!(names.contains(&"args"));
         assert!(names.contains(&"env"));
     }

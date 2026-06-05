@@ -18,7 +18,7 @@ LLM responses, and a **loop runner** that executes YAML-defined autonomous agent
 crates/
 ├── drift/            # Binary + CLI (clap) + ACP server wiring
 ├── drift-core/       # Loop engine, session manager, memory, persistence
-├── drift-tools/      # 17 built-in tools (filesystem, shell, web)
+├── drift-tools/      # 18 built-in tools (filesystem, shell, web)
 └── drift-provider/   # LLM provider abstraction (5 backends)
 ```
 
@@ -162,9 +162,9 @@ name: my_loop                    # Unique loop name
 description: What this loop does
 goal: The objective to accomplish
 tools:                           # Whitelist of tool names (empty = all tools)
-  - file/read
-  - file/write
-  - shell/exec
+  - file_read
+  - file_write
+  - shell_exec
 mcp_tools: []                    # External MCP server tools (reserved)
 progress_prompts:                # Checkpoints for progress measurement
   - "What progress have you made?"
@@ -215,54 +215,54 @@ Multiple termination types are OR-combined — the first one that matches trigge
 
 | File | Tools | Termination | Use case |
 |------|-------|-------------|----------|
-| `loops/example.yml` | All 17 tools | MaxIterations(10) + GoalCheck("summary report") | Full-stack demonstration |
-| `loops/coding.yaml` | file/read, file/write, shell/exec | MaxIterations(20) + NoToolCalls + GoalCheck | Code generation |
-| `loops/research.yaml` | web/fetch | MaxIterations(15) + NoToolCalls + GoalCheck | Web research |
+| `loops/example.yml` | All tools | MaxIterations(10) + GoalCheck("summary report") | Full-stack demonstration |
+| `loops/coding.yaml` | file_read, file_write, shell_exec | MaxIterations(20) + NoToolCalls + GoalCheck | Code generation |
+| `loops/research.yaml` | web_fetch | MaxIterations(15) + NoToolCalls + GoalCheck | Web research |
 | `loops/default.yaml` | (none — all available) | MaxIterations(10) + NoToolCalls | Generic task completion |
 
 ---
 
 ## Tool Reference
 
-All 17 built-in tools implement the `drift_tools::Tool` trait. Each tool has a `name()`,
+All 18 built-in tools implement the `drift_tools::Tool` trait. Each tool has a `name()`,
 `description()`, `parameters_schema()`, and `execute()` method.
 
 ### Directory tools
 
 | Tool | Description |
 |------|-------------|
-| `directory/list` | List directory contents |
-| `directory/create` | Create a directory |
+| `directory_list` | List directory contents |
+| `directory_create` | Create a directory |
 
 ### File tools
 
 | Tool | Description |
 |------|-------------|
-| `file/read` | Read file contents |
-| `file/write` | Write content to a file |
-| `file/edit` | Edit a file (line-based operations) |
-| `file/append` | Append content to a file |
-| `file/delete` | Delete a file |
-| `file/copy` | Copy a file |
-| `file/move` | Move or rename a file |
-| `file/exists` | Check if a file exists |
-| `file/info` | Get file metadata (size, modification time) |
-| `file/search` | Search file contents |
-| `file/grep` | Grep-style pattern matching |
-| `file/glob` | Glob pattern file matching |
+| `file_read` | Read file contents (requires start_line, end_line) |
+| `file_write` | Write content to a file |
+| `file_edit` | Apply a string replacement in a file |
+| `file_append` | Append content to a file |
+| `file_delete` | Delete a file |
+| `file_copy` | Copy a file |
+| `file_move` | Move or rename a file |
+| `file_exists` | Check if a file exists |
+| `file_info` | Get file metadata (size, modification time) |
+| `file_search` | Search file contents |
+| `file_grep` | Grep-style pattern matching |
+| `file_glob` | Glob pattern file matching |
 
 ### Shell tools
 
 | Tool | Description |
 |------|-------------|
-| `shell/exec` | Execute a shell command |
+| `shell_exec` | Execute a shell command |
 
 ### Web tools
 
 | Tool | Description |
 |------|-------------|
-| `web/fetch` | Fetch content from a URL |
-| `web/download` | Download a file from a URL |
+| `web_fetch` | Fetch content from a URL |
+| `web_download` | Download a file from a URL |
 
 ### Tool execution model
 
@@ -304,8 +304,8 @@ Each line in `trajectory.jsonl` is a JSON object with a `type` tag:
 ```json
 {"type":"user","timestamp":"2026-05-24T10:00:00Z","content":"Hello"}
 {"type":"assistant","timestamp":"2026-05-24T10:00:05Z","content":"I'll help with that."}
-{"type":"tool_use","timestamp":"2026-05-24T10:00:05Z","tool_name":"file/read","arguments":{"path":"/tmp/test.txt"},"tool_call_id":"call-1"}
-{"type":"tool_result","timestamp":"2026-05-24T10:00:06Z","tool_name":"file/read","content":{"content":"..."},"is_error":false,"tool_call_id":"call-1"}
+{"type":"tool_use","timestamp":"2026-05-24T10:00:05Z","tool_name":"file_read","arguments":{"path":"/tmp/test.txt"},"tool_call_id":"call-1"}
+{"type":"tool_result","timestamp":"2026-05-24T10:00:06Z","tool_name":"file_read","content":{"content":"..."},"is_error":false,"tool_call_id":"call-1"}
 ```
 
 ---
@@ -379,7 +379,7 @@ let loop_def = LoopDefinition {
     name: "my_task".into(),
     description: "Custom task".into(),
     goal: "Write a hello world in Rust".into(),
-    tools: vec!["file/write".into(), "shell/exec".into()],
+    tools: vec!["file_write".into(), "shell_exec".into()],
     mcp_tools: vec![],
     progress_prompts: vec![],
     termination: vec![
@@ -405,8 +405,8 @@ name: my_loop
 description: A custom loop
 goal: Analyze the codebase
 tools:
-  - file/read
-  - file/grep
+  - file_read
+  - file_grep
 termination:
   - type: MaxIterations
     config:
@@ -437,11 +437,11 @@ let messages = session_manager.get_messages(&session.id).await?;
 use drift_tools::{ToolRegistry, FileReadTool, ShellExecTool};
 
 let mut registry = ToolRegistry::new();
-registry.register("file/read", FileReadTool);
-registry.register("shell/exec", ShellExecTool);
+registry.register("file_read", FileReadTool);
+registry.register("shell_exec", ShellExecTool);
 
 let tool_names = registry.list();
-let tool = registry.get("file/read");
+let tool = registry.get("file_read");
 ```
 
 ---

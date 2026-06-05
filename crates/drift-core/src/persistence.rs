@@ -436,7 +436,7 @@ mod tests {
         store
             .append_event(&TrajectoryEvent::ToolUse {
                 timestamp: "2026-05-23T10:00:02Z".to_string(),
-                tool_name: "file/read".to_string(),
+                tool_name: "file_read".to_string(),
                 arguments: serde_json::json!({ "path": "/tmp/test.txt" }),
                 tool_call_id: Some("call-1".to_string()),
             })
@@ -444,7 +444,7 @@ mod tests {
         store
             .append_event(&TrajectoryEvent::ToolResult {
                 timestamp: "2026-05-23T10:00:03Z".to_string(),
-                tool_name: "file/read".to_string(),
+                tool_name: "file_read".to_string(),
                 content: serde_json::json!({ "content": "file contents" }),
                 is_error: false,
                 tool_call_id: Some("call-1".to_string()),
@@ -460,7 +460,7 @@ mod tests {
                 tool_call_id,
                 ..
             } => {
-                assert_eq!(tool_name, "file/read");
+                assert_eq!(tool_name, "file_read");
                 assert_eq!(tool_call_id.as_deref(), Some("call-1"));
             }
             _ => panic!("Expected ToolUse event"),
@@ -592,7 +592,7 @@ mod tests {
         };
         let event3 = TrajectoryEvent::ToolUse {
             timestamp: "2026-05-24T10:00:02Z".to_string(),
-            tool_name: "file/read".to_string(),
+            tool_name: "file_read".to_string(),
             arguments: serde_json::json!({ "path": "/test.txt" }),
             tool_call_id: Some("call-1".to_string()),
         };
@@ -626,7 +626,7 @@ mod tests {
                 ..
             } => {
                 assert_eq!(timestamp, "2026-05-24T10:00:02Z");
-                assert_eq!(tool_name, "file/read");
+                assert_eq!(tool_name, "file_read");
                 assert_eq!(tool_call_id.as_deref(), Some("call-1"));
             }
             _ => panic!("Expected ToolUse event"),
@@ -735,7 +735,7 @@ mod tests {
         store
             .append_event(&TrajectoryEvent::ToolUse {
                 timestamp: "2026-05-24T10:00:02Z".to_string(),
-                tool_name: "file/read".to_string(),
+                tool_name: "file_read".to_string(),
                 arguments: serde_json::json!({ "path": "/tmp/test.txt" }),
                 tool_call_id: Some("call-1".to_string()),
             })
@@ -743,7 +743,7 @@ mod tests {
         store
             .append_event(&TrajectoryEvent::ToolResult {
                 timestamp: "2026-05-24T10:00:03Z".to_string(),
-                tool_name: "file/read".to_string(),
+                tool_name: "file_read".to_string(),
                 content: serde_json::json!({ "content": "file contents" }),
                 is_error: false,
                 tool_call_id: Some("call-1".to_string()),
@@ -752,10 +752,10 @@ mod tests {
 
         let md = store.export_trajectory(ExportFormat::Markdown).unwrap();
 
-        assert!(md.contains("### Tool Use: file/read (2026-05-24T10:00:02Z)"));
+        assert!(md.contains("### Tool Use: file_read (2026-05-24T10:00:02Z)"));
         assert!(md.contains("**Call ID:** call-1"));
         assert!(md.contains("**Arguments:**"));
-        assert!(md.contains("### Tool Result: file/read (2026-05-24T10:00:03Z)"));
+        assert!(md.contains("### Tool Result: file_read (2026-05-24T10:00:03Z)"));
         assert!(md.contains("file contents"));
     }
 
@@ -768,7 +768,7 @@ mod tests {
         store
             .append_event(&TrajectoryEvent::ToolResult {
                 timestamp: "2026-05-24T10:00:04Z".to_string(),
-                tool_name: "file/write".to_string(),
+                tool_name: "file_write".to_string(),
                 content: serde_json::json!({ "error": "Permission denied" }),
                 is_error: true,
                 tool_call_id: Some("call-2".to_string()),
@@ -777,7 +777,7 @@ mod tests {
 
         let md = store.export_trajectory(ExportFormat::Markdown).unwrap();
 
-        assert!(md.contains("### Tool Error: file/write (2026-05-24T10:00:04Z)"));
+        assert!(md.contains("### Tool Error: file_write (2026-05-24T10:00:04Z)"));
     }
 
     #[test]

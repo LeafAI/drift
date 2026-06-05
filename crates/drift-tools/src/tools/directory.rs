@@ -8,7 +8,7 @@ pub struct DirectoryCreateTool;
 
 impl Tool for DirectoryCreateTool {
     fn name(&self) -> &str {
-        "directory/create"
+        "directory_create"
     }
 
     fn description(&self) -> &str {
@@ -77,7 +77,7 @@ pub struct DirectoryListTool;
 
 impl Tool for DirectoryListTool {
     fn name(&self) -> &str {
-        "directory/list"
+        "directory_list"
     }
 
     fn description(&self) -> &str {
@@ -173,7 +173,7 @@ mod tests {
 
     #[test]
     fn test_directory_create_tool_name() {
-        assert_eq!(DirectoryCreateTool.name(), "directory/create");
+        assert_eq!(DirectoryCreateTool.name(), "directory_create");
     }
 
     #[test]
@@ -234,7 +234,7 @@ mod tests {
 
     #[test]
     fn test_directory_list_tool_name() {
-        assert_eq!(DirectoryListTool.name(), "directory/list");
+        assert_eq!(DirectoryListTool.name(), "directory_list");
     }
 
     #[test]

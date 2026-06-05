@@ -14,7 +14,7 @@ pub mod session;
 pub mod workflow;
 pub mod workflow_validation;
 
-pub use memory::{MemoryManager, StoredMemory};
+pub use memory::{MemoryEntry, MemoryManager};
 pub use observers::{LoggingObserver, StepContext, StepObserver};
 pub use persistence::{ExportFormat, SessionMetadata, SessionStatus, SessionStore, TrajectoryEvent};
 pub use permissions::{Permission, PermissionError, PermissionSet};
