@@ -15,15 +15,21 @@ use tokio::sync::Mutex;
 pub mod acp;
 pub mod conversation;
 pub mod extensions;
+pub mod file_read_cache;
 pub mod llm;
 pub mod mcp;
+pub mod memory;
+pub mod tools;
 pub mod workflow;
 
 pub use acp::AcpBinding;
 pub use conversation::{Conversation, ConversationMessage};
+pub use file_read_cache::FileReadCache;
 pub use extensions::{ExtensionsBinding, MiddlewareHook};
 pub use llm::LlmBinding;
 pub use mcp::McpBinding;
+pub use memory::MemoryBinding;
+pub use tools::ToolsBinding;
 pub use workflow::WorkflowBinding;
 
 /// Main entry point for AI primitive bindings.
@@ -36,6 +42,8 @@ pub struct DriftScriptAi {
     llm: Option<LlmBinding>,
     workflow: Option<WorkflowBinding>,
     extensions: Option<ExtensionsBinding>,
+    tools: Option<ToolsBinding>,
+    memory: Option<MemoryBinding>,
 }
 
 impl DriftScriptAi {
@@ -76,6 +84,12 @@ impl DriftScriptAi {
         if let Some(extensions) = &self.extensions {
             registry.register(Box::new((*extensions).clone()));
         }
+        if let Some(tools) = &self.tools {
+            registry.register(Box::new(tools.clone()));
+        }
+        if let Some(memory) = &self.memory {
+            registry.register(Box::new((*memory).clone()));
+        }
     }
 
     /// Injects all configured bindings into the given `Environment`.
@@ -112,6 +126,16 @@ impl DriftScriptAi {
     pub fn extensions(&self) -> Option<&ExtensionsBinding> {
         self.extensions.as_ref()
     }
+
+    /// Returns a reference to the tools binding, if configured.
+    pub fn tools(&self) -> Option<&ToolsBinding> {
+        self.tools.as_ref()
+    }
+
+    /// Returns a reference to the memory binding, if configured.
+    pub fn memory(&self) -> Option<&MemoryBinding> {
+        self.memory.as_ref()
+    }
 }
 
 /// Builder for `DriftScriptAi`.
@@ -125,6 +149,7 @@ pub struct DriftScriptAiBuilder {
     llm: Option<LlmBinding>,
     workflow: Option<WorkflowBinding>,
     extensions: Option<ExtensionsBinding>,
+    memory: Option<MemoryBinding>,
 }
 
 impl DriftScriptAiBuilder {
@@ -180,8 +205,22 @@ impl DriftScriptAiBuilder {
         self
     }
 
+    /// Enables memory bindings with auto-resolved storage paths.
+    pub fn with_memory(mut self) -> Self {
+        self.memory = MemoryBinding::new();
+        self
+    }
+
+    /// Enables memory bindings with explicit managers.
+    pub fn with_memory_binding(mut self, binding: MemoryBinding) -> Self {
+        self.memory = Some(binding);
+        self
+    }
+
     /// Builds the `DriftScriptAi` instance.
     pub fn build(self) -> DriftScriptAi {
+        let memory = self.memory.or_else(MemoryBinding::new);
+
         let llm = match (self.llm, &self.extensions) {
             (Some(llm_binding), Some(extensions)) => {
                 let middleware_hooks = if llm_binding.middleware_hooks().is_none() {
@@ -194,25 +233,40 @@ impl DriftScriptAiBuilder {
                 } else {
                     llm_binding.tool_registry()
                 };
-                match (middleware_hooks, tool_registry) {
+                let mut binding = match (middleware_hooks, tool_registry) {
                     (Some(hooks), Some(reg)) => {
-                        Some(LlmBinding::with_middleware_and_registry(
+                        LlmBinding::with_middleware_and_registry(
                             llm_binding.provider(),
                             hooks,
                             reg,
-                        ))
+                        )
                     }
                     (Some(hooks), None) => {
-                        Some(LlmBinding::with_middleware(llm_binding.provider(), hooks))
+                        LlmBinding::with_middleware(llm_binding.provider(), hooks)
                     }
                     (None, Some(reg)) => {
-                        Some(LlmBinding::with_tool_registry(llm_binding.provider(), reg))
+                        LlmBinding::with_tool_registry(llm_binding.provider(), reg)
                     }
-                    (None, None) => Some(llm_binding),
+                    (None, None) => llm_binding,
+                };
+                if let Some(ref mem) = memory {
+                    binding = binding.with_memory(mem.user_manager(), mem.project_manager());
                 }
+                Some(binding)
             }
-            (llm, _) => llm,
+            (Some(llm_binding), None) => {
+                let mut binding = llm_binding;
+                if let Some(ref mem) = memory {
+                    binding = binding.with_memory(mem.user_manager(), mem.project_manager());
+                }
+                Some(binding)
+            }
+            (None, _) => None,
         };
+
+        let tools = self.extensions.as_ref().map(|ext| {
+            ToolsBinding::with_registry(ext.tool_registry())
+        });
 
         DriftScriptAi {
             acp: self.acp,
@@ -220,6 +274,8 @@ impl DriftScriptAiBuilder {
             llm,
             workflow: self.workflow,
             extensions: self.extensions,
+            tools,
+            memory,
         }
     }
 }
@@ -437,6 +493,7 @@ mod tests {
             text: "Hello from mock!".to_string(),
             tool_calls: vec![],
             is_finished: true,
+            ..Default::default()
         };
         let mock: Box<dyn TextGenerator> = Box::new(MockProvider::new(vec![response]));
 
@@ -593,6 +650,7 @@ mod tests {
             text: "Original".to_string(),
             tool_calls: vec![],
             is_finished: true,
+            ..Default::default()
         };
         let mock: Box<dyn TextGenerator> = Box::new(MockProvider::new(vec![response]));
 

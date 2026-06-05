@@ -8,7 +8,7 @@ pub struct WebFetchTool;
 
 impl Tool for WebFetchTool {
     fn name(&self) -> &str {
-        "web/fetch"
+        "web_fetch"
     }
 
     fn description(&self) -> &str {
@@ -65,7 +65,7 @@ pub struct WebDownloadTool;
 
 impl Tool for WebDownloadTool {
     fn name(&self) -> &str {
-        "web/download"
+        "web_download"
     }
 
     fn description(&self) -> &str {
@@ -178,7 +178,7 @@ mod tests {
 
     #[test]
     fn test_web_fetch_name() {
-        assert_eq!(WebFetchTool.name(), "web/fetch");
+        assert_eq!(WebFetchTool.name(), "web_fetch");
     }
 
     #[test]
@@ -220,7 +220,7 @@ mod tests {
 
     #[test]
     fn test_web_download_tool_name() {
-        assert_eq!(WebDownloadTool.name(), "web/download");
+        assert_eq!(WebDownloadTool.name(), "web_download");
     }
 
     #[test]

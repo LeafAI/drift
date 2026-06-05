@@ -52,6 +52,7 @@ pub struct Interpreter {
     env: Arc<Environment>,
     trace: bool,
     trace_json: bool,
+    source: Option<Arc<String>>,
 }
 
 impl Interpreter {
@@ -60,11 +61,12 @@ impl Interpreter {
             env: Arc::new(Environment::new()),
             trace: false,
             trace_json: false,
+            source: None,
         }
     }
 
     pub fn with_env(env: Arc<Environment>) -> Self {
-        Self { env, trace: false, trace_json: false }
+        Self { env, trace: false, trace_json: false, source: None }
     }
 
     pub fn with_trace(mut self, trace: bool) -> Self {
@@ -77,6 +79,20 @@ impl Interpreter {
         self
     }
 
+    pub fn with_source(mut self, source: Option<Arc<String>>) -> Self {
+        self.source = source;
+        self
+    }
+
+    fn offset_line(&self, offset: u32) -> Option<u32> {
+        let source = self.source.as_ref()?;
+        let bytes = source.as_bytes();
+        let end = offset.min(bytes.len() as u32) as usize;
+        // count newlines up to offset; line numbers are 1-based
+        let line = bytes[..end].iter().filter(|&&b| b == b'\n').count() as u32 + 1;
+        Some(line)
+    }
+
     pub fn env(&self) -> Arc<Environment> {
         self.env.clone()
     }
@@ -84,12 +100,24 @@ impl Interpreter {
     pub async fn evaluate(&mut self, stmts: &[Stmt]) -> InterpretResult {
         let mut result = DriftValue::Undefined;
         for stmt in stmts {
+            let span = stmt.span();
+            let line = self.offset_line(span.start);
             if self.trace {
-                tracing::info!("[trace] {}", stmt_display(stmt));
+                if let Some(l) = line {
+                    tracing::info!("[trace] L{}: {}", l, stmt_display(stmt));
+                } else {
+                    tracing::info!("[trace] {}", stmt_display(stmt));
+                }
             }
             result = self.eval_stmt(stmt).await?;
             if self.trace {
-                if self.trace_json {
+                if let Some(l) = line {
+                    if self.trace_json {
+                        tracing::info!("[trace] L{}  => {}", l, value_json(&result));
+                    } else {
+                        tracing::info!("[trace] L{}  => {}", l, value_display(&result));
+                    }
+                } else if self.trace_json {
                     tracing::info!("[trace]   => {}", value_json(&result));
                 } else {
                     tracing::info!("[trace]   => {}", value_display(&result));
@@ -127,8 +155,9 @@ impl Interpreter {
         let env = self.env.clone();
         let trace = self.trace;
         let trace_json = self.trace_json;
+        let source = self.source.clone();
         Box::pin(async move {
-            let mut interp = Interpreter::with_env(env).with_trace(trace).with_trace_json(trace_json);
+            let mut interp = Interpreter::with_env(env).with_trace(trace).with_trace_json(trace_json).with_source(source);
             interp.eval_stmt_inner(&stmt).await
         })
     }
@@ -198,11 +227,11 @@ impl Interpreter {
                 let cond_value = self.eval_expr_inner(cond).await?;
                 if cond_value.is_truthy() {
                     let then_env = self.env.child_scope();
-                    let mut then_interp = Interpreter::with_env(then_env).with_trace(self.trace).with_trace_json(self.trace_json);
+                    let mut then_interp = Interpreter::with_env(then_env).with_trace(self.trace).with_trace_json(self.trace_json).with_source(self.source.clone());
                     then_interp.evaluate(then_branch).await
                 } else if let Some(else_branch) = else_branch {
                     let else_env = self.env.child_scope();
-                    let mut else_interp = Interpreter::with_env(else_env).with_trace(self.trace).with_trace_json(self.trace_json);
+                    let mut else_interp = Interpreter::with_env(else_env).with_trace(self.trace).with_trace_json(self.trace_json).with_source(self.source.clone());
                     else_interp.evaluate(else_branch).await
                 } else {
                     Ok(DriftValue::Undefined)
@@ -227,7 +256,7 @@ impl Interpreter {
                 let mut result = DriftValue::Undefined;
                 for item in items {
                     let loop_env = self.env.child_scope();
-                    let mut loop_interp = Interpreter::with_env(loop_env).with_trace(self.trace).with_trace_json(self.trace_json);
+                    let mut loop_interp = Interpreter::with_env(loop_env).with_trace(self.trace).with_trace_json(self.trace_json).with_source(self.source.clone());
 
                     if let Stmt::VariableDecl { name, mutable, .. } = var.as_ref() {
                         if *mutable {
@@ -249,7 +278,7 @@ impl Interpreter {
                         break;
                     }
                     let loop_env = self.env.child_scope();
-                    let mut loop_interp = Interpreter::with_env(loop_env).with_trace(self.trace).with_trace_json(self.trace_json);
+                    let mut loop_interp = Interpreter::with_env(loop_env).with_trace(self.trace).with_trace_json(self.trace_json).with_source(self.source.clone());
                     result = loop_interp.evaluate(body).await?;
                 }
                 Ok(result)
@@ -274,14 +303,14 @@ impl Interpreter {
                 ..
             } => {
                 let try_env = self.env.child_scope();
-                let mut try_interp = Interpreter::with_env(try_env).with_trace(self.trace).with_trace_json(self.trace_json);
+                let mut try_interp = Interpreter::with_env(try_env).with_trace(self.trace).with_trace_json(self.trace_json).with_source(self.source.clone());
                 let result = try_interp.evaluate(body).await;
 
                 match result {
                     Ok(v) => {
                         if let Some(finally_stmts) = finally {
                             let finally_env = self.env.child_scope();
-                            let mut finally_interp = Interpreter::with_env(finally_env).with_trace(self.trace).with_trace_json(self.trace_json);
+                            let mut finally_interp = Interpreter::with_env(finally_env).with_trace(self.trace).with_trace_json(self.trace_json).with_source(self.source.clone());
                             finally_interp.evaluate(finally_stmts).await?;
                         }
                         Ok(v)
@@ -289,7 +318,7 @@ impl Interpreter {
                     Err(RuntimeError::Return(v)) => {
                         if let Some(finally_stmts) = finally {
                             let finally_env = self.env.child_scope();
-                            let mut finally_interp = Interpreter::with_env(finally_env).with_trace(self.trace).with_trace_json(self.trace_json);
+                            let mut finally_interp = Interpreter::with_env(finally_env).with_trace(self.trace).with_trace_json(self.trace_json).with_source(self.source.clone());
                             finally_interp.evaluate(finally_stmts).await?;
                         }
                         Err(RuntimeError::Return(v))
@@ -304,18 +333,18 @@ impl Interpreter {
                                 };
                                 catch_env.define_var(var_name.clone(), error_value);
                             }
-                            let mut catch_interp = Interpreter::with_env(catch_env).with_trace(self.trace).with_trace_json(self.trace_json);
+                            let mut catch_interp = Interpreter::with_env(catch_env).with_trace(self.trace).with_trace_json(self.trace_json).with_source(self.source.clone());
                             let catch_result = catch_interp.evaluate(catch_body.as_ref().unwrap()).await?;
                             if let Some(finally_stmts) = finally {
                                 let finally_env = self.env.child_scope();
-                                let mut finally_interp = Interpreter::with_env(finally_env).with_trace(self.trace).with_trace_json(self.trace_json);
+                                let mut finally_interp = Interpreter::with_env(finally_env).with_trace(self.trace).with_trace_json(self.trace_json).with_source(self.source.clone());
                                 finally_interp.evaluate(finally_stmts).await?;
                             }
                             Ok(catch_result)
                         } else {
                             if let Some(finally_stmts) = finally {
                                 let finally_env = self.env.child_scope();
-                                let mut finally_interp = Interpreter::with_env(finally_env).with_trace(self.trace).with_trace_json(self.trace_json);
+                                let mut finally_interp = Interpreter::with_env(finally_env).with_trace(self.trace).with_trace_json(self.trace_json).with_source(self.source.clone());
                                 finally_interp.evaluate(finally_stmts).await?;
                             }
                             Err(e)
@@ -325,7 +354,7 @@ impl Interpreter {
             }
             Stmt::Block { body, .. } => {
                 let block_env = self.env.child_scope();
-                let mut block_interp = Interpreter::with_env(block_env).with_trace(self.trace).with_trace_json(self.trace_json);
+                let mut block_interp = Interpreter::with_env(block_env).with_trace(self.trace).with_trace_json(self.trace_json).with_source(self.source.clone());
                 block_interp.evaluate(body).await
             }
             Stmt::Expr { expr, .. } => self.eval_expr_inner(expr).await,
@@ -337,8 +366,9 @@ impl Interpreter {
         let env = self.env.clone();
         let trace = self.trace;
         let trace_json = self.trace_json;
+        let source = self.source.clone();
         Box::pin(async move {
-            let mut interp = Interpreter::with_env(env).with_trace(trace).with_trace_json(trace_json);
+            let mut interp = Interpreter::with_env(env).with_trace(trace).with_trace_json(trace_json).with_source(source);
             interp.eval_expr_inner(&expr).await
         })
     }
@@ -427,7 +457,12 @@ impl Interpreter {
                     match &obj_value {
                         DriftValue::Array(arr) => return Ok(DriftValue::Number(arr.len() as f64)),
                         DriftValue::String(s) => return Ok(DriftValue::Number(s.chars().count() as f64)),
-                        DriftValue::Object(map) => return Ok(DriftValue::Number(map.len() as f64)),
+                        DriftValue::Object(map) => {
+                            if let Some(val) = map.get("length") {
+                                return Ok(val.clone());
+                            }
+                            return Ok(DriftValue::Number(map.len() as f64));
+                        }
                         _ => {}
                     }
                 }
@@ -453,6 +488,10 @@ impl Interpreter {
                             Ok(DriftValue::Undefined)
                         }
                     }
+                    (DriftValue::Object(map), DriftValue::String(key)) => Ok(map
+                        .get(key.as_ref())
+                        .cloned()
+                        .unwrap_or(DriftValue::Undefined)),
                     _ => Err(RuntimeError::Type(
                         "cannot index non-array value".to_string(),
                     )),
@@ -525,8 +564,165 @@ impl Interpreter {
             }
             Expr::Assign { target, op, value } => {
                 let value_result = self.eval_expr(value).await?;
-                let target_name = match target.as_ref() {
-                    Expr::Ident(name) => name.clone(),
+
+                // Extract the variable name from nested targets (Member/Index)
+                fn target_var(target: &Expr) -> Option<&str> {
+                    match target {
+                        Expr::Ident(name) => Some(name),
+                        Expr::Member { object, .. } => target_var(object),
+                        Expr::Index { object, .. } => target_var(object),
+                        _ => None,
+                    }
+                }
+
+                let var_name = match target_var(target.as_ref()) {
+                    Some(name) => name.to_string(),
+                    None => {
+                        return Err(RuntimeError::Syntax(
+                            "invalid assignment target".to_string(),
+                        ))
+                    }
+                };
+
+                let final_value = match target.as_ref() {
+                    Expr::Ident(_) => match op {
+                        AssignOp::Eq => value_result,
+                        _ => {
+                            let current = self
+                                .env
+                                .get(&var_name)
+                                .ok_or_else(|| {
+                                    RuntimeError::Reference(format!(
+                                        "{} is not defined",
+                                        var_name
+                                    ))
+                                })?;
+                            match op {
+                                AssignOp::AddEq => self.add_values(current, value_result)?,
+                                AssignOp::SubEq => self.binary_num_op(current, value_result, |a, b| a - b)?,
+                                AssignOp::MulEq => self.binary_num_op(current, value_result, |a, b| a * b)?,
+                                AssignOp::DivEq => self.binary_num_op(current, value_result, |a, b| a / b)?,
+                                AssignOp::PowEq => self.binary_num_op(current, value_result, |a, b| a.powf(b))?,
+                                AssignOp::Eq => unreachable!(),
+                            }
+                        }
+                    },
+                    Expr::Member { object: _, property } => {
+                        let current = self
+                            .env
+                            .get(&var_name)
+                            .ok_or_else(|| {
+                                RuntimeError::Reference(format!(
+                                    "{} is not defined",
+                                    var_name
+                                ))
+                            })?;
+                        match current {
+                            DriftValue::Object(mut map) => {
+                                let new_val = match op {
+                                    AssignOp::Eq => value_result,
+                                    _ => {
+                                        let current_prop = map
+                                            .get(property.as_str())
+                                            .cloned()
+                                            .unwrap_or(DriftValue::Undefined);
+                                        match op {
+                                            AssignOp::AddEq => self.add_values(current_prop, value_result)?,
+                                            AssignOp::SubEq => self.binary_num_op(current_prop, value_result, |a, b| a - b)?,
+                                            AssignOp::MulEq => self.binary_num_op(current_prop, value_result, |a, b| a * b)?,
+                                            AssignOp::DivEq => self.binary_num_op(current_prop, value_result, |a, b| a / b)?,
+                                            AssignOp::PowEq => self.binary_num_op(current_prop, value_result, |a, b| a.powf(b))?,
+                                            AssignOp::Eq => unreachable!(),
+                                        }
+                                    }
+                                };
+                                map.insert(property.clone(), new_val);
+                                DriftValue::Object(map)
+                            }
+                            _ => {
+                                return Err(RuntimeError::Type(
+                                    "cannot assign property on non-object value".to_string(),
+                                ))
+                            }
+                        }
+                    }
+                    Expr::Index { object: _, index } => {
+                        let index_str = match self.eval_expr(index).await? {
+                            DriftValue::String(s) => s.to_string(),
+                            other => {
+                                return Err(RuntimeError::Type(format!(
+                                    "cannot index with non-string value: {}",
+                                    other.type_name()
+                                )))
+                            }
+                        };
+                        let current = self
+                            .env
+                            .get(&var_name)
+                            .ok_or_else(|| {
+                                RuntimeError::Reference(format!(
+                                    "{} is not defined",
+                                    var_name
+                                ))
+                            })?;
+                        match current {
+                            DriftValue::Object(mut map) => {
+                                let new_val = match op {
+                                    AssignOp::Eq => value_result,
+                                    _ => {
+                                        let current_prop = map
+                                            .get(&index_str)
+                                            .cloned()
+                                            .unwrap_or(DriftValue::Undefined);
+                                        match op {
+                                            AssignOp::AddEq => self.add_values(current_prop, value_result)?,
+                                            AssignOp::SubEq => self.binary_num_op(current_prop, value_result, |a, b| a - b)?,
+                                            AssignOp::MulEq => self.binary_num_op(current_prop, value_result, |a, b| a * b)?,
+                                            AssignOp::DivEq => self.binary_num_op(current_prop, value_result, |a, b| a / b)?,
+                                            AssignOp::PowEq => self.binary_num_op(current_prop, value_result, |a, b| a.powf(b))?,
+                                            AssignOp::Eq => unreachable!(),
+                                        }
+                                    }
+                                };
+                                map.insert(index_str, new_val);
+                                DriftValue::Object(map)
+                            }
+                            DriftValue::Array(mut arr) => {
+                                let idx = match index_str.parse::<usize>() {
+                                    Ok(i) => i,
+                                    Err(_) => {
+                                        return Err(RuntimeError::Type(
+                                            "array index must be a numeric string".to_string(),
+                                        ))
+                                    }
+                                };
+                                if idx >= arr.len() {
+                                    arr.resize(idx + 1, DriftValue::Undefined);
+                                }
+                                let new_val = match op {
+                                    AssignOp::Eq => value_result,
+                                    _ => {
+                                        let current_val = arr.get(idx).cloned().unwrap_or(DriftValue::Undefined);
+                                        match op {
+                                            AssignOp::AddEq => self.add_values(current_val, value_result)?,
+                                            AssignOp::SubEq => self.binary_num_op(current_val, value_result, |a, b| a - b)?,
+                                            AssignOp::MulEq => self.binary_num_op(current_val, value_result, |a, b| a * b)?,
+                                            AssignOp::DivEq => self.binary_num_op(current_val, value_result, |a, b| a / b)?,
+                                            AssignOp::PowEq => self.binary_num_op(current_val, value_result, |a, b| a.powf(b))?,
+                                            AssignOp::Eq => unreachable!(),
+                                        }
+                                    }
+                                };
+                                arr[idx] = new_val;
+                                DriftValue::Array(arr)
+                            }
+                            _ => {
+                                return Err(RuntimeError::Type(
+                                    "cannot index non-object non-array value".to_string(),
+                                ))
+                            }
+                        }
+                    }
                     _ => {
                         return Err(RuntimeError::Syntax(
                             "invalid assignment target".to_string(),
@@ -534,33 +730,10 @@ impl Interpreter {
                     }
                 };
 
-                let final_value = match op {
-                    AssignOp::Eq => value_result,
-                    _ => {
-                        let current = self
-                            .env
-                            .get(&target_name)
-                            .ok_or_else(|| {
-                                RuntimeError::Reference(format!(
-                                    "{} is not defined",
-                                    target_name
-                                ))
-                            })?;
-                        match op {
-                            AssignOp::AddEq => self.add_values(current, value_result)?,
-                            AssignOp::SubEq => self.binary_num_op(current, value_result, |a, b| a - b)?,
-                            AssignOp::MulEq => self.binary_num_op(current, value_result, |a, b| a * b)?,
-                            AssignOp::DivEq => self.binary_num_op(current, value_result, |a, b| a / b)?,
-                            AssignOp::PowEq => self.binary_num_op(current, value_result, |a, b| a.powf(b))?,
-                            AssignOp::Eq => unreachable!(),
-                        }
-                    }
-                };
-
-                if !self.env.set(&target_name, final_value.clone()) {
+                if !self.env.set(&var_name, final_value.clone()) {
                     return Err(RuntimeError::Reference(format!(
                         "cannot assign to {}",
-                        target_name
+                        var_name
                     )));
                 }
                 Ok(final_value)
@@ -683,6 +856,7 @@ impl Interpreter {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = InterpretResult> + Send + 'a>> {
         let trace = self.trace;
         let trace_json = self.trace_json;
+        let source = self.source.clone();
         Box::pin(async move {
             match func {
                 DriftValue::Function(f) => {
@@ -692,7 +866,7 @@ impl Interpreter {
                             args[i].clone()
                         } else if let Some(default_expr) = &param.default {
                             let mut default_interp =
-                                Interpreter::with_env(f.closure.clone()).with_trace(trace).with_trace_json(trace_json);
+                                Interpreter::with_env(f.closure.clone()).with_trace(trace).with_trace_json(trace_json).with_source(source.clone());
                             default_interp.eval_expr_inner(default_expr).await?
                         } else {
                             DriftValue::Undefined
@@ -711,7 +885,7 @@ impl Interpreter {
                             for (name, value) in evaluated_args {
                                 interp_env.define_let(name, value);
                             }
-                            let mut interp = Interpreter::with_env(interp_env).with_trace(trace).with_trace_json(trace_json);
+                            let mut interp = Interpreter::with_env(interp_env).with_trace(trace).with_trace_json(trace_json).with_source(source.clone());
                             let result = interp.evaluate(&body).await;
                             match result {
                                 Ok(v) => promise_clone.resolve(v),
@@ -729,7 +903,7 @@ impl Interpreter {
                         for (name, value) in evaluated_args {
                             func_env.define_let(name, value);
                         }
-                        let mut func_interp = Interpreter::with_env(func_env).with_trace(trace).with_trace_json(trace_json);
+                        let mut func_interp = Interpreter::with_env(func_env).with_trace(trace).with_trace_json(trace_json).with_source(source.clone());
                         match func_interp.evaluate(&f.body).await {
                             Ok(v) => Ok(v),
                             Err(RuntimeError::Return(v)) => Ok(v),
@@ -813,7 +987,7 @@ fn expr_short(expr: &Expr) -> String {
             let callee_str = expr_short(callee);
             let args_str = match args.len() {
                 0 => String::new(),
-                1 => format!("{}", expr_short(&args[0])),
+                1 => expr_short(&args[0]),
                 _ => format!("{}, ...", expr_short(&args[0])),
             };
             format!("{}(", callee_str) + &args_str + ")"
@@ -888,7 +1062,7 @@ fn value_display(v: &DriftValue) -> String {
 fn value_json(v: &DriftValue) -> String {
     match v {
         DriftValue::Null => "null".to_string(),
-        DriftValue::Undefined => "null".to_string(),
+        DriftValue::Undefined => "\"<<undefined>>\"".to_string(),
         DriftValue::Bool(b) => b.to_string(),
         DriftValue::Number(n) => {
             if n.fract() == 0.0 && n.is_finite() {

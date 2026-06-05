@@ -684,14 +684,14 @@ next: fallback
     fn test_workflow_globals_yaml_partial() {
         let yaml = r#"
 tools:
-  - file/read
-  - file/write
+  - file_read
+  - file_write
 max_tool_iterations: 5
 "#;
         let globals: WorkflowGlobals = serde_yaml::from_str(yaml).unwrap();
         assert_eq!(
             globals.tools,
-            Some(vec!["file/read".to_string(), "file/write".to_string()])
+            Some(vec!["file_read".to_string(), "file_write".to_string()])
         );
         assert_eq!(globals.max_tool_iterations, Some(5));
         assert!(globals.timeout_seconds.is_none());
@@ -716,7 +716,7 @@ type: shell_command
 name: coding
 description: "Code generation workflow"
 globals:
-  tools: [file/read, file/write]
+  tools: [file_read, file_write]
   max_tool_iterations: 5
   timeout_seconds: 300
 steps:
@@ -769,7 +769,7 @@ steps:
         assert_eq!(check.transitions[1].condition, "continue");
         assert_eq!(check.transitions[1].next, "agent_step");
 
-        assert_eq!(wf.globals.tools.unwrap(), vec!["file/read", "file/write"]);
+        assert_eq!(wf.globals.tools.unwrap(), vec!["file_read", "file_write"]);
         assert_eq!(wf.globals.max_tool_iterations, Some(5));
         assert_eq!(wf.globals.timeout_seconds, Some(300));
     }
@@ -794,7 +794,7 @@ steps:
             name: "test".into(),
             description: Some("A test workflow".into()),
             globals: WorkflowGlobals {
-                tools: Some(vec!["shell/exec".into()]),
+                tools: Some(vec!["shell_exec".into()]),
                 max_tool_iterations: Some(3),
                 timeout_seconds: Some(120),
             },

@@ -205,6 +205,8 @@ drift run --allow-untrusted ./scripts/my-tool.drift  # skips verification
 | `~/.drift/mcp_servers.yaml` | MCP server configs | Global |
 | `.drift/loops/<name>/loop.yaml` | Workflow definitions | Per-project |
 | `~/.drift/loops/<name>/loop.yaml` | Workflow definitions | Global |
+| `~/.drift/memories.yaml` | User memories | Global |
+| `~/.drift/projects/<path>/memories.yaml` | Project memories | Per-project |
 | `~/.drift/keys/drift.key` | Signing private key | Global |
 | `~/.drift/keys/trusted/*.pub` | Trusted public keys | Global |
 
@@ -243,7 +245,7 @@ Workflows are YAML files that define multi-step agent loops. Each step has a typ
 name: my-workflow
 description: "What this workflow does"
 globals:
-  tools: [file/read, file/write, shell/exec]  # tool whitelist
+  tools: [file_read, file_write, shell_exec]  # tool whitelist
   max_tool_iterations: 20                      # default: 5
   timeout_seconds: 300                         # per-step timeout
 steps:
@@ -411,6 +413,30 @@ const res = http.fetch("https://api.example.com/data", {
 });
 ```
 
+**Process (`process`):**
+
+```javascript
+// Get current working directory
+const dir = process.cwd();      // { cwd: "/path/to/current" }
+
+// Change working directory — all relative paths in tools/stdlib follow this
+process.chdir("/tmp/workspace");
+
+// Access script arguments and environment
+const args = process.args;      // string[]
+const home = process.env.HOME;  // string
+```
+
+**Object (`Object`):**
+
+```javascript
+const keys = Object.keys({ a: 1, b: 2 });         // ["a", "b"]
+const vals = Object.values({ a: 1, b: 2 });        // [1, 2]
+const entries = Object.entries({ a: 1, b: 2 });    // [{ key: "a", value: 1 }, { key: "b", value: 2 }]
+```
+
+Bracket indexing (`obj["key"]`) works for objects too — returns `Undefined` for missing keys rather than throwing.
+
 **Logging (`console` / `log`):**
 
 ```javascript
@@ -454,18 +480,25 @@ const parsed = await llm.structured(
 const conv = llm.conversation();
 const result = conv.send(
     [{ role: "user", content: "Read Cargo.toml and list the dependencies" }],
-    ["file/read"]
+    ["file_read"]
 );
 
 // MCP tool calls
 const tools = mcp.listTools();
-const result = await mcp.call("server-name.tool-name", { arg: "value" });
+const result = await mcp.call("server__tool", { arg: "value" });
+// Returns: { success: true, result: { ... } }
 
 // ACP sub-sessions
 const session = await acp.create("Refactor this module for better performance");
 
 // Workflow execution
 await workflow.run("coding");
+
+// Object properties
+const obj = { a: 1, b: 2 };
+obj["a"];         // 1 — bracket indexing works for objects
+Object.keys(obj);   // ["a", "b"]
+Object.values(obj); // [1, 2]
 ```
 
 ### Script Metadata
@@ -505,7 +538,43 @@ drift run ./tools/my-tool.drift
 drift run --allow-untrusted ./tools/my-tool.drift
 ```
 
-## Tools
+### Memory
+
+Drift provides persistent memory scoped to user (cross-project) and project levels. Memories are stored as YAML files and auto-injected as system context before each LLM call.
+
+**User memory** (`~/.drift/memories.yaml`):
+
+```javascript
+// Add memories that persist across all projects
+memory.user.add("User prefers concise answers with code examples");
+memory.user.add("User works in Pacific timezone");
+
+// List, get, update, delete
+const all = memory.user.list();
+const entry = memory.user.get("some-uuid");
+memory.user.update("some-uuid", "Updated content");
+memory.user.delete("some-uuid");
+```
+
+**Project memory** (`~/.drift/projects/<sanitized-path>/memories.yaml`):
+
+```javascript
+// Project-scoped memories — only loaded for this project
+memory.project.add("This project uses Rust edition 2024");
+memory.project.add("The main entry point is crates/drift/src/main.rs");
+```
+
+| Memory method | Signature | Description |
+|---------------|-----------|-------------|
+| `add` | `(content)` | Add a new memory entry, returns `{ success, id }` |
+| `list` | `()` | List all entries as `[{ id, content, timestamp }]` |
+| `get` | `(id)` | Get a single entry by id |
+| `update` | `(id, content)` | Update an entry's content |
+| `delete` | `(id)` | Delete an entry |
+
+Memories are deduplicated across user and project scopes before injection — if the same content appears in both, it's only included once.
+
+### Tools
 
 Drift has three tool systems that serve different purposes. Understanding how they connect is key to building effective agents.
 
@@ -521,7 +590,7 @@ Drift has three tool systems that serve different purposes. Understanding how th
 └────────────────────────────────────────────────────────────┘
 ```
 
-- **ToolRegistry** — Rust-native tools (`file/read`, `shell/exec`, etc.) plus script-registered tools
+- **ToolRegistry** — Rust-native tools (`file_read`, `shell_exec`, etc.) plus script-registered tools
 - **McpClient** — external MCP server processes (stdio or HTTP)
 - **Provider** — the LLM (OpenAI, Anthropic, etc.) that decides *which* tools to call
 
@@ -531,25 +600,35 @@ These are registered in the ToolRegistry at build time and available in server/w
 
 | Tool | Description |
 |------|-------------|
-| `file/read` | Read file contents |
-| `file/write` | Write or create a file |
-| `file/edit` | Apply a string replacement |
-| `file/append` | Append to a file |
-| `file/delete` | Delete a file |
-| `file/copy` | Copy a file |
-| `file/move` | Move or rename a file |
-| `file/exists` | Check if a file exists |
-| `file/info` | Get file metadata |
-| `file/glob` | Match files by glob pattern |
-| `file/grep` | Search file contents with regex |
-| `file/search` | Full-text search across files |
-| `directory/list` | List directory contents |
-| `directory/create` | Create a directory |
-| `shell/exec` | Execute a shell command |
-| `web/fetch` | Fetch a URL |
-| `web/download` | Download a file from URL |
+| `file_read` | Read a line range of a file (start_line/end_line required) |
+| `file_write` | Write or create a file |
+| `file_edit` | Apply a string replacement |
+| `file_append` | Append to a file |
+| `file_delete` | Delete a file |
+| `file_copy` | Copy a file |
+| `file_move` | Move or rename a file |
+| `file_exists` | Check if a file exists |
+| `file_info` | Get file metadata |
+| `file_glob` | Match files by glob pattern |
+| `file_grep` | Search file contents with regex |
+| `file_search` | Full-text search across files |
+| `directory_list` | List directory contents |
+| `directory_create` | Create a directory |
+| `shell_exec` | Execute a shell command |
+| `web_fetch` | Fetch a URL |
+| `web_download` | Download a file from URL |
 
 Tool access can be restricted per-workflow via `globals.tools` in the loop YAML.
+
+**`file_read` parameters:**
+
+`file_read` requires both `start_line` and `end_line` (1-based, inclusive) to prevent reading entire files into context:
+
+```json
+{ "path": "src/main.rs", "start_line": 1, "end_line": 50 }
+```
+
+Returns `{ path, content, total_lines, start_line, end_line }`. If `end_line` exceeds the file length, it is clamped to the last line.
 
 ### 2. LLM-Driven Tool Calling (Conversation)
 
@@ -561,14 +640,14 @@ const conv = llm.conversation();
 // Send messages with a tool whitelist — the LLM picks tools from this list
 const result = conv.send(
     [{ role: "user", content: "Find all TODO comments in the Rust source files" }],
-    ["file/glob", "file/read", "file/grep"]
+    ["file_glob", "file_read", "file_grep"]
 );
 // result: { text, finished, tool_calls, iterations }
 
 // Continue the conversation — history is preserved
 const followup = conv.send(
     [{ role: "user", content: "Now summarize them by category" }],
-    ["file/read"]
+    ["file_read"]
 );
 
 // Inspect full conversation history
@@ -583,10 +662,16 @@ conv.clear();
 
 | Conversation method | Returns | Description |
 |---------------------|---------|-------------|
-| `.send(messages, tools?)` | `{ text, finished, tool_calls, iterations }` | Sends messages, resolving tools by name from the ToolRegistry. Runs a multi-turn tool-calling loop (max 10 iterations by default). |
-| `.append(role, content)` | `{ success }` | Appends a message to conversation history without LLM interaction. |
+| `.send(messages, tools?)` | `{ text, finished, tool_calls, iterations, compacted }` | Sends messages, resolving tools by name from the ToolRegistry. Runs a multi-turn tool-calling loop (max 10 iterations by default). Returns `compacted: true` if auto-compaction triggered. |
+| `.append(role, content, opts?)` | `{ success }` | Appends a message to conversation history. `opts.compactable` (default `true`) controls whether compaction can remove this message. |
 | `.history()` | `Message[]` | Returns the full message history. |
+| `.messages()` | `Message[]` | Returns messages with `id`, `role`, `content`, `compactable`, `timestamp` fields. |
 | `.clear()` | `{ success }` | Clears conversation history. |
+| `.markUncompactable(id)` | `{ success }` | Marks a message as uncompactable — it will never be removed by compaction. |
+| `.markCompactable(id)` | `{ success }` | Reverses markUncompactable — allows compaction to remove the message. |
+| `.compact(opts)` | `{ compacted }` | Compacts history. Keeps uncompactable messages, system messages (if `keepSystem: true`), and the most recent `keepRecent` messages (default 10). Returns count of messages compacted. |
+| `.contextUsage()` | `{ messageCount, estimatedTokens }` | Returns current context usage statistics (4 chars ≈ 1 token). |
+| `.setContextLimit(n)` | `{ success }` | Sets auto-compaction threshold. When `estimatedTokens > n`, `send()` automatically compacts before the LLM call. |
 
 **Key difference**: `llm.chat()` is single-turn — the LLM responds once and stops. `llm.conversation().send()` is multi-turn — the LLM can request tool calls, the system executes them, feeds results back, and repeats until the LLM produces a final text response.
 
@@ -598,8 +683,9 @@ Call MCP tools directly from scripts without involving the LLM. Useful for deter
 // List all tools across connected MCP servers
 const tools = mcp.listTools();
 
-// Call a tool by "server::tool" name
-const result = await mcp.call("filesystem::read_file", { path: "/tmp/data.json" });
+// Call a tool by "server__tool" name
+const result = await mcp.call("filesystem__read_file", { path: "/tmp/data.json" });
+	// Returns: { success: true, result: { content: "..." } }
 
 // Manage connections
 mcp.connect("my-server", "https://mcp.example.com/api");     // HTTP
@@ -612,7 +698,7 @@ mcp.disconnectAll();
 |------------|-------------|
 | `mcp.listServers()` | List connected server names |
 | `mcp.listTools()` | List all tools across all servers |
-| `mcp.call(name, args)` | Execute a tool by `"server::tool"` name |
+| `mcp.call(name, args)` | Execute a tool by `"server__tool"` name |
 | `mcp.connect(name, url)` | Connect HTTP-based MCP server |
 | `mcp.connect(name, command, args?)` | Connect stdio-based MCP server |
 | `mcp.disconnect(name)` | Disconnect a server |
@@ -638,7 +724,7 @@ extensions.tool.register("count_lines", (args) => {
 const conv = llm.conversation();
 conv.send(
     [{ role: "user", content: "What's the weather in Tokyo and how long is Cargo.toml?" }],
-    ["get_weather", "count_lines", "file/read"]
+    ["get_weather", "count_lines", "file_read"]
 );
 ```
 
@@ -691,7 +777,7 @@ extensions.provider.register("my-llm", {
 |------|-----|
 | Simple LLM question | `llm.chat(messages)` |
 | LLM that uses tools | `llm.conversation().send(messages, ["tool1", "tool2"])` |
-| Direct tool execution (no LLM) | `mcp.call("server::tool", args)` |
+| Direct tool execution (no LLM) | `mcp.call("server__tool", args)` |
 | Define a new tool for LLM | `extensions.tool.register("name", handler)` |
 | Intercept/modify LLM I/O | `extensions.llm.use({ pre_request, post_response })` |
 | Add an LLM provider | `extensions.provider.register("name", config)` |
@@ -705,7 +791,7 @@ extensions.provider.register("my-llm", {
 name: code-review
 description: "Reviews code changes and suggests improvements"
 globals:
-  tools: [file/read, file/grep, file/glob, shell/exec]
+  tools: [file_read, file_grep, file_glob, shell_exec]
 steps:
   - id: init
     type: initialize
@@ -1098,6 +1184,10 @@ my-project/
 ~/.drift/
 ├── config.yaml                # Provider configuration
 ├── mcp_servers.yaml           # Global MCP servers
+├── memories.yaml              # User memories (cross-project)
+├── projects/
+│   └── <sanitized-path>/
+│       └── memories.yaml      # Project-specific memories
 ├── keys/
 │   ├── drift.key              # Signing private key
 │   ├── drift.key.pub          # Default public key

@@ -175,7 +175,7 @@ async fn test_workflow_yaml_roundtrip() {
         name: "roundtrip-test".to_string(),
         description: Some("Test YAML serialization roundtrip".to_string()),
         globals: WorkflowGlobals {
-            tools: Some(vec!["file/read".to_string(), "file/write".to_string()]),
+            tools: Some(vec!["file_read".to_string(), "file_write".to_string()]),
             max_tool_iterations: Some(5),
             timeout_seconds: Some(300),
         },
@@ -562,7 +562,7 @@ fn test_workflow_globals_permission_integration() {
 name: permission-workflow
 description: "Workflow with permission constraints"
 globals:
-  tools: [file/read, file/write]
+  tools: [file_read, file_write]
   max_tool_iterations: 3
   timeout_seconds: 120
 steps:
@@ -585,12 +585,12 @@ steps:
 
     let workflow: WorkflowDefinition = serde_yaml::from_str(yaml).expect("Failed to parse workflow");
     assert_eq!(workflow.name, "permission-workflow");
-    assert_eq!(workflow.globals.tools, Some(vec!["file/read".to_string(), "file/write".to_string()]));
+    assert_eq!(workflow.globals.tools, Some(vec!["file_read".to_string(), "file_write".to_string()]));
 
     let allowed_tools = workflow.globals.tools.unwrap();
-    assert!(allowed_tools.contains(&"file/read".to_string()));
-    assert!(allowed_tools.contains(&"file/write".to_string()));
-    assert!(!allowed_tools.contains(&"shell/exec".to_string()));
+    assert!(allowed_tools.contains(&"file_read".to_string()));
+    assert!(allowed_tools.contains(&"file_write".to_string()));
+    assert!(!allowed_tools.contains(&"shell_exec".to_string()));
 }
 
 #[test]

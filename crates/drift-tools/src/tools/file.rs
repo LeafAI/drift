@@ -7,16 +7,17 @@ use grep_searcher::Searcher;
 use ignore::WalkBuilder;
 use std::path::Path;
 
-/// Reads the contents of a file at the given path.
+/// Reads a line range of a file. Both `start_line` and `end_line` are required
+/// (1-based, inclusive) to prevent accidental full-file reads.
 pub struct FileReadTool;
 
 impl Tool for FileReadTool {
     fn name(&self) -> &str {
-        "file/read"
+        "file_read"
     }
 
     fn description(&self) -> &str {
-        "Reads the contents of a file at the given path."
+        "Reads a line range of a file. Both `start_line` and `end_line` (1-based, inclusive) are required to prevent context pollution."
     }
 
     fn parameters_schema(&self) -> schemars::Schema {
@@ -26,9 +27,17 @@ impl Tool for FileReadTool {
                 "path": {
                     "type": "string",
                     "description": "Path to the file to read"
+                },
+                "start_line": {
+                    "type": "integer",
+                    "description": "Start line (1-based, inclusive). Can be shifted for reading large files across multiple calls to reduce context usage."
+                },
+                "end_line": {
+                    "type": "integer",
+                    "description": "End line (1-based, inclusive). Can be a large number to read enough content at once."
                 }
             },
-            "required": ["path"],
+            "required": ["path", "start_line", "end_line"],
             "additionalProperties": false
         })).unwrap()
     }
@@ -40,6 +49,27 @@ impl Tool for FileReadTool {
         let path = input["path"]
             .as_str()
             .ok_or_else(|| ToolError::InvalidInput("missing 'path' field".into()))?;
+
+        let start_line = input["start_line"]
+            .as_u64()
+            .ok_or_else(|| ToolError::InvalidInput("missing 'start_line' field".into()))?
+            as usize;
+
+        let end_line = input["end_line"]
+            .as_u64()
+            .ok_or_else(|| ToolError::InvalidInput("missing 'end_line' field".into()))?
+            as usize;
+
+        if start_line < 1 {
+            return Err(Box::new(ToolError::InvalidInput(
+                "start_line must be >= 1".into(),
+            )));
+        }
+        if start_line > end_line {
+            return Err(Box::new(ToolError::InvalidInput(
+                "start_line must be <= end_line".into(),
+            )));
+        }
 
         let path = Path::new(path);
         if !path.exists() {
@@ -59,9 +89,22 @@ impl Tool for FileReadTool {
             ToolError::ExecutionError(format!("failed to read {}: {}", path.display(), e))
         })?;
 
+        let lines: Vec<&str> = content.lines().collect();
+        let total = lines.len();
+        let start = (start_line - 1).min(total);
+        let end = end_line.min(total);
+        let sliced = if start < end {
+            lines[start..end].join("\n")
+        } else {
+            String::new()
+        };
+
         Ok(serde_json::json!({
             "path": path.display().to_string(),
-            "content": content
+            "content": sliced,
+            "total_lines": total,
+            "start_line": start_line,
+            "end_line": end_line
         }))
     }
 }
@@ -71,7 +114,7 @@ pub struct FileWriteTool;
 
 impl Tool for FileWriteTool {
     fn name(&self) -> &str {
-        "file/write"
+        "file_write"
     }
 
     fn description(&self) -> &str {
@@ -137,7 +180,7 @@ const MAX_FILE_SIZE: u64 = 10 * 1024 * 1024;
 
 impl Tool for FileSearchTool {
     fn name(&self) -> &str {
-        "file/search"
+        "file_search"
     }
 
     fn description(&self) -> &str {
@@ -242,7 +285,7 @@ pub struct FileInfoTool;
 
 impl Tool for FileInfoTool {
     fn name(&self) -> &str {
-        "file/info"
+        "file_info"
     }
 
     fn description(&self) -> &str {
@@ -309,7 +352,7 @@ pub struct FileGrepTool;
 
 impl Tool for FileGrepTool {
     fn name(&self) -> &str {
-        "file/grep"
+        "file_grep"
     }
 
     fn description(&self) -> &str {
@@ -424,23 +467,96 @@ mod tests {
 
     #[test]
     fn test_file_read_tool_name() {
-        assert_eq!(FileReadTool.name(), "file/read");
+        assert_eq!(FileReadTool.name(), "file_read");
     }
 
     #[test]
     fn test_file_write_tool_name() {
-        assert_eq!(FileWriteTool.name(), "file/write");
+        assert_eq!(FileWriteTool.name(), "file_write");
     }
 
     #[test]
-    fn test_file_read_success() {
+    fn test_file_read_single_line() {
         let mut tmp = NamedTempFile::new().unwrap();
         write!(tmp, "hello world").unwrap();
 
-        let input = serde_json::json!({"path": tmp.path().to_str().unwrap()});
+        let input = serde_json::json!({
+            "path": tmp.path().to_str().unwrap(),
+            "start_line": 1,
+            "end_line": 1
+        });
         let result = FileReadTool.execute(&input).unwrap();
 
         assert_eq!(result["content"].as_str().unwrap(), "hello world");
+        assert_eq!(result["total_lines"].as_u64().unwrap(), 1);
+    }
+
+    #[test]
+    fn test_file_read_with_line_range() {
+        let mut tmp = NamedTempFile::new().unwrap();
+        writeln!(tmp, "line1").unwrap();
+        writeln!(tmp, "line2").unwrap();
+        writeln!(tmp, "line3").unwrap();
+        writeln!(tmp, "line4").unwrap();
+        writeln!(tmp, "line5").unwrap();
+
+        let input = serde_json::json!({
+            "path": tmp.path().to_str().unwrap(),
+            "start_line": 2,
+            "end_line": 4
+        });
+        let result = FileReadTool.execute(&input).unwrap();
+
+        assert_eq!(result["content"].as_str().unwrap(), "line2\nline3\nline4");
+        assert_eq!(result["total_lines"].as_u64().unwrap(), 5);
+        assert_eq!(result["start_line"].as_u64().unwrap(), 2);
+        assert_eq!(result["end_line"].as_u64().unwrap(), 4);
+    }
+
+    #[test]
+    fn test_file_read_missing_start_line() {
+        let tmp = NamedTempFile::new().unwrap();
+        let input = serde_json::json!({
+            "path": tmp.path().to_str().unwrap(),
+            "end_line": 1
+        });
+        let result = FileReadTool.execute(&input);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_file_read_missing_end_line() {
+        let tmp = NamedTempFile::new().unwrap();
+        let input = serde_json::json!({
+            "path": tmp.path().to_str().unwrap(),
+            "start_line": 1
+        });
+        let result = FileReadTool.execute(&input);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_file_read_start_line_zero_invalid() {
+        let tmp = NamedTempFile::new().unwrap();
+        let input = serde_json::json!({
+            "path": tmp.path().to_str().unwrap(),
+            "start_line": 0,
+            "end_line": 1
+        });
+        let result = FileReadTool.execute(&input);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_file_read_start_gt_end_invalid() {
+        let tmp = NamedTempFile::new().unwrap();
+        let input = serde_json::json!({
+            "path": tmp.path().to_str().unwrap(),
+            "start_line": 5,
+            "end_line": 3
+        });
+        let result = FileReadTool.execute(&input);
+        assert!(result.is_err());
     }
 
     #[test]
@@ -502,7 +618,7 @@ mod tests {
 
     #[test]
     fn test_file_search_tool_name() {
-        assert_eq!(FileSearchTool.name(), "file/search");
+        assert_eq!(FileSearchTool.name(), "file_search");
     }
 
     #[test]
@@ -571,7 +687,7 @@ mod tests {
 
     #[test]
     fn test_file_info_tool_name() {
-        assert_eq!(FileInfoTool.name(), "file/info");
+        assert_eq!(FileInfoTool.name(), "file_info");
     }
 
     #[test]
@@ -617,7 +733,7 @@ mod tests {
 
     #[test]
     fn test_file_grep_tool_name() {
-        assert_eq!(FileGrepTool.name(), "file/grep");
+        assert_eq!(FileGrepTool.name(), "file_grep");
     }
 
     #[test]

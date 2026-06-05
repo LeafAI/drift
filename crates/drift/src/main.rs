@@ -5,6 +5,7 @@
 
 pub mod acp_server;
 pub mod config;
+pub mod debug_proxy;
 pub mod run;
 
 use acp_server::AcpServer;
@@ -251,24 +252,24 @@ fn derive_project_name() -> String {
 
 pub(crate) fn build_tool_registry() -> ToolRegistry {
     let mut tool_registry = ToolRegistry::new();
-    tool_registry.register("directory/create", DirectoryCreateTool);
-    tool_registry.register("directory/list", DirectoryListTool);
-    tool_registry.register("file/append", FileAppendTool);
-    tool_registry.register("file/copy", FileCopyTool);
-    tool_registry.register("file/delete", FileDeleteTool);
-    tool_registry.register("file/edit", FileEditTool);
-    tool_registry.register("file/exists", FileExistsTool);
-    tool_registry.register("file/glob", FileGlobTool);
-    tool_registry.register("file/grep", FileGrepTool);
-    tool_registry.register("file/info", FileInfoTool);
-    tool_registry.register("file/move", FileMoveTool);
-    tool_registry.register("file/read", FileReadTool);
-    tool_registry.register("file/search", FileSearchTool);
-    tool_registry.register("file/write", FileWriteTool);
-    tool_registry.register("script/exec", ScriptExecTool);
-    tool_registry.register("shell/exec", ShellExecTool);
-    tool_registry.register("web/download", WebDownloadTool);
-    tool_registry.register("web/fetch", WebFetchTool);
+    tool_registry.register("directory_create", DirectoryCreateTool);
+    tool_registry.register("directory_list", DirectoryListTool);
+    tool_registry.register("file_append", FileAppendTool);
+    tool_registry.register("file_copy", FileCopyTool);
+    tool_registry.register("file_delete", FileDeleteTool);
+    tool_registry.register("file_edit", FileEditTool);
+    tool_registry.register("file_exists", FileExistsTool);
+    tool_registry.register("file_glob", FileGlobTool);
+    tool_registry.register("file_grep", FileGrepTool);
+    tool_registry.register("file_info", FileInfoTool);
+    tool_registry.register("file_move", FileMoveTool);
+    tool_registry.register("file_read", FileReadTool);
+    tool_registry.register("file_search", FileSearchTool);
+    tool_registry.register("file_write", FileWriteTool);
+    tool_registry.register("script_exec", ScriptExecTool);
+    tool_registry.register("shell_exec", ShellExecTool);
+    tool_registry.register("web_download", WebDownloadTool);
+    tool_registry.register("web_fetch", WebFetchTool);
     tool_registry
 }
 
@@ -862,24 +863,24 @@ mod tests {
         let tools = registry.list();
 
         let expected_tools = vec![
-            "directory/create",
-            "directory/list",
-            "file/append",
-            "file/copy",
-            "file/delete",
-            "file/edit",
-            "file/exists",
-            "file/glob",
-            "file/grep",
-            "file/info",
-            "file/move",
-            "file/read",
-            "file/search",
-            "file/write",
-            "script/exec",
-            "shell/exec",
-            "web/download",
-            "web/fetch",
+            "directory_create",
+            "directory_list",
+            "file_append",
+            "file_copy",
+            "file_delete",
+            "file_edit",
+            "file_exists",
+            "file_glob",
+            "file_grep",
+            "file_info",
+            "file_move",
+            "file_read",
+            "file_search",
+            "file_write",
+            "script_exec",
+            "shell_exec",
+            "web_download",
+            "web_fetch",
         ];
 
         assert_eq!(

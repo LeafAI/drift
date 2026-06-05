@@ -293,7 +293,7 @@ impl McpBinding {
                     .unwrap_or_default();
 
                 if tool_name.is_empty() {
-                    return make_error("Tool name is required (format: server::tool)");
+                    return make_error("Tool name is required (format: server__tool)");
                 }
 
                 let arguments = args
@@ -302,7 +302,7 @@ impl McpBinding {
                     .unwrap_or(DriftValue::Null);
 
                 if let Some(mock) = &mock_tools {
-                    if let Some((_, actual_name)) = tool_name.split_once("::")
+                    if let Some((_, actual_name)) = tool_name.split_once("__")
                         && let Some(handler) = mock.get(actual_name) {
                             return handler(vec![arguments]).await;
                     }
@@ -313,7 +313,12 @@ impl McpBinding {
 
                 let arguments_json = drift_value_to_json(&arguments);
                 match manager.execute_tool(&tool_name, arguments_json).await {
-                    Ok(result) => json_to_drift_value(&result),
+                    Ok(result) => {
+                        let mut obj = HashMap::new();
+                        obj.insert("success".to_string(), DriftValue::Bool(true));
+                        obj.insert("result".to_string(), json_to_drift_value(&result));
+                        DriftValue::Object(obj)
+                    }
                     Err(e) => make_error(&e.to_string()),
                 }
             })

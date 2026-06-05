@@ -14,6 +14,8 @@ use drift_script_ai::DriftScriptAi;
 use drift_tools::McpClientManager;
 use drift_script_signing::{verify_script_any, VerifyError};
 
+use crate::debug_proxy::{default_provider_base_url, parse_upstream_url, DebugProxy};
+
 /// Global scripts directory under the user's home directory.
 fn global_scripts_dir() -> PathBuf {
     dirs::home_dir()
@@ -103,6 +105,10 @@ pub struct RunArgs {
     /// Arguments passed to the script (accessible via process.args)
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
     pub script_args: Vec<String>,
+
+    /// Enable debug output for LLM requests (messages sent to LLM logged via tracing)
+    #[arg(long)]
+    pub trace_llm: bool,
 }
 
 /// List all `.drift` files under the current directory and the global
@@ -344,6 +350,48 @@ pub async fn run_script(args: RunArgs) -> Result<(), Box<dyn std::error::Error>>
     if let Some(base_url) = cfg.resolve_base_url(&provider_name, None) {
         provider_builder = provider_builder.with_base_url(base_url);
     }
+
+    // --trace-llm: route through local HTTP proxy to inspect raw request bodies
+    if args.trace_llm {
+        let upstream = provider_builder
+            .base_url
+            .clone()
+            .or_else(|| default_provider_base_url(&provider_builder.provider_type).map(String::from));
+
+        match upstream {
+            Some(url) => {
+                let (scheme, host, path_prefix) = parse_upstream_url(&url);
+                match DebugProxy::start(&scheme, &host).await {
+                    Ok(proxy) => {
+                        let proxy_url = if path_prefix.is_empty() {
+                            format!("http://127.0.0.1:{}", proxy.port())
+                        } else {
+                            format!("http://127.0.0.1:{}{}", proxy.port(), path_prefix)
+                        };
+                        provider_builder = provider_builder.with_base_url(proxy_url.clone());
+                        tracing::info!(
+                            "[trace-llm] Proxy active: {} → {}://{}",
+                            proxy_url,
+                            scheme,
+                            host
+                        );
+                    }
+                    Err(e) => {
+                        tracing::error!("[trace-llm] Failed to start proxy: {}", e);
+                    }
+                }
+            }
+            None => {
+                tracing::warn!(
+                    "[trace-llm] Cannot determine upstream URL for '{}', \
+                     proxy disabled. Set a base_url in config or use a provider \
+                     with a known default (openai, anthropic, deepseek).",
+                    run_provider
+                );
+            }
+        }
+    }
+
     let provider = DriftProvider::new(provider_builder)?;
     let boxed: Box<dyn TextGenerator> = Box::new(provider);
     let mcp_manager = Arc::new(McpClientManager::new());
@@ -360,12 +408,15 @@ pub async fn run_script(args: RunArgs) -> Result<(), Box<dyn std::error::Error>>
         .build();
     ai.inject_all(&env);
 
-    // Inject process.env and process.args
-    inject_process(&env, &args.env_vars, &args.script_args);
-
-    // Build interpreter and register B1 stdlib bindings (fs, shell, http, log, console)
-    let mut interpreter = Interpreter::with_env(env).with_trace(args.trace).with_trace_json(args.trace_json);
+    // Build interpreter and register B1 stdlib bindings (fs, shell, http, log, console, process)
+    let mut interpreter = Interpreter::with_env(env.clone())
+        .with_trace(args.trace)
+        .with_trace_json(args.trace_json)
+        .with_source(Some(Arc::new(source.clone())));
     drift_script_stdlib::BindingRegistry::new().register_to(&interpreter);
+
+    // Inject process.env and process.args — merges into the stdlib process object
+    inject_process(&env, &args.env_vars, &args.script_args);
 
     tracing::info!(
         "Executing script (provider={}, model={})...",
@@ -379,7 +430,11 @@ pub async fn run_script(args: RunArgs) -> Result<(), Box<dyn std::error::Error>>
 }
 
 fn inject_process(env: &Arc<Environment>, vars: &[String], script_args: &[String]) {
-    let mut process_obj = HashMap::new();
+    // Merge into existing process object (stdlib may have created it with cwd/chdir)
+    let mut process_obj = match env.get("process") {
+        Some(DriftValue::Object(existing)) => existing,
+        _ => HashMap::new(),
+    };
 
     // process.env
     let mut process_env = HashMap::new();
@@ -483,6 +538,7 @@ export const config = {
             allow_untrusted: true,
             trace: false,
             trace_json: false,
+            trace_llm: false,
             script_args: vec![],
         };
         run_script(args).await.unwrap();
@@ -510,6 +566,7 @@ export const config = {
             allow_untrusted: false,
             trace: false,
             trace_json: false,
+            trace_llm: false,
             script_args: vec![],
         };
         // Should panic due to process::exit(1) — test via direct existence check
@@ -530,6 +587,7 @@ export const config = {
             allow_untrusted: false,
             trace: false,
             trace_json: false,
+            trace_llm: false,
             script_args: vec![],
         };
         assert_eq!(args.provider.as_deref(), Some("openai"));
@@ -664,6 +722,7 @@ function main(ctx) {
             allow_untrusted: false,
             trace: false,
             trace_json: false,
+            trace_llm: false,
             script_args: vec![],
         };
         assert!(!args.allow_untrusted);
@@ -683,6 +742,7 @@ function main(ctx) {
             allow_untrusted: true,
             trace: false,
             trace_json: false,
+            trace_llm: false,
             script_args: vec![],
         };
         assert!(args.allow_untrusted);

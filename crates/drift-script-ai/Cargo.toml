@@ -23,6 +23,7 @@ tracing = { workspace = true }
 rmcp = { version = "1", features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest", "auth"] }
 chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1", features = ["v4"] }
+dirs = "5"
 schemars.workspace = true
 
 [dev-dependencies]

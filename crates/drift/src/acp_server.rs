@@ -1208,7 +1208,8 @@ impl AcpServer {
         let workflow_ai = DriftScriptAi::builder().with_workflow().build();
         workflow_ai.inject_all(&env);
 
-        let mut interpreter = Interpreter::with_env(env);
+        let mut interpreter = Interpreter::with_env(env)
+            .with_source(Some(Arc::new(source.to_string())));
         drift_script_stdlib::BindingRegistry::new().register_to(&interpreter);
 
         match interpreter.evaluate(&stmts).await {
@@ -1501,7 +1502,7 @@ mod tests {
     #[test]
     fn test_create_tool_message_success() {
         let tool_result = ToolResult {
-            name: "file/read".to_string(),
+            name: "file_read".to_string(),
             content: serde_json::json!({ "content": "hello world" }),
             is_error: false,
             id: Some("call-123".to_string()),
@@ -1511,7 +1512,7 @@ mod tests {
 
         match message {
             Message::Tool(info) => {
-                assert_eq!(info.tool.name, "file/read");
+                assert_eq!(info.tool.name, "file_read");
                 assert_eq!(info.tool.id, "call-123");
                 assert!(info.output.is_ok());
             }
@@ -1522,7 +1523,7 @@ mod tests {
     #[test]
     fn test_create_tool_message_error() {
         let tool_result = ToolResult {
-            name: "file/read".to_string(),
+            name: "file_read".to_string(),
             content: serde_json::json!({ "error": "file not found" }),
             is_error: true,
             id: Some("call-456".to_string()),
@@ -1532,7 +1533,7 @@ mod tests {
 
         match message {
             Message::Tool(info) => {
-                assert_eq!(info.tool.name, "file/read");
+                assert_eq!(info.tool.name, "file_read");
                 assert!(info.output.is_ok());
                 let output = info.output.unwrap();
                 assert!(output["error"].is_object());
@@ -1544,7 +1545,7 @@ mod tests {
     #[test]
     fn test_create_tool_message_without_id() {
         let tool_result = ToolResult {
-            name: "shell/exec".to_string(),
+            name: "shell_exec".to_string(),
             content: serde_json::json!({ "output": "test" }),
             is_error: false,
             id: None,
@@ -1554,7 +1555,7 @@ mod tests {
 
         match message {
             Message::Tool(info) => {
-                assert_eq!(info.tool.name, "shell/exec");
+                assert_eq!(info.tool.name, "shell_exec");
                 assert!(info.tool.id.is_empty());
             }
             _ => panic!("Expected Tool message"),
@@ -2004,6 +2005,7 @@ mod tests {
             text: "YES, the goal has been met.".to_string(),
             tool_calls: vec![],
             is_finished: true,
+            ..Default::default()
         }];
         let mock = MockProvider::new(responses);
         let provider: Arc<tokio::sync::Mutex<dyn TextGenerator>> =
@@ -2051,6 +2053,7 @@ mod tests {
             text: "NO, goal not met yet.".to_string(),
             tool_calls: vec![],
             is_finished: true,
+            ..Default::default()
         }];
         let mock = MockProvider::new(responses);
         let provider: Arc<tokio::sync::Mutex<dyn TextGenerator>> =
@@ -2098,6 +2101,7 @@ mod tests {
             text: "YES, done.".to_string(),
             tool_calls: vec![],
             is_finished: true,
+            ..Default::default()
         }];
         let mock = MockProvider::new(responses);
         let provider: Arc<tokio::sync::Mutex<dyn TextGenerator>> =
@@ -2148,6 +2152,7 @@ mod tests {
             text: "YES, goal is met.".to_string(),
             tool_calls: vec![],
             is_finished: true,
+            ..Default::default()
         }];
         let mock = MockProvider::new(responses);
         let provider: Arc<tokio::sync::Mutex<dyn TextGenerator>> =
@@ -2197,6 +2202,7 @@ mod tests {
             text: "NO, goal is not met yet.".to_string(),
             tool_calls: vec![],
             is_finished: true,
+            ..Default::default()
         }];
         let mock = MockProvider::new(responses);
         let provider: Arc<tokio::sync::Mutex<dyn TextGenerator>> =
@@ -2255,6 +2261,7 @@ mod tests {
                     id: Some("call-1".to_string()),
                 }],
                 is_finished: false,
+                ..Default::default()
             },
             GenerateResponse {
                 text: "Now let me write the result.".to_string(),
@@ -2264,11 +2271,13 @@ mod tests {
                     id: Some("call-2".to_string()),
                 }],
                 is_finished: false,
+                ..Default::default()
             },
             GenerateResponse {
                 text: "Task completed successfully. All operations passed.".to_string(),
                 tool_calls: vec![],
                 is_finished: true,
+                ..Default::default()
             },
         ];
 
@@ -2343,6 +2352,7 @@ steps:
             text: "Workflow test completed.".to_string(),
             tool_calls: vec![],
             is_finished: true,
+            ..Default::default()
         }];
 
         let mock = MockProvider::new(responses);
@@ -2414,6 +2424,7 @@ steps:
             text: "dummy".to_string(),
             tool_calls: vec![],
             is_finished: true,
+            ..Default::default()
         }];
         let mock = MockProvider::new(responses);
         let provider: Arc<tokio::sync::Mutex<dyn TextGenerator>> =
@@ -2558,26 +2569,31 @@ steps:
                 text: "Working on it.".to_string(),
                 tool_calls: vec![],
                 is_finished: true,
+                ..Default::default()
             },
             GenerateResponse {
                 text: "NO, not done yet.".to_string(),
                 tool_calls: vec![],
                 is_finished: true,
+                ..Default::default()
             },
             GenerateResponse {
                 text: "Still working.".to_string(),
                 tool_calls: vec![],
                 is_finished: true,
+                ..Default::default()
             },
             GenerateResponse {
                 text: "NO, still not done.".to_string(),
                 tool_calls: vec![],
                 is_finished: true,
+                ..Default::default()
             },
             GenerateResponse {
                 text: "Final attempt.".to_string(),
                 tool_calls: vec![],
                 is_finished: true,
+                ..Default::default()
             },
         ];
 
@@ -2649,31 +2665,37 @@ steps:
                 text: "Step 1 done.".to_string(),
                 tool_calls: vec![],
                 is_finished: true,
+                ..Default::default()
             },
             GenerateResponse {
                 text: "NO, not done.".to_string(),
                 tool_calls: vec![],
                 is_finished: true,
+                ..Default::default()
             },
             GenerateResponse {
                 text: "Step 2 done.".to_string(),
                 tool_calls: vec![],
                 is_finished: true,
+                ..Default::default()
             },
             GenerateResponse {
                 text: "NO, still not done.".to_string(),
                 tool_calls: vec![],
                 is_finished: true,
+                ..Default::default()
             },
             GenerateResponse {
                 text: "Step 3 done.".to_string(),
                 tool_calls: vec![],
                 is_finished: true,
+                ..Default::default()
             },
             GenerateResponse {
                 text: "YES, goal met now.".to_string(),
                 tool_calls: vec![],
                 is_finished: true,
+                ..Default::default()
             },
         ];
 
@@ -2784,6 +2806,7 @@ steps:
             text: "Testing tools.".to_string(),
             tool_calls: vec![],
             is_finished: true,
+            ..Default::default()
         }];
         let mock = MockProvider::new(responses);
         let provider: Arc<tokio::sync::Mutex<dyn TextGenerator>> =
@@ -2847,11 +2870,13 @@ steps:
                 text: "Iteration 1.".to_string(),
                 tool_calls: vec![],
                 is_finished: true,
+                ..Default::default()
             },
             GenerateResponse {
                 text: "Iteration 2.".to_string(),
                 tool_calls: vec![],
                 is_finished: true,
+                ..Default::default()
             },
         ];
         let mock = MockProvider::new(responses);
@@ -2923,6 +2948,7 @@ steps:
             text: "Step completed.".to_string(),
             tool_calls: vec![],
             is_finished: true,
+            ..Default::default()
         }];
         let mock = MockProvider::new(responses);
         let provider: Arc<tokio::sync::Mutex<dyn TextGenerator>> =
@@ -2956,7 +2982,7 @@ steps:
         };
 
         let globals = WorkflowGlobals {
-            tools: Some(vec!["file/read".to_string(), "file/write".to_string()]),
+            tools: Some(vec!["file_read".to_string(), "file_write".to_string()]),
             max_tool_iterations: Some(10),
             timeout_seconds: None,
         };
@@ -3690,7 +3716,7 @@ steps:
             id: "test_step".to_string(),
             step_type: StepType::McpCall,
             config: json!({
-                "tool_name": "server::tool",
+                "tool_name": "server__tool",
                 "arguments": {"key": "value"}
             }),
             transitions: vec![],
@@ -3730,7 +3756,7 @@ steps:
     async fn test_mcp_call_invalid_format() {
         let mock = MockMcpClientManager::new(Err(
             drift_tools::McpError::ToolNotFound(
-                "Invalid tool name format: 'invalid'. Expected 'server_name::tool_name'".into(),
+                "Invalid tool name format: 'invalid'. Expected 'server_name__tool_name'".into(),
             ),
         ));
         let state = make_server_state_with_mcp(mock);
@@ -3766,7 +3792,7 @@ steps:
             id: "test_step".to_string(),
             step_type: StepType::McpCall,
             config: json!({
-                "tool_name": "mock-server::tool",
+                "tool_name": "mock-server__tool",
                 "arguments": {}
             }),
             transitions: vec![],
@@ -3797,7 +3823,7 @@ steps:
             id: "test_step".to_string(),
             step_type: StepType::McpCall,
             config: json!({
-                "tool_name": "server::tool",
+                "tool_name": "server__tool",
                 "arguments": expected_args
             }),
             transitions: vec![],
@@ -3829,6 +3855,7 @@ steps:
                 text: "slow response".to_string(),
                 tool_calls: vec![],
                 is_finished: true,
+                ..Default::default()
             })
         }
 
@@ -3842,6 +3869,7 @@ steps:
                 text: "slow response with tools".to_string(),
                 tool_calls: vec![],
                 is_finished: true,
+                ..Default::default()
             })
         }
     }
@@ -3852,6 +3880,7 @@ steps:
             text: "Task completed successfully.".to_string(),
             tool_calls: vec![],
             is_finished: true,
+            ..Default::default()
         }];
         let mock = MockProvider::new(responses);
         let provider: Arc<Mutex<dyn TextGenerator>> = Arc::new(Mutex::new(mock));
@@ -3967,6 +3996,7 @@ steps:
             text: "Default prompt response.".to_string(),
             tool_calls: vec![],
             is_finished: true,
+            ..Default::default()
         }];
         let mock = MockProvider::new(responses);
         let provider: Arc<Mutex<dyn TextGenerator>> = Arc::new(Mutex::new(mock));
@@ -4004,6 +4034,7 @@ steps:
             text: "System prompt respected.".to_string(),
             tool_calls: vec![],
             is_finished: true,
+            ..Default::default()
         }];
         let mock = MockProvider::new(responses);
         let provider: Arc<Mutex<dyn TextGenerator>> = Arc::new(Mutex::new(mock));
@@ -4042,6 +4073,7 @@ steps:
             text: "Fast response".to_string(),
             tool_calls: vec![],
             is_finished: true,
+            ..Default::default()
         }];
         let mock = MockProvider::new(responses);
         let provider: Arc<Mutex<dyn TextGenerator>> = Arc::new(Mutex::new(mock));
@@ -4079,6 +4111,7 @@ steps:
             text: "Used tools successfully.".to_string(),
             tool_calls: vec![],
             is_finished: true,
+            ..Default::default()
         }];
         let mock = MockProvider::new(responses);
         let provider: Arc<Mutex<dyn TextGenerator>> = Arc::new(Mutex::new(mock));
@@ -4119,6 +4152,7 @@ steps:
             text: "Handled whitespace prompt.".to_string(),
             tool_calls: vec![],
             is_finished: true,
+            ..Default::default()
         }];
         let mock = MockProvider::new(responses);
         let provider: Arc<Mutex<dyn TextGenerator>> = Arc::new(Mutex::new(mock));

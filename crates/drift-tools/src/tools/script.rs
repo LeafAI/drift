@@ -10,7 +10,7 @@ pub struct ScriptExecTool;
 
 impl Tool for ScriptExecTool {
     fn name(&self) -> &str {
-        "script/exec"
+        "script_exec"
     }
 
     fn description(&self) -> &str {
@@ -58,7 +58,8 @@ impl Tool for ScriptExecTool {
                 .map_err(|e| ToolError::InvalidInput(format!("parse error: {}", e)))?;
 
             let env = std::sync::Arc::new(drift_script::Environment::new());
-            let mut interpreter = drift_script::Interpreter::with_env(env);
+            let mut interpreter = drift_script::Interpreter::with_env(env)
+                .with_source(Some(std::sync::Arc::new(source.to_string())));
             drift_script_stdlib::BindingRegistry::new().register_to(&interpreter);
 
             interpreter.evaluate(&stmts).await.map_err(|e| {
@@ -78,7 +79,7 @@ mod tests {
 
     #[test]
     fn test_script_exec_name() {
-        assert_eq!(ScriptExecTool.name(), "script/exec");
+        assert_eq!(ScriptExecTool.name(), "script_exec");
     }
 
     #[test]

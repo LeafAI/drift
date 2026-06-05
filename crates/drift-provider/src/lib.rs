@@ -96,7 +96,7 @@ pub struct ToolResult {
 }
 
 /// Response from generate_with_tools containing text and/or tool calls.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct GenerateResponse {
     /// Text content from the LLM.
     pub text: String,
@@ -104,6 +104,9 @@ pub struct GenerateResponse {
     pub tool_calls: Vec<ToolCall>,
     /// Whether the LLM has finished (no more tool calls expected).
     pub is_finished: bool,
+    /// Reasoning content from thinking models (DeepSeek R1, OpenAI o1).
+    /// Must be echoed back in subsequent requests.
+    pub reasoning_content: Option<String>,
 }
 
 /// Common wrapper for creating aisdk Tool from execute function and metadata.
@@ -117,7 +120,9 @@ pub fn create_aisdk_tool(
         name,
         description,
         input_schema,
-        execute: ToolExecute::new(Box::new(execute_fn)),
+        execute: ToolExecute::from_sync(move |_ctx, input| {
+            execute_fn(input).map_err(|e| aisdk::error::Error::ToolCallError(e))
+        }),
     }
 }
 
@@ -824,12 +829,14 @@ impl DriftProvider {
             .unwrap_or_default();
 
         let text = response.text().unwrap_or_default();
+        let reasoning_content = response.reasoning_content();
         let is_finished = response.stop_reason().is_some();
 
         Ok(GenerateResponse {
             text,
             tool_calls,
             is_finished,
+            reasoning_content,
         })
     }
 
@@ -897,18 +904,33 @@ impl DriftProvider {
         };
 
         let mapped_stream = response.stream.map(|chunk| match chunk {
-            LanguageModelStreamChunkType::Text(t) => Ok(t),
-            LanguageModelStreamChunkType::ToolCall(_) => {
-                Ok(serde_json::json!({ "type": "tool_call_chunk" }).to_string())
+            LanguageModelStreamChunkType::TextStart => {
+                Ok(serde_json::json!({ "type": "start_chunk" }).to_string())
             }
-            LanguageModelStreamChunkType::Reasoning(_) => {
-                Ok(serde_json::json!({ "type": "reasoning_chunk" }).to_string())
-            }
-            LanguageModelStreamChunkType::End(_) => {
+            LanguageModelStreamChunkType::TextDelta(t) => Ok(t),
+            LanguageModelStreamChunkType::TextEnd => {
                 Ok(serde_json::json!({ "type": "end_chunk" }).to_string())
             }
-            LanguageModelStreamChunkType::Start => {
-                Ok(serde_json::json!({ "type": "start_chunk" }).to_string())
+            LanguageModelStreamChunkType::ReasoningStart => {
+                Ok(serde_json::json!({ "type": "reasoning_start" }).to_string())
+            }
+            LanguageModelStreamChunkType::ReasoningDelta(_r) => {
+                Ok(serde_json::json!({ "type": "reasoning_chunk" }).to_string())
+            }
+            LanguageModelStreamChunkType::ReasoningEnd => {
+                Ok(serde_json::json!({ "type": "reasoning_end" }).to_string())
+            }
+            LanguageModelStreamChunkType::ToolCallStart(_) => {
+                Ok(serde_json::json!({ "type": "tool_call_chunk" }).to_string())
+            }
+            LanguageModelStreamChunkType::ToolCallDelta { .. } => {
+                Ok(serde_json::json!({ "type": "tool_call_chunk" }).to_string())
+            }
+            LanguageModelStreamChunkType::ToolCallAvailable(_) => {
+                Ok(serde_json::json!({ "type": "tool_call_available" }).to_string())
+            }
+            LanguageModelStreamChunkType::ToolCallEnd(_) => {
+                Ok(serde_json::json!({ "type": "tool_call_end" }).to_string())
             }
             LanguageModelStreamChunkType::Failed(_) => {
                 Ok(serde_json::json!({ "type": "failed_chunk" }).to_string())
@@ -1325,7 +1347,7 @@ mod tests {
     #[test]
     fn test_tool_call_serialization() {
         let tool_call = ToolCall {
-            name: "file/read".to_string(),
+            name: "file_read".to_string(),
             arguments: serde_json::json!({ "path": "/tmp/test.txt" }),
             id: Some("call-123".to_string()),
         };
@@ -1333,7 +1355,7 @@ mod tests {
         let json = serde_json::to_string(&tool_call).unwrap();
         let deserialized: ToolCall = serde_json::from_str(&json).unwrap();
 
-        assert_eq!(deserialized.name, "file/read");
+        assert_eq!(deserialized.name, "file_read");
         assert_eq!(deserialized.arguments["path"], "/tmp/test.txt");
         assert_eq!(deserialized.id, Some("call-123".to_string()));
     }
@@ -1341,7 +1363,7 @@ mod tests {
     #[test]
     fn test_tool_result_serialization() {
         let tool_result = ToolResult {
-            name: "file/read".to_string(),
+            name: "file_read".to_string(),
             content: serde_json::json!({ "content": "hello world" }),
             is_error: false,
             id: Some("call-123".to_string()),
@@ -1350,7 +1372,7 @@ mod tests {
         let json = serde_json::to_string(&tool_result).unwrap();
         let deserialized: ToolResult = serde_json::from_str(&json).unwrap();
 
-        assert_eq!(deserialized.name, "file/read");
+        assert_eq!(deserialized.name, "file_read");
         assert_eq!(deserialized.content["content"], "hello world");
         assert!(!deserialized.is_error);
     }
@@ -1360,11 +1382,12 @@ mod tests {
         let response = GenerateResponse {
             text: "I'll read the file.".to_string(),
             tool_calls: vec![ToolCall {
-                name: "file/read".to_string(),
+                name: "file_read".to_string(),
                 arguments: serde_json::json!({ "path": "/tmp/test.txt" }),
                 id: Some("call-1".to_string()),
             }],
             is_finished: false,
+            ..Default::default()
         };
 
         let json = serde_json::to_string(&response).unwrap();
@@ -1423,7 +1446,7 @@ mod tests {
 
         struct TestTool1;
         impl drift_tools::Tool for TestTool1 {
-            fn name(&self) -> &str { "test/tool1" }
+            fn name(&self) -> &str { "test_tool1" }
             fn description(&self) -> &str { "Test tool 1" }
             fn execute(
                 &self,
@@ -1435,7 +1458,7 @@ mod tests {
 
         struct TestTool2;
         impl drift_tools::Tool for TestTool2 {
-            fn name(&self) -> &str { "test/tool2" }
+            fn name(&self) -> &str { "test_tool2" }
             fn description(&self) -> &str { "Test tool 2" }
             fn execute(
                 &self,
@@ -1455,8 +1478,8 @@ mod tests {
 
         assert_eq!(tools.len(), 2);
         let tool_names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
-        assert!(tool_names.contains(&"test/tool1"));
-        assert!(tool_names.contains(&"test/tool2"));
+        assert!(tool_names.contains(&"test_tool1"));
+        assert!(tool_names.contains(&"test_tool2"));
     }
 
     #[test]
@@ -1464,7 +1487,7 @@ mod tests {
         struct TestTool;
         impl drift_tools::Tool for TestTool {
             fn name(&self) -> &str {
-                "test/tool"
+                "test_tool"
             }
             fn description(&self) -> &str {
                 "A test tool"
@@ -1478,7 +1501,7 @@ mod tests {
         }
 
         let aisdk_tool = drift_tool_to_aisdk_tool(TestTool);
-        assert_eq!(aisdk_tool.name, "test/tool");
+        assert_eq!(aisdk_tool.name, "test_tool");
         assert_eq!(aisdk_tool.description, "A test tool");
     }
 
