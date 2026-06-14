@@ -3,7 +3,11 @@
 //! Stores session metadata and trajectory events under `~/.drift/sessions/`
 //! following a pattern similar to Claude Code's project session management.
 
+use aisdk::core::language_model::LanguageModelResponseContentType;
+use aisdk::core::messages::{AssistantMessage, Message, SystemMessage, UserMessage};
+use aisdk::core::tools::{ToolDetails, ToolResultInfo};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -20,6 +24,10 @@ pub struct SessionMetadata {
     pub model: Option<String>,
     pub status: SessionStatus,
     pub project_name: String,
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub config: HashMap<String, String>,
 }
 
 /// The lifecycle status of a session.
@@ -51,14 +59,15 @@ impl std::fmt::Display for ExportFormat {
 #[serde(tag = "type")]
 pub enum TrajectoryEvent {
     #[serde(rename = "user")]
-    User {
-        timestamp: String,
-        content: String,
-    },
+    User { timestamp: String, content: String },
     #[serde(rename = "assistant")]
     Assistant {
         timestamp: String,
         content: String,
+        /// Reasoning content from thinking models (DeepSeek R1, OpenAI o1).
+        /// Echoed back in subsequent requests.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reasoning_content: Option<String>,
     },
     #[serde(rename = "tool_use")]
     ToolUse {
@@ -77,27 +86,106 @@ pub enum TrajectoryEvent {
     },
 }
 
+/// Serializable message for session persistence.
+///
+/// Mirrors `aisdk::core::messages::Message` but with serde derives for JSON I/O.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "role")]
+pub enum StoredMessage {
+    #[serde(rename = "system")]
+    System { content: String },
+    #[serde(rename = "user")]
+    User { content: String },
+    #[serde(rename = "assistant")]
+    Assistant {
+        content: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reasoning: Option<String>,
+    },
+    #[serde(rename = "tool")]
+    Tool { tool_name: String, tool_call_id: String, output: serde_json::Value },
+}
+
+impl From<&Message> for StoredMessage {
+    fn from(msg: &Message) -> Self {
+        match msg {
+            Message::System(s) => StoredMessage::System { content: s.content.clone() },
+            Message::User(u) => StoredMessage::User { content: u.content.clone() },
+            Message::Assistant(a) => {
+                let (text, reasoning) = match &a.content {
+                    LanguageModelResponseContentType::Text(t) => (t.clone(), None),
+                    LanguageModelResponseContentType::ReasonedResponse {
+                        text, reasoning, ..
+                    } => (text.clone(), Some(reasoning.clone())),
+                    LanguageModelResponseContentType::Reasoning { content, .. } => {
+                        (String::new(), Some(content.clone()))
+                    }
+                    _ => (String::new(), None),
+                };
+                StoredMessage::Assistant { content: text, reasoning }
+            }
+            Message::Tool(t) => StoredMessage::Tool {
+                tool_name: t.tool.name.clone(),
+                tool_call_id: t.tool.id.clone(),
+                output: t.output.as_ref().cloned().unwrap_or(serde_json::Value::Null),
+            },
+            Message::Developer(s) => StoredMessage::System { content: s.clone() },
+        }
+    }
+}
+
+impl StoredMessage {
+    /// Converts back to an aisdk `Message`.
+    pub fn to_aisdk_message(&self) -> Message {
+        match self {
+            StoredMessage::System { content } => {
+                Message::System(SystemMessage::new(content.clone()))
+            }
+            StoredMessage::User { content } => Message::User(UserMessage::new(content.clone())),
+            StoredMessage::Assistant { content, reasoning } => {
+                if let Some(reasoning) = reasoning {
+                    Message::Assistant(AssistantMessage::new(
+                        LanguageModelResponseContentType::ReasonedResponse {
+                            reasoning: reasoning.clone(),
+                            text: content.clone(),
+                            tool_calls: Vec::new(),
+                            extensions: Default::default(),
+                        },
+                        None,
+                    ))
+                } else {
+                    Message::Assistant(AssistantMessage::new(
+                        LanguageModelResponseContentType::Text(content.clone()),
+                        None,
+                    ))
+                }
+            }
+            StoredMessage::Tool { tool_name, tool_call_id, output } => {
+                Message::Tool(ToolResultInfo {
+                    tool: ToolDetails { name: tool_name.clone(), id: tool_call_id.clone() },
+                    output: Ok(output.clone()),
+                })
+            }
+        }
+    }
+}
+
 /// Manages on-disk persistence for a single session under `~/.drift/sessions/<project>/<session>/`.
 #[derive(Debug, Clone)]
 pub struct SessionStore {
     session_dir: PathBuf,
     trajectory_path: PathBuf,
     metadata_path: PathBuf,
+    messages_path: PathBuf,
 }
 
 impl SessionStore {
     /// Creates (or opens) the directory for a session and writes initial metadata.
-    pub fn new(
-        base_dir: &Path,
-        project_name: &str,
-        session_id: &str,
-    ) -> Result<Self, CoreError> {
-        let session_dir = base_dir
-            .join("sessions")
-            .join(project_name)
-            .join(session_id);
+    pub fn new(base_dir: &Path, project_name: &str, session_id: &str) -> Result<Self, CoreError> {
+        let session_dir = base_dir.join("sessions").join(project_name).join(session_id);
         let trajectory_path = session_dir.join("trajectory.jsonl");
         let metadata_path = session_dir.join("metadata.json");
+        let messages_path = session_dir.join("messages.json");
 
         fs::create_dir_all(&session_dir).map_err(|e| {
             CoreError::MemoryError(format!("Failed to create session dir {:?}: {}", session_dir, e))
@@ -105,11 +193,7 @@ impl SessionStore {
 
         info!("Session directory: {:?}", session_dir);
 
-        Ok(Self {
-            session_dir,
-            trajectory_path,
-            metadata_path,
-        })
+        Ok(Self { session_dir, trajectory_path, metadata_path, messages_path })
     }
 
     /// Initializes the session by writing metadata. Idempotent — overwrites existing.
@@ -119,41 +203,34 @@ impl SessionStore {
 
     /// Writes (overwrites) `metadata.json`.
     pub fn write_metadata(&self, metadata: &SessionMetadata) -> Result<(), CoreError> {
-        let json = serde_json::to_string_pretty(metadata).map_err(|e| {
-            CoreError::MemoryError(format!("Failed to serialize metadata: {}", e))
-        })?;
-        fs::write(&self.metadata_path, json).map_err(|e| {
-            CoreError::MemoryError(format!("Failed to write metadata: {}", e))
-        })?;
+        let json = serde_json::to_string_pretty(metadata)
+            .map_err(|e| CoreError::MemoryError(format!("Failed to serialize metadata: {}", e)))?;
+        fs::write(&self.metadata_path, json)
+            .map_err(|e| CoreError::MemoryError(format!("Failed to write metadata: {}", e)))?;
         Ok(())
     }
 
     /// Reads `metadata.json`.
     pub fn load_metadata(&self) -> Result<SessionMetadata, CoreError> {
-        let content = fs::read_to_string(&self.metadata_path).map_err(|e| {
-            CoreError::MemoryError(format!("Failed to read metadata: {}", e))
-        })?;
-        serde_json::from_str(&content).map_err(|e| {
-            CoreError::MemoryError(format!("Failed to deserialize metadata: {}", e))
-        })
+        let content = fs::read_to_string(&self.metadata_path)
+            .map_err(|e| CoreError::MemoryError(format!("Failed to read metadata: {}", e)))?;
+        serde_json::from_str(&content)
+            .map_err(|e| CoreError::MemoryError(format!("Failed to deserialize metadata: {}", e)))
     }
 
     /// Appends a single trajectory event as a JSON line to `trajectory.jsonl`.
     pub fn append_event(&self, event: &TrajectoryEvent) -> Result<(), CoreError> {
-        let line =
-            serde_json::to_string(event).map_err(|e| {
-                CoreError::MemoryError(format!("Failed to serialize event: {}", e))
-            })?;
-        let mut file = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.trajectory_path)
-            .map_err(|e| {
-                CoreError::MemoryError(format!(
-                    "Failed to open trajectory file {:?}: {}",
-                    self.trajectory_path, e
-                ))
-            })?;
+        let line = serde_json::to_string(event)
+            .map_err(|e| CoreError::MemoryError(format!("Failed to serialize event: {}", e)))?;
+        let mut file =
+            fs::OpenOptions::new().create(true).append(true).open(&self.trajectory_path).map_err(
+                |e| {
+                    CoreError::MemoryError(format!(
+                        "Failed to open trajectory file {:?}: {}",
+                        self.trajectory_path, e
+                    ))
+                },
+            )?;
         writeln!(file, "{}", line).map_err(|e| {
             CoreError::MemoryError(format!("Failed to write trajectory event: {}", e))
         })?;
@@ -165,9 +242,8 @@ impl SessionStore {
         if !self.trajectory_path.exists() {
             return Ok(Vec::new());
         }
-        let content = fs::read_to_string(&self.trajectory_path).map_err(|e| {
-            CoreError::MemoryError(format!("Failed to read trajectory: {}", e))
-        })?;
+        let content = fs::read_to_string(&self.trajectory_path)
+            .map_err(|e| CoreError::MemoryError(format!("Failed to read trajectory: {}", e)))?;
         let mut events = Vec::new();
         for line in content.lines() {
             let line = line.trim();
@@ -182,11 +258,36 @@ impl SessionStore {
         Ok(events)
     }
 
+    /// Saves the full message history as `messages.json`.
+    ///
+    /// This file is used for session resume — on reconnect, the
+    /// conversation history is restored so the agent can continue.
+    pub fn save_messages(&self, messages: &[Message]) -> Result<(), CoreError> {
+        let stored: Vec<StoredMessage> = messages.iter().map(StoredMessage::from).collect();
+        let json = serde_json::to_string_pretty(&stored)
+            .map_err(|e| CoreError::MemoryError(format!("Failed to serialize messages: {}", e)))?;
+        fs::write(&self.messages_path, json)
+            .map_err(|e| CoreError::MemoryError(format!("Failed to write messages: {}", e)))?;
+        Ok(())
+    }
+
+    /// Loads the full message history from `messages.json`.
+    ///
+    /// Returns an empty Vec if the file does not exist.
+    pub fn load_messages(&self) -> Result<Vec<Message>, CoreError> {
+        if !self.messages_path.exists() {
+            return Ok(Vec::new());
+        }
+        let json = fs::read_to_string(&self.messages_path)
+            .map_err(|e| CoreError::MemoryError(format!("Failed to read messages: {}", e)))?;
+        let stored: Vec<StoredMessage> = serde_json::from_str(&json).map_err(|e| {
+            CoreError::MemoryError(format!("Failed to deserialize messages: {}", e))
+        })?;
+        Ok(stored.iter().map(|s| s.to_aisdk_message()).collect())
+    }
+
     /// Lists all session IDs for a given project directory.
-    pub fn list_sessions(
-        base_dir: &Path,
-        project_name: &str,
-    ) -> Result<Vec<String>, CoreError> {
+    pub fn list_sessions(base_dir: &Path, project_name: &str) -> Result<Vec<String>, CoreError> {
         let project_dir = base_dir.join("sessions").join(project_name);
         if !project_dir.exists() {
             return Ok(Vec::new());
@@ -196,9 +297,8 @@ impl SessionStore {
             CoreError::MemoryError(format!("Failed to read project dir {:?}: {}", project_dir, e))
         })?;
         for entry in entries {
-            let entry = entry.map_err(|e| {
-                CoreError::MemoryError(format!("Failed to read dir entry: {}", e))
-            })?;
+            let entry = entry
+                .map_err(|e| CoreError::MemoryError(format!("Failed to read dir entry: {}", e)))?;
             if entry.file_type().map(|t| t.is_dir()).unwrap_or(false)
                 && let Some(name) = entry.file_name().to_str()
             {
@@ -228,9 +328,8 @@ impl SessionStore {
     fn export_jsonl(&self, events: &[TrajectoryEvent]) -> Result<String, CoreError> {
         let mut output = String::new();
         for event in events {
-            let line = serde_json::to_string(event).map_err(|e| {
-                CoreError::MemoryError(format!("Failed to serialize event: {}", e))
-            })?;
+            let line = serde_json::to_string(event)
+                .map_err(|e| CoreError::MemoryError(format!("Failed to serialize event: {}", e)))?;
             output.push_str(&line);
             output.push('\n');
         }
@@ -250,10 +349,8 @@ impl SessionStore {
         output.push_str("## Metadata\n\n");
         output.push_str(&format!("- **Name:** {}\n", metadata.name));
         output.push_str(&format!("- **ID:** {}\n", metadata.id));
-        output.push_str(&format!(
-            "- **Model:** {}\n",
-            metadata.model.as_deref().unwrap_or("(none)")
-        ));
+        output
+            .push_str(&format!("- **Model:** {}\n", metadata.model.as_deref().unwrap_or("(none)")));
         output.push_str(&format!("- **Status:** {:?}\n", metadata.status));
         output.push_str(&format!("- **Created:** {}\n", metadata.created_at));
         output.push_str(&format!("- **Project:** {}\n\n", metadata.project_name));
@@ -262,28 +359,17 @@ impl SessionStore {
 
         for event in events {
             match event {
-                TrajectoryEvent::User {
-                    timestamp,
-                    content,
-                } => {
+                TrajectoryEvent::User { timestamp, content } => {
                     output.push_str(&format!("### User ({})\n\n", timestamp));
                     output.push_str(content);
                     output.push_str("\n\n");
                 }
-                TrajectoryEvent::Assistant {
-                    timestamp,
-                    content,
-                } => {
+                TrajectoryEvent::Assistant { timestamp, content, .. } => {
                     output.push_str(&format!("### Assistant ({})\n\n", timestamp));
                     output.push_str(content);
                     output.push_str("\n\n");
                 }
-                TrajectoryEvent::ToolUse {
-                    timestamp,
-                    tool_name,
-                    arguments,
-                    tool_call_id,
-                } => {
+                TrajectoryEvent::ToolUse { timestamp, tool_name, arguments, tool_call_id } => {
                     output.push_str(&format!("### Tool Use: {} ({})\n\n", tool_name, timestamp));
                     if let Some(id) = tool_call_id {
                         output.push_str(&format!("**Call ID:** {}\n\n", id));
@@ -343,6 +429,8 @@ mod tests {
             model: Some("gpt-4o".to_string()),
             status: SessionStatus::Active,
             project_name: "test-project".to_string(),
+            mode: None,
+            config: HashMap::new(),
         }
     }
 
@@ -412,6 +500,7 @@ mod tests {
             .append_event(&TrajectoryEvent::Assistant {
                 timestamp: "2026-05-23T10:00:01Z".to_string(),
                 content: "Hi there!".to_string(),
+                reasoning_content: None,
             })
             .unwrap();
 
@@ -455,11 +544,7 @@ mod tests {
         assert_eq!(events.len(), 2);
 
         match &events[0] {
-            TrajectoryEvent::ToolUse {
-                tool_name,
-                tool_call_id,
-                ..
-            } => {
+            TrajectoryEvent::ToolUse { tool_name, tool_call_id, .. } => {
                 assert_eq!(tool_name, "file_read");
                 assert_eq!(tool_call_id.as_deref(), Some("call-1"));
             }
@@ -564,6 +649,8 @@ mod tests {
             model: Some("claude-3-opus".to_string()),
             status: SessionStatus::Active,
             project_name: "test-project".to_string(),
+            mode: None,
+            config: HashMap::new(),
         };
 
         store.write_metadata(&metadata).unwrap();
@@ -589,6 +676,7 @@ mod tests {
         let event2 = TrajectoryEvent::Assistant {
             timestamp: "2026-05-24T10:00:01Z".to_string(),
             content: "First response".to_string(),
+            reasoning_content: None,
         };
         let event3 = TrajectoryEvent::ToolUse {
             timestamp: "2026-05-24T10:00:02Z".to_string(),
@@ -612,19 +700,14 @@ mod tests {
             _ => panic!("Expected User event"),
         }
         match &events[1] {
-            TrajectoryEvent::Assistant { timestamp, content } => {
+            TrajectoryEvent::Assistant { timestamp, content, .. } => {
                 assert_eq!(timestamp, "2026-05-24T10:00:01Z");
                 assert_eq!(content, "First response");
             }
             _ => panic!("Expected Assistant event"),
         }
         match &events[2] {
-            TrajectoryEvent::ToolUse {
-                timestamp,
-                tool_name,
-                tool_call_id,
-                ..
-            } => {
+            TrajectoryEvent::ToolUse { timestamp, tool_name, tool_call_id, .. } => {
                 assert_eq!(timestamp, "2026-05-24T10:00:02Z");
                 assert_eq!(tool_name, "file_read");
                 assert_eq!(tool_call_id.as_deref(), Some("call-1"));
@@ -664,6 +747,7 @@ mod tests {
             .append_event(&TrajectoryEvent::Assistant {
                 timestamp: "2026-05-24T10:00:01Z".to_string(),
                 content: "Hi there!".to_string(),
+                reasoning_content: None,
             })
             .unwrap();
 
@@ -715,6 +799,7 @@ mod tests {
             .append_event(&TrajectoryEvent::Assistant {
                 timestamp: "2026-05-24T10:00:01Z".to_string(),
                 content: "Hello human!".to_string(),
+                reasoning_content: None,
             })
             .unwrap();
 
@@ -808,5 +893,161 @@ mod tests {
     fn test_export_format_display() {
         assert_eq!(ExportFormat::Jsonl.to_string(), "jsonl");
         assert_eq!(ExportFormat::Markdown.to_string(), "md");
+    }
+
+    // ========================================================================
+    // Message persistence tests
+    // ========================================================================
+
+    #[test]
+    fn test_stored_message_system_roundtrip() {
+        let msg = Message::System(SystemMessage::new("test content"));
+        let stored = StoredMessage::from(&msg);
+        let restored = stored.to_aisdk_message();
+        match restored {
+            Message::System(s) => assert_eq!(s.content, "test content"),
+            _ => panic!("Expected System message"),
+        }
+    }
+
+    #[test]
+    fn test_stored_message_user_roundtrip() {
+        let msg = Message::User(UserMessage::new("hello"));
+        let stored = StoredMessage::from(&msg);
+        let restored = stored.to_aisdk_message();
+        match restored {
+            Message::User(u) => assert_eq!(u.content, "hello"),
+            _ => panic!("Expected User message"),
+        }
+    }
+
+    #[test]
+    fn test_stored_message_assistant_text_roundtrip() {
+        let msg = Message::Assistant(AssistantMessage::new(
+            LanguageModelResponseContentType::Text("response".to_string()),
+            None,
+        ));
+        let stored = StoredMessage::from(&msg);
+        let restored = stored.to_aisdk_message();
+        match restored {
+            Message::Assistant(a) => match a.content {
+                LanguageModelResponseContentType::Text(t) => assert_eq!(t, "response"),
+                _ => panic!("Expected Text content"),
+            },
+            _ => panic!("Expected Assistant message"),
+        }
+    }
+
+    #[test]
+    fn test_stored_message_assistant_reasoned_roundtrip() {
+        let msg = Message::Assistant(AssistantMessage::new(
+            LanguageModelResponseContentType::ReasonedResponse {
+                reasoning: "thinking...".to_string(),
+                text: "final answer".to_string(),
+                tool_calls: Vec::new(),
+                extensions: Default::default(),
+            },
+            None,
+        ));
+        let stored = StoredMessage::from(&msg);
+        match &stored {
+            StoredMessage::Assistant { content, reasoning } => {
+                assert_eq!(content, "final answer");
+                assert_eq!(reasoning.as_deref(), Some("thinking..."));
+            }
+            _ => panic!("Expected Assistant stored message"),
+        }
+        let restored = stored.to_aisdk_message();
+        match restored {
+            Message::Assistant(a) => match a.content {
+                LanguageModelResponseContentType::ReasonedResponse { reasoning, text, .. } => {
+                    assert_eq!(reasoning, "thinking...");
+                    assert_eq!(text, "final answer");
+                }
+                _ => panic!("Expected ReasonedResponse content"),
+            },
+            _ => panic!("Expected Assistant message"),
+        }
+    }
+
+    #[test]
+    fn test_stored_message_tool_roundtrip() {
+        let msg = Message::Tool(ToolResultInfo {
+            tool: ToolDetails { name: "file_read".to_string(), id: "call-1".to_string() },
+            output: Ok(serde_json::json!({"content": "file content"})),
+        });
+        let stored = StoredMessage::from(&msg);
+        let restored = stored.to_aisdk_message();
+        match restored {
+            Message::Tool(t) => {
+                assert_eq!(t.tool.name, "file_read");
+                assert_eq!(t.tool.id, "call-1");
+            }
+            _ => panic!("Expected Tool message"),
+        }
+    }
+
+    #[test]
+    fn test_save_and_load_messages_roundtrip() {
+        let dir = tempdir().unwrap();
+        let store = make_store(dir.path());
+
+        let messages = vec![
+            Message::System(SystemMessage::new("system prompt")),
+            Message::User(UserMessage::new("user question")),
+            Message::Assistant(AssistantMessage::new(
+                LanguageModelResponseContentType::Text("assistant answer".to_string()),
+                None,
+            )),
+        ];
+
+        store.save_messages(&messages).unwrap();
+        let loaded = store.load_messages().unwrap();
+        assert_eq!(loaded.len(), 3);
+
+        match &loaded[0] {
+            Message::System(s) => assert_eq!(s.content, "system prompt"),
+            _ => panic!("Expected System"),
+        }
+        match &loaded[1] {
+            Message::User(u) => assert_eq!(u.content, "user question"),
+            _ => panic!("Expected User"),
+        }
+        match &loaded[2] {
+            Message::Assistant(a) => match &a.content {
+                LanguageModelResponseContentType::Text(t) => assert_eq!(t, "assistant answer"),
+                _ => panic!("Expected Text"),
+            },
+            _ => panic!("Expected Assistant"),
+        }
+    }
+
+    #[test]
+    fn test_load_messages_empty_when_no_file() {
+        let dir = tempdir().unwrap();
+        let store = make_store(dir.path());
+        let messages = store.load_messages().unwrap();
+        assert!(messages.is_empty());
+    }
+
+    #[test]
+    fn test_stored_message_serialization_format() {
+        let stored = StoredMessage::Assistant {
+            content: "text".to_string(),
+            reasoning: Some("think".to_string()),
+        };
+        let json = serde_json::to_string(&stored).unwrap();
+        assert!(json.contains("\"role\":\"assistant\""));
+        assert!(json.contains("\"content\":\"text\""));
+        assert!(json.contains("\"reasoning\":\"think\""));
+
+        let parsed: StoredMessage = serde_json::from_str(&json).unwrap();
+        match parsed {
+            StoredMessage::Assistant { content, reasoning } => {
+                assert_eq!(content, "text");
+                assert_eq!(reasoning, Some("think".to_string()));
+            }
+            _ => panic!("Expected Assistant"),
+        }
     }
 }

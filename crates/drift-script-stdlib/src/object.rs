@@ -10,11 +10,7 @@ use drift_script::value::{DriftValue, NativeFn};
 use crate::error_object;
 
 pub fn all_bindings() -> Vec<(&'static str, NativeFn)> {
-    vec![
-        ("keys", native_keys()),
-        ("values", native_values()),
-        ("entries", native_entries()),
-    ]
+    vec![("keys", native_keys()), ("values", native_values()), ("entries", native_entries())]
 }
 
 fn native_keys() -> NativeFn {
@@ -32,10 +28,8 @@ fn native_keys() -> NativeFn {
                     return error_object("Object.keys: missing argument");
                 }
             };
-            let keys: Vec<DriftValue> = map
-                .keys()
-                .map(|k| DriftValue::String(Arc::new(k.clone())))
-                .collect();
+            let keys: Vec<DriftValue> =
+                map.keys().map(|k| DriftValue::String(Arc::new(k.clone()))).collect();
             DriftValue::Array(keys)
         })
     })
@@ -111,10 +105,7 @@ mod tests {
     async fn test_keys() {
         let result = call(
             &native_keys(),
-            vec![obj(vec![
-                ("a", DriftValue::Number(1.0)),
-                ("b", DriftValue::Number(2.0)),
-            ])],
+            vec![obj(vec![("a", DriftValue::Number(1.0)), ("b", DriftValue::Number(2.0))])],
         )
         .await;
 
@@ -138,10 +129,7 @@ mod tests {
     async fn test_values() {
         let result = call(
             &native_values(),
-            vec![obj(vec![
-                ("x", DriftValue::Number(10.0)),
-                ("y", DriftValue::Number(20.0)),
-            ])],
+            vec![obj(vec![("x", DriftValue::Number(10.0)), ("y", DriftValue::Number(20.0))])],
         )
         .await;
 
@@ -157,13 +145,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_entries() {
-        let result = call(
-            &native_entries(),
-            vec![obj(vec![
-                ("a", DriftValue::Number(1.0)),
-            ])],
-        )
-        .await;
+        let result = call(&native_entries(), vec![obj(vec![("a", DriftValue::Number(1.0))])]).await;
 
         match result {
             DriftValue::Array(arr) => {
@@ -177,10 +159,7 @@ mod tests {
                             }),
                             Some("a")
                         );
-                        assert_eq!(
-                            entry.get("value"),
-                            Some(&DriftValue::Number(1.0))
-                        );
+                        assert_eq!(entry.get("value"), Some(&DriftValue::Number(1.0)));
                     }
                     _ => panic!("expected entry object"),
                 }
@@ -191,7 +170,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_keys_not_object() {
-        let result = call(&native_keys(), vec![DriftValue::String(Arc::new("hi".to_string()))]).await;
+        let result =
+            call(&native_keys(), vec![DriftValue::String(Arc::new("hi".to_string()))]).await;
         match result {
             DriftValue::Object(map) => assert!(map.contains_key("error")),
             _ => panic!("expected error"),

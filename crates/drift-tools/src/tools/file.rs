@@ -2,8 +2,8 @@
 
 use crate::{Tool, ToolError};
 use grep_regex::RegexMatcher;
-use grep_searcher::sinks::UTF8;
 use grep_searcher::Searcher;
+use grep_searcher::sinks::UTF8;
 use ignore::WalkBuilder;
 use std::path::Path;
 
@@ -61,14 +61,10 @@ impl Tool for FileReadTool {
             as usize;
 
         if start_line < 1 {
-            return Err(Box::new(ToolError::InvalidInput(
-                "start_line must be >= 1".into(),
-            )));
+            return Err(Box::new(ToolError::InvalidInput("start_line must be >= 1".into())));
         }
         if start_line > end_line {
-            return Err(Box::new(ToolError::InvalidInput(
-                "start_line must be <= end_line".into(),
-            )));
+            return Err(Box::new(ToolError::InvalidInput("start_line must be <= end_line".into())));
         }
 
         let path = Path::new(path);
@@ -93,11 +89,7 @@ impl Tool for FileReadTool {
         let total = lines.len();
         let start = (start_line - 1).min(total);
         let end = end_line.min(total);
-        let sliced = if start < end {
-            lines[start..end].join("\n")
-        } else {
-            String::new()
-        };
+        let sliced = if start < end { lines[start..end].join("\n") } else { String::new() };
 
         Ok(serde_json::json!({
             "path": path.display().to_string(),
@@ -136,7 +128,8 @@ impl Tool for FileWriteTool {
             },
             "required": ["path", "content"],
             "additionalProperties": false
-        })).unwrap()
+        }))
+        .unwrap()
     }
 
     fn execute(
@@ -202,7 +195,8 @@ impl Tool for FileSearchTool {
             },
             "required": ["path", "pattern"],
             "additionalProperties": false
-        })).unwrap()
+        }))
+        .unwrap()
     }
 
     fn execute(
@@ -264,11 +258,7 @@ impl Tool for FileSearchTool {
                 }),
             )
             .map_err(|e| {
-                ToolError::ExecutionError(format!(
-                    "failed to search {}: {}",
-                    path.display(),
-                    e
-                ))
+                ToolError::ExecutionError(format!("failed to search {}: {}", path.display(), e))
             })?;
 
         Ok(serde_json::json!({
@@ -303,7 +293,8 @@ impl Tool for FileInfoTool {
             },
             "required": ["path"],
             "additionalProperties": false
-        })).unwrap()
+        }))
+        .unwrap()
     }
 
     fn execute(
@@ -374,7 +365,8 @@ impl Tool for FileGrepTool {
             },
             "required": ["path", "pattern"],
             "additionalProperties": false
-        })).unwrap()
+        }))
+        .unwrap()
     }
 
     fn execute(
@@ -444,10 +436,8 @@ impl Tool for FileGrepTool {
             }
         }
 
-        let total_count: usize = all_matches
-            .iter()
-            .map(|m| m["count"].as_u64().unwrap_or(0) as usize)
-            .sum();
+        let total_count: usize =
+            all_matches.iter().map(|m| m["count"].as_u64().unwrap_or(0) as usize).sum();
 
         Ok(serde_json::json!({
             "path": path.display().to_string(),
@@ -463,7 +453,7 @@ impl Tool for FileGrepTool {
 mod tests {
     use super::*;
     use std::io::Write;
-    use tempfile::{tempdir, NamedTempFile};
+    use tempfile::{NamedTempFile, tempdir};
 
     #[test]
     fn test_file_read_tool_name() {
@@ -590,10 +580,7 @@ mod tests {
         let result = FileWriteTool.execute(&input).unwrap();
 
         assert!(result["bytes_written"].as_u64().unwrap() > 0);
-        assert_eq!(
-            std::fs::read_to_string(&file_path).unwrap(),
-            "test content"
-        );
+        assert_eq!(std::fs::read_to_string(&file_path).unwrap(), "test content");
     }
 
     #[test]
@@ -629,17 +616,13 @@ mod tests {
         writeln!(tmp, "third line").unwrap();
         writeln!(tmp, "fourth line hello world").unwrap();
 
-        let input =
-            serde_json::json!({"path": tmp.path().to_str().unwrap(), "pattern": "hello"});
+        let input = serde_json::json!({"path": tmp.path().to_str().unwrap(), "pattern": "hello"});
         let result = FileSearchTool.execute(&input).unwrap();
 
         assert_eq!(result["count"].as_u64().unwrap(), 2);
         assert_eq!(result["matches"].as_array().unwrap().len(), 2);
         assert_eq!(result["matches"][0]["line_number"].as_u64().unwrap(), 2);
-        assert_eq!(
-            result["matches"][0]["content"].as_str().unwrap(),
-            "second line with hello"
-        );
+        assert_eq!(result["matches"][0]["content"].as_str().unwrap(), "second line with hello");
     }
 
     #[test]
@@ -648,7 +631,8 @@ mod tests {
         writeln!(tmp, "first line").unwrap();
         writeln!(tmp, "second line").unwrap();
 
-        let input = serde_json::json!({"path": tmp.path().to_str().unwrap(), "pattern": "notfound"});
+        let input =
+            serde_json::json!({"path": tmp.path().to_str().unwrap(), "pattern": "notfound"});
         let result = FileSearchTool.execute(&input).unwrap();
 
         assert_eq!(result["count"].as_u64().unwrap(), 0);
@@ -744,8 +728,7 @@ mod tests {
         writeln!(tmp, "third line").unwrap();
         writeln!(tmp, "fourth line hello world").unwrap();
 
-        let input =
-            serde_json::json!({"path": tmp.path().to_str().unwrap(), "pattern": "hello"});
+        let input = serde_json::json!({"path": tmp.path().to_str().unwrap(), "pattern": "hello"});
         let result = FileGrepTool.execute(&input).unwrap();
 
         assert_eq!(result["total_matches"].as_u64().unwrap(), 2);
@@ -779,7 +762,8 @@ mod tests {
         let file = dir.path().join("test.txt");
         std::fs::write(&file, "first line\nsecond line\n").unwrap();
 
-        let input = serde_json::json!({"path": dir.path().to_str().unwrap(), "pattern": "notfound"});
+        let input =
+            serde_json::json!({"path": dir.path().to_str().unwrap(), "pattern": "notfound"});
         let result = FileGrepTool.execute(&input).unwrap();
 
         assert_eq!(result["total_matches"].as_u64().unwrap(), 0);

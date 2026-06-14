@@ -24,9 +24,7 @@ pub struct BindingRegistry {
 impl BindingRegistry {
     /// Creates a new empty BindingRegistry.
     pub fn new() -> Self {
-        Self {
-            providers: Vec::new(),
-        }
+        Self { providers: Vec::new() }
     }
 
     /// Registers a binding provider.
@@ -110,24 +108,15 @@ impl Environment {
     }
 
     pub fn define_const(&self, name: String, value: DriftValue) {
-        self.bindings
-            .lock()
-            .unwrap()
-            .insert(name, Binding::Const(value));
+        self.bindings.lock().unwrap().insert(name, Binding::Const(value));
     }
 
     pub fn define_let(&self, name: String, value: DriftValue) {
-        self.bindings
-            .lock()
-            .unwrap()
-            .insert(name, Binding::Let(value));
+        self.bindings.lock().unwrap().insert(name, Binding::Let(value));
     }
 
     pub fn define_var(&self, name: String, value: DriftValue) {
-        self.bindings
-            .lock()
-            .unwrap()
-            .insert(name, Binding::Var(value));
+        self.bindings.lock().unwrap().insert(name, Binding::Var(value));
     }
 
     pub fn get(&self, name: &str) -> Option<DriftValue> {
@@ -137,11 +126,7 @@ impl Environment {
         }
         drop(bindings);
 
-        if let Some(parent) = &self.parent {
-            parent.get(name)
-        } else {
-            None
-        }
+        if let Some(parent) = &self.parent { parent.get(name) } else { None }
     }
 
     pub fn set(&self, name: &str, value: DriftValue) -> bool {
@@ -151,11 +136,7 @@ impl Environment {
         }
         drop(bindings);
 
-        if let Some(parent) = &self.parent {
-            parent.set(name, value)
-        } else {
-            false
-        }
+        if let Some(parent) = &self.parent { parent.set(name, value) } else { false }
     }
 
     pub fn has_local(&self, name: &str) -> bool {

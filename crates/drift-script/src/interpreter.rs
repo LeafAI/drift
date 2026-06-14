@@ -8,8 +8,8 @@ use std::sync::Arc;
 use thiserror::Error;
 
 use crate::environment::Environment;
-use crate::hir::*;
 use crate::hir::TemplatePart;
+use crate::hir::*;
 use crate::promise::PromiseHandle;
 use crate::value::{DriftFunction, DriftValue, NativeFn};
 
@@ -57,12 +57,7 @@ pub struct Interpreter {
 
 impl Interpreter {
     pub fn new() -> Self {
-        Self {
-            env: Arc::new(Environment::new()),
-            trace: false,
-            trace_json: false,
-            source: None,
-        }
+        Self { env: Arc::new(Environment::new()), trace: false, trace_json: false, source: None }
     }
 
     pub fn with_env(env: Arc<Environment>) -> Self {
@@ -157,19 +152,17 @@ impl Interpreter {
         let trace_json = self.trace_json;
         let source = self.source.clone();
         Box::pin(async move {
-            let mut interp = Interpreter::with_env(env).with_trace(trace).with_trace_json(trace_json).with_source(source);
+            let mut interp = Interpreter::with_env(env)
+                .with_trace(trace)
+                .with_trace_json(trace_json)
+                .with_source(source);
             interp.eval_stmt_inner(&stmt).await
         })
     }
 
     async fn eval_stmt_inner(&mut self, stmt: &Stmt) -> InterpretResult {
         match stmt {
-            Stmt::VariableDecl {
-                name,
-                mutable,
-                init,
-                ..
-            } => {
+            Stmt::VariableDecl { name, mutable, init, .. } => {
                 let value = if let Some(init_expr) = init {
                     self.eval_expr_inner(init_expr).await?
                 } else {
@@ -182,13 +175,7 @@ impl Interpreter {
                 }
                 Ok(value)
             }
-            Stmt::FunctionDecl {
-                name,
-                async_,
-                params,
-                body,
-                ..
-            } => {
+            Stmt::FunctionDecl { name, async_, params, body, .. } => {
                 let func = DriftFunction {
                     name: Some(name.clone()),
                     async_: *async_,
@@ -205,11 +192,13 @@ impl Interpreter {
             Stmt::ExportDecl { decl, .. } => {
                 let result = self.eval_stmt(decl).await?;
                 if let Stmt::VariableDecl { name, .. } = decl.as_ref()
-                    && let Some(value) = self.env.get(name) {
-                        self.env.mark_exported(name.clone(), value);
+                    && let Some(value) = self.env.get(name)
+                {
+                    self.env.mark_exported(name.clone(), value);
                 } else if let Stmt::FunctionDecl { name, .. } = decl.as_ref()
-                    && let Some(value) = self.env.get(name) {
-                        self.env.mark_exported(name.clone(), value);
+                    && let Some(value) = self.env.get(name)
+                {
+                    self.env.mark_exported(name.clone(), value);
                 } else if let Stmt::Expr { .. } = decl.as_ref() {
                     self.env.define_const("default".to_string(), result.clone());
                     self.env.mark_exported("default".to_string(), result.clone());
@@ -218,45 +207,44 @@ impl Interpreter {
             }
             Stmt::ImportDecl { .. } => Ok(DriftValue::Undefined),
             Stmt::ReExportDecl { .. } => Ok(DriftValue::Undefined),
-            Stmt::If {
-                cond,
-                then_branch,
-                else_branch,
-                ..
-            } => {
+            Stmt::If { cond, then_branch, else_branch, .. } => {
                 let cond_value = self.eval_expr_inner(cond).await?;
                 if cond_value.is_truthy() {
                     let then_env = self.env.child_scope();
-                    let mut then_interp = Interpreter::with_env(then_env).with_trace(self.trace).with_trace_json(self.trace_json).with_source(self.source.clone());
+                    let mut then_interp = Interpreter::with_env(then_env)
+                        .with_trace(self.trace)
+                        .with_trace_json(self.trace_json)
+                        .with_source(self.source.clone());
                     then_interp.evaluate(then_branch).await
                 } else if let Some(else_branch) = else_branch {
                     let else_env = self.env.child_scope();
-                    let mut else_interp = Interpreter::with_env(else_env).with_trace(self.trace).with_trace_json(self.trace_json).with_source(self.source.clone());
+                    let mut else_interp = Interpreter::with_env(else_env)
+                        .with_trace(self.trace)
+                        .with_trace_json(self.trace_json)
+                        .with_source(self.source.clone());
                     else_interp.evaluate(else_branch).await
                 } else {
                     Ok(DriftValue::Undefined)
                 }
             }
-            Stmt::ForOf {
-                var,
-                iterable,
-                body,
-                ..
-            } => {
+            Stmt::ForOf { var, iterable, body, .. } => {
                 let iterable_value = self.eval_expr_inner(iterable).await?;
                 let items = match iterable_value {
                     DriftValue::Array(arr) => arr,
                     _ => {
                         return Err(RuntimeError::Type(
                             "cannot iterate over non-array value".to_string(),
-                        ))
+                        ));
                     }
                 };
 
                 let mut result = DriftValue::Undefined;
                 for item in items {
                     let loop_env = self.env.child_scope();
-                    let mut loop_interp = Interpreter::with_env(loop_env).with_trace(self.trace).with_trace_json(self.trace_json).with_source(self.source.clone());
+                    let mut loop_interp = Interpreter::with_env(loop_env)
+                        .with_trace(self.trace)
+                        .with_trace_json(self.trace_json)
+                        .with_source(self.source.clone());
 
                     if let Stmt::VariableDecl { name, mutable, .. } = var.as_ref() {
                         if *mutable {
@@ -278,7 +266,10 @@ impl Interpreter {
                         break;
                     }
                     let loop_env = self.env.child_scope();
-                    let mut loop_interp = Interpreter::with_env(loop_env).with_trace(self.trace).with_trace_json(self.trace_json).with_source(self.source.clone());
+                    let mut loop_interp = Interpreter::with_env(loop_env)
+                        .with_trace(self.trace)
+                        .with_trace_json(self.trace_json)
+                        .with_source(self.source.clone());
                     result = loop_interp.evaluate(body).await?;
                 }
                 Ok(result)
@@ -295,22 +286,22 @@ impl Interpreter {
                 let value = self.eval_expr_inner(value).await?;
                 Err(RuntimeError::User(value))
             }
-            Stmt::Try {
-                body,
-                catch_var,
-                catch_body,
-                finally,
-                ..
-            } => {
+            Stmt::Try { body, catch_var, catch_body, finally, .. } => {
                 let try_env = self.env.child_scope();
-                let mut try_interp = Interpreter::with_env(try_env).with_trace(self.trace).with_trace_json(self.trace_json).with_source(self.source.clone());
+                let mut try_interp = Interpreter::with_env(try_env)
+                    .with_trace(self.trace)
+                    .with_trace_json(self.trace_json)
+                    .with_source(self.source.clone());
                 let result = try_interp.evaluate(body).await;
 
                 match result {
                     Ok(v) => {
                         if let Some(finally_stmts) = finally {
                             let finally_env = self.env.child_scope();
-                            let mut finally_interp = Interpreter::with_env(finally_env).with_trace(self.trace).with_trace_json(self.trace_json).with_source(self.source.clone());
+                            let mut finally_interp = Interpreter::with_env(finally_env)
+                                .with_trace(self.trace)
+                                .with_trace_json(self.trace_json)
+                                .with_source(self.source.clone());
                             finally_interp.evaluate(finally_stmts).await?;
                         }
                         Ok(v)
@@ -318,7 +309,10 @@ impl Interpreter {
                     Err(RuntimeError::Return(v)) => {
                         if let Some(finally_stmts) = finally {
                             let finally_env = self.env.child_scope();
-                            let mut finally_interp = Interpreter::with_env(finally_env).with_trace(self.trace).with_trace_json(self.trace_json).with_source(self.source.clone());
+                            let mut finally_interp = Interpreter::with_env(finally_env)
+                                .with_trace(self.trace)
+                                .with_trace_json(self.trace_json)
+                                .with_source(self.source.clone());
                             finally_interp.evaluate(finally_stmts).await?;
                         }
                         Err(RuntimeError::Return(v))
@@ -333,18 +327,28 @@ impl Interpreter {
                                 };
                                 catch_env.define_var(var_name.clone(), error_value);
                             }
-                            let mut catch_interp = Interpreter::with_env(catch_env).with_trace(self.trace).with_trace_json(self.trace_json).with_source(self.source.clone());
-                            let catch_result = catch_interp.evaluate(catch_body.as_ref().unwrap()).await?;
+                            let mut catch_interp = Interpreter::with_env(catch_env)
+                                .with_trace(self.trace)
+                                .with_trace_json(self.trace_json)
+                                .with_source(self.source.clone());
+                            let catch_result =
+                                catch_interp.evaluate(catch_body.as_ref().unwrap()).await?;
                             if let Some(finally_stmts) = finally {
                                 let finally_env = self.env.child_scope();
-                                let mut finally_interp = Interpreter::with_env(finally_env).with_trace(self.trace).with_trace_json(self.trace_json).with_source(self.source.clone());
+                                let mut finally_interp = Interpreter::with_env(finally_env)
+                                    .with_trace(self.trace)
+                                    .with_trace_json(self.trace_json)
+                                    .with_source(self.source.clone());
                                 finally_interp.evaluate(finally_stmts).await?;
                             }
                             Ok(catch_result)
                         } else {
                             if let Some(finally_stmts) = finally {
                                 let finally_env = self.env.child_scope();
-                                let mut finally_interp = Interpreter::with_env(finally_env).with_trace(self.trace).with_trace_json(self.trace_json).with_source(self.source.clone());
+                                let mut finally_interp = Interpreter::with_env(finally_env)
+                                    .with_trace(self.trace)
+                                    .with_trace_json(self.trace_json)
+                                    .with_source(self.source.clone());
                                 finally_interp.evaluate(finally_stmts).await?;
                             }
                             Err(e)
@@ -354,7 +358,10 @@ impl Interpreter {
             }
             Stmt::Block { body, .. } => {
                 let block_env = self.env.child_scope();
-                let mut block_interp = Interpreter::with_env(block_env).with_trace(self.trace).with_trace_json(self.trace_json).with_source(self.source.clone());
+                let mut block_interp = Interpreter::with_env(block_env)
+                    .with_trace(self.trace)
+                    .with_trace_json(self.trace_json)
+                    .with_source(self.source.clone());
                 block_interp.evaluate(body).await
             }
             Stmt::Expr { expr, .. } => self.eval_expr_inner(expr).await,
@@ -368,7 +375,10 @@ impl Interpreter {
         let trace_json = self.trace_json;
         let source = self.source.clone();
         Box::pin(async move {
-            let mut interp = Interpreter::with_env(env).with_trace(trace).with_trace_json(trace_json).with_source(source);
+            let mut interp = Interpreter::with_env(env)
+                .with_trace(trace)
+                .with_trace_json(trace_json)
+                .with_source(source);
             interp.eval_expr_inner(&expr).await
         })
     }
@@ -380,10 +390,9 @@ impl Interpreter {
             Expr::Bool(b) => Ok(DriftValue::Bool(*b)),
             Expr::Null => Ok(DriftValue::Null),
             Expr::Undefined => Ok(DriftValue::Undefined),
-            Expr::Regex { pattern, flags } => Ok(DriftValue::Regex {
-                pattern: pattern.clone(),
-                flags: flags.clone(),
-            }),
+            Expr::Regex { pattern, flags } => {
+                Ok(DriftValue::Regex { pattern: pattern.clone(), flags: flags.clone() })
+            }
             Expr::Ident(name) => self
                 .env
                 .get(name)
@@ -420,16 +429,11 @@ impl Interpreter {
                 }
                 Ok(DriftValue::Object(map))
             }
-            Expr::Lambda {
-                async_,
-                params,
-                body,
-            } => {
+            Expr::Lambda { async_, params, body } => {
                 let body_stmts = match body {
-                    LambdaBody::Expr(e) => vec![Stmt::Expr {
-                        expr: *e.clone(),
-                        span: Span::default(),
-                    }],
+                    LambdaBody::Expr(e) => {
+                        vec![Stmt::Expr { expr: *e.clone(), span: Span::default() }]
+                    }
                     LambdaBody::Block(stmts) => stmts.clone(),
                 };
                 let func = DriftFunction {
@@ -456,7 +460,9 @@ impl Interpreter {
                 if property == "length" {
                     match &obj_value {
                         DriftValue::Array(arr) => return Ok(DriftValue::Number(arr.len() as f64)),
-                        DriftValue::String(s) => return Ok(DriftValue::Number(s.chars().count() as f64)),
+                        DriftValue::String(s) => {
+                            return Ok(DriftValue::Number(s.chars().count() as f64));
+                        }
                         DriftValue::Object(map) => {
                             if let Some(val) = map.get("length") {
                                 return Ok(val.clone());
@@ -467,10 +473,9 @@ impl Interpreter {
                     }
                 }
                 match obj_value {
-                    DriftValue::Object(map) => Ok(map
-                        .get(property)
-                        .cloned()
-                        .unwrap_or(DriftValue::Undefined)),
+                    DriftValue::Object(map) => {
+                        Ok(map.get(property).cloned().unwrap_or(DriftValue::Undefined))
+                    }
                     _ => Err(RuntimeError::Type(
                         "cannot access property on non-object value".to_string(),
                     )),
@@ -488,13 +493,10 @@ impl Interpreter {
                             Ok(DriftValue::Undefined)
                         }
                     }
-                    (DriftValue::Object(map), DriftValue::String(key)) => Ok(map
-                        .get(key.as_ref())
-                        .cloned()
-                        .unwrap_or(DriftValue::Undefined)),
-                    _ => Err(RuntimeError::Type(
-                        "cannot index non-array value".to_string(),
-                    )),
+                    (DriftValue::Object(map), DriftValue::String(key)) => {
+                        Ok(map.get(key.as_ref()).cloned().unwrap_or(DriftValue::Undefined))
+                    }
+                    _ => Err(RuntimeError::Type("cannot index non-array value".to_string())),
                 }
             }
             Expr::Unary { op, operand } => {
@@ -503,9 +505,7 @@ impl Interpreter {
                     UnaryOp::Not => Ok(DriftValue::Bool(!value.is_truthy())),
                     UnaryOp::Negate => match value {
                         DriftValue::Number(n) => Ok(DriftValue::Number(-n)),
-                        _ => Err(RuntimeError::Type(
-                            "cannot negate non-number value".to_string(),
-                        )),
+                        _ => Err(RuntimeError::Type("cannot negate non-number value".to_string())),
                     },
                     UnaryOp::Plus => match value {
                         DriftValue::Number(n) => Ok(DriftValue::Number(n)),
@@ -513,7 +513,9 @@ impl Interpreter {
                             "cannot apply unary plus to non-number value".to_string(),
                         )),
                     },
-                    UnaryOp::Typeof => Ok(DriftValue::String(Arc::new(value.type_name().to_string()))),
+                    UnaryOp::Typeof => {
+                        Ok(DriftValue::String(Arc::new(value.type_name().to_string())))
+                    }
                 }
             }
             Expr::Binary { op, left, right } => {
@@ -537,7 +539,9 @@ impl Interpreter {
                 match op {
                     BinaryOp::Eq => Ok(DriftValue::Bool(left_value == right_value)),
                     BinaryOp::NotEq => Ok(DriftValue::Bool(left_value != right_value)),
-                    BinaryOp::StrictEq => Ok(DriftValue::Bool(Self::strict_eq(&left_value, &right_value))),
+                    BinaryOp::StrictEq => {
+                        Ok(DriftValue::Bool(Self::strict_eq(&left_value, &right_value)))
+                    }
                     BinaryOp::StrictNotEq => {
                         Ok(DriftValue::Bool(!Self::strict_eq(&left_value, &right_value)))
                     }
@@ -578,9 +582,7 @@ impl Interpreter {
                 let var_name = match target_var(target.as_ref()) {
                     Some(name) => name.to_string(),
                     None => {
-                        return Err(RuntimeError::Syntax(
-                            "invalid assignment target".to_string(),
-                        ))
+                        return Err(RuntimeError::Syntax("invalid assignment target".to_string()));
                     }
                 };
 
@@ -588,35 +590,31 @@ impl Interpreter {
                     Expr::Ident(_) => match op {
                         AssignOp::Eq => value_result,
                         _ => {
-                            let current = self
-                                .env
-                                .get(&var_name)
-                                .ok_or_else(|| {
-                                    RuntimeError::Reference(format!(
-                                        "{} is not defined",
-                                        var_name
-                                    ))
-                                })?;
+                            let current = self.env.get(&var_name).ok_or_else(|| {
+                                RuntimeError::Reference(format!("{} is not defined", var_name))
+                            })?;
                             match op {
                                 AssignOp::AddEq => self.add_values(current, value_result)?,
-                                AssignOp::SubEq => self.binary_num_op(current, value_result, |a, b| a - b)?,
-                                AssignOp::MulEq => self.binary_num_op(current, value_result, |a, b| a * b)?,
-                                AssignOp::DivEq => self.binary_num_op(current, value_result, |a, b| a / b)?,
-                                AssignOp::PowEq => self.binary_num_op(current, value_result, |a, b| a.powf(b))?,
+                                AssignOp::SubEq => {
+                                    self.binary_num_op(current, value_result, |a, b| a - b)?
+                                }
+                                AssignOp::MulEq => {
+                                    self.binary_num_op(current, value_result, |a, b| a * b)?
+                                }
+                                AssignOp::DivEq => {
+                                    self.binary_num_op(current, value_result, |a, b| a / b)?
+                                }
+                                AssignOp::PowEq => {
+                                    self.binary_num_op(current, value_result, |a, b| a.powf(b))?
+                                }
                                 AssignOp::Eq => unreachable!(),
                             }
                         }
                     },
                     Expr::Member { object: _, property } => {
-                        let current = self
-                            .env
-                            .get(&var_name)
-                            .ok_or_else(|| {
-                                RuntimeError::Reference(format!(
-                                    "{} is not defined",
-                                    var_name
-                                ))
-                            })?;
+                        let current = self.env.get(&var_name).ok_or_else(|| {
+                            RuntimeError::Reference(format!("{} is not defined", var_name))
+                        })?;
                         match current {
                             DriftValue::Object(mut map) => {
                                 let new_val = match op {
@@ -627,11 +625,29 @@ impl Interpreter {
                                             .cloned()
                                             .unwrap_or(DriftValue::Undefined);
                                         match op {
-                                            AssignOp::AddEq => self.add_values(current_prop, value_result)?,
-                                            AssignOp::SubEq => self.binary_num_op(current_prop, value_result, |a, b| a - b)?,
-                                            AssignOp::MulEq => self.binary_num_op(current_prop, value_result, |a, b| a * b)?,
-                                            AssignOp::DivEq => self.binary_num_op(current_prop, value_result, |a, b| a / b)?,
-                                            AssignOp::PowEq => self.binary_num_op(current_prop, value_result, |a, b| a.powf(b))?,
+                                            AssignOp::AddEq => {
+                                                self.add_values(current_prop, value_result)?
+                                            }
+                                            AssignOp::SubEq => self.binary_num_op(
+                                                current_prop,
+                                                value_result,
+                                                |a, b| a - b,
+                                            )?,
+                                            AssignOp::MulEq => self.binary_num_op(
+                                                current_prop,
+                                                value_result,
+                                                |a, b| a * b,
+                                            )?,
+                                            AssignOp::DivEq => self.binary_num_op(
+                                                current_prop,
+                                                value_result,
+                                                |a, b| a / b,
+                                            )?,
+                                            AssignOp::PowEq => self.binary_num_op(
+                                                current_prop,
+                                                value_result,
+                                                |a, b| a.powf(b),
+                                            )?,
                                             AssignOp::Eq => unreachable!(),
                                         }
                                     }
@@ -642,7 +658,7 @@ impl Interpreter {
                             _ => {
                                 return Err(RuntimeError::Type(
                                     "cannot assign property on non-object value".to_string(),
-                                ))
+                                ));
                             }
                         }
                     }
@@ -653,18 +669,12 @@ impl Interpreter {
                                 return Err(RuntimeError::Type(format!(
                                     "cannot index with non-string value: {}",
                                     other.type_name()
-                                )))
+                                )));
                             }
                         };
-                        let current = self
-                            .env
-                            .get(&var_name)
-                            .ok_or_else(|| {
-                                RuntimeError::Reference(format!(
-                                    "{} is not defined",
-                                    var_name
-                                ))
-                            })?;
+                        let current = self.env.get(&var_name).ok_or_else(|| {
+                            RuntimeError::Reference(format!("{} is not defined", var_name))
+                        })?;
                         match current {
                             DriftValue::Object(mut map) => {
                                 let new_val = match op {
@@ -675,11 +685,29 @@ impl Interpreter {
                                             .cloned()
                                             .unwrap_or(DriftValue::Undefined);
                                         match op {
-                                            AssignOp::AddEq => self.add_values(current_prop, value_result)?,
-                                            AssignOp::SubEq => self.binary_num_op(current_prop, value_result, |a, b| a - b)?,
-                                            AssignOp::MulEq => self.binary_num_op(current_prop, value_result, |a, b| a * b)?,
-                                            AssignOp::DivEq => self.binary_num_op(current_prop, value_result, |a, b| a / b)?,
-                                            AssignOp::PowEq => self.binary_num_op(current_prop, value_result, |a, b| a.powf(b))?,
+                                            AssignOp::AddEq => {
+                                                self.add_values(current_prop, value_result)?
+                                            }
+                                            AssignOp::SubEq => self.binary_num_op(
+                                                current_prop,
+                                                value_result,
+                                                |a, b| a - b,
+                                            )?,
+                                            AssignOp::MulEq => self.binary_num_op(
+                                                current_prop,
+                                                value_result,
+                                                |a, b| a * b,
+                                            )?,
+                                            AssignOp::DivEq => self.binary_num_op(
+                                                current_prop,
+                                                value_result,
+                                                |a, b| a / b,
+                                            )?,
+                                            AssignOp::PowEq => self.binary_num_op(
+                                                current_prop,
+                                                value_result,
+                                                |a, b| a.powf(b),
+                                            )?,
                                             AssignOp::Eq => unreachable!(),
                                         }
                                     }
@@ -693,7 +721,7 @@ impl Interpreter {
                                     Err(_) => {
                                         return Err(RuntimeError::Type(
                                             "array index must be a numeric string".to_string(),
-                                        ))
+                                        ));
                                     }
                                 };
                                 if idx >= arr.len() {
@@ -702,13 +730,32 @@ impl Interpreter {
                                 let new_val = match op {
                                     AssignOp::Eq => value_result,
                                     _ => {
-                                        let current_val = arr.get(idx).cloned().unwrap_or(DriftValue::Undefined);
+                                        let current_val =
+                                            arr.get(idx).cloned().unwrap_or(DriftValue::Undefined);
                                         match op {
-                                            AssignOp::AddEq => self.add_values(current_val, value_result)?,
-                                            AssignOp::SubEq => self.binary_num_op(current_val, value_result, |a, b| a - b)?,
-                                            AssignOp::MulEq => self.binary_num_op(current_val, value_result, |a, b| a * b)?,
-                                            AssignOp::DivEq => self.binary_num_op(current_val, value_result, |a, b| a / b)?,
-                                            AssignOp::PowEq => self.binary_num_op(current_val, value_result, |a, b| a.powf(b))?,
+                                            AssignOp::AddEq => {
+                                                self.add_values(current_val, value_result)?
+                                            }
+                                            AssignOp::SubEq => self.binary_num_op(
+                                                current_val,
+                                                value_result,
+                                                |a, b| a - b,
+                                            )?,
+                                            AssignOp::MulEq => self.binary_num_op(
+                                                current_val,
+                                                value_result,
+                                                |a, b| a * b,
+                                            )?,
+                                            AssignOp::DivEq => self.binary_num_op(
+                                                current_val,
+                                                value_result,
+                                                |a, b| a / b,
+                                            )?,
+                                            AssignOp::PowEq => self.binary_num_op(
+                                                current_val,
+                                                value_result,
+                                                |a, b| a.powf(b),
+                                            )?,
                                             AssignOp::Eq => unreachable!(),
                                         }
                                     }
@@ -719,22 +766,15 @@ impl Interpreter {
                             _ => {
                                 return Err(RuntimeError::Type(
                                     "cannot index non-object non-array value".to_string(),
-                                ))
+                                ));
                             }
                         }
                     }
-                    _ => {
-                        return Err(RuntimeError::Syntax(
-                            "invalid assignment target".to_string(),
-                        ))
-                    }
+                    _ => return Err(RuntimeError::Syntax("invalid assignment target".to_string())),
                 };
 
                 if !self.env.set(&var_name, final_value.clone()) {
-                    return Err(RuntimeError::Reference(format!(
-                        "cannot assign to {}",
-                        var_name
-                    )));
+                    return Err(RuntimeError::Reference(format!("cannot assign to {}", var_name)));
                 }
                 Ok(final_value)
             }
@@ -813,12 +853,12 @@ impl Interpreter {
     where
         F: Fn(f64, f64) -> bool,
     {
-        let a_num = a.to_number().ok_or_else(|| {
-            RuntimeError::Type("cannot compare non-number values".to_string())
-        })?;
-        let b_num = b.to_number().ok_or_else(|| {
-            RuntimeError::Type("cannot compare non-number values".to_string())
-        })?;
+        let a_num = a
+            .to_number()
+            .ok_or_else(|| RuntimeError::Type("cannot compare non-number values".to_string()))?;
+        let b_num = b
+            .to_number()
+            .ok_or_else(|| RuntimeError::Type("cannot compare non-number values".to_string()))?;
         Ok(DriftValue::Bool(f(a_num, b_num)))
     }
 
@@ -830,9 +870,7 @@ impl Interpreter {
             }
             (DriftValue::String(x), y) => Ok(DriftValue::String(Arc::new(format!("{}{}", x, y)))),
             (x, DriftValue::String(y)) => Ok(DriftValue::String(Arc::new(format!("{}{}", x, y)))),
-            _ => Err(RuntimeError::Type(
-                "cannot add non-number/string values".to_string(),
-            )),
+            _ => Err(RuntimeError::Type("cannot add non-number/string values".to_string())),
         }
     }
 
@@ -865,8 +903,10 @@ impl Interpreter {
                         let value = if i < args.len() {
                             args[i].clone()
                         } else if let Some(default_expr) = &param.default {
-                            let mut default_interp =
-                                Interpreter::with_env(f.closure.clone()).with_trace(trace).with_trace_json(trace_json).with_source(source.clone());
+                            let mut default_interp = Interpreter::with_env(f.closure.clone())
+                                .with_trace(trace)
+                                .with_trace_json(trace_json)
+                                .with_source(source.clone());
                             default_interp.eval_expr_inner(default_expr).await?
                         } else {
                             DriftValue::Undefined
@@ -885,15 +925,17 @@ impl Interpreter {
                             for (name, value) in evaluated_args {
                                 interp_env.define_let(name, value);
                             }
-                            let mut interp = Interpreter::with_env(interp_env).with_trace(trace).with_trace_json(trace_json).with_source(source.clone());
+                            let mut interp = Interpreter::with_env(interp_env)
+                                .with_trace(trace)
+                                .with_trace_json(trace_json)
+                                .with_source(source.clone());
                             let result = interp.evaluate(&body).await;
                             match result {
                                 Ok(v) => promise_clone.resolve(v),
                                 Err(RuntimeError::Return(v)) => promise_clone.resolve(v),
                                 Err(RuntimeError::User(v)) => promise_clone.reject(v),
-                                Err(e) => {
-                                    promise_clone.reject(DriftValue::String(Arc::new(e.to_string())))
-                                }
+                                Err(e) => promise_clone
+                                    .reject(DriftValue::String(Arc::new(e.to_string()))),
                             }
                         });
 
@@ -903,7 +945,10 @@ impl Interpreter {
                         for (name, value) in evaluated_args {
                             func_env.define_let(name, value);
                         }
-                        let mut func_interp = Interpreter::with_env(func_env).with_trace(trace).with_trace_json(trace_json).with_source(source.clone());
+                        let mut func_interp = Interpreter::with_env(func_env)
+                            .with_trace(trace)
+                            .with_trace_json(trace_json)
+                            .with_source(source.clone());
                         match func_interp.evaluate(&f.body).await {
                             Ok(v) => Ok(v),
                             Err(RuntimeError::Return(v)) => Ok(v),
@@ -915,16 +960,13 @@ impl Interpreter {
                     let future = f(args);
                     Ok(future.await)
                 }
-                _ => Err(RuntimeError::Type(
-                    "cannot call non-function value".to_string(),
-                )),
+                _ => Err(RuntimeError::Type("cannot call non-function value".to_string())),
             }
         })
     }
 
     pub fn register_native_fn(&self, name: String, func: NativeFn) {
-        self.env
-            .define_const(name, DriftValue::NativeFunction(func));
+        self.env.define_const(name, DriftValue::NativeFunction(func));
     }
 
     pub fn get_exported(&self, name: &str) -> Option<DriftValue> {
@@ -1004,17 +1046,20 @@ fn expr_short(expr: &Expr) -> String {
         }
         Expr::Object(_) => "{ ... }".to_string(),
         Expr::Array(items) => {
-            format!("[{}]", match items.len() {
-                0 => String::new(),
-                1 => match &items[0] {
-                    ArrayElement::Expr(e) => expr_short(e),
-                    ArrayElement::Spread(e) => format!("...{}", expr_short(e)),
-                },
-                _ => match &items[0] {
-                    ArrayElement::Expr(e) => format!("{}, ...", expr_short(e)),
-                    ArrayElement::Spread(e) => format!("...{}, ...", expr_short(e)),
-                },
-            })
+            format!(
+                "[{}]",
+                match items.len() {
+                    0 => String::new(),
+                    1 => match &items[0] {
+                        ArrayElement::Expr(e) => expr_short(e),
+                        ArrayElement::Spread(e) => format!("...{}", expr_short(e)),
+                    },
+                    _ => match &items[0] {
+                        ArrayElement::Expr(e) => format!("{}, ...", expr_short(e)),
+                        ArrayElement::Spread(e) => format!("...{}, ...", expr_short(e)),
+                    },
+                }
+            )
         }
         Expr::Binary { op, left, right } => {
             format!("{} {:?} {}", expr_short(left), op, expr_short(right))
@@ -1072,8 +1117,12 @@ fn value_json(v: &DriftValue) -> String {
             }
         }
         DriftValue::String(s) => {
-            let escaped = s.replace('\\', "\\\\").replace('"', "\\\"")
-                .replace('\n', "\\n").replace('\r', "\\r").replace('\t', "\\t");
+            let escaped = s
+                .replace('\\', "\\\\")
+                .replace('"', "\\\"")
+                .replace('\n', "\\n")
+                .replace('\r', "\\r")
+                .replace('\t', "\\t");
             format!("\"{}\"", escaped)
         }
         DriftValue::Array(arr) => {
@@ -1081,9 +1130,8 @@ fn value_json(v: &DriftValue) -> String {
             format!("[{}]", items.join(", "))
         }
         DriftValue::Object(obj) => {
-            let mut items: Vec<String> = obj.iter()
-                .map(|(k, v)| format!("\"{}\":{}", k, value_json(v)))
-                .collect();
+            let mut items: Vec<String> =
+                obj.iter().map(|(k, v)| format!("\"{}\":{}", k, value_json(v))).collect();
             items.sort(); // stable key order
             format!("{{{}}}", items.join(", "))
         }
@@ -1097,11 +1145,7 @@ fn value_json(v: &DriftValue) -> String {
 }
 
 fn truncate(s: &str, max: usize) -> String {
-    if s.len() <= max {
-        s.to_string()
-    } else {
-        format!("{}...", &s[..max])
-    }
+    if s.len() <= max { s.to_string() } else { format!("{}...", &s[..max]) }
 }
 
 #[cfg(test)]
@@ -1189,9 +1233,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_function_call() {
-        let result = run_script("function add(a, b) { return a + b; } add(2, 3)")
-            .await
-            .unwrap();
+        let result = run_script("function add(a, b) { return a + b; } add(2, 3)").await.unwrap();
         assert!(matches!(result, DriftValue::Number(5.0)));
     }
 
@@ -1222,17 +1264,13 @@ mod tests {
 
     #[tokio::test]
     async fn test_object_literal() {
-        let result = run_script("({ a: 1, b: 2 }).a")
-            .await
-            .unwrap();
+        let result = run_script("({ a: 1, b: 2 }).a").await.unwrap();
         assert!(matches!(result, DriftValue::Number(1.0)));
     }
 
     #[tokio::test]
     async fn test_template_literal() {
-        let result = run_script("const name = 'world'; `Hello ${name}!`")
-            .await
-            .unwrap();
+        let result = run_script("const name = 'world'; `Hello ${name}!`").await.unwrap();
         if let DriftValue::String(s) = result {
             assert_eq!(*s, "Hello world!");
         } else {
@@ -1252,11 +1290,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_try_catch() {
-        let result = run_script(
-            "try { throw 'error'; } catch (e) { e }",
-        )
-        .await
-        .unwrap();
+        let result = run_script("try { throw 'error'; } catch (e) { e }").await.unwrap();
         if let DriftValue::String(s) = result {
             assert_eq!(*s, "error");
         } else {
@@ -1282,9 +1316,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_block_scope() {
-        let result = run_script("const x = 1; { const x = 2; }; x")
-            .await
-            .unwrap();
+        let result = run_script("const x = 1; { const x = 2; }; x").await.unwrap();
         assert!(matches!(result, DriftValue::Number(1.0)));
     }
 

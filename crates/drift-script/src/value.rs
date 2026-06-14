@@ -10,9 +10,8 @@ use crate::environment::Environment;
 use crate::hir::{Param, Stmt};
 use crate::promise::PromiseHandle;
 
-pub type NativeFn = Arc<
-    dyn Fn(Vec<DriftValue>) -> Pin<Box<dyn Future<Output = DriftValue> + Send>> + Send + Sync,
->;
+pub type NativeFn =
+    Arc<dyn Fn(Vec<DriftValue>) -> Pin<Box<dyn Future<Output = DriftValue> + Send>> + Send + Sync>;
 
 #[derive(Clone)]
 pub enum DriftValue {
@@ -124,11 +123,9 @@ impl fmt::Debug for DriftValue {
             DriftValue::String(s) => write!(f, "{:?}", s),
             DriftValue::Array(arr) => write!(f, "{:?}", arr),
             DriftValue::Object(obj) => write!(f, "{:?}", obj),
-            DriftValue::Function(func) => write!(
-                f,
-                "Function({})",
-                func.name.as_deref().unwrap_or("anonymous")
-            ),
+            DriftValue::Function(func) => {
+                write!(f, "Function({})", func.name.as_deref().unwrap_or("anonymous"))
+            }
             DriftValue::NativeFunction(_) => write!(f, "NativeFunction"),
             DriftValue::Promise(_) => write!(f, "Promise"),
             DriftValue::Regex { pattern, flags } => write!(f, "/{}/{}", pattern, flags),

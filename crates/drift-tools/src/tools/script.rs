@@ -43,14 +43,11 @@ impl Tool for ScriptExecTool {
             .ok_or_else(|| ToolError::InvalidInput("missing 'source' field".into()))?;
 
         if source.trim().is_empty() {
-            return Err(Box::new(ToolError::InvalidInput(
-                "source must not be empty".into(),
-            )));
+            return Err(Box::new(ToolError::InvalidInput("source must not be empty".into())));
         }
 
-        let rt = tokio::runtime::Runtime::new().map_err(|e| {
-            ToolError::ExecutionError(format!("failed to create runtime: {}", e))
-        })?;
+        let rt = tokio::runtime::Runtime::new()
+            .map_err(|e| ToolError::ExecutionError(format!("failed to create runtime: {}", e)))?;
 
         rt.block_on(async {
             let stmts = drift_script::ScriptParser::new()
@@ -62,13 +59,12 @@ impl Tool for ScriptExecTool {
                 .with_source(Some(std::sync::Arc::new(source.to_string())));
             drift_script_stdlib::BindingRegistry::new().register_to(&interpreter);
 
-            interpreter.evaluate(&stmts).await.map_err(|e| {
-                ToolError::ExecutionError(format!("script execution error: {}", e))
-            })?;
+            interpreter
+                .evaluate(&stmts)
+                .await
+                .map_err(|e| ToolError::ExecutionError(format!("script execution error: {}", e)))?;
 
-            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
-                serde_json::json!({"executed": true}),
-            )
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(serde_json::json!({"executed": true}))
         })
     }
 }

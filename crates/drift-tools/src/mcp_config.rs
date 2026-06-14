@@ -162,10 +162,8 @@ impl McpServersConfig {
         let mut result: Vec<McpServerWithSource> = merged
             .into_values()
             .map(|config| {
-                let source = source_map
-                    .get(&config.name)
-                    .copied()
-                    .unwrap_or(McpConfigSource::Project);
+                let source =
+                    source_map.get(&config.name).copied().unwrap_or(McpConfigSource::Project);
                 McpServerWithSource { config, source }
             })
             .collect();
@@ -238,7 +236,7 @@ mod tests {
                     description: None,
                     enabled: true,
                     env: HashMap::new(),
-            ..Default::default()
+                    ..Default::default()
                 },
                 McpServerConfig {
                     name: "server2".to_string(),
@@ -254,7 +252,7 @@ mod tests {
                     description: None,
                     enabled: true,
                     env: HashMap::new(),
-            ..Default::default()
+                    ..Default::default()
                 },
             ],
         };
@@ -277,17 +275,17 @@ mod tests {
                 name: "test-server".to_string(),
                 command: "echo".to_string(),
                 args: vec!["hello".to_string()],
-                    transport: super::McpTransport::Stdio,
-                    url: None,
-                    auth_header: None,
-                    oauth_token_url: None,
-                    oauth_client_id: None,
-                    oauth_client_secret: None,
-                    oauth_scopes: vec![],
-                    description: None,
-                    enabled: true,
-                    env: HashMap::new(),
-            ..Default::default()
+                transport: super::McpTransport::Stdio,
+                url: None,
+                auth_header: None,
+                oauth_token_url: None,
+                oauth_client_id: None,
+                oauth_client_secret: None,
+                oauth_scopes: vec![],
+                description: None,
+                enabled: true,
+                env: HashMap::new(),
+                ..Default::default()
             }],
         };
 
@@ -323,17 +321,17 @@ mod tests {
                 name: "my-server".to_string(),
                 command: "python3".to_string(),
                 args: vec!["-m".to_string(), "mcp".to_string()],
-                    transport: super::McpTransport::Stdio,
-                    url: None,
-                    auth_header: None,
-                    oauth_token_url: None,
-                    oauth_client_id: None,
-                    oauth_client_secret: None,
-                    oauth_scopes: vec![],
-                    description: None,
-                    enabled: true,
-                    env: HashMap::new(),
-            ..Default::default()
+                transport: super::McpTransport::Stdio,
+                url: None,
+                auth_header: None,
+                oauth_token_url: None,
+                oauth_client_id: None,
+                oauth_client_secret: None,
+                oauth_scopes: vec![],
+                description: None,
+                enabled: true,
+                env: HashMap::new(),
+                ..Default::default()
             }],
         };
         config.save_to(dir.path()).unwrap();
@@ -350,17 +348,17 @@ mod tests {
                 name: "s".to_string(),
                 command: "cmd".to_string(),
                 args: vec![],
-                    transport: super::McpTransport::Stdio,
-                    url: None,
-                    auth_header: None,
-                    oauth_token_url: None,
-                    oauth_client_id: None,
-                    oauth_client_secret: None,
-                    oauth_scopes: vec![],
-                    description: None,
-                    enabled: true,
-                    env: HashMap::new(),
-            ..Default::default()
+                transport: super::McpTransport::Stdio,
+                url: None,
+                auth_header: None,
+                oauth_token_url: None,
+                oauth_client_id: None,
+                oauth_client_secret: None,
+                oauth_scopes: vec![],
+                description: None,
+                enabled: true,
+                env: HashMap::new(),
+                ..Default::default()
             }],
         };
         let expected_path = dir.path().join(DEFAULT_CONFIG_DIR).join(DEFAULT_CONFIG_FILE);
@@ -377,17 +375,17 @@ mod tests {
                 name: "first".to_string(),
                 command: "cmd1".to_string(),
                 args: vec![],
-                    transport: super::McpTransport::Stdio,
-                    url: None,
-                    auth_header: None,
-                    oauth_token_url: None,
-                    oauth_client_id: None,
-                    oauth_client_secret: None,
-                    oauth_scopes: vec![],
-                    description: None,
-                    enabled: true,
-                    env: HashMap::new(),
-            ..Default::default()
+                transport: super::McpTransport::Stdio,
+                url: None,
+                auth_header: None,
+                oauth_token_url: None,
+                oauth_client_id: None,
+                oauth_client_secret: None,
+                oauth_scopes: vec![],
+                description: None,
+                enabled: true,
+                env: HashMap::new(),
+                ..Default::default()
             }],
         };
         config1.save_to(dir.path()).unwrap();
@@ -397,17 +395,17 @@ mod tests {
                 name: "second".to_string(),
                 command: "cmd2".to_string(),
                 args: vec!["arg1".to_string()],
-                    transport: super::McpTransport::Stdio,
-                    url: None,
-                    auth_header: None,
-                    oauth_token_url: None,
-                    oauth_client_id: None,
-                    oauth_client_secret: None,
-                    oauth_scopes: vec![],
-                    description: None,
-                    enabled: true,
-                    env: HashMap::new(),
-            ..Default::default()
+                transport: super::McpTransport::Stdio,
+                url: None,
+                auth_header: None,
+                oauth_token_url: None,
+                oauth_client_id: None,
+                oauth_client_secret: None,
+                oauth_scopes: vec![],
+                description: None,
+                enabled: true,
+                env: HashMap::new(),
+                ..Default::default()
             }],
         };
         config2.save_to(dir.path()).unwrap();
@@ -422,32 +420,32 @@ mod tests {
             name: "n".to_string(),
             command: "c".to_string(),
             args: vec!["a".to_string()],
-                    transport: super::McpTransport::Stdio,
-                    url: None,
-                    auth_header: None,
-                    oauth_token_url: None,
-                    oauth_client_id: None,
-                    oauth_client_secret: None,
-                    oauth_scopes: vec![],
-                    description: None,
-                    enabled: true,
-                    env: HashMap::new(),
+            transport: super::McpTransport::Stdio,
+            url: None,
+            auth_header: None,
+            oauth_token_url: None,
+            oauth_client_id: None,
+            oauth_client_secret: None,
+            oauth_scopes: vec![],
+            description: None,
+            enabled: true,
+            env: HashMap::new(),
             ..Default::default()
         };
         let b = McpServerConfig {
             name: "n".to_string(),
             command: "c".to_string(),
             args: vec!["a".to_string()],
-                    transport: super::McpTransport::Stdio,
-                    url: None,
-                    auth_header: None,
-                    oauth_token_url: None,
-                    oauth_client_id: None,
-                    oauth_client_secret: None,
-                    oauth_scopes: vec![],
-                    description: None,
-                    enabled: true,
-                    env: HashMap::new(),
+            transport: super::McpTransport::Stdio,
+            url: None,
+            auth_header: None,
+            oauth_token_url: None,
+            oauth_client_id: None,
+            oauth_client_secret: None,
+            oauth_scopes: vec![],
+            description: None,
+            enabled: true,
+            env: HashMap::new(),
             ..Default::default()
         };
         assert_eq!(a, b);
@@ -459,32 +457,32 @@ mod tests {
             name: "n".to_string(),
             command: "c".to_string(),
             args: vec!["a".to_string()],
-                    transport: super::McpTransport::Stdio,
-                    url: None,
-                    auth_header: None,
-                    oauth_token_url: None,
-                    oauth_client_id: None,
-                    oauth_client_secret: None,
-                    oauth_scopes: vec![],
-                    description: None,
-                    enabled: true,
-                    env: HashMap::new(),
+            transport: super::McpTransport::Stdio,
+            url: None,
+            auth_header: None,
+            oauth_token_url: None,
+            oauth_client_id: None,
+            oauth_client_secret: None,
+            oauth_scopes: vec![],
+            description: None,
+            enabled: true,
+            env: HashMap::new(),
             ..Default::default()
         };
         let b = McpServerConfig {
             name: "n2".to_string(),
             command: "c".to_string(),
             args: vec!["a".to_string()],
-                    transport: super::McpTransport::Stdio,
-                    url: None,
-                    auth_header: None,
-                    oauth_token_url: None,
-                    oauth_client_id: None,
-                    oauth_client_secret: None,
-                    oauth_scopes: vec![],
-                    description: None,
-                    enabled: true,
-                    env: HashMap::new(),
+            transport: super::McpTransport::Stdio,
+            url: None,
+            auth_header: None,
+            oauth_token_url: None,
+            oauth_client_id: None,
+            oauth_client_secret: None,
+            oauth_scopes: vec![],
+            description: None,
+            enabled: true,
+            env: HashMap::new(),
             ..Default::default()
         };
         assert_ne!(a, b);
@@ -496,24 +494,22 @@ mod tests {
             name: "n".to_string(),
             command: "c".to_string(),
             args: vec!["a".to_string()],
-                    transport: super::McpTransport::Stdio,
-                    url: None,
-                    auth_header: None,
-                    oauth_token_url: None,
-                    oauth_client_id: None,
-                    oauth_client_secret: None,
-                    oauth_scopes: vec![],
-                    description: None,
-                    enabled: true,
-                    env: HashMap::new(),
+            transport: super::McpTransport::Stdio,
+            url: None,
+            auth_header: None,
+            oauth_token_url: None,
+            oauth_client_id: None,
+            oauth_client_secret: None,
+            oauth_scopes: vec![],
+            description: None,
+            enabled: true,
+            env: HashMap::new(),
             ..Default::default()
         };
         let b = a.clone();
         assert_eq!(a, b);
 
-        let cfg = McpServersConfig {
-            servers: vec![a],
-        };
+        let cfg = McpServersConfig { servers: vec![a] };
         let cfg_clone = cfg.clone();
         assert_eq!(cfg, cfg_clone);
     }
@@ -523,11 +519,7 @@ mod tests {
         let dir = temp_dir();
         let drift_dir = dir.path().join(DEFAULT_CONFIG_DIR);
         fs::create_dir_all(&drift_dir).unwrap();
-        fs::write(
-            drift_dir.join(DEFAULT_CONFIG_FILE),
-            "servers: [invalid: yaml: {",
-        )
-        .unwrap();
+        fs::write(drift_dir.join(DEFAULT_CONFIG_FILE), "servers: [invalid: yaml: {").unwrap();
 
         let result = McpServersConfig::load_from(dir.path());
         assert!(result.is_err());
@@ -573,7 +565,7 @@ mod tests {
                     description: None,
                     enabled: true,
                     env: HashMap::new(),
-            ..Default::default()
+                    ..Default::default()
                 },
                 McpServerConfig {
                     name: "b".to_string(),
@@ -589,7 +581,7 @@ mod tests {
                     description: None,
                     enabled: true,
                     env: HashMap::new(),
-            ..Default::default()
+                    ..Default::default()
                 },
                 McpServerConfig {
                     name: "c".to_string(),
@@ -605,7 +597,7 @@ mod tests {
                     description: None,
                     enabled: true,
                     env: HashMap::new(),
-            ..Default::default()
+                    ..Default::default()
                 },
             ],
         };

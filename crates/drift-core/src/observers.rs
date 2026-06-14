@@ -9,8 +9,8 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::workflow::{Step, StepOutput};
 use crate::SessionId;
+use crate::workflow::{Step, StepOutput};
 
 /// Context information passed to observer callbacks.
 #[derive(Debug, Clone)]
@@ -175,8 +175,8 @@ impl StepObserver for LoggingObserver {
 mod tests {
     use super::*;
     use crate::workflow::StepType;
-    use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, Ordering};
 
     #[derive(Default)]
     struct CallCountObserver {
@@ -239,10 +239,7 @@ mod tests {
         let observer = EmptyObserver;
         let session_id = SessionId("test-session".into());
         let step = make_test_step();
-        let context = StepContext {
-            iteration_count: 0,
-            total_iterations: 0,
-        };
+        let context = StepContext { iteration_count: 0, total_iterations: 0 };
 
         observer.on_step_start(&session_id, &step, &context);
         observer.on_step_end(
@@ -252,13 +249,7 @@ mod tests {
             Duration::from_secs(1),
             &context,
         );
-        observer.on_step_error(
-            &session_id,
-            &step,
-            &"test error",
-            Duration::from_secs(1),
-            &context,
-        );
+        observer.on_step_error(&session_id, &step, &"test error", Duration::from_secs(1), &context);
     }
 
     #[test]
@@ -279,10 +270,7 @@ mod tests {
         let observer = Arc::new(CallCountObserver::default());
         let session_id = SessionId("test-session".into());
         let step = make_test_step();
-        let context = StepContext {
-            iteration_count: 1,
-            total_iterations: 5,
-        };
+        let context = StepContext { iteration_count: 1, total_iterations: 5 };
 
         observer.on_step_start(&session_id, &step, &context);
         assert_eq!(observer.start_calls.load(Ordering::SeqCst), 1);
@@ -314,10 +302,7 @@ mod tests {
 
     #[test]
     fn test_step_context_values() {
-        let context = StepContext {
-            iteration_count: 42,
-            total_iterations: 100,
-        };
+        let context = StepContext { iteration_count: 42, total_iterations: 100 };
         assert_eq!(context.iteration_count, 42);
         assert_eq!(context.total_iterations, 100);
     }
@@ -341,10 +326,8 @@ mod tests {
         let panicking_count = Arc::new(AtomicU32::new(0));
         let _normal_count = Arc::new(AtomicU32::new(0));
 
-        let panicking = Box::new(PanickingObserver {
-            should_panic: true,
-            call_count: panicking_count.clone(),
-        });
+        let panicking =
+            Box::new(PanickingObserver { should_panic: true, call_count: panicking_count.clone() });
 
         let normal = Box::new(CallCountObserver::default());
 
@@ -352,10 +335,7 @@ mod tests {
 
         let session_id = SessionId("test".into());
         let step = make_test_step();
-        let context = StepContext {
-            iteration_count: 0,
-            total_iterations: 0,
-        };
+        let context = StepContext { iteration_count: 0, total_iterations: 0 };
 
         for observer in &observers {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -372,22 +352,13 @@ mod tests {
         let observer = Arc::new(CallCountObserver::default());
         let session_id = SessionId("test".into());
         let step = make_test_step();
-        let context = StepContext {
-            iteration_count: 0,
-            total_iterations: 0,
-        };
+        let context = StepContext { iteration_count: 0, total_iterations: 0 };
 
         let start = std::time::Instant::now();
         std::thread::sleep(Duration::from_millis(10));
         let duration = start.elapsed();
 
-        observer.on_step_end(
-            &session_id,
-            &step,
-            &make_test_output(),
-            duration,
-            &context,
-        );
+        observer.on_step_end(&session_id, &step, &make_test_output(), duration, &context);
 
         assert!(duration > Duration::from_millis(0));
         assert_eq!(observer.end_calls.load(Ordering::SeqCst), 1);

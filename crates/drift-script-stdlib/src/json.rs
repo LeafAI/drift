@@ -11,19 +11,14 @@ use drift_script::{DriftValue, NativeFn};
 use crate::{error_object, require_string};
 
 pub fn all_bindings() -> Vec<(&'static str, NativeFn)> {
-    vec![
-        ("parse", native_json_parse()),
-        ("stringify", native_json_stringify()),
-    ]
+    vec![("parse", native_json_parse()), ("stringify", native_json_stringify())]
 }
 
 fn json_to_drift(value: serde_json::Value) -> DriftValue {
     match value {
         serde_json::Value::Null => DriftValue::Null,
         serde_json::Value::Bool(b) => DriftValue::Bool(b),
-        serde_json::Value::Number(n) => {
-            n.as_f64().map_or(DriftValue::Null, DriftValue::Number)
-        }
+        serde_json::Value::Number(n) => n.as_f64().map_or(DriftValue::Null, DriftValue::Number),
         serde_json::Value::String(s) => DriftValue::String(Arc::new(s)),
         serde_json::Value::Array(arr) => {
             DriftValue::Array(arr.into_iter().map(json_to_drift).collect())
@@ -71,15 +66,11 @@ fn drift_to_json(value: &DriftValue) -> Result<serde_json::Value, String> {
             }
             Ok(serde_json::Value::Object(map))
         }
-        DriftValue::Function(_) => {
-            Err("json.stringify: cannot serialize function".to_string())
-        }
+        DriftValue::Function(_) => Err("json.stringify: cannot serialize function".to_string()),
         DriftValue::NativeFunction(_) => {
             Err("json.stringify: cannot serialize native function".to_string())
         }
-        DriftValue::Promise(_) => {
-            Err("json.stringify: cannot serialize promise".to_string())
-        }
+        DriftValue::Promise(_) => Err("json.stringify: cannot serialize promise".to_string()),
         DriftValue::Regex { pattern, flags } => {
             Ok(serde_json::Value::String(format!("/{}/{}", pattern, flags)))
         }
@@ -147,9 +138,7 @@ mod tests {
     async fn test_parse_object() {
         let result = call(
             &native_json_parse(),
-            vec![DriftValue::String(Arc::new(
-                r#"{"name":"test","count":42}"#.to_string(),
-            ))],
+            vec![DriftValue::String(Arc::new(r#"{"name":"test","count":42}"#.to_string()))],
         )
         .await;
 
@@ -170,11 +159,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_parse_array() {
-        let result = call(
-            &native_json_parse(),
-            vec![DriftValue::String(Arc::new("[1,2,3]".to_string()))],
-        )
-        .await;
+        let result =
+            call(&native_json_parse(), vec![DriftValue::String(Arc::new("[1,2,3]".to_string()))])
+                .await;
 
         match result {
             DriftValue::Array(arr) => {
@@ -189,30 +176,24 @@ mod tests {
     async fn test_parse_nested() {
         let result = call(
             &native_json_parse(),
-            vec![DriftValue::String(Arc::new(
-                r#"{"items":[{"id":1},{"id":2}]}"#.to_string(),
-            ))],
+            vec![DriftValue::String(Arc::new(r#"{"items":[{"id":1},{"id":2}]}"#.to_string()))],
         )
         .await;
 
         match result {
-            DriftValue::Object(map) => {
-                match map.get("items").unwrap() {
-                    DriftValue::Array(arr) => assert_eq!(arr.len(), 2),
-                    _ => panic!("expected nested array"),
-                }
-            }
+            DriftValue::Object(map) => match map.get("items").unwrap() {
+                DriftValue::Array(arr) => assert_eq!(arr.len(), 2),
+                _ => panic!("expected nested array"),
+            },
             _ => panic!("expected object"),
         }
     }
 
     #[tokio::test]
     async fn test_parse_invalid() {
-        let result = call(
-            &native_json_parse(),
-            vec![DriftValue::String(Arc::new("not json".to_string()))],
-        )
-        .await;
+        let result =
+            call(&native_json_parse(), vec![DriftValue::String(Arc::new("not json".to_string()))])
+                .await;
 
         match result {
             DriftValue::Object(map) => assert!(map.contains_key("error")),
@@ -222,11 +203,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_parse_empty_string() {
-        let result = call(
-            &native_json_parse(),
-            vec![DriftValue::String(Arc::new("".to_string()))],
-        )
-        .await;
+        let result =
+            call(&native_json_parse(), vec![DriftValue::String(Arc::new("".to_string()))]).await;
 
         match result {
             DriftValue::Object(map) => assert!(map.contains_key("error")),
@@ -255,11 +233,9 @@ mod tests {
         let mut map = HashMap::new();
         map.insert("a".to_string(), DriftValue::Number(1.0));
 
-        let result = call(
-            &native_json_stringify(),
-            vec![DriftValue::Object(map), DriftValue::Bool(true)],
-        )
-        .await;
+        let result =
+            call(&native_json_stringify(), vec![DriftValue::Object(map), DriftValue::Bool(true)])
+                .await;
 
         match result {
             DriftValue::String(s) => {
@@ -275,11 +251,9 @@ mod tests {
         let mut map = HashMap::new();
         map.insert("a".to_string(), DriftValue::Number(1.0));
 
-        let result = call(
-            &native_json_stringify(),
-            vec![DriftValue::Object(map), DriftValue::Number(2.0)],
-        )
-        .await;
+        let result =
+            call(&native_json_stringify(), vec![DriftValue::Object(map), DriftValue::Number(2.0)])
+                .await;
 
         match result {
             DriftValue::String(s) => {
@@ -301,11 +275,7 @@ mod tests {
             compiled_upvalues: vec![],
         };
 
-        let result = call(
-            &native_json_stringify(),
-            vec![DriftValue::Function(drift_fn)],
-        )
-        .await;
+        let result = call(&native_json_stringify(), vec![DriftValue::Function(drift_fn)]).await;
 
         match result {
             DriftValue::Object(map) => assert!(map.contains_key("error")),
@@ -315,11 +285,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_stringify_nan_is_null() {
-        let result = call(
-            &native_json_stringify(),
-            vec![DriftValue::Number(f64::NAN)],
-        )
-        .await;
+        let result = call(&native_json_stringify(), vec![DriftValue::Number(f64::NAN)]).await;
 
         match result {
             DriftValue::String(s) => assert_eq!(s.as_ref(), "null"),
@@ -330,11 +296,9 @@ mod tests {
     #[tokio::test]
     async fn test_roundtrip() {
         let original = r#"{"items":[1,2,3],"nested":{"key":"value"}}"#;
-        let parsed = call(
-            &native_json_parse(),
-            vec![DriftValue::String(Arc::new(original.to_string()))],
-        )
-        .await;
+        let parsed =
+            call(&native_json_parse(), vec![DriftValue::String(Arc::new(original.to_string()))])
+                .await;
 
         match &parsed {
             DriftValue::Object(_) => {}

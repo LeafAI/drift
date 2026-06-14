@@ -65,11 +65,7 @@ pub struct ModuleLoader {
 
 impl ModuleLoader {
     pub fn new() -> Self {
-        Self {
-            cache: HashMap::new(),
-            loading: HashSet::new(),
-            parser: ScriptParser::new(),
-        }
+        Self { cache: HashMap::new(), loading: HashSet::new(), parser: ScriptParser::new() }
     }
 
     pub fn load<'a>(
@@ -82,20 +78,14 @@ impl ModuleLoader {
     async fn load_inner(&mut self, path: &Path) -> Result<Arc<Module>, ModuleError> {
         let canonical = path
             .canonicalize()
-            .map_err(|_| ModuleError::FileNotFound {
-                path: path.display().to_string(),
-            })?;
+            .map_err(|_| ModuleError::FileNotFound { path: path.display().to_string() })?;
 
         if let Some(cached) = self.cache.get(&canonical) {
             return Ok(Arc::clone(cached));
         }
 
         if self.loading.contains(&canonical) {
-            let chain: Vec<String> = self
-                .loading
-                .iter()
-                .map(|p| p.display().to_string())
-                .collect();
+            let chain: Vec<String> = self.loading.iter().map(|p| p.display().to_string()).collect();
             return Err(ModuleError::CircularDependency {
                 path: canonical.display().to_string(),
                 chain: chain.join(" -> "),
@@ -109,13 +99,10 @@ impl ModuleLoader {
             reason: e.to_string(),
         })?;
 
-        let stmts = self
-            .parser
-            .parse(&source)
-            .map_err(|e| ModuleError::ParseError {
-                path: canonical.display().to_string(),
-                error: e.to_string(),
-            })?;
+        let stmts = self.parser.parse(&source).map_err(|e| ModuleError::ParseError {
+            path: canonical.display().to_string(),
+            error: e.to_string(),
+        })?;
 
         let (import_stmts, reexport_stmts, body_stmts) = Self::partition_statements(&stmts);
 
@@ -123,41 +110,30 @@ impl ModuleLoader {
         let mut interp = Interpreter::with_env(env.clone());
 
         for import_stmt in &import_stmts {
-            self.process_import(import_stmt, &canonical, &mut interp)
-                .await?;
+            self.process_import(import_stmt, &canonical, &mut interp).await?;
         }
 
-        interp
-            .evaluate(&body_stmts)
-            .await
-            .map_err(|e| ModuleError::RuntimeError {
-                path: canonical.display().to_string(),
-                error: e.to_string(),
-            })?;
+        interp.evaluate(&body_stmts).await.map_err(|e| ModuleError::RuntimeError {
+            path: canonical.display().to_string(),
+            error: e.to_string(),
+        })?;
 
         let mut exports = interp.get_all_exported();
 
         for reexport_stmt in &reexport_stmts {
-            self.process_reexport(reexport_stmt, &canonical, &mut exports)
-                .await?;
+            self.process_reexport(reexport_stmt, &canonical, &mut exports).await?;
         }
 
         self.loading.remove(&canonical);
 
-        let module = Arc::new(Module {
-            path: canonical.clone(),
-            exports,
-            env,
-        });
+        let module = Arc::new(Module { path: canonical.clone(), exports, env });
 
         self.cache.insert(canonical, Arc::clone(&module));
 
         Ok(module)
     }
 
-    fn partition_statements(
-        stmts: &[Stmt],
-    ) -> (Vec<Stmt>, Vec<Stmt>, Vec<Stmt>) {
+    fn partition_statements(stmts: &[Stmt]) -> (Vec<Stmt>, Vec<Stmt>, Vec<Stmt>) {
         let mut import_stmts = Vec::new();
         let mut reexport_stmts = Vec::new();
         let mut body_stmts = Vec::new();
@@ -181,16 +157,12 @@ impl ModuleLoader {
 
     pub fn resolve_module_path(source: &str, referrer: &Path) -> Result<PathBuf, ModuleError> {
         if !source.starts_with('.') {
-            return Err(ModuleError::InvalidSource {
-                module_source: source.to_string(),
-            });
+            return Err(ModuleError::InvalidSource { module_source: source.to_string() });
         }
 
         let referrer_dir = referrer
             .parent()
-            .ok_or_else(|| ModuleError::InvalidSource {
-                module_source: source.to_string(),
-            })?;
+            .ok_or_else(|| ModuleError::InvalidSource { module_source: source.to_string() })?;
 
         let resolved = referrer_dir.join(source);
 
@@ -210,9 +182,7 @@ impl ModuleLoader {
             return Ok(resolved);
         }
 
-        Err(ModuleError::FileNotFound {
-            path: with_ext.display().to_string(),
-        })
+        Err(ModuleError::FileNotFound { path: with_ext.display().to_string() })
     }
 
     fn process_import<'a>(
@@ -222,12 +192,7 @@ impl ModuleLoader {
         interp: &'a mut Interpreter,
     ) -> Pin<Box<dyn Future<Output = Result<(), ModuleError>> + 'a>> {
         Box::pin(async move {
-            if let Stmt::ImportDecl {
-                specifiers,
-                source,
-                ..
-            } = stmt
-            {
+            if let Stmt::ImportDecl { specifiers, source, .. } = stmt {
                 let module_path = Self::resolve_module_path(source, referrer)?;
                 let dep_module = self.load(&module_path).await?;
 
@@ -257,9 +222,7 @@ impl ModuleLoader {
                             for (key, value) in &dep_module.exports {
                                 map.insert(key.clone(), value.clone());
                             }
-                            interp
-                                .env()
-                                .define_const(name.clone(), DriftValue::Object(map));
+                            interp.env().define_const(name.clone(), DriftValue::Object(map));
                         }
                     }
                 }
@@ -275,12 +238,7 @@ impl ModuleLoader {
         exports: &'a mut HashMap<String, DriftValue>,
     ) -> Pin<Box<dyn Future<Output = Result<(), ModuleError>> + 'a>> {
         Box::pin(async move {
-            if let Stmt::ReExportDecl {
-                specifiers,
-                source,
-                ..
-            } = stmt
-            {
+            if let Stmt::ReExportDecl { specifiers, source, .. } = stmt {
                 let module_path = Self::resolve_module_path(source, referrer)?;
                 let dep_module = self.load(&module_path).await?;
 
@@ -353,9 +311,7 @@ mod tests {
 
     impl TempModuleDir {
         fn new() -> Self {
-            Self {
-                dir: tempfile::tempdir().expect("failed to create temp dir"),
-            }
+            Self { dir: tempfile::tempdir().expect("failed to create temp dir") }
         }
 
         fn write_file(&self, name: &str, content: &str) -> PathBuf {
@@ -363,10 +319,8 @@ mod tests {
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent).expect("failed to create dir");
             }
-            let mut file =
-                std::fs::File::create(&path).expect("failed to create file");
-            file.write_all(content.as_bytes())
-                .expect("failed to write file");
+            let mut file = std::fs::File::create(&path).expect("failed to create file");
+            file.write_all(content.as_bytes()).expect("failed to write file");
             path
         }
 
@@ -379,10 +333,7 @@ mod tests {
     async fn test_relative_path_resolution() {
         let tmp = TempModuleDir::new();
         tmp.write_file("lib.drift", "export const PI = 3.14;");
-        tmp.write_file(
-            "main.drift",
-            "import { PI } from './lib.drift'; export const result = PI;",
-        );
+        tmp.write_file("main.drift", "import { PI } from './lib.drift'; export const result = PI;");
 
         let main_path = tmp.path().join("main.drift");
         let mut loader = ModuleLoader::new();
@@ -435,14 +386,8 @@ export const total = a_val + b_val;
     #[tokio::test]
     async fn test_circular_dependency_detection() {
         let tmp = TempModuleDir::new();
-        tmp.write_file(
-            "a.drift",
-            "import { b } from './b.drift'; export const a = 1;",
-        );
-        tmp.write_file(
-            "b.drift",
-            "import { a } from './a.drift'; export const b = 2;",
-        );
+        tmp.write_file("a.drift", "import { b } from './b.drift'; export const a = 1;");
+        tmp.write_file("b.drift", "import { a } from './a.drift'; export const b = 2;");
 
         let a_path = tmp.path().join("a.drift");
         let mut loader = ModuleLoader::new();
@@ -483,10 +428,7 @@ export const total = a_val + b_val;
     async fn test_import_not_found_error() {
         let tmp = TempModuleDir::new();
         tmp.write_file("lib.drift", "export const foo = 1;");
-        tmp.write_file(
-            "main.drift",
-            "import { nonexistent } from './lib.drift';",
-        );
+        tmp.write_file("main.drift", "import { nonexistent } from './lib.drift';");
 
         let main_path = tmp.path().join("main.drift");
         let mut loader = ModuleLoader::new();
@@ -505,10 +447,7 @@ export const total = a_val + b_val;
     #[tokio::test]
     async fn test_namespace_import() {
         let tmp = TempModuleDir::new();
-        tmp.write_file(
-            "math.drift",
-            "export const add = 1; export const sub = 2;",
-        );
+        tmp.write_file("math.drift", "export const add = 1; export const sub = 2;");
         tmp.write_file(
             "main.drift",
             "import * as Math from './math.drift'; export const result = Math;",
@@ -530,10 +469,7 @@ export const total = a_val + b_val;
     #[tokio::test]
     async fn test_export_function() {
         let tmp = TempModuleDir::new();
-        tmp.write_file(
-            "lib.drift",
-            "export function greet(name) { return 'Hello ' + name; }",
-        );
+        tmp.write_file("lib.drift", "export function greet(name) { return 'Hello ' + name; }");
         tmp.write_file(
             "main.drift",
             r#"import { greet } from './lib.drift'; export const msg = greet('World');"#,
@@ -554,10 +490,7 @@ export const total = a_val + b_val;
     #[tokio::test]
     async fn test_non_relative_import_error() {
         let tmp = TempModuleDir::new();
-        tmp.write_file(
-            "main.drift",
-            "import { foo } from 'some-package';",
-        );
+        tmp.write_file("main.drift", "import { foo } from 'some-package';");
 
         let main_path = tmp.path().join("main.drift");
         let mut loader = ModuleLoader::new();
@@ -613,10 +546,7 @@ export const total = a_val + b_val;
     #[tokio::test]
     async fn test_file_not_found_error() {
         let tmp = TempModuleDir::new();
-        tmp.write_file(
-            "main.drift",
-            "import { foo } from './nonexistent.drift';",
-        );
+        tmp.write_file("main.drift", "import { foo } from './nonexistent.drift';");
 
         let main_path = tmp.path().join("main.drift");
         let mut loader = ModuleLoader::new();
@@ -634,10 +564,7 @@ export const total = a_val + b_val;
     #[tokio::test]
     async fn test_nested_directory_import() {
         let tmp = TempModuleDir::new();
-        tmp.write_file(
-            "utils/math.drift",
-            "export const square = function(x) { return x * x; };",
-        );
+        tmp.write_file("utils/math.drift", "export const square = function(x) { return x * x; };");
         tmp.write_file(
             "main.drift",
             r#"import { square } from './utils/math.drift'; export const result = square(5);"#,

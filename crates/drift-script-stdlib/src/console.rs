@@ -9,10 +9,7 @@ use drift_script::{DriftValue, NativeFn};
 use crate::require_string;
 
 pub fn all_bindings() -> Vec<(&'static str, NativeFn)> {
-    vec![
-        ("log", native_console_log()),
-        ("error", native_console_error()),
-    ]
+    vec![("log", native_console_log()), ("error", native_console_error())]
 }
 
 fn native_console_log() -> NativeFn {
@@ -81,11 +78,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_console_error_wrong_type() {
-        let result = call_native(
-            &native_console_error(),
-            vec![DriftValue::Bool(true)],
-        )
-        .await;
+        let result = call_native(&native_console_error(), vec![DriftValue::Bool(true)]).await;
         if let DriftValue::Object(map) = result {
             assert!(map.get("error").is_some());
         } else {

@@ -30,7 +30,8 @@ impl Tool for ShellExecTool {
             },
             "required": ["command"],
             "additionalProperties": false
-        })).unwrap()
+        }))
+        .unwrap()
     }
 
     fn execute(
@@ -42,28 +43,17 @@ impl Tool for ShellExecTool {
             .ok_or_else(|| ToolError::InvalidInput("missing 'command' field".into()))?;
 
         if command.trim().is_empty() {
-            return Err(Box::new(ToolError::InvalidInput(
-                "command must not be empty".into(),
-            )));
+            return Err(Box::new(ToolError::InvalidInput("command must not be empty".into())));
         }
 
         let output = if let Some(cwd) = input["cwd"].as_str() {
-            Command::new("sh")
-                .arg("-c")
-                .arg(command)
-                .current_dir(cwd)
-                .output()
-                .map_err(|e| {
-                    ToolError::ExecutionError(format!("failed to execute command: {}", e))
-                })?
+            Command::new("sh").arg("-c").arg(command).current_dir(cwd).output().map_err(|e| {
+                ToolError::ExecutionError(format!("failed to execute command: {}", e))
+            })?
         } else {
-            Command::new("sh")
-                .arg("-c")
-                .arg(command)
-                .output()
-                .map_err(|e| {
-                    ToolError::ExecutionError(format!("failed to execute command: {}", e))
-                })?
+            Command::new("sh").arg("-c").arg(command).output().map_err(|e| {
+                ToolError::ExecutionError(format!("failed to execute command: {}", e))
+            })?
         };
 
         Ok(serde_json::json!({

@@ -85,11 +85,8 @@ pub fn parse_upstream_url(url: &str) -> (String, String, String) {
     match rest.split_once('/') {
         Some((host, path)) if !path.is_empty() => {
             let trimmed = path.trim_end_matches('/');
-            let path_prefix = if trimmed.is_empty() {
-                String::new()
-            } else {
-                format!("/{}", trimmed)
-            };
+            let path_prefix =
+                if trimmed.is_empty() { String::new() } else { format!("/{}", trimmed) };
             (scheme.to_string(), host.to_string(), path_prefix)
         }
         _ => (scheme.to_string(), rest.to_string(), String::new()),
@@ -135,11 +132,8 @@ async fn try_handle_connection(
         .ok_or("malformed HTTP request: no header/body separator")?;
 
     // Locate the byte offset where headers end (4 bytes for \r\n\r\n)
-    let headers_end = buf[..total]
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .map(|p| p + 4)
-        .unwrap_or(total);
+    let headers_end =
+        buf[..total].windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4).unwrap_or(total);
 
     // Parse Content-Length header
     let content_length = head
@@ -157,9 +151,7 @@ async fn try_handle_connection(
     let mut body_bytes = buf[headers_end..total].to_vec();
     if body_bytes.len() < content_length {
         body_bytes.resize(content_length, 0);
-        stream
-            .read_exact(&mut body_bytes[total - headers_end..])
-            .await?;
+        stream.read_exact(&mut body_bytes[total - headers_end..]).await?;
     }
     body_bytes.truncate(content_length);
     let body = std::str::from_utf8(&body_bytes)?;
@@ -174,12 +166,7 @@ async fn try_handle_connection(
     let path = parts[1];
 
     // Log the raw request body
-    tracing::info!(
-        "\n=== LLM Request Body [{} {}] ===\n{}",
-        method,
-        path,
-        body
-    );
+    tracing::info!("\n=== LLM Request Body [{} {}] ===\n{}", method, path, body);
 
     // Build the upstream URL by replacing the proxy host with the real one
     let upstream_url = format!("{}://{}{}", scheme, host, path);
@@ -189,8 +176,7 @@ async fn try_handle_connection(
 
     let mut req_builder = client
         .request(
-            reqwest::Method::from_bytes(method.as_bytes())
-                .unwrap_or(reqwest::Method::POST),
+            reqwest::Method::from_bytes(method.as_bytes()).unwrap_or(reqwest::Method::POST),
             &upstream_url,
         )
         .body(body.to_string());
@@ -212,18 +198,13 @@ async fn try_handle_connection(
 
     // Build raw HTTP response
     let status = resp.status();
-    let mut response = format!(
-        "HTTP/1.1 {} {}\r\n",
-        status.as_u16(),
-        status.canonical_reason().unwrap_or("")
-    );
+    let mut response =
+        format!("HTTP/1.1 {} {}\r\n", status.as_u16(), status.canonical_reason().unwrap_or(""));
 
     // Forward response headers (strip transport-level ones — we recompute Content-Length)
     for (name, value) in resp.headers().iter() {
         let lower = name.as_str().to_lowercase();
-        if lower != "transfer-encoding"
-            && lower != "content-encoding"
-            && lower != "content-length"
+        if lower != "transfer-encoding" && lower != "content-encoding" && lower != "content-length"
         {
             if let Ok(v) = value.to_str() {
                 response.push_str(&format!("{}: {}\r\n", name, v));

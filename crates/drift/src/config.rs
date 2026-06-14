@@ -73,11 +73,7 @@ impl DriftConfig {
     pub fn resolve_model(&self, provider: &str, cli_model: Option<&str>) -> String {
         cli_model
             .map(String::from)
-            .or_else(|| {
-                self.providers
-                    .get(provider)
-                    .and_then(|p| p.model.clone())
-            })
+            .or_else(|| self.providers.get(provider).and_then(|p| p.model.clone()))
             .unwrap_or_else(|| "gpt-4o".to_string())
     }
 
@@ -87,20 +83,14 @@ impl DriftConfig {
         if let Some(k) = cli_key {
             return Some(k.to_string());
         }
-        self.providers
-            .get(provider)
-            .and_then(|p| p.api_key.clone())
+        self.providers.get(provider).and_then(|p| p.api_key.clone())
     }
 
     /// Resolve base URL: CLI > provider config.
     pub fn resolve_base_url(&self, provider: &str, cli_url: Option<&str>) -> Option<String> {
         cli_url
             .map(String::from)
-            .or_else(|| {
-                self.providers
-                    .get(provider)
-                    .and_then(|p| p.base_url.clone())
-            })
+            .or_else(|| self.providers.get(provider).and_then(|p| p.base_url.clone()))
     }
 }
 
@@ -158,10 +148,7 @@ providers:
         let cfg = parse(yaml);
         assert_eq!(cfg.resolve_provider(None), "anthropic");
         assert_eq!(cfg.resolve_model("anthropic", None), "claude-sonnet-4-6");
-        assert_eq!(
-            cfg.resolve_api_key("anthropic", None).as_deref(),
-            Some("sk-ant-xxx")
-        );
+        assert_eq!(cfg.resolve_api_key("anthropic", None).as_deref(), Some("sk-ant-xxx"));
         assert_eq!(cfg.resolve_model("deepseek", None), "deepseek-chat");
         assert_eq!(
             cfg.resolve_base_url("deepseek", None).as_deref(),

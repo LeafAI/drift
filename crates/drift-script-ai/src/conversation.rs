@@ -8,7 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use aisdk::core::language_model::LanguageModelResponseContentType;
 use aisdk::core::messages::{Message, Messages};
 use aisdk::core::tools::{ToolCallInfo, ToolDetails, ToolList, ToolResultInfo};
-use drift_provider::{create_aisdk_tool, TextGenerator, ToolCall};
+use drift_provider::{TextGenerator, ToolCall, create_aisdk_tool};
 use drift_script::value::{DriftValue, NativeFn};
 use drift_tools::ToolRegistry;
 use tokio::sync::Mutex;
@@ -54,10 +54,7 @@ impl ConversationMessage {
             tool_calls: None,
             reasoning_content: None,
             compactable: true,
-            timestamp: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs(),
+            timestamp: SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs(),
         }
     }
 
@@ -75,10 +72,7 @@ impl ConversationMessage {
             tool_calls: None,
             reasoning_content: None,
             compactable: true,
-            timestamp: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs(),
+            timestamp: SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs(),
         }
     }
 
@@ -87,10 +81,7 @@ impl ConversationMessage {
         content: impl Into<String>,
         compactable: bool,
     ) -> Self {
-        Self {
-            compactable,
-            ..Self::new(role, content)
-        }
+        Self { compactable, ..Self::new(role, content) }
     }
 }
 
@@ -198,10 +189,8 @@ impl Conversation {
     pub async fn context_usage(&self) -> (usize, usize) {
         let history = self.history.lock().await;
         let message_count = history.len();
-        let estimated_tokens: usize = history
-            .iter()
-            .map(|m| (m.content.len() + m.role.len()).max(4) / 4)
-            .sum();
+        let estimated_tokens: usize =
+            history.iter().map(|m| (m.content.len() + m.role.len()).max(4) / 4).sum();
         (message_count, estimated_tokens)
     }
 
@@ -246,10 +235,7 @@ impl Conversation {
         }
 
         let compacted_count = compacted_indices.len();
-        let summary = format!(
-            "[Compacted {} earlier messages to save context]",
-            compacted_count
-        );
+        let summary = format!("[Compacted {} earlier messages to save context]", compacted_count);
 
         let mut new_history: Vec<ConversationMessage> = Vec::new();
         let mut compacted_inserted = false;
@@ -258,7 +244,9 @@ impl Conversation {
             if compacted_indices.contains(&i) {
                 if !compacted_inserted {
                     new_history.push(ConversationMessage::with_compactable(
-                        "system", summary.clone(), false,
+                        "system",
+                        summary.clone(),
+                        false,
                     ));
                     compacted_inserted = true;
                 }
@@ -273,11 +261,7 @@ impl Conversation {
 
     /// Sends messages to the LLM, appending them to history and handling tool call loops.
     /// Returns the final response after all tool calls are resolved or max iterations is reached.
-    pub async fn send(
-        &self,
-        messages: DriftValue,
-        tools: Option<DriftValue>,
-    ) -> DriftValue {
+    pub async fn send(&self, messages: DriftValue, tools: Option<DriftValue>) -> DriftValue {
         let mut was_compacted = false;
 
         // Auto-compact if context limit exceeded
@@ -297,28 +281,21 @@ impl Conversation {
             DriftValue::Array(arr) => {
                 if arr.is_empty() {
                     // Empty array: use existing history only
-                    return self
-                        .send_with_history(tools, was_compacted)
-                        .await;
+                    return self.send_with_history(tools, was_compacted).await;
                 }
                 let msgs = build_messages(&arr);
                 (msgs, DriftValue::Array(arr))
             }
             DriftValue::Null | DriftValue::Undefined => {
                 // No messages: use existing history only
-                return self
-                    .send_with_history(tools, was_compacted)
-                    .await;
+                return self.send_with_history(tools, was_compacted).await;
             }
             DriftValue::String(s) => {
-                let msgs = vec![Message::User(aisdk::core::UserMessage {
-                    content: s.as_ref().clone(),
-                })];
+                let msgs =
+                    vec![Message::User(aisdk::core::UserMessage { content: s.as_ref().clone() })];
                 let mut msg_obj = HashMap::new();
-                msg_obj.insert(
-                    "role".to_string(),
-                    DriftValue::String(Arc::new("user".to_string())),
-                );
+                msg_obj
+                    .insert("role".to_string(), DriftValue::String(Arc::new("user".to_string())));
                 msg_obj.insert(
                     "content".to_string(),
                     DriftValue::String(Arc::new(s.as_ref().clone())),
@@ -370,25 +347,33 @@ impl Conversation {
                                 });
                             } else if r == "assistant" {
                                 let mut conv_msg = ConversationMessage::new("assistant", c);
-                                if let Some(DriftValue::String(reasoning)) = obj.get("reasoning_content") {
+                                if let Some(DriftValue::String(reasoning)) =
+                                    obj.get("reasoning_content")
+                                {
                                     conv_msg.reasoning_content = Some(reasoning.as_ref().clone());
                                 }
                                 if let Some(DriftValue::Array(tool_calls)) = obj.get("tool_calls") {
                                     let mut entries = Vec::new();
                                     for tc in tool_calls {
                                         if let DriftValue::Object(tc_obj) = tc {
-                                            let tc_name = tc_obj.get("name").and_then(|v| match v {
-                                                DriftValue::String(s) => Some(s.as_ref().clone()),
-                                                _ => None,
-                                            });
+                                            let tc_name =
+                                                tc_obj.get("name").and_then(|v| match v {
+                                                    DriftValue::String(s) => {
+                                                        Some(s.as_ref().clone())
+                                                    }
+                                                    _ => None,
+                                                });
                                             let tc_id = tc_obj.get("id").and_then(|v| match v {
                                                 DriftValue::String(s) => Some(s.as_ref().clone()),
                                                 _ => None,
                                             });
-                                            let args_str = tc_obj.get("arguments").map(|v| {
-                                                serde_json::to_string(&drift_value_to_json(v))
-                                                    .unwrap_or_default()
-                                            }).unwrap_or_default();
+                                            let args_str = tc_obj
+                                                .get("arguments")
+                                                .map(|v| {
+                                                    serde_json::to_string(&drift_value_to_json(v))
+                                                        .unwrap_or_default()
+                                                })
+                                                .unwrap_or_default();
                                             if let Some(tc_name) = tc_name {
                                                 entries.push(ToolCallEntry {
                                                     name: tc_name,
@@ -422,13 +407,12 @@ impl Conversation {
             let all_messages = self.build_history_messages().await;
 
             let mut provider_lock = self.provider.lock().await;
-            let response = match provider_lock
-                .generate_text_with_tools(all_messages, tool_list.clone())
-                .await
-            {
-                Ok(r) => r,
-                Err(e) => return make_error(&e.to_string()),
-            };
+            let response =
+                match provider_lock.generate_text_with_tools(all_messages, tool_list.clone()).await
+                {
+                    Ok(r) => r,
+                    Err(e) => return make_error(&e.to_string()),
+                };
             drop(provider_lock);
 
             final_response_text = response.text.clone();
@@ -441,11 +425,15 @@ impl Conversation {
                 conv_msg.reasoning_content = response.reasoning_content.clone();
                 if !response.tool_calls.is_empty() {
                     conv_msg.tool_calls = Some(
-                        response.tool_calls.iter().map(|tc| ToolCallEntry {
-                            name: tc.name.clone(),
-                            id: tc.id.clone().unwrap_or_default(),
-                            arguments: serde_json::to_string(&tc.arguments).unwrap_or_default(),
-                        }).collect(),
+                        response
+                            .tool_calls
+                            .iter()
+                            .map(|tc| ToolCallEntry {
+                                name: tc.name.clone(),
+                                id: tc.id.clone().unwrap_or_default(),
+                                arguments: serde_json::to_string(&tc.arguments).unwrap_or_default(),
+                            })
+                            .collect(),
                     );
                 }
                 history.push(conv_msg);
@@ -467,22 +455,13 @@ impl Conversation {
         }
 
         let mut obj = HashMap::new();
-        obj.insert(
-            "text".to_string(),
-            DriftValue::String(Arc::new(final_response_text)),
-        );
+        obj.insert("text".to_string(), DriftValue::String(Arc::new(final_response_text)));
         obj.insert(
             "finished".to_string(),
             DriftValue::Bool(current_iteration < self.max_tool_iterations),
         );
-        obj.insert(
-            "tool_calls".to_string(),
-            tool_calls_to_drift(&final_tool_calls),
-        );
-        obj.insert(
-            "iterations".to_string(),
-            DriftValue::Number(current_iteration as f64),
-        );
+        obj.insert("tool_calls".to_string(), tool_calls_to_drift(&final_tool_calls));
+        obj.insert("iterations".to_string(), DriftValue::Number(current_iteration as f64));
         obj.insert("compacted".to_string(), DriftValue::Bool(was_compacted));
         obj.insert(
             "reasoning_content".to_string(),
@@ -528,11 +507,15 @@ impl Conversation {
                 conv_msg.reasoning_content = response.reasoning_content.clone();
                 if !response.tool_calls.is_empty() {
                     conv_msg.tool_calls = Some(
-                        response.tool_calls.iter().map(|tc| ToolCallEntry {
-                            name: tc.name.clone(),
-                            id: tc.id.clone().unwrap_or_default(),
-                            arguments: serde_json::to_string(&tc.arguments).unwrap_or_default(),
-                        }).collect(),
+                        response
+                            .tool_calls
+                            .iter()
+                            .map(|tc| ToolCallEntry {
+                                name: tc.name.clone(),
+                                id: tc.id.clone().unwrap_or_default(),
+                                arguments: serde_json::to_string(&tc.arguments).unwrap_or_default(),
+                            })
+                            .collect(),
                     );
                 }
                 history.push(conv_msg);
@@ -554,22 +537,13 @@ impl Conversation {
         }
 
         let mut obj = HashMap::new();
-        obj.insert(
-            "text".to_string(),
-            DriftValue::String(Arc::new(final_response_text)),
-        );
+        obj.insert("text".to_string(), DriftValue::String(Arc::new(final_response_text)));
         obj.insert(
             "finished".to_string(),
             DriftValue::Bool(current_iteration < self.max_tool_iterations),
         );
-        obj.insert(
-            "tool_calls".to_string(),
-            tool_calls_to_drift(&final_tool_calls),
-        );
-        obj.insert(
-            "iterations".to_string(),
-            DriftValue::Number(current_iteration as f64),
-        );
+        obj.insert("tool_calls".to_string(), tool_calls_to_drift(&final_tool_calls));
+        obj.insert("iterations".to_string(), DriftValue::Number(current_iteration as f64));
         obj.insert("compacted".to_string(), DriftValue::Bool(was_compacted));
         obj.insert(
             "reasoning_content".to_string(),
@@ -626,33 +600,23 @@ impl Conversation {
                 let tool_name_owned = tool_name.clone();
                 let registry_arc = Arc::clone(registry);
 
-                let aisdk_tool = create_aisdk_tool(
-                    name,
-                    description,
-                    input_schema,
-                    move |input| {
-                        let guard = match registry_arc.try_lock() {
-                            Ok(g) => g,
-                            Err(_) => return Err("Tool registry lock failed".to_string()),
-                        };
-                        match guard.get(&tool_name_owned) {
-                            Some(t) => t
-                                .execute(&input)
-                                .map(|v| v.to_string())
-                                .map_err(|e| e.to_string()),
-                            None => Err(format!("Tool not found: {}", tool_name_owned)),
+                let aisdk_tool = create_aisdk_tool(name, description, input_schema, move |input| {
+                    let guard = match registry_arc.try_lock() {
+                        Ok(g) => g,
+                        Err(_) => return Err("Tool registry lock failed".to_string()),
+                    };
+                    match guard.get(&tool_name_owned) {
+                        Some(t) => {
+                            t.execute(&input).map(|v| v.to_string()).map_err(|e| e.to_string())
                         }
-                    },
-                );
+                        None => Err(format!("Tool not found: {}", tool_name_owned)),
+                    }
+                });
                 tools_vec.push(aisdk_tool);
             }
         }
 
-        if tools_vec.is_empty() {
-            None
-        } else {
-            Some(ToolList::new(tools_vec))
-        }
+        if tools_vec.is_empty() { None } else { Some(ToolList::new(tools_vec)) }
     }
 
     /// Clears all file read cache entries.
@@ -679,36 +643,19 @@ impl Conversation {
                 if let Some(cached) =
                     self.file_read_cache.try_serve(file_path, mtime, start_line, end_line)
                 {
-                    let content = cached
-                        .get("content")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    let total_lines = cached
-                        .get("total_lines")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0) as usize;
+                    let content =
+                        cached.get("content").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    let total_lines =
+                        cached.get("total_lines").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
                     let mut result_obj = HashMap::new();
-                    result_obj.insert(
-                        "path".to_string(),
-                        DriftValue::String(Arc::new(path.to_string())),
-                    );
-                    result_obj.insert(
-                        "content".to_string(),
-                        DriftValue::String(Arc::new(content)),
-                    );
-                    result_obj.insert(
-                        "total_lines".to_string(),
-                        DriftValue::Number(total_lines as f64),
-                    );
-                    result_obj.insert(
-                        "start_line".to_string(),
-                        DriftValue::Number(start_line as f64),
-                    );
-                    result_obj.insert(
-                        "end_line".to_string(),
-                        DriftValue::Number(end_line as f64),
-                    );
+                    result_obj
+                        .insert("path".to_string(), DriftValue::String(Arc::new(path.to_string())));
+                    result_obj.insert("content".to_string(), DriftValue::String(Arc::new(content)));
+                    result_obj
+                        .insert("total_lines".to_string(), DriftValue::Number(total_lines as f64));
+                    result_obj
+                        .insert("start_line".to_string(), DriftValue::Number(start_line as f64));
+                    result_obj.insert("end_line".to_string(), DriftValue::Number(end_line as f64));
                     result_obj.insert("cached".to_string(), DriftValue::Bool(true));
                     return make_success(DriftValue::Object(result_obj));
                 }
@@ -738,11 +685,7 @@ impl Conversation {
         let total = lines.len();
         let start = (start_line - 1).min(total);
         let end = end_line.min(total);
-        let sliced = if start < end {
-            lines[start..end].join("\n")
-        } else {
-            String::new()
-        };
+        let sliced = if start < end { lines[start..end].join("\n") } else { String::new() };
 
         // Update cache after successful read
         if let Ok(meta) = std::fs::metadata(file_path) {
@@ -759,26 +702,11 @@ impl Conversation {
         }
 
         let mut result_obj = HashMap::new();
-        result_obj.insert(
-            "path".to_string(),
-            DriftValue::String(Arc::new(path.to_string())),
-        );
-        result_obj.insert(
-            "content".to_string(),
-            DriftValue::String(Arc::new(sliced)),
-        );
-        result_obj.insert(
-            "total_lines".to_string(),
-            DriftValue::Number(total as f64),
-        );
-        result_obj.insert(
-            "start_line".to_string(),
-            DriftValue::Number(start_line as f64),
-        );
-        result_obj.insert(
-            "end_line".to_string(),
-            DriftValue::Number(end_line as f64),
-        );
+        result_obj.insert("path".to_string(), DriftValue::String(Arc::new(path.to_string())));
+        result_obj.insert("content".to_string(), DriftValue::String(Arc::new(sliced)));
+        result_obj.insert("total_lines".to_string(), DriftValue::Number(total as f64));
+        result_obj.insert("start_line".to_string(), DriftValue::Number(start_line as f64));
+        result_obj.insert("end_line".to_string(), DriftValue::Number(end_line as f64));
         make_success(DriftValue::Object(result_obj))
     }
 
@@ -790,9 +718,8 @@ impl Conversation {
                 "system" => messages.push(Message::System(aisdk::core::SystemMessage {
                     content: msg.content.clone(),
                 })),
-                "user" => messages.push(Message::User(aisdk::core::UserMessage {
-                    content: msg.content.clone(),
-                })),
+                "user" => messages
+                    .push(Message::User(aisdk::core::UserMessage { content: msg.content.clone() })),
                 "assistant" => {
                     if let Some(ref reasoning) = msg.reasoning_content {
                         // Emit ONE message with reasoning + text + all tool_calls.
@@ -805,9 +732,7 @@ impl Conversation {
                                     .map(|tc| {
                                         let mut info = ToolCallInfo::new(tc.name.clone());
                                         info.id(tc.id.clone());
-                                        if let Ok(args) =
-                                            serde_json::from_str(&tc.arguments)
-                                        {
+                                        if let Ok(args) = serde_json::from_str(&tc.arguments) {
                                             info.input(args);
                                         }
                                         info
@@ -815,26 +740,20 @@ impl Conversation {
                                     .collect()
                             })
                             .unwrap_or_default();
-                        messages.push(Message::Assistant(
-                            aisdk::core::AssistantMessage {
-                                content: LanguageModelResponseContentType::ReasonedResponse {
-                                    reasoning: reasoning.clone(),
-                                    text: msg.content.clone(),
-                                    tool_calls: tool_infos,
-                                    extensions: aisdk::extensions::Extensions::default(),
-                                },
-                                usage: None,
+                        messages.push(Message::Assistant(aisdk::core::AssistantMessage {
+                            content: LanguageModelResponseContentType::ReasonedResponse {
+                                reasoning: reasoning.clone(),
+                                text: msg.content.clone(),
+                                tool_calls: tool_infos,
+                                extensions: aisdk::extensions::Extensions::default(),
                             },
-                        ));
+                            usage: None,
+                        }));
                     } else {
-                        messages.push(Message::Assistant(
-                            aisdk::core::AssistantMessage {
-                                content: LanguageModelResponseContentType::Text(
-                                    msg.content.clone(),
-                                ),
-                                usage: None,
-                            },
-                        ));
+                        messages.push(Message::Assistant(aisdk::core::AssistantMessage {
+                            content: LanguageModelResponseContentType::Text(msg.content.clone()),
+                            usage: None,
+                        }));
                         if let Some(tool_calls) = &msg.tool_calls {
                             for tc in tool_calls {
                                 let mut tool_info = ToolCallInfo::new(tc.name.clone());
@@ -842,18 +761,14 @@ impl Conversation {
                                 if let Ok(args) = serde_json::from_str(&tc.arguments) {
                                     tool_info.input(args);
                                 }
-                                messages.push(Message::Assistant(
-                                    aisdk::core::AssistantMessage {
-                                        content: LanguageModelResponseContentType::ToolCall(
-                                            tool_info,
-                                        ),
-                                        usage: None,
-                                    },
-                                ));
+                                messages.push(Message::Assistant(aisdk::core::AssistantMessage {
+                                    content: LanguageModelResponseContentType::ToolCall(tool_info),
+                                    usage: None,
+                                }));
                             }
                         }
                     }
-                },
+                }
                 "tool" => messages.push(Message::Tool(ToolResultInfo {
                     tool: ToolDetails {
                         name: msg.tool_name.clone().unwrap_or_else(|| "unknown".to_string()),
@@ -873,23 +788,15 @@ impl Conversation {
 /// Returns `Some(Ok(json_string))` on cache hit (with a hint message),
 /// or `None` on miss (caller should execute the tool normally).
 #[allow(dead_code)]
-fn try_serve_file_read_cache(
-    cache: &FileReadCache,
-    input: &str,
-) -> Option<Result<String, String>> {
+fn try_serve_file_read_cache(cache: &FileReadCache, input: &str) -> Option<Result<String, String>> {
     let parsed: serde_json::Value = serde_json::from_str(input).ok()?;
     let path_str = parsed.get("path")?.as_str()?;
     let path = Path::new(path_str);
-    let start_line = parsed
-        .get("start_line")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(1) as usize;
+    let start_line = parsed.get("start_line").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
     let end_line = parsed.get("end_line").and_then(|v| v.as_u64())? as usize;
     let mtime = std::fs::metadata(path).ok()?.modified().ok()?;
 
-    cache
-        .try_serve(path, mtime, start_line, end_line)
-        .map(|json| Ok(json.to_string()))
+    cache.try_serve(path, mtime, start_line, end_line).map(|json| Ok(json.to_string()))
 }
 
 /// Update the file read cache after a successful tool execution.
@@ -904,23 +811,15 @@ fn update_file_read_cache(cache: &FileReadCache, input: &str, result: &str) {
         None => return,
     };
     let path = Path::new(path_str);
-    let start_line = parsed_input
-        .get("start_line")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(1) as usize;
-    let end_line = parsed_input
-        .get("end_line")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0) as usize;
+    let start_line = parsed_input.get("start_line").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
+    let end_line = parsed_input.get("end_line").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
 
     let parsed_result: serde_json::Value = match serde_json::from_str(result) {
         Ok(v) => v,
         Err(_) => return,
     };
-    let total_lines = parsed_result
-        .get("total_lines")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0) as usize;
+    let total_lines =
+        parsed_result.get("total_lines").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
 
     let mtime = match std::fs::metadata(path).and_then(|m| m.modified()) {
         Ok(t) => t,
@@ -940,10 +839,7 @@ fn update_file_read_cache(cache: &FileReadCache, input: &str, result: &str) {
 fn make_error(message: &str) -> DriftValue {
     let mut obj = HashMap::new();
     obj.insert("success".to_string(), DriftValue::Bool(false));
-    obj.insert(
-        "error".to_string(),
-        DriftValue::String(Arc::new(message.to_string())),
-    );
+    obj.insert("error".to_string(), DriftValue::String(Arc::new(message.to_string())));
     DriftValue::Object(obj)
 }
 
@@ -1028,23 +924,13 @@ fn create_conversation_object(conversation: Arc<Conversation>) -> HashMap<String
                 .into_iter()
                 .map(|msg| {
                     let mut msg_obj = HashMap::new();
-                    msg_obj.insert(
-                        "id".to_string(),
-                        DriftValue::String(Arc::new(msg.id)),
-                    );
-                    msg_obj.insert(
-                        "role".to_string(),
-                        DriftValue::String(Arc::new(msg.role)),
-                    );
-                    msg_obj.insert(
-                        "content".to_string(),
-                        DriftValue::String(Arc::new(msg.content)),
-                    );
+                    msg_obj.insert("id".to_string(), DriftValue::String(Arc::new(msg.id)));
+                    msg_obj.insert("role".to_string(), DriftValue::String(Arc::new(msg.role)));
+                    msg_obj
+                        .insert("content".to_string(), DriftValue::String(Arc::new(msg.content)));
                     msg_obj.insert("compactable".to_string(), DriftValue::Bool(msg.compactable));
-                    msg_obj.insert(
-                        "timestamp".to_string(),
-                        DriftValue::Number(msg.timestamp as f64),
-                    );
+                    msg_obj
+                        .insert("timestamp".to_string(), DriftValue::Number(msg.timestamp as f64));
                     if let Some(tool_call_id) = &msg.tool_call_id {
                         msg_obj.insert(
                             "tool_call_id".to_string(),
@@ -1058,13 +944,25 @@ fn create_conversation_object(conversation: Arc<Conversation>) -> HashMap<String
                         );
                     }
                     if let Some(tool_calls) = &msg.tool_calls {
-                        let tc_array: Vec<DriftValue> = tool_calls.iter().map(|tc| {
-                            let mut tc_obj = HashMap::new();
-                            tc_obj.insert("name".to_string(), DriftValue::String(Arc::new(tc.name.clone())));
-                            tc_obj.insert("id".to_string(), DriftValue::String(Arc::new(tc.id.clone())));
-                            tc_obj.insert("arguments".to_string(), DriftValue::String(Arc::new(tc.arguments.clone())));
-                            DriftValue::Object(tc_obj)
-                        }).collect();
+                        let tc_array: Vec<DriftValue> = tool_calls
+                            .iter()
+                            .map(|tc| {
+                                let mut tc_obj = HashMap::new();
+                                tc_obj.insert(
+                                    "name".to_string(),
+                                    DriftValue::String(Arc::new(tc.name.clone())),
+                                );
+                                tc_obj.insert(
+                                    "id".to_string(),
+                                    DriftValue::String(Arc::new(tc.id.clone())),
+                                );
+                                tc_obj.insert(
+                                    "arguments".to_string(),
+                                    DriftValue::String(Arc::new(tc.arguments.clone())),
+                                );
+                                DriftValue::Object(tc_obj)
+                            })
+                            .collect();
                         msg_obj.insert("tool_calls".to_string(), DriftValue::Array(tc_array));
                     }
                     DriftValue::Object(msg_obj)
@@ -1083,14 +981,9 @@ fn create_conversation_object(conversation: Arc<Conversation>) -> HashMap<String
                 .into_iter()
                 .map(|msg| {
                     let mut msg_obj = HashMap::new();
-                    msg_obj.insert(
-                        "role".to_string(),
-                        DriftValue::String(Arc::new(msg.role)),
-                    );
-                    msg_obj.insert(
-                        "content".to_string(),
-                        DriftValue::String(Arc::new(msg.content)),
-                    );
+                    msg_obj.insert("role".to_string(), DriftValue::String(Arc::new(msg.role)));
+                    msg_obj
+                        .insert("content".to_string(), DriftValue::String(Arc::new(msg.content)));
                     DriftValue::Object(msg_obj)
                 })
                 .collect();
@@ -1168,14 +1061,9 @@ fn create_conversation_object(conversation: Arc<Conversation>) -> HashMap<String
         Box::pin(async move {
             let (message_count, estimated_tokens) = conv.context_usage().await;
             let mut result = HashMap::new();
-            result.insert(
-                "messageCount".to_string(),
-                DriftValue::Number(message_count as f64),
-            );
-            result.insert(
-                "estimatedTokens".to_string(),
-                DriftValue::Number(estimated_tokens as f64),
-            );
+            result.insert("messageCount".to_string(), DriftValue::Number(message_count as f64));
+            result
+                .insert("estimatedTokens".to_string(), DriftValue::Number(estimated_tokens as f64));
             DriftValue::Object(result)
         })
     });
@@ -1213,10 +1101,7 @@ fn create_conversation_object(conversation: Arc<Conversation>) -> HashMap<String
             let (hits, misses) = conv.file_read_cache_stats();
             let mut result = HashMap::new();
             result.insert("hits".to_string(), DriftValue::Number(hits as f64));
-            result.insert(
-                "misses".to_string(),
-                DriftValue::Number(misses as f64),
-            );
+            result.insert("misses".to_string(), DriftValue::Number(misses as f64));
             DriftValue::Object(result)
         })
     });
@@ -1246,54 +1131,18 @@ fn create_conversation_object(conversation: Arc<Conversation>) -> HashMap<String
     });
 
     obj.insert("send".to_string(), DriftValue::NativeFunction(send_fn));
-    obj.insert(
-        "append".to_string(),
-        DriftValue::NativeFunction(append_fn),
-    );
-    obj.insert(
-        "messages".to_string(),
-        DriftValue::NativeFunction(messages_fn),
-    );
-    obj.insert(
-        "history".to_string(),
-        DriftValue::NativeFunction(history_fn),
-    );
-    obj.insert(
-        "clear".to_string(),
-        DriftValue::NativeFunction(clear_fn),
-    );
-    obj.insert(
-        "markUncompactable".to_string(),
-        DriftValue::NativeFunction(mark_uncompactable_fn),
-    );
-    obj.insert(
-        "markCompactable".to_string(),
-        DriftValue::NativeFunction(mark_compactable_fn),
-    );
-    obj.insert(
-        "compact".to_string(),
-        DriftValue::NativeFunction(compact_fn),
-    );
-    obj.insert(
-        "contextUsage".to_string(),
-        DriftValue::NativeFunction(context_usage_fn),
-    );
-    obj.insert(
-        "setContextLimit".to_string(),
-        DriftValue::NativeFunction(set_context_limit_fn),
-    );
-    obj.insert(
-        "clearFileReadCache".to_string(),
-        DriftValue::NativeFunction(clear_cache_fn),
-    );
-    obj.insert(
-        "fileReadCacheStats".to_string(),
-        DriftValue::NativeFunction(cache_stats_fn),
-    );
-    obj.insert(
-        "read".to_string(),
-        DriftValue::NativeFunction(read_fn),
-    );
+    obj.insert("append".to_string(), DriftValue::NativeFunction(append_fn));
+    obj.insert("messages".to_string(), DriftValue::NativeFunction(messages_fn));
+    obj.insert("history".to_string(), DriftValue::NativeFunction(history_fn));
+    obj.insert("clear".to_string(), DriftValue::NativeFunction(clear_fn));
+    obj.insert("markUncompactable".to_string(), DriftValue::NativeFunction(mark_uncompactable_fn));
+    obj.insert("markCompactable".to_string(), DriftValue::NativeFunction(mark_compactable_fn));
+    obj.insert("compact".to_string(), DriftValue::NativeFunction(compact_fn));
+    obj.insert("contextUsage".to_string(), DriftValue::NativeFunction(context_usage_fn));
+    obj.insert("setContextLimit".to_string(), DriftValue::NativeFunction(set_context_limit_fn));
+    obj.insert("clearFileReadCache".to_string(), DriftValue::NativeFunction(clear_cache_fn));
+    obj.insert("fileReadCacheStats".to_string(), DriftValue::NativeFunction(cache_stats_fn));
+    obj.insert("read".to_string(), DriftValue::NativeFunction(read_fn));
 
     obj
 }

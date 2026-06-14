@@ -4,9 +4,7 @@ use std::sync::Arc;
 
 use thiserror::Error;
 
-use crate::chunk::{
-    BinaryOpCode, Chunk, Instruction, Local, OpCode, UnaryOpCode, UpvalueRef,
-};
+use crate::chunk::{BinaryOpCode, Chunk, Instruction, Local, OpCode, UnaryOpCode, UpvalueRef};
 use crate::hir::*;
 use crate::value::DriftValue;
 
@@ -95,13 +93,7 @@ impl Compiler {
                 let slot = self.add_local(name.clone());
                 self.emit(OpCode::StoreLocal, slot);
             }
-            Stmt::FunctionDecl {
-                name,
-                async_,
-                params,
-                body,
-                ..
-            } => {
+            Stmt::FunctionDecl { name, async_, params, body, .. } => {
                 let func_idx = self.compile_named_function(name, *async_, params, body)?;
                 let slot = self.add_local(name.clone());
                 self.emit(OpCode::NewFunction, func_idx);
@@ -121,12 +113,7 @@ impl Compiler {
                 }
             }
             Stmt::ImportDecl { .. } | Stmt::ReExportDecl { .. } => {}
-            Stmt::If {
-                cond,
-                then_branch,
-                else_branch,
-                ..
-            } => {
+            Stmt::If { cond, then_branch, else_branch, .. } => {
                 self.compile_expr(cond)?;
                 let jump_to_else = self.emit_jump(OpCode::JumpIfFalse);
                 self.compile_block(then_branch)?;
@@ -139,12 +126,7 @@ impl Compiler {
                     self.patch_jump(jump_to_else);
                 }
             }
-            Stmt::ForOf {
-                var,
-                iterable,
-                body,
-                ..
-            } => {
+            Stmt::ForOf { var, iterable, body, .. } => {
                 self.compile_for_of(var, iterable, body)?;
             }
             Stmt::While { cond, body, .. } => {
@@ -162,13 +144,7 @@ impl Compiler {
                 self.compile_expr(value)?;
                 self.emit_no_op(OpCode::Throw);
             }
-            Stmt::Try {
-                body,
-                catch_var,
-                catch_body,
-                finally,
-                ..
-            } => {
+            Stmt::Try { body, catch_var, catch_body, finally, .. } => {
                 self.compile_try(body, catch_var, catch_body, finally)?;
             }
             Stmt::Block { body, .. } => {
@@ -278,11 +254,7 @@ impl Compiler {
                     }
                 }
             }
-            Expr::Lambda {
-                async_,
-                params,
-                body,
-            } => {
+            Expr::Lambda { async_, params, body } => {
                 self.compile_lambda(*async_, params, body)?;
             }
             Expr::Call { callee, args } => {
@@ -312,32 +284,30 @@ impl Compiler {
                 };
                 self.emit_sub_op(OpCode::UnaryOp, sub_op as u8);
             }
-            Expr::Binary { op, left, right } => {
-                match op {
-                    BinaryOp::And => {
-                        self.compile_expr(left)?;
-                        self.emit_no_op(OpCode::Dup);
-                        let end_jump = self.emit_jump(OpCode::JumpIfFalse);
-                        self.emit_no_op(OpCode::Pop);
-                        self.compile_expr(right)?;
-                        self.patch_jump(end_jump);
-                    }
-                    BinaryOp::Or => {
-                        self.compile_expr(left)?;
-                        self.emit_no_op(OpCode::Dup);
-                        let end_jump = self.emit_jump(OpCode::JumpIfTrue);
-                        self.emit_no_op(OpCode::Pop);
-                        self.compile_expr(right)?;
-                        self.patch_jump(end_jump);
-                    }
-                    _ => {
-                        self.compile_expr(left)?;
-                        self.compile_expr(right)?;
-                        let sub_op = Self::binary_op_code(op);
-                        self.emit_sub_op(OpCode::BinaryOp, sub_op as u8);
-                    }
+            Expr::Binary { op, left, right } => match op {
+                BinaryOp::And => {
+                    self.compile_expr(left)?;
+                    self.emit_no_op(OpCode::Dup);
+                    let end_jump = self.emit_jump(OpCode::JumpIfFalse);
+                    self.emit_no_op(OpCode::Pop);
+                    self.compile_expr(right)?;
+                    self.patch_jump(end_jump);
                 }
-            }
+                BinaryOp::Or => {
+                    self.compile_expr(left)?;
+                    self.emit_no_op(OpCode::Dup);
+                    let end_jump = self.emit_jump(OpCode::JumpIfTrue);
+                    self.emit_no_op(OpCode::Pop);
+                    self.compile_expr(right)?;
+                    self.patch_jump(end_jump);
+                }
+                _ => {
+                    self.compile_expr(left)?;
+                    self.compile_expr(right)?;
+                    let sub_op = Self::binary_op_code(op);
+                    self.emit_sub_op(OpCode::BinaryOp, sub_op as u8);
+                }
+            },
             Expr::Conditional { cond, then, else_ } => {
                 self.compile_expr(cond)?;
                 let jump_to_else = self.emit_jump(OpCode::JumpIfFalse);
@@ -469,20 +439,16 @@ impl Compiler {
         body: &LambdaBody,
     ) -> Result<(), CompileError> {
         let body_stmts = match body {
-            LambdaBody::Expr(e) => vec![Stmt::Return {
-                value: Some(*e.clone()),
-                span: Span::default(),
-            }],
+            LambdaBody::Expr(e) => {
+                vec![Stmt::Return { value: Some(*e.clone()), span: Span::default() }]
+            }
             LambdaBody::Block(stmts) => stmts.clone(),
         };
 
         let func_chunk = self.compile_function_body(async_, params, &body_stmts)?;
 
         let mut meta = std::collections::HashMap::new();
-        meta.insert(
-            "name".to_string(),
-            DriftValue::String(Arc::new("<lambda>".to_string())),
-        );
+        meta.insert("name".to_string(), DriftValue::String(Arc::new("<lambda>".to_string())));
         meta.insert("async".to_string(), DriftValue::Bool(async_));
         meta.insert("upvalue_count".to_string(), DriftValue::Number(0.0));
         meta.insert("arg_count".to_string(), DriftValue::Number(params.len() as f64));
@@ -666,11 +632,7 @@ impl Compiler {
 
     fn end_scope(&mut self) {
         self.scope_depth -= 1;
-        while self
-            .locals
-            .last()
-            .is_some_and(|l| l.depth > self.scope_depth)
-        {
+        while self.locals.last().is_some_and(|l| l.depth > self.scope_depth) {
             let local = self.locals.pop().unwrap();
             if local.captured {
                 self.emit_no_op(OpCode::CloseUpvalue);
@@ -682,11 +644,7 @@ impl Compiler {
 
     fn add_local(&mut self, name: String) -> u16 {
         let slot = self.locals.len() as u16;
-        self.locals.push(Local {
-            name,
-            depth: self.scope_depth,
-            captured: false,
-        });
+        self.locals.push(Local { name, depth: self.scope_depth, captured: false });
         self.chunk.local_count = self.chunk.local_count.max(slot + 1);
         slot
     }
@@ -754,31 +712,26 @@ impl Compiler {
     // ── low-level emit ──
 
     fn emit_no_op(&mut self, op: OpCode) {
-        self.chunk
-            .write(Instruction::new_no_op(op), self.current_line);
+        self.chunk.write(Instruction::new_no_op(op), self.current_line);
     }
 
     fn emit(&mut self, op: OpCode, operand: u16) {
-        self.chunk
-            .write(Instruction::new_with_u16(op, operand), self.current_line);
+        self.chunk.write(Instruction::new_with_u16(op, operand), self.current_line);
     }
 
     fn emit_sub_op(&mut self, op: OpCode, sub_op: u8) {
-        self.chunk
-            .write(Instruction::new(op, 0, sub_op), self.current_line);
+        self.chunk.write(Instruction::new(op, 0, sub_op), self.current_line);
     }
 
     fn emit_jump(&mut self, op: OpCode) -> usize {
-        self.chunk
-            .write(Instruction::new_jump(op, 0), self.current_line);
+        self.chunk.write(Instruction::new_jump(op, 0), self.current_line);
         self.chunk.code.len() - 1
     }
 
     fn emit_jump_back(&mut self, op: OpCode, target: usize) {
         let offset = self.current_offset();
         let delta = target as i16 - offset as i16 - 1;
-        self.chunk
-            .write(Instruction::new_jump(op, delta), self.current_line);
+        self.chunk.write(Instruction::new_jump(op, delta), self.current_line);
     }
 
     fn patch_jump(&mut self, jump_site: usize) {
@@ -871,10 +824,7 @@ mod tests {
     #[test]
     fn test_compile_if_stmt() {
         let chunk = compile("if (true) { 1; } else { 2; }").unwrap();
-        let has_jump_false = chunk
-            .code
-            .iter()
-            .any(|inst| inst.opcode() == OpCode::JumpIfFalse);
+        let has_jump_false = chunk.code.iter().any(|inst| inst.opcode() == OpCode::JumpIfFalse);
         assert!(has_jump_false);
     }
 
@@ -882,10 +832,7 @@ mod tests {
     fn test_compile_while_loop() {
         let chunk = compile("while (true) { 1; }").unwrap();
         let has_jump = chunk.code.iter().any(|inst| inst.opcode() == OpCode::Jump);
-        let has_jump_false = chunk
-            .code
-            .iter()
-            .any(|inst| inst.opcode() == OpCode::JumpIfFalse);
+        let has_jump_false = chunk.code.iter().any(|inst| inst.opcode() == OpCode::JumpIfFalse);
         assert!(has_jump);
         assert!(has_jump_false);
     }
@@ -893,10 +840,7 @@ mod tests {
     #[test]
     fn test_compile_function() {
         let chunk = compile("function add(a, b) { return a + b; }").unwrap();
-        let has_new_func = chunk
-            .code
-            .iter()
-            .any(|inst| inst.opcode() == OpCode::NewFunction);
+        let has_new_func = chunk.code.iter().any(|inst| inst.opcode() == OpCode::NewFunction);
         assert!(has_new_func);
     }
 
@@ -910,20 +854,14 @@ mod tests {
     #[test]
     fn test_compile_object_literal() {
         let chunk = compile("({ a: 1, b: 2 });").unwrap();
-        let has_new_obj = chunk
-            .code
-            .iter()
-            .any(|inst| inst.opcode() == OpCode::NewObject);
+        let has_new_obj = chunk.code.iter().any(|inst| inst.opcode() == OpCode::NewObject);
         assert!(has_new_obj);
     }
 
     #[test]
     fn test_compile_array_literal() {
         let chunk = compile("[1, 2, 3];").unwrap();
-        let has_new_arr = chunk
-            .code
-            .iter()
-            .any(|inst| inst.opcode() == OpCode::NewArray);
+        let has_new_arr = chunk.code.iter().any(|inst| inst.opcode() == OpCode::NewArray);
         assert!(has_new_arr);
     }
 }

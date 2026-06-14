@@ -7,7 +7,10 @@ pub mod web;
 
 pub use directory::{DirectoryCreateTool, DirectoryListTool};
 pub use file::{FileGrepTool, FileInfoTool, FileReadTool, FileSearchTool, FileWriteTool};
-pub use file_ops::{FileAppendTool, FileCopyTool, FileDeleteTool, FileEditTool, FileExistsTool, FileGlobTool, FileMoveTool};
+pub use file_ops::{
+    FileAppendTool, FileCopyTool, FileDeleteTool, FileEditTool, FileExistsTool, FileGlobTool,
+    FileMoveTool,
+};
 pub use script::ScriptExecTool;
 pub use shell::ShellExecTool;
 pub use web::{WebDownloadTool, WebFetchTool};

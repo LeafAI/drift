@@ -11,10 +11,7 @@ use drift_script::{DriftValue, NativeFn};
 use crate::{error_object, require_string};
 
 pub fn all_bindings() -> Vec<(&'static str, NativeFn)> {
-    vec![
-        ("exec", native_shell_exec()),
-        ("spawn", native_shell_spawn()),
-    ]
+    vec![("exec", native_shell_exec()), ("spawn", native_shell_spawn())]
 }
 
 fn native_shell_exec() -> NativeFn {
@@ -57,28 +54,18 @@ fn native_shell_exec() -> NativeFn {
                     let code = output.status.code();
 
                     let mut map = HashMap::new();
-                    map.insert(
-                        "stdout".to_string(),
-                        DriftValue::String(Arc::new(stdout)),
-                    );
-                    map.insert(
-                        "stderr".to_string(),
-                        DriftValue::String(Arc::new(stderr)),
-                    );
+                    map.insert("stdout".to_string(), DriftValue::String(Arc::new(stdout)));
+                    map.insert("stderr".to_string(), DriftValue::String(Arc::new(stderr)));
                     map.insert(
                         "code".to_string(),
                         code.map_or(DriftValue::Null, |c| DriftValue::Number(c as f64)),
                     );
                     DriftValue::Object(map)
                 }
-                Ok(Err(e)) => error_object(&format!(
-                    "shell.exec: failed to execute command: {}",
-                    e
-                )),
-                Err(e) => error_object(&format!(
-                    "shell.exec: spawn_blocking failed: {}",
-                    e
-                )),
+                Ok(Err(e)) => {
+                    error_object(&format!("shell.exec: failed to execute command: {}", e))
+                }
+                Err(e) => error_object(&format!("shell.exec: spawn_blocking failed: {}", e)),
             }
         })
     })
@@ -115,10 +102,7 @@ fn native_shell_spawn() -> NativeFn {
                     map.insert("running".to_string(), DriftValue::Bool(true));
                     DriftValue::Object(map)
                 }
-                Err(e) => error_object(&format!(
-                    "shell.spawn: failed to spawn command: {}",
-                    e
-                )),
+                Err(e) => error_object(&format!("shell.spawn: failed to spawn command: {}", e)),
             }
         })
     })
@@ -237,11 +221,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_shell_exec_wrong_type() {
-        let result = call_native(
-            &native_shell_exec(),
-            vec![DriftValue::Number(42.0)],
-        )
-        .await;
+        let result = call_native(&native_shell_exec(), vec![DriftValue::Number(42.0)]).await;
 
         if let DriftValue::Object(map) = result {
             assert!(map.get("error").is_some());

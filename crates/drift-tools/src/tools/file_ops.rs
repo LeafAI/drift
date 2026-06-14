@@ -66,9 +66,9 @@ impl Tool for FileGlobTool {
         };
 
         let full_pattern = base_path.join(pattern);
-        let pattern_str = full_pattern.to_str().ok_or_else(|| {
-            ToolError::InvalidInput("failed to convert path to string".into())
-        })?;
+        let pattern_str = full_pattern
+            .to_str()
+            .ok_or_else(|| ToolError::InvalidInput("failed to convert path to string".into()))?;
 
         let entries = glob(pattern_str).map_err(|e| {
             ToolError::ExecutionError(format!("invalid glob pattern '{}': {}", pattern, e))
@@ -127,7 +127,8 @@ impl Tool for FileDeleteTool {
             },
             "required": ["path"],
             "additionalProperties": false
-        })).unwrap()
+        }))
+        .unwrap()
     }
 
     fn execute(
@@ -190,7 +191,8 @@ impl Tool for FileAppendTool {
             },
             "required": ["path", "content"],
             "additionalProperties": false
-        })).unwrap()
+        }))
+        .unwrap()
     }
 
     fn execute(
@@ -225,20 +227,13 @@ impl Tool for FileAppendTool {
         }
 
         use std::io::Write;
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-            .map_err(|e| {
+        let mut file =
+            std::fs::OpenOptions::new().create(true).append(true).open(path).map_err(|e| {
                 ToolError::ExecutionError(format!("failed to open {}: {}", path.display(), e))
             })?;
 
         file.write_all(content.as_bytes()).map_err(|e| {
-            ToolError::ExecutionError(format!(
-                "failed to append to {}: {}",
-                path.display(),
-                e
-            ))
+            ToolError::ExecutionError(format!("failed to append to {}: {}", path.display(), e))
         })?;
 
         Ok(serde_json::json!({
@@ -275,7 +270,8 @@ impl Tool for FileCopyTool {
             },
             "required": ["source", "destination"],
             "additionalProperties": false
-        })).unwrap()
+        }))
+        .unwrap()
     }
 
     fn execute(
@@ -367,7 +363,8 @@ impl Tool for FileMoveTool {
             },
             "required": ["source", "destination"],
             "additionalProperties": false
-        })).unwrap()
+        }))
+        .unwrap()
     }
 
     fn execute(
@@ -466,7 +463,8 @@ impl Tool for FileExistsTool {
             },
             "required": ["path"],
             "additionalProperties": false
-        })).unwrap()
+        }))
+        .unwrap()
     }
 
     fn execute(
@@ -478,9 +476,7 @@ impl Tool for FileExistsTool {
             .ok_or_else(|| ToolError::InvalidInput("missing 'path' field".into()))?;
 
         if path.is_empty() {
-            return Err(Box::new(ToolError::InvalidInput(
-                "path cannot be an empty string".into(),
-            )));
+            return Err(Box::new(ToolError::InvalidInput("path cannot be an empty string".into())));
         }
 
         let path = Path::new(path);
@@ -532,7 +528,8 @@ impl Tool for FileEditTool {
             },
             "required": ["path", "start_line", "end_line", "content"],
             "additionalProperties": false
-        })).unwrap()
+        }))
+        .unwrap()
     }
 
     fn execute(
@@ -543,10 +540,9 @@ impl Tool for FileEditTool {
             .as_str()
             .ok_or_else(|| ToolError::InvalidInput("missing 'path' field".into()))?;
 
-        let start_line = input["start_line"]
-            .as_u64()
-            .ok_or_else(|| ToolError::InvalidInput("missing or invalid 'start_line' field".into()))?
-            as usize;
+        let start_line = input["start_line"].as_u64().ok_or_else(|| {
+            ToolError::InvalidInput("missing or invalid 'start_line' field".into())
+        })? as usize;
 
         let end_line = input["end_line"]
             .as_u64()
@@ -574,15 +570,11 @@ impl Tool for FileEditTool {
         }
 
         if start_line < 1 {
-            return Err(Box::new(ToolError::InvalidInput(
-                "start_line must be >= 1".into(),
-            )));
+            return Err(Box::new(ToolError::InvalidInput("start_line must be >= 1".into())));
         }
 
         if start_line > end_line {
-            return Err(Box::new(ToolError::InvalidInput(
-                "start_line must be <= end_line".into(),
-            )));
+            return Err(Box::new(ToolError::InvalidInput("start_line must be <= end_line".into())));
         }
 
         let file_content = std::fs::read_to_string(path).map_err(|e| {
@@ -629,7 +621,7 @@ mod tests {
     use super::*;
     use std::fs;
     use std::io::Write;
-    use tempfile::{tempdir, NamedTempFile};
+    use tempfile::{NamedTempFile, tempdir};
 
     #[test]
     fn test_file_glob_tool_name() {
@@ -651,14 +643,8 @@ mod tests {
 
         assert_eq!(result["count"].as_u64().unwrap(), 2);
         assert_eq!(result["matches"].as_array().unwrap().len(), 2);
-        assert!(result["matches"]
-            .as_array()
-            .unwrap()
-            .contains(&serde_json::json!("file1.txt")));
-        assert!(result["matches"]
-            .as_array()
-            .unwrap()
-            .contains(&serde_json::json!("file2.txt")));
+        assert!(result["matches"].as_array().unwrap().contains(&serde_json::json!("file1.txt")));
+        assert!(result["matches"].as_array().unwrap().contains(&serde_json::json!("file2.txt")));
     }
 
     #[test]

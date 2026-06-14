@@ -306,13 +306,7 @@ impl CallFrame {
         upvalues: Vec<Arc<Mutex<Upvalue>>>,
         closure_env: Option<Arc<crate::environment::Environment>>,
     ) -> Self {
-        Self {
-            chunk,
-            ip: 0,
-            stack_start,
-            upvalues,
-            closure_env,
-        }
+        Self { chunk, ip: 0, stack_start, upvalues, closure_env }
     }
 }
 

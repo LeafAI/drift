@@ -8,11 +8,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use drift_script::{
-    compiler::Compiler,
-    chunk::VmResult,
-    DriftValue, Interpreter, ModuleError, ModuleLoader, PromiseHandle,
-    RuntimeError, ScriptParser, vm::Vm,
-    promise_all, promise_race,
+    DriftValue, Interpreter, ModuleError, ModuleLoader, PromiseHandle, RuntimeError, ScriptParser,
+    chunk::VmResult, compiler::Compiler, promise_all, promise_race, vm::Vm,
 };
 use drift_script_stdlib::BindingRegistry;
 use tempfile::TempDir;
@@ -35,9 +32,7 @@ async fn run_script_with_stdlib(source: &str) -> InterpretResult {
 
 fn run_script_vm(source: &str) -> VmResult {
     let stmts = ScriptParser::new().parse(source).expect("parse failed");
-    let chunk = Compiler::new()
-        .compile_module(&stmts)
-        .expect("compile failed");
+    let chunk = Compiler::new().compile_module(&stmts).expect("compile failed");
     let globals = Arc::new(drift_script::Environment::new());
     let mut vm = Vm::new(globals);
     vm.run(Arc::new(chunk))
@@ -158,11 +153,10 @@ async fn test_throw_uncaught_error() {
 
 #[tokio::test]
 async fn test_throw_with_try_catch() {
-    let result = run_script(
-        "let result = ''; try { throw 'caught'; } catch (e) { result = e; }; result",
-    )
-    .await
-    .unwrap();
+    let result =
+        run_script("let result = ''; try { throw 'caught'; } catch (e) { result = e; }; result")
+            .await
+            .unwrap();
     if let DriftValue::String(s) = result {
         assert_eq!(*s, "caught");
     } else {
@@ -172,11 +166,7 @@ async fn test_throw_with_try_catch() {
 
 #[tokio::test]
 async fn test_try_finally_executes() {
-    let result = run_script(
-        "let x = 0; try { x = 1; } finally { x = x + 10; }; x",
-    )
-    .await
-    .unwrap();
+    let result = run_script("let x = 0; try { x = 1; } finally { x = x + 10; }; x").await.unwrap();
     assert!(matches!(result, DriftValue::Number(11.0)));
 }
 
@@ -283,9 +273,7 @@ async fn test_nested_closures() {
 
 #[tokio::test]
 async fn test_arrow_expression_body() {
-    let result = run_script("const double = x => x * 2; double(11)")
-        .await
-        .unwrap();
+    let result = run_script("const double = x => x * 2; double(11)").await.unwrap();
     assert!(matches!(result, DriftValue::Number(22.0)));
 }
 
@@ -634,9 +622,8 @@ fn test_vm_closure_capture() {
 
 #[test]
 fn test_vm_for_of_loop() {
-    let result = run_script_vm(
-        "let sum = 0; for (const n of [1, 2, 3, 4, 5]) { sum = sum + n; } sum;",
-    );
+    let result =
+        run_script_vm("let sum = 0; for (const n of [1, 2, 3, 4, 5]) { sum = sum + n; } sum;");
     expect_vm_number(result, 15.0);
 }
 
@@ -657,15 +644,8 @@ fn test_vm_while_loop() {
 
 #[tokio::test]
 async fn test_vm_vs_tree_walker_consistency() {
-    let sources = vec![
-        "1 + 2 * 3",
-        "true ? 10 : 20",
-        "!false",
-        "-42",
-        "5 ** 3",
-        "const x = 10; x * 2",
-        "+5",
-    ];
+    let sources =
+        vec!["1 + 2 * 3", "true ? 10 : 20", "!false", "-42", "5 ** 3", "const x = 10; x * 2", "+5"];
 
     for source in sources {
         let vm_result = run_script_vm(source);
@@ -673,13 +653,19 @@ async fn test_vm_vs_tree_walker_consistency() {
 
         match (&vm_result, &tw_result) {
             (VmResult::Complete(v), Ok(t)) => {
-                assert_eq!(format!("{:?}", v), format!("{:?}", t),
-                    "Mismatch for source: {}", source);
+                assert_eq!(
+                    format!("{:?}", v),
+                    format!("{:?}", t),
+                    "Mismatch for source: {}",
+                    source
+                );
             }
             (VmResult::DelegateToTreeWalker(_), _) => {}
             _ => {
-                panic!("Inconsistent results for '{}': VM={:?}, TW={:?}",
-                    source, vm_result, tw_result);
+                panic!(
+                    "Inconsistent results for '{}': VM={:?}, TW={:?}",
+                    source, vm_result, tw_result
+                );
             }
         }
     }
@@ -902,7 +888,9 @@ async fn test_async_with_try_catch_combination() {
         let value = handle.get_value().expect("promise should be resolved");
         if let DriftValue::Object(map) = value {
             assert!(matches!(map.get("ok"), Some(DriftValue::Bool(false))));
-            assert!(matches!(map.get("error"), Some(DriftValue::String(s)) if s.as_str() == "operation failed"));
+            assert!(
+                matches!(map.get("error"), Some(DriftValue::String(s)) if s.as_str() == "operation failed")
+            );
         } else {
             panic!("expected object result, got {:?}", value);
         }
@@ -937,11 +925,7 @@ async fn test_object_with_embedded_functions() {
 async fn test_module_deep_import_chain() {
     let dir = TempDir::new().expect("failed to create temp dir");
 
-    write_temp_drift_file(
-        &dir,
-        "core/constants.drift",
-        "export const BASE_MULTIPLIER = 2;",
-    );
+    write_temp_drift_file(&dir, "core/constants.drift", "export const BASE_MULTIPLIER = 2;");
 
     write_temp_drift_file(
         &dir,

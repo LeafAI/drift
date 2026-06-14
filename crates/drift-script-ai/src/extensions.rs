@@ -7,8 +7,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use drift_provider::{DriftProviderConfig, ProviderRegistry};
-use drift_script::{BindingProvider, Environment};
 use drift_script::value::{DriftValue, NativeFn};
+use drift_script::{BindingProvider, Environment};
 use drift_tools::{Tool, ToolRegistry};
 use tokio::sync::Mutex;
 
@@ -55,11 +55,7 @@ impl ExtensionsBinding {
         provider_registry: Arc<Mutex<ProviderRegistry>>,
         middleware_hooks: Arc<Mutex<Vec<MiddlewareHook>>>,
     ) -> Self {
-        Self {
-            tool_registry,
-            provider_registry,
-            middleware_hooks,
-        }
+        Self { tool_registry, provider_registry, middleware_hooks }
     }
 
     /// Returns a reference to the tool registry.
@@ -86,7 +82,9 @@ impl ExtensionsBinding {
                 let name = match args.first() {
                     Some(DriftValue::String(s)) => s.as_ref().clone(),
                     _ => {
-                        return make_error("tool.register requires a name string as first argument");
+                        return make_error(
+                            "tool.register requires a name string as first argument",
+                        );
                     }
                 };
 
@@ -167,7 +165,8 @@ impl ExtensionsBinding {
                             serde_json::from_value(serde_json::json!({
                                 "type": "object",
                                 "additionalProperties": true
-                            })).unwrap()
+                            }))
+                            .unwrap()
                         })
                     }
 
@@ -179,29 +178,22 @@ impl ExtensionsBinding {
                         let args = vec![json_to_drift_value(input)];
                         let handler = self.handler.clone();
                         let result = tokio::task::block_in_place(move || {
-                            tokio::runtime::Handle::current().block_on(async { handler(args).await })
+                            tokio::runtime::Handle::current()
+                                .block_on(async { handler(args).await })
                         });
                         Ok(drift_value_to_json(&result))
                     }
                 }
 
-                let tool = ScriptTool {
-                    name: name.clone(),
-                    description,
-                    version,
-                    params_schema,
-                    handler,
-                };
+                let tool =
+                    ScriptTool { name: name.clone(), description, version, params_schema, handler };
 
                 let mut registry = tool_registry.lock().await;
                 registry.register(&name, tool);
 
                 let mut obj = HashMap::new();
                 obj.insert("success".to_string(), DriftValue::Bool(true));
-                obj.insert(
-                    "tool".to_string(),
-                    DriftValue::String(Arc::new(name)),
-                );
+                obj.insert("tool".to_string(), DriftValue::String(Arc::new(name)));
                 DriftValue::Object(obj)
             })
         })
@@ -216,7 +208,9 @@ impl ExtensionsBinding {
                 let name = match args.first() {
                     Some(DriftValue::String(s)) => s.as_ref().clone(),
                     _ => {
-                        return make_error("provider.register requires a name string as first argument");
+                        return make_error(
+                            "provider.register requires a name string as first argument",
+                        );
                     }
                 };
 
@@ -266,10 +260,7 @@ impl ExtensionsBinding {
                     Ok(_) => {
                         let mut obj = HashMap::new();
                         obj.insert("success".to_string(), DriftValue::Bool(true));
-                        obj.insert(
-                            "provider".to_string(),
-                            DriftValue::String(Arc::new(name)),
-                        );
+                        obj.insert("provider".to_string(), DriftValue::String(Arc::new(name)));
                         DriftValue::Object(obj)
                     }
                     Err(e) => make_error(&e.to_string()),
@@ -307,10 +298,7 @@ impl ExtensionsBinding {
                     );
                 }
 
-                let hook = MiddlewareHook {
-                    pre_request,
-                    post_response,
-                };
+                let hook = MiddlewareHook { pre_request, post_response };
 
                 let mut hooks = middleware_hooks.lock().await;
                 hooks.push(hook);
@@ -337,10 +325,8 @@ impl BindingProvider for ExtensionsBinding {
 
     fn inject(&self, env: &Arc<Environment>) {
         let mut tool_obj = HashMap::new();
-        tool_obj.insert(
-            "register".to_string(),
-            DriftValue::NativeFunction(self.tool_register_fn()),
-        );
+        tool_obj
+            .insert("register".to_string(), DriftValue::NativeFunction(self.tool_register_fn()));
 
         let mut provider_obj = HashMap::new();
         provider_obj.insert(
@@ -349,10 +335,7 @@ impl BindingProvider for ExtensionsBinding {
         );
 
         let mut llm_obj = HashMap::new();
-        llm_obj.insert(
-            "use".to_string(),
-            DriftValue::NativeFunction(self.llm_use_fn()),
-        );
+        llm_obj.insert("use".to_string(), DriftValue::NativeFunction(self.llm_use_fn()));
 
         let mut extensions_obj = HashMap::new();
         extensions_obj.insert("tool".to_string(), DriftValue::Object(tool_obj));
@@ -366,10 +349,7 @@ impl BindingProvider for ExtensionsBinding {
 fn make_error(message: &str) -> DriftValue {
     let mut obj = HashMap::new();
     obj.insert("success".to_string(), DriftValue::Bool(false));
-    obj.insert(
-        "error".to_string(),
-        DriftValue::String(Arc::new(message.to_string())),
-    );
+    obj.insert("error".to_string(), DriftValue::String(Arc::new(message.to_string())));
     DriftValue::Object(obj)
 }
 
@@ -391,9 +371,7 @@ fn json_to_drift_value(json: &serde_json::Value) -> DriftValue {
             DriftValue::Array(arr.iter().map(json_to_drift_value).collect())
         }
         serde_json::Value::Object(obj) => DriftValue::Object(
-            obj.iter()
-                .map(|(k, v)| (k.clone(), json_to_drift_value(v)))
-                .collect(),
+            obj.iter().map(|(k, v)| (k.clone(), json_to_drift_value(v))).collect(),
         ),
     }
 }
@@ -410,14 +388,12 @@ fn drift_value_to_json(value: &DriftValue) -> serde_json::Value {
             serde_json::Value::Array(arr.iter().map(drift_value_to_json).collect())
         }
         DriftValue::Object(obj) => serde_json::Value::Object(
-            obj.iter()
-                .map(|(k, v)| (k.clone(), drift_value_to_json(v)))
-                .collect(),
+            obj.iter().map(|(k, v)| (k.clone(), drift_value_to_json(v))).collect(),
         ),
-        DriftValue::Function(_) | DriftValue::NativeFunction(_) | DriftValue::Promise(_)
-        | DriftValue::Regex { .. } => {
-            serde_json::Value::Null
-        }
+        DriftValue::Function(_)
+        | DriftValue::NativeFunction(_)
+        | DriftValue::Promise(_)
+        | DriftValue::Regex { .. } => serde_json::Value::Null,
     }
 }
 
@@ -572,10 +548,12 @@ mod tests {
         binding.inject(&env);
 
         let register_fn = env.get("extensions").and_then(|ext| match ext {
-            DriftValue::Object(ext_obj) => ext_obj.get("provider").and_then(|provider| match provider {
-                DriftValue::Object(provider_obj) => provider_obj.get("register").cloned(),
-                _ => None,
-            }),
+            DriftValue::Object(ext_obj) => {
+                ext_obj.get("provider").and_then(|provider| match provider {
+                    DriftValue::Object(provider_obj) => provider_obj.get("register").cloned(),
+                    _ => None,
+                })
+            }
             _ => None,
         });
 
@@ -583,14 +561,8 @@ mod tests {
 
         if let DriftValue::NativeFunction(f) = register_fn.unwrap() {
             let mut config = HashMap::new();
-            config.insert(
-                "type".to_string(),
-                DriftValue::String(Arc::new("openai".to_string())),
-            );
-            config.insert(
-                "model".to_string(),
-                DriftValue::String(Arc::new("gpt-4o".to_string())),
-            );
+            config.insert("type".to_string(), DriftValue::String(Arc::new("openai".to_string())));
+            config.insert("model".to_string(), DriftValue::String(Arc::new("gpt-4o".to_string())));
             config.insert(
                 "api_key".to_string(),
                 DriftValue::String(Arc::new("test-key".to_string())),
@@ -615,19 +587,18 @@ mod tests {
         binding.inject(&env);
 
         let register_fn = env.get("extensions").and_then(|ext| match ext {
-            DriftValue::Object(ext_obj) => ext_obj.get("provider").and_then(|provider| match provider {
-                DriftValue::Object(provider_obj) => provider_obj.get("register").cloned(),
-                _ => None,
-            }),
+            DriftValue::Object(ext_obj) => {
+                ext_obj.get("provider").and_then(|provider| match provider {
+                    DriftValue::Object(provider_obj) => provider_obj.get("register").cloned(),
+                    _ => None,
+                })
+            }
             _ => None,
         });
 
         if let DriftValue::NativeFunction(f) = register_fn.unwrap() {
             let mut config = HashMap::new();
-            config.insert(
-                "model".to_string(),
-                DriftValue::String(Arc::new("gpt-4o".to_string())),
-            );
+            config.insert("model".to_string(), DriftValue::String(Arc::new("gpt-4o".to_string())));
 
             let result = f(vec![
                 DriftValue::String(Arc::new("my_provider".to_string())),
@@ -668,10 +639,7 @@ mod tests {
             });
 
             let mut middleware = HashMap::new();
-            middleware.insert(
-                "pre_request".to_string(),
-                DriftValue::NativeFunction(pre),
-            );
+            middleware.insert("pre_request".to_string(), DriftValue::NativeFunction(pre));
 
             let result = f(vec![DriftValue::Object(middleware)]).await;
 
@@ -703,22 +671,12 @@ mod tests {
         });
 
         if let DriftValue::NativeFunction(f) = use_fn.unwrap() {
-            let pre: NativeFn = Arc::new(|args| {
-                Box::pin(async move { args[0].clone() })
-            });
-            let post: NativeFn = Arc::new(|args| {
-                Box::pin(async move { args[0].clone() })
-            });
+            let pre: NativeFn = Arc::new(|args| Box::pin(async move { args[0].clone() }));
+            let post: NativeFn = Arc::new(|args| Box::pin(async move { args[0].clone() }));
 
             let mut middleware = HashMap::new();
-            middleware.insert(
-                "pre_request".to_string(),
-                DriftValue::NativeFunction(pre),
-            );
-            middleware.insert(
-                "post_response".to_string(),
-                DriftValue::NativeFunction(post),
-            );
+            middleware.insert("pre_request".to_string(), DriftValue::NativeFunction(pre));
+            middleware.insert("post_response".to_string(), DriftValue::NativeFunction(post));
 
             let result = f(vec![DriftValue::Object(middleware)]).await;
 

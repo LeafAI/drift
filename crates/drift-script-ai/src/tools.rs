@@ -8,9 +8,9 @@ use std::sync::Arc;
 
 use drift_script::value::{DriftValue, NativeFn};
 use drift_script::{BindingProvider, Environment};
-use drift_tools::ToolRegistry;
 #[cfg(test)]
 use drift_tools::Tool;
+use drift_tools::ToolRegistry;
 use tokio::sync::Mutex;
 
 use crate::mcp::{drift_value_to_json, extract_string, json_to_drift_value};
@@ -26,9 +26,7 @@ impl ToolsBinding {
     }
 
     pub fn with_registry(registry: Arc<Mutex<ToolRegistry>>) -> Self {
-        Self {
-            registry: Some(registry),
-        }
+        Self { registry: Some(registry) }
     }
 
     fn call_fn(&self) -> NativeFn {
@@ -54,12 +52,7 @@ impl ToolsBinding {
                 let guard = registry.lock().await;
                 let tool = match guard.get(&name) {
                     Some(t) => t,
-                    None => {
-                        return make_error(&format!(
-                            "tools.call: tool '{}' not found",
-                            name
-                        ))
-                    }
+                    None => return make_error(&format!("tools.call: tool '{}' not found", name)),
                 };
                 match tool.execute(&arguments_json) {
                     Ok(result) => make_success(result),
@@ -97,18 +90,12 @@ impl ToolsBinding {
                             let tool = guard.get(&name)?;
                             let schema = tool.parameters_schema();
                             let schema_json =
-                                serde_json::to_value(&schema)
-                                    .unwrap_or(serde_json::json!({}));
+                                serde_json::to_value(&schema).unwrap_or(serde_json::json!({}));
                             let mut obj = HashMap::new();
-                            obj.insert(
-                                "name".to_string(),
-                                DriftValue::String(Arc::new(name)),
-                            );
+                            obj.insert("name".to_string(), DriftValue::String(Arc::new(name)));
                             obj.insert(
                                 "description".to_string(),
-                                DriftValue::String(Arc::new(
-                                    tool.description().to_string(),
-                                )),
+                                DriftValue::String(Arc::new(tool.description().to_string())),
                             );
                             obj.insert(
                                 "inputSchema".to_string(),
@@ -119,11 +106,8 @@ impl ToolsBinding {
                         .collect();
                     DriftValue::Array(tools)
                 } else {
-                    let names: Vec<DriftValue> = guard
-                        .list()
-                        .into_iter()
-                        .map(|n| DriftValue::String(Arc::new(n)))
-                        .collect();
+                    let names: Vec<DriftValue> =
+                        guard.list().into_iter().map(|n| DriftValue::String(Arc::new(n))).collect();
                     DriftValue::Array(names)
                 }
             })
@@ -138,14 +122,8 @@ impl BindingProvider for ToolsBinding {
 
     fn inject(&self, env: &Arc<Environment>) {
         let mut obj = HashMap::new();
-        obj.insert(
-            "call".to_string(),
-            DriftValue::NativeFunction(self.call_fn()),
-        );
-        obj.insert(
-            "list".to_string(),
-            DriftValue::NativeFunction(self.list_fn()),
-        );
+        obj.insert("call".to_string(), DriftValue::NativeFunction(self.call_fn()));
+        obj.insert("list".to_string(), DriftValue::NativeFunction(self.list_fn()));
         env.define_const("tools".to_string(), DriftValue::Object(obj));
     }
 }
@@ -153,10 +131,7 @@ impl BindingProvider for ToolsBinding {
 fn make_error(message: &str) -> DriftValue {
     let mut obj = HashMap::new();
     obj.insert("success".to_string(), DriftValue::Bool(false));
-    obj.insert(
-        "error".to_string(),
-        DriftValue::String(Arc::new(message.to_string())),
-    );
+    obj.insert("error".to_string(), DriftValue::String(Arc::new(message.to_string())));
     DriftValue::Object(obj)
 }
 
@@ -272,11 +247,9 @@ mod tests {
         let env = Arc::new(Environment::new());
         binding.inject(&env);
 
-        let result = call(
-            get_call_fn(&env),
-            vec![DriftValue::String(Arc::new("nonexistent".to_string()))],
-        )
-        .await;
+        let result =
+            call(get_call_fn(&env), vec![DriftValue::String(Arc::new("nonexistent".to_string()))])
+                .await;
 
         match result {
             DriftValue::Object(obj) => {

@@ -41,14 +41,10 @@ fn native_process_chdir() -> NativeFn {
 
             match std::env::set_current_dir(&path) {
                 Ok(()) => {
-                    let new_cwd = std::env::current_dir()
-                        .map(|p| p.display().to_string())
-                        .unwrap_or(path);
+                    let new_cwd =
+                        std::env::current_dir().map(|p| p.display().to_string()).unwrap_or(path);
                     let mut map = HashMap::new();
-                    map.insert(
-                        "cwd".to_string(),
-                        DriftValue::String(Arc::new(new_cwd)),
-                    );
+                    map.insert("cwd".to_string(), DriftValue::String(Arc::new(new_cwd)));
                     DriftValue::Object(map)
                 }
                 Err(e) => error_object(&format!("process.chdir: {}", e)),
@@ -110,9 +106,7 @@ mod tests {
     async fn test_process_chdir_nonexistent() {
         let result = call_native(
             &native_process_chdir(),
-            vec![DriftValue::String(Arc::new(
-                "/nonexistent/directory/path".to_string(),
-            ))],
+            vec![DriftValue::String(Arc::new("/nonexistent/directory/path".to_string()))],
         )
         .await;
 

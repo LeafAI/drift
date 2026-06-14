@@ -7,8 +7,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use drift_script::{
-    DriftValue, Interpreter, ModuleError, ModuleLoader, PromiseHandle,
-    RuntimeError, ScriptParser,
+    DriftValue, Interpreter, ModuleError, ModuleLoader, PromiseHandle, RuntimeError, ScriptParser,
     promise_all, promise_race,
 };
 use drift_script_stdlib::BindingRegistry;
@@ -66,17 +65,13 @@ async fn test_const_reassignment_errors() {
 
 #[tokio::test]
 async fn test_if_else_branch_true() {
-    let result = run_script("if (1 > 0) { 100 } else { 200 }")
-        .await
-        .unwrap();
+    let result = run_script("if (1 > 0) { 100 } else { 200 }").await.unwrap();
     assert!(matches!(result, DriftValue::Number(100.0)));
 }
 
 #[tokio::test]
 async fn test_if_else_branch_false() {
-    let result = run_script("if (1 < 0) { 100 } else { 200 }")
-        .await
-        .unwrap();
+    let result = run_script("if (1 < 0) { 100 } else { 200 }").await.unwrap();
     assert!(matches!(result, DriftValue::Number(200.0)));
 }
 
@@ -88,35 +83,35 @@ async fn test_if_without_else_when_false() {
 
 #[tokio::test]
 async fn test_while_loop_accumulation() {
-    let result = run_script("let sum = 0; let i = 1; while (i <= 5) { sum = sum + i; i = i + 1; }; sum")
-        .await
-        .unwrap();
+    let result =
+        run_script("let sum = 0; let i = 1; while (i <= 5) { sum = sum + i; i = i + 1; }; sum")
+            .await
+            .unwrap();
     assert!(matches!(result, DriftValue::Number(15.0)));
 }
 
 #[tokio::test]
 async fn test_for_of_loop_iteration() {
-    let result = run_script("let product = 1; for (const n of [2, 3, 4]) { product = product * n; }; product")
-        .await
-        .unwrap();
+    let result = run_script(
+        "let product = 1; for (const n of [2, 3, 4]) { product = product * n; }; product",
+    )
+    .await
+    .unwrap();
     assert!(matches!(result, DriftValue::Number(24.0)));
 }
 
 #[tokio::test]
 async fn test_function_declaration_and_call() {
-    let result = run_script("function double(x) { return x * 2; } double(21)")
-        .await
-        .unwrap();
+    let result = run_script("function double(x) { return x * 2; } double(21)").await.unwrap();
     assert!(matches!(result, DriftValue::Number(42.0)));
 }
 
 #[tokio::test]
 async fn test_nested_function_calls() {
-    let result = run_script(
-        "function outer() { function inner() { return 42; } return inner(); } outer()",
-    )
-    .await
-    .unwrap();
+    let result =
+        run_script("function outer() { function inner() { return 42; } return inner(); } outer()")
+            .await
+            .unwrap();
     assert!(matches!(result, DriftValue::Number(42.0)));
 }
 
@@ -132,17 +127,13 @@ async fn test_closure_captures_outer_variable() {
 
 #[tokio::test]
 async fn test_arrow_function() {
-    let result = run_script("const square = x => x * x; square(7)")
-        .await
-        .unwrap();
+    let result = run_script("const square = x => x * x; square(7)").await.unwrap();
     assert!(matches!(result, DriftValue::Number(49.0)));
 }
 
 #[tokio::test]
 async fn test_try_catch_error_handling() {
-    let result = run_script("try { throw 'boom'; } catch (e) { e }")
-        .await
-        .unwrap();
+    let result = run_script("try { throw 'boom'; } catch (e) { e }").await.unwrap();
     if let DriftValue::String(s) = result {
         assert_eq!(*s, "boom");
     } else {
@@ -172,9 +163,7 @@ async fn test_null_equality() {
 
 #[tokio::test]
 async fn test_string_concatenation() {
-    let result = run_script("'hello' + ' ' + 'world'")
-        .await
-        .unwrap();
+    let result = run_script("'hello' + ' ' + 'world'").await.unwrap();
     if let DriftValue::String(s) = result {
         assert_eq!(*s, "hello world");
     } else {
@@ -184,9 +173,7 @@ async fn test_string_concatenation() {
 
 #[tokio::test]
 async fn test_template_literal() {
-    let result = run_script("const name = 'drift'; `Hello ${name}!`")
-        .await
-        .unwrap();
+    let result = run_script("const name = 'drift'; `Hello ${name}!`").await.unwrap();
     if let DriftValue::String(s) = result {
         assert_eq!(*s, "Hello drift!");
     } else {
@@ -211,17 +198,13 @@ async fn test_array_literal() {
 
 #[tokio::test]
 async fn test_object_literal_and_member_access() {
-    let result = run_script("const obj = { x: 5, y: 10 }; obj.x + obj.y")
-        .await
-        .unwrap();
+    let result = run_script("const obj = { x: 5, y: 10 }; obj.x + obj.y").await.unwrap();
     assert!(matches!(result, DriftValue::Number(15.0)));
 }
 
 #[tokio::test]
 async fn test_block_scope_isolation() {
-    let result = run_script("const x = 1; { const x = 999; }; x")
-        .await
-        .unwrap();
+    let result = run_script("const x = 1; { const x = 999; }; x").await.unwrap();
     assert!(matches!(result, DriftValue::Number(1.0)));
 }
 
@@ -507,11 +490,7 @@ async fn test_import_export_const() {
 #[tokio::test]
 async fn test_import_export_function() {
     let dir = TempDir::new().expect("failed to create temp dir");
-    write_temp_drift_file(
-        &dir,
-        "math.drift",
-        "export function add(a, b) { return a + b; }",
-    );
+    write_temp_drift_file(&dir, "math.drift", "export function add(a, b) { return a + b; }");
     write_temp_drift_file(
         &dir,
         "main.drift",
@@ -555,16 +534,8 @@ async fn test_multiple_exports_from_single_module() {
 #[tokio::test]
 async fn test_circular_dependency_detection() {
     let dir = TempDir::new().expect("failed to create temp dir");
-    write_temp_drift_file(
-        &dir,
-        "a.drift",
-        "import { b } from './b.drift'; export const a = 1;",
-    );
-    write_temp_drift_file(
-        &dir,
-        "b.drift",
-        "import { a } from './a.drift'; export const b = 2;",
-    );
+    write_temp_drift_file(&dir, "a.drift", "import { b } from './b.drift'; export const a = 1;");
+    write_temp_drift_file(&dir, "b.drift", "import { a } from './a.drift'; export const b = 2;");
 
     let a_path = dir.path().join("a.drift");
     let mut loader = ModuleLoader::new();
@@ -584,11 +555,7 @@ async fn test_circular_dependency_detection() {
 async fn test_import_not_found_error() {
     let dir = TempDir::new().expect("failed to create temp dir");
     write_temp_drift_file(&dir, "lib.drift", "export const foo = 1;");
-    write_temp_drift_file(
-        &dir,
-        "main.drift",
-        "import { nonexistent } from './lib.drift';",
-    );
+    write_temp_drift_file(&dir, "main.drift", "import { nonexistent } from './lib.drift';");
 
     let main_path = dir.path().join("main.drift");
     let mut loader = ModuleLoader::new();
@@ -607,11 +574,7 @@ async fn test_import_not_found_error() {
 #[tokio::test]
 async fn test_file_not_found_error() {
     let dir = TempDir::new().expect("failed to create temp dir");
-    write_temp_drift_file(
-        &dir,
-        "main.drift",
-        "import { foo } from './nonexistent.drift';",
-    );
+    write_temp_drift_file(&dir, "main.drift", "import { foo } from './nonexistent.drift';");
 
     let main_path = dir.path().join("main.drift");
     let mut loader = ModuleLoader::new();
@@ -629,11 +592,7 @@ async fn test_file_not_found_error() {
 #[tokio::test]
 async fn test_non_relative_import_error() {
     let dir = TempDir::new().expect("failed to create temp dir");
-    write_temp_drift_file(
-        &dir,
-        "main.drift",
-        "import { foo } from 'some-package';",
-    );
+    write_temp_drift_file(&dir, "main.drift", "import { foo } from 'some-package';");
 
     let main_path = dir.path().join("main.drift");
     let mut loader = ModuleLoader::new();
@@ -651,11 +610,7 @@ async fn test_non_relative_import_error() {
 #[tokio::test]
 async fn test_namespace_import() {
     let dir = TempDir::new().expect("failed to create temp dir");
-    write_temp_drift_file(
-        &dir,
-        "math.drift",
-        "export const add = 1; export const sub = 2;",
-    );
+    write_temp_drift_file(&dir, "math.drift", "export const add = 1; export const sub = 2;");
     write_temp_drift_file(
         &dir,
         "main.drift",
@@ -751,11 +706,7 @@ async fn test_module_caching() {
 #[tokio::test]
 async fn test_nested_directory_import() {
     let dir = TempDir::new().expect("failed to create temp dir");
-    write_temp_drift_file(
-        &dir,
-        "utils/math.drift",
-        "export function square(x) { return x * x; }",
-    );
+    write_temp_drift_file(&dir, "utils/math.drift", "export function square(x) { return x * x; }");
     write_temp_drift_file(
         &dir,
         "main.drift",
@@ -793,10 +744,7 @@ async fn test_fs_write_and_read_roundtrip() {
         panic!("expected object, got {:?}", result);
     }
 
-    assert_eq!(
-        std::fs::read_to_string(&file_path).unwrap(),
-        "hello from drift"
-    );
+    assert_eq!(std::fs::read_to_string(&file_path).unwrap(), "hello from drift");
 
     let read_source = format!("fs.read('{}')", path_str);
     let result = run_script_with_stdlib(&read_source).await.unwrap();

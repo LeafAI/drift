@@ -8,8 +8,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use drift_core::SessionManager;
-use drift_script::{BindingProvider, Environment};
 use drift_script::value::{DriftValue, NativeFn};
+use drift_script::{BindingProvider, Environment};
 use tokio::sync::{Mutex, mpsc};
 
 /// ACP binding provider that wraps session management and channel IO.
@@ -76,18 +76,9 @@ impl AcpBinding {
                 let session = session_manager.create_session(name).await;
 
                 let mut obj = HashMap::new();
-                obj.insert(
-                    "id".to_string(),
-                    DriftValue::String(Arc::new(session.id.0)),
-                );
-                obj.insert(
-                    "name".to_string(),
-                    DriftValue::String(Arc::new(session.name)),
-                );
-                obj.insert(
-                    "created_at".to_string(),
-                    DriftValue::Number(session.created_at as f64),
-                );
+                obj.insert("id".to_string(), DriftValue::String(Arc::new(session.id.0)));
+                obj.insert("name".to_string(), DriftValue::String(Arc::new(session.name)));
+                obj.insert("created_at".to_string(), DriftValue::Number(session.created_at as f64));
                 obj.insert("success".to_string(), DriftValue::Bool(true));
 
                 DriftValue::Object(obj)
@@ -107,14 +98,8 @@ impl AcpBinding {
                     .into_iter()
                     .map(|session| {
                         let mut obj = HashMap::new();
-                        obj.insert(
-                            "id".to_string(),
-                            DriftValue::String(Arc::new(session.id.0)),
-                        );
-                        obj.insert(
-                            "name".to_string(),
-                            DriftValue::String(Arc::new(session.name)),
-                        );
+                        obj.insert("id".to_string(), DriftValue::String(Arc::new(session.id.0)));
+                        obj.insert("name".to_string(), DriftValue::String(Arc::new(session.name)));
                         obj.insert(
                             "created_at".to_string(),
                             DriftValue::Number(session.created_at as f64),
@@ -145,10 +130,7 @@ impl AcpBinding {
 
                 let mut obj = HashMap::new();
                 obj.insert("closed".to_string(), DriftValue::Number(count as f64));
-                obj.insert(
-                    "total".to_string(),
-                    DriftValue::Number(sessions.len() as f64),
-                );
+                obj.insert("total".to_string(), DriftValue::Number(sessions.len() as f64));
                 obj.insert("success".to_string(), DriftValue::Bool(true));
                 DriftValue::Object(obj)
             })
@@ -187,9 +169,7 @@ impl AcpBinding {
                     result.insert("success".to_string(), DriftValue::Bool(false));
                     result.insert(
                         "error".to_string(),
-                        DriftValue::String(Arc::new(
-                            "not connected to ACP channel".to_string(),
-                        )),
+                        DriftValue::String(Arc::new("not connected to ACP channel".to_string())),
                     );
                 }
                 DriftValue::Object(result)
@@ -206,10 +186,7 @@ impl AcpBinding {
             Box::pin(async move {
                 let mut result = HashMap::new();
                 let text = inbox.lock().await.clone().unwrap_or_default();
-                result.insert(
-                    "text".to_string(),
-                    DriftValue::String(Arc::new(text)),
-                );
+                result.insert("text".to_string(), DriftValue::String(Arc::new(text)));
                 DriftValue::Object(result)
             })
         })
@@ -228,10 +205,7 @@ impl BindingProvider for AcpBinding {
             "listSessions".to_string(),
             DriftValue::NativeFunction(self.list_sessions_fn()),
         );
-        acp_obj.insert(
-            "closeAll".to_string(),
-            DriftValue::NativeFunction(self.close_all_fn()),
-        );
+        acp_obj.insert("closeAll".to_string(), DriftValue::NativeFunction(self.close_all_fn()));
         acp_obj.insert("send".to_string(), DriftValue::NativeFunction(self.send_fn()));
         acp_obj.insert("receive".to_string(), DriftValue::NativeFunction(self.receive_fn()));
         env.define_const("acp".to_string(), DriftValue::Object(acp_obj));

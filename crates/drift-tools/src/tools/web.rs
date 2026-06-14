@@ -26,7 +26,8 @@ impl Tool for WebFetchTool {
             },
             "required": ["url"],
             "additionalProperties": false
-        })).unwrap()
+        }))
+        .unwrap()
     }
 
     fn execute(
@@ -38,14 +39,12 @@ impl Tool for WebFetchTool {
             .ok_or_else(|| ToolError::InvalidInput("missing 'url' field".into()))?;
 
         if url.is_empty() {
-            return Err(Box::new(ToolError::InvalidInput(
-                "url must not be empty".into(),
-            )));
+            return Err(Box::new(ToolError::InvalidInput("url must not be empty".into())));
         }
 
-        let response = ureq::get(url).call().map_err(|e| {
-            ToolError::ExecutionError(format!("HTTP request failed: {}", e))
-        })?;
+        let response = ureq::get(url)
+            .call()
+            .map_err(|e| ToolError::ExecutionError(format!("HTTP request failed: {}", e)))?;
 
         let status = response.status();
         let body = response.into_string().map_err(|e| {
@@ -87,7 +86,8 @@ impl Tool for WebDownloadTool {
             },
             "required": ["url", "destination"],
             "additionalProperties": false
-        })).unwrap()
+        }))
+        .unwrap()
     }
 
     fn execute(
@@ -103,15 +103,11 @@ impl Tool for WebDownloadTool {
             .ok_or_else(|| ToolError::InvalidInput("missing 'destination' field".into()))?;
 
         if url.is_empty() {
-            return Err(Box::new(ToolError::InvalidInput(
-                "url must not be empty".into(),
-            )));
+            return Err(Box::new(ToolError::InvalidInput("url must not be empty".into())));
         }
 
         if destination.is_empty() {
-            return Err(Box::new(ToolError::InvalidInput(
-                "destination must not be empty".into(),
-            )));
+            return Err(Box::new(ToolError::InvalidInput("destination must not be empty".into())));
         }
 
         let dest_path = Path::new(destination);
@@ -132,9 +128,9 @@ impl Tool for WebDownloadTool {
             })?;
         }
 
-        let response = ureq::get(url).call().map_err(|e| {
-            ToolError::ExecutionError(format!("HTTP request failed: {}", e))
-        })?;
+        let response = ureq::get(url)
+            .call()
+            .map_err(|e| ToolError::ExecutionError(format!("HTTP request failed: {}", e)))?;
 
         let status = response.status();
         if status != 200 {

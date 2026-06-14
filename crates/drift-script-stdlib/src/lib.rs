@@ -28,10 +28,7 @@ pub struct BindingRegistry {
 
 impl BindingRegistry {
     pub fn new() -> Self {
-        let mut registry = Self {
-            modules: HashMap::new(),
-            globals: HashMap::new(),
-        };
+        let mut registry = Self { modules: HashMap::new(), globals: HashMap::new() };
         registry.register_fs();
         registry.register_shell();
         registry.register_http();
@@ -49,15 +46,10 @@ impl BindingRegistry {
         for (module_name, functions) in &self.modules {
             let mut module_map = HashMap::new();
             for (fn_name, native_fn) in functions {
-                module_map.insert(
-                    fn_name.clone(),
-                    DriftValue::NativeFunction(Arc::clone(native_fn)),
-                );
+                module_map
+                    .insert(fn_name.clone(), DriftValue::NativeFunction(Arc::clone(native_fn)));
             }
-            interp.env().define_const(
-                module_name.clone(),
-                DriftValue::Object(module_map),
-            );
+            interp.env().define_const(module_name.clone(), DriftValue::Object(module_map));
         }
 
         for (name, value) in &self.globals {
@@ -66,10 +58,8 @@ impl BindingRegistry {
     }
 
     fn register_module(&mut self, module_name: &str, functions: Vec<(&str, NativeFn)>) {
-        let map: HashMap<String, NativeFn> = functions
-            .into_iter()
-            .map(|(name, func)| (name.to_string(), func))
-            .collect();
+        let map: HashMap<String, NativeFn> =
+            functions.into_iter().map(|(name, func)| (name.to_string(), func)).collect();
         self.modules.insert(module_name.to_string(), map);
     }
 
@@ -117,7 +107,8 @@ impl BindingRegistry {
         let bindings = console::all_bindings();
         let mut console_map = HashMap::new();
         for (name, native_fn) in bindings {
-            console_map.insert(name.to_string(), DriftValue::NativeFunction(Arc::clone(&native_fn)));
+            console_map
+                .insert(name.to_string(), DriftValue::NativeFunction(Arc::clone(&native_fn)));
         }
         self.register_global("console", DriftValue::Object(console_map));
     }
@@ -138,11 +129,7 @@ fn require_string(args: &[DriftValue], index: usize, name: &str) -> Result<Strin
             index,
             other.type_name()
         ))),
-        None => Err(error_object(&format!(
-            "{}: missing argument at position {}",
-            name,
-            index
-        ))),
+        None => Err(error_object(&format!("{}: missing argument at position {}", name, index))),
     }
 }
 
