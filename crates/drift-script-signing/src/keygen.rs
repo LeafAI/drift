@@ -38,9 +38,7 @@ pub enum KeyError {
 
 /// Returns the default Drift keys directory: `~/.drift/keys/`.
 pub fn default_keys_dir() -> Result<PathBuf, KeyError> {
-    dirs::home_dir()
-        .ok_or(KeyError::HomeDirNotFound)
-        .map(|home| home.join(".drift").join("keys"))
+    dirs::home_dir().ok_or(KeyError::HomeDirNotFound).map(|home| home.join(".drift").join("keys"))
 }
 
 /// Returns the default trusted keys directory: `~/.drift/keys/trusted/`.
@@ -161,8 +159,8 @@ pub fn load_verifying_key() -> Result<VerifyingKey, KeyError> {
 
 /// Loads a verifying key from a specific path.
 pub fn load_verifying_key_from(path: &Path) -> Result<VerifyingKey, KeyError> {
-    let content = fs::read_to_string(path)
-        .map_err(|e| KeyError::ReadFailed(path.to_path_buf(), e))?;
+    let content =
+        fs::read_to_string(path).map_err(|e| KeyError::ReadFailed(path.to_path_buf(), e))?;
     let trimmed = content.trim();
 
     let bytes = base64_decode(trimmed)
@@ -199,8 +197,8 @@ pub fn load_trusted_keys_from(trusted_dir: &Path) -> Result<Vec<VerifyingKey>, K
         return Ok(keys);
     }
 
-    for entry in fs::read_dir(trusted_dir)
-        .map_err(|e| KeyError::ReadFailed(trusted_dir.to_path_buf(), e))?
+    for entry in
+        fs::read_dir(trusted_dir).map_err(|e| KeyError::ReadFailed(trusted_dir.to_path_buf(), e))?
     {
         let entry = entry.map_err(|e| KeyError::ReadFailed(trusted_dir.to_path_buf(), e))?;
         let path = entry.path();
@@ -223,9 +221,7 @@ fn base64_encode(bytes: &[u8]) -> String {
 }
 
 fn base64_decode(s: &str) -> Result<Vec<u8>, String> {
-    base64::engine::general_purpose::STANDARD
-        .decode(s)
-        .map_err(|e| e.to_string())
+    base64::engine::general_purpose::STANDARD.decode(s).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

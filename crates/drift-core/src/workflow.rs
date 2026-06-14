@@ -6,16 +6,16 @@
 //! rules (first match wins).
 
 use regex::Regex;
-use serde::{Deserialize, Serialize};
 use serde::de::Error as _;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use crate::observers::{StepContext, StepObserver};
 use crate::SessionId;
+use crate::observers::{StepContext, StepObserver};
 
 /// The seven supported step types in a workflow.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -150,10 +150,7 @@ impl fmt::Debug for WorkflowEngine {
 
 impl WorkflowEngine {
     pub fn new() -> Self {
-        Self {
-            active_workflows: HashMap::new(),
-            observers: Vec::new(),
-        }
+        Self { active_workflows: HashMap::new(), observers: Vec::new() }
     }
 
     /// Registers a new observer to receive step lifecycle callbacks.
@@ -180,10 +177,7 @@ impl WorkflowEngine {
                 observer.on_step_start(session_id, step, context);
             }));
             if let Err(e) = result {
-                tracing::error!(
-                    "Observer panicked in on_step_start: {:?}",
-                    e
-                );
+                tracing::error!("Observer panicked in on_step_start: {:?}", e);
             }
         }
     }
@@ -201,10 +195,7 @@ impl WorkflowEngine {
                 observer.on_step_end(session_id, step, output, duration, context);
             }));
             if let Err(e) = result {
-                tracing::error!(
-                    "Observer panicked in on_step_end: {:?}",
-                    e
-                );
+                tracing::error!("Observer panicked in on_step_end: {:?}", e);
             }
         }
     }
@@ -222,10 +213,7 @@ impl WorkflowEngine {
                 observer.on_step_error(session_id, step, error, duration, context);
             }));
             if let Err(e) = result {
-                tracing::error!(
-                    "Observer panicked in on_step_error: {:?}",
-                    e
-                );
+                tracing::error!("Observer panicked in on_step_error: {:?}", e);
             }
         }
     }
@@ -321,11 +309,7 @@ impl WorkflowEngine {
                 "on_failure" => !output.success,
                 "on_timeout" => output.text.to_lowercase().contains("timeout"),
                 "terminated" => {
-                    output
-                        .data
-                        .get("goal_met")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false)
+                    output.data.get("goal_met").and_then(|v| v.as_bool()).unwrap_or(false)
                         || output.text.to_lowercase().contains("complete")
                         || output.text.to_lowercase().contains("finished")
                 }
@@ -393,16 +377,10 @@ impl WorkflowLoader {
             .join(".drift")
             .join("loops");
 
-        let global_loops_dir = dirs::home_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join(".drift")
-            .join("loops");
+        let global_loops_dir =
+            dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")).join(".drift").join("loops");
 
-        Self {
-            custom_loops_dir: None,
-            project_loops_dir,
-            global_loops_dir,
-        }
+        Self { custom_loops_dir: None, project_loops_dir, global_loops_dir }
     }
 
     pub fn with_custom_dir<P: AsRef<Path>>(dir: P) -> Self {
@@ -424,10 +402,7 @@ impl WorkflowLoader {
     }
 
     #[cfg(test)]
-    pub fn with_paths<P: AsRef<Path>, Q: AsRef<Path>>(
-        project_dir: P,
-        global_dir: Q,
-    ) -> Self {
+    pub fn with_paths<P: AsRef<Path>, Q: AsRef<Path>>(project_dir: P, global_dir: Q) -> Self {
         Self {
             custom_loops_dir: None,
             project_loops_dir: project_dir.as_ref().to_path_buf(),
@@ -524,10 +499,8 @@ impl WorkflowLoader {
             }
         }
 
-        let mut result: Vec<(String, WorkflowDefinition, WorkflowSource)> = workflows
-            .into_iter()
-            .map(|(name, (def, source))| (name, def, source))
-            .collect();
+        let mut result: Vec<(String, WorkflowDefinition, WorkflowSource)> =
+            workflows.into_iter().map(|(name, (def, source))| (name, def, source)).collect();
         result.sort_by(|a, b| a.0.cmp(&b.0));
 
         Ok(result)
@@ -567,10 +540,7 @@ impl WorkflowLoader {
             }
         }
 
-        let project_new_path = self
-            .project_loops_dir
-            .join(name)
-            .join("loop.yaml");
+        let project_new_path = self.project_loops_dir.join(name).join("loop.yaml");
         if project_new_path.exists() {
             return self.load_and_validate(&project_new_path);
         }
@@ -600,10 +570,7 @@ impl WorkflowLoader {
             return self.load_and_validate(&global_legacy_yml);
         }
 
-        Err(serde_yaml::Error::custom(format!(
-            "workflow not found: {}",
-            name
-        )))
+        Err(serde_yaml::Error::custom(format!("workflow not found: {}", name)))
     }
 }
 
@@ -689,10 +656,7 @@ tools:
 max_tool_iterations: 5
 "#;
         let globals: WorkflowGlobals = serde_yaml::from_str(yaml).unwrap();
-        assert_eq!(
-            globals.tools,
-            Some(vec!["file_read".to_string(), "file_write".to_string()])
-        );
+        assert_eq!(globals.tools, Some(vec!["file_read".to_string(), "file_write".to_string()]));
         assert_eq!(globals.max_tool_iterations, Some(5));
         assert!(globals.timeout_seconds.is_none());
     }
@@ -839,11 +803,7 @@ steps:
             wf.description.as_ref().is_some_and(|d| d.contains("PM")),
             "Description should mention PM"
         );
-        assert!(
-            wf.steps.len() >= 7,
-            "Should have at least 7 steps, got {}",
-            wf.steps.len()
-        );
+        assert!(wf.steps.len() >= 7, "Should have at least 7 steps, got {}", wf.steps.len());
         // Verify required step types exist
         let has_init = wf.steps.iter().any(|s| s.step_type == StepType::Initialize);
         let has_eval = wf.steps.iter().any(|s| s.step_type == StepType::Evaluate);
@@ -882,11 +842,7 @@ steps:
             wf.description.as_ref().is_some_and(|d| d.contains("Trae CN")),
             "Description should mention Trae CN"
         );
-        assert!(
-            wf.steps.len() >= 6,
-            "Should have at least 6 steps, got {}",
-            wf.steps.len()
-        );
+        assert!(wf.steps.len() >= 6, "Should have at least 6 steps, got {}", wf.steps.len());
         let has_init = wf.steps.iter().any(|s| s.step_type == StepType::Initialize);
         let has_eval = wf.steps.iter().any(|s| s.step_type == StepType::Evaluate);
         let has_shell = wf.steps.iter().any(|s| s.step_type == StepType::ShellCommand);
@@ -1001,21 +957,14 @@ steps:
     }
 
     fn make_output(success: bool, text: &str, data: serde_json::Value) -> StepOutput {
-        StepOutput {
-            step_id: "init".into(),
-            success,
-            text: text.into(),
-            data,
-        }
+        StepOutput { step_id: "init".into(), success, text: text.into(), data }
     }
 
     #[test]
     fn test_start_workflow_ok() {
         let mut engine = WorkflowEngine::new();
         let sid = SessionId("s1".into());
-        engine
-            .start_workflow(sid.clone(), make_definition("test"))
-            .unwrap();
+        engine.start_workflow(sid.clone(), make_definition("test")).unwrap();
         assert!(engine.get_workflow(&sid).is_some());
         let workflow = engine.get_workflow(&sid).unwrap();
         assert_eq!(workflow.session_id, sid);
@@ -1028,12 +977,8 @@ steps:
     fn test_start_workflow_duplicate_session() {
         let mut engine = WorkflowEngine::new();
         let sid = SessionId("s1".into());
-        engine
-            .start_workflow(sid.clone(), make_definition("test"))
-            .unwrap();
-        let err = engine
-            .start_workflow(sid.clone(), make_definition("test2"))
-            .unwrap_err();
+        engine.start_workflow(sid.clone(), make_definition("test")).unwrap();
+        let err = engine.start_workflow(sid.clone(), make_definition("test2")).unwrap_err();
         assert!(matches!(err, WorkflowError::SessionAlreadyActive(_)));
     }
 
@@ -1047,9 +992,7 @@ steps:
     fn test_remove_workflow() {
         let mut engine = WorkflowEngine::new();
         let sid = SessionId("s1".into());
-        engine
-            .start_workflow(sid.clone(), make_definition("test"))
-            .unwrap();
+        engine.start_workflow(sid.clone(), make_definition("test")).unwrap();
         let removed = engine.remove_workflow(&sid);
         assert!(removed.is_some());
         assert!(engine.get_workflow(&sid).is_none());
@@ -1073,23 +1016,16 @@ steps:
 
     #[test]
     fn test_evaluate_transitions_on_complete() {
-        let rules = vec![TransitionRule {
-            condition: "on_complete".into(),
-            next: "next_step".into(),
-        }];
+        let rules =
+            vec![TransitionRule { condition: "on_complete".into(), next: "next_step".into() }];
         let out = make_output(false, "any text", serde_json::Value::Null);
-        assert_eq!(
-            WorkflowEngine::evaluate_transitions(&rules, &out),
-            Some("next_step".into())
-        );
+        assert_eq!(WorkflowEngine::evaluate_transitions(&rules, &out), Some("next_step".into()));
     }
 
     #[test]
     fn test_evaluate_transitions_on_success() {
-        let rules = vec![TransitionRule {
-            condition: "on_success".into(),
-            next: "success_step".into(),
-        }];
+        let rules =
+            vec![TransitionRule { condition: "on_success".into(), next: "success_step".into() }];
         assert_eq!(
             WorkflowEngine::evaluate_transitions(
                 &rules,
@@ -1108,10 +1044,8 @@ steps:
 
     #[test]
     fn test_evaluate_transitions_on_failure() {
-        let rules = vec![TransitionRule {
-            condition: "on_failure".into(),
-            next: "fallback".into(),
-        }];
+        let rules =
+            vec![TransitionRule { condition: "on_failure".into(), next: "fallback".into() }];
         assert_eq!(
             WorkflowEngine::evaluate_transitions(
                 &rules,
@@ -1130,10 +1064,7 @@ steps:
 
     #[test]
     fn test_evaluate_transitions_on_timeout() {
-        let rules = vec![TransitionRule {
-            condition: "on_timeout".into(),
-            next: "retry".into(),
-        }];
+        let rules = vec![TransitionRule { condition: "on_timeout".into(), next: "retry".into() }];
         assert_eq!(
             WorkflowEngine::evaluate_transitions(
                 &rules,
@@ -1152,18 +1083,11 @@ steps:
 
     #[test]
     fn test_evaluate_transitions_terminated() {
-        let rules = vec![TransitionRule {
-            condition: "terminated".into(),
-            next: "end".into(),
-        }];
+        let rules = vec![TransitionRule { condition: "terminated".into(), next: "end".into() }];
         assert_eq!(
             WorkflowEngine::evaluate_transitions(
                 &rules,
-                &make_output(
-                    true,
-                    "task complete",
-                    serde_json::json!({"goal_met": true})
-                )
+                &make_output(true, "task complete", serde_json::json!({"goal_met": true}))
             ),
             Some("end".into())
         );
@@ -1179,10 +1103,7 @@ steps:
 
     #[test]
     fn test_evaluate_transitions_continue() {
-        let rules = vec![TransitionRule {
-            condition: "continue".into(),
-            next: "loop_step".into(),
-        }];
+        let rules = vec![TransitionRule { condition: "continue".into(), next: "loop_step".into() }];
         // "continue" always matches
         assert_eq!(
             WorkflowEngine::evaluate_transitions(
@@ -1195,10 +1116,8 @@ steps:
 
     #[test]
     fn test_evaluate_transitions_structured_match() {
-        let rules = vec![TransitionRule {
-            condition: "status == 200".into(),
-            next: "ok_handler".into(),
-        }];
+        let rules =
+            vec![TransitionRule { condition: "status == 200".into(), next: "ok_handler".into() }];
         assert_eq!(
             WorkflowEngine::evaluate_transitions(
                 &rules,
@@ -1217,10 +1136,8 @@ steps:
 
     #[test]
     fn test_evaluate_transitions_structured_match_missing_key() {
-        let rules = vec![TransitionRule {
-            condition: "missing == value".into(),
-            next: "never".into(),
-        }];
+        let rules =
+            vec![TransitionRule { condition: "missing == value".into(), next: "never".into() }];
         assert_eq!(
             WorkflowEngine::evaluate_transitions(
                 &rules,
@@ -1232,10 +1149,8 @@ steps:
 
     #[test]
     fn test_evaluate_transitions_regex_match() {
-        let rules = vec![TransitionRule {
-            condition: "error.*".into(),
-            next: "error_handler".into(),
-        }];
+        let rules =
+            vec![TransitionRule { condition: "error.*".into(), next: "error_handler".into() }];
         assert_eq!(
             WorkflowEngine::evaluate_transitions(
                 &rules,
@@ -1255,28 +1170,16 @@ steps:
     #[test]
     fn test_evaluate_transitions_first_match_wins() {
         let rules = vec![
-            TransitionRule {
-                condition: "on_success".into(),
-                next: "success".into(),
-            },
-            TransitionRule {
-                condition: "on_complete".into(),
-                next: "fallback".into(),
-            },
+            TransitionRule { condition: "on_success".into(), next: "success".into() },
+            TransitionRule { condition: "on_complete".into(), next: "fallback".into() },
         ];
         let out = make_output(true, "done", serde_json::Value::Null);
-        assert_eq!(
-            WorkflowEngine::evaluate_transitions(&rules, &out),
-            Some("success".into())
-        );
+        assert_eq!(WorkflowEngine::evaluate_transitions(&rules, &out), Some("success".into()));
     }
 
     #[test]
     fn test_evaluate_transitions_no_match() {
-        let rules = vec![TransitionRule {
-            condition: "on_success".into(),
-            next: "success".into(),
-        }];
+        let rules = vec![TransitionRule { condition: "on_success".into(), next: "success".into() }];
         assert_eq!(
             WorkflowEngine::evaluate_transitions(
                 &rules,
@@ -1369,11 +1272,8 @@ steps:
         let global_dir = temp_dir.path().join("global_loops");
 
         std::fs::create_dir_all(&project_dir).unwrap();
-        std::fs::write(
-            project_dir.join("legacy.yaml"),
-            create_test_workflow_yaml("legacy"),
-        )
-        .unwrap();
+        std::fs::write(project_dir.join("legacy.yaml"), create_test_workflow_yaml("legacy"))
+            .unwrap();
 
         let loader = WorkflowLoader::with_paths(&project_dir, &global_dir);
         let result = loader.load("legacy");
@@ -1641,9 +1541,7 @@ steps:
     fn test_update_workflow_persists_state() {
         let mut engine = WorkflowEngine::new();
         let sid = SessionId("s1".into());
-        engine
-            .start_workflow(sid.clone(), make_definition("test"))
-            .unwrap();
+        engine.start_workflow(sid.clone(), make_definition("test")).unwrap();
 
         let workflow = engine.get_workflow(&sid).unwrap().clone();
         assert_eq!(workflow.iteration_count, 0);
@@ -1666,10 +1564,7 @@ steps:
         assert_eq!(retrieved.iteration_count, 5);
         assert_eq!(retrieved.step_outputs.len(), 1);
         assert!(retrieved.step_outputs.contains_key("test_step"));
-        assert_eq!(
-            retrieved.step_outputs["test_step"].data["key"],
-            serde_json::json!("value")
-        );
+        assert_eq!(retrieved.step_outputs["test_step"].data["key"], serde_json::json!("value"));
     }
 
     // ============================================================================
@@ -1677,8 +1572,8 @@ steps:
     // ============================================================================
 
     use crate::observers::{StepContext, StepObserver};
-    use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, Ordering};
     use std::time::Duration;
 
     #[derive(Default)]
@@ -1690,12 +1585,7 @@ steps:
     }
 
     impl StepObserver for TestObserver {
-        fn on_step_start(
-            &self,
-            _session_id: &SessionId,
-            _step: &Step,
-            _context: &StepContext,
-        ) {
+        fn on_step_start(&self, _session_id: &SessionId, _step: &Step, _context: &StepContext) {
             self.start_calls.fetch_add(1, Ordering::SeqCst);
         }
 
@@ -1730,12 +1620,7 @@ steps:
     }
 
     impl StepObserver for PanickingObserver {
-        fn on_step_start(
-            &self,
-            _session_id: &SessionId,
-            _step: &Step,
-            _context: &StepContext,
-        ) {
+        fn on_step_start(&self, _session_id: &SessionId, _step: &Step, _context: &StepContext) {
             self.call_count.fetch_add(1, Ordering::SeqCst);
             if self.should_panic {
                 panic!("intentional panic from observer");
@@ -1803,10 +1688,7 @@ steps:
 
         let session_id = SessionId("test-session".into());
         let step = make_observer_test_step();
-        let context = StepContext {
-            iteration_count: 1,
-            total_iterations: 5,
-        };
+        let context = StepContext { iteration_count: 1, total_iterations: 5 };
 
         let expected_output = StepOutput {
             step_id: step.id.clone(),
@@ -1836,10 +1718,7 @@ steps:
 
         let session_id = SessionId("test-session".into());
         let step = make_observer_test_step();
-        let context = StepContext {
-            iteration_count: 0,
-            total_iterations: 0,
-        };
+        let context = StepContext { iteration_count: 0, total_iterations: 0 };
 
         let result = engine
             .execute_step_with_observers(&session_id, &step, &context, || async move {
@@ -1866,10 +1745,7 @@ steps:
 
         let session_id = SessionId("test".into());
         let step = make_observer_test_step();
-        let context = StepContext {
-            iteration_count: 0,
-            total_iterations: 0,
-        };
+        let context = StepContext { iteration_count: 0, total_iterations: 0 };
 
         let expected_output = StepOutput {
             step_id: step.id.clone(),
@@ -1915,25 +1791,18 @@ steps:
         let panicking_count = Arc::new(AtomicU32::new(0));
         let normal_count = Arc::new(AtomicU32::new(0));
 
-        let panicking_observer = PanickingObserver {
-            should_panic: true,
-            call_count: panicking_count.clone(),
-        };
+        let panicking_observer =
+            PanickingObserver { should_panic: true, call_count: panicking_count.clone() };
 
-        let normal_observer = PanickingObserver {
-            should_panic: false,
-            call_count: normal_count.clone(),
-        };
+        let normal_observer =
+            PanickingObserver { should_panic: false, call_count: normal_count.clone() };
 
         engine.register_observer(Box::new(panicking_observer));
         engine.register_observer(Box::new(normal_observer));
 
         let session_id = SessionId("test".into());
         let step = make_observer_test_step();
-        let context = StepContext {
-            iteration_count: 0,
-            total_iterations: 0,
-        };
+        let context = StepContext { iteration_count: 0, total_iterations: 0 };
 
         let expected_output = StepOutput {
             step_id: step.id.clone(),
@@ -1969,25 +1838,18 @@ steps:
         let panicking_count = Arc::new(AtomicU32::new(0));
         let normal_count = Arc::new(AtomicU32::new(0));
 
-        let panicking_observer = PanickingObserver {
-            should_panic: true,
-            call_count: panicking_count.clone(),
-        };
+        let panicking_observer =
+            PanickingObserver { should_panic: true, call_count: panicking_count.clone() };
 
-        let normal_observer = PanickingObserver {
-            should_panic: false,
-            call_count: normal_count.clone(),
-        };
+        let normal_observer =
+            PanickingObserver { should_panic: false, call_count: normal_count.clone() };
 
         engine.register_observer(Box::new(panicking_observer));
         engine.register_observer(Box::new(normal_observer));
 
         let session_id = SessionId("test".into());
         let step = make_observer_test_step();
-        let context = StepContext {
-            iteration_count: 0,
-            total_iterations: 0,
-        };
+        let context = StepContext { iteration_count: 0, total_iterations: 0 };
 
         let result = engine
             .execute_step_with_observers(&session_id, &step, &context, || async move {
@@ -2016,10 +1878,7 @@ steps:
 
         let session_id = SessionId("test".into());
         let step = make_observer_test_step();
-        let context = StepContext {
-            iteration_count: 0,
-            total_iterations: 0,
-        };
+        let context = StepContext { iteration_count: 0, total_iterations: 0 };
 
         let expected_output = StepOutput {
             step_id: step.id.clone(),
@@ -2038,11 +1897,7 @@ steps:
             .unwrap();
 
         let duration_ms = *observer.last_duration_ms.lock().unwrap();
-        assert!(
-            duration_ms >= 10,
-            "Duration should be at least 10ms, got {}ms",
-            duration_ms
-        );
+        assert!(duration_ms >= 10, "Duration should be at least 10ms, got {}ms", duration_ms);
         assert!(duration_ms > 0, "Duration should be non-zero");
     }
 
@@ -2053,12 +1908,7 @@ steps:
         }
 
         impl StepObserver for ContextCheckingObserver {
-            fn on_step_start(
-                &self,
-                _session_id: &SessionId,
-                _step: &Step,
-                context: &StepContext,
-            ) {
+            fn on_step_start(&self, _session_id: &SessionId, _step: &Step, context: &StepContext) {
                 *self.received_context.lock().unwrap() = Some(context.clone());
             }
         }
@@ -2071,10 +1921,7 @@ steps:
 
         let session_id = SessionId("test".into());
         let step = make_observer_test_step();
-        let expected_context = StepContext {
-            iteration_count: 42,
-            total_iterations: 99,
-        };
+        let expected_context = StepContext { iteration_count: 42, total_iterations: 99 };
 
         let expected_output = StepOutput {
             step_id: step.id.clone(),
@@ -2103,10 +1950,7 @@ steps:
 
         let session_id = SessionId("test".into());
         let step = make_observer_test_step();
-        let context = StepContext {
-            iteration_count: 0,
-            total_iterations: 0,
-        };
+        let context = StepContext { iteration_count: 0, total_iterations: 0 };
 
         let expected_output = StepOutput {
             step_id: step.id.clone(),
@@ -2137,10 +1981,7 @@ steps:
 
         let session_id = SessionId("test".into());
         let step = make_observer_test_step();
-        let context = StepContext {
-            iteration_count: 0,
-            total_iterations: 0,
-        };
+        let context = StepContext { iteration_count: 0, total_iterations: 0 };
 
         let expected_output = StepOutput {
             step_id: step.id.clone(),

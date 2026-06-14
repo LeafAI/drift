@@ -36,10 +36,8 @@ pub enum SignError {
 /// Removes any existing signature lines and trailing newlines,
 /// then normalizes line endings to ensure consistent signing.
 pub fn extract_signable_content(content: &str) -> String {
-    let lines: Vec<&str> = content
-        .lines()
-        .filter(|line| !line.starts_with(SIGNATURE_PREFIX))
-        .collect();
+    let lines: Vec<&str> =
+        content.lines().filter(|line| !line.starts_with(SIGNATURE_PREFIX)).collect();
 
     let mut result = lines.join("\n");
 
@@ -174,9 +172,7 @@ mod tests {
         hasher.update(content.as_bytes());
         let hash = hasher.finalize();
 
-        let signature_bytes = base64::engine::general_purpose::STANDARD
-            .decode(&signature)
-            .unwrap();
+        let signature_bytes = base64::engine::general_purpose::STANDARD.decode(&signature).unwrap();
         let signature_array: [u8; 64] = signature_bytes.try_into().unwrap();
         let sig = Signature::from_bytes(&signature_array);
 
@@ -188,7 +184,8 @@ mod tests {
         let dir = tempdir().unwrap();
         let signing_key = generate_test_keypair(&dir);
 
-        let script_path = create_test_script(&dir, "test.drift", "const x = 42;\nconsole.log(x);\n");
+        let script_path =
+            create_test_script(&dir, "test.drift", "const x = 42;\nconsole.log(x);\n");
 
         sign_script_with_key(&script_path, &signing_key).unwrap();
 
@@ -197,10 +194,8 @@ mod tests {
         assert!(signed_content.contains("const x = 42;"));
         assert!(signed_content.contains("console.log(x);"));
 
-        let signature_line = signed_content
-            .lines()
-            .find(|line| line.starts_with(SIGNATURE_PREFIX))
-            .unwrap();
+        let signature_line =
+            signed_content.lines().find(|line| line.starts_with(SIGNATURE_PREFIX)).unwrap();
         let signature = signature_line.strip_prefix(SIGNATURE_PREFIX).unwrap();
         assert!(!signature.is_empty());
     }
@@ -219,10 +214,8 @@ mod tests {
         let signed_content = fs::read_to_string(&script_path).unwrap();
         assert!(!signed_content.contains("OLD_SIGNATURE"));
 
-        let signature_count = signed_content
-            .lines()
-            .filter(|line| line.starts_with(SIGNATURE_PREFIX))
-            .count();
+        let signature_count =
+            signed_content.lines().filter(|line| line.starts_with(SIGNATURE_PREFIX)).count();
         assert_eq!(signature_count, 1);
     }
 

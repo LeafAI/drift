@@ -78,8 +78,9 @@ fn pattern_matches(s: &str, pattern: &str) -> bool {
 
     if pattern_parts.len() < s_parts.len()
         && let Some(last) = pattern_parts.last()
-        && *last != "*" {
-            return false;
+        && *last != "*"
+    {
+        return false;
     }
 
     true
@@ -105,10 +106,7 @@ pub struct PermissionSet {
 
 impl PermissionSet {
     pub fn new() -> Self {
-        Self {
-            allowed: Vec::new(),
-            denied: Vec::new(),
-        }
+        Self { allowed: Vec::new(), denied: Vec::new() }
     }
 
     pub fn allow(&mut self, pattern: impl Into<String>) {
@@ -137,10 +135,7 @@ impl PermissionSet {
             }
         }
 
-        Err(PermissionError::Denied(format!(
-            "Permission {} not in allowed set",
-            perm_str
-        )))
+        Err(PermissionError::Denied(format!("Permission {} not in allowed set", perm_str)))
     }
 
     pub fn parse(input: &str) -> Result<Self, PermissionError> {
@@ -188,9 +183,7 @@ fn validate_pattern(pattern: &str) -> Result<(), PermissionError> {
     let parts: Vec<&str> = pattern.split(':').collect();
 
     if parts.is_empty() {
-        return Err(PermissionError::InvalidFormat(
-            "Empty permission pattern".to_string(),
-        ));
+        return Err(PermissionError::InvalidFormat("Empty permission pattern".to_string()));
     }
 
     match parts[0] {
@@ -203,10 +196,9 @@ fn validate_pattern(pattern: &str) -> Result<(), PermissionError> {
             }
             match parts[1] {
                 "read" | "write" => Ok(()),
-                other => Err(PermissionError::UnknownType(format!(
-                    "Unknown fs subtype: {}",
-                    other
-                ))),
+                other => {
+                    Err(PermissionError::UnknownType(format!("Unknown fs subtype: {}", other)))
+                }
             }
         }
         "shell" => {
@@ -255,10 +247,7 @@ fn validate_pattern(pattern: &str) -> Result<(), PermissionError> {
             Ok(())
         }
         "*" => Ok(()),
-        other => Err(PermissionError::UnknownType(format!(
-            "Unknown permission type: {}",
-            other
-        ))),
+        other => Err(PermissionError::UnknownType(format!("Unknown permission type: {}", other))),
     }
 }
 
@@ -283,10 +272,9 @@ impl TryFrom<&str> for Permission {
                 match parts[1] {
                     "read" => Ok(Permission::FsRead(parts[2].to_string())),
                     "write" => Ok(Permission::FsWrite(parts[2].to_string())),
-                    other => Err(PermissionError::UnknownType(format!(
-                        "Unknown fs subtype: {}",
-                        other
-                    ))),
+                    other => {
+                        Err(PermissionError::UnknownType(format!("Unknown fs subtype: {}", other)))
+                    }
                 }
             }
             "shell" => {
@@ -334,10 +322,9 @@ impl TryFrom<&str> for Permission {
                 }
                 Ok(Permission::LlmChat)
             }
-            other => Err(PermissionError::UnknownType(format!(
-                "Unknown permission type: {}",
-                other
-            ))),
+            other => {
+                Err(PermissionError::UnknownType(format!("Unknown permission type: {}", other)))
+            }
         }
     }
 }
@@ -351,8 +338,14 @@ mod tests {
         assert_eq!(Permission::FsRead("/tmp".to_string()).to_pattern_string(), "fs:read:/tmp");
         assert_eq!(Permission::FsWrite("/data".to_string()).to_pattern_string(), "fs:write:/data");
         assert_eq!(Permission::ShellExec("git".to_string()).to_pattern_string(), "shell:exec:git");
-        assert_eq!(Permission::HttpFetch("https://example.com".to_string()).to_pattern_string(), "http:fetch:https://example.com");
-        assert_eq!(Permission::McpConnect("server1".to_string()).to_pattern_string(), "mcp:connect:server1");
+        assert_eq!(
+            Permission::HttpFetch("https://example.com".to_string()).to_pattern_string(),
+            "http:fetch:https://example.com"
+        );
+        assert_eq!(
+            Permission::McpConnect("server1".to_string()).to_pattern_string(),
+            "mcp:connect:server1"
+        );
         assert_eq!(Permission::AcpCreate.to_pattern_string(), "acp:create");
         assert_eq!(Permission::LlmChat.to_pattern_string(), "llm:chat");
     }
@@ -379,14 +372,8 @@ mod tests {
             Permission::try_from("mcp:connect:server1").unwrap(),
             Permission::McpConnect(s) if s == "server1"
         ));
-        assert!(matches!(
-            Permission::try_from("acp:create").unwrap(),
-            Permission::AcpCreate
-        ));
-        assert!(matches!(
-            Permission::try_from("llm:chat").unwrap(),
-            Permission::LlmChat
-        ));
+        assert!(matches!(Permission::try_from("acp:create").unwrap(), Permission::AcpCreate));
+        assert!(matches!(Permission::try_from("llm:chat").unwrap(), Permission::LlmChat));
     }
 
     #[test]
@@ -545,7 +532,9 @@ allow llm:chat
         set.allow("fs:read:/home/user/*");
 
         assert!(set.check(&Permission::FsRead("/home/user/file.txt".to_string())).is_ok());
-        assert!(set.check(&Permission::FsRead("/home/user/documents/report.pdf".to_string())).is_ok());
+        assert!(
+            set.check(&Permission::FsRead("/home/user/documents/report.pdf".to_string())).is_ok()
+        );
         assert!(set.check(&Permission::FsRead("/home/other/file.txt".to_string())).is_err());
     }
 
@@ -555,8 +544,13 @@ allow llm:chat
         set.allow("http:fetch:https://api.example.com/*");
         set.deny("http:fetch:https://api.example.com/secret/*");
 
-        assert!(set.check(&Permission::HttpFetch("https://api.example.com/data".to_string())).is_ok());
-        assert!(set.check(&Permission::HttpFetch("https://api.example.com/secret/data".to_string())).is_err());
+        assert!(
+            set.check(&Permission::HttpFetch("https://api.example.com/data".to_string())).is_ok()
+        );
+        assert!(
+            set.check(&Permission::HttpFetch("https://api.example.com/secret/data".to_string()))
+                .is_err()
+        );
         assert!(set.check(&Permission::HttpFetch("https://other.com".to_string())).is_err());
     }
 

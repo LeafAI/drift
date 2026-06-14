@@ -246,14 +246,12 @@ fn global_bindings() -> &'static [GlobalBinding] {
             name: "workflow",
             detail: "object",
             documentation: "Workflow engine bindings for defining and executing step-based workflows.",
-            members: &[
-                BindingMember {
-                    name: "define",
-                    detail: "fn(name: string, steps: object[]) -> object",
-                    documentation: "Defines a new workflow with the given name and step definitions. Returns `{ success }`.",
-                    kind: CompletionItemKind::FUNCTION,
-                },
-            ],
+            members: &[BindingMember {
+                name: "define",
+                detail: "fn(name: string, steps: object[]) -> object",
+                documentation: "Defines a new workflow with the given name and step definitions. Returns `{ success }`.",
+                kind: CompletionItemKind::FUNCTION,
+            }],
         },
         GlobalBinding {
             name: "tools",
@@ -590,7 +588,12 @@ impl Backend {
         }
     }
 
-    fn make_completion_item(label: &str, detail: &str, doc: &str, kind: CompletionItemKind) -> CompletionItem {
+    fn make_completion_item(
+        label: &str,
+        detail: &str,
+        doc: &str,
+        kind: CompletionItemKind,
+    ) -> CompletionItem {
         let mut item = CompletionItem {
             label: label.to_string(),
             kind: Some(kind),
@@ -614,7 +617,11 @@ impl Backend {
 
         // Language keywords
         let keywords = vec![
-            ("let", "keyword", "Declares a block-scoped variable, optionally initializing it to a value."),
+            (
+                "let",
+                "keyword",
+                "Declares a block-scoped variable, optionally initializing it to a value.",
+            ),
             ("const", "keyword", "Declares a block-scoped constant, initializing it to a value."),
             ("function", "keyword", "Declares a function with the specified parameters."),
             ("async", "keyword", "Declares an asynchronous function."),
@@ -633,7 +640,11 @@ impl Backend {
             ("true", "boolean", "Boolean literal representing truth."),
             ("false", "boolean", "Boolean literal representing falsity."),
             ("null", "null", "Literal representing the intentional absence of any object value."),
-            ("undefined", "undefined", "Primitive value automatically assigned to variables that have just been declared."),
+            (
+                "undefined",
+                "undefined",
+                "Primitive value automatically assigned to variables that have just been declared.",
+            ),
             ("typeof", "keyword", "Operator returning the type of its operand."),
         ];
         for (label, detail, doc) in keywords {
@@ -643,7 +654,10 @@ impl Backend {
         // Global bindings
         for binding in global_bindings() {
             items.push(Self::make_completion_item(
-                binding.name, binding.detail, binding.documentation, CompletionItemKind::MODULE,
+                binding.name,
+                binding.detail,
+                binding.documentation,
+                CompletionItemKind::MODULE,
             ));
         }
 
@@ -651,16 +665,13 @@ impl Backend {
     }
 
     fn get_member_completions(parent: &str) -> Option<Vec<CompletionItem>> {
-        global_bindings()
-            .iter()
-            .find(|b| b.name == parent)
-            .map(|binding| {
-                binding
-                    .members
-                    .iter()
-                    .map(|m| Self::make_completion_item(m.name, m.detail, m.documentation, m.kind))
-                    .collect()
-            })
+        global_bindings().iter().find(|b| b.name == parent).map(|binding| {
+            binding
+                .members
+                .iter()
+                .map(|m| Self::make_completion_item(m.name, m.detail, m.documentation, m.kind))
+                .collect()
+        })
     }
 
     fn find_global(name: &str) -> Option<&'static GlobalBinding> {
@@ -715,10 +726,8 @@ impl Backend {
 
         // Check global bindings
         if let Some(binding) = Self::find_global(ident) {
-            let value = format!(
-                "**`{}`** — {}\n\n{}",
-                binding.name, binding.detail, binding.documentation
-            );
+            let value =
+                format!("**`{}`** — {}\n\n{}", binding.name, binding.detail, binding.documentation);
             return Some(Hover {
                 contents: HoverContents::Markup(MarkupContent {
                     kind: MarkupKind::Markdown,
@@ -769,12 +778,9 @@ impl Backend {
                         children: None,
                     });
                 }
-                Stmt::FunctionDecl {
-                    name, params, span, ..
-                } => {
+                Stmt::FunctionDecl { name, params, span, .. } => {
                     let range = Self::span_to_range(source, *span);
-                    let param_names: Vec<String> =
-                        params.iter().map(|p| p.name.clone()).collect();
+                    let param_names: Vec<String> = params.iter().map(|p| p.name.clone()).collect();
                     #[allow(deprecated)]
                     symbols.push(DocumentSymbol {
                         name: name.clone(),
@@ -789,8 +795,7 @@ impl Backend {
                 }
                 Stmt::ExportDecl { decl, span } => {
                     let range = Self::span_to_range(source, *span);
-                    let mut inner =
-                        Self::collect_document_symbols(&[*decl.clone()], source);
+                    let mut inner = Self::collect_document_symbols(&[*decl.clone()], source);
                     for sym in &mut inner {
                         sym.name = format!("export {}", sym.name);
                         sym.range = range;
@@ -811,8 +816,9 @@ impl Backend {
     fn find_import_source(stmts: &[Stmt], _target_line: u32, source: &str) -> Option<String> {
         for stmt in stmts {
             if let Stmt::ImportDecl { source: src, .. } = stmt
-                && source.contains(src) {
-                    return Some(src.clone());
+                && source.contains(src)
+            {
+                return Some(src.clone());
             }
         }
         None
@@ -826,20 +832,28 @@ impl Backend {
         let col = position.character as usize;
 
         let mut start = col;
-        while start > 0 && line.chars().nth(start - 1).map(|c| c.is_alphanumeric() || c == '_' || c == '$').unwrap_or(false) {
+        while start > 0
+            && line
+                .chars()
+                .nth(start - 1)
+                .map(|c| c.is_alphanumeric() || c == '_' || c == '$')
+                .unwrap_or(false)
+        {
             start -= 1;
         }
 
         let mut end = col;
-        while end < line.len() && line.chars().nth(end).map(|c| c.is_alphanumeric() || c == '_' || c == '$').unwrap_or(false) {
+        while end < line.len()
+            && line
+                .chars()
+                .nth(end)
+                .map(|c| c.is_alphanumeric() || c == '_' || c == '$')
+                .unwrap_or(false)
+        {
             end += 1;
         }
 
-        if start < end {
-            Some(line[start..end].to_string())
-        } else {
-            None
-        }
+        if start < end { Some(line[start..end].to_string()) } else { None }
     }
 
     /// Returns the text before the cursor on the current line, useful for
@@ -862,7 +876,10 @@ impl Backend {
             // Also check: cursor is on a member name like process.arg|s
             // Find the last dot before cursor
             if let Some(dot_pos) = prefix.rfind('.') {
-                let parent_start = prefix[..dot_pos].rfind(|c: char| !c.is_alphanumeric() && c != '_' && c != '$').map(|i| i + 1).unwrap_or(0);
+                let parent_start = prefix[..dot_pos]
+                    .rfind(|c: char| !c.is_alphanumeric() && c != '_' && c != '$')
+                    .map(|i| i + 1)
+                    .unwrap_or(0);
                 let parent = &prefix[parent_start..dot_pos];
                 if Self::find_global(parent).is_some() {
                     return Some(parent.to_string());
@@ -873,14 +890,13 @@ impl Backend {
 
         // Cursor is right after a dot: text looks like "process."
         let before_dot = &prefix[..prefix.len() - 1];
-        let parent_start = before_dot.rfind(|c: char| !c.is_alphanumeric() && c != '_' && c != '$').map(|i| i + 1).unwrap_or(0);
+        let parent_start = before_dot
+            .rfind(|c: char| !c.is_alphanumeric() && c != '_' && c != '$')
+            .map(|i| i + 1)
+            .unwrap_or(0);
         let parent = &before_dot[parent_start..];
 
-        if Self::find_global(parent).is_some() {
-            Some(parent.to_string())
-        } else {
-            None
-        }
+        if Self::find_global(parent).is_some() { Some(parent.to_string()) } else { None }
     }
 }
 
@@ -889,7 +905,9 @@ impl LanguageServer for Backend {
     async fn initialize(&self, _: InitializeParams) -> Result<InitializeResult> {
         Ok(InitializeResult {
             capabilities: ServerCapabilities {
-                text_document_sync: Some(TextDocumentSyncCapability::Kind(TextDocumentSyncKind::FULL)),
+                text_document_sync: Some(TextDocumentSyncCapability::Kind(
+                    TextDocumentSyncKind::FULL,
+                )),
                 completion_provider: Some(CompletionOptions {
                     resolve_provider: Some(false),
                     trigger_characters: Some(vec![".".to_string()]),
@@ -910,9 +928,7 @@ impl LanguageServer for Backend {
     }
 
     async fn initialized(&self, _: InitializedParams) {
-        self.client
-            .log_message(MessageType::INFO, "Drift LSP server initialized")
-            .await;
+        self.client.log_message(MessageType::INFO, "Drift LSP server initialized").await;
     }
 
     async fn shutdown(&self) -> Result<()> {
@@ -923,10 +939,7 @@ impl LanguageServer for Backend {
         let uri = params.text_document.uri.clone();
         let text = params.text_document.text;
 
-        self.documents
-            .write()
-            .unwrap()
-            .insert(uri.clone(), text.clone());
+        self.documents.write().unwrap().insert(uri.clone(), text.clone());
 
         self.update_diagnostics(uri, text).await;
     }
@@ -935,22 +948,14 @@ impl LanguageServer for Backend {
         let uri = params.text_document.uri.clone();
         let text = params.content_changes.into_iter().next().map(|c| c.text).unwrap_or_default();
 
-        self.documents
-            .write()
-            .unwrap()
-            .insert(uri.clone(), text.clone());
+        self.documents.write().unwrap().insert(uri.clone(), text.clone());
 
         self.update_diagnostics(uri, text).await;
     }
 
     async fn did_close(&self, params: DidCloseTextDocumentParams) {
-        self.documents
-            .write()
-            .unwrap()
-            .remove(&params.text_document.uri);
-        self.client
-            .publish_diagnostics(params.text_document.uri, Vec::new(), None)
-            .await;
+        self.documents.write().unwrap().remove(&params.text_document.uri);
+        self.client.publish_diagnostics(params.text_document.uri, Vec::new(), None).await;
     }
 
     async fn completion(&self, params: CompletionParams) -> Result<Option<CompletionResponse>> {
@@ -1069,9 +1074,10 @@ impl LanguageServer for Backend {
         let uri = params.text_document.uri;
 
         if let Some(text) = self.documents.read().unwrap().get(&uri)
-            && let Ok(stmts) = self.parser.parse(text) {
-                let symbols = Self::collect_document_symbols(&stmts, text);
-                return Ok(Some(DocumentSymbolResponse::Nested(symbols)));
+            && let Ok(stmts) = self.parser.parse(text)
+        {
+            let symbols = Self::collect_document_symbols(&stmts, text);
+            return Ok(Some(DocumentSymbolResponse::Nested(symbols)));
         }
 
         Ok(Some(DocumentSymbolResponse::Nested(Vec::new())))
@@ -1147,9 +1153,7 @@ fn collect_definitions(
                     });
                 }
             }
-            Stmt::FunctionDecl {
-                name, params, body, span, ..
-            } => {
+            Stmt::FunctionDecl { name, params, body, span, .. } => {
                 if let Some(offset) = find_name_offset(source, span.start, span.end, name) {
                     defs.push(DefEntry {
                         name: name.clone(),
@@ -1160,7 +1164,9 @@ fn collect_definitions(
                 }
                 // Params are visible within the function body
                 for param in params {
-                    if let Some(offset) = find_name_offset(source, span.start, span.end, &param.name) {
+                    if let Some(offset) =
+                        find_name_offset(source, span.start, span.end, &param.name)
+                    {
                         defs.push(DefEntry {
                             name: param.name.clone(),
                             def_offset: offset,
@@ -1177,12 +1183,7 @@ fn collect_definitions(
             Stmt::Block { body, span } => {
                 defs.extend(collect_definitions(body, source, span.start, span.end));
             }
-            Stmt::If {
-                then_branch,
-                else_branch,
-                span,
-                ..
-            } => {
+            Stmt::If { then_branch, else_branch, span, .. } => {
                 defs.extend(collect_definitions(then_branch, source, span.start, span.end));
                 if let Some(else_body) = else_branch {
                     defs.extend(collect_definitions(else_body, source, span.start, span.end));
@@ -1195,13 +1196,7 @@ fn collect_definitions(
             Stmt::While { body, span, .. } => {
                 defs.extend(collect_definitions(body, source, span.start, span.end));
             }
-            Stmt::Try {
-                body,
-                catch_var,
-                catch_body,
-                finally,
-                span,
-            } => {
+            Stmt::Try { body, catch_var, catch_body, finally, span } => {
                 defs.extend(collect_definitions(body, source, span.start, span.end));
                 if let Some(name) = catch_var {
                     if let Some(offset) = find_name_offset(source, span.start, span.end, name) {
@@ -1533,8 +1528,10 @@ mod tests {
         // "b" is scoped to the inner block, narrower than "a"
         let b = defs.iter().find(|d| d.name == "b").unwrap();
         let a = defs.iter().find(|d| d.name == "a").unwrap();
-        assert!(b.scope_end - b.scope_start < a.scope_end - a.scope_start,
-            "inner block variable 'b' should have narrower scope than 'a'");
+        assert!(
+            b.scope_end - b.scope_start < a.scope_end - a.scope_start,
+            "inner block variable 'b' should have narrower scope than 'a'"
+        );
     }
 
     #[test]

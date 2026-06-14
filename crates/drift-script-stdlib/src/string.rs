@@ -87,10 +87,8 @@ fn native_split() -> NativeFn {
                 Ok(s) => s,
                 Err(e) => return e,
             };
-            let parts: Vec<DriftValue> = s
-                .split(&delim)
-                .map(|p| DriftValue::String(Arc::new(p.to_string())))
-                .collect();
+            let parts: Vec<DriftValue> =
+                s.split(&delim).map(|p| DriftValue::String(Arc::new(p.to_string()))).collect();
             DriftValue::Array(parts)
         })
     })
@@ -190,7 +188,11 @@ fn native_replace_regex() -> NativeFn {
             let pattern = match args.get(1) {
                 Some(DriftValue::Regex { pattern, .. }) => pattern.clone(),
                 Some(DriftValue::String(p)) => p.to_string(),
-                _ => return error_object("string.replaceRegex: second argument must be a regex or string"),
+                _ => {
+                    return error_object(
+                        "string.replaceRegex: second argument must be a regex or string",
+                    );
+                }
             };
             let replacement = match require_string(&args, 2, "string.replaceRegex") {
                 Ok(s) => s,
@@ -214,14 +216,20 @@ fn native_replace_all_regex() -> NativeFn {
             let pattern = match args.get(1) {
                 Some(DriftValue::Regex { pattern, .. }) => pattern.clone(),
                 Some(DriftValue::String(p)) => p.to_string(),
-                _ => return error_object("string.replaceAllRegex: second argument must be a regex or string"),
+                _ => {
+                    return error_object(
+                        "string.replaceAllRegex: second argument must be a regex or string",
+                    );
+                }
             };
             let replacement = match require_string(&args, 2, "string.replaceAllRegex") {
                 Ok(s) => s,
                 Err(e) => return e,
             };
             match Regex::new(&pattern) {
-                Ok(re) => DriftValue::String(Arc::new(re.replace_all(&s, &replacement).to_string())),
+                Ok(re) => {
+                    DriftValue::String(Arc::new(re.replace_all(&s, &replacement).to_string()))
+                }
                 Err(e) => error_object(&format!("string.replaceAllRegex: invalid regex: {}", e)),
             }
         })
@@ -241,7 +249,11 @@ fn native_slice() -> NativeFn {
             };
             let end = match args.get(2) {
                 Some(DriftValue::Number(n)) if *n >= 0.0 => *n as usize,
-                Some(_) => return error_object("string.slice: expected non-negative number at position 2"),
+                Some(_) => {
+                    return error_object(
+                        "string.slice: expected non-negative number at position 2",
+                    );
+                }
                 None => s.len(),
             };
 
@@ -396,11 +408,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_replace_all() {
-        let result = call(
-            &native_replace_all(),
-            vec![s("foo bar foo"), s("foo"), s("baz")],
-        )
-        .await;
+        let result = call(&native_replace_all(), vec![s("foo bar foo"), s("foo"), s("baz")]).await;
         match result {
             DriftValue::String(v) => assert_eq!(v.as_ref(), "baz bar baz"),
             _ => panic!("expected string"),
@@ -411,7 +419,11 @@ mod tests {
 
     #[tokio::test]
     async fn test_slice() {
-        let result = call(&native_slice(), vec![s("hello"), DriftValue::Number(1.0), DriftValue::Number(4.0)]).await;
+        let result = call(
+            &native_slice(),
+            vec![s("hello"), DriftValue::Number(1.0), DriftValue::Number(4.0)],
+        )
+        .await;
         match result {
             DriftValue::String(v) => assert_eq!(v.as_ref(), "ell"),
             _ => panic!("expected string"),

@@ -10,9 +10,11 @@ pub mod run;
 
 use acp_server::AcpServer;
 use clap::{Parser, Subcommand};
-use drift_core::{validate_workflow, ExportFormat, SessionManager, SessionStore, WorkflowLoader, WorkflowSource};
-use drift_script_signing::{generate_keypair, sign_script, KeyError, SignError};
+use drift_core::{
+    ExportFormat, SessionManager, SessionStore, WorkflowLoader, WorkflowSource, validate_workflow,
+};
 use drift_provider::DriftProviderConfig;
+use drift_script_signing::{KeyError, SignError, generate_keypair, sign_script};
 use drift_tools::{
     DirectoryCreateTool, DirectoryListTool, FileAppendTool, FileCopyTool, FileDeleteTool,
     FileEditTool, FileExistsTool, FileGlobTool, FileGrepTool, FileInfoTool, FileMoveTool,
@@ -33,8 +35,8 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
-    /// Run the ACP server (default)
-    Serve(ServeArgs),
+    /// Run the ACP agent server (default)
+    Acp(AcpArgs),
 
     /// Manage and run agent loops
     Loops(LoopsArgs),
@@ -157,7 +159,7 @@ enum McpCommands {
 }
 
 #[derive(Parser, Debug)]
-struct ServeArgs {
+struct AcpArgs {
     /// Provider type (openai, anthropic, deepseek, llama). Uses config default if omitted.
     #[arg(long)]
     provider: Option<String>,
@@ -177,6 +179,15 @@ struct ServeArgs {
     /// Workflow loop name to use (default: "default")
     #[arg(long, default_value = "default")]
     r#loop: String,
+
+    /// Disable session persistence (no sessions saved to disk).
+    #[arg(long)]
+    no_session_persistence: bool,
+
+    /// Resume an existing session by ID. The session is loaded from disk and
+    /// restored into memory before the ACP server starts accepting requests.
+    #[arg(long)]
+    session: Option<String>,
 }
 
 #[derive(Parser, Debug)]
@@ -223,7 +234,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     tracing::subscriber::set_global_default(subscriber)?;
 
     match cli.command {
-        Some(Commands::Serve(args)) => run_serve(args).await,
+        Some(Commands::Acp(args)) => run_acp(args).await,
         Some(Commands::Loops(args)) => run_loops(args).await,
         Some(Commands::Mcp(args)) => run_mcp(args).await,
         Some(Commands::Run(args)) => run::run_script(args).await,
@@ -231,13 +242,15 @@ async fn main() -> Result<(), Box<dyn Error>> {
         Some(Commands::Keygen) => run_keygen().await,
         Some(Commands::Sign(args)) => run_sign(args).await,
         None => {
-            tracing::info!("Starting Drift AI Agent in serve mode...");
-            run_serve(ServeArgs {
+            tracing::info!("Starting Drift AI Agent in acp mode...");
+            run_acp(AcpArgs {
                 provider: None,
                 model: None,
                 api_key: None,
                 base_url: None,
                 r#loop: "default".to_string(),
+                no_session_persistence: false,
+                session: None,
             })
             .await
         }
@@ -298,11 +311,7 @@ pub async fn auto_connect_mcp_servers(mcp_client_manager: &McpClientManager) {
                 };
                 match result {
                     Ok(()) => tracing::info!("Auto-connected MCP server '{}'", name),
-                    Err(e) => tracing::warn!(
-                        "Failed to auto-connect MCP server '{}': {}",
-                        name,
-                        e
-                    ),
+                    Err(e) => tracing::warn!("Failed to auto-connect MCP server '{}': {}", name, e),
                 }
             }
         }
@@ -310,7 +319,7 @@ pub async fn auto_connect_mcp_servers(mcp_client_manager: &McpClientManager) {
     }
 }
 
-async fn run_serve(args: ServeArgs) -> Result<(), Box<dyn Error>> {
+async fn run_acp(args: AcpArgs) -> Result<(), Box<dyn Error>> {
     let cfg = config::DriftConfig::load();
     let provider_name = cfg.resolve_provider(args.provider.as_deref());
     let provider_type = cfg
@@ -364,10 +373,15 @@ async fn run_serve(args: ServeArgs) -> Result<(), Box<dyn Error>> {
     let tool_registry = build_tool_registry();
 
     let project_name = derive_project_name();
-    let session_manager = SessionManager::with_persistence(
-        dirs::home_dir().ok_or("HOME directory not found")?.join(".drift"),
-        project_name,
-    );
+    let session_manager = if args.no_session_persistence {
+        tracing::info!("Session persistence disabled (--no-session-persistence)");
+        SessionManager::new()
+    } else {
+        SessionManager::with_persistence(
+            dirs::home_dir().ok_or("HOME directory not found")?.join(".drift"),
+            project_name,
+        )
+    };
 
     let mcp_client_manager = McpClientManager::new();
     auto_connect_mcp_servers(&mcp_client_manager).await;
@@ -377,15 +391,13 @@ async fn run_serve(args: ServeArgs) -> Result<(), Box<dyn Error>> {
         mcp_client_manager,
         session_manager,
         workflow_definition,
+        args.session,
     )
     .map_err(|e| format!("Failed to create ACP server: {}", e))?;
 
     tracing::info!("ACP server created, starting stdio transport...");
 
-    server
-        .run()
-        .await
-        .map_err(|e| format!("Server error: {}", e))?;
+    server.run().await.map_err(|e| format!("Server error: {}", e))?;
 
     Ok(())
 }
@@ -429,10 +441,7 @@ async fn run_loops(args: LoopsArgs) -> Result<(), Box<dyn Error>> {
 
         if let Err(errors) = validate_workflow(&workflow_def) {
             let messages: Vec<String> = errors.iter().map(|e| e.to_string()).collect();
-            eprintln!(
-                "Workflow validation failed: {}",
-                messages.join("; ")
-            );
+            eprintln!("Workflow validation failed: {}", messages.join("; "));
             std::process::exit(1);
         }
 
@@ -466,6 +475,7 @@ async fn run_loops(args: LoopsArgs) -> Result<(), Box<dyn Error>> {
             tool_registry,
             mcp_client_manager,
             session_manager,
+            None,
             None,
         )
         .map_err(|e| format!("Failed to create ACP server: {}", e))?;
@@ -503,9 +513,7 @@ fn load_config_at(
     project_base: Option<&std::path::Path>,
 ) -> Result<McpServersConfig, Box<dyn Error>> {
     if use_global {
-        Ok(McpServersConfig::load_from_path(
-            &McpServersConfig::global_config_path(),
-        )?)
+        Ok(McpServersConfig::load_from_path(&McpServersConfig::global_config_path())?)
     } else if let Some(base) = project_base {
         Ok(McpServersConfig::load_from(base)?)
     } else {
@@ -557,12 +565,7 @@ fn toggle_enabled_at(
 
 async fn run_session(args: SessionArgs) -> Result<(), Box<dyn Error>> {
     match args.command {
-        SessionCommands::Export {
-            id,
-            format,
-            project,
-            output,
-        } => {
+        SessionCommands::Export { id, format, project, output } => {
             let export_format = match format.as_str() {
                 "jsonl" => ExportFormat::Jsonl,
                 "md" | "markdown" => ExportFormat::Markdown,
@@ -573,18 +576,15 @@ async fn run_session(args: SessionArgs) -> Result<(), Box<dyn Error>> {
             };
 
             let project_name = project.unwrap_or_else(derive_project_name);
-            let base_dir = dirs::home_dir()
-                .ok_or("HOME directory not found")?
-                .join(".drift");
+            let base_dir = dirs::home_dir().ok_or("HOME directory not found")?.join(".drift");
 
             let store = SessionStore::new(&base_dir, &project_name, &id)?;
             let content = store.export_trajectory(export_format)?;
 
             match output {
                 Some(path) => {
-                    std::fs::write(&path, &content).map_err(|e| {
-                        format!("Failed to write output file '{}': {}", path, e)
-                    })?;
+                    std::fs::write(&path, &content)
+                        .map_err(|e| format!("Failed to write output file '{}': {}", path, e))?;
                     println!("Exported session '{}' to '{}' in {} format", id, path, export_format);
                 }
                 None => {
@@ -598,13 +598,7 @@ async fn run_session(args: SessionArgs) -> Result<(), Box<dyn Error>> {
 
 async fn run_mcp(args: McpArgs) -> Result<(), Box<dyn Error>> {
     match args.command {
-        McpCommands::Add {
-            name,
-            transport,
-            command,
-            args: server_args,
-            url,
-        } => {
+        McpCommands::Add { name, transport, command, args: server_args, url } => {
             let transport_type = match transport.as_str() {
                 "http" => drift_tools::McpTransport::Http,
                 _ => drift_tools::McpTransport::Stdio,
@@ -662,20 +656,14 @@ async fn run_mcp(args: McpArgs) -> Result<(), Box<dyn Error>> {
                 let s = &entry.config;
                 let status = if s.enabled { "" } else { " [disabled]" };
                 let source = format!("{}", entry.source);
-                let desc = s
-                    .description
-                    .as_deref()
-                    .map(|d| format!(" — {}", d))
-                    .unwrap_or_default();
+                let desc =
+                    s.description.as_deref().map(|d| format!(" — {}", d)).unwrap_or_default();
                 let args_str = if s.args.is_empty() {
                     String::new()
                 } else {
                     format!(" {}", s.args.join(" "))
                 };
-                println!(
-                    "  - {}: {}{}{}{}{}",
-                    s.name, s.command, args_str, status, source, desc
-                );
+                println!("  - {}: {}{}{}{}{}", s.name, s.command, args_str, status, source, desc);
             }
         }
         McpCommands::Show { name } => {
@@ -693,16 +681,10 @@ async fn run_mcp(args: McpArgs) -> Result<(), Box<dyn Error>> {
             if let Some(ref url) = s.url {
                 println!("URL:         {}", url);
             }
-            let args_display = if s.args.is_empty() {
-                "(none)".to_string()
-            } else {
-                s.args.join(" ")
-            };
+            let args_display =
+                if s.args.is_empty() { "(none)".to_string() } else { s.args.join(" ") };
             println!("Args:        {}", args_display);
-            println!(
-                "Description: {}",
-                s.description.as_deref().unwrap_or("(none)")
-            );
+            println!("Description: {}", s.description.as_deref().unwrap_or("(none)"));
             println!("Enabled:     {}", s.enabled);
             println!("Source:      {}", entry.source);
             if !s.env.is_empty() {
@@ -734,15 +716,9 @@ async fn run_mcp(args: McpArgs) -> Result<(), Box<dyn Error>> {
             let manager = McpClientManager::new();
             match s.transport {
                 drift_tools::McpTransport::Http => {
-                    let url = s
-                        .url
-                        .as_deref()
-                        .ok_or_else(|| {
-                            format!(
-                                "Error: Server '{}' has HTTP transport but no URL configured",
-                                name
-                            )
-                        })?;
+                    let url = s.url.as_deref().ok_or_else(|| {
+                        format!("Error: Server '{}' has HTTP transport but no URL configured", name)
+                    })?;
                     manager
                         .add_server_http(name.clone(), url.to_string(), s.auth_header.clone())
                         .await
@@ -773,10 +749,7 @@ async fn run_mcp(args: McpArgs) -> Result<(), Box<dyn Error>> {
                     }
                 }
                 Err(e) => {
-                    eprintln!(
-                        "Warning: Could not list tools from '{}': {}",
-                        name, e
-                    );
+                    eprintln!("Warning: Could not list tools from '{}': {}", name, e);
                 }
             }
 
@@ -892,11 +865,7 @@ mod tests {
         );
 
         for tool_name in expected_tools {
-            assert!(
-                tools.contains(&tool_name.to_string()),
-                "Missing tool: {}",
-                tool_name
-            );
+            assert!(tools.contains(&tool_name.to_string()), "Missing tool: {}", tool_name);
         }
     }
 
@@ -907,33 +876,29 @@ mod tests {
         let mut sorted_tools = tools.clone();
         sorted_tools.sort();
         sorted_tools.dedup();
-        assert_eq!(
-            tools.len(),
-            sorted_tools.len(),
-            "Found duplicate tool registrations"
-        );
+        assert_eq!(tools.len(), sorted_tools.len(), "Found duplicate tool registrations");
     }
 
     #[test]
-    fn test_cli_serve_defaults() {
-        let cli = super::Cli::parse_from(["drift", "serve"]);
+    fn test_cli_acp_defaults() {
+        let cli = super::Cli::parse_from(["drift", "acp"]);
 
         match cli.command {
-            Some(super::Commands::Serve(args)) => {
+            Some(super::Commands::Acp(args)) => {
                 assert_eq!(args.provider, None);
                 assert_eq!(args.model, None);
                 assert_eq!(args.api_key, None);
                 assert_eq!(args.r#loop, "default");
             }
-            _ => panic!("Expected Serve command"),
+            _ => panic!("Expected Acp command"),
         }
     }
 
     #[test]
-    fn test_cli_serve_custom() {
+    fn test_cli_acp_custom() {
         let cli = super::Cli::parse_from([
             "drift",
-            "serve",
+            "acp",
             "--provider",
             "anthropic",
             "--model",
@@ -945,33 +910,91 @@ mod tests {
         ]);
 
         match cli.command {
-            Some(super::Commands::Serve(args)) => {
+            Some(super::Commands::Acp(args)) => {
                 assert_eq!(args.provider.as_deref(), Some("anthropic"));
                 assert_eq!(args.model.as_deref(), Some("claude-sonnet-4-6"));
                 assert_eq!(args.api_key, Some("sk-test".to_string()));
                 assert_eq!(args.r#loop, "coding");
             }
-            _ => panic!("Expected Serve command"),
+            _ => panic!("Expected Acp command"),
         }
     }
 
     #[test]
-    fn test_cli_serve_loop_default() {
-        let cli = super::Cli::parse_from(["drift", "serve"]);
+    fn test_cli_acp_loop_default() {
+        let cli = super::Cli::parse_from(["drift", "acp"]);
 
         match cli.command {
-            Some(super::Commands::Serve(args)) => {
+            Some(super::Commands::Acp(args)) => {
                 assert_eq!(args.r#loop, "default");
             }
-            _ => panic!("Expected Serve command"),
+            _ => panic!("Expected Acp command"),
         }
 
-        let cli_with_loop = super::Cli::parse_from(["drift", "serve", "--loop", "research"]);
+        let cli_with_loop = super::Cli::parse_from(["drift", "acp", "--loop", "research"]);
         match cli_with_loop.command {
-            Some(super::Commands::Serve(args)) => {
+            Some(super::Commands::Acp(args)) => {
                 assert_eq!(args.r#loop, "research");
             }
-            _ => panic!("Expected Serve command"),
+            _ => panic!("Expected Acp command"),
+        }
+    }
+
+    #[test]
+    fn test_cli_acp_with_session_flag() {
+        let cli = super::Cli::parse_from(["drift", "acp", "--session", "my-session-id"]);
+
+        match cli.command {
+            Some(super::Commands::Acp(args)) => {
+                assert_eq!(args.session.as_deref(), Some("my-session-id"));
+            }
+            _ => panic!("Expected Acp command"),
+        }
+    }
+
+    #[test]
+    fn test_cli_acp_with_no_session_persistence() {
+        let cli = super::Cli::parse_from(["drift", "acp", "--no-session-persistence"]);
+
+        match cli.command {
+            Some(super::Commands::Acp(args)) => {
+                assert!(args.no_session_persistence);
+            }
+            _ => panic!("Expected Acp command"),
+        }
+    }
+
+    #[test]
+    fn test_cli_acp_all_flags_combined() {
+        let cli = super::Cli::parse_from([
+            "drift",
+            "acp",
+            "--provider",
+            "anthropic",
+            "--model",
+            "claude-sonnet-4-6",
+            "--api-key",
+            "sk-test",
+            "--base-url",
+            "https://api.example.com",
+            "--loop",
+            "research",
+            "--session",
+            "resume-me",
+            "--no-session-persistence",
+        ]);
+
+        match cli.command {
+            Some(super::Commands::Acp(args)) => {
+                assert_eq!(args.provider.as_deref(), Some("anthropic"));
+                assert_eq!(args.model.as_deref(), Some("claude-sonnet-4-6"));
+                assert_eq!(args.api_key, Some("sk-test".to_string()));
+                assert_eq!(args.base_url, Some("https://api.example.com".to_string()));
+                assert_eq!(args.r#loop, "research");
+                assert_eq!(args.session.as_deref(), Some("resume-me"));
+                assert!(args.no_session_persistence);
+            }
+            _ => panic!("Expected Acp command"),
         }
     }
 
@@ -989,14 +1012,8 @@ mod tests {
 
     #[test]
     fn test_cli_loops_run() {
-        let cli = super::Cli::parse_from([
-            "drift",
-            "loops",
-            "--run",
-            "example",
-            "--provider",
-            "openai",
-        ]);
+        let cli =
+            super::Cli::parse_from(["drift", "loops", "--run", "example", "--provider", "openai"]);
 
         match cli.command {
             Some(super::Commands::Loops(args)) => {
@@ -1041,13 +1058,7 @@ mod tests {
 
         match cli.command {
             Some(super::Commands::Mcp(args)) => match args.command {
-                super::McpCommands::Add {
-                    name,
-                    command,
-                    args,
-                    url,
-                    ..
-                } => {
+                super::McpCommands::Add { name, command, args, url, .. } => {
                     assert_eq!(name, "my-server");
                     assert_eq!(command, Some("node".to_string()));
                     assert_eq!(args, vec!["app.js".to_string()]);
@@ -1149,8 +1160,7 @@ mod tests {
 
     #[test]
     fn test_mcp_global_flag() {
-        let cli =
-            super::Cli::parse_from(["drift", "mcp", "--global", "list"]);
+        let cli = super::Cli::parse_from(["drift", "mcp", "--global", "list"]);
 
         match cli.command {
             Some(super::Commands::Mcp(args)) => {
@@ -1173,7 +1183,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_auto_connect_on_serve() {
+    async fn test_auto_connect_on_acp() {
         let manager = drift_tools::McpClientManager::new();
         // Verify that auto-connect doesn't panic (may load global config)
         super::auto_connect_mcp_servers(&manager).await;
@@ -1199,15 +1209,15 @@ mod tests {
             command: command.to_string(),
             args: vec![],
             url: None,
-                auth_header: None,
-                oauth_token_url: None,
-                oauth_client_id: None,
-                oauth_client_secret: None,
-                oauth_scopes: vec![],
+            auth_header: None,
+            oauth_token_url: None,
+            oauth_client_id: None,
+            oauth_client_secret: None,
+            oauth_scopes: vec![],
             description: None,
             enabled: true,
             env: std::collections::HashMap::new(),
-                ..Default::default()
+            ..Default::default()
         }
     }
 
@@ -1287,8 +1297,7 @@ mod tests {
         let config = make_config(vec![]);
         super::save_config_at(&config, false, Some(dir.path())).unwrap();
 
-        let result =
-            super::toggle_enabled_at("ghost", false, true, Some(dir.path()));
+        let result = super::toggle_enabled_at("ghost", false, true, Some(dir.path()));
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("not found"));
     }
@@ -1302,11 +1311,11 @@ mod tests {
             command: "node".to_string(),
             args: vec!["--inspect".to_string(), "app.js".to_string()],
             url: None,
-                auth_header: None,
-                oauth_token_url: None,
-                oauth_client_id: None,
-                oauth_client_secret: None,
-                oauth_scopes: vec![],
+            auth_header: None,
+            oauth_token_url: None,
+            oauth_client_id: None,
+            oauth_client_secret: None,
+            oauth_scopes: vec![],
             description: Some("A test server".to_string()),
             enabled: false,
             env: {
@@ -1470,13 +1479,7 @@ mod tests {
 
         match cli.command {
             Some(super::Commands::Mcp(args)) => match args.command {
-                super::McpCommands::Add {
-                    name,
-                    transport,
-                    command,
-                    url,
-                    ..
-                } => {
+                super::McpCommands::Add { name, transport, command, url, .. } => {
                     assert_eq!(name, "http-srv");
                     assert_eq!(transport, "http");
                     assert_eq!(command, None);
@@ -1490,12 +1493,7 @@ mod tests {
 
     #[test]
     fn test_session_export_default_format() {
-        let cli = super::Cli::parse_from([
-            "drift",
-            "session",
-            "export",
-            "session-123",
-        ]);
+        let cli = super::Cli::parse_from(["drift", "session", "export", "session-123"]);
 
         match cli.command {
             Some(super::Commands::Session(args)) => match args.command {
@@ -1512,14 +1510,8 @@ mod tests {
 
     #[test]
     fn test_session_export_markdown_format() {
-        let cli = super::Cli::parse_from([
-            "drift",
-            "session",
-            "export",
-            "session-456",
-            "--format",
-            "md",
-        ]);
+        let cli =
+            super::Cli::parse_from(["drift", "session", "export", "session-456", "--format", "md"]);
 
         match cli.command {
             Some(super::Commands::Session(args)) => match args.command {

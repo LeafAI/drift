@@ -4,11 +4,11 @@
 //! Provides DriftProvider, DriftProviderConfig, and ProviderRegistry for
 //! seamless AI agent integration.
 
+use aisdk::core::DynamicModel;
+use aisdk::core::LanguageModel;
 use aisdk::core::language_model::LanguageModelStreamChunkType;
 use aisdk::core::messages::Messages;
 use aisdk::core::tools::{ToolExecute, ToolList};
-use aisdk::core::DynamicModel;
-use aisdk::core::LanguageModel;
 use aisdk::error::Error as AiSdkError;
 use aisdk::providers::anthropic::Anthropic;
 use aisdk::providers::deepseek::Deepseek;
@@ -127,21 +127,22 @@ pub fn create_aisdk_tool(
 }
 
 /// Converts a drift-tools Tool to an aisdk Tool.
-pub fn drift_tool_to_aisdk_tool<T: drift_tools::Tool + 'static>(drift_tool: T) -> aisdk::core::tools::Tool {
+pub fn drift_tool_to_aisdk_tool<T: drift_tools::Tool + 'static>(
+    drift_tool: T,
+) -> aisdk::core::tools::Tool {
     let name = drift_tool.name().to_string();
     let description = drift_tool.description().to_string();
     let input_schema = drift_tool.parameters_schema();
 
     create_aisdk_tool(name, description, input_schema, move |input| {
-        drift_tool
-            .execute(&input)
-            .map(|v| v.to_string())
-            .map_err(|e| e.to_string())
+        drift_tool.execute(&input).map(|v| v.to_string()).map_err(|e| e.to_string())
     })
 }
 
 /// Creates a ToolList from drift-tools ToolRegistry.
-pub fn create_tool_list_from_registry(registry: &std::sync::Arc<drift_tools::ToolRegistry>) -> ToolList {
+pub fn create_tool_list_from_registry(
+    registry: &std::sync::Arc<drift_tools::ToolRegistry>,
+) -> ToolList {
     create_filtered_tool_list_from_registry(registry, None)
 }
 
@@ -166,9 +167,7 @@ pub fn create_filtered_tool_list_from_registry(
 
             let aisdk_tool = create_aisdk_tool(name, description, input_schema, move |input| {
                 if let Some(t) = registry_arc.get(&tool_name_clone) {
-                    t.execute(&input)
-                        .map(|v| v.to_string())
-                        .map_err(|e| e.to_string())
+                    t.execute(&input).map(|v| v.to_string()).map_err(|e| e.to_string())
                 } else {
                     Err(format!("Tool not found: {}", tool_name_clone))
                 }
@@ -224,11 +223,7 @@ pub struct MockProvider {
 impl MockProvider {
     /// Creates a new MockProvider with a sequence of preset responses.
     pub fn new(responses: Vec<GenerateResponse>) -> Self {
-        Self {
-            responses,
-            index: 0,
-            last_messages: None,
-        }
+        Self { responses, index: 0, last_messages: None }
     }
 
     /// Returns the messages from the most recent `generate_text` call.
@@ -353,14 +348,11 @@ impl DriftProviderConfig {
 
     /// Gets the API key from config or environment variable.
     fn get_api_key(&self, env_var: &str) -> DriftProviderResult<String> {
-        self.api_key
-            .clone()
-            .or_else(|| std::env::var(env_var).ok())
-            .ok_or_else(|| {
-                DriftProviderError::MissingConfigField(format!(
-                    "api_key (or {env_var} environment variable)"
-                ))
-            })
+        self.api_key.clone().or_else(|| std::env::var(env_var).ok()).ok_or_else(|| {
+            DriftProviderError::MissingConfigField(format!(
+                "api_key (or {env_var} environment variable)"
+            ))
+        })
     }
 }
 
@@ -435,16 +427,10 @@ impl DriftProvider {
             "anthropic" => Self::create_anthropic_provider(&config)?,
             "deepseek" => Self::create_deepseek_provider(&config)?,
             "llama" | "ollama" => Self::create_llama_provider(&config)?,
-            "openai-compatible" => {
-                Self::create_openaicompatible_provider(&config)?
-            }
-            "anthropic-compatible" => {
-                Self::create_anthropic_compatible_provider(&config)?
-            }
+            "openai-compatible" => Self::create_openaicompatible_provider(&config)?,
+            "anthropic-compatible" => Self::create_anthropic_compatible_provider(&config)?,
             _ => {
-                return Err(DriftProviderError::UnsupportedProviderType(
-                    provider_type,
-                ));
+                return Err(DriftProviderError::UnsupportedProviderType(provider_type));
             }
         };
 
@@ -454,9 +440,8 @@ impl DriftProvider {
     /// Creates an OpenAI provider.
     fn create_openai_provider(config: &DriftProviderConfig) -> DriftProviderResult<ProviderEnum> {
         let api_key = config.get_api_key("OPENAI_API_KEY")?;
-        let mut builder = OpenAI::<DynamicModel>::builder()
-            .model_name(config.model.clone())
-            .api_key(api_key);
+        let mut builder =
+            OpenAI::<DynamicModel>::builder().model_name(config.model.clone()).api_key(api_key);
 
         if let Some(base_url) = &config.base_url {
             builder = builder.base_url(base_url);
@@ -467,11 +452,12 @@ impl DriftProvider {
     }
 
     /// Creates an Anthropic provider.
-    fn create_anthropic_provider(config: &DriftProviderConfig) -> DriftProviderResult<ProviderEnum> {
+    fn create_anthropic_provider(
+        config: &DriftProviderConfig,
+    ) -> DriftProviderResult<ProviderEnum> {
         let api_key = config.get_api_key("ANTHROPIC_API_KEY")?;
-        let mut builder = Anthropic::<DynamicModel>::builder()
-            .model_name(config.model.clone())
-            .api_key(api_key);
+        let mut builder =
+            Anthropic::<DynamicModel>::builder().model_name(config.model.clone()).api_key(api_key);
 
         if let Some(base_url) = &config.base_url {
             builder = builder.base_url(base_url);
@@ -484,9 +470,8 @@ impl DriftProvider {
     /// Creates a Deepseek provider.
     fn create_deepseek_provider(config: &DriftProviderConfig) -> DriftProviderResult<ProviderEnum> {
         let api_key = config.get_api_key("DEEPSEEK_API_KEY")?;
-        let mut builder = Deepseek::<DynamicModel>::builder()
-            .model_name(config.model.clone())
-            .api_key(api_key);
+        let mut builder =
+            Deepseek::<DynamicModel>::builder().model_name(config.model.clone()).api_key(api_key);
 
         if let Some(base_url) = &config.base_url {
             builder = builder.base_url(base_url);
@@ -498,12 +483,9 @@ impl DriftProvider {
 
     /// Creates a Llama provider.
     fn create_llama_provider(config: &DriftProviderConfig) -> DriftProviderResult<ProviderEnum> {
-        let api_key = config
-            .get_api_key("LLAMA_API_KEY")
-            .unwrap_or_else(|_| "ollama".to_string());
-        let mut builder = Llama::<DynamicModel>::builder()
-            .model_name(config.model.clone())
-            .api_key(api_key);
+        let api_key = config.get_api_key("LLAMA_API_KEY").unwrap_or_else(|_| "ollama".to_string());
+        let mut builder =
+            Llama::<DynamicModel>::builder().model_name(config.model.clone()).api_key(api_key);
 
         if let Some(base_url) = &config.base_url {
             builder = builder.base_url(base_url);
@@ -517,10 +499,7 @@ impl DriftProvider {
     fn create_openaicompatible_provider(
         config: &DriftProviderConfig,
     ) -> DriftProviderResult<ProviderEnum> {
-        let api_key = config
-            .api_key
-            .clone()
-            .unwrap_or_else(|| "not-needed".to_string());
+        let api_key = config.api_key.clone().unwrap_or_else(|| "not-needed".to_string());
         let base_url = config.base_url.clone().ok_or_else(|| {
             DriftProviderError::MissingConfigField("base_url for OpenAICompatible provider".into())
         })?;
@@ -538,14 +517,11 @@ impl DriftProvider {
     fn create_anthropic_compatible_provider(
         config: &DriftProviderConfig,
     ) -> DriftProviderResult<ProviderEnum> {
-        let api_key = config
-            .api_key
-            .clone()
-            .ok_or_else(|| {
-                DriftProviderError::MissingConfigField(
-                    "api_key for AnthropicCompatible provider".into(),
-                )
-            })?;
+        let api_key = config.api_key.clone().ok_or_else(|| {
+            DriftProviderError::MissingConfigField(
+                "api_key for AnthropicCompatible provider".into(),
+            )
+        })?;
         let base_url = config.base_url.clone().ok_or_else(|| {
             DriftProviderError::MissingConfigField(
                 "base_url for AnthropicCompatible provider".into(),
@@ -629,15 +605,12 @@ impl DriftProvider {
         messages: Messages,
         tools: Option<ToolList>,
     ) -> DriftProviderResult<String> {
-
         let response = match &mut self.provider {
             ProviderEnum::OpenAI(p) => {
                 let mut builder = Self::build_request_builder(p.clone(), messages, &self.config);
                 if let Some(tool_list) = tools {
-                    let tools_guard = tool_list
-                        .tools
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let tools_guard =
+                        tool_list.tools.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                     for tool in tools_guard.iter() {
                         builder = builder.with_tool(tool.clone());
                     }
@@ -648,10 +621,8 @@ impl DriftProvider {
             ProviderEnum::Anthropic(p) => {
                 let mut builder = Self::build_request_builder(p.clone(), messages, &self.config);
                 if let Some(tool_list) = tools {
-                    let tools_guard = tool_list
-                        .tools
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let tools_guard =
+                        tool_list.tools.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                     for tool in tools_guard.iter() {
                         builder = builder.with_tool(tool.clone());
                     }
@@ -662,10 +633,8 @@ impl DriftProvider {
             ProviderEnum::Deepseek(p) => {
                 let mut builder = Self::build_request_builder(p.clone(), messages, &self.config);
                 if let Some(tool_list) = tools {
-                    let tools_guard = tool_list
-                        .tools
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let tools_guard =
+                        tool_list.tools.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                     for tool in tools_guard.iter() {
                         builder = builder.with_tool(tool.clone());
                     }
@@ -676,10 +645,8 @@ impl DriftProvider {
             ProviderEnum::Llama(p) => {
                 let mut builder = Self::build_request_builder(p.clone(), messages, &self.config);
                 if let Some(tool_list) = tools {
-                    let tools_guard = tool_list
-                        .tools
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let tools_guard =
+                        tool_list.tools.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                     for tool in tools_guard.iter() {
                         builder = builder.with_tool(tool.clone());
                     }
@@ -690,10 +657,8 @@ impl DriftProvider {
             ProviderEnum::OpenAICompatible(p) => {
                 let mut builder = Self::build_request_builder(p.clone(), messages, &self.config);
                 if let Some(tool_list) = tools {
-                    let tools_guard = tool_list
-                        .tools
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let tools_guard =
+                        tool_list.tools.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                     for tool in tools_guard.iter() {
                         builder = builder.with_tool(tool.clone());
                     }
@@ -703,7 +668,12 @@ impl DriftProvider {
             }
             ProviderEnum::AnthropicCompatible(client) => {
                 return client
-                    .generate_text(&messages, tools.as_ref(), self.config.max_tokens, self.config.temperature)
+                    .generate_text(
+                        &messages,
+                        tools.as_ref(),
+                        self.config.max_tokens,
+                        self.config.temperature,
+                    )
                     .await
                     .map(|r| r.text);
             }
@@ -726,10 +696,8 @@ impl DriftProvider {
             ProviderEnum::OpenAI(p) => {
                 let mut builder = Self::build_request_builder(p.clone(), messages, &self.config);
                 if let Some(tool_list) = tools {
-                    let tools_guard = tool_list
-                        .tools
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let tools_guard =
+                        tool_list.tools.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                     for tool in tools_guard.iter() {
                         builder = builder.with_tool(tool.clone());
                     }
@@ -741,10 +709,8 @@ impl DriftProvider {
             ProviderEnum::Anthropic(p) => {
                 let mut builder = Self::build_request_builder(p.clone(), messages, &self.config);
                 if let Some(tool_list) = tools {
-                    let tools_guard = tool_list
-                        .tools
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let tools_guard =
+                        tool_list.tools.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                     for tool in tools_guard.iter() {
                         builder = builder.with_tool(tool.clone());
                     }
@@ -756,10 +722,8 @@ impl DriftProvider {
             ProviderEnum::Deepseek(p) => {
                 let mut builder = Self::build_request_builder(p.clone(), messages, &self.config);
                 if let Some(tool_list) = tools {
-                    let tools_guard = tool_list
-                        .tools
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let tools_guard =
+                        tool_list.tools.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                     for tool in tools_guard.iter() {
                         builder = builder.with_tool(tool.clone());
                     }
@@ -771,10 +735,8 @@ impl DriftProvider {
             ProviderEnum::Llama(p) => {
                 let mut builder = Self::build_request_builder(p.clone(), messages, &self.config);
                 if let Some(tool_list) = tools {
-                    let tools_guard = tool_list
-                        .tools
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let tools_guard =
+                        tool_list.tools.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                     for tool in tools_guard.iter() {
                         builder = builder.with_tool(tool.clone());
                     }
@@ -786,10 +748,8 @@ impl DriftProvider {
             ProviderEnum::OpenAICompatible(p) => {
                 let mut builder = Self::build_request_builder(p.clone(), messages, &self.config);
                 if let Some(tool_list) = tools {
-                    let tools_guard = tool_list
-                        .tools
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let tools_guard =
+                        tool_list.tools.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                     for tool in tools_guard.iter() {
                         builder = builder.with_tool(tool.clone());
                     }
@@ -800,7 +760,12 @@ impl DriftProvider {
             }
             ProviderEnum::AnthropicCompatible(client) => {
                 return client
-                    .generate_text(&messages, tools.as_ref(), self.config.max_tokens, self.config.temperature)
+                    .generate_text(
+                        &messages,
+                        tools.as_ref(),
+                        self.config.max_tokens,
+                        self.config.temperature,
+                    )
                     .await;
             }
         };
@@ -832,12 +797,7 @@ impl DriftProvider {
         let reasoning_content = response.reasoning_content();
         let is_finished = response.stop_reason().is_some();
 
-        Ok(GenerateResponse {
-            text,
-            tool_calls,
-            is_finished,
-            reasoning_content,
-        })
+        Ok(GenerateResponse { text, tool_calls, is_finished, reasoning_content })
     }
 
     /// Builds a LanguageModelRequest builder with common configuration.
@@ -960,9 +920,7 @@ pub struct ProviderRegistry {
 impl ProviderRegistry {
     /// Creates a new empty ProviderRegistry.
     pub fn new() -> Self {
-        Self {
-            providers: HashMap::new(),
-        }
+        Self { providers: HashMap::new() }
     }
 
     /// Registers a provider with the given name.
@@ -1041,9 +999,7 @@ pub struct ProviderClient {
 impl ProviderClient {
     /// Creates a new ProviderClient (legacy API).
     pub fn new(config: &ProviderConfig) -> DriftProviderResult<Self> {
-        Ok(Self {
-            inner: DriftProvider::new(config.clone())?,
-        })
+        Ok(Self { inner: DriftProvider::new(config.clone())? })
     }
 
     /// Returns the config (legacy API).
@@ -1121,10 +1077,7 @@ mod tests {
     fn test_config_get_api_key_from_config() {
         let config = DriftProviderConfig::new("openai", "gpt-4o").with_api_key("config-key");
 
-        assert_eq!(
-            config.get_api_key("OPENAI_API_KEY").unwrap(),
-            "config-key"
-        );
+        assert_eq!(config.get_api_key("OPENAI_API_KEY").unwrap(), "config-key");
     }
 
     #[test]
@@ -1141,14 +1094,11 @@ mod tests {
 
     #[test]
     fn test_provider_new_unsupported_type() {
-        let config = DriftProviderConfig::new("unsupported-provider", "test-model")
-            .with_api_key("test-key");
+        let config =
+            DriftProviderConfig::new("unsupported-provider", "test-model").with_api_key("test-key");
 
         let result = DriftProvider::new(config);
-        assert!(matches!(
-            result,
-            Err(DriftProviderError::UnsupportedProviderType(_))
-        ));
+        assert!(matches!(result, Err(DriftProviderError::UnsupportedProviderType(_))));
     }
 
     #[test]
@@ -1229,7 +1179,8 @@ mod tests {
         let provider1 = DriftProvider::new(config1).unwrap();
         registry.register("openai", provider1);
 
-        let config2 = DriftProviderConfig::new("deepseek", "deepseek-chat").with_api_key("test-key");
+        let config2 =
+            DriftProviderConfig::new("deepseek", "deepseek-chat").with_api_key("test-key");
         let provider2 = DriftProvider::new(config2).unwrap();
         registry.register("deepseek", provider2);
 
@@ -1315,8 +1266,8 @@ mod tests {
 
     #[test]
     fn test_openaicompatible_missing_base_url() {
-        let config = DriftProviderConfig::new("openai-compatible", "test-model")
-            .with_api_key("test-key");
+        let config =
+            DriftProviderConfig::new("openai-compatible", "test-model").with_api_key("test-key");
         let result = DriftProvider::new(config);
         assert!(matches!(result, Err(DriftProviderError::MissingConfigField(_))));
     }
@@ -1400,11 +1351,8 @@ mod tests {
 
     #[test]
     fn test_tool_call_defaults() {
-        let tool_call = ToolCall {
-            name: "test".to_string(),
-            arguments: serde_json::json!({}),
-            id: None,
-        };
+        let tool_call =
+            ToolCall { name: "test".to_string(), arguments: serde_json::json!({}), id: None };
 
         assert_eq!(tool_call.name, "test");
         assert!(tool_call.id.is_none());
@@ -1446,8 +1394,12 @@ mod tests {
 
         struct TestTool1;
         impl drift_tools::Tool for TestTool1 {
-            fn name(&self) -> &str { "test_tool1" }
-            fn description(&self) -> &str { "Test tool 1" }
+            fn name(&self) -> &str {
+                "test_tool1"
+            }
+            fn description(&self) -> &str {
+                "Test tool 1"
+            }
             fn execute(
                 &self,
                 _input: &serde_json::Value,
@@ -1458,8 +1410,12 @@ mod tests {
 
         struct TestTool2;
         impl drift_tools::Tool for TestTool2 {
-            fn name(&self) -> &str { "test_tool2" }
-            fn description(&self) -> &str { "Test tool 2" }
+            fn name(&self) -> &str {
+                "test_tool2"
+            }
+            fn description(&self) -> &str {
+                "Test tool 2"
+            }
             fn execute(
                 &self,
                 _input: &serde_json::Value,
@@ -1512,8 +1468,12 @@ mod tests {
 
         struct TestTool1;
         impl drift_tools::Tool for TestTool1 {
-            fn name(&self) -> &str { "tool1" }
-            fn description(&self) -> &str { "Test tool 1" }
+            fn name(&self) -> &str {
+                "tool1"
+            }
+            fn description(&self) -> &str {
+                "Test tool 1"
+            }
             fn execute(
                 &self,
                 _input: &serde_json::Value,
@@ -1524,8 +1484,12 @@ mod tests {
 
         struct TestTool2;
         impl drift_tools::Tool for TestTool2 {
-            fn name(&self) -> &str { "tool2" }
-            fn description(&self) -> &str { "Test tool 2" }
+            fn name(&self) -> &str {
+                "tool2"
+            }
+            fn description(&self) -> &str {
+                "Test tool 2"
+            }
             fn execute(
                 &self,
                 _input: &serde_json::Value,
@@ -1552,8 +1516,12 @@ mod tests {
 
         struct TestTool1;
         impl drift_tools::Tool for TestTool1 {
-            fn name(&self) -> &str { "tool1" }
-            fn description(&self) -> &str { "Test tool 1" }
+            fn name(&self) -> &str {
+                "tool1"
+            }
+            fn description(&self) -> &str {
+                "Test tool 1"
+            }
             fn execute(
                 &self,
                 _input: &serde_json::Value,
@@ -1564,8 +1532,12 @@ mod tests {
 
         struct TestTool2;
         impl drift_tools::Tool for TestTool2 {
-            fn name(&self) -> &str { "tool2" }
-            fn description(&self) -> &str { "Test tool 2" }
+            fn name(&self) -> &str {
+                "tool2"
+            }
+            fn description(&self) -> &str {
+                "Test tool 2"
+            }
             fn execute(
                 &self,
                 _input: &serde_json::Value,
@@ -1576,8 +1548,12 @@ mod tests {
 
         struct TestTool3;
         impl drift_tools::Tool for TestTool3 {
-            fn name(&self) -> &str { "tool3" }
-            fn description(&self) -> &str { "Test tool 3" }
+            fn name(&self) -> &str {
+                "tool3"
+            }
+            fn description(&self) -> &str {
+                "Test tool 3"
+            }
             fn execute(
                 &self,
                 _input: &serde_json::Value,
@@ -1610,8 +1586,12 @@ mod tests {
 
         struct TestTool;
         impl drift_tools::Tool for TestTool {
-            fn name(&self) -> &str { "tool1" }
-            fn description(&self) -> &str { "Test tool" }
+            fn name(&self) -> &str {
+                "tool1"
+            }
+            fn description(&self) -> &str {
+                "Test tool"
+            }
             fn execute(
                 &self,
                 _input: &serde_json::Value,
@@ -1638,8 +1618,12 @@ mod tests {
 
         struct TestTool;
         impl drift_tools::Tool for TestTool {
-            fn name(&self) -> &str { "tool1" }
-            fn description(&self) -> &str { "Test tool" }
+            fn name(&self) -> &str {
+                "tool1"
+            }
+            fn description(&self) -> &str {
+                "Test tool"
+            }
             fn execute(
                 &self,
                 _input: &serde_json::Value,
@@ -1663,15 +1647,20 @@ mod tests {
     fn test_drift_tool_to_aisdk_tool_with_parameters_schema() {
         struct SchemaTool;
         impl drift_tools::Tool for SchemaTool {
-            fn name(&self) -> &str { "schema-tool" }
-            fn description(&self) -> &str { "Tool with schema" }
+            fn name(&self) -> &str {
+                "schema-tool"
+            }
+            fn description(&self) -> &str {
+                "Tool with schema"
+            }
             fn parameters_schema(&self) -> schemars::Schema {
                 serde_json::from_value(serde_json::json!({
                     "type": "object",
                     "properties": {
                         "input": { "type": "string" }
                     }
-                })).unwrap()
+                }))
+                .unwrap()
             }
             fn execute(
                 &self,

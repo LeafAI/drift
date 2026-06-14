@@ -9,8 +9,8 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
 struct CachedEntry {
@@ -51,9 +51,7 @@ impl FileReadCache {
         start_line: usize,
         end_line: usize,
     ) -> Option<serde_json::Value> {
-        let canonical = path
-            .canonicalize()
-            .unwrap_or_else(|_| path.to_path_buf());
+        let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
         let mut inner = self.inner.lock().unwrap();
         if let Some(entry) = inner.get(&canonical) {
             if entry.mtime != mtime {
@@ -92,9 +90,7 @@ impl FileReadCache {
         end_line: usize,
         total_lines: usize,
     ) {
-        let canonical = path
-            .canonicalize()
-            .unwrap_or_else(|_| path);
+        let canonical = path.canonicalize().unwrap_or_else(|_| path);
         let mut inner = self.inner.lock().unwrap();
         if let Some(entry) = inner.get_mut(&canonical) {
             // Merge ranges if same mtime
@@ -127,9 +123,7 @@ impl FileReadCache {
 
     /// Invalidate a specific path from the cache.
     pub fn invalidate(&self, path: &Path) {
-        let canonical = path
-            .canonicalize()
-            .unwrap_or_else(|_| path.to_path_buf());
+        let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
         let mut inner = self.inner.lock().unwrap();
         inner.remove(&canonical);
     }
@@ -142,10 +136,7 @@ impl FileReadCache {
 
     /// Return (hits, misses) counters.
     pub fn stats(&self) -> (u64, u64) {
-        (
-            self.hits.load(Ordering::Relaxed),
-            self.misses.load(Ordering::Relaxed),
-        )
+        (self.hits.load(Ordering::Relaxed), self.misses.load(Ordering::Relaxed))
     }
 }
 
@@ -256,14 +247,7 @@ mod tests {
     fn test_cache_different_file() {
         let cache = make_cache();
         let mtime = fake_mtime(100);
-        cache.update(
-            PathBuf::from("/tmp/a.rs"),
-            mtime,
-            "/tmp/a.rs".into(),
-            1,
-            10,
-            20,
-        );
+        cache.update(PathBuf::from("/tmp/a.rs"), mtime, "/tmp/a.rs".into(), 1, 10, 20);
         let result = cache.try_serve(Path::new("/tmp/b.rs"), mtime, 1, 10);
         assert!(result.is_none());
     }

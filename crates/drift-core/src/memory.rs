@@ -23,15 +23,8 @@ pub struct MemoryEntry {
 impl MemoryEntry {
     pub fn new(content: String) -> Self {
         let id = Uuid::new_v4().to_string();
-        let timestamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        Self {
-            id,
-            content,
-            timestamp,
-        }
+        let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+        Self { id, content, timestamp }
     }
 
     pub fn content_hash(&self) -> u64 {
@@ -52,19 +45,11 @@ pub struct MemoryManager {
 
 impl MemoryManager {
     pub fn new() -> Self {
-        Self {
-            memories: Vec::new(),
-            seen_hashes: HashSet::new(),
-            storage_path: None,
-        }
+        Self { memories: Vec::new(), seen_hashes: HashSet::new(), storage_path: None }
     }
 
     pub fn with_storage(path: PathBuf) -> Self {
-        Self {
-            memories: Vec::new(),
-            seen_hashes: HashSet::new(),
-            storage_path: Some(path),
-        }
+        Self { memories: Vec::new(), seen_hashes: HashSet::new(), storage_path: Some(path) }
     }
 
     pub fn append(&mut self, entry: MemoryEntry) -> bool {
@@ -92,10 +77,8 @@ impl MemoryManager {
             self.seen_hashes.remove(&old_hash);
 
             entry.content = content;
-            entry.timestamp = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
+            entry.timestamp =
+                SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
 
             let new_hash = entry.content_hash();
             self.seen_hashes.insert(new_hash);
@@ -127,8 +110,9 @@ impl MemoryManager {
             .ok_or_else(|| CoreError::MemoryError("No storage path configured".to_string()))?;
 
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| CoreError::MemoryError(format!("Failed to create directory: {}", e)))?;
+            fs::create_dir_all(parent).map_err(|e| {
+                CoreError::MemoryError(format!("Failed to create directory: {}", e))
+            })?;
         }
 
         let yaml = serde_yaml::to_string(&self.memories)
@@ -154,15 +138,16 @@ impl MemoryManager {
         let content = fs::read_to_string(&path)
             .map_err(|e| CoreError::MemoryError(format!("Failed to read memories: {}", e)))?;
 
-        let loaded_memories: Vec<MemoryEntry> = if content.trim_start().starts_with('-')
-            || content.trim_start().starts_with("[]")
-        {
-            serde_yaml::from_str(&content)
-                .map_err(|e| CoreError::MemoryError(format!("Failed to deserialize memories: {}", e)))?
-        } else {
-            serde_json::from_str(&content)
-                .map_err(|e| CoreError::MemoryError(format!("Failed to deserialize memories: {}", e)))?
-        };
+        let loaded_memories: Vec<MemoryEntry> =
+            if content.trim_start().starts_with('-') || content.trim_start().starts_with("[]") {
+                serde_yaml::from_str(&content).map_err(|e| {
+                    CoreError::MemoryError(format!("Failed to deserialize memories: {}", e))
+                })?
+            } else {
+                serde_json::from_str(&content).map_err(|e| {
+                    CoreError::MemoryError(format!("Failed to deserialize memories: {}", e))
+                })?
+            };
 
         for entry in loaded_memories {
             self.append(entry);

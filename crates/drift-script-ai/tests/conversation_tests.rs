@@ -4,11 +4,11 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use drift_provider::{GenerateResponse, MockProvider, TextGenerator};
-use drift_script::value::DriftValue;
 use drift_script::BindingProvider;
-use drift_script_ai::conversation::{Conversation, ConversationMessage};
-use drift_script_ai::LlmBinding;
 use drift_script::Environment;
+use drift_script::value::DriftValue;
+use drift_script_ai::LlmBinding;
+use drift_script_ai::conversation::{Conversation, ConversationMessage};
 use drift_tools::{Tool, ToolRegistry};
 use tokio::sync::Mutex;
 
@@ -70,9 +70,7 @@ async fn test_conversation_send_string_input() {
     let mock: Box<dyn TextGenerator> = Box::new(MockProvider::new(responses));
     let conv = Conversation::new(Arc::new(Mutex::new(mock)));
 
-    let result = conv
-        .send(DriftValue::String(Arc::new("Hi!".to_string())), None)
-        .await;
+    let result = conv.send(DriftValue::String(Arc::new("Hi!".to_string())), None).await;
 
     match result {
         DriftValue::Object(obj) => {
@@ -106,18 +104,10 @@ async fn test_conversation_send_messages_array() {
     let conv = Conversation::new(Arc::new(Mutex::new(mock)));
 
     let mut msg_obj = HashMap::new();
-    msg_obj.insert(
-        "role".to_string(),
-        DriftValue::String(Arc::new("user".to_string())),
-    );
-    msg_obj.insert(
-        "content".to_string(),
-        DriftValue::String(Arc::new("How are you?".to_string())),
-    );
+    msg_obj.insert("role".to_string(), DriftValue::String(Arc::new("user".to_string())));
+    msg_obj.insert("content".to_string(), DriftValue::String(Arc::new("How are you?".to_string())));
 
-    let result = conv
-        .send(DriftValue::Array(vec![DriftValue::Object(msg_obj)]), None)
-        .await;
+    let result = conv.send(DriftValue::Array(vec![DriftValue::Object(msg_obj)]), None).await;
 
     match result {
         DriftValue::Object(obj) => {
@@ -169,13 +159,8 @@ async fn test_conversation_multiple_send_maintains_history() {
     let mock: Box<dyn TextGenerator> = Box::new(MockProvider::new(responses));
     let conv = Conversation::new(Arc::new(Mutex::new(mock)));
 
-    conv.send(DriftValue::String(Arc::new("Hi!".to_string())), None)
-        .await;
-    conv.send(
-        DriftValue::String(Arc::new("What can you do?".to_string())),
-        None,
-    )
-    .await;
+    conv.send(DriftValue::String(Arc::new("Hi!".to_string())), None).await;
+    conv.send(DriftValue::String(Arc::new("What can you do?".to_string())), None).await;
 
     let history = conv.history().await;
     assert_eq!(history.len(), 4);
@@ -216,9 +201,7 @@ async fn test_conversation_send_with_tool_calls() {
     let result = conv
         .send(
             DriftValue::String(Arc::new("What's the weather?".to_string())),
-            Some(DriftValue::Array(vec![DriftValue::String(Arc::new(
-                "get_weather".to_string(),
-            ))])),
+            Some(DriftValue::Array(vec![DriftValue::String(Arc::new("get_weather".to_string()))])),
         )
         .await;
 
@@ -271,9 +254,7 @@ async fn test_conversation_max_iterations_stops_loop() {
     let result = conv
         .send(
             DriftValue::String(Arc::new("Start loop".to_string())),
-            Some(DriftValue::Array(vec![DriftValue::String(Arc::new(
-                "loop_tool".to_string(),
-            ))])),
+            Some(DriftValue::Array(vec![DriftValue::String(Arc::new("loop_tool".to_string()))])),
         )
         .await;
 
@@ -361,10 +342,7 @@ async fn test_conversation_object_send_works() {
             if let DriftValue::Object(conv_obj) = conv_result {
                 let send_fn = conv_obj.get("send").unwrap();
                 if let DriftValue::NativeFunction(send) = send_fn {
-                    let result = send(vec![DriftValue::String(Arc::new(
-                        "Hi!".to_string(),
-                    ))])
-                    .await;
+                    let result = send(vec![DriftValue::String(Arc::new("Hi!".to_string()))]).await;
                     match result {
                         DriftValue::Object(res_obj) => {
                             if let DriftValue::String(text) = res_obj.get("text").unwrap() {
@@ -595,17 +573,12 @@ async fn test_conversation_with_registry_resolves_tools() {
         },
     ];
     let mock: Box<dyn TextGenerator> = Box::new(MockProvider::new(responses));
-    let conv = Conversation::with_registry(
-        Arc::new(Mutex::new(mock)),
-        Some(registry),
-    );
+    let conv = Conversation::with_registry(Arc::new(Mutex::new(mock)), Some(registry));
 
     let result = conv
         .send(
             DriftValue::String(Arc::new("What's the weather in NYC?".to_string())),
-            Some(DriftValue::Array(vec![DriftValue::String(Arc::new(
-                "get_weather".to_string(),
-            ))])),
+            Some(DriftValue::Array(vec![DriftValue::String(Arc::new("get_weather".to_string()))])),
         )
         .await;
 
@@ -639,17 +612,12 @@ async fn test_conversation_with_registry_filters_tools() {
         ..Default::default()
     }];
     let mock: Box<dyn TextGenerator> = Box::new(MockProvider::new(responses));
-    let conv = Conversation::with_registry(
-        Arc::new(Mutex::new(mock)),
-        Some(registry),
-    );
+    let conv = Conversation::with_registry(Arc::new(Mutex::new(mock)), Some(registry));
 
     let result = conv
         .send(
             DriftValue::String(Arc::new("What's the weather?".to_string())),
-            Some(DriftValue::Array(vec![DriftValue::String(Arc::new(
-                "get_weather".to_string(),
-            ))])),
+            Some(DriftValue::Array(vec![DriftValue::String(Arc::new("get_weather".to_string()))])),
         )
         .await;
 
@@ -690,9 +658,7 @@ async fn test_conversation_without_registry_no_tools_resolved() {
     let result = conv
         .send(
             DriftValue::String(Arc::new("Weather?".to_string())),
-            Some(DriftValue::Array(vec![DriftValue::String(Arc::new(
-                "get_weather".to_string(),
-            ))])),
+            Some(DriftValue::Array(vec![DriftValue::String(Arc::new("get_weather".to_string()))])),
         )
         .await;
 
@@ -719,10 +685,7 @@ async fn test_conversation_with_registry_nonexistent_tool() {
         ..Default::default()
     }];
     let mock: Box<dyn TextGenerator> = Box::new(MockProvider::new(responses));
-    let conv = Conversation::with_registry(
-        Arc::new(Mutex::new(mock)),
-        Some(registry),
-    );
+    let conv = Conversation::with_registry(Arc::new(Mutex::new(mock)), Some(registry));
 
     let result = conv
         .send(
@@ -778,9 +741,7 @@ async fn test_conversation_with_max_iterations_and_registry() {
     let result = conv
         .send(
             DriftValue::String(Arc::new("Weather loop".to_string())),
-            Some(DriftValue::Array(vec![DriftValue::String(Arc::new(
-                "get_weather".to_string(),
-            ))])),
+            Some(DriftValue::Array(vec![DriftValue::String(Arc::new("get_weather".to_string()))])),
         )
         .await;
 
@@ -823,10 +784,7 @@ async fn test_llm_binding_with_tool_registry_passes_to_conversation() {
         },
     ];
     let mock: Box<dyn TextGenerator> = Box::new(MockProvider::new(responses));
-    let binding = LlmBinding::with_tool_registry(
-        Arc::new(Mutex::new(mock)),
-        registry,
-    );
+    let binding = LlmBinding::with_tool_registry(Arc::new(Mutex::new(mock)), registry);
     let env = Arc::new(Environment::new());
     binding.inject(&env);
 
@@ -877,16 +835,10 @@ async fn test_conversation_parse_tools_empty_names_returns_none() {
         ..Default::default()
     }];
     let mock: Box<dyn TextGenerator> = Box::new(MockProvider::new(responses));
-    let conv = Conversation::with_registry(
-        Arc::new(Mutex::new(mock)),
-        Some(registry),
-    );
+    let conv = Conversation::with_registry(Arc::new(Mutex::new(mock)), Some(registry));
 
     let result = conv
-        .send(
-            DriftValue::String(Arc::new("Hello".to_string())),
-            Some(DriftValue::Array(vec![])),
-        )
+        .send(DriftValue::String(Arc::new("Hello".to_string())), Some(DriftValue::Array(vec![])))
         .await;
 
     match result {
@@ -912,10 +864,7 @@ async fn test_conversation_parse_tools_non_string_names_ignored() {
         ..Default::default()
     }];
     let mock: Box<dyn TextGenerator> = Box::new(MockProvider::new(responses));
-    let conv = Conversation::with_registry(
-        Arc::new(Mutex::new(mock)),
-        Some(registry),
-    );
+    let conv = Conversation::with_registry(Arc::new(Mutex::new(mock)), Some(registry));
 
     let result = conv
         .send(
@@ -1066,7 +1015,8 @@ async fn test_conversation_compact_removes_system_when_not_requested() {
 
     let history = conv.history().await;
     // The old system message should be compacted (not preserved)
-    let old_systems: Vec<_> = history.iter().filter(|m| m.role == "system" && m.content == "Old system").collect();
+    let old_systems: Vec<_> =
+        history.iter().filter(|m| m.role == "system" && m.content == "Old system").collect();
     assert!(old_systems.is_empty());
 }
 
@@ -1197,7 +1147,11 @@ async fn test_conversation_auto_compact_on_context_limit() {
 
     // Add many messages to exceed the low token limit
     for i in 0..50 {
-        conv.append("user", format!("This is message number {} with some content to use tokens", i)).await;
+        conv.append(
+            "user",
+            format!("This is message number {} with some content to use tokens", i),
+        )
+        .await;
     }
 
     // Set a very low context limit
@@ -1258,10 +1212,7 @@ async fn test_conversation_file_read_cache_stats() {
                     let result = stats(vec![]).await;
                     match result {
                         DriftValue::Object(res_obj) => {
-                            assert!(
-                                res_obj.contains_key("hits"),
-                                "stats should have hits field"
-                            );
+                            assert!(res_obj.contains_key("hits"), "stats should have hits field");
                             assert!(
                                 res_obj.contains_key("misses"),
                                 "stats should have misses field"
@@ -1358,9 +1309,7 @@ async fn test_conversation_read_contents() {
     let mock: Box<dyn TextGenerator> = Box::new(MockProvider::new(vec![]));
     let conv = Conversation::new(Arc::new(Mutex::new(mock)));
 
-    let result = conv
-        .read(file_path.to_str().unwrap(), 2, 4)
-        .await;
+    let result = conv.read(file_path.to_str().unwrap(), 2, 4).await;
 
     match result {
         DriftValue::Object(obj) => {
@@ -1385,11 +1334,7 @@ async fn test_conversation_read_contents() {
 async fn test_conversation_read_cache_hits() {
     let dir = std::env::temp_dir();
     let file_path = dir.join("drift_cache_hit_test.txt");
-    std::fs::write(
-        &file_path,
-        b"line1\nline2\nline3\nline4\nline5\nline6\nline7\n",
-    )
-    .unwrap();
+    std::fs::write(&file_path, b"line1\nline2\nline3\nline4\nline5\nline6\nline7\n").unwrap();
 
     let mock: Box<dyn TextGenerator> = Box::new(MockProvider::new(vec![]));
     let conv = Conversation::new(Arc::new(Mutex::new(mock)));

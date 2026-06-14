@@ -26,7 +26,8 @@ impl Tool for DirectoryCreateTool {
             },
             "required": ["path"],
             "additionalProperties": false
-        })).unwrap()
+        }))
+        .unwrap()
     }
 
     fn execute(
@@ -95,7 +96,8 @@ impl Tool for DirectoryListTool {
             },
             "required": ["path"],
             "additionalProperties": false
-        })).unwrap()
+        }))
+        .unwrap()
     }
 
     fn execute(
@@ -121,11 +123,7 @@ impl Tool for DirectoryListTool {
         }
 
         let entries = std::fs::read_dir(path).map_err(|e| {
-            ToolError::ExecutionError(format!(
-                "failed to read directory {}: {}",
-                path.display(),
-                e
-            ))
+            ToolError::ExecutionError(format!("failed to read directory {}: {}", path.display(), e))
         })?;
 
         let mut files = Vec::new();
@@ -169,7 +167,7 @@ impl Tool for DirectoryListTool {
 mod tests {
     use super::*;
     use std::fs;
-    use tempfile::{tempdir, NamedTempFile};
+    use tempfile::{NamedTempFile, tempdir};
 
     #[test]
     fn test_directory_create_tool_name() {
@@ -250,24 +248,12 @@ mod tests {
         let input = serde_json::json!({"path": dir_path.to_str().unwrap()});
         let result = DirectoryListTool.execute(&input).unwrap();
 
-        assert_eq!(
-            result["path"].as_str().unwrap(),
-            dir_path.to_str().unwrap()
-        );
+        assert_eq!(result["path"].as_str().unwrap(), dir_path.to_str().unwrap());
         assert_eq!(result["files"].as_array().unwrap().len(), 2);
         assert_eq!(result["directories"].as_array().unwrap().len(), 1);
-        assert!(result["files"]
-            .as_array()
-            .unwrap()
-            .contains(&serde_json::json!("file1.txt")));
-        assert!(result["files"]
-            .as_array()
-            .unwrap()
-            .contains(&serde_json::json!("file2.txt")));
-        assert!(result["directories"]
-            .as_array()
-            .unwrap()
-            .contains(&serde_json::json!("subdir")));
+        assert!(result["files"].as_array().unwrap().contains(&serde_json::json!("file1.txt")));
+        assert!(result["files"].as_array().unwrap().contains(&serde_json::json!("file2.txt")));
+        assert!(result["directories"].as_array().unwrap().contains(&serde_json::json!("subdir")));
     }
 
     #[test]

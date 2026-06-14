@@ -24,8 +24,8 @@ pub mod workflow;
 
 pub use acp::AcpBinding;
 pub use conversation::{Conversation, ConversationMessage};
-pub use file_read_cache::FileReadCache;
 pub use extensions::{ExtensionsBinding, MiddlewareHook};
+pub use file_read_cache::FileReadCache;
 pub use llm::LlmBinding;
 pub use mcp::McpBinding;
 pub use memory::MemoryBinding;
@@ -200,7 +200,10 @@ impl DriftScriptAiBuilder {
     }
 
     /// Enables extensions bindings with a shared tool registry.
-    pub fn with_tool_registry(mut self, tool_registry: Arc<Mutex<drift_tools::ToolRegistry>>) -> Self {
+    pub fn with_tool_registry(
+        mut self,
+        tool_registry: Arc<Mutex<drift_tools::ToolRegistry>>,
+    ) -> Self {
         self.extensions = Some(ExtensionsBinding::with_shared_tool_registry(tool_registry));
         self
     }
@@ -235,11 +238,7 @@ impl DriftScriptAiBuilder {
                 };
                 let mut binding = match (middleware_hooks, tool_registry) {
                     (Some(hooks), Some(reg)) => {
-                        LlmBinding::with_middleware_and_registry(
-                            llm_binding.provider(),
-                            hooks,
-                            reg,
-                        )
+                        LlmBinding::with_middleware_and_registry(llm_binding.provider(), hooks, reg)
                     }
                     (Some(hooks), None) => {
                         LlmBinding::with_middleware(llm_binding.provider(), hooks)
@@ -264,9 +263,8 @@ impl DriftScriptAiBuilder {
             (None, _) => None,
         };
 
-        let tools = self.extensions.as_ref().map(|ext| {
-            ToolsBinding::with_registry(ext.tool_registry())
-        });
+        let tools =
+            self.extensions.as_ref().map(|ext| ToolsBinding::with_registry(ext.tool_registry()));
 
         DriftScriptAi {
             acp: self.acp,
@@ -308,9 +306,7 @@ mod tests {
     fn test_builder_with_tool_registry() {
         use drift_tools::ToolRegistry;
         let tool_registry = Arc::new(Mutex::new(ToolRegistry::new()));
-        let ai = DriftScriptAi::builder()
-            .with_tool_registry(Arc::clone(&tool_registry))
-            .build();
+        let ai = DriftScriptAi::builder().with_tool_registry(Arc::clone(&tool_registry)).build();
         assert!(ai.extensions().is_some());
     }
 
@@ -453,9 +449,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_acp_create_session_via_registry() {
-        let ai = DriftScriptAi::builder()
-            .with_acp(Arc::new(SessionManager::new()))
-            .build();
+        let ai = DriftScriptAi::builder().with_acp(Arc::new(SessionManager::new())).build();
 
         let env = Arc::new(Environment::new());
         ai.inject_all(&env);
@@ -466,10 +460,8 @@ mod tests {
                 let create_fn = obj.get("create").unwrap();
                 match create_fn {
                     DriftValue::NativeFunction(f) => {
-                        let result = f(vec![
-                            DriftValue::String(Arc::new("test-session".to_string())),
-                        ])
-                        .await;
+                        let result =
+                            f(vec![DriftValue::String(Arc::new("test-session".to_string()))]).await;
                         match result {
                             DriftValue::Object(res_obj) => {
                                 assert!(matches!(
@@ -497,9 +489,7 @@ mod tests {
         };
         let mock: Box<dyn TextGenerator> = Box::new(MockProvider::new(vec![response]));
 
-        let ai = DriftScriptAi::builder()
-            .with_llm(Arc::new(Mutex::new(mock)))
-            .build();
+        let ai = DriftScriptAi::builder().with_llm(Arc::new(Mutex::new(mock))).build();
 
         let env = Arc::new(Environment::new());
         ai.inject_all(&env);
@@ -525,13 +515,10 @@ mod tests {
                         let result = f(vec![DriftValue::Array(messages)]).await;
                         match result {
                             DriftValue::Object(res_obj) => {
-                                if let DriftValue::String(text) =
-                                    res_obj.get("text").unwrap()
-                                {
+                                if let DriftValue::String(text) = res_obj.get("text").unwrap() {
                                     assert_eq!(text.as_ref(), "Hello from mock!");
                                 }
-                                if let DriftValue::Bool(finished) =
-                                    res_obj.get("finished").unwrap()
+                                if let DriftValue::Bool(finished) = res_obj.get("finished").unwrap()
                                 {
                                     assert!(finished);
                                 }
@@ -593,10 +580,8 @@ mod tests {
     #[test]
     fn test_builder_auto_shares_middleware_hooks() {
         let mock: Box<dyn TextGenerator> = Box::new(MockProvider::new(vec![]));
-        let ai = DriftScriptAi::builder()
-            .with_llm(Arc::new(Mutex::new(mock)))
-            .with_extensions()
-            .build();
+        let ai =
+            DriftScriptAi::builder().with_llm(Arc::new(Mutex::new(mock))).with_extensions().build();
 
         assert!(ai.llm().is_some());
         assert!(ai.extensions().is_some());
@@ -613,10 +598,8 @@ mod tests {
         use crate::extensions::MiddlewareHook;
 
         let mock: Box<dyn TextGenerator> = Box::new(MockProvider::new(vec![]));
-        let middleware_hooks = Arc::new(Mutex::new(vec![MiddlewareHook {
-            pre_request: None,
-            post_response: None,
-        }]));
+        let middleware_hooks =
+            Arc::new(Mutex::new(vec![MiddlewareHook { pre_request: None, post_response: None }]));
 
         let ai = DriftScriptAi::builder()
             .with_llm_and_middleware(Arc::new(Mutex::new(mock)), middleware_hooks.clone())
@@ -632,9 +615,7 @@ mod tests {
     #[test]
     fn test_builder_llm_without_extensions_has_no_middleware() {
         let mock: Box<dyn TextGenerator> = Box::new(MockProvider::new(vec![]));
-        let ai = DriftScriptAi::builder()
-            .with_llm(Arc::new(Mutex::new(mock)))
-            .build();
+        let ai = DriftScriptAi::builder().with_llm(Arc::new(Mutex::new(mock))).build();
 
         assert!(ai.llm().is_some());
         assert!(ai.llm().unwrap().middleware_hooks().is_none());
@@ -643,8 +624,8 @@ mod tests {
     #[tokio::test]
     async fn test_builder_middleware_hooks_work_together() {
         use crate::extensions::MiddlewareHook;
-        use drift_script::value::NativeFn;
         use drift_provider::GenerateResponse;
+        use drift_script::value::NativeFn;
 
         let response = GenerateResponse {
             text: "Original".to_string(),
@@ -668,18 +649,13 @@ mod tests {
             })
         });
 
-        let ai = DriftScriptAi::builder()
-            .with_llm(Arc::new(Mutex::new(mock)))
-            .with_extensions()
-            .build();
+        let ai =
+            DriftScriptAi::builder().with_llm(Arc::new(Mutex::new(mock))).with_extensions().build();
 
         if let Some(extensions) = ai.extensions() {
             let hooks = extensions.middleware_hooks();
             let mut guard = hooks.lock().await;
-            guard.push(MiddlewareHook {
-                pre_request: None,
-                post_response: Some(post),
-            });
+            guard.push(MiddlewareHook { pre_request: None, post_response: Some(post) });
         }
 
         let env = Arc::new(Environment::new());

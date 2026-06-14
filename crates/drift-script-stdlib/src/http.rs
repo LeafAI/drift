@@ -11,11 +11,7 @@ use drift_script::{DriftValue, NativeFn};
 use crate::{error_object, require_string};
 
 pub fn all_bindings() -> Vec<(&'static str, NativeFn)> {
-    vec![
-        ("get", native_http_get()),
-        ("post", native_http_post()),
-        ("fetch", native_http_fetch()),
-    ]
+    vec![("get", native_http_get()), ("post", native_http_post()), ("fetch", native_http_fetch())]
 }
 
 fn headers_to_value(headers: &reqwest::header::HeaderMap) -> DriftValue {
@@ -53,10 +49,9 @@ fn native_http_get() -> NativeFn {
                             map.insert("body".to_string(), DriftValue::String(Arc::new(body)));
                             DriftValue::Object(map)
                         }
-                        Err(e) => error_object(&format!(
-                            "http.get: failed to read response body: {}",
-                            e
-                        )),
+                        Err(e) => {
+                            error_object(&format!("http.get: failed to read response body: {}", e))
+                        }
                     }
                 }
                 Err(e) => error_object(&format!("http.get: request failed: {}", e)),
@@ -87,13 +82,7 @@ fn native_http_post() -> NativeFn {
             };
 
             let client = reqwest::Client::new();
-            match client
-                .post(&url)
-                .header("Content-Type", &content_type)
-                .body(body)
-                .send()
-                .await
-            {
+            match client.post(&url).header("Content-Type", &content_type).body(body).send().await {
                 Ok(response) => {
                     let status = response.status().as_u16() as f64;
                     let headers = headers_to_value(response.headers());
@@ -108,10 +97,9 @@ fn native_http_post() -> NativeFn {
                             );
                             DriftValue::Object(map)
                         }
-                        Err(e) => error_object(&format!(
-                            "http.post: failed to read response body: {}",
-                            e
-                        )),
+                        Err(e) => {
+                            error_object(&format!("http.post: failed to read response body: {}", e))
+                        }
                     }
                 }
                 Err(e) => error_object(&format!("http.post: request failed: {}", e)),
@@ -150,18 +138,11 @@ fn native_http_fetch() -> NativeFn {
                 "DELETE" => client.delete(&url),
                 "PATCH" => client.patch(&url),
                 "HEAD" => client.head(&url),
-                _ => {
-                    return error_object(&format!(
-                        "http.fetch: unsupported method '{}'",
-                        method
-                    ))
-                }
+                _ => return error_object(&format!("http.fetch: unsupported method '{}'", method)),
             };
 
             let request = match body_str {
-                Some(b) => request
-                    .header("Content-Type", "application/json")
-                    .body(b),
+                Some(b) => request.header("Content-Type", "application/json").body(b),
                 None => request,
             };
 
@@ -212,11 +193,7 @@ mod tests {
             .await;
 
         let url = format!("{}/hello", mock_server.uri());
-        let result = call_native(
-            &native_http_get(),
-            vec![DriftValue::String(Arc::new(url))],
-        )
-        .await;
+        let result = call_native(&native_http_get(), vec![DriftValue::String(Arc::new(url))]).await;
 
         if let DriftValue::Object(map) = result {
             assert!(matches!(map.get("status"), Some(DriftValue::Number(200.0))));
@@ -243,11 +220,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_http_get_empty_url() {
-        let result = call_native(
-            &native_http_get(),
-            vec![DriftValue::String(Arc::new("".to_string()))],
-        )
-        .await;
+        let result =
+            call_native(&native_http_get(), vec![DriftValue::String(Arc::new("".to_string()))])
+                .await;
         if let DriftValue::Object(map) = result {
             assert!(map.get("error").is_some());
         } else {
@@ -257,11 +232,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_http_get_wrong_type() {
-        let result = call_native(
-            &native_http_get(),
-            vec![DriftValue::Number(42.0)],
-        )
-        .await;
+        let result = call_native(&native_http_get(), vec![DriftValue::Number(42.0)]).await;
         if let DriftValue::Object(map) = result {
             assert!(map.get("error").is_some());
         } else {
@@ -279,11 +250,7 @@ mod tests {
             .await;
 
         let url = format!("{}/notfound", mock_server.uri());
-        let result = call_native(
-            &native_http_get(),
-            vec![DriftValue::String(Arc::new(url))],
-        )
-        .await;
+        let result = call_native(&native_http_get(), vec![DriftValue::String(Arc::new(url))]).await;
 
         if let DriftValue::Object(map) = result {
             assert!(matches!(map.get("status"), Some(DriftValue::Number(404.0))));
@@ -452,11 +419,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_http_fetch_empty_url() {
-        let result = call_native(
-            &native_http_fetch(),
-            vec![DriftValue::String(Arc::new("".to_string()))],
-        )
-        .await;
+        let result =
+            call_native(&native_http_fetch(), vec![DriftValue::String(Arc::new("".to_string()))])
+                .await;
         if let DriftValue::Object(map) = result {
             assert!(map.get("error").is_some());
         } else {

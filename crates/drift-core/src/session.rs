@@ -1,4 +1,8 @@
+#[cfg(test)]
+use aisdk::core::language_model::LanguageModelResponseContentType;
 use aisdk::core::messages::Message;
+#[cfg(test)]
+use aisdk::core::messages::{AssistantMessage, SystemMessage, UserMessage};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -66,7 +70,6 @@ impl Session {
         self.workflow = Some(workflow);
         self
     }
-
 }
 
 /// Configuration for persistent sessions.
@@ -83,29 +86,20 @@ pub struct SessionManager {
 
 impl SessionManager {
     pub fn new() -> Self {
-        Self {
-            sessions: Arc::new(RwLock::new(HashMap::new())),
-            persistence: None,
-        }
+        Self { sessions: Arc::new(RwLock::new(HashMap::new())), persistence: None }
     }
 
     pub fn with_persistence(base_dir: PathBuf, project_name: String) -> Self {
         Self {
             sessions: Arc::new(RwLock::new(HashMap::new())),
-            persistence: Some(PersistenceConfig {
-                base_dir,
-                project_name,
-            }),
+            persistence: Some(PersistenceConfig { base_dir, project_name }),
         }
     }
 
     fn setup_persistence(&self, session: &mut Session) {
         if let Some(config) = &self.persistence
-            && let Ok(store) = SessionStore::new(
-                &config.base_dir,
-                &config.project_name,
-                &session.id.0,
-            )
+            && let Ok(store) =
+                SessionStore::new(&config.base_dir, &config.project_name, &session.id.0)
         {
             let now = chrono::Utc::now().to_rfc3339();
             let _ = store.init_metadata(&SessionMetadata {
@@ -115,6 +109,8 @@ impl SessionManager {
                 model: None,
                 status: SessionStatus::Active,
                 project_name: config.project_name.clone(),
+                mode: None,
+                config: HashMap::new(),
             });
             session.store = Some(Arc::new(store));
         }
@@ -153,10 +149,7 @@ impl SessionManager {
         self.setup_persistence(&mut session);
 
         let id = session.id.clone();
-        info!(
-            "Creating session with loop: {} ({})",
-            session.name, id.0
-        );
+        info!("Creating session with loop: {} ({})", session.name, id.0);
 
         let mut sessions = self.sessions.write().await;
         sessions.insert(id, session.clone());
@@ -173,10 +166,7 @@ impl SessionManager {
         self.setup_persistence(&mut session);
 
         let sid = session.id.clone();
-        info!(
-            "Creating session with ID and loop: {} ({})",
-            session.name, sid.0
-        );
+        info!("Creating session with ID and loop: {} ({})", session.name, sid.0);
 
         let mut sessions = self.sessions.write().await;
         sessions.insert(sid, session.clone());
@@ -185,10 +175,7 @@ impl SessionManager {
 
     pub async fn get_session(&self, id: &SessionId) -> Result<Session, CoreError> {
         let sessions = self.sessions.read().await;
-        sessions
-            .get(id)
-            .cloned()
-            .ok_or_else(|| CoreError::SessionNotFound(id.0.clone()))
+        sessions.get(id).cloned().ok_or_else(|| CoreError::SessionNotFound(id.0.clone()))
     }
 
     pub async fn list_sessions(&self) -> Vec<Session> {
@@ -217,18 +204,15 @@ impl SessionManager {
         content: String,
     ) -> Result<bool, CoreError> {
         let mut sessions = self.sessions.write().await;
-        let session = sessions
-            .get_mut(id)
-            .ok_or_else(|| CoreError::SessionNotFound(id.0.clone()))?;
+        let session =
+            sessions.get_mut(id).ok_or_else(|| CoreError::SessionNotFound(id.0.clone()))?;
 
         Ok(session.memory.append_content(content))
     }
 
     pub async fn get_session_memory(&self, id: &SessionId) -> Result<String, CoreError> {
         let sessions = self.sessions.read().await;
-        let session = sessions
-            .get(id)
-            .ok_or_else(|| CoreError::SessionNotFound(id.0.clone()))?;
+        let session = sessions.get(id).ok_or_else(|| CoreError::SessionNotFound(id.0.clone()))?;
 
         Ok(session.memory.as_system_prompt())
     }
@@ -239,15 +223,10 @@ impl SessionManager {
     }
 
     /// Adds a message to the session's in-memory conversation history.
-    pub async fn add_message(
-        &self,
-        id: &SessionId,
-        message: Message,
-    ) -> Result<(), CoreError> {
+    pub async fn add_message(&self, id: &SessionId, message: Message) -> Result<(), CoreError> {
         let mut sessions = self.sessions.write().await;
-        let session = sessions
-            .get_mut(id)
-            .ok_or_else(|| CoreError::SessionNotFound(id.0.clone()))?;
+        let session =
+            sessions.get_mut(id).ok_or_else(|| CoreError::SessionNotFound(id.0.clone()))?;
         session.messages.push(message);
         Ok(())
     }
@@ -255,9 +234,7 @@ impl SessionManager {
     /// Returns all messages in the session.
     pub async fn get_messages(&self, id: &SessionId) -> Result<Vec<Message>, CoreError> {
         let sessions = self.sessions.read().await;
-        let session = sessions
-            .get(id)
-            .ok_or_else(|| CoreError::SessionNotFound(id.0.clone()))?;
+        let session = sessions.get(id).ok_or_else(|| CoreError::SessionNotFound(id.0.clone()))?;
         Ok(session.messages.clone())
     }
 
@@ -269,9 +246,7 @@ impl SessionManager {
         event: TrajectoryEvent,
     ) -> Result<(), CoreError> {
         let sessions = self.sessions.read().await;
-        let session = sessions
-            .get(id)
-            .ok_or_else(|| CoreError::SessionNotFound(id.0.clone()))?;
+        let session = sessions.get(id).ok_or_else(|| CoreError::SessionNotFound(id.0.clone()))?;
         if let Some(ref store) = session.store {
             store.append_event(&event)?;
         }
@@ -285,35 +260,49 @@ impl SessionManager {
         status: SessionStatus,
     ) -> Result<(), CoreError> {
         let sessions = self.sessions.read().await;
-        let session = sessions
-            .get(id)
-            .ok_or_else(|| CoreError::SessionNotFound(id.0.clone()))?;
+        let session = sessions.get(id).ok_or_else(|| CoreError::SessionNotFound(id.0.clone()))?;
         if let Some(ref store) = session.store {
             let metadata = store.load_metadata()?;
-            store.write_metadata(&SessionMetadata {
-                status,
-                ..metadata
-            })?;
+            store.write_metadata(&SessionMetadata { status, ..metadata })?;
         }
         Ok(())
     }
 
     /// Sets the model name for the session in persistent metadata.
-    pub async fn set_session_model(
-        &self,
-        id: &SessionId,
-        model: String,
-    ) -> Result<(), CoreError> {
+    pub async fn set_session_model(&self, id: &SessionId, model: String) -> Result<(), CoreError> {
         let sessions = self.sessions.read().await;
-        let session = sessions
-            .get(id)
-            .ok_or_else(|| CoreError::SessionNotFound(id.0.clone()))?;
+        let session = sessions.get(id).ok_or_else(|| CoreError::SessionNotFound(id.0.clone()))?;
         if let Some(ref store) = session.store {
             let metadata = store.load_metadata()?;
-            store.write_metadata(&SessionMetadata {
-                model: Some(model),
-                ..metadata
-            })?;
+            store.write_metadata(&SessionMetadata { model: Some(model), ..metadata })?;
+        }
+        Ok(())
+    }
+
+    /// Sets the mode for the session in persistent metadata.
+    pub async fn set_session_mode(&self, id: &SessionId, mode: String) -> Result<(), CoreError> {
+        let sessions = self.sessions.read().await;
+        let session = sessions.get(id).ok_or_else(|| CoreError::SessionNotFound(id.0.clone()))?;
+        if let Some(ref store) = session.store {
+            let metadata = store.load_metadata()?;
+            store.write_metadata(&SessionMetadata { mode: Some(mode), ..metadata })?;
+        }
+        Ok(())
+    }
+
+    /// Sets a configuration option for the session in persistent metadata.
+    pub async fn set_session_config_option(
+        &self,
+        id: &SessionId,
+        config_id: &str,
+        value: &str,
+    ) -> Result<(), CoreError> {
+        let sessions = self.sessions.read().await;
+        let session = sessions.get(id).ok_or_else(|| CoreError::SessionNotFound(id.0.clone()))?;
+        if let Some(ref store) = session.store {
+            let mut metadata = store.load_metadata()?;
+            metadata.config.insert(config_id.to_string(), value.to_string());
+            store.write_metadata(&metadata)?;
         }
         Ok(())
     }
@@ -321,6 +310,102 @@ impl SessionManager {
     /// Returns whether persistence is configured for this manager.
     pub fn has_persistence(&self) -> bool {
         self.persistence.is_some()
+    }
+
+    /// Checks if a session exists on disk (via its metadata file) but not in memory,
+    /// and restores it. Returns `Some(session)` on successful restore, `None` if the
+    /// session doesn't exist on disk or is already in memory.
+    pub async fn restore_session(&self, id: &SessionId) -> Option<Session> {
+        // Skip if already in memory
+        if self.session_exists(id).await {
+            return None;
+        }
+
+        let config = self.persistence.as_ref()?;
+        let store = SessionStore::new(&config.base_dir, &config.project_name, &id.0).ok()?;
+
+        // Check if metadata exists on disk
+        let metadata = store.load_metadata().ok()?;
+
+        // Load messages from disk
+        let messages = store.load_messages().ok().unwrap_or_default();
+
+        let created_at = chrono::DateTime::parse_from_rfc3339(&metadata.created_at)
+            .map(|dt| dt.timestamp() as u64)
+            .unwrap_or(0);
+
+        let session = Session {
+            id: id.clone(),
+            name: metadata.name.clone(),
+            created_at,
+            workflow: None,
+            memory: MemoryManager::new(),
+            messages,
+            store: Some(Arc::new(store)),
+        };
+
+        info!("Restored session from disk: {} ({})", session.name, id.0);
+
+        let mut sessions = self.sessions.write().await;
+        sessions.insert(id.clone(), session.clone());
+        Some(session)
+    }
+
+    /// Saves the current message history to disk for the given session.
+    pub async fn save_messages(&self, id: &SessionId) -> Result<(), CoreError> {
+        let sessions = self.sessions.read().await;
+        let session = sessions.get(id).ok_or_else(|| CoreError::SessionNotFound(id.0.clone()))?;
+        if let Some(ref store) = session.store {
+            store.save_messages(&session.messages)?;
+        }
+        Ok(())
+    }
+
+    /// Lists all sessions persisted to disk for this manager's project.
+    ///
+    /// Reads metadata for each session directory. Returns an empty Vec when
+    /// persistence is not configured or no sessions exist on disk.
+    pub async fn list_persisted_sessions(&self) -> Result<Vec<SessionMetadata>, CoreError> {
+        let Some(config) = self.persistence.as_ref() else {
+            return Ok(Vec::new());
+        };
+
+        let ids = SessionStore::list_sessions(&config.base_dir, &config.project_name)?;
+        let mut metadatas = Vec::with_capacity(ids.len());
+        for id in ids {
+            let store = SessionStore::new(&config.base_dir, &config.project_name, &id)?;
+            if let Ok(metadata) = store.load_metadata() {
+                metadatas.push(metadata);
+            }
+        }
+        Ok(metadatas)
+    }
+
+    /// Closes a session: persists final state, marks it `Completed`, and
+    /// removes it from the in-memory map.
+    ///
+    /// The session remains on disk and can be restored later via
+    /// [`restore_session`](Self::restore_session).
+    pub async fn close_session(&self, id: &SessionId) -> Result<(), CoreError> {
+        {
+            let sessions = self.sessions.read().await;
+            if let Some(session) = sessions.get(id) {
+                if let Some(ref store) = session.store {
+                    store.save_messages(&session.messages)?;
+                    if let Ok(metadata) = store.load_metadata() {
+                        store.write_metadata(&SessionMetadata {
+                            status: SessionStatus::Completed,
+                            ..metadata
+                        })?;
+                    }
+                }
+            }
+        }
+
+        let mut sessions = self.sessions.write().await;
+        sessions.remove(id);
+        info!("Closed session: {}", id.0);
+        Ok(())
     }
 }
 
@@ -332,10 +417,7 @@ impl Default for SessionManager {
 
 impl Clone for SessionManager {
     fn clone(&self) -> Self {
-        Self {
-            sessions: Arc::clone(&self.sessions),
-            persistence: self.persistence.clone(),
-        }
+        Self { sessions: Arc::clone(&self.sessions), persistence: self.persistence.clone() }
     }
 }
 
@@ -379,9 +461,8 @@ steps:
 "#;
         let workflow = WorkflowDefinition::from_yaml(yaml).unwrap();
 
-        let session = manager
-            .create_session_with_workflow("Test With Loop".to_string(), workflow)
-            .await;
+        let session =
+            manager.create_session_with_workflow("Test With Loop".to_string(), workflow).await;
 
         assert_eq!(session.name, "Test With Loop");
         assert!(session.workflow.is_some());
@@ -465,14 +546,10 @@ steps:
         let manager = SessionManager::new();
         let session = manager.create_session("Memory Test".to_string()).await;
 
-        let result = manager
-            .update_session_memory(&session.id, "memory content".to_string())
-            .await;
+        let result = manager.update_session_memory(&session.id, "memory content".to_string()).await;
         assert!(result.unwrap());
 
-        let result = manager
-            .update_session_memory(&session.id, "memory content".to_string())
-            .await;
+        let result = manager.update_session_memory(&session.id, "memory content".to_string()).await;
         assert!(!result.unwrap());
     }
 
@@ -481,9 +558,7 @@ steps:
         let manager = SessionManager::new();
         let fake_id = SessionId("nonexistent".to_string());
 
-        let result = manager
-            .update_session_memory(&fake_id, "content".to_string())
-            .await;
+        let result = manager.update_session_memory(&fake_id, "content".to_string()).await;
         assert!(matches!(result, Err(CoreError::SessionNotFound(_))));
     }
 
@@ -492,10 +567,7 @@ steps:
         let manager = SessionManager::new();
         let session = manager.create_session("Memory Get Test".to_string()).await;
 
-        manager
-            .update_session_memory(&session.id, "First memory".to_string())
-            .await
-            .unwrap();
+        manager.update_session_memory(&session.id, "First memory".to_string()).await.unwrap();
 
         let memory = manager.get_session_memory(&session.id).await.unwrap();
         assert!(memory.contains("First memory"));
@@ -579,15 +651,9 @@ steps:
 
         assert!(manager.has_persistence());
 
-        let session = manager
-            .create_session("Persistent Session".to_string())
-            .await;
+        let session = manager.create_session("Persistent Session".to_string()).await;
 
-        let session_dir = dir
-            .path()
-            .join("sessions")
-            .join("test-project")
-            .join(&session.id.0);
+        let session_dir = dir.path().join("sessions").join("test-project").join(&session.id.0);
         assert!(session_dir.exists());
         assert!(session_dir.join("metadata.json").exists());
     }
@@ -611,11 +677,7 @@ steps:
             .await
             .unwrap();
 
-        let session_dir = dir
-            .path()
-            .join("sessions")
-            .join("test-project")
-            .join(&session.id.0);
+        let session_dir = dir.path().join("sessions").join("test-project").join(&session.id.0);
         let trajectory_path = session_dir.join("trajectory.jsonl");
         assert!(trajectory_path.exists());
 
@@ -634,6 +696,7 @@ steps:
                 TrajectoryEvent::Assistant {
                     timestamp: chrono::Utc::now().to_rfc3339(),
                     content: "response".to_string(),
+                    reasoning_content: None,
                 },
             )
             .await;
@@ -646,15 +709,9 @@ steps:
         let manager = SessionManager::new();
         let session = manager.create_session("Messages Test".to_string()).await;
 
+        manager.add_message(&session.id, Message::User("Hello".to_string().into())).await.unwrap();
         manager
-            .add_message(&session.id, Message::User("Hello".to_string().into()))
-            .await
-            .unwrap();
-        manager
-            .add_message(
-                &session.id,
-                Message::Assistant("Hi there!".to_string().into()),
-            )
+            .add_message(&session.id, Message::Assistant("Hi there!".to_string().into()))
             .await
             .unwrap();
 
@@ -670,16 +727,9 @@ steps:
 
         let session = manager.create_session("Status Test".to_string()).await;
 
-        manager
-            .update_session_status(&session.id, SessionStatus::Completed)
-            .await
-            .unwrap();
+        manager.update_session_status(&session.id, SessionStatus::Completed).await.unwrap();
 
-        let session_dir = dir
-            .path()
-            .join("sessions")
-            .join("test-project")
-            .join(&session.id.0);
+        let session_dir = dir.path().join("sessions").join("test-project").join(&session.id.0);
         let metadata_path = session_dir.join("metadata.json");
         let content = std::fs::read_to_string(&metadata_path).unwrap();
         assert!(content.contains("Completed"));
@@ -693,19 +743,96 @@ steps:
 
         let session = manager.create_session("Model Test".to_string()).await;
 
-        manager
-            .set_session_model(&session.id, "gpt-4o".to_string())
-            .await
-            .unwrap();
+        manager.set_session_model(&session.id, "gpt-4o".to_string()).await.unwrap();
 
-        let session_dir = dir
-            .path()
-            .join("sessions")
-            .join("test-project")
-            .join(&session.id.0);
+        let session_dir = dir.path().join("sessions").join("test-project").join(&session.id.0);
         let metadata_path = session_dir.join("metadata.json");
         let content = std::fs::read_to_string(&metadata_path).unwrap();
         assert!(content.contains("gpt-4o"));
+    }
+
+    #[tokio::test]
+    async fn test_set_session_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager =
+            SessionManager::with_persistence(dir.path().to_path_buf(), "test-project".to_string());
+
+        let session = manager.create_session("Mode Test".to_string()).await;
+
+        manager.set_session_mode(&session.id, "architect".to_string()).await.unwrap();
+
+        let session_dir = dir.path().join("sessions").join("test-project").join(&session.id.0);
+        let metadata_path = session_dir.join("metadata.json");
+        let content = std::fs::read_to_string(&metadata_path).unwrap();
+        assert!(content.contains("architect"));
+    }
+
+    #[tokio::test]
+    async fn test_set_session_config_option() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager =
+            SessionManager::with_persistence(dir.path().to_path_buf(), "test-project".to_string());
+
+        let session = manager.create_session("Config Test".to_string()).await;
+
+        manager
+            .set_session_config_option(&session.id, "temperature", "0.7")
+            .await
+            .unwrap();
+
+        let session_dir = dir.path().join("sessions").join("test-project").join(&session.id.0);
+        let metadata_path = session_dir.join("metadata.json");
+        let content = std::fs::read_to_string(&metadata_path).unwrap();
+        assert!(content.contains("temperature"));
+        assert!(content.contains("0.7"));
+    }
+
+    #[tokio::test]
+    async fn test_set_session_mode_without_persistence() {
+        let manager = SessionManager::new();
+        let session = manager.create_session("No Persist Mode".to_string()).await;
+        let result = manager.set_session_mode(&session.id, "ask".to_string()).await;
+        assert!(result.is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_set_session_config_option_without_persistence() {
+        let manager = SessionManager::new();
+        let session = manager.create_session("No Persist Config".to_string()).await;
+        let result = manager
+            .set_session_config_option(&session.id, "max_tokens", "4096")
+            .await;
+        assert!(result.is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_set_session_config_option_persists_across_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = SessionManager::with_persistence(
+            dir.path().to_path_buf(),
+            "test-project".to_string(),
+        );
+
+        let session = manager
+            .create_session_with_id("config-save-reload", "Config Save Reload".to_string())
+            .await;
+
+        // Set a config option; it should write to metadata.json
+        manager
+            .set_session_config_option(&session.id, "theme", "dark")
+            .await
+            .unwrap();
+
+        // Verify on disk
+        let metadata_path = dir
+            .path()
+            .join("sessions")
+            .join("test-project")
+            .join(&session.id.0)
+            .join("metadata.json");
+        let content = std::fs::read_to_string(&metadata_path).unwrap();
+        assert!(content.contains("\"theme\""));
+        assert!(content.contains("\"dark\""));
     }
 
     #[tokio::test]
@@ -730,16 +857,170 @@ steps:
 "#;
         let workflow = WorkflowDefinition::from_yaml(yaml).unwrap();
 
-        let session = manager
-            .create_session_with_workflow("Persistent Loop".to_string(), workflow)
-            .await;
+        let session =
+            manager.create_session_with_workflow("Persistent Loop".to_string(), workflow).await;
 
-        let session_dir = dir
-            .path()
-            .join("sessions")
-            .join("test-project")
-            .join(&session.id.0);
+        let session_dir = dir.path().join("sessions").join("test-project").join(&session.id.0);
         assert!(session_dir.exists());
         assert!(session.workflow.is_some());
+    }
+
+    // ========================================================================
+    // Session restore tests
+    // ========================================================================
+
+    #[tokio::test]
+    async fn test_restore_session_loads_messages() {
+        let dir = tempfile::tempdir().unwrap();
+        let session_id = SessionId("restore-test-1".to_string());
+
+        // Simulate a session that was persisted previously
+        {
+            let store = SessionStore::new(dir.path(), "restore-project", &session_id.0).unwrap();
+            store
+                .init_metadata(&SessionMetadata {
+                    id: session_id.0.clone(),
+                    name: "Restore Session".to_string(),
+                    created_at: chrono::Utc::now().to_rfc3339(),
+                    model: None,
+                    status: SessionStatus::Active,
+                    project_name: "restore-project".to_string(),
+                    mode: None,
+                    config: HashMap::new(),
+                })
+                .unwrap();
+            store
+                .save_messages(&[
+                    Message::System(SystemMessage::new("system")),
+                    Message::User(UserMessage::new("hello")),
+                ])
+                .unwrap();
+        }
+
+        // Now restore in a new SessionManager
+        let manager = SessionManager::with_persistence(
+            dir.path().to_path_buf(),
+            "restore-project".to_string(),
+        );
+
+        let restored = manager.restore_session(&session_id).await;
+        assert!(restored.is_some());
+        let session = restored.unwrap();
+        assert_eq!(session.name, "Restore Session");
+
+        let messages = manager.get_messages(&session_id).await.unwrap();
+        assert_eq!(messages.len(), 2);
+
+        // Verify session_exists now returns true
+        assert!(manager.session_exists(&session_id).await);
+    }
+
+    #[tokio::test]
+    async fn test_restore_session_parses_created_at_from_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let session_id = SessionId("ts-test-session".to_string());
+
+        // Write metadata with a known RFC 3339 timestamp
+        {
+            let store = SessionStore::new(dir.path(), "ts-project", &session_id.0).unwrap();
+            store
+                .init_metadata(&SessionMetadata {
+                    id: session_id.0.clone(),
+                    name: "TS Test".to_string(),
+                    created_at: "2025-06-15T12:00:00Z".to_string(),
+                    model: None,
+                    status: SessionStatus::Active,
+                    project_name: "ts-project".to_string(),
+                    mode: None,
+                    config: HashMap::new(),
+                })
+                .unwrap();
+            store.save_messages(&[]).unwrap();
+        }
+
+        let manager =
+            SessionManager::with_persistence(dir.path().to_path_buf(), "ts-project".to_string());
+        let restored = manager.restore_session(&session_id).await;
+        assert!(restored.is_some());
+        let session = restored.unwrap();
+        // "2025-06-15T12:00:00Z" = Unix timestamp 1749988800
+        assert_eq!(session.created_at, 1749988800);
+    }
+
+    #[tokio::test]
+    async fn test_restore_session_no_disk_returns_none() {
+        let manager = SessionManager::with_persistence(
+            tempfile::tempdir().unwrap().path().to_path_buf(),
+            "empty-project".to_string(),
+        );
+        let fake_id = SessionId("nonexistent-session".to_string());
+        let restored = manager.restore_session(&fake_id).await;
+        assert!(restored.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_restore_session_skips_when_in_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager =
+            SessionManager::with_persistence(dir.path().to_path_buf(), "mem-project".to_string());
+
+        let session = manager.create_session("In Memory".to_string()).await;
+        // Add a message so we can verify restore doesn't overwrite
+        manager
+            .add_message(&session.id, Message::User(UserMessage::new("original")))
+            .await
+            .unwrap();
+
+        // restore_session should return None since session is already in memory
+        let restored = manager.restore_session(&session.id).await;
+        assert!(restored.is_none());
+
+        // Messages should NOT be overwritten
+        let messages = manager.get_messages(&session.id).await.unwrap();
+        assert_eq!(messages.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_restore_session_without_persistence_returns_none() {
+        let manager = SessionManager::new();
+        let fake_id = SessionId("no-persist".to_string());
+        let restored = manager.restore_session(&fake_id).await;
+        assert!(restored.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_save_messages_persists_to_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager =
+            SessionManager::with_persistence(dir.path().to_path_buf(), "save-project".to_string());
+
+        let session = manager.create_session_with_id("save-test-1", "Save Test".to_string()).await;
+
+        manager.add_message(&session.id, Message::User(UserMessage::new("msg1"))).await.unwrap();
+        manager
+            .add_message(
+                &session.id,
+                Message::Assistant(AssistantMessage::new(
+                    LanguageModelResponseContentType::Text("reply".to_string()),
+                    None,
+                )),
+            )
+            .await
+            .unwrap();
+
+        manager.save_messages(&session.id).await.unwrap();
+
+        // Verify file was written
+        let msg_path = dir
+            .path()
+            .join("sessions")
+            .join("save-project")
+            .join("save-test-1")
+            .join("messages.json");
+        assert!(msg_path.exists());
+
+        let content = std::fs::read_to_string(&msg_path).unwrap();
+        assert!(content.contains("msg1"));
+        assert!(content.contains("reply"));
     }
 }

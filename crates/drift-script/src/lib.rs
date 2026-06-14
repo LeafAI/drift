@@ -22,5 +22,5 @@ pub use hir::*;
 pub use interpreter::{InterpretResult, Interpreter, RuntimeError};
 pub use module::{Module, ModuleError, ModuleLoader};
 pub use parser::ScriptParser;
-pub use promise::{promise_all, promise_race, PromiseHandle};
+pub use promise::{PromiseHandle, promise_all, promise_race};
 pub use value::{DriftFunction, DriftValue, NativeFn};

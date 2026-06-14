@@ -9,8 +9,8 @@ use std::sync::Arc;
 use drift_core::workflow::{
     Step, StepOutput, StepType, TransitionRule, WorkflowDefinition, WorkflowEngine, WorkflowGlobals,
 };
-use drift_script::{BindingProvider, Environment};
 use drift_script::value::{DriftValue, NativeFn};
+use drift_script::{BindingProvider, Environment};
 use tokio::sync::Mutex;
 
 /// Workflow binding provider that wraps workflow management functionality.
@@ -35,10 +35,7 @@ impl WorkflowBinding {
         Arc::new(move |args| {
             let definitions = Arc::clone(&definitions);
             Box::pin(async move {
-                let name = args
-                    .first()
-                    .and_then(extract_string)
-                    .unwrap_or_default();
+                let name = args.first().and_then(extract_string).unwrap_or_default();
 
                 if name.is_empty() {
                     return make_error("Workflow name is required");
@@ -70,21 +67,14 @@ impl WorkflowBinding {
 
                 let description = args.get(3).and_then(extract_string);
 
-                let definition = WorkflowDefinition {
-                    name: name.clone(),
-                    description,
-                    globals,
-                    steps,
-                };
+                let definition =
+                    WorkflowDefinition { name: name.clone(), description, globals, steps };
 
                 let mut defs = definitions.lock().await;
                 defs.insert(name.clone(), definition.clone());
 
                 let mut obj = HashMap::new();
-                obj.insert(
-                    "name".to_string(),
-                    DriftValue::String(Arc::new(name)),
-                );
+                obj.insert("name".to_string(), DriftValue::String(Arc::new(name)));
                 obj.insert(
                     "step_count".to_string(),
                     DriftValue::Number(definition.steps.len() as f64),
@@ -101,10 +91,7 @@ impl WorkflowBinding {
         Arc::new(move |args| {
             let definitions = Arc::clone(&definitions);
             Box::pin(async move {
-                let path = args
-                    .first()
-                    .and_then(extract_string)
-                    .unwrap_or_default();
+                let path = args.first().and_then(extract_string).unwrap_or_default();
 
                 if path.is_empty() {
                     return make_error("YAML file path is required");
@@ -117,14 +104,8 @@ impl WorkflowBinding {
                         defs.insert(name.clone(), definition.clone());
 
                         let mut obj = HashMap::new();
-                        obj.insert(
-                            "name".to_string(),
-                            DriftValue::String(Arc::new(name)),
-                        );
-                        obj.insert(
-                            "path".to_string(),
-                            DriftValue::String(Arc::new(path)),
-                        );
+                        obj.insert("name".to_string(), DriftValue::String(Arc::new(name)));
+                        obj.insert("path".to_string(), DriftValue::String(Arc::new(path)));
                         obj.insert(
                             "step_count".to_string(),
                             DriftValue::Number(definition.steps.len() as f64),
@@ -146,10 +127,7 @@ impl WorkflowBinding {
             let definitions = Arc::clone(&definitions);
             let engine = Arc::clone(&engine);
             Box::pin(async move {
-                let name = args
-                    .first()
-                    .and_then(extract_string)
-                    .unwrap_or_default();
+                let name = args.first().and_then(extract_string).unwrap_or_default();
 
                 if name.is_empty() {
                     return make_error("Workflow name is required");
@@ -169,11 +147,8 @@ impl WorkflowBinding {
 
                 let input = args.get(1).cloned().unwrap_or(DriftValue::Null);
 
-                let session_id = drift_core::SessionId(format!(
-                    "workflow-{}-{}",
-                    name,
-                    uuid::Uuid::new_v4()
-                ));
+                let session_id =
+                    drift_core::SessionId(format!("workflow-{}-{}", name, uuid::Uuid::new_v4()));
 
                 let mut engine_lock = engine.lock().await;
 
@@ -181,11 +156,8 @@ impl WorkflowBinding {
                     return make_error(&format!("Failed to start workflow: {}", e));
                 }
 
-                let mut current_id = definition
-                    .steps
-                    .first()
-                    .map(|s| s.id.clone())
-                    .unwrap_or_default();
+                let mut current_id =
+                    definition.steps.first().map(|s| s.id.clone()).unwrap_or_default();
 
                 let mut final_output = StepOutput {
                     step_id: current_id.clone(),
@@ -211,10 +183,7 @@ impl WorkflowBinding {
                     let output = match execute_step(&step, &input).await {
                         Ok(out) => out,
                         Err(e) => {
-                            return make_error(&format!(
-                                "Step '{}' failed: {}",
-                                step_id, e
-                            ));
+                            return make_error(&format!("Step '{}' failed: {}", step_id, e));
                         }
                     };
 
@@ -243,18 +212,9 @@ impl WorkflowBinding {
 
                 let mut obj = HashMap::new();
                 obj.insert("success".to_string(), DriftValue::Bool(final_output.success));
-                obj.insert(
-                    "text".to_string(),
-                    DriftValue::String(Arc::new(final_output.text)),
-                );
-                obj.insert(
-                    "data".to_string(),
-                    crate::mcp::json_to_drift_value(&final_output.data),
-                );
-                obj.insert(
-                    "iterations".to_string(),
-                    DriftValue::Number(iteration as f64),
-                );
+                obj.insert("text".to_string(), DriftValue::String(Arc::new(final_output.text)));
+                obj.insert("data".to_string(), crate::mcp::json_to_drift_value(&final_output.data));
+                obj.insert("iterations".to_string(), DriftValue::Number(iteration as f64));
                 DriftValue::Object(obj)
             })
         })
@@ -271,10 +231,7 @@ impl WorkflowBinding {
                     .iter()
                     .map(|(name, def)| {
                         let mut obj = HashMap::new();
-                        obj.insert(
-                            "name".to_string(),
-                            DriftValue::String(Arc::new(name.clone())),
-                        );
+                        obj.insert("name".to_string(), DriftValue::String(Arc::new(name.clone())));
                         if let Some(desc) = &def.description {
                             obj.insert(
                                 "description".to_string(),
@@ -299,10 +256,7 @@ impl WorkflowBinding {
         Arc::new(move |args| {
             let definitions = Arc::clone(&definitions);
             Box::pin(async move {
-                let name = args
-                    .first()
-                    .and_then(extract_string)
-                    .unwrap_or_default();
+                let name = args.first().and_then(extract_string).unwrap_or_default();
 
                 if name.is_empty() {
                     return make_error("Workflow name is required");
@@ -337,11 +291,9 @@ impl WorkflowBinding {
                                 );
                                 step_obj.insert(
                                     "type".to_string(),
-                                    DriftValue::String(Arc::new(format!(
-                                        "{:?}",
-                                        s.step_type
-                                    )
-                                    .to_lowercase())),
+                                    DriftValue::String(Arc::new(
+                                        format!("{:?}", s.step_type).to_lowercase(),
+                                    )),
                                 );
                                 DriftValue::Object(step_obj)
                             })
@@ -369,26 +321,11 @@ impl BindingProvider for WorkflowBinding {
 
     fn inject(&self, env: &Arc<Environment>) {
         let mut workflow_obj = HashMap::new();
-        workflow_obj.insert(
-            "define".to_string(),
-            DriftValue::NativeFunction(self.define_fn()),
-        );
-        workflow_obj.insert(
-            "load".to_string(),
-            DriftValue::NativeFunction(self.load_fn()),
-        );
-        workflow_obj.insert(
-            "run".to_string(),
-            DriftValue::NativeFunction(self.run_fn()),
-        );
-        workflow_obj.insert(
-            "list".to_string(),
-            DriftValue::NativeFunction(self.list_fn()),
-        );
-        workflow_obj.insert(
-            "get".to_string(),
-            DriftValue::NativeFunction(self.get_fn()),
-        );
+        workflow_obj.insert("define".to_string(), DriftValue::NativeFunction(self.define_fn()));
+        workflow_obj.insert("load".to_string(), DriftValue::NativeFunction(self.load_fn()));
+        workflow_obj.insert("run".to_string(), DriftValue::NativeFunction(self.run_fn()));
+        workflow_obj.insert("list".to_string(), DriftValue::NativeFunction(self.list_fn()));
+        workflow_obj.insert("get".to_string(), DriftValue::NativeFunction(self.get_fn()));
         env.define_const("workflow".to_string(), DriftValue::Object(workflow_obj));
     }
 }
@@ -444,15 +381,11 @@ fn parse_step(val: &DriftValue) -> Result<Step, String> {
                     let condition = t_obj
                         .get("condition")
                         .and_then(extract_string)
-                        .ok_or_else(|| {
-                            "Transition 'condition' is required".to_string()
-                        })?;
+                        .ok_or_else(|| "Transition 'condition' is required".to_string())?;
                     let next = t_obj
                         .get("next")
                         .and_then(extract_string)
-                        .ok_or_else(|| {
-                            "Transition 'next' is required".to_string()
-                        })?;
+                        .ok_or_else(|| "Transition 'next' is required".to_string())?;
                     result.push(TransitionRule { condition, next });
                 }
             }
@@ -461,21 +394,12 @@ fn parse_step(val: &DriftValue) -> Result<Step, String> {
         _ => Vec::new(),
     };
 
-    Ok(Step {
-        id,
-        step_type,
-        config,
-        transitions,
-    })
+    Ok(Step { id, step_type, config, transitions })
 }
 
 fn parse_globals(obj: &HashMap<String, DriftValue>) -> WorkflowGlobals {
     let tools = obj.get("tools").and_then(|v| match v {
-        DriftValue::Array(arr) => Some(
-            arr.iter()
-                .filter_map(extract_string)
-                .collect(),
-        ),
+        DriftValue::Array(arr) => Some(arr.iter().filter_map(extract_string).collect()),
         _ => None,
     });
 
@@ -489,21 +413,14 @@ fn parse_globals(obj: &HashMap<String, DriftValue>) -> WorkflowGlobals {
         _ => None,
     });
 
-    WorkflowGlobals {
-        tools,
-        max_tool_iterations,
-        timeout_seconds,
-    }
+    WorkflowGlobals { tools, max_tool_iterations, timeout_seconds }
 }
 
 async fn execute_step(step: &Step, input: &DriftValue) -> Result<StepOutput, String> {
     match step.step_type {
         StepType::Initialize => {
-            let goal = step
-                .config
-                .get("goal")
-                .and_then(|v| v.as_str())
-                .unwrap_or("Complete the task.");
+            let goal =
+                step.config.get("goal").and_then(|v| v.as_str()).unwrap_or("Complete the task.");
 
             Ok(StepOutput {
                 step_id: step.id.clone(),
@@ -523,11 +440,7 @@ async fn execute_step(step: &Step, input: &DriftValue) -> Result<StepOutput, Str
                 .config
                 .get("args")
                 .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|v| v.as_str().map(String::from))
-                        .collect()
-                })
+                .map(|arr| arr.iter().filter_map(|v| v.as_str().map(String::from)).collect())
                 .unwrap_or_default();
 
             let output = tokio::process::Command::new(command)
@@ -537,12 +450,9 @@ async fn execute_step(step: &Step, input: &DriftValue) -> Result<StepOutput, Str
                 .map_err(|e| format!("shell command failed: {}", e))?;
 
             let success = output.status.success();
-            let text = String::from_utf8_lossy(if success {
-                &output.stdout
-            } else {
-                &output.stderr
-            })
-            .into_owned();
+            let text =
+                String::from_utf8_lossy(if success { &output.stdout } else { &output.stderr })
+                    .into_owned();
             let exit_code = output.status.code().unwrap_or(-1);
 
             Ok(StepOutput {
@@ -559,11 +469,7 @@ async fn execute_step(step: &Step, input: &DriftValue) -> Result<StepOutput, Str
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| "http_call requires 'url'".to_string())?;
 
-            let method = step
-                .config
-                .get("method")
-                .and_then(|v| v.as_str())
-                .unwrap_or("GET");
+            let method = step.config.get("method").and_then(|v| v.as_str()).unwrap_or("GET");
 
             let mut response_text = format!("Mock HTTP {} to {}", method, url);
             if let Some(body) = step.config.get("body") {
@@ -587,11 +493,7 @@ async fn execute_step(step: &Step, input: &DriftValue) -> Result<StepOutput, Str
             })
         }
         StepType::Evaluate => {
-            let goal_met = step
-                .config
-                .get("goal_met")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(true);
+            let goal_met = step.config.get("goal_met").and_then(|v| v.as_bool()).unwrap_or(true);
 
             Ok(StepOutput {
                 step_id: step.id.clone(),
@@ -606,10 +508,7 @@ async fn execute_step(step: &Step, input: &DriftValue) -> Result<StepOutput, Str
 fn make_error(message: &str) -> DriftValue {
     let mut obj = HashMap::new();
     obj.insert("success".to_string(), DriftValue::Bool(false));
-    obj.insert(
-        "error".to_string(),
-        DriftValue::String(Arc::new(message.to_string())),
-    );
+    obj.insert("error".to_string(), DriftValue::String(Arc::new(message.to_string())));
     DriftValue::Object(obj)
 }
 
@@ -646,14 +545,8 @@ mod tests {
         });
 
         let mut step_obj = HashMap::new();
-        step_obj.insert(
-            "id".to_string(),
-            DriftValue::String(Arc::new("step1".to_string())),
-        );
-        step_obj.insert(
-            "type".to_string(),
-            DriftValue::String(Arc::new("initialize".to_string())),
-        );
+        step_obj.insert("id".to_string(), DriftValue::String(Arc::new("step1".to_string())));
+        step_obj.insert("type".to_string(), DriftValue::String(Arc::new("initialize".to_string())));
 
         let steps = vec![DriftValue::Object(step_obj)];
 
@@ -714,10 +607,7 @@ mod tests {
         });
 
         if let DriftValue::NativeFunction(f) = define_fn.unwrap() {
-            let result = f(vec![DriftValue::String(Arc::new(
-                "test-workflow".to_string(),
-            ))])
-            .await;
+            let result = f(vec![DriftValue::String(Arc::new("test-workflow".to_string()))]).await;
             match result {
                 DriftValue::Object(obj) => {
                     if let DriftValue::Bool(success) = obj.get("success").unwrap() {
@@ -764,14 +654,8 @@ mod tests {
         });
 
         let mut step_obj = HashMap::new();
-        step_obj.insert(
-            "id".to_string(),
-            DriftValue::String(Arc::new("step1".to_string())),
-        );
-        step_obj.insert(
-            "type".to_string(),
-            DriftValue::String(Arc::new("initialize".to_string())),
-        );
+        step_obj.insert("id".to_string(), DriftValue::String(Arc::new("step1".to_string())));
+        step_obj.insert("type".to_string(), DriftValue::String(Arc::new("initialize".to_string())));
 
         if let DriftValue::NativeFunction(f) = define_fn.unwrap() {
             f(vec![
@@ -809,19 +693,10 @@ mod tests {
         });
 
         let mut step_obj = HashMap::new();
-        step_obj.insert(
-            "id".to_string(),
-            DriftValue::String(Arc::new("init".to_string())),
-        );
-        step_obj.insert(
-            "type".to_string(),
-            DriftValue::String(Arc::new("initialize".to_string())),
-        );
+        step_obj.insert("id".to_string(), DriftValue::String(Arc::new("init".to_string())));
+        step_obj.insert("type".to_string(), DriftValue::String(Arc::new("initialize".to_string())));
         let mut config = HashMap::new();
-        config.insert(
-            "goal".to_string(),
-            DriftValue::String(Arc::new("Test goal".to_string())),
-        );
+        config.insert("goal".to_string(), DriftValue::String(Arc::new("Test goal".to_string())));
         step_obj.insert("config".to_string(), DriftValue::Object(config));
 
         let mut transition = HashMap::new();
@@ -829,10 +704,7 @@ mod tests {
             "condition".to_string(),
             DriftValue::String(Arc::new("on_success".to_string())),
         );
-        transition.insert(
-            "next".to_string(),
-            DriftValue::String(Arc::new("end".to_string())),
-        );
+        transition.insert("next".to_string(), DriftValue::String(Arc::new("end".to_string())));
         step_obj.insert(
             "transitions".to_string(),
             DriftValue::Array(vec![DriftValue::Object(transition)]),
@@ -852,10 +724,7 @@ mod tests {
         });
 
         if let DriftValue::NativeFunction(f) = run_fn.unwrap() {
-            let result = f(vec![DriftValue::String(Arc::new(
-                "simple-workflow".to_string(),
-            ))])
-            .await;
+            let result = f(vec![DriftValue::String(Arc::new("simple-workflow".to_string()))]).await;
             match result {
                 DriftValue::Object(obj) => {
                     if let DriftValue::Bool(success) = obj.get("success").unwrap() {
@@ -881,10 +750,7 @@ mod tests {
         });
 
         if let DriftValue::NativeFunction(f) = run_fn.unwrap() {
-            let result = f(vec![DriftValue::String(Arc::new(
-                "nonexistent".to_string(),
-            ))])
-            .await;
+            let result = f(vec![DriftValue::String(Arc::new("nonexistent".to_string()))]).await;
             match result {
                 DriftValue::Object(obj) => {
                     if let DriftValue::Bool(success) = obj.get("success").unwrap() {
@@ -909,14 +775,8 @@ mod tests {
         });
 
         let mut step_obj = HashMap::new();
-        step_obj.insert(
-            "id".to_string(),
-            DriftValue::String(Arc::new("step1".to_string())),
-        );
-        step_obj.insert(
-            "type".to_string(),
-            DriftValue::String(Arc::new("initialize".to_string())),
-        );
+        step_obj.insert("id".to_string(), DriftValue::String(Arc::new("step1".to_string())));
+        step_obj.insert("type".to_string(), DriftValue::String(Arc::new("initialize".to_string())));
 
         if let DriftValue::NativeFunction(f) = define_fn.unwrap() {
             f(vec![
@@ -932,10 +792,7 @@ mod tests {
         });
 
         if let DriftValue::NativeFunction(f) = get_fn.unwrap() {
-            let result = f(vec![DriftValue::String(Arc::new(
-                "get-test".to_string(),
-            ))])
-            .await;
+            let result = f(vec![DriftValue::String(Arc::new("get-test".to_string()))]).await;
             match result {
                 DriftValue::Object(obj) => {
                     assert!(obj.contains_key("name"));
@@ -948,18 +805,9 @@ mod tests {
 
     #[test]
     fn test_parse_step_type_valid() {
-        assert!(matches!(
-            parse_step_type("initialize"),
-            Ok(StepType::Initialize)
-        ));
-        assert!(matches!(
-            parse_step_type("agent_turn"),
-            Ok(StepType::AgentTurn)
-        ));
-        assert!(matches!(
-            parse_step_type("evaluate"),
-            Ok(StepType::Evaluate)
-        ));
+        assert!(matches!(parse_step_type("initialize"), Ok(StepType::Initialize)));
+        assert!(matches!(parse_step_type("agent_turn"), Ok(StepType::AgentTurn)));
+        assert!(matches!(parse_step_type("evaluate"), Ok(StepType::Evaluate)));
     }
 
     #[test]

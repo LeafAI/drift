@@ -6,8 +6,8 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use drift_script::{BindingProvider, Environment};
 use drift_script::value::{DriftValue, NativeFn};
+use drift_script::{BindingProvider, Environment};
 use drift_tools::McpClientManager;
 
 /// MCP binding provider that wraps MCP client manager functionality.
@@ -20,26 +20,17 @@ pub struct McpBinding {
 impl McpBinding {
     /// Creates a new McpBinding with a new MCP client manager.
     pub fn new() -> Self {
-        Self {
-            manager: Arc::new(McpClientManager::new()),
-            mock_tools: None,
-        }
+        Self { manager: Arc::new(McpClientManager::new()), mock_tools: None }
     }
 
     /// Creates a new McpBinding with an existing MCP client manager.
     pub fn with_manager(manager: McpClientManager) -> Self {
-        Self {
-            manager: Arc::new(manager),
-            mock_tools: None,
-        }
+        Self { manager: Arc::new(manager), mock_tools: None }
     }
 
     /// Creates a new McpBinding with a shared MCP client manager.
     pub fn with_shared(manager: Arc<McpClientManager>) -> Self {
-        Self {
-            manager,
-            mock_tools: None,
-        }
+        Self { manager, mock_tools: None }
     }
 
     /// Creates a new McpBinding with mock tools for testing.
@@ -50,10 +41,7 @@ impl McpBinding {
         for (name, handler) in tools {
             tool_map.insert(name, handler);
         }
-        Self {
-            manager: Arc::new(McpClientManager::new()),
-            mock_tools: Some(Arc::new(tool_map)),
-        }
+        Self { manager: Arc::new(McpClientManager::new()), mock_tools: Some(Arc::new(tool_map)) }
     }
 
     /// Returns a reference to the mock tools, if configured.
@@ -72,48 +60,31 @@ impl McpBinding {
         Arc::new(move |args| {
             let manager = Arc::clone(&manager);
             Box::pin(async move {
-                let name = args
-                    .first()
-                    .and_then(extract_string)
-                    .unwrap_or_default();
+                let name = args.first().and_then(extract_string).unwrap_or_default();
 
                 if name.is_empty() {
                     return make_error("Server name is required");
                 }
 
                 let result = if args.len() >= 3 {
-                    let command = args
-                        .get(1)
-                        .and_then(extract_string)
-                        .unwrap_or_default();
-                    let args_list = args
-                        .get(2)
-                        .and_then(extract_string_array)
-                        .unwrap_or_default();
-                    manager
-                        .add_server_stdio(name.clone(), command, args_list)
-                        .await
+                    let command = args.get(1).and_then(extract_string).unwrap_or_default();
+                    let args_list = args.get(2).and_then(extract_string_array).unwrap_or_default();
+                    manager.add_server_stdio(name.clone(), command, args_list).await
                 } else if args.len() >= 2 {
-                    let url = args
-                        .get(1)
-                        .and_then(extract_string)
-                        .unwrap_or_default();
+                    let url = args.get(1).and_then(extract_string).unwrap_or_default();
                     let auth_header = args.get(2).and_then(extract_string);
-                    manager
-                        .add_server_http(name.clone(), url, auth_header)
-                        .await
+                    manager.add_server_http(name.clone(), url, auth_header).await
                 } else {
-                    return make_error("Connect requires at least 2 arguments: name and (command or url)");
+                    return make_error(
+                        "Connect requires at least 2 arguments: name and (command or url)",
+                    );
                 };
 
                 match result {
                     Ok(_) => {
                         let mut obj = HashMap::new();
                         obj.insert("success".to_string(), DriftValue::Bool(true));
-                        obj.insert(
-                            "server".to_string(),
-                            DriftValue::String(Arc::new(name)),
-                        );
+                        obj.insert("server".to_string(), DriftValue::String(Arc::new(name)));
                         DriftValue::Object(obj)
                     }
                     Err(e) => make_error(&e.to_string()),
@@ -128,10 +99,7 @@ impl McpBinding {
         Arc::new(move |args| {
             let manager = Arc::clone(&manager);
             Box::pin(async move {
-                let name = args
-                    .first()
-                    .and_then(extract_string)
-                    .unwrap_or_default();
+                let name = args.first().and_then(extract_string).unwrap_or_default();
 
                 if name.is_empty() {
                     return make_error("Server name is required");
@@ -141,10 +109,7 @@ impl McpBinding {
                     Ok(_) => {
                         let mut obj = HashMap::new();
                         obj.insert("success".to_string(), DriftValue::Bool(true));
-                        obj.insert(
-                            "server".to_string(),
-                            DriftValue::String(Arc::new(name)),
-                        );
+                        obj.insert("server".to_string(), DriftValue::String(Arc::new(name)));
                         DriftValue::Object(obj)
                     }
                     Err(e) => make_error(&e.to_string()),
@@ -171,10 +136,7 @@ impl McpBinding {
                 let mut obj = HashMap::new();
                 obj.insert("success".to_string(), DriftValue::Bool(true));
                 obj.insert("disconnected".to_string(), DriftValue::Number(count as f64));
-                obj.insert(
-                    "total".to_string(),
-                    DriftValue::Number(servers.len() as f64),
-                );
+                obj.insert("total".to_string(), DriftValue::Number(servers.len() as f64));
                 DriftValue::Object(obj)
             })
         })
@@ -287,24 +249,19 @@ impl McpBinding {
             let manager = Arc::clone(&manager);
             let mock_tools = mock_tools.clone();
             Box::pin(async move {
-                let tool_name = args
-                    .first()
-                    .and_then(extract_string)
-                    .unwrap_or_default();
+                let tool_name = args.first().and_then(extract_string).unwrap_or_default();
 
                 if tool_name.is_empty() {
                     return make_error("Tool name is required (format: server__tool)");
                 }
 
-                let arguments = args
-                    .get(1)
-                    .cloned()
-                    .unwrap_or(DriftValue::Null);
+                let arguments = args.get(1).cloned().unwrap_or(DriftValue::Null);
 
                 if let Some(mock) = &mock_tools {
                     if let Some((_, actual_name)) = tool_name.split_once("__")
-                        && let Some(handler) = mock.get(actual_name) {
-                            return handler(vec![arguments]).await;
+                        && let Some(handler) = mock.get(actual_name)
+                    {
+                        return handler(vec![arguments]).await;
                     }
                     if let Some(handler) = mock.get(&tool_name) {
                         return handler(vec![arguments]).await;
@@ -332,10 +289,8 @@ impl McpBinding {
             let manager = Arc::clone(&manager);
             Box::pin(async move {
                 let servers = manager.list_servers().await;
-                let server_values: Vec<DriftValue> = servers
-                    .into_iter()
-                    .map(|s| DriftValue::String(Arc::new(s)))
-                    .collect();
+                let server_values: Vec<DriftValue> =
+                    servers.into_iter().map(|s| DriftValue::String(Arc::new(s))).collect();
                 DriftValue::Array(server_values)
             })
         })
@@ -355,37 +310,20 @@ impl BindingProvider for McpBinding {
 
     fn inject(&self, env: &Arc<Environment>) {
         let mut mcp_obj = HashMap::new();
-        mcp_obj.insert(
-            "connect".to_string(),
-            DriftValue::NativeFunction(self.connect_fn()),
-        );
-        mcp_obj.insert(
-            "disconnect".to_string(),
-            DriftValue::NativeFunction(self.disconnect_fn()),
-        );
+        mcp_obj.insert("connect".to_string(), DriftValue::NativeFunction(self.connect_fn()));
+        mcp_obj.insert("disconnect".to_string(), DriftValue::NativeFunction(self.disconnect_fn()));
         mcp_obj.insert(
             "disconnectAll".to_string(),
             DriftValue::NativeFunction(self.disconnect_all_fn()),
         );
-        mcp_obj.insert(
-            "tools".to_string(),
-            DriftValue::NativeFunction(self.tools_fn()),
-        );
-        mcp_obj.insert(
-            "call".to_string(),
-            DriftValue::NativeFunction(self.call_fn()),
-        );
-        mcp_obj.insert(
-            "listServers".to_string(),
-            DriftValue::NativeFunction(self.list_servers_fn()),
-        );
+        mcp_obj.insert("tools".to_string(), DriftValue::NativeFunction(self.tools_fn()));
+        mcp_obj.insert("call".to_string(), DriftValue::NativeFunction(self.call_fn()));
+        mcp_obj
+            .insert("listServers".to_string(), DriftValue::NativeFunction(self.list_servers_fn()));
 
         if let Some(mock_tools) = &self.mock_tools {
             for (name, handler) in mock_tools.as_ref() {
-                mcp_obj.insert(
-                    name.clone(),
-                    DriftValue::NativeFunction(handler.clone()),
-                );
+                mcp_obj.insert(name.clone(), DriftValue::NativeFunction(handler.clone()));
             }
         }
 
@@ -479,10 +417,7 @@ pub fn json_to_drift_value(v: &serde_json::Value) -> DriftValue {
 pub fn make_error(message: &str) -> DriftValue {
     let mut obj = HashMap::new();
     obj.insert("success".to_string(), DriftValue::Bool(false));
-    obj.insert(
-        "error".to_string(),
-        DriftValue::String(Arc::new(message.to_string())),
-    );
+    obj.insert("error".to_string(), DriftValue::String(Arc::new(message.to_string())));
     DriftValue::Object(obj)
 }
 
@@ -563,10 +498,7 @@ mod tests {
         });
 
         if let DriftValue::NativeFunction(f) = disconnect_fn.unwrap() {
-            let result = f(vec![DriftValue::String(Arc::new(
-                "nonexistent".to_string(),
-            ))])
-            .await;
+            let result = f(vec![DriftValue::String(Arc::new("nonexistent".to_string()))]).await;
             match result {
                 DriftValue::Object(obj) => {
                     if let DriftValue::Bool(success) = obj.get("success").unwrap() {
@@ -618,10 +550,8 @@ mod tests {
         });
 
         if let DriftValue::NativeFunction(f) = call_fn.unwrap() {
-            let result = f(vec![DriftValue::String(Arc::new(
-                "invalid-tool-name".to_string(),
-            ))])
-            .await;
+            let result =
+                f(vec![DriftValue::String(Arc::new("invalid-tool-name".to_string()))]).await;
             match result {
                 DriftValue::Object(obj) => {
                     if let DriftValue::Bool(success) = obj.get("success").unwrap() {

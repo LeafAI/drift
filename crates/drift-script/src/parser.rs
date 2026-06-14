@@ -22,11 +22,7 @@ impl ScriptParser {
         let result = parser.parse();
 
         if !result.errors.is_empty() {
-            let errors: Vec<String> = result
-                .errors
-                .iter()
-                .map(|e| e.to_string())
-                .collect();
+            let errors: Vec<String> = result.errors.iter().map(|e| e.to_string()).collect();
             return Err(ParseError::SyntaxError(errors.join(", ")));
         }
 
@@ -97,25 +93,17 @@ fn lower_statement(stmt: &Statement) -> Result<Vec<Stmt>, LowerError> {
         }
         Statement::BlockStatement(block) => {
             let stmts = lower_block_statement(block)?;
-            Ok(vec![Stmt::Block {
-                body: stmts,
-                span: block.span.into(),
-            }])
+            Ok(vec![Stmt::Block { body: stmts, span: block.span.into() }])
         }
         Statement::ExpressionStatement(stmt) => {
             let expr = lower_expression(&stmt.expression)?;
-            Ok(vec![Stmt::Expr {
-                expr,
-                span: stmt.span.into(),
-            }])
+            Ok(vec![Stmt::Expr { expr, span: stmt.span.into() }])
         }
         Statement::ImportDeclaration(decl) => {
             let stmt = lower_import_declaration(decl)?;
             Ok(vec![stmt])
         }
-        Statement::ExportNamedDeclaration(decl) => {
-            lower_export_named_declaration(decl)
-        }
+        Statement::ExportNamedDeclaration(decl) => lower_export_named_declaration(decl),
         Statement::ExportDefaultDeclaration(decl) => {
             let stmt = lower_export_default_declaration(decl)?;
             Ok(vec![stmt])
@@ -136,9 +124,7 @@ fn lower_statement(stmt: &Statement) -> Result<Vec<Stmt>, LowerError> {
             Err(LowerError::UnsupportedSyntax("labeled statements".to_string()))
         }
         Statement::EmptyStatement(_) => Ok(Vec::new()),
-        _ => Err(LowerError::UnsupportedSyntax(
-            "unsupported statement type".to_string(),
-        )),
+        _ => Err(LowerError::UnsupportedSyntax("unsupported statement type".to_string())),
     }
 }
 
@@ -171,30 +157,18 @@ fn lower_variable_declaration(decl: &VariableDeclaration) -> Result<Vec<Stmt>, L
 }
 
 fn lower_function_declaration(decl: &Function) -> Result<Stmt, LowerError> {
-    let name = decl
-        .id
-        .as_ref()
-        .ok_or(LowerError::MissingFunctionName)?
-        .name
-        .to_string();
+    let name = decl.id.as_ref().ok_or(LowerError::MissingFunctionName)?.name.to_string();
 
     let async_ = decl.r#async;
     let params = lower_formal_params(&decl.params)?;
     let body = lower_function_body(decl.body.as_deref())?;
 
-    Ok(Stmt::FunctionDecl {
-        name,
-        async_,
-        params,
-        body,
-        span: decl.span.into(),
-    })
+    Ok(Stmt::FunctionDecl { name, async_, params, body, span: decl.span.into() })
 }
 
 fn lower_function_body(body: Option<&FunctionBody>) -> Result<Vec<Stmt>, LowerError> {
-    let body = body.ok_or_else(|| {
-        LowerError::UnsupportedSyntax("function without body".to_string())
-    })?;
+    let body =
+        body.ok_or_else(|| LowerError::UnsupportedSyntax("function without body".to_string()))?;
 
     let mut stmts = Vec::new();
     for stmt in &body.statements {
@@ -221,7 +195,7 @@ fn lower_formal_params(params: &FormalParameters) -> Result<Vec<Param>, LowerErr
             _ => {
                 return Err(LowerError::InvalidPattern(
                     "complex parameter patterns not supported".to_string(),
-                ))
+                ));
             }
         };
 
@@ -240,12 +214,7 @@ fn lower_if_statement(stmt: &IfStatement) -> Result<Stmt, LowerError> {
         None
     };
 
-    Ok(Stmt::If {
-        cond,
-        then_branch,
-        else_branch,
-        span: stmt.span.into(),
-    })
+    Ok(Stmt::If { cond, then_branch, else_branch, span: stmt.span.into() })
 }
 
 fn lower_statement_as_block(stmt: &Statement) -> Result<Vec<Stmt>, LowerError> {
@@ -275,91 +244,58 @@ fn lower_for_of_statement(stmt: &ForOfStatement) -> Result<Stmt, LowerError> {
             }
             stmts.into_iter().next().unwrap()
         }
-        _ => {
-            return Err(LowerError::InvalidPattern(
-                "for-of must declare a variable".to_string(),
-            ))
-        }
+        _ => return Err(LowerError::InvalidPattern("for-of must declare a variable".to_string())),
     };
 
     let iterable = lower_expression(&stmt.right)?;
     let body = lower_statement_as_block(&stmt.body)?;
 
-    Ok(Stmt::ForOf {
-        var: Box::new(var_stmt),
-        iterable,
-        body,
-        span: stmt.span.into(),
-    })
+    Ok(Stmt::ForOf { var: Box::new(var_stmt), iterable, body, span: stmt.span.into() })
 }
 
 fn lower_while_statement(stmt: &WhileStatement) -> Result<Stmt, LowerError> {
     let cond = lower_expression(&stmt.test)?;
     let body = lower_statement_as_block(&stmt.body)?;
 
-    Ok(Stmt::While {
-        cond,
-        body,
-        span: stmt.span.into(),
-    })
+    Ok(Stmt::While { cond, body, span: stmt.span.into() })
 }
 
 fn lower_do_while_statement(stmt: &DoWhileStatement) -> Result<Stmt, LowerError> {
     let cond = lower_expression(&stmt.test)?;
     let body = lower_statement_as_block(&stmt.body)?;
 
-    Ok(Stmt::While {
-        cond,
-        body,
-        span: stmt.span.into(),
-    })
+    Ok(Stmt::While { cond, body, span: stmt.span.into() })
 }
 
 fn lower_return_statement(stmt: &ReturnStatement) -> Result<Stmt, LowerError> {
-    let value = stmt
-        .argument
-        .as_ref()
-        .map(|e| lower_expression(e))
-        .transpose()?;
+    let value = stmt.argument.as_ref().map(|e| lower_expression(e)).transpose()?;
 
-    Ok(Stmt::Return {
-        value,
-        span: stmt.span.into(),
-    })
+    Ok(Stmt::Return { value, span: stmt.span.into() })
 }
 
 fn lower_throw_statement(stmt: &ThrowStatement) -> Result<Stmt, LowerError> {
     let value = lower_expression(&stmt.argument)?;
-    Ok(Stmt::Throw {
-        value,
-        span: stmt.span.into(),
-    })
+    Ok(Stmt::Throw { value, span: stmt.span.into() })
 }
 
 fn lower_try_statement(stmt: &TryStatement) -> Result<Stmt, LowerError> {
     let body = lower_block_statement(&stmt.block)?;
 
     let (catch_var, catch_body) = if let Some(clause) = &stmt.handler {
-        let catch_var = clause.param.as_ref().and_then(|p| p.pattern.get_binding_identifier()).map(|ident| ident.name.to_string());
+        let catch_var = clause
+            .param
+            .as_ref()
+            .and_then(|p| p.pattern.get_binding_identifier())
+            .map(|ident| ident.name.to_string());
         let catch_body = lower_block_statement(&clause.body)?;
         (catch_var, Some(catch_body))
     } else {
         (None, None)
     };
 
-    let finally = stmt
-        .finalizer
-        .as_ref()
-        .map(|b| lower_block_statement(b))
-        .transpose()?;
+    let finally = stmt.finalizer.as_ref().map(|b| lower_block_statement(b)).transpose()?;
 
-    Ok(Stmt::Try {
-        body,
-        catch_var,
-        catch_body,
-        finally,
-        span: stmt.span.into(),
-    })
+    Ok(Stmt::Try { body, catch_var, catch_body, finally, span: stmt.span.into() })
 }
 
 fn lower_import_declaration(decl: &ImportDeclaration) -> Result<Stmt, LowerError> {
@@ -374,11 +310,8 @@ fn lower_import_declaration(decl: &ImportDeclaration) -> Result<Stmt, LowerError
                 }
                 ImportDeclarationSpecifier::ImportSpecifier(s) => {
                     let name = s.imported.name().to_string();
-                    let alias = if s.local.name != name {
-                        Some(s.local.name.to_string())
-                    } else {
-                        None
-                    };
+                    let alias =
+                        if s.local.name != name { Some(s.local.name.to_string()) } else { None };
                     specifiers.push(ImportSpec::Named { name, alias });
                 }
                 ImportDeclarationSpecifier::ImportNamespaceSpecifier(s) => {
@@ -388,11 +321,7 @@ fn lower_import_declaration(decl: &ImportDeclaration) -> Result<Stmt, LowerError
         }
     }
 
-    Ok(Stmt::ImportDecl {
-        specifiers,
-        source,
-        span: decl.span.into(),
-    })
+    Ok(Stmt::ImportDecl { specifiers, source, span: decl.span.into() })
 }
 
 fn lower_export_named_declaration(decl: &ExportNamedDeclaration) -> Result<Vec<Stmt>, LowerError> {
@@ -403,19 +332,11 @@ fn lower_export_named_declaration(decl: &ExportNamedDeclaration) -> Result<Vec<S
             let name = spec.local.name().to_string();
             let alias = {
                 let exported = spec.exported.name().to_string();
-                if exported != name {
-                    Some(exported)
-                } else {
-                    None
-                }
+                if exported != name { Some(exported) } else { None }
             };
             specifiers.push(ImportSpec::Named { name, alias });
         }
-        Ok(vec![Stmt::ReExportDecl {
-            specifiers,
-            source: source_str,
-            span: decl.span.into(),
-        }])
+        Ok(vec![Stmt::ReExportDecl { specifiers, source: source_str, span: decl.span.into() }])
     } else if let Some(declaration) = &decl.declaration {
         let stmts = lower_declaration(declaration)?;
         if stmts.len() == 1 {
@@ -443,9 +364,7 @@ fn lower_declaration(decl: &Declaration) -> Result<Vec<Stmt>, LowerError> {
             Ok(vec![stmt])
         }
         Declaration::ClassDeclaration(_) => Err(LowerError::ClassNotSupported),
-        _ => Err(LowerError::UnsupportedSyntax(
-            "unsupported declaration type".to_string(),
-        )),
+        _ => Err(LowerError::UnsupportedSyntax("unsupported declaration type".to_string())),
     }
 }
 
@@ -454,28 +373,21 @@ fn lower_export_default_declaration(decl: &ExportDefaultDeclaration) -> Result<S
         ExportDefaultDeclarationKind::FunctionDeclaration(func) => {
             let mut func_stmt = lower_function_declaration(func)?;
             if let Stmt::FunctionDecl { ref mut name, .. } = func_stmt
-                && name.is_empty() {
-                    *name = "default".to_string();
+                && name.is_empty()
+            {
+                *name = "default".to_string();
             }
-            Ok(Stmt::ExportDecl {
-                decl: Box::new(func_stmt),
-                span: decl.span.into(),
-            })
+            Ok(Stmt::ExportDecl { decl: Box::new(func_stmt), span: decl.span.into() })
         }
         _ => {
             if let Some(expr) = decl.declaration.as_expression() {
                 let expr = lower_expression(expr)?;
                 Ok(Stmt::ExportDecl {
-                    decl: Box::new(Stmt::Expr {
-                        expr,
-                        span: decl.span.into(),
-                    }),
+                    decl: Box::new(Stmt::Expr { expr, span: decl.span.into() }),
                     span: decl.span.into(),
                 })
             } else {
-                Err(LowerError::InvalidExportDeclaration(
-                    "unsupported default export".to_string(),
-                ))
+                Err(LowerError::InvalidExportDeclaration("unsupported default export".to_string()))
             }
         }
     }
@@ -506,31 +418,29 @@ fn lower_expression(expr: &Expression) -> Result<Expr, LowerError> {
         }),
         Expression::SequenceExpression(expr) => {
             if expr.expressions.is_empty() {
-                Err(LowerError::UnexpectedExpression(
-                    "empty sequence expression".to_string(),
-                ))
+                Err(LowerError::UnexpectedExpression("empty sequence expression".to_string()))
             } else {
                 lower_expression(expr.expressions.last().unwrap())
             }
         }
         Expression::ParenthesizedExpression(expr) => lower_expression(&expr.expression),
         Expression::ThisExpression(_) => Ok(Expr::Ident("this".to_string())),
-        Expression::ChainExpression(_) => Err(LowerError::UnsupportedSyntax(
-            "optional chaining not supported".to_string(),
-        )),
+        Expression::ChainExpression(_) => {
+            Err(LowerError::UnsupportedSyntax("optional chaining not supported".to_string()))
+        }
         Expression::NewExpression(_) => {
             Err(LowerError::UnsupportedSyntax("new not supported".to_string()))
         }
         Expression::ClassExpression(_) => Err(LowerError::ClassNotSupported),
-        Expression::UpdateExpression(_) => Err(LowerError::UnsupportedSyntax(
-            "update expressions not supported".to_string(),
-        )),
-        Expression::YieldExpression(_) => Err(LowerError::UnsupportedSyntax(
-            "yield not supported".to_string(),
-        )),
-        Expression::MetaProperty(_) => Err(LowerError::UnsupportedSyntax(
-            "meta properties not supported".to_string(),
-        )),
+        Expression::UpdateExpression(_) => {
+            Err(LowerError::UnsupportedSyntax("update expressions not supported".to_string()))
+        }
+        Expression::YieldExpression(_) => {
+            Err(LowerError::UnsupportedSyntax("yield not supported".to_string()))
+        }
+        Expression::MetaProperty(_) => {
+            Err(LowerError::UnsupportedSyntax("meta properties not supported".to_string()))
+        }
         Expression::JSXElement(_) | Expression::JSXFragment(_) => {
             Err(LowerError::UnsupportedSyntax("JSX not supported".to_string()))
         }
@@ -538,9 +448,7 @@ fn lower_expression(expr: &Expression) -> Result<Expr, LowerError> {
             if let Some(member_expr) = expr.as_member_expression() {
                 return lower_member_expression(member_expr);
             }
-            Err(LowerError::UnexpectedExpression(
-                "unsupported expression".to_string(),
-            ))
+            Err(LowerError::UnexpectedExpression("unsupported expression".to_string()))
         }
     }
 }
@@ -608,11 +516,7 @@ fn lower_arrow_function(expr: &ArrowFunctionExpression) -> Result<Expr, LowerErr
         LambdaBody::Block(lower_function_body(Some(&expr.body))?)
     };
 
-    Ok(Expr::Lambda {
-        async_,
-        params,
-        body,
-    })
+    Ok(Expr::Lambda { async_, params, body })
 }
 
 fn lower_function_expression(expr: &Function) -> Result<Expr, LowerError> {
@@ -620,11 +524,7 @@ fn lower_function_expression(expr: &Function) -> Result<Expr, LowerError> {
     let params = lower_formal_params(&expr.params)?;
     let body = lower_function_body(expr.body.as_deref())?;
 
-    Ok(Expr::Lambda {
-        async_,
-        params,
-        body: LambdaBody::Block(body),
-    })
+    Ok(Expr::Lambda { async_, params, body: LambdaBody::Block(body) })
 }
 
 fn lower_call_expression(expr: &CallExpression) -> Result<Expr, LowerError> {
@@ -641,10 +541,7 @@ fn lower_call_expression(expr: &CallExpression) -> Result<Expr, LowerError> {
         }
     }
 
-    Ok(Expr::Call {
-        callee: Box::new(callee),
-        args,
-    })
+    Ok(Expr::Call { callee: Box::new(callee), args })
 }
 
 fn lower_member_expression(expr: &MemberExpression) -> Result<Expr, LowerError> {
@@ -652,22 +549,16 @@ fn lower_member_expression(expr: &MemberExpression) -> Result<Expr, LowerError> 
         MemberExpression::ComputedMemberExpression(computed) => {
             let object = lower_expression(&computed.object)?;
             let index = lower_expression(&computed.expression)?;
-            Ok(Expr::Index {
-                object: Box::new(object),
-                index: Box::new(index),
-            })
+            Ok(Expr::Index { object: Box::new(object), index: Box::new(index) })
         }
         MemberExpression::StaticMemberExpression(static_expr) => {
             let object = lower_expression(&static_expr.object)?;
             let property = static_expr.property.name.to_string();
-            Ok(Expr::Member {
-                object: Box::new(object),
-                property,
-            })
+            Ok(Expr::Member { object: Box::new(object), property })
         }
-        MemberExpression::PrivateFieldExpression(_) => Err(LowerError::UnsupportedSyntax(
-            "private field access not supported".to_string(),
-        )),
+        MemberExpression::PrivateFieldExpression(_) => {
+            Err(LowerError::UnsupportedSyntax("private field access not supported".to_string()))
+        }
     }
 }
 
@@ -681,16 +572,13 @@ fn lower_unary_expression(expr: &UnaryExpression) -> Result<Expr, LowerError> {
             return Err(LowerError::UnsupportedSyntax(format!(
                 "unary operator {:?}",
                 expr.operator
-            )))
+            )));
         }
     };
 
     let operand = lower_expression(&expr.argument)?;
 
-    Ok(Expr::Unary {
-        op,
-        operand: Box::new(operand),
-    })
+    Ok(Expr::Unary { op, operand: Box::new(operand) })
 }
 
 fn lower_binary_expression(expr: &BinaryExpression) -> Result<Expr, LowerError> {
@@ -713,18 +601,14 @@ fn lower_binary_expression(expr: &BinaryExpression) -> Result<Expr, LowerError> 
             return Err(LowerError::UnsupportedSyntax(format!(
                 "binary operator {:?}",
                 expr.operator
-            )))
+            )));
         }
     };
 
     let left = lower_expression(&expr.left)?;
     let right = lower_expression(&expr.right)?;
 
-    Ok(Expr::Binary {
-        op,
-        left: Box::new(left),
-        right: Box::new(right),
-    })
+    Ok(Expr::Binary { op, left: Box::new(left), right: Box::new(right) })
 }
 
 fn lower_logical_expression(expr: &LogicalExpression) -> Result<Expr, LowerError> {
@@ -734,18 +618,14 @@ fn lower_logical_expression(expr: &LogicalExpression) -> Result<Expr, LowerError
         LogicalOperator::Coalesce => {
             return Err(LowerError::UnsupportedSyntax(
                 "nullish coalescing not supported".to_string(),
-            ))
+            ));
         }
     };
 
     let left = lower_expression(&expr.left)?;
     let right = lower_expression(&expr.right)?;
 
-    Ok(Expr::Binary {
-        op,
-        left: Box::new(left),
-        right: Box::new(right),
-    })
+    Ok(Expr::Binary { op, left: Box::new(left), right: Box::new(right) })
 }
 
 fn lower_conditional_expression(expr: &ConditionalExpression) -> Result<Expr, LowerError> {
@@ -753,11 +633,7 @@ fn lower_conditional_expression(expr: &ConditionalExpression) -> Result<Expr, Lo
     let then = lower_expression(&expr.consequent)?;
     let else_ = lower_expression(&expr.alternate)?;
 
-    Ok(Expr::Conditional {
-        cond: Box::new(cond),
-        then: Box::new(then),
-        else_: Box::new(else_),
-    })
+    Ok(Expr::Conditional { cond: Box::new(cond), then: Box::new(then), else_: Box::new(else_) })
 }
 
 fn lower_assignment_expression(expr: &AssignmentExpression) -> Result<Expr, LowerError> {
@@ -772,18 +648,14 @@ fn lower_assignment_expression(expr: &AssignmentExpression) -> Result<Expr, Lowe
             return Err(LowerError::UnsupportedSyntax(format!(
                 "assignment operator {:?}",
                 expr.operator
-            )))
+            )));
         }
     };
 
     let target = lower_assignment_target(&expr.left)?;
     let value = lower_expression(&expr.right)?;
 
-    Ok(Expr::Assign {
-        target: Box::new(target),
-        op,
-        value: Box::new(value),
-    })
+    Ok(Expr::Assign { target: Box::new(target), op, value: Box::new(value) })
 }
 
 fn lower_assignment_target(target: &AssignmentTarget) -> Result<Expr, LowerError> {
@@ -798,9 +670,7 @@ fn lower_assignment_target(target: &AssignmentTarget) -> Result<Expr, LowerError
             ))
         }
     } else {
-        Err(LowerError::UnsupportedSyntax(
-            "complex assignment targets not supported".to_string(),
-        ))
+        Err(LowerError::UnsupportedSyntax("complex assignment targets not supported".to_string()))
     }
 }
 

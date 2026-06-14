@@ -33,14 +33,13 @@ impl fmt::Debug for PromiseHandle {
 
 impl PromiseHandle {
     pub fn new() -> Self {
-        Self {
-            state: Arc::new(Mutex::new(PromiseState::Pending(VecDeque::new()))),
-        }
+        Self { state: Arc::new(Mutex::new(PromiseState::Pending(VecDeque::new()))) }
     }
 
     pub fn resolve(&self, value: DriftValue) {
         let mut state = self.state.lock().unwrap();
-        let callbacks = match std::mem::replace(&mut *state, PromiseState::Resolved(value.clone())) {
+        let callbacks = match std::mem::replace(&mut *state, PromiseState::Resolved(value.clone()))
+        {
             PromiseState::Pending(callbacks) => callbacks,
             _ => return,
         };
@@ -53,7 +52,8 @@ impl PromiseHandle {
 
     pub fn reject(&self, reason: DriftValue) {
         let mut state = self.state.lock().unwrap();
-        let callbacks = match std::mem::replace(&mut *state, PromiseState::Rejected(reason.clone())) {
+        let callbacks = match std::mem::replace(&mut *state, PromiseState::Rejected(reason.clone()))
+        {
             PromiseState::Pending(callbacks) => callbacks,
             _ => return,
         };
@@ -155,10 +155,8 @@ pub async fn promise_race(promises: Vec<PromiseHandle>) -> DriftValue {
         }
     }
 
-    let futures: Vec<_> = promises
-        .into_iter()
-        .map(|p| Box::pin(PromiseFuture { handle: p }))
-        .collect();
+    let futures: Vec<_> =
+        promises.into_iter().map(|p| Box::pin(PromiseFuture { handle: p })).collect();
 
     let (result, _, _) = select_all(futures).await;
     result
