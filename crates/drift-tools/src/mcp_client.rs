@@ -1,10 +1,10 @@
+use rmcp::ErrorData as RmcpError;
 use rmcp::handler::client::ClientHandler;
 use rmcp::model::{CallToolRequestParams, JsonObject, ServerInfo};
 use rmcp::service::{ClientInitializeError, RoleClient, RunningService, ServiceError, ServiceExt};
+use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::transport::child_process::TokioChildProcess;
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
-use rmcp::transport::StreamableHttpClientTransport;
-use rmcp::ErrorData as RmcpError;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fmt;
@@ -95,9 +95,7 @@ pub struct McpClientManager {
 
 impl McpClientManager {
     pub fn new() -> Self {
-        Self {
-            servers: Mutex::new(Vec::new()),
-        }
+        Self { servers: Mutex::new(Vec::new()) }
     }
 
     pub async fn server_count(&self) -> usize {
@@ -105,20 +103,11 @@ impl McpClientManager {
     }
 
     pub async fn list_servers(&self) -> Vec<String> {
-        self.servers
-            .lock()
-            .await
-            .iter()
-            .map(|(name, _)| name.clone())
-            .collect()
+        self.servers.lock().await.iter().map(|(name, _)| name.clone()).collect()
     }
 
     pub async fn get_server_status(&self, name: &str) -> bool {
-        self.servers
-            .lock()
-            .await
-            .iter()
-            .any(|(n, _)| n == name)
+        self.servers.lock().await.iter().any(|(n, _)| n == name)
     }
 
     pub async fn get_server_info(&self, name: &str) -> Result<ServerInfo, McpError> {
@@ -131,10 +120,9 @@ impl McpClientManager {
                 .ok_or_else(|| McpError::ServerNotFound(name.to_string()))?
         };
 
-        running_service
-            .peer_info()
-            .cloned()
-            .ok_or_else(|| McpError::ClientError(format!("Server info not available for '{}'", name)))
+        running_service.peer_info().cloned().ok_or_else(|| {
+            McpError::ClientError(format!("Server info not available for '{}'", name))
+        })
     }
 
     pub async fn add_server(
@@ -196,7 +184,6 @@ impl McpClientManager {
         Ok(())
     }
 
-
     pub async fn remove_server(&self, name: &str) -> Result<(), McpError> {
         let mut servers = self.servers.lock().await;
         let index = servers
@@ -224,10 +211,8 @@ impl McpClientManager {
         let mut all_tools = Vec::new();
 
         let servers = self.servers.lock().await;
-        let servers_clone: Vec<McpServerEntry> = servers
-            .iter()
-            .map(|(name, service)| (name.clone(), Arc::clone(service)))
-            .collect();
+        let servers_clone: Vec<McpServerEntry> =
+            servers.iter().map(|(name, service)| (name.clone(), Arc::clone(service))).collect();
         drop(servers);
 
         for (server_name, running_service) in servers_clone {
@@ -238,11 +223,7 @@ impl McpClientManager {
                     }
                 }
                 Err(e) => {
-                    tracing::warn!(
-                        "Failed to list tools for server '{}': {}",
-                        server_name,
-                        e
-                    );
+                    tracing::warn!("Failed to list tools for server '{}': {}", server_name, e);
                     continue;
                 }
             }
@@ -256,10 +237,8 @@ impl McpClientManager {
         let mut all_tools = Vec::new();
 
         let servers = self.servers.lock().await;
-        let servers_clone: Vec<McpServerEntry> = servers
-            .iter()
-            .map(|(name, service)| (name.clone(), Arc::clone(service)))
-            .collect();
+        let servers_clone: Vec<McpServerEntry> =
+            servers.iter().map(|(name, service)| (name.clone(), Arc::clone(service))).collect();
         drop(servers);
 
         for (server_name, running_service) in servers_clone {
@@ -274,11 +253,7 @@ impl McpClientManager {
                     }
                 }
                 Err(e) => {
-                    tracing::warn!(
-                        "Failed to list tools for server '{}': {}",
-                        server_name,
-                        e
-                    );
+                    tracing::warn!("Failed to list tools for server '{}': {}", server_name, e);
                     continue;
                 }
             }
@@ -297,26 +272,21 @@ impl McpClientManager {
                 .ok_or_else(|| McpError::ServerNotFound(server_name.to_string()))?
         };
 
-        let tools = running_service.list_all_tools().await.map_err(|e| {
-            McpError::ClientError(format!("Failed to list tools: {}", e))
-        })?;
+        let tools = running_service
+            .list_all_tools()
+            .await
+            .map_err(|e| McpError::ClientError(format!("Failed to list tools: {}", e)))?;
 
         Ok(tools.into_iter().map(|t| t.name.to_string()).collect())
     }
 
-    pub async fn execute_tool(
-        &self,
-        tool_name: &str,
-        arguments: Value,
-    ) -> Result<Value, McpError> {
-        let (server_name, actual_tool_name) = tool_name
-            .split_once("__")
-            .ok_or_else(|| {
-                McpError::ToolNotFound(format!(
-                    "Invalid tool name format: '{}'. Expected 'server_name__tool_name'",
-                    tool_name
-                ))
-            })?;
+    pub async fn execute_tool(&self, tool_name: &str, arguments: Value) -> Result<Value, McpError> {
+        let (server_name, actual_tool_name) = tool_name.split_once("__").ok_or_else(|| {
+            McpError::ToolNotFound(format!(
+                "Invalid tool name format: '{}'. Expected 'server_name__tool_name'",
+                tool_name
+            ))
+        })?;
 
         let running_service = {
             let servers = self.servers.lock().await;
@@ -364,9 +334,7 @@ impl McpClientProvider for McpClientManager {
         tool_name: &'a str,
         arguments: serde_json::Value,
     ) -> Pin<Box<dyn Future<Output = Result<serde_json::Value, McpError>> + Send + 'a>> {
-        Box::pin(async move {
-            McpClientManager::execute_tool(self, tool_name, arguments).await
-        })
+        Box::pin(async move { McpClientManager::execute_tool(self, tool_name, arguments).await })
     }
 }
 
@@ -390,11 +358,7 @@ mod tests {
     async fn test_mcp_client_manager_add_server_failure() {
         let manager = McpClientManager::new();
         let result = manager
-            .add_server(
-                "test-server".to_string(),
-                "nonexistent-command-xyz".to_string(),
-                vec![],
-            )
+            .add_server("test-server".to_string(), "nonexistent-command-xyz".to_string(), vec![])
             .await;
         assert!(result.is_err());
     }
@@ -402,9 +366,7 @@ mod tests {
     #[tokio::test]
     async fn test_mcp_client_manager_execute_nonexistent() {
         let manager = McpClientManager::new();
-        let result = manager
-            .execute_tool("nonexistent-tool", serde_json::json!({}))
-            .await;
+        let result = manager.execute_tool("nonexistent-tool", serde_json::json!({})).await;
         assert!(result.is_err());
         assert!(matches!(result.unwrap_err(), McpError::ToolNotFound(_)));
     }
@@ -429,11 +391,7 @@ mod tests {
         let manager_clone = Arc::clone(&manager);
 
         let result = manager_clone
-            .add_server(
-                "test-server".to_string(),
-                "nonexistent-command-xyz".to_string(),
-                vec![],
-            )
+            .add_server("test-server".to_string(), "nonexistent-command-xyz".to_string(), vec![])
             .await;
         assert!(result.is_err());
 
@@ -448,15 +406,11 @@ mod tests {
         let tools = manager.list_tools().await.unwrap();
         assert!(tools.is_empty());
 
-        let result = manager
-            .execute_tool("invalid-tool-name", serde_json::json!({}))
-            .await;
+        let result = manager.execute_tool("invalid-tool-name", serde_json::json!({})).await;
         assert!(result.is_err());
         assert!(matches!(result.unwrap_err(), McpError::ToolNotFound(_)));
 
-        let result = manager
-            .execute_tool("server__tool", serde_json::json!({}))
-            .await;
+        let result = manager.execute_tool("server__tool", serde_json::json!({})).await;
         assert!(result.is_err());
         assert!(matches!(result.unwrap_err(), McpError::ServerNotFound(_)));
     }
@@ -472,11 +426,7 @@ mod tests {
         assert!(tools.is_empty());
 
         let _ = manager_clone
-            .add_server(
-                "failing-server".to_string(),
-                "nonexistent-command-xyz".to_string(),
-                vec![],
-            )
+            .add_server("failing-server".to_string(), "nonexistent-command-xyz".to_string(), vec![])
             .await;
 
         let tools = manager.list_tools().await.unwrap();
@@ -502,11 +452,7 @@ mod tests {
         let manager = McpClientManager::new();
 
         let _ = manager
-            .add_server(
-                "test-server".to_string(),
-                "nonexistent-command-xyz".to_string(),
-                vec![],
-            )
+            .add_server("test-server".to_string(), "nonexistent-command-xyz".to_string(), vec![])
             .await;
 
         let result = manager.remove_server("test-server").await;
@@ -547,12 +493,8 @@ mod tests {
     const E2E_SERVER_NAME: &str = "e2e-test-server";
 
     async fn is_server_reachable(url: &str) -> bool {
-        let addr = url
-            .trim_start_matches("http://")
-            .trim_start_matches("https://");
-        tokio::net::TcpStream::connect(addr)
-            .await
-            .is_ok()
+        let addr = url.trim_start_matches("http://").trim_start_matches("https://");
+        tokio::net::TcpStream::connect(addr).await.is_ok()
     }
 
     macro_rules! e2e_test {
@@ -575,11 +517,7 @@ mod tests {
     async fn setup_manager() -> McpClientManager {
         let manager = McpClientManager::new();
         manager
-            .add_server_http(
-                E2E_SERVER_NAME.to_string(),
-                E2E_MCP_SERVER_URL.to_string(),
-                None,
-            )
+            .add_server_http(E2E_SERVER_NAME.to_string(), E2E_MCP_SERVER_URL.to_string(), None)
             .await
             .expect("Failed to connect to E2E MCP server");
         manager
@@ -588,38 +526,23 @@ mod tests {
     e2e_test!(e2e_initialize_server_info, {
         let manager = setup_manager().await;
 
-        let info = manager
-            .get_server_info(E2E_SERVER_NAME)
-            .await
-            .expect("Failed to get server info");
+        let info =
+            manager.get_server_info(E2E_SERVER_NAME).await.expect("Failed to get server info");
 
-        assert!(
-            !info.server_info.name.is_empty(),
-            "server_info.name should not be empty"
-        );
-        assert!(
-            !info.server_info.version.is_empty(),
-            "server_info.version should not be empty"
-        );
+        assert!(!info.server_info.name.is_empty(), "server_info.name should not be empty");
+        assert!(!info.server_info.version.is_empty(), "server_info.version should not be empty");
     });
 
     e2e_test!(e2e_list_tools_returns_four_tools, {
         let manager = setup_manager().await;
 
-        let tools = manager
-            .list_server_tools(E2E_SERVER_NAME)
-            .await
-            .expect("Failed to list tools");
+        let tools = manager.list_server_tools(E2E_SERVER_NAME).await.expect("Failed to list tools");
 
         assert_eq!(tools.len(), 4, "Expected exactly 4 tools from the server");
 
         let expected = ["execute_tool", "get_tool", "search_tools", "status"];
         for name in &expected {
-            assert!(
-                tools.iter().any(|t| t == *name),
-                "Expected tool '{}' to be present",
-                name
-            );
+            assert!(tools.iter().any(|t| t == *name), "Expected tool '{}' to be present", name);
         }
     });
 
@@ -627,19 +550,12 @@ mod tests {
         let manager = setup_manager().await;
 
         let result = manager
-            .execute_tool(
-                &format!("{}__status", E2E_SERVER_NAME),
-                serde_json::json!({}),
-            )
+            .execute_tool(&format!("{}__status", E2E_SERVER_NAME), serde_json::json!({}))
             .await
             .expect("Failed to call status tool");
 
-        let result_str = serde_json::to_string(&result)
-            .expect("Failed to serialize result");
-        assert!(
-            !result_str.is_empty(),
-            "status tool should return a non-empty result"
-        );
+        let result_str = serde_json::to_string(&result).expect("Failed to serialize result");
+        assert!(!result_str.is_empty(), "status tool should return a non-empty result");
     });
 
     e2e_test!(e2e_call_search_tools, {
@@ -653,8 +569,7 @@ mod tests {
             .await
             .expect("Failed to call search_tools");
 
-        let result_str = serde_json::to_string(&result)
-            .expect("Failed to serialize result");
+        let result_str = serde_json::to_string(&result).expect("Failed to serialize result");
         assert!(
             result_str.to_lowercase().contains("tool_name"),
             "search_tools result should contain tool_name entries"
@@ -665,10 +580,7 @@ mod tests {
         let manager = setup_manager().await;
 
         let status_result = manager
-            .execute_tool(
-                &format!("{}__status", E2E_SERVER_NAME),
-                serde_json::json!({}),
-            )
+            .execute_tool(&format!("{}__status", E2E_SERVER_NAME), serde_json::json!({}))
             .await
             .expect("Failed to call status tool");
 
@@ -680,8 +592,8 @@ mod tests {
             .and_then(|t| t.as_str())
             .expect("status result should have content text");
 
-        let servers: Vec<Value> = serde_json::from_str(content_text)
-            .expect("status content should be a JSON array");
+        let servers: Vec<Value> =
+            serde_json::from_str(content_text).expect("status content should be a JSON array");
 
         let (server_name, tool_name) = servers
             .iter()
@@ -706,8 +618,7 @@ mod tests {
             .await
             .expect("Failed to call get_tool");
 
-        let result_str = serde_json::to_string(&result)
-            .expect("Failed to serialize result");
+        let result_str = serde_json::to_string(&result).expect("Failed to serialize result");
         assert!(
             result_str.contains(&tool_name),
             "get_tool result should reference '{}'",
@@ -719,10 +630,7 @@ mod tests {
         let manager = setup_manager().await;
 
         let status_result = manager
-            .execute_tool(
-                &format!("{}__status", E2E_SERVER_NAME),
-                serde_json::json!({}),
-            )
+            .execute_tool(&format!("{}__status", E2E_SERVER_NAME), serde_json::json!({}))
             .await
             .expect("Failed to call status tool");
 
@@ -734,8 +642,8 @@ mod tests {
             .and_then(|t| t.as_str())
             .expect("status result should have content text");
 
-        let servers: Vec<Value> = serde_json::from_str(content_text)
-            .expect("status content should be a JSON array");
+        let servers: Vec<Value> =
+            serde_json::from_str(content_text).expect("status content should be a JSON array");
 
         let (server_name, tool_name) = servers
             .iter()
@@ -761,12 +669,8 @@ mod tests {
 
         match result {
             Ok(val) => {
-                let result_str = serde_json::to_string(&val)
-                    .expect("Failed to serialize result");
-                assert!(
-                    !result_str.is_empty(),
-                    "execute_tool should return a non-empty result"
-                );
+                let result_str = serde_json::to_string(&val).expect("Failed to serialize result");
+                assert!(!result_str.is_empty(), "execute_tool should return a non-empty result");
             }
             Err(_) => {}
         }
@@ -785,10 +689,7 @@ mod tests {
         match result {
             Err(_) => {}
             Ok(val) => {
-                let is_error = val
-                    .get("is_error")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
+                let is_error = val.get("is_error").and_then(|v| v.as_bool()).unwrap_or(false);
                 assert!(
                     is_error,
                     "Calling a nonexistent tool should either return an error or a response with is_error=true, got: {:?}",

@@ -11,8 +11,8 @@ use aisdk::core::messages::{Message, Messages};
 use aisdk::core::tools::{ToolDetails, ToolResultInfo};
 use drift_core::MemoryManager;
 use drift_provider::{GenerateResponse, MockProvider, TextGenerator};
-use drift_script::{BindingProvider, Environment};
 use drift_script::value::{DriftValue, NativeFn};
+use drift_script::{BindingProvider, Environment};
 use drift_tools::ToolRegistry;
 use tokio::sync::Mutex;
 
@@ -139,11 +139,7 @@ impl LlmBinding {
 
         if let Some(um) = user_memory {
             let mgr = um.lock().await;
-            let contents: Vec<String> = mgr
-                .list()
-                .iter()
-                .map(|e| e.content.clone())
-                .collect();
+            let contents: Vec<String> = mgr.list().iter().map(|e| e.content.clone()).collect();
             drop(mgr);
             for content in contents {
                 if seen.insert(content.clone()) {
@@ -154,11 +150,7 @@ impl LlmBinding {
 
         if let Some(pm) = project_memory {
             let mgr = pm.lock().await;
-            let contents: Vec<String> = mgr
-                .list()
-                .iter()
-                .map(|e| e.content.clone())
-                .collect();
+            let contents: Vec<String> = mgr.list().iter().map(|e| e.content.clone()).collect();
             drop(mgr);
             for content in contents {
                 if seen.insert(content.clone()) {
@@ -173,14 +165,8 @@ impl LlmBinding {
 
         let content = format!("Relevant memories:\n{}", memory_parts.join("\n"));
         let mut msg_obj = HashMap::new();
-        msg_obj.insert(
-            "role".to_string(),
-            DriftValue::String(Arc::new("system".to_string())),
-        );
-        msg_obj.insert(
-            "content".to_string(),
-            DriftValue::String(Arc::new(content)),
-        );
+        msg_obj.insert("role".to_string(), DriftValue::String(Arc::new("system".to_string())));
+        msg_obj.insert("content".to_string(), DriftValue::String(Arc::new(content)));
         vec![DriftValue::Object(msg_obj)]
     }
 
@@ -202,7 +188,10 @@ impl LlmBinding {
         for hook in hooks_guard.iter() {
             if let Some(pre_fn) = &hook.pre_request {
                 let mut ctx = HashMap::new();
-                ctx.insert("provider".to_string(), DriftValue::String(Arc::new(provider.to_string())));
+                ctx.insert(
+                    "provider".to_string(),
+                    DriftValue::String(Arc::new(provider.to_string())),
+                );
                 ctx.insert("model".to_string(), DriftValue::String(Arc::new(model.to_string())));
                 ctx.insert("messages".to_string(), current_messages.clone());
 
@@ -245,7 +234,10 @@ impl LlmBinding {
         for hook in hooks_guard.iter() {
             if let Some(post_fn) = &hook.post_response {
                 let mut ctx = HashMap::new();
-                ctx.insert("provider".to_string(), DriftValue::String(Arc::new(provider.to_string())));
+                ctx.insert(
+                    "provider".to_string(),
+                    DriftValue::String(Arc::new(provider.to_string())),
+                );
                 ctx.insert("model".to_string(), DriftValue::String(Arc::new(model.to_string())));
                 ctx.insert("messages".to_string(), messages_drift.clone());
                 ctx.insert(
@@ -318,9 +310,13 @@ impl LlmBinding {
                     }
                 };
 
-                let messages_drift =
-                    Self::run_pre_request_hooks(&middleware_hooks, "mock", "default", &messages_drift)
-                        .await;
+                let messages_drift = Self::run_pre_request_hooks(
+                    &middleware_hooks,
+                    "mock",
+                    "default",
+                    &messages_drift,
+                )
+                .await;
 
                 let messages = match &messages_drift {
                     DriftValue::Array(arr) => build_messages(arr),
@@ -340,14 +336,8 @@ impl LlmBinding {
                         .await;
 
                         let mut obj = HashMap::new();
-                        obj.insert(
-                            "text".to_string(),
-                            DriftValue::String(Arc::new(final_text)),
-                        );
-                        obj.insert(
-                            "finished".to_string(),
-                            DriftValue::Bool(response.is_finished),
-                        );
+                        obj.insert("text".to_string(), DriftValue::String(Arc::new(final_text)));
+                        obj.insert("finished".to_string(), DriftValue::Bool(response.is_finished));
                         obj.insert(
                             "tool_calls".to_string(),
                             tool_calls_to_drift(&response.tool_calls),
@@ -405,9 +395,13 @@ impl LlmBinding {
                     }
                 };
 
-                let messages_drift =
-                    Self::run_pre_request_hooks(&middleware_hooks, "mock", "default", &messages_drift)
-                        .await;
+                let messages_drift = Self::run_pre_request_hooks(
+                    &middleware_hooks,
+                    "mock",
+                    "default",
+                    &messages_drift,
+                )
+                .await;
 
                 let messages = match &messages_drift {
                     DriftValue::Array(arr) => build_messages(arr),
@@ -441,14 +435,9 @@ impl LlmBinding {
                             .collect();
 
                         let mut final_obj = HashMap::new();
-                        final_obj.insert(
-                            "text".to_string(),
-                            DriftValue::String(Arc::new(final_text)),
-                        );
-                        final_obj.insert(
-                            "chunks".to_string(),
-                            DriftValue::Array(chunks),
-                        );
+                        final_obj
+                            .insert("text".to_string(), DriftValue::String(Arc::new(final_text)));
+                        final_obj.insert("chunks".to_string(), DriftValue::Array(chunks));
                         DriftValue::Object(final_obj)
                     }
                     Err(e) => make_error(&e.to_string()),
@@ -467,8 +456,7 @@ impl LlmBinding {
             let user_memory = user_memory.clone();
             let project_memory = project_memory.clone();
             Box::pin(async move {
-                let memory_msgs =
-                    Self::build_memory_messages(&user_memory, &project_memory).await;
+                let memory_msgs = Self::build_memory_messages(&user_memory, &project_memory).await;
                 let memory_aisdk: Messages = build_messages(&memory_msgs);
 
                 let (mut messages, schema) = match (args.first(), args.get(1)) {
@@ -503,9 +491,7 @@ impl LlmBinding {
                         (vec![system_msg, user_msg], None)
                     }
                     _ => {
-                        return make_error(
-                            "structured requires prompt string and optional schema",
-                        );
+                        return make_error("structured requires prompt string and optional schema");
                     }
                 };
 
@@ -520,15 +506,9 @@ impl LlmBinding {
 
                         let mut obj = HashMap::new();
                         obj.insert("data".to_string(), crate::mcp::json_to_drift_value(&parsed));
-                        obj.insert(
-                            "raw".to_string(),
-                            DriftValue::String(Arc::new(response.text)),
-                        );
+                        obj.insert("raw".to_string(), DriftValue::String(Arc::new(response.text)));
                         if let Some(s) = schema {
-                            obj.insert(
-                                "schema".to_string(),
-                                DriftValue::String(Arc::new(s)),
-                            );
+                            obj.insert("schema".to_string(), DriftValue::String(Arc::new(s)));
                         }
                         DriftValue::Object(obj)
                     }
@@ -583,18 +563,12 @@ impl LlmBinding {
                     .collect();
 
                 let mut obj = HashMap::new();
-                obj.insert(
-                    "embeddings".to_string(),
-                    DriftValue::Array(embeddings),
-                );
+                obj.insert("embeddings".to_string(), DriftValue::Array(embeddings));
                 obj.insert(
                     "model".to_string(),
                     DriftValue::String(Arc::new("text-embedding-ada-002".to_string())),
                 );
-                obj.insert(
-                    "dimensions".to_string(),
-                    DriftValue::Number(16.0),
-                );
+                obj.insert("dimensions".to_string(), DriftValue::Number(16.0));
                 DriftValue::Object(obj)
             })
         })
@@ -648,7 +622,7 @@ impl LlmBinding {
                                     _ => String::new(),
                                 };
                                 DriftValue::Number(
-                                    (text.split_whitespace().count().max(1) * 2) as f64
+                                    (text.split_whitespace().count().max(1) * 2) as f64,
                                 )
                             })
                             .collect(),
@@ -686,18 +660,12 @@ impl LlmBinding {
                         .filter_map(|name| {
                             let tool = guard.get(&name)?;
                             let schema = tool.parameters_schema();
-                            let schema_json =
-                                serde_json::to_value(&schema).ok()?;
+                            let schema_json = serde_json::to_value(&schema).ok()?;
                             let mut obj = HashMap::new();
-                            obj.insert(
-                                "name".to_string(),
-                                DriftValue::String(Arc::new(name)),
-                            );
+                            obj.insert("name".to_string(), DriftValue::String(Arc::new(name)));
                             obj.insert(
                                 "description".to_string(),
-                                DriftValue::String(Arc::new(
-                                    tool.description().to_string(),
-                                )),
+                                DriftValue::String(Arc::new(tool.description().to_string())),
                             );
                             obj.insert(
                                 "inputSchema".to_string(),
@@ -727,26 +695,12 @@ impl BindingProvider for LlmBinding {
 
     fn inject(&self, env: &Arc<Environment>) {
         let mut llm_obj = HashMap::new();
-        llm_obj.insert(
-            "chat".to_string(),
-            DriftValue::NativeFunction(self.chat_fn()),
-        );
-        llm_obj.insert(
-            "stream".to_string(),
-            DriftValue::NativeFunction(self.stream_fn()),
-        );
-        llm_obj.insert(
-            "structured".to_string(),
-            DriftValue::NativeFunction(self.structured_fn()),
-        );
-        llm_obj.insert(
-            "embed".to_string(),
-            DriftValue::NativeFunction(self.embed_fn()),
-        );
-        llm_obj.insert(
-            "countTokens".to_string(),
-            DriftValue::NativeFunction(self.count_tokens_fn()),
-        );
+        llm_obj.insert("chat".to_string(), DriftValue::NativeFunction(self.chat_fn()));
+        llm_obj.insert("stream".to_string(), DriftValue::NativeFunction(self.stream_fn()));
+        llm_obj.insert("structured".to_string(), DriftValue::NativeFunction(self.structured_fn()));
+        llm_obj.insert("embed".to_string(), DriftValue::NativeFunction(self.embed_fn()));
+        llm_obj
+            .insert("countTokens".to_string(), DriftValue::NativeFunction(self.count_tokens_fn()));
         llm_obj.insert(
             "conversation".to_string(),
             DriftValue::NativeFunction(crate::conversation::conversation_fn(
@@ -754,10 +708,7 @@ impl BindingProvider for LlmBinding {
                 self.tool_registry.clone(),
             )),
         );
-        llm_obj.insert(
-            "tools".to_string(),
-            DriftValue::NativeFunction(self.tools_fn()),
-        );
+        llm_obj.insert("tools".to_string(), DriftValue::NativeFunction(self.tools_fn()));
         env.define_const("llm".to_string(), DriftValue::Object(llm_obj));
     }
 }
@@ -777,12 +728,10 @@ pub fn build_messages(arr: &[DriftValue]) -> Messages {
 
             if let (Some(role), Some(content)) = (role, content) {
                 match role.as_str() {
-                    "system" => messages.push(Message::System(aisdk::core::SystemMessage {
-                        content,
-                    })),
-                    "user" => messages.push(Message::User(aisdk::core::UserMessage {
-                        content,
-                    })),
+                    "system" => {
+                        messages.push(Message::System(aisdk::core::SystemMessage { content }))
+                    }
+                    "user" => messages.push(Message::User(aisdk::core::UserMessage { content })),
                     "assistant" => {
                         if let Some(DriftValue::String(reasoning)) = obj.get("reasoning_content") {
                             // Emit ONE message with reasoning + text + all tool_calls.
@@ -796,19 +745,31 @@ pub fn build_messages(arr: &[DriftValue]) -> Messages {
                                     tcs.iter()
                                         .filter_map(|tc| {
                                             if let DriftValue::Object(tc_obj) = tc {
-                                                let tc_name = tc_obj.get("name").and_then(|v| match v {
-                                                    DriftValue::String(s) => Some(s.as_ref().clone()),
-                                                    _ => None,
-                                                })?;
-                                                let tc_id = tc_obj.get("id").and_then(|v| match v {
-                                                    DriftValue::String(s) => Some(s.as_ref().clone()),
-                                                    _ => None,
-                                                });
-                                                let args_str = tc_obj.get("arguments").map(|v| {
-                                                    serde_json::to_string(&crate::mcp::drift_value_to_json(v))
+                                                let tc_name =
+                                                    tc_obj.get("name").and_then(|v| match v {
+                                                        DriftValue::String(s) => {
+                                                            Some(s.as_ref().clone())
+                                                        }
+                                                        _ => None,
+                                                    })?;
+                                                let tc_id =
+                                                    tc_obj.get("id").and_then(|v| match v {
+                                                        DriftValue::String(s) => {
+                                                            Some(s.as_ref().clone())
+                                                        }
+                                                        _ => None,
+                                                    });
+                                                let args_str = tc_obj
+                                                    .get("arguments")
+                                                    .map(|v| {
+                                                        serde_json::to_string(
+                                                            &crate::mcp::drift_value_to_json(v),
+                                                        )
                                                         .unwrap_or_default()
-                                                }).unwrap_or_default();
-                                                let mut tool_info = aisdk::core::tools::ToolCallInfo::new(tc_name);
+                                                    })
+                                                    .unwrap_or_default();
+                                                let mut tool_info =
+                                                    aisdk::core::tools::ToolCallInfo::new(tc_name);
                                                 tool_info.id(tc_id.unwrap_or_default());
                                                 if let Ok(args) = serde_json::from_str(&args_str) {
                                                     tool_info.input(args);
@@ -821,24 +782,20 @@ pub fn build_messages(arr: &[DriftValue]) -> Messages {
                                         .collect()
                                 })
                                 .unwrap_or_default();
-                            messages.push(Message::Assistant(
-                                aisdk::core::AssistantMessage {
-                                    content: LanguageModelResponseContentType::ReasonedResponse {
-                                        reasoning: reasoning.as_ref().clone(),
-                                        text: content,
-                                        tool_calls: tool_infos,
-                                        extensions: aisdk::extensions::Extensions::default(),
-                                    },
-                                    usage: None,
+                            messages.push(Message::Assistant(aisdk::core::AssistantMessage {
+                                content: LanguageModelResponseContentType::ReasonedResponse {
+                                    reasoning: reasoning.as_ref().clone(),
+                                    text: content,
+                                    tool_calls: tool_infos,
+                                    extensions: aisdk::extensions::Extensions::default(),
                                 },
-                            ));
+                                usage: None,
+                            }));
                         } else {
-                            messages.push(Message::Assistant(
-                                aisdk::core::AssistantMessage {
-                                    content: LanguageModelResponseContentType::Text(content),
-                                    usage: None,
-                                },
-                            ));
+                            messages.push(Message::Assistant(aisdk::core::AssistantMessage {
+                                content: LanguageModelResponseContentType::Text(content),
+                                usage: None,
+                            }));
                             if let Some(DriftValue::Array(tool_calls)) = obj.get("tool_calls") {
                                 for tc in tool_calls {
                                     if let DriftValue::Object(tc_obj) = tc {
@@ -850,19 +807,28 @@ pub fn build_messages(arr: &[DriftValue]) -> Messages {
                                             DriftValue::String(s) => Some(s.as_ref().clone()),
                                             _ => None,
                                         });
-                                        let args_str = tc_obj.get("arguments").map(|v| {
-                                            serde_json::to_string(&crate::mcp::drift_value_to_json(v))
+                                        let args_str = tc_obj
+                                            .get("arguments")
+                                            .map(|v| {
+                                                serde_json::to_string(
+                                                    &crate::mcp::drift_value_to_json(v),
+                                                )
                                                 .unwrap_or_default()
-                                        }).unwrap_or_default();
+                                            })
+                                            .unwrap_or_default();
                                         if let Some(tc_name) = tc_name {
-                                            let mut tool_info = aisdk::core::tools::ToolCallInfo::new(tc_name);
+                                            let mut tool_info =
+                                                aisdk::core::tools::ToolCallInfo::new(tc_name);
                                             tool_info.id(tc_id.unwrap_or_default());
                                             if let Ok(args) = serde_json::from_str(&args_str) {
                                                 tool_info.input(args);
                                             }
                                             messages.push(Message::Assistant(
                                                 aisdk::core::AssistantMessage {
-                                                    content: LanguageModelResponseContentType::ToolCall(tool_info),
+                                                    content:
+                                                        LanguageModelResponseContentType::ToolCall(
+                                                            tool_info,
+                                                        ),
                                                     usage: None,
                                                 },
                                             ));
@@ -871,21 +837,24 @@ pub fn build_messages(arr: &[DriftValue]) -> Messages {
                                 }
                             }
                         }
-                    },
+                    }
                     "tool" => {
-                        let tool_call_id = obj.get("tool_call_id").and_then(|v| match v {
-                            DriftValue::String(s) => Some(s.as_ref().clone()),
-                            _ => None,
-                        }).unwrap_or_default();
-                        let tool_name = obj.get("name").and_then(|v| match v {
-                            DriftValue::String(s) => Some(s.as_ref().clone()),
-                            _ => None,
-                        }).unwrap_or_else(|| "unknown".to_string());
+                        let tool_call_id = obj
+                            .get("tool_call_id")
+                            .and_then(|v| match v {
+                                DriftValue::String(s) => Some(s.as_ref().clone()),
+                                _ => None,
+                            })
+                            .unwrap_or_default();
+                        let tool_name = obj
+                            .get("name")
+                            .and_then(|v| match v {
+                                DriftValue::String(s) => Some(s.as_ref().clone()),
+                                _ => None,
+                            })
+                            .unwrap_or_else(|| "unknown".to_string());
                         messages.push(Message::Tool(ToolResultInfo {
-                            tool: ToolDetails {
-                                name: tool_name,
-                                id: tool_call_id,
-                            },
+                            tool: ToolDetails { name: tool_name, id: tool_call_id },
                             output: Ok(serde_json::json!({"content": content})),
                         }));
                     }
@@ -902,19 +871,10 @@ pub fn tool_calls_to_drift(calls: &[drift_provider::ToolCall]) -> DriftValue {
         .iter()
         .map(|call| {
             let mut obj = HashMap::new();
-            obj.insert(
-                "name".to_string(),
-                DriftValue::String(Arc::new(call.name.clone())),
-            );
-            obj.insert(
-                "arguments".to_string(),
-                crate::mcp::json_to_drift_value(&call.arguments),
-            );
+            obj.insert("name".to_string(), DriftValue::String(Arc::new(call.name.clone())));
+            obj.insert("arguments".to_string(), crate::mcp::json_to_drift_value(&call.arguments));
             if let Some(id) = &call.id {
-                obj.insert(
-                    "id".to_string(),
-                    DriftValue::String(Arc::new(id.clone())),
-                );
+                obj.insert("id".to_string(), DriftValue::String(Arc::new(id.clone())));
             }
             DriftValue::Object(obj)
         })
@@ -925,10 +885,7 @@ pub fn tool_calls_to_drift(calls: &[drift_provider::ToolCall]) -> DriftValue {
 fn make_error(message: &str) -> DriftValue {
     let mut obj = HashMap::new();
     obj.insert("success".to_string(), DriftValue::Bool(false));
-    obj.insert(
-        "error".to_string(),
-        DriftValue::String(Arc::new(message.to_string())),
-    );
+    obj.insert("error".to_string(), DriftValue::String(Arc::new(message.to_string())));
     DriftValue::Object(obj)
 }
 
@@ -1005,10 +962,7 @@ mod tests {
         });
 
         let mut msg_obj = HashMap::new();
-        msg_obj.insert(
-            "role".to_string(),
-            DriftValue::String(Arc::new("user".to_string())),
-        );
+        msg_obj.insert("role".to_string(), DriftValue::String(Arc::new("user".to_string())));
         msg_obj.insert(
             "content".to_string(),
             DriftValue::String(Arc::new("How are you?".to_string())),
@@ -1050,10 +1004,8 @@ mod tests {
         });
 
         if let DriftValue::NativeFunction(f) = chat_fn.unwrap() {
-            let result = f(vec![DriftValue::String(Arc::new(
-                "What's the weather?".to_string(),
-            ))])
-            .await;
+            let result =
+                f(vec![DriftValue::String(Arc::new("What's the weather?".to_string()))]).await;
             match result {
                 DriftValue::Object(obj) => {
                     if let DriftValue::Array(tool_calls) = obj.get("tool_calls").unwrap() {
@@ -1115,10 +1067,8 @@ mod tests {
         });
 
         if let DriftValue::NativeFunction(f) = structured_fn.unwrap() {
-            let result = f(vec![DriftValue::String(Arc::new(
-                "Return user data".to_string(),
-            ))])
-            .await;
+            let result =
+                f(vec![DriftValue::String(Arc::new("Return user data".to_string()))]).await;
             match result {
                 DriftValue::Object(obj) => {
                     assert!(obj.contains_key("data"));
@@ -1141,10 +1091,7 @@ mod tests {
         });
 
         if let DriftValue::NativeFunction(f) = embed_fn.unwrap() {
-            let result = f(vec![DriftValue::String(Arc::new(
-                "Hello world".to_string(),
-            ))])
-            .await;
+            let result = f(vec![DriftValue::String(Arc::new("Hello world".to_string()))]).await;
             match result {
                 DriftValue::Object(obj) => {
                     if let DriftValue::Array(embeddings) = obj.get("embeddings").unwrap() {
@@ -1200,10 +1147,7 @@ mod tests {
         });
 
         if let DriftValue::NativeFunction(f) = count_fn.unwrap() {
-            let result = f(vec![DriftValue::String(Arc::new(
-                "Hello world".to_string(),
-            ))])
-            .await;
+            let result = f(vec![DriftValue::String(Arc::new("Hello world".to_string()))]).await;
             match result {
                 DriftValue::Object(obj) => {
                     if let DriftValue::Number(total) = obj.get("total").unwrap() {
@@ -1224,29 +1168,17 @@ mod tests {
     #[test]
     fn test_build_messages_with_roles() {
         let mut user_obj = HashMap::new();
-        user_obj.insert(
-            "role".to_string(),
-            DriftValue::String(Arc::new("user".to_string())),
-        );
-        user_obj.insert(
-            "content".to_string(),
-            DriftValue::String(Arc::new("Hi".to_string())),
-        );
+        user_obj.insert("role".to_string(), DriftValue::String(Arc::new("user".to_string())));
+        user_obj.insert("content".to_string(), DriftValue::String(Arc::new("Hi".to_string())));
 
         let mut sys_obj = HashMap::new();
-        sys_obj.insert(
-            "role".to_string(),
-            DriftValue::String(Arc::new("system".to_string())),
-        );
+        sys_obj.insert("role".to_string(), DriftValue::String(Arc::new("system".to_string())));
         sys_obj.insert(
             "content".to_string(),
             DriftValue::String(Arc::new("You are helpful".to_string())),
         );
 
-        let result = build_messages(&[
-            DriftValue::Object(sys_obj),
-            DriftValue::Object(user_obj),
-        ]);
+        let result = build_messages(&[DriftValue::Object(sys_obj), DriftValue::Object(user_obj)]);
         assert_eq!(result.len(), 2);
     }
 
@@ -1322,8 +1254,7 @@ mod tests {
 
         let mock = Arc::new(Mutex::new(MockProvider::new(responses)));
         let mock_for_inspect = mock.clone();
-        let provider: Arc<Mutex<Box<dyn TextGenerator>>> =
-            Arc::new(Mutex::new(Box::new(mock)));
+        let provider: Arc<Mutex<Box<dyn TextGenerator>>> = Arc::new(Mutex::new(Box::new(mock)));
         let binding = LlmBinding::with_middleware(provider, middleware_hooks.clone());
 
         let env = Arc::new(Environment::new());
@@ -1336,14 +1267,9 @@ mod tests {
 
         if let DriftValue::NativeFunction(f) = chat_fn.unwrap() {
             let mut user_msg = HashMap::new();
-            user_msg.insert(
-                "role".to_string(),
-                DriftValue::String(Arc::new("user".to_string())),
-            );
-            user_msg.insert(
-                "content".to_string(),
-                DriftValue::String(Arc::new("Hello".to_string())),
-            );
+            user_msg.insert("role".to_string(), DriftValue::String(Arc::new("user".to_string())));
+            user_msg
+                .insert("content".to_string(), DriftValue::String(Arc::new("Hello".to_string())));
 
             let result = f(vec![DriftValue::Array(vec![DriftValue::Object(user_msg)])]).await;
             match result {
@@ -1396,9 +1322,7 @@ mod tests {
                     let mut modified = ctx.clone();
                     modified.insert(
                         "response".to_string(),
-                        DriftValue::String(Arc::new(
-                            "[MODIFIED] Original response".to_string(),
-                        )),
+                        DriftValue::String(Arc::new("[MODIFIED] Original response".to_string())),
                     );
                     return DriftValue::Object(modified);
                 }
@@ -1412,10 +1336,7 @@ mod tests {
         }]));
 
         let mock: Box<dyn TextGenerator> = Box::new(MockProvider::new(responses));
-        let binding = LlmBinding::with_middleware(
-            Arc::new(Mutex::new(mock)),
-            middleware_hooks,
-        );
+        let binding = LlmBinding::with_middleware(Arc::new(Mutex::new(mock)), middleware_hooks);
 
         let env = Arc::new(Environment::new());
         binding.inject(&env);
@@ -1528,21 +1449,12 @@ mod tests {
         });
 
         let middleware_hooks = Arc::new(Mutex::new(vec![
-            MiddlewareHook {
-                pre_request: Some(pre1),
-                post_response: Some(post1),
-            },
-            MiddlewareHook {
-                pre_request: Some(pre2),
-                post_response: Some(post2),
-            },
+            MiddlewareHook { pre_request: Some(pre1), post_response: Some(post1) },
+            MiddlewareHook { pre_request: Some(pre2), post_response: Some(post2) },
         ]));
 
         let mock: Box<dyn TextGenerator> = Box::new(MockProvider::new(responses));
-        let binding = LlmBinding::with_middleware(
-            Arc::new(Mutex::new(mock)),
-            middleware_hooks,
-        );
+        let binding = LlmBinding::with_middleware(Arc::new(Mutex::new(mock)), middleware_hooks);
 
         let env = Arc::new(Environment::new());
         binding.inject(&env);
@@ -1597,21 +1509,12 @@ mod tests {
         });
 
         let middleware_hooks = Arc::new(Mutex::new(vec![
-            MiddlewareHook {
-                pre_request: Some(bad_pre),
-                post_response: None,
-            },
-            MiddlewareHook {
-                pre_request: None,
-                post_response: Some(good_post),
-            },
+            MiddlewareHook { pre_request: Some(bad_pre), post_response: None },
+            MiddlewareHook { pre_request: None, post_response: Some(good_post) },
         ]));
 
         let mock: Box<dyn TextGenerator> = Box::new(MockProvider::new(responses));
-        let binding = LlmBinding::with_middleware(
-            Arc::new(Mutex::new(mock)),
-            middleware_hooks,
-        );
+        let binding = LlmBinding::with_middleware(Arc::new(Mutex::new(mock)), middleware_hooks);
 
         let env = Arc::new(Environment::new());
         binding.inject(&env);
@@ -1666,10 +1569,7 @@ mod tests {
         }]));
 
         let mock: Box<dyn TextGenerator> = Box::new(MockProvider::new(responses));
-        let binding = LlmBinding::with_middleware(
-            Arc::new(Mutex::new(mock)),
-            middleware_hooks,
-        );
+        let binding = LlmBinding::with_middleware(Arc::new(Mutex::new(mock)), middleware_hooks);
 
         let env = Arc::new(Environment::new());
         binding.inject(&env);
@@ -1704,16 +1604,12 @@ mod tests {
             ..Default::default()
         }];
 
-        let middleware_hooks = Arc::new(Mutex::new(vec![MiddlewareHook {
-            pre_request: None,
-            post_response: None,
-        }]));
+        let middleware_hooks =
+            Arc::new(Mutex::new(vec![MiddlewareHook { pre_request: None, post_response: None }]));
 
         let mock: Box<dyn TextGenerator> = Box::new(MockProvider::new(responses));
-        let binding = LlmBinding::with_middleware(
-            Arc::new(Mutex::new(mock)),
-            middleware_hooks.clone(),
-        );
+        let binding =
+            LlmBinding::with_middleware(Arc::new(Mutex::new(mock)), middleware_hooks.clone());
 
         assert!(binding.middleware_hooks().is_some());
         assert_eq!(binding.name(), "llm");
@@ -1741,8 +1637,8 @@ mod tests {
         let mut registry = ToolRegistry::new();
         registry.register("file_read", drift_tools::FileReadTool);
         let registry = Arc::new(Mutex::new(registry));
-        let provider = Arc::new(Mutex::new(Box::new(MockProvider::new(vec![]))
-            as Box<dyn TextGenerator>));
+        let provider =
+            Arc::new(Mutex::new(Box::new(MockProvider::new(vec![])) as Box<dyn TextGenerator>));
         let binding = LlmBinding::with_tool_registry(provider, registry);
         let env = Arc::new(Environment::new());
         binding.inject(&env);
@@ -1770,8 +1666,8 @@ mod tests {
         let mut registry = ToolRegistry::new();
         registry.register("file_read", drift_tools::FileReadTool);
         let registry = Arc::new(Mutex::new(registry));
-        let provider = Arc::new(Mutex::new(Box::new(MockProvider::new(vec![]))
-            as Box<dyn TextGenerator>));
+        let provider =
+            Arc::new(Mutex::new(Box::new(MockProvider::new(vec![])) as Box<dyn TextGenerator>));
         let binding = LlmBinding::with_tool_registry(provider, registry);
         let env = Arc::new(Environment::new());
         binding.inject(&env);
@@ -1826,14 +1722,10 @@ mod tests {
         }];
         let mock = Arc::new(Mutex::new(MockProvider::new(responses)));
         let mock_for_inspect = mock.clone();
-        let provider: Arc<Mutex<Box<dyn TextGenerator>>> =
-            Arc::new(Mutex::new(Box::new(mock)));
+        let provider: Arc<Mutex<Box<dyn TextGenerator>>> = Arc::new(Mutex::new(Box::new(mock)));
 
         let binding = LlmBinding::with_shared(Arc::clone(&provider))
-            .with_memory(
-                Arc::new(Mutex::new(user_mgr)),
-                Arc::new(Mutex::new(project_mgr)),
-            );
+            .with_memory(Arc::new(Mutex::new(user_mgr)), Arc::new(Mutex::new(project_mgr)));
         let env = Arc::new(Environment::new());
         binding.inject(&env);
 
@@ -1849,7 +1741,11 @@ mod tests {
             let captured = mock_for_inspect.lock().await.last_messages().cloned();
             assert!(captured.is_some());
             let messages = captured.unwrap();
-            assert!(messages.len() >= 2, "Expected at least 2 messages (memory system + user), got {}", messages.len());
+            assert!(
+                messages.len() >= 2,
+                "Expected at least 2 messages (memory system + user), got {}",
+                messages.len()
+            );
             match &messages[0] {
                 Message::System(sys) => {
                     assert!(sys.content.contains("User prefers concise answers"));
@@ -1883,14 +1779,10 @@ mod tests {
         }];
         let mock = Arc::new(Mutex::new(MockProvider::new(responses)));
         let mock_for_inspect = mock.clone();
-        let provider: Arc<Mutex<Box<dyn TextGenerator>>> =
-            Arc::new(Mutex::new(Box::new(mock)));
+        let provider: Arc<Mutex<Box<dyn TextGenerator>>> = Arc::new(Mutex::new(Box::new(mock)));
 
         let binding = LlmBinding::with_shared(Arc::clone(&provider))
-            .with_memory(
-                Arc::new(Mutex::new(user_mgr)),
-                Arc::new(Mutex::new(project_mgr)),
-            );
+            .with_memory(Arc::new(Mutex::new(user_mgr)), Arc::new(Mutex::new(project_mgr)));
         let env = Arc::new(Environment::new());
         binding.inject(&env);
 
@@ -1933,14 +1825,10 @@ mod tests {
         }];
         let mock = Arc::new(Mutex::new(MockProvider::new(responses)));
         let mock_for_inspect = mock.clone();
-        let provider: Arc<Mutex<Box<dyn TextGenerator>>> =
-            Arc::new(Mutex::new(Box::new(mock)));
+        let provider: Arc<Mutex<Box<dyn TextGenerator>>> = Arc::new(Mutex::new(Box::new(mock)));
 
         let binding = LlmBinding::with_shared(Arc::clone(&provider))
-            .with_memory(
-                Arc::new(Mutex::new(user_mgr)),
-                Arc::new(Mutex::new(project_mgr)),
-            );
+            .with_memory(Arc::new(Mutex::new(user_mgr)), Arc::new(Mutex::new(project_mgr)));
         let env = Arc::new(Environment::new());
         binding.inject(&env);
 

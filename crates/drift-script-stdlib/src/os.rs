@@ -96,11 +96,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_os_sleep_wrong_type() {
-        let result = call_native(
-            &native_os_sleep(),
-            vec![DriftValue::String(Arc::new("100".to_string()))],
-        )
-        .await;
+        let result =
+            call_native(&native_os_sleep(), vec![DriftValue::String(Arc::new("100".to_string()))])
+                .await;
         if let DriftValue::Object(map) = result {
             assert!(map.get("error").is_some());
         } else {

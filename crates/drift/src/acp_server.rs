@@ -4,9 +4,14 @@
 //! handling stdio transport, prompt requests, and MCP tool registration.
 
 use agent_client_protocol::schema::{
-    AgentCapabilities, ContentBlock, ContentChunk, InitializeRequest, InitializeResponse,
-    NewSessionRequest, NewSessionResponse, PromptRequest, PromptResponse, SessionId,
-    SessionNotification, SessionUpdate, StopReason, TextContent,
+    AgentCapabilities, AuthenticateRequest, AuthenticateResponse, CloseSessionRequest,
+    CloseSessionResponse, ContentBlock, ContentChunk, InitializeRequest, InitializeResponse,
+    ListSessionsRequest, ListSessionsResponse, LoadSessionRequest, LoadSessionResponse,
+    NewSessionRequest, NewSessionResponse, PromptRequest, PromptResponse, ResumeSessionRequest,
+    ResumeSessionResponse, SessionCapabilities, SessionCloseCapabilities, SessionId, SessionInfo,
+    SessionListCapabilities, SessionNotification, SessionResumeCapabilities, SessionUpdate,
+    SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, SetSessionModeRequest,
+    SetSessionModeResponse, StopReason, TextContent,
 };
 use agent_client_protocol::{
     Agent, Client, ConnectionTo, Dispatch, Error as AcpError, Stdio, on_receive_request,
@@ -15,13 +20,11 @@ use aisdk::core::messages::Message;
 use aisdk::core::tools::ToolResultInfo as AisdkToolResultInfo;
 use drift_core::{
     SessionId as DriftSessionId, SessionManager, StepContext, TrajectoryEvent,
-    workflow::{
-        StepOutput, StepType, WorkflowDefinition, WorkflowEngine, WorkflowGlobals,
-    },
+    workflow::{StepOutput, StepType, WorkflowDefinition, WorkflowEngine, WorkflowGlobals},
 };
 use drift_provider::{
-    create_filtered_tool_list_from_registry, create_tool_list_from_registry,
     DriftProvider, DriftProviderConfig, TextGenerator, ToolCall, ToolResult,
+    create_filtered_tool_list_from_registry, create_tool_list_from_registry,
 };
 use drift_script::{BindingProvider, Environment, Interpreter, ScriptParser};
 use drift_script_ai::{AcpBinding, DriftScriptAi};
@@ -82,6 +85,8 @@ pub struct ServerState {
     pub acp_binding: AcpBinding,
     /// Optional workflow definition to use for all sessions.
     pub workflow_definition: Option<WorkflowDefinition>,
+    /// Session ID to pre-restore before accepting ACP requests.
+    pub preload_session_id: Option<String>,
 }
 
 /// Extracts text content from a list of ContentBlocks.
@@ -115,6 +120,7 @@ impl AcpServer {
         mcp_client_manager: McpClientManager,
         session_manager: SessionManager,
         workflow_definition: Option<WorkflowDefinition>,
+        preload_session_id: Option<String>,
     ) -> AcpServerResult<Self> {
         let provider = DriftProvider::new(provider_config)?;
         let acp_binding = AcpBinding::with_shared(Arc::new(session_manager.clone()));
@@ -126,9 +132,43 @@ impl AcpServer {
             session_manager,
             acp_binding,
             workflow_definition,
+            preload_session_id,
         };
 
         Ok(Self { state })
+    }
+
+    /// Pre-restore a session from disk if `preload_session_id` is set.
+    pub async fn pre_restore_session(state: &ServerState) {
+        if let Some(ref sid) = state.preload_session_id {
+            info!("Pre-restoring session: {}", sid);
+            let session_id = DriftSessionId(sid.clone());
+            if !state.session_manager.session_exists(&session_id).await {
+                let restored = state.session_manager.restore_session(&session_id).await;
+                if restored.is_none() {
+                    // Session doesn't exist on disk — create a fresh one with this ID
+                    if let Some(ref workflow) = state.workflow_definition {
+                        state
+                            .session_manager
+                            .create_session_with_id_and_workflow(sid, "ACP Session".to_string(), workflow.clone())
+                            .await;
+                    } else {
+                        state
+                            .session_manager
+                            .create_session_with_id(sid, "ACP Session".to_string())
+                            .await;
+                        state
+                            .session_manager
+                            .add_message(
+                                &session_id,
+                                Message::System("You are a helpful AI assistant. Respond concisely and accurately.".into()),
+                            )
+                            .await
+                            .ok();
+                    }
+                }
+            }
+        }
     }
 
     /// Runs the ACP server with stdio transport.
@@ -136,8 +176,18 @@ impl AcpServer {
         info!("Starting Drift ACP server...");
 
         let state = self.state.clone();
+
+        Self::pre_restore_session(&state).await;
+
         let state_init = state.clone();
         let state_session = state.clone();
+        let state_load = state.clone();
+        let state_resume = state.clone();
+        let state_close = state.clone();
+        let state_list = state.clone();
+        let state_mode = state.clone();
+        let state_config = state.clone();
+        let state_auth = state.clone();
         let state_prompt = state.clone();
 
         Agent
@@ -164,6 +214,76 @@ impl AcpServer {
                 on_receive_request!(),
             )
             .on_receive_request(
+                move |load_session: LoadSessionRequest, responder, _connection| {
+                    let state = state_load.clone();
+                    async move {
+                        Self::handle_load_session(state, load_session, responder).await;
+                        Ok(())
+                    }
+                },
+                on_receive_request!(),
+            )
+            .on_receive_request(
+                move |resume_session: ResumeSessionRequest, responder, _connection| {
+                    let state = state_resume.clone();
+                    async move {
+                        Self::handle_resume_session(state, resume_session, responder).await;
+                        Ok(())
+                    }
+                },
+                on_receive_request!(),
+            )
+            .on_receive_request(
+                move |close_session: CloseSessionRequest, responder, _connection| {
+                    let state = state_close.clone();
+                    async move {
+                        Self::handle_close_session(state, close_session, responder).await;
+                        Ok(())
+                    }
+                },
+                on_receive_request!(),
+            )
+            .on_receive_request(
+                move |list_sessions: ListSessionsRequest, responder, _connection| {
+                    let state = state_list.clone();
+                    async move {
+                        Self::handle_list_sessions(state, list_sessions, responder).await;
+                        Ok(())
+                    }
+                },
+                on_receive_request!(),
+            )
+            .on_receive_request(
+                move |set_mode: SetSessionModeRequest, responder, _connection| {
+                    let state = state_mode.clone();
+                    async move {
+                        Self::handle_set_session_mode(state, set_mode, responder).await;
+                        Ok(())
+                    }
+                },
+                on_receive_request!(),
+            )
+            .on_receive_request(
+                move |set_config: SetSessionConfigOptionRequest, responder, _connection| {
+                    let state = state_config.clone();
+                    async move {
+                        Self::handle_set_config_option(state, set_config, responder).await;
+                        Ok(())
+                    }
+                },
+                on_receive_request!(),
+            )
+            .on_receive_request(
+                move |authenticate: AuthenticateRequest, responder, _connection| {
+                    let state = state_auth.clone();
+                    async move {
+                        Self::handle_authenticate(state, authenticate, responder).await;
+                        Ok(())
+                    }
+                },
+                on_receive_request!(),
+            )
+            .on_receive_request(
                 move |prompt: PromptRequest, responder, connection| {
                     let state = state_prompt.clone();
                     async move {
@@ -174,12 +294,14 @@ impl AcpServer {
                 on_receive_request!(),
             )
             .on_receive_dispatch(
-                move |message: Dispatch, cx: ConnectionTo<Client>| {
+                move |message: Dispatch, _cx: ConnectionTo<Client>| {
                     async move {
-                        message.respond_with_error(
-                            agent_client_protocol::util::internal_error("unhandled message"),
-                            cx,
-                        )
+                        // Silently drop unhandled dispatch messages.
+                        // Notifications are fire-and-forget — erroring on them
+                        // breaks session resume where clients may replay cached
+                        // dispatches the server no longer cares about.
+                        let _ = message;
+                        Ok(())
                     }
                 },
                 agent_client_protocol::on_receive_dispatch!(),
@@ -199,9 +321,16 @@ impl AcpServer {
         responder: agent_client_protocol::Responder<InitializeResponse>,
     ) {
         info!("Received initialize request");
+        let session_capabilities = SessionCapabilities::new()
+            .list(SessionListCapabilities::new())
+            .resume(SessionResumeCapabilities::new())
+            .close(SessionCloseCapabilities::new());
         let _ = responder.respond(
-            InitializeResponse::new(req.protocol_version)
-                .agent_capabilities(AgentCapabilities::new()),
+            InitializeResponse::new(req.protocol_version).agent_capabilities(
+                AgentCapabilities::new()
+                    .load_session(true)
+                    .session_capabilities(session_capabilities),
+            ),
         );
     }
 
@@ -217,15 +346,155 @@ impl AcpServer {
                 .create_session_with_workflow("ACP Session".to_string(), workflow)
                 .await
         } else {
-            state
-                .session_manager
-                .create_session("ACP Session".to_string())
-                .await
+            state.session_manager.create_session("ACP Session".to_string()).await
         };
         info!("Creating new session: {}", session.id.0);
 
         let acp_session_id: SessionId = session.id.0.clone().into();
         let _ = responder.respond(NewSessionResponse::new(acp_session_id));
+    }
+
+    /// Ensures a session exists in memory: restores it from disk if persisted,
+    /// otherwise creates a fresh session so the client can continue.
+    async fn ensure_session(state: &ServerState, raw_id: &str) {
+        let session_id = DriftSessionId(raw_id.to_string());
+
+        if state.session_manager.session_exists(&session_id).await {
+            return;
+        }
+
+        // Try restoring from disk; if not found, create a fresh session.
+        if state.session_manager.restore_session(&session_id).await.is_some() {
+            return;
+        }
+
+        if let Some(workflow) = state.workflow_definition.clone() {
+            state
+                .session_manager
+                .create_session_with_id_and_workflow(raw_id, "ACP Session".to_string(), workflow)
+                .await;
+        } else {
+            state.session_manager.create_session_with_id(raw_id, "ACP Session".to_string()).await;
+            state
+                .session_manager
+                .add_message(
+                    &session_id,
+                    Message::System(
+                        "You are a helpful AI assistant. Respond concisely and accurately.".into(),
+                    ),
+                )
+                .await
+                .ok();
+        }
+    }
+
+    /// Handles session load request — restores an existing session from disk.
+    async fn handle_load_session(
+        state: ServerState,
+        req: LoadSessionRequest,
+        responder: agent_client_protocol::Responder<LoadSessionResponse>,
+    ) {
+        let raw_id: String = req.session_id.0.to_string();
+        Self::ensure_session(&state, &raw_id).await;
+        let _ = responder.respond(LoadSessionResponse::new());
+    }
+
+    /// Handles session resume request — restores a session so execution can continue.
+    async fn handle_resume_session(
+        state: ServerState,
+        req: ResumeSessionRequest,
+        responder: agent_client_protocol::Responder<ResumeSessionResponse>,
+    ) {
+        let raw_id: String = req.session_id.0.to_string();
+        info!("Resuming session: {}", raw_id);
+        Self::ensure_session(&state, &raw_id).await;
+        let _ = responder.respond(ResumeSessionResponse::new());
+    }
+
+    /// Handles session close request — persists final state and removes from memory.
+    async fn handle_close_session(
+        state: ServerState,
+        req: CloseSessionRequest,
+        responder: agent_client_protocol::Responder<CloseSessionResponse>,
+    ) {
+        let session_id = DriftSessionId(req.session_id.0.to_string());
+        if let Err(e) = state.session_manager.close_session(&session_id).await {
+            tracing::warn!("Failed to close session {}: {}", session_id.0, e);
+        }
+        let _ = responder.respond(CloseSessionResponse::new());
+    }
+
+    /// Handles session list request — returns sessions persisted on disk.
+    async fn handle_list_sessions(
+        state: ServerState,
+        _req: ListSessionsRequest,
+        responder: agent_client_protocol::Responder<ListSessionsResponse>,
+    ) {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        let sessions = match state.session_manager.list_persisted_sessions().await {
+            Ok(metadatas) => metadatas
+                .into_iter()
+                .map(|m| {
+                    let session_id: SessionId = m.id.into();
+                    SessionInfo::new(session_id, cwd.clone()).title(m.name).updated_at(m.created_at)
+                })
+                .collect(),
+            Err(e) => {
+                tracing::warn!("Failed to list persisted sessions: {}", e);
+                Vec::new()
+            }
+        };
+        let _ = responder.respond(ListSessionsResponse::new(sessions));
+    }
+
+    /// Handles session/set_mode — updates the mode in persistent metadata.
+    async fn handle_set_session_mode(
+        state: ServerState,
+        req: SetSessionModeRequest,
+        responder: agent_client_protocol::Responder<SetSessionModeResponse>,
+    ) {
+        let raw_id: String = req.session_id.0.to_string();
+        Self::ensure_session(&state, &raw_id).await;
+        let session_id = DriftSessionId(raw_id);
+        let mode = req.mode_id.0.to_string();
+        info!("Setting mode for session {}: {}", session_id.0, mode);
+
+        if let Err(e) = state.session_manager.set_session_mode(&session_id, mode).await {
+            tracing::warn!("Failed to set mode for session {}: {}", session_id.0, e);
+        }
+        let _ = responder.respond(SetSessionModeResponse::new());
+    }
+
+    /// Handles session/set_config_option — updates a config value in persistent metadata.
+    async fn handle_set_config_option(
+        state: ServerState,
+        req: SetSessionConfigOptionRequest,
+        responder: agent_client_protocol::Responder<SetSessionConfigOptionResponse>,
+    ) {
+        let raw_id: String = req.session_id.0.to_string();
+        Self::ensure_session(&state, &raw_id).await;
+        let session_id = DriftSessionId(raw_id);
+        let config_id = req.config_id.0.to_string();
+        let value = req.value.0.to_string();
+        info!("Setting config option for session {}: {} = {}", session_id.0, config_id, value);
+
+        if let Err(e) =
+            state.session_manager.set_session_config_option(&session_id, &config_id, &value).await
+        {
+            tracing::warn!("Failed to set config option for session {}: {}", session_id.0, e);
+        }
+        // Return empty config list: we store arbitrary key-value pairs in metadata
+        // but have no predefined config schema to populate SessionConfigOption structs.
+        let _ = responder.respond(SetSessionConfigOptionResponse::new(vec![]));
+    }
+
+    /// Handles authenticate request — accepts any method (Drift runs locally, no auth needed).
+    async fn handle_authenticate(
+        _state: ServerState,
+        _req: AuthenticateRequest,
+        responder: agent_client_protocol::Responder<AuthenticateResponse>,
+    ) {
+        let _ = responder.respond(AuthenticateResponse::new());
     }
 
     /// Handles a prompt request with tool calling support.
@@ -240,26 +509,38 @@ impl AcpServer {
 
         let session_id = DriftSessionId(raw_id.clone());
 
-        // Create session if it doesn't exist (or reuse existing)
+        // Restore existing session from disk, or create new one
         if !state.session_manager.session_exists(&session_id).await {
-            if let Some(workflow) = state.workflow_definition.clone() {
-                state
-                    .session_manager
-                    .create_session_with_id_and_workflow(&raw_id, "ACP Session".to_string(), workflow)
-                    .await;
-            } else {
-                state
-                    .session_manager
-                    .create_session_with_id(&raw_id, "ACP Session".to_string())
-                    .await;
-                state
-                    .session_manager
-                    .add_message(
-                        &session_id,
-                        Message::System("You are a helpful AI assistant. Respond concisely and accurately.".into()),
-                    )
-                    .await
-                    .ok();
+            // Try restoring from persisted messages first
+            let restored = state.session_manager.restore_session(&session_id).await;
+            if restored.is_none() {
+                // No persisted session — create fresh
+                if let Some(workflow) = state.workflow_definition.clone() {
+                    state
+                        .session_manager
+                        .create_session_with_id_and_workflow(
+                            &raw_id,
+                            "ACP Session".to_string(),
+                            workflow,
+                        )
+                        .await;
+                } else {
+                    state
+                        .session_manager
+                        .create_session_with_id(&raw_id, "ACP Session".to_string())
+                        .await;
+                    state
+                        .session_manager
+                        .add_message(
+                            &session_id,
+                            Message::System(
+                                "You are a helpful AI assistant. Respond concisely and accurately."
+                                    .into(),
+                            ),
+                        )
+                        .await
+                        .ok();
+                }
             }
         }
 
@@ -325,6 +606,11 @@ impl AcpServer {
         // Wait for any pending outbox messages to flush
         let _ = notify_handle.await;
 
+        // Save messages to disk after each turn for session resume
+        if let Err(e) = state.session_manager.save_messages(&session_id).await {
+            tracing::warn!("Failed to save messages for session {}: {}", session_id.0, e);
+        }
+
         match result {
             Ok(final_response) => {
                 let chunk = ContentChunk::new(create_text_content_block(final_response));
@@ -360,18 +646,13 @@ impl AcpServer {
         while iteration < MAX_TOOL_ITERATIONS {
             iteration += 1;
 
-            let messages = state
-                .session_manager
-                .get_messages(session_id)
-                .await?;
+            let messages = state.session_manager.get_messages(session_id).await?;
 
             let tool_list = create_tool_list_from_registry(&state.tool_registry);
 
             let response = {
                 let mut provider = state.provider.lock().await;
-                provider
-                    .generate_text_with_tools(messages, Some(tool_list))
-                    .await?
+                provider.generate_text_with_tools(messages, Some(tool_list)).await?
             };
 
             if response.tool_calls.is_empty() {
@@ -387,11 +668,16 @@ impl AcpServer {
                         TrajectoryEvent::Assistant {
                             timestamp: chrono::Utc::now().to_rfc3339(),
                             content: response.text.clone(),
+                            reasoning_content: response.reasoning_content.clone(),
                         },
                     )
                     .await
                 {
-                    tracing::warn!("Failed to record assistant event for session {}: {}", session_id.0, e);
+                    tracing::warn!(
+                        "Failed to record assistant event for session {}: {}",
+                        session_id.0,
+                        e
+                    );
                 }
 
                 return Ok(response.text);
@@ -412,7 +698,11 @@ impl AcpServer {
                     )
                     .await
                 {
-                    tracing::warn!("Failed to record tool use event for session {}: {}", session_id.0, e);
+                    tracing::warn!(
+                        "Failed to record tool use event for session {}: {}",
+                        session_id.0,
+                        e
+                    );
                 }
             }
 
@@ -435,7 +725,11 @@ impl AcpServer {
                     )
                     .await
                 {
-                    tracing::warn!("Failed to record tool result event for session {}: {}", session_id.0, e);
+                    tracing::warn!(
+                        "Failed to record tool result event for session {}: {}",
+                        session_id.0,
+                        e
+                    );
                 }
             }
 
@@ -585,11 +879,7 @@ impl AcpServer {
             .start_workflow(sid.clone(), definition.clone())
             .map_err(|e| AcpServerError::InvalidRequest(e.to_string()))?;
 
-        let mut current_id = definition
-            .steps
-            .first()
-            .map(|s| s.id.clone())
-            .unwrap_or_default();
+        let mut current_id = definition.steps.first().map(|s| s.id.clone()).unwrap_or_default();
         let mut total_iterations = 0;
         let mut final_text = String::new();
 
@@ -638,10 +928,7 @@ impl AcpServer {
                 let early_output = StepOutput {
                     step_id: step.id.clone(),
                     success: true,
-                    text: format!(
-                        "max_iterations ({}) reached, terminating workflow",
-                        max
-                    ),
+                    text: format!("max_iterations ({}) reached, terminating workflow", max),
                     data: serde_json::json!({"goal_met": true}),
                 };
                 engine
@@ -658,7 +945,12 @@ impl AcpServer {
                     .execute_step_with_observers(&sid, &step, &context, || async move {
                         match tokio::time::timeout(
                             Duration::from_secs(timeout_secs),
-                            Self::execute_step(&state_clone, &sid_clone, &step_clone, &globals_clone),
+                            Self::execute_step(
+                                &state_clone,
+                                &sid_clone,
+                                &step_clone,
+                                &globals_clone,
+                            ),
                         )
                         .await
                         {
@@ -677,9 +969,7 @@ impl AcpServer {
             final_text = output.text.clone();
 
             let mut updated_workflow = workflow_ref.clone();
-            updated_workflow
-                .step_outputs
-                .insert(step.id.clone(), output.clone());
+            updated_workflow.step_outputs.insert(step.id.clone(), output.clone());
             if step.step_type == StepType::Evaluate {
                 updated_workflow.iteration_count += 1;
             }
@@ -736,11 +1026,8 @@ impl AcpServer {
             .get("goal")
             .and_then(|v| v.as_str())
             .unwrap_or("Complete the assigned task.");
-        let sys_prompt = step
-            .config
-            .get("system_prompt")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
+        let sys_prompt =
+            step.config.get("system_prompt").and_then(|v| v.as_str()).map(|s| s.to_string());
 
         let system = sys_prompt.unwrap_or_else(|| {
             format!(
@@ -791,16 +1078,16 @@ impl AcpServer {
             let messages = state.session_manager.get_messages(session_id).await?;
 
             let tool_list = if let Some(ref filter) = step_tools {
-                create_filtered_tool_list_from_registry(&state.tool_registry, Some(filter.as_slice()))
+                create_filtered_tool_list_from_registry(
+                    &state.tool_registry,
+                    Some(filter.as_slice()),
+                )
             } else {
                 create_tool_list_from_registry(&state.tool_registry)
             };
 
-            let tools_option = if tool_list.tools.lock().unwrap().is_empty() {
-                None
-            } else {
-                Some(tool_list)
-            };
+            let tools_option =
+                if tool_list.tools.lock().unwrap().is_empty() { None } else { Some(tool_list) };
 
             let response = {
                 let mut provider = state.provider.lock().await;
@@ -879,11 +1166,9 @@ impl AcpServer {
     async fn execute_shell_command(
         step: &drift_core::workflow::Step,
     ) -> AcpServerResult<StepOutput> {
-        let command = step
-            .config
-            .get("command")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| AcpServerError::InvalidRequest("shell_command requires 'command'".into()))?;
+        let command = step.config.get("command").and_then(|v| v.as_str()).ok_or_else(|| {
+            AcpServerError::InvalidRequest("shell_command requires 'command'".into())
+        })?;
 
         let args: Vec<String> = step
             .config
@@ -892,11 +1177,7 @@ impl AcpServer {
             .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
             .unwrap_or_default();
 
-        let cwd = step
-            .config
-            .get("cwd")
-            .and_then(|v| v.as_str())
-            .unwrap_or(".");
+        let cwd = step.config.get("cwd").and_then(|v| v.as_str()).unwrap_or(".");
 
         let output = tokio::process::Command::new(command)
             .args(&args)
@@ -919,54 +1200,50 @@ impl AcpServer {
     }
 
     /// Makes an HTTP request using reqwest.
-    async fn execute_http_call(
-        step: &drift_core::workflow::Step,
-    ) -> AcpServerResult<StepOutput> {
+    async fn execute_http_call(step: &drift_core::workflow::Step) -> AcpServerResult<StepOutput> {
         let url = step
             .config
             .get("url")
             .and_then(|v| v.as_str())
             .ok_or_else(|| AcpServerError::InvalidRequest("http_call requires 'url'".into()))?;
 
-        let method = step
-            .config
-            .get("method")
-            .and_then(|v| v.as_str())
-            .unwrap_or("GET");
+        let method = step.config.get("method").and_then(|v| v.as_str()).unwrap_or("GET");
 
-        let timeout_secs = step
-            .config
-            .get("timeout_seconds")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(30);
+        let timeout_secs =
+            step.config.get("timeout_seconds").and_then(|v| v.as_u64()).unwrap_or(30);
 
-        let mut client_builder = reqwest::Client::builder()
-            .timeout(Duration::from_secs(timeout_secs));
+        let mut client_builder =
+            reqwest::Client::builder().timeout(Duration::from_secs(timeout_secs));
 
         if let Some(headers_val) = step.config.get("headers")
-            && let Some(headers_obj) = headers_val.as_object() {
-                let mut headers = reqwest::header::HeaderMap::new();
-                for (key, value) in headers_obj {
-                    if let Some(value_str) = value.as_str() {
-                        let header_name = reqwest::header::HeaderName::try_from(key.as_str())
-                            .map_err(|e| AcpServerError::InvalidRequest(format!(
+            && let Some(headers_obj) = headers_val.as_object()
+        {
+            let mut headers = reqwest::header::HeaderMap::new();
+            for (key, value) in headers_obj {
+                if let Some(value_str) = value.as_str() {
+                    let header_name =
+                        reqwest::header::HeaderName::try_from(key.as_str()).map_err(|e| {
+                            AcpServerError::InvalidRequest(format!(
                                 "invalid header name '{}': {}",
                                 key, e
-                            )))?;
-                        let header_value = reqwest::header::HeaderValue::try_from(value_str)
-                            .map_err(|e| AcpServerError::InvalidRequest(format!(
+                            ))
+                        })?;
+                    let header_value =
+                        reqwest::header::HeaderValue::try_from(value_str).map_err(|e| {
+                            AcpServerError::InvalidRequest(format!(
                                 "invalid header value for '{}': {}",
                                 key, e
-                            )))?;
-                        headers.insert(header_name, header_value);
-                    }
+                            ))
+                        })?;
+                    headers.insert(header_name, header_value);
                 }
-                client_builder = client_builder.default_headers(headers);
+            }
+            client_builder = client_builder.default_headers(headers);
         }
 
-        let client = client_builder
-            .build()
-            .map_err(|e| AcpServerError::ToolError(format!("failed to build HTTP client: {}", e)))?;
+        let client = client_builder.build().map_err(|e| {
+            AcpServerError::ToolError(format!("failed to build HTTP client: {}", e))
+        })?;
 
         let method_upper = method.to_uppercase();
         let mut req = match method_upper.as_str() {
@@ -981,7 +1258,7 @@ impl AcpServer {
                 return Err(AcpServerError::InvalidRequest(format!(
                     "unsupported HTTP method: {}",
                     m
-                )))
+                )));
             }
         };
 
@@ -993,9 +1270,10 @@ impl AcpServer {
             }
         }
 
-        let response = req.send().await.map_err(|e| {
-            AcpServerError::ToolError(format!("http call failed: {}", e))
-        })?;
+        let response = req
+            .send()
+            .await
+            .map_err(|e| AcpServerError::ToolError(format!("http call failed: {}", e)))?;
 
         let status = response.status().as_u16();
         let text = response.text().await.unwrap_or_default();
@@ -1013,19 +1291,11 @@ impl AcpServer {
         state: &ServerState,
         step: &drift_core::workflow::Step,
     ) -> AcpServerResult<StepOutput> {
-        let tool_name = step
-            .config
-            .get("tool_name")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| {
-                AcpServerError::InvalidRequest("mcp_call requires 'tool_name'".into())
-            })?;
+        let tool_name = step.config.get("tool_name").and_then(|v| v.as_str()).ok_or_else(|| {
+            AcpServerError::InvalidRequest("mcp_call requires 'tool_name'".into())
+        })?;
 
-        let arguments = step
-            .config
-            .get("arguments")
-            .cloned()
-            .unwrap_or(serde_json::Value::Null);
+        let arguments = step.config.get("arguments").cloned().unwrap_or(serde_json::Value::Null);
 
         let result = state
             .mcp_client_manager
@@ -1053,22 +1323,12 @@ impl AcpServer {
             .and_then(|v| v.as_str())
             .unwrap_or("Complete the assigned task.");
 
-        let system_prompt = step
-            .config
-            .get("system_prompt")
-            .and_then(|v| v.as_str());
+        let system_prompt = step.config.get("system_prompt").and_then(|v| v.as_str());
 
-        let timeout_secs = step
-            .config
-            .get("timeout_seconds")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(300);
+        let timeout_secs =
+            step.config.get("timeout_seconds").and_then(|v| v.as_u64()).unwrap_or(300);
 
-        let prompt = if prompt.trim().is_empty() {
-            "Complete the assigned task."
-        } else {
-            prompt
-        };
+        let prompt = if prompt.trim().is_empty() { "Complete the assigned task." } else { prompt };
 
         let sub_id = DriftSessionId(format!("sub-{}", uuid::Uuid::new_v4()));
         state
@@ -1098,21 +1358,13 @@ impl AcpServer {
         };
 
         let tool_list = create_tool_list_from_registry(&state.tool_registry);
-        let tools_option = if tool_list.tools.lock().unwrap().is_empty() {
-            None
-        } else {
-            Some(tool_list)
-        };
+        let tools_option =
+            if tool_list.tools.lock().unwrap().is_empty() { None } else { Some(tool_list) };
 
-        let provider_result = tokio::time::timeout(
-            Duration::from_secs(timeout_secs),
-            async {
-                let mut provider = state.provider.lock().await;
-                provider
-                    .generate_text_with_tools(messages, tools_option)
-                    .await
-            },
-        )
+        let provider_result = tokio::time::timeout(Duration::from_secs(timeout_secs), async {
+            let mut provider = state.provider.lock().await;
+            provider.generate_text_with_tools(messages, tools_option).await
+        })
         .await;
 
         match provider_result {
@@ -1149,11 +1401,8 @@ impl AcpServer {
             .and_then(|v| v.as_str())
             .unwrap_or("Has the goal been met? Answer YES or NO.");
 
-        let no_tool_calls = step
-            .config
-            .get("no_tool_calls")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
+        let no_tool_calls =
+            step.config.get("no_tool_calls").and_then(|v| v.as_bool()).unwrap_or(false);
 
         let messages = state.session_manager.get_messages(session_id).await?;
         let mut extended_messages = messages.clone();
@@ -1166,9 +1415,7 @@ impl AcpServer {
             if no_tool_calls {
                 provider.generate_text(extended_messages).await?
             } else {
-                provider
-                    .generate_text_with_tools(extended_messages, None)
-                    .await?
+                provider.generate_text_with_tools(extended_messages, None).await?
             }
         };
 
@@ -1187,17 +1434,13 @@ impl AcpServer {
         state: &ServerState,
         step: &drift_core::workflow::Step,
     ) -> AcpServerResult<StepOutput> {
-        let source = step
-            .config
-            .get("source")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| {
-                AcpServerError::InvalidRequest("script step requires 'source' in config".into())
-            })?;
-
-        let stmts = ScriptParser::new().parse(source).map_err(|e| {
-            AcpServerError::InvalidRequest(format!("script parse error: {}", e))
+        let source = step.config.get("source").and_then(|v| v.as_str()).ok_or_else(|| {
+            AcpServerError::InvalidRequest("script step requires 'source' in config".into())
         })?;
+
+        let stmts = ScriptParser::new()
+            .parse(source)
+            .map_err(|e| AcpServerError::InvalidRequest(format!("script parse error: {}", e)))?;
 
         let env = Arc::new(Environment::new());
 
@@ -1208,8 +1451,8 @@ impl AcpServer {
         let workflow_ai = DriftScriptAi::builder().with_workflow().build();
         workflow_ai.inject_all(&env);
 
-        let mut interpreter = Interpreter::with_env(env)
-            .with_source(Some(Arc::new(source.to_string())));
+        let mut interpreter =
+            Interpreter::with_env(env).with_source(Some(Arc::new(source.to_string())));
         drift_script_stdlib::BindingRegistry::new().register_to(&interpreter);
 
         match interpreter.evaluate(&stmts).await {
@@ -1243,8 +1486,8 @@ mod tests {
     use std::error::Error;
     use std::future::Future;
     use std::pin::Pin;
-    use wiremock::{Mock, MockServer, Request, ResponseTemplate};
     use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
     struct MockTool;
 
@@ -1276,14 +1519,9 @@ mod tests {
     #[tokio::test]
     async fn test_session_manager_add_and_get_messages() {
         let manager = make_session_manager();
-        let session = manager
-            .create_session_with_id("test-session", "Test".to_string())
-            .await;
+        let session = manager.create_session_with_id("test-session", "Test".to_string()).await;
 
-        manager
-            .add_message(&session.id, Message::User("Hello".into()))
-            .await
-            .unwrap();
+        manager.add_message(&session.id, Message::User("Hello".into())).await.unwrap();
 
         let messages = manager.get_messages(&session.id).await.unwrap();
         assert_eq!(messages.len(), 1);
@@ -1291,26 +1529,24 @@ mod tests {
 
     #[test]
     fn test_acp_server_list_tools_empty() {
-        let config =
-            DriftProviderConfig::new("openai", "gpt-4o").with_api_key("test-key");
+        let config = DriftProviderConfig::new("openai", "gpt-4o").with_api_key("test-key");
         let registry = ToolRegistry::new();
         let mcp_manager = McpClientManager::new();
         let session_manager = make_session_manager();
 
-        let server = AcpServer::new(config, registry, mcp_manager, session_manager, None).unwrap();
+        let server = AcpServer::new(config, registry, mcp_manager, session_manager, None, None).unwrap();
         assert!(server.list_tools().is_empty());
     }
 
     #[test]
     fn test_acp_server_list_tools_with_tools() {
-        let config =
-            DriftProviderConfig::new("openai", "gpt-4o").with_api_key("test-key");
+        let config = DriftProviderConfig::new("openai", "gpt-4o").with_api_key("test-key");
         let mut registry = ToolRegistry::new();
         registry.register("mock_tool", MockTool);
         let mcp_manager = McpClientManager::new();
         let session_manager = make_session_manager();
 
-        let server = AcpServer::new(config, registry, mcp_manager, session_manager, None).unwrap();
+        let server = AcpServer::new(config, registry, mcp_manager, session_manager, None, None).unwrap();
         let tools = server.list_tools();
         assert_eq!(tools.len(), 1);
         assert!(tools.contains(&"mock_tool".to_string()));
@@ -1318,13 +1554,12 @@ mod tests {
 
     #[test]
     fn test_acp_server_state_access() {
-        let config =
-            DriftProviderConfig::new("openai", "gpt-4o").with_api_key("test-key");
+        let config = DriftProviderConfig::new("openai", "gpt-4o").with_api_key("test-key");
         let registry = ToolRegistry::new();
         let mcp_manager = McpClientManager::new();
         let session_manager = make_session_manager();
 
-        let server = AcpServer::new(config, registry, mcp_manager, session_manager, None).unwrap();
+        let server = AcpServer::new(config, registry, mcp_manager, session_manager, None, None).unwrap();
         let state = server.state();
         assert!(state.tool_registry.list().is_empty());
     }
@@ -1454,10 +1689,7 @@ mod tests {
             fn description(&self) -> &str {
                 "Echoes input"
             }
-            fn execute(
-                &self,
-                input: &Value,
-            ) -> Result<Value, Box<dyn Error + Send + Sync>> {
+            fn execute(&self, input: &Value) -> Result<Value, Box<dyn Error + Send + Sync>> {
                 Ok(input.clone())
             }
         }
@@ -1585,10 +1817,7 @@ mod tests {
                 "A slow tool for testing parallel execution"
             }
 
-            fn execute(
-                &self,
-                input: &Value,
-            ) -> Result<Value, Box<dyn Error + Send + Sync>> {
+            fn execute(&self, input: &Value) -> Result<Value, Box<dyn Error + Send + Sync>> {
                 self.counter.fetch_add(1, Ordering::SeqCst);
                 std::thread::sleep(Duration::from_millis(self.sleep_ms));
                 Ok(serde_json::json!({
@@ -1600,10 +1829,7 @@ mod tests {
 
         let counter = Arc::new(AtomicUsize::new(0));
         let mut registry = ToolRegistry::new();
-        registry.register("slow_tool", SlowTool {
-            counter: counter.clone(),
-            sleep_ms: 100,
-        });
+        registry.register("slow_tool", SlowTool { counter: counter.clone(), sleep_ms: 100 });
         let registry = Arc::new(registry);
 
         let tool_calls = vec![
@@ -1651,10 +1877,7 @@ mod tests {
                 "Returns the index from arguments"
             }
 
-            fn execute(
-                &self,
-                input: &Value,
-            ) -> Result<Value, Box<dyn Error + Send + Sync>> {
+            fn execute(&self, input: &Value) -> Result<Value, Box<dyn Error + Send + Sync>> {
                 let index = input["index"].as_i64().unwrap_or(0);
                 let sleep_ms = (3 - index) * 50;
                 std::thread::sleep(std::time::Duration::from_millis(sleep_ms as u64));
@@ -1709,10 +1932,7 @@ mod tests {
                 "May fail depending on configuration"
             }
 
-            fn execute(
-                &self,
-                input: &Value,
-            ) -> Result<Value, Box<dyn Error + Send + Sync>> {
+            fn execute(&self, input: &Value) -> Result<Value, Box<dyn Error + Send + Sync>> {
                 if self.should_fail {
                     Err("Intentional failure".into())
                 } else {
@@ -1783,10 +2003,7 @@ mod tests {
                 "Panics when executed"
             }
 
-            fn execute(
-                &self,
-                _input: &Value,
-            ) -> Result<Value, Box<dyn Error + Send + Sync>> {
+            fn execute(&self, _input: &Value) -> Result<Value, Box<dyn Error + Send + Sync>> {
                 panic!("Intentional panic for testing");
             }
         }
@@ -1878,10 +2095,7 @@ mod tests {
                 "Hangs to test timeout scenarios"
             }
 
-            fn execute(
-                &self,
-                _input: &Value,
-            ) -> Result<Value, Box<dyn Error + Send + Sync>> {
+            fn execute(&self, _input: &Value) -> Result<Value, Box<dyn Error + Send + Sync>> {
                 self.started.store(true, Ordering::SeqCst);
                 std::thread::sleep(std::time::Duration::from_secs(5));
                 Ok(serde_json::json!({ "done": true }))
@@ -1890,18 +2104,14 @@ mod tests {
 
         let started = Arc::new(AtomicBool::new(false));
         let mut registry = ToolRegistry::new();
-        registry.register("hanging_tool", HangingTool {
-            started: started.clone(),
-        });
+        registry.register("hanging_tool", HangingTool { started: started.clone() });
         let registry = Arc::new(registry);
 
-        let tool_calls = vec![
-            ToolCall {
-                name: "hanging_tool".to_string(),
-                arguments: serde_json::json!({}),
-                id: Some("call-timeout-1".to_string()),
-            },
-        ];
+        let tool_calls = vec![ToolCall {
+            name: "hanging_tool".to_string(),
+            arguments: serde_json::json!({}),
+            id: Some("call-timeout-1".to_string()),
+        }];
 
         let results = AcpServer::execute_tool_calls(&registry, &tool_calls).await;
 
@@ -1926,10 +2136,7 @@ mod tests {
             fn description(&self) -> &str {
                 "First filtered tool"
             }
-            fn execute(
-                &self,
-                input: &Value,
-            ) -> Result<Value, Box<dyn Error + Send + Sync>> {
+            fn execute(&self, input: &Value) -> Result<Value, Box<dyn Error + Send + Sync>> {
                 Ok(serde_json::json!({ "tool": "tool1", "input": input }))
             }
         }
@@ -1942,10 +2149,7 @@ mod tests {
             fn description(&self) -> &str {
                 "Second filtered tool"
             }
-            fn execute(
-                &self,
-                input: &Value,
-            ) -> Result<Value, Box<dyn Error + Send + Sync>> {
+            fn execute(&self, input: &Value) -> Result<Value, Box<dyn Error + Send + Sync>> {
                 Ok(serde_json::json!({ "tool": "tool2", "input": input }))
             }
         }
@@ -1958,10 +2162,7 @@ mod tests {
             fn description(&self) -> &str {
                 "Excluded tool"
             }
-            fn execute(
-                &self,
-                input: &Value,
-            ) -> Result<Value, Box<dyn Error + Send + Sync>> {
+            fn execute(&self, input: &Value) -> Result<Value, Box<dyn Error + Send + Sync>> {
                 Ok(serde_json::json!({ "tool": "excluded", "input": input }))
             }
         }
@@ -1973,8 +2174,7 @@ mod tests {
         let registry = Arc::new(registry);
 
         let filter: Vec<String> = vec!["filtered_tool1".to_string(), "filtered_tool2".to_string()];
-        let tool_list =
-            create_filtered_tool_list_from_registry(&registry, Some(filter.as_slice()));
+        let tool_list = create_filtered_tool_list_from_registry(&registry, Some(filter.as_slice()));
         let tools = tool_list.tools.lock().unwrap();
 
         assert_eq!(tools.len(), 2);
@@ -2018,13 +2218,11 @@ mod tests {
             session_manager: make_session_manager(),
             acp_binding: make_acp_binding(),
             workflow_definition: None,
+            preload_session_id: None,
         };
 
         let session_id = DriftSessionId("eval-test-session".to_string());
-        state
-            .session_manager
-            .create_session_with_id(&session_id.0, "test".to_string())
-            .await;
+        state.session_manager.create_session_with_id(&session_id.0, "test".to_string()).await;
         state
             .session_manager
             .add_message(&session_id, Message::User("Test message".into()))
@@ -2066,13 +2264,11 @@ mod tests {
             session_manager: make_session_manager(),
             acp_binding: make_acp_binding(),
             workflow_definition: None,
+            preload_session_id: None,
         };
 
         let session_id = DriftSessionId("eval-test-not-met".to_string());
-        state
-            .session_manager
-            .create_session_with_id(&session_id.0, "test".to_string())
-            .await;
+        state.session_manager.create_session_with_id(&session_id.0, "test".to_string()).await;
         state
             .session_manager
             .add_message(&session_id, Message::User("Test message".into()))
@@ -2114,13 +2310,11 @@ mod tests {
             session_manager: make_session_manager(),
             acp_binding: make_acp_binding(),
             workflow_definition: None,
+            preload_session_id: None,
         };
 
         let session_id = DriftSessionId("eval-custom-prompt".to_string());
-        state
-            .session_manager
-            .create_session_with_id(&session_id.0, "test".to_string())
-            .await;
+        state.session_manager.create_session_with_id(&session_id.0, "test".to_string()).await;
         state
             .session_manager
             .add_message(&session_id, Message::User("Test message".into()))
@@ -2165,13 +2359,11 @@ mod tests {
             session_manager: make_session_manager(),
             acp_binding: make_acp_binding(),
             workflow_definition: None,
+            preload_session_id: None,
         };
 
         let session_id = DriftSessionId("eval-no-tool-calls-true".to_string());
-        state
-            .session_manager
-            .create_session_with_id(&session_id.0, "test".to_string())
-            .await;
+        state.session_manager.create_session_with_id(&session_id.0, "test".to_string()).await;
         state
             .session_manager
             .add_message(&session_id, Message::User("Test message".into()))
@@ -2215,13 +2407,11 @@ mod tests {
             session_manager: make_session_manager(),
             acp_binding: make_acp_binding(),
             workflow_definition: None,
+            preload_session_id: None,
         };
 
         let session_id = DriftSessionId("eval-no-tool-calls-false".to_string());
-        state
-            .session_manager
-            .create_session_with_id(&session_id.0, "test".to_string())
-            .await;
+        state.session_manager.create_session_with_id(&session_id.0, "test".to_string()).await;
         state
             .session_manager
             .add_message(&session_id, Message::User("Test message".into()))
@@ -2295,6 +2485,7 @@ mod tests {
             session_manager: make_session_manager(),
             acp_binding: make_acp_binding(),
             workflow_definition: None,
+            preload_session_id: None,
         };
 
         let yaml = r#"
@@ -2329,11 +2520,7 @@ steps:
 
         let result = AcpServer::run_workflow(state, "e2e-test-session", &wf).await;
 
-        assert!(
-            result.is_ok(),
-            "E2E workflow should complete: {:?}",
-            result.err()
-        );
+        assert!(result.is_ok(), "E2E workflow should complete: {:?}", result.err());
         let text = result.unwrap();
         assert!(
             text.contains("Task completed successfully"),
@@ -2394,7 +2581,11 @@ steps:
         let session_id_str = "test-handle-prompt-workflow-session";
         let session_id = DriftSessionId(session_id_str.to_string());
         session_manager
-            .create_session_with_id_and_workflow(session_id_str, "Test Session".to_string(), wf.clone())
+            .create_session_with_id_and_workflow(
+                session_id_str,
+                "Test Session".to_string(),
+                wf.clone(),
+            )
             .await;
 
         let state = ServerState {
@@ -2404,6 +2595,7 @@ steps:
             session_manager: session_manager.clone(),
             acp_binding: AcpBinding::new(make_session_manager()),
             workflow_definition: None,
+            preload_session_id: None,
         };
 
         // Verify the session has the workflow
@@ -2436,6 +2628,7 @@ steps:
             session_manager: make_session_manager(),
             acp_binding: make_acp_binding(),
             workflow_definition: None,
+            preload_session_id: None,
         }
     }
 
@@ -2455,10 +2648,7 @@ steps:
       - condition: on_complete
         next: end
 "#;
-        state
-            .session_manager
-            .create_session_with_id("timeout-trigger", "test".to_string())
-            .await;
+        state.session_manager.create_session_with_id("timeout-trigger", "test".to_string()).await;
         let wf = WorkflowDefinition::from_yaml(yaml).unwrap();
         let result = AcpServer::run_workflow(state, "timeout-trigger", &wf).await;
         assert!(result.is_ok(), "workflow should complete even on timeout: {:?}", result.err());
@@ -2526,10 +2716,7 @@ steps:
       - condition: on_complete
         next: end
 "#;
-        state
-            .session_manager
-            .create_session_with_id("timeout-override", "test".to_string())
-            .await;
+        state.session_manager.create_session_with_id("timeout-override", "test".to_string()).await;
         let wf = WorkflowDefinition::from_yaml(yaml).unwrap();
         let start = std::time::Instant::now();
         let result = AcpServer::run_workflow(state, "timeout-override", &wf).await;
@@ -2608,6 +2795,7 @@ steps:
             session_manager: make_session_manager(),
             acp_binding: make_acp_binding(),
             workflow_definition: None,
+            preload_session_id: None,
         };
 
         let yaml = r#"
@@ -2638,18 +2826,11 @@ steps:
       - condition: continue
         next: agent
 "#;
-        state
-            .session_manager
-            .create_session_with_id("max-iter-test", "test".to_string())
-            .await;
+        state.session_manager.create_session_with_id("max-iter-test", "test".to_string()).await;
         let wf = WorkflowDefinition::from_yaml(yaml).unwrap();
         let result = AcpServer::run_workflow(state, "max-iter-test", &wf).await;
 
-        assert!(
-            result.is_ok(),
-            "Workflow should complete: {:?}",
-            result.err()
-        );
+        assert!(result.is_ok(), "Workflow should complete: {:?}", result.err());
         let text = result.unwrap();
         assert!(
             text.contains("max_iterations (2) reached"),
@@ -2710,6 +2891,7 @@ steps:
             session_manager: make_session_manager(),
             acp_binding: make_acp_binding(),
             workflow_definition: None,
+            preload_session_id: None,
         };
 
         let yaml = r#"
@@ -2746,11 +2928,7 @@ steps:
         let wf = WorkflowDefinition::from_yaml(yaml).unwrap();
         let result = AcpServer::run_workflow(state, "max-iter-none-test", &wf).await;
 
-        assert!(
-            result.is_ok(),
-            "Workflow should complete: {:?}",
-            result.err()
-        );
+        assert!(result.is_ok(), "Workflow should complete: {:?}", result.err());
         let text = result.unwrap();
         assert!(
             !text.contains("max_iterations"),
@@ -2778,10 +2956,7 @@ steps:
             fn description(&self) -> &str {
                 "Allowed tool"
             }
-            fn execute(
-                &self,
-                input: &Value,
-            ) -> Result<Value, Box<dyn Error + Send + Sync>> {
+            fn execute(&self, input: &Value) -> Result<Value, Box<dyn Error + Send + Sync>> {
                 Ok(serde_json::json!({ "allowed": true, "input": input }))
             }
         }
@@ -2794,10 +2969,7 @@ steps:
             fn description(&self) -> &str {
                 "Forbidden tool"
             }
-            fn execute(
-                &self,
-                _input: &Value,
-            ) -> Result<Value, Box<dyn Error + Send + Sync>> {
+            fn execute(&self, _input: &Value) -> Result<Value, Box<dyn Error + Send + Sync>> {
                 Ok(serde_json::json!({ "forbidden": true }))
             }
         }
@@ -2823,13 +2995,11 @@ steps:
             session_manager: make_session_manager(),
             acp_binding: make_acp_binding(),
             workflow_definition: None,
+            preload_session_id: None,
         };
 
         let session_id = DriftSessionId("globals-tools-test".to_string());
-        state
-            .session_manager
-            .create_session_with_id(&session_id.0, "test".to_string())
-            .await;
+        state.session_manager.create_session_with_id(&session_id.0, "test".to_string()).await;
         state
             .session_manager
             .add_message(&session_id, Message::User("Test message".into()))
@@ -2890,13 +3060,11 @@ steps:
             session_manager: make_session_manager(),
             acp_binding: make_acp_binding(),
             workflow_definition: None,
+            preload_session_id: None,
         };
 
         let session_id = DriftSessionId("globals-max-iter-test".to_string());
-        state
-            .session_manager
-            .create_session_with_id(&session_id.0, "test".to_string())
-            .await;
+        state.session_manager.create_session_with_id(&session_id.0, "test".to_string()).await;
         state
             .session_manager
             .add_message(&session_id, Message::User("Test message".into()))
@@ -2910,11 +3078,8 @@ steps:
             transitions: vec![],
         };
 
-        let globals = WorkflowGlobals {
-            tools: None,
-            max_tool_iterations: Some(15),
-            timeout_seconds: None,
-        };
+        let globals =
+            WorkflowGlobals { tools: None, max_tool_iterations: Some(15), timeout_seconds: None };
 
         let result = AcpServer::execute_agent_turn(&state, &session_id, &step, &globals).await;
         assert!(result.is_ok());
@@ -2935,7 +3100,8 @@ steps:
             transitions: vec![],
         };
 
-        let result2 = AcpServer::execute_agent_turn(&state, &session_id, &step_with_override, &globals).await;
+        let result2 =
+            AcpServer::execute_agent_turn(&state, &session_id, &step_with_override, &globals).await;
         assert!(result2.is_ok());
         let output2 = result2.unwrap();
         assert!(output2.success);
@@ -2961,13 +3127,11 @@ steps:
             session_manager: make_session_manager(),
             acp_binding: make_acp_binding(),
             workflow_definition: None,
+            preload_session_id: None,
         };
 
         let session_id = DriftSessionId("execute-step-globals-test".to_string());
-        state
-            .session_manager
-            .create_session_with_id(&session_id.0, "test".to_string())
-            .await;
+        state.session_manager.create_session_with_id(&session_id.0, "test".to_string()).await;
         state
             .session_manager
             .add_message(&session_id, Message::User("Test message".into()))
@@ -3025,13 +3189,11 @@ steps:
             session_manager: make_session_manager(),
             acp_binding: make_acp_binding(),
             workflow_definition: None,
+            preload_session_id: None,
         };
 
         let session_id = DriftSessionId("init-adds-messages".to_string());
-        state
-            .session_manager
-            .create_session_with_id(&session_id.0, "test".to_string())
-            .await;
+        state.session_manager.create_session_with_id(&session_id.0, "test".to_string()).await;
 
         let step = drift_core::workflow::Step {
             id: "init_step".to_string(),
@@ -3071,13 +3233,11 @@ steps:
             session_manager: make_session_manager(),
             acp_binding: make_acp_binding(),
             workflow_definition: None,
+            preload_session_id: None,
         };
 
         let session_id = DriftSessionId("init-custom-system-prompt".to_string());
-        state
-            .session_manager
-            .create_session_with_id(&session_id.0, "test".to_string())
-            .await;
+        state.session_manager.create_session_with_id(&session_id.0, "test".to_string()).await;
 
         let step = drift_core::workflow::Step {
             id: "init_step".to_string(),
@@ -3492,9 +3652,11 @@ steps:
 
         Mock::given(method("HEAD"))
             .and(path("/resource"))
-            .respond_with(ResponseTemplate::new(200)
-                .insert_header("Content-Length", "100")
-                .insert_header("ETag", "\"abc123\""))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("Content-Length", "100")
+                    .insert_header("ETag", "\"abc123\""),
+            )
             .mount(&mock_server)
             .await;
 
@@ -3522,9 +3684,11 @@ steps:
 
         Mock::given(method("OPTIONS"))
             .and(path("/resource"))
-            .respond_with(ResponseTemplate::new(204)
-                .insert_header("Allow", "GET, POST, PUT, DELETE, OPTIONS")
-                .insert_header("Access-Control-Allow-Origin", "*"))
+            .respond_with(
+                ResponseTemplate::new(204)
+                    .insert_header("Allow", "GET, POST, PUT, DELETE, OPTIONS")
+                    .insert_header("Access-Control-Allow-Origin", "*"),
+            )
             .mount(&mock_server)
             .await;
 
@@ -3575,8 +3739,7 @@ steps:
 
         Mock::given(method("GET"))
             .and(path("/slow"))
-            .respond_with(ResponseTemplate::new(200)
-                .set_delay(std::time::Duration::from_secs(2)))
+            .respond_with(ResponseTemplate::new(200).set_delay(std::time::Duration::from_secs(2)))
             .mount(&mock_server)
             .await;
 
@@ -3601,8 +3764,11 @@ steps:
             }
             e => panic!("Expected ToolError, got {:?}", e),
         }
-        assert!(elapsed < std::time::Duration::from_secs(3),
-            "Request should timeout in ~1s, took {:?}", elapsed);
+        assert!(
+            elapsed < std::time::Duration::from_secs(3),
+            "Request should timeout in ~1s, took {:?}",
+            elapsed
+        );
     }
 
     #[tokio::test]
@@ -3683,7 +3849,8 @@ steps:
             &'a self,
             tool_name: &'a str,
             arguments: Value,
-        ) -> Pin<Box<dyn Future<Output = Result<Value, drift_tools::McpError>> + Send + 'a>> {
+        ) -> Pin<Box<dyn Future<Output = Result<Value, drift_tools::McpError>> + Send + 'a>>
+        {
             Box::pin(async move {
                 *self.captured_tool_name.lock().unwrap() = Some(tool_name.to_string());
                 *self.captured_arguments.lock().unwrap() = Some(arguments);
@@ -3692,9 +3859,7 @@ steps:
         }
     }
 
-    fn make_server_state_with_mcp(
-        mock: MockMcpClientManager,
-    ) -> ServerState {
+    fn make_server_state_with_mcp(mock: MockMcpClientManager) -> ServerState {
         let mock_provider = MockProvider::new(vec![]);
         let provider: Arc<Mutex<dyn TextGenerator>> = Arc::new(Mutex::new(mock_provider));
         ServerState {
@@ -3704,6 +3869,7 @@ steps:
             session_manager: make_session_manager(),
             acp_binding: make_acp_binding(),
             workflow_definition: None,
+            preload_session_id: None,
         }
     }
 
@@ -3754,11 +3920,9 @@ steps:
 
     #[tokio::test]
     async fn test_mcp_call_invalid_format() {
-        let mock = MockMcpClientManager::new(Err(
-            drift_tools::McpError::ToolNotFound(
-                "Invalid tool name format: 'invalid'. Expected 'server_name__tool_name'".into(),
-            ),
-        ));
+        let mock = MockMcpClientManager::new(Err(drift_tools::McpError::ToolNotFound(
+            "Invalid tool name format: 'invalid'. Expected 'server_name__tool_name'".into(),
+        )));
         let state = make_server_state_with_mcp(mock);
 
         let step = drift_core::workflow::Step {
@@ -3783,9 +3947,9 @@ steps:
 
     #[tokio::test]
     async fn test_mcp_call_mock_error() {
-        let mock = MockMcpClientManager::new(Err(
-            drift_tools::McpError::ServerNotFound("mock-server".into()),
-        ));
+        let mock = MockMcpClientManager::new(Err(drift_tools::McpError::ServerNotFound(
+            "mock-server".into(),
+        )));
         let state = make_server_state_with_mcp(mock);
 
         let step = drift_core::workflow::Step {
@@ -3892,6 +4056,7 @@ steps:
             session_manager: make_session_manager(),
             acp_binding: make_acp_binding(),
             workflow_definition: None,
+            preload_session_id: None,
         };
 
         let session_id = DriftSessionId("parent-session".to_string());
@@ -3926,6 +4091,7 @@ steps:
             session_manager: make_session_manager(),
             acp_binding: make_acp_binding(),
             workflow_definition: None,
+            preload_session_id: None,
         };
 
         let session_id = DriftSessionId("parent-session-error".to_string());
@@ -3959,6 +4125,7 @@ steps:
             session_manager: make_session_manager(),
             acp_binding: make_acp_binding(),
             workflow_definition: None,
+            preload_session_id: None,
         };
 
         let session_id = DriftSessionId("parent-session-timeout".to_string());
@@ -4008,6 +4175,7 @@ steps:
             session_manager: make_session_manager(),
             acp_binding: make_acp_binding(),
             workflow_definition: None,
+            preload_session_id: None,
         };
 
         let session_id = DriftSessionId("parent-session-empty".to_string());
@@ -4046,6 +4214,7 @@ steps:
             session_manager: make_session_manager(),
             acp_binding: make_acp_binding(),
             workflow_definition: None,
+            preload_session_id: None,
         };
 
         let session_id = DriftSessionId("parent-session-sys".to_string());
@@ -4085,6 +4254,7 @@ steps:
             session_manager: make_session_manager(),
             acp_binding: make_acp_binding(),
             workflow_definition: None,
+            preload_session_id: None,
         };
 
         let session_id = DriftSessionId("parent-session-default-timeout".to_string());
@@ -4126,6 +4296,7 @@ steps:
             session_manager: make_session_manager(),
             acp_binding: make_acp_binding(),
             workflow_definition: None,
+            preload_session_id: None,
         };
 
         let session_id = DriftSessionId("parent-session-tools".to_string());
@@ -4164,6 +4335,7 @@ steps:
             session_manager: make_session_manager(),
             acp_binding: make_acp_binding(),
             workflow_definition: None,
+            preload_session_id: None,
         };
 
         let session_id = DriftSessionId("parent-session-whitespace".to_string());
@@ -4182,5 +4354,106 @@ steps:
         let output = result.unwrap();
         assert!(output.success);
         assert_eq!(output.text, "Handled whitespace prompt.");
+    }
+
+    // ========================================================================
+    // Pre-restore Session Tests (--session CLI flag)
+    // ========================================================================
+
+    #[tokio::test]
+    async fn test_pre_restore_session_creates_new_when_not_on_disk() {
+        let state = ServerState {
+            provider: Arc::new(Mutex::new(MockProvider::new(vec![]))),
+            tool_registry: Arc::new(ToolRegistry::new()),
+            mcp_client_manager: Arc::new(McpClientManager::new()),
+            session_manager: make_session_manager(),
+            acp_binding: make_acp_binding(),
+            workflow_definition: None,
+            preload_session_id: Some("preload-test-session".to_string()),
+        };
+
+        // Verify session does NOT exist before pre-restore
+        let sid = DriftSessionId("preload-test-session".to_string());
+        assert!(!state.session_manager.session_exists(&sid).await);
+
+        AcpServer::pre_restore_session(&state).await;
+
+        // Verify session was created
+        assert!(state.session_manager.session_exists(&sid).await);
+
+        // Verify system message was added
+        let messages = state.session_manager.get_messages(&sid).await.unwrap();
+        assert_eq!(messages.len(), 1);
+        match &messages[0] {
+            Message::System(text) => assert!(text.content.contains("helpful AI assistant")),
+            _ => panic!("Expected system message"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_pre_restore_session_none_is_noop() {
+        let state = ServerState {
+            provider: Arc::new(Mutex::new(MockProvider::new(vec![]))),
+            tool_registry: Arc::new(ToolRegistry::new()),
+            mcp_client_manager: Arc::new(McpClientManager::new()),
+            session_manager: make_session_manager(),
+            acp_binding: make_acp_binding(),
+            workflow_definition: None,
+            preload_session_id: None,
+        };
+
+        // Should not panic or create any sessions
+        AcpServer::pre_restore_session(&state).await;
+    }
+
+    #[tokio::test]
+    async fn test_pre_restore_session_skips_when_already_in_memory() {
+        let state = ServerState {
+            provider: Arc::new(Mutex::new(MockProvider::new(vec![]))),
+            tool_registry: Arc::new(ToolRegistry::new()),
+            mcp_client_manager: Arc::new(McpClientManager::new()),
+            session_manager: make_session_manager(),
+            acp_binding: make_acp_binding(),
+            workflow_definition: None,
+            preload_session_id: Some("already-loaded".to_string()),
+        };
+
+        // Create session in memory first
+        let sid = DriftSessionId("already-loaded".to_string());
+        state
+            .session_manager
+            .create_session_with_id("already-loaded", "Existing".to_string())
+            .await;
+        assert!(state.session_manager.session_exists(&sid).await);
+
+        // Pre-restore should see session exists and skip
+        AcpServer::pre_restore_session(&state).await;
+
+        // Should still exist with exactly the messages we added (no extra system message)
+        assert!(state.session_manager.session_exists(&sid).await);
+    }
+
+    #[test]
+    fn test_acp_server_stores_preload_session_id() {
+        let config = DriftProviderConfig::new("openai", "gpt-4o").with_api_key("test-key");
+        let registry = ToolRegistry::new();
+        let mcp_manager = McpClientManager::new();
+        let session_manager = make_session_manager();
+
+        let server =
+            AcpServer::new(config, registry, mcp_manager, session_manager, None, Some("my-session".to_string()))
+                .unwrap();
+        assert_eq!(server.state().preload_session_id, Some("my-session".to_string()));
+    }
+
+    #[test]
+    fn test_acp_server_preload_session_id_none_by_default() {
+        let config = DriftProviderConfig::new("openai", "gpt-4o").with_api_key("test-key");
+        let registry = ToolRegistry::new();
+        let mcp_manager = McpClientManager::new();
+        let session_manager = make_session_manager();
+
+        let server = AcpServer::new(config, registry, mcp_manager, session_manager, None, None).unwrap();
+        assert_eq!(server.state().preload_session_id, None);
     }
 }

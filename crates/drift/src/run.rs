@@ -11,17 +11,14 @@ use clap::Parser;
 use drift_provider::{DriftProvider, DriftProviderConfig, TextGenerator};
 use drift_script::{DriftValue, Environment, Interpreter, ScriptParser};
 use drift_script_ai::DriftScriptAi;
+use drift_script_signing::{VerifyError, verify_script_any};
 use drift_tools::McpClientManager;
-use drift_script_signing::{verify_script_any, VerifyError};
 
-use crate::debug_proxy::{default_provider_base_url, parse_upstream_url, DebugProxy};
+use crate::debug_proxy::{DebugProxy, default_provider_base_url, parse_upstream_url};
 
 /// Global scripts directory under the user's home directory.
 fn global_scripts_dir() -> PathBuf {
-    dirs::home_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".drift")
-        .join("scripts")
+    dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")).join(".drift").join("scripts")
 }
 
 /// Resolve a script name/path to an actual file on disk.
@@ -118,10 +115,10 @@ pub fn list_scripts() -> Result<(), Box<dyn std::error::Error>> {
     let mut found = false;
 
     let print_script = |name: &str, tag: &str, cfg: Option<ScriptConfig>| {
-        let desc = cfg.as_ref()
-            .and_then(|c| c.description.as_deref())
-            .unwrap_or("(no description)");
-        let version = cfg.as_ref()
+        let desc =
+            cfg.as_ref().and_then(|c| c.description.as_deref()).unwrap_or("(no description)");
+        let version = cfg
+            .as_ref()
             .and_then(|c| c.version.as_deref())
             .map(|v| format!(" [v{}]", v))
             .unwrap_or_default();
@@ -140,7 +137,9 @@ pub fn list_scripts() -> Result<(), Box<dyn std::error::Error>> {
     // Local scripts (CWD)
     for entry in glob::glob("**/*.drift")? {
         let path = entry?;
-        if !path.is_file() { continue; }
+        if !path.is_file() {
+            continue;
+        }
         found = true;
         let name = path.display().to_string();
         print_script(&name, "local", extract_script_config(&path));
@@ -154,11 +153,7 @@ pub fn list_scripts() -> Result<(), Box<dyn std::error::Error>> {
             let path = entry?;
             found = true;
             // Strip the global prefix for cleaner display
-            let name = path
-                .strip_prefix(&global)
-                .unwrap_or(&path)
-                .display()
-                .to_string();
+            let name = path.strip_prefix(&global).unwrap_or(&path).display().to_string();
             print_script(&name, "global", extract_script_config(&path));
         }
     }
@@ -208,10 +203,16 @@ fn extract_script_config(path: &std::path::Path) -> Option<ScriptConfig> {
                         "arguments" => {
                             if let drift_script::Expr::Array(items) = val {
                                 for item in items {
-                                    if let drift_script::ArrayElement::Expr(drift_script::Expr::Object(fields)) = item {
-                                        let name = fields.iter()
+                                    if let drift_script::ArrayElement::Expr(
+                                        drift_script::Expr::Object(fields),
+                                    ) = item
+                                    {
+                                        let name = fields
+                                            .iter()
                                             .filter_map(|p| match p {
-                                                drift_script::ObjectProperty::KeyValue(k, v) => Some((k.as_str(), v)),
+                                                drift_script::ObjectProperty::KeyValue(k, v) => {
+                                                    Some((k.as_str(), v))
+                                                }
                                                 _ => None,
                                             })
                                             .find(|(k, _)| *k == "name")
@@ -220,9 +221,12 @@ fn extract_script_config(path: &std::path::Path) -> Option<ScriptConfig> {
                                                 _ => None,
                                             })
                                             .unwrap_or_default();
-                                        let desc = fields.iter()
+                                        let desc = fields
+                                            .iter()
                                             .filter_map(|p| match p {
-                                                drift_script::ObjectProperty::KeyValue(k, v) => Some((k.as_str(), v)),
+                                                drift_script::ObjectProperty::KeyValue(k, v) => {
+                                                    Some((k.as_str(), v))
+                                                }
                                                 _ => None,
                                             })
                                             .find(|(k, _)| *k == "description")
@@ -258,9 +262,7 @@ pub async fn run_script(args: RunArgs) -> Result<(), Box<dyn std::error::Error>>
         return list_scripts();
     }
 
-    let given = args
-        .script
-        .ok_or("Error: <SCRIPT> argument is required (or use --list)")?;
+    let given = args.script.ok_or("Error: <SCRIPT> argument is required (or use --list)")?;
 
     let script_path = match resolve_script_path(&given) {
         Some(p) => p,
@@ -283,12 +285,18 @@ pub async fn run_script(args: RunArgs) -> Result<(), Box<dyn std::error::Error>>
                     eprintln!("  Or use --allow-untrusted to bypass verification.");
                 }
                 VerifyError::VerificationFailed => {
-                    eprintln!("Error: Script '{}' has an invalid signature.", script_path.display());
+                    eprintln!(
+                        "Error: Script '{}' has an invalid signature.",
+                        script_path.display()
+                    );
                     eprintln!("  The script may have been tampered with.");
                     eprintln!("  Use --allow-untrusted to bypass verification.");
                 }
                 VerifyError::NoTrustedKeys => {
-                    eprintln!("Error: No trusted public keys found to verify script '{}'.", script_path.display());
+                    eprintln!(
+                        "Error: No trusted public keys found to verify script '{}'.",
+                        script_path.display()
+                    );
                     eprintln!("  Generate keys with: drift keygen");
                     eprintln!("  Or add trusted keys to ~/.drift/keys/trusted/");
                     eprintln!("  Or use --allow-untrusted to bypass verification.");
@@ -353,10 +361,9 @@ pub async fn run_script(args: RunArgs) -> Result<(), Box<dyn std::error::Error>>
 
     // --trace-llm: route through local HTTP proxy to inspect raw request bodies
     if args.trace_llm {
-        let upstream = provider_builder
-            .base_url
-            .clone()
-            .or_else(|| default_provider_base_url(&provider_builder.provider_type).map(String::from));
+        let upstream = provider_builder.base_url.clone().or_else(|| {
+            default_provider_base_url(&provider_builder.provider_type).map(String::from)
+        });
 
         match upstream {
             Some(url) => {
@@ -396,9 +403,7 @@ pub async fn run_script(args: RunArgs) -> Result<(), Box<dyn std::error::Error>>
     let boxed: Box<dyn TextGenerator> = Box::new(provider);
     let mcp_manager = Arc::new(McpClientManager::new());
     super::auto_connect_mcp_servers(&mcp_manager).await;
-    let tool_registry = Arc::new(tokio::sync::Mutex::new(
-        super::build_tool_registry(),
-    ));
+    let tool_registry = Arc::new(tokio::sync::Mutex::new(super::build_tool_registry()));
     let ai = DriftScriptAi::builder()
         .with_acp(Arc::new(drift_core::SessionManager::new()))
         .with_mcp(mcp_manager)
@@ -418,11 +423,7 @@ pub async fn run_script(args: RunArgs) -> Result<(), Box<dyn std::error::Error>>
     // Inject process.env and process.args — merges into the stdlib process object
     inject_process(&env, &args.env_vars, &args.script_args);
 
-    tracing::info!(
-        "Executing script (provider={}, model={})...",
-        run_provider,
-        run_model
-    );
+    tracing::info!("Executing script (provider={}, model={})...", run_provider, run_model);
     interpreter.evaluate(&stmts).await?;
     tracing::info!("Script execution complete.");
 
@@ -440,33 +441,19 @@ fn inject_process(env: &Arc<Environment>, vars: &[String], script_args: &[String
     let mut process_env = HashMap::new();
     for pair in vars {
         if let Some((k, v)) = pair.split_once('=') {
-            process_env.insert(
-                k.to_string(),
-                DriftValue::String(Arc::new(v.to_string())),
-            );
+            process_env.insert(k.to_string(), DriftValue::String(Arc::new(v.to_string())));
         }
     }
     if !process_env.is_empty() {
-        process_obj.insert(
-            "env".to_string(),
-            DriftValue::Object(process_env),
-        );
+        process_obj.insert("env".to_string(), DriftValue::Object(process_env));
     }
 
     // process.args — first element is the script path (convention)
-    let args: Vec<DriftValue> = script_args
-        .iter()
-        .map(|a| DriftValue::String(Arc::new(a.clone())))
-        .collect();
-    process_obj.insert(
-        "args".to_string(),
-        DriftValue::Array(args),
-    );
+    let args: Vec<DriftValue> =
+        script_args.iter().map(|a| DriftValue::String(Arc::new(a.clone()))).collect();
+    process_obj.insert("args".to_string(), DriftValue::Array(args));
 
-    env.define_const(
-        "process".to_string(),
-        DriftValue::Object(process_obj),
-    );
+    env.define_const("process".to_string(), DriftValue::Object(process_obj));
 }
 
 #[cfg(test)]
@@ -499,11 +486,7 @@ export const config = {
     #[test]
     fn test_extract_description_no_config() {
         let dir = tempfile::tempdir().unwrap();
-        let path = write_script(
-            &dir,
-            "simple.drift",
-            "const x = 1;\nconsole.log(x);\n",
-        );
+        let path = write_script(&dir, "simple.drift", "const x = 1;\nconsole.log(x);\n");
         let desc = extract_script_description(&path);
         assert_eq!(desc, None);
     }
@@ -519,11 +502,7 @@ export const config = {
     #[tokio::test]
     async fn test_run_check_valid_script() {
         let dir = tempfile::tempdir().unwrap();
-        let path = write_script(
-            &dir,
-            "valid.drift",
-            "const x = 42;\nconsole.log(x);\n",
-        );
+        let path = write_script(&dir, "valid.drift", "const x = 42;\nconsole.log(x);\n");
         // Use a mock provider that doesn't need real API keys for --check
         // --check only parses, doesn't create a provider or execute
         let args = RunArgs {
@@ -693,20 +672,15 @@ function main(ctx) {
     #[test]
     fn test_extract_description_non_exported_config() {
         let dir = tempfile::tempdir().unwrap();
-        let path = write_script(
-            &dir,
-            "local.drift",
-            r#"const config = { description: "Local only" };"#,
-        );
+        let path =
+            write_script(&dir, "local.drift", r#"const config = { description: "Local only" };"#);
         let desc = extract_script_description(&path);
         assert_eq!(desc, Some("Local only".to_string()));
     }
 
     // --- Script signing verification tests ---
 
-    use drift_script_signing::{
-        generate_keypair_at, sign_script_with_key, verify_script_with_key,
-    };
+    use drift_script_signing::{generate_keypair_at, sign_script_with_key, verify_script_with_key};
 
     #[test]
     fn test_run_args_allow_untrusted_default() {
@@ -756,10 +730,8 @@ function main(ctx) {
         let pub_path = dir.path().join("test_key.pub");
         generate_keypair_at(&priv_path, &pub_path).unwrap();
 
-        let signing_key =
-            drift_script_signing::load_signing_key_from(&priv_path).unwrap();
-        let verifying_key =
-            drift_script_signing::load_verifying_key_from(&pub_path).unwrap();
+        let signing_key = drift_script_signing::load_signing_key_from(&priv_path).unwrap();
+        let verifying_key = drift_script_signing::load_verifying_key_from(&pub_path).unwrap();
 
         let script_path = write_script(&dir, "test.drift", "const x = 42;\nconsole.log(x);\n");
 
@@ -775,10 +747,8 @@ function main(ctx) {
         let pub_path = dir.path().join("test_key.pub");
         generate_keypair_at(&priv_path, &pub_path).unwrap();
 
-        let signing_key =
-            drift_script_signing::load_signing_key_from(&priv_path).unwrap();
-        let verifying_key =
-            drift_script_signing::load_verifying_key_from(&pub_path).unwrap();
+        let signing_key = drift_script_signing::load_signing_key_from(&priv_path).unwrap();
+        let verifying_key = drift_script_signing::load_verifying_key_from(&pub_path).unwrap();
 
         let script_path = write_script(&dir, "test.drift", "const x = 42;\nconsole.log(x);\n");
 
@@ -804,17 +774,13 @@ function main(ctx) {
         let pub_path = dir.path().join("test_key.pub");
         generate_keypair_at(&priv_path, &pub_path).unwrap();
 
-        let verifying_key =
-            drift_script_signing::load_verifying_key_from(&pub_path).unwrap();
+        let verifying_key = drift_script_signing::load_verifying_key_from(&pub_path).unwrap();
 
         let script_path = write_script(&dir, "test.drift", "const x = 42;\nconsole.log(x);\n");
 
         let result = verify_script_with_key(&script_path, &verifying_key);
         assert!(result.is_err());
-        assert!(matches!(
-            result.unwrap_err(),
-            drift_script_signing::VerifyError::NoSignature
-        ));
+        assert!(matches!(result.unwrap_err(), drift_script_signing::VerifyError::NoSignature));
     }
 
     #[test]
@@ -835,20 +801,17 @@ function main(ctx) {
 
         sign_script_with_key(&script_path, &keys[1]).unwrap();
 
-        let trusted_keys =
-            drift_script_signing::load_trusted_keys_from(&trusted_dir).unwrap();
+        let trusted_keys = drift_script_signing::load_trusted_keys_from(&trusted_dir).unwrap();
         assert_eq!(trusted_keys.len(), 3);
 
-        let result = drift_script_signing::verify_script_with_trusted_keys_from(
-            &script_path,
-            &trusted_keys,
-        );
+        let result =
+            drift_script_signing::verify_script_with_trusted_keys_from(&script_path, &trusted_keys);
         assert!(result.is_ok());
     }
 
     #[test]
     fn test_signature_line_extraction_boundary() {
-        use drift_script_signing::{extract_signature, SIGNATURE_PREFIX};
+        use drift_script_signing::{SIGNATURE_PREFIX, extract_signature};
 
         let test_cases = vec![
             ("// drift-sig: abc123", Some("abc123")),
@@ -863,12 +826,7 @@ function main(ctx) {
         ];
 
         for (input, expected) in test_cases {
-            assert_eq!(
-                extract_signature(input),
-                expected,
-                "Failed for input: '{}'",
-                input
-            );
+            assert_eq!(extract_signature(input), expected, "Failed for input: '{}'", input);
         }
 
         assert_eq!(SIGNATURE_PREFIX, "// drift-sig:");

@@ -4,12 +4,14 @@
 //! and permission enforcement within the workflow system.
 
 use drift_core::observers::{StepContext, StepObserver};
-use drift_core::workflow::{Step, StepOutput, StepType, TransitionRule, WorkflowDefinition, WorkflowEngine, WorkflowGlobals};
-use drift_core::permissions::{Permission, PermissionSet, PermissionError};
+use drift_core::permissions::{Permission, PermissionError, PermissionSet};
+use drift_core::workflow::{
+    Step, StepOutput, StepType, TransitionRule, WorkflowDefinition, WorkflowEngine, WorkflowGlobals,
+};
 use drift_core::{SessionId, SessionManager};
 use serde_json::json;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 use tempfile::TempDir;
 
@@ -53,14 +55,15 @@ steps:
     transitions:
       - condition: on_complete
         next: end
-"#.to_string()
+"#
+    .to_string()
 }
 
 #[tokio::test]
 async fn test_complete_workflow_execution_from_yaml_file() {
     let temp_dir = TempDir::new().expect("Failed to create temp directory");
     let workflow_path = temp_dir.path().join("test_workflow.yaml");
-    
+
     std::fs::write(&workflow_path, create_test_workflow_yaml())
         .expect("Failed to write workflow file");
 
@@ -92,12 +95,10 @@ async fn test_complete_workflow_execution_from_yaml_file() {
 
     let mut engine = WorkflowEngine::new();
     let session_id = SessionId("test-session-001".to_string());
-    
-    engine.start_workflow(session_id.clone(), workflow.clone())
-        .expect("Failed to start workflow");
 
-    let active_workflow = engine.get_workflow(&session_id)
-        .expect("Workflow should be active");
+    engine.start_workflow(session_id.clone(), workflow.clone()).expect("Failed to start workflow");
+
+    let active_workflow = engine.get_workflow(&session_id).expect("Workflow should be active");
     assert_eq!(active_workflow.definition.name, "integration-test-workflow");
     assert_eq!(active_workflow.iteration_count, 0);
     assert!(active_workflow.step_outputs.is_empty());
@@ -118,32 +119,27 @@ async fn test_workflow_step_execution_with_transitions() {
                 id: "step1".to_string(),
                 step_type: StepType::Initialize,
                 config: json!({"goal": "test"}),
-                transitions: vec![
-                    TransitionRule {
-                        condition: "on_complete".to_string(),
-                        next: "step2".to_string(),
-                    },
-                ],
+                transitions: vec![TransitionRule {
+                    condition: "on_complete".to_string(),
+                    next: "step2".to_string(),
+                }],
             },
             Step {
                 id: "step2".to_string(),
                 step_type: StepType::ShellCommand,
                 config: json!({"command": "true"}),
-                transitions: vec![
-                    TransitionRule {
-                        condition: "on_success".to_string(),
-                        next: "end".to_string(),
-                    },
-                ],
+                transitions: vec![TransitionRule {
+                    condition: "on_success".to_string(),
+                    next: "end".to_string(),
+                }],
             },
         ],
     };
 
     let mut engine = WorkflowEngine::new();
     let session_id = SessionId("transition-test-session".to_string());
-    
-    engine.start_workflow(session_id.clone(), workflow.clone())
-        .expect("Failed to start workflow");
+
+    engine.start_workflow(session_id.clone(), workflow.clone()).expect("Failed to start workflow");
 
     let step1_output = StepOutput {
         step_id: "step1".to_string(),
@@ -152,7 +148,8 @@ async fn test_workflow_step_execution_with_transitions() {
         data: json!({}),
     };
 
-    let next_step = WorkflowEngine::evaluate_transitions(&workflow.steps[0].transitions, &step1_output);
+    let next_step =
+        WorkflowEngine::evaluate_transitions(&workflow.steps[0].transitions, &step1_output);
     assert_eq!(next_step, Some("step2".to_string()));
 
     let step2_output = StepOutput {
@@ -162,7 +159,8 @@ async fn test_workflow_step_execution_with_transitions() {
         data: json!({"exit_code": 0}),
     };
 
-    let next_step = WorkflowEngine::evaluate_transitions(&workflow.steps[1].transitions, &step2_output);
+    let next_step =
+        WorkflowEngine::evaluate_transitions(&workflow.steps[1].transitions, &step2_output);
     assert_eq!(next_step, Some("end".to_string()));
 }
 
@@ -179,26 +177,22 @@ async fn test_workflow_yaml_roundtrip() {
             max_tool_iterations: Some(5),
             timeout_seconds: Some(300),
         },
-        steps: vec![
-            Step {
-                id: "init".to_string(),
-                step_type: StepType::Initialize,
-                config: json!({"goal": "Roundtrip test"}),
-                transitions: vec![
-                    TransitionRule {
-                        condition: "on_complete".to_string(),
-                        next: "end".to_string(),
-                    },
-                ],
-            },
-        ],
+        steps: vec![Step {
+            id: "init".to_string(),
+            step_type: StepType::Initialize,
+            config: json!({"goal": "Roundtrip test"}),
+            transitions: vec![TransitionRule {
+                condition: "on_complete".to_string(),
+                next: "end".to_string(),
+            }],
+        }],
     };
 
     let yaml_str = serde_yaml::to_string(&original).expect("Failed to serialize to YAML");
     std::fs::write(&workflow_path, yaml_str).expect("Failed to write YAML file");
 
-    let loaded = WorkflowDefinition::from_file(&workflow_path)
-        .expect("Failed to load workflow from file");
+    let loaded =
+        WorkflowDefinition::from_file(&workflow_path).expect("Failed to load workflow from file");
 
     assert_eq!(loaded.name, original.name);
     assert_eq!(loaded.description, original.description);
@@ -280,9 +274,7 @@ struct PanickingObserver {
 
 impl PanickingObserver {
     fn new() -> Self {
-        Self {
-            call_count: Arc::new(AtomicU32::new(0)),
-        }
+        Self { call_count: Arc::new(AtomicU32::new(0)) }
     }
 }
 
@@ -294,19 +286,14 @@ impl StepObserver for PanickingObserver {
 }
 
 fn make_test_step(id: &str, step_type: StepType) -> Step {
-    Step {
-        id: id.to_string(),
-        step_type,
-        config: json!({}),
-        transitions: vec![],
-    }
+    Step { id: id.to_string(), step_type, config: json!({}), transitions: vec![] }
 }
 
 #[tokio::test]
 async fn test_observer_receives_lifecycle_callbacks() {
     let mut engine = WorkflowEngine::new();
     let observer = Arc::new(RecordingObserver::new());
-    
+
     engine.register_observer(Box::new(observer.clone()));
     assert_eq!(engine.observer_count(), 1);
 
@@ -321,10 +308,7 @@ async fn test_observer_receives_lifecycle_callbacks() {
     engine.start_workflow(session_id.clone(), workflow).unwrap();
 
     let test_step = make_test_step("test_step", StepType::AgentTurn);
-    let context = StepContext {
-        iteration_count: 0,
-        total_iterations: 0,
-    };
+    let context = StepContext { iteration_count: 0, total_iterations: 0 };
 
     let result = engine
         .execute_step_with_observers(&session_id, &test_step, &context, || async {
@@ -350,7 +334,7 @@ async fn test_observer_receives_lifecycle_callbacks() {
 async fn test_observer_receives_error_callback() {
     let mut engine = WorkflowEngine::new();
     let observer = Arc::new(RecordingObserver::new());
-    
+
     engine.register_observer(Box::new(observer.clone()));
 
     let session_id = SessionId("error-test".to_string());
@@ -364,10 +348,7 @@ async fn test_observer_receives_error_callback() {
     engine.start_workflow(session_id.clone(), workflow).unwrap();
 
     let test_step = make_test_step("error_step", StepType::ShellCommand);
-    let context = StepContext {
-        iteration_count: 0,
-        total_iterations: 0,
-    };
+    let context = StepContext { iteration_count: 0, total_iterations: 0 };
 
     let result = engine
         .execute_step_with_observers(&session_id, &test_step, &context, || async {
@@ -387,11 +368,11 @@ async fn test_observer_receives_error_callback() {
 #[tokio::test]
 async fn test_observer_panic_isolation() {
     let mut engine = WorkflowEngine::new();
-    
+
     let panicking_observer = PanickingObserver::new();
     let panicking_count = panicking_observer.call_count.clone();
     engine.register_observer(Box::new(panicking_observer));
-    
+
     let normal_observer = Arc::new(RecordingObserver::new());
     engine.register_observer(Box::new(normal_observer.clone()));
 
@@ -408,10 +389,7 @@ async fn test_observer_panic_isolation() {
     engine.start_workflow(session_id.clone(), workflow).unwrap();
 
     let test_step = make_test_step("step1", StepType::Initialize);
-    let context = StepContext {
-        iteration_count: 0,
-        total_iterations: 0,
-    };
+    let context = StepContext { iteration_count: 0, total_iterations: 0 };
 
     let result = engine
         .execute_step_with_observers(&session_id, &test_step, &context, || async {
@@ -425,19 +403,27 @@ async fn test_observer_panic_isolation() {
         .await;
 
     assert!(result.is_ok(), "Step execution should succeed despite observer panic");
-    assert_eq!(panicking_count.load(Ordering::SeqCst), 1, "Panicking observer should have been called");
-    assert_eq!(normal_observer.start_count(), 1, "Normal observer should still receive start callback");
+    assert_eq!(
+        panicking_count.load(Ordering::SeqCst),
+        1,
+        "Panicking observer should have been called"
+    );
+    assert_eq!(
+        normal_observer.start_count(),
+        1,
+        "Normal observer should still receive start callback"
+    );
     assert_eq!(normal_observer.end_count(), 1, "Normal observer should still receive end callback");
 }
 
 #[tokio::test]
 async fn test_multiple_observers_call_order() {
     let mut engine = WorkflowEngine::new();
-    
+
     let observer1 = Arc::new(RecordingObserver::new());
     let observer2 = Arc::new(RecordingObserver::new());
     let observer3 = Arc::new(RecordingObserver::new());
-    
+
     engine.register_observer(Box::new(observer1.clone()));
     engine.register_observer(Box::new(observer2.clone()));
     engine.register_observer(Box::new(observer3.clone()));
@@ -453,10 +439,7 @@ async fn test_multiple_observers_call_order() {
     engine.start_workflow(session_id.clone(), workflow).unwrap();
 
     let test_step = make_test_step("step_a", StepType::AgentTurn);
-    let context = StepContext {
-        iteration_count: 0,
-        total_iterations: 0,
-    };
+    let context = StepContext { iteration_count: 0, total_iterations: 0 };
 
     engine
         .execute_step_with_observers(&session_id, &test_step, &context, || async {
@@ -473,7 +456,7 @@ async fn test_multiple_observers_call_order() {
     assert_eq!(observer1.start_count(), 1);
     assert_eq!(observer2.start_count(), 1);
     assert_eq!(observer3.start_count(), 1);
-    
+
     assert_eq!(observer1.end_count(), 1);
     assert_eq!(observer2.end_count(), 1);
     assert_eq!(observer3.end_count(), 1);
@@ -482,7 +465,7 @@ async fn test_multiple_observers_call_order() {
 #[tokio::test]
 async fn test_clear_observers() {
     let mut engine = WorkflowEngine::new();
-    
+
     engine.register_observer(Box::new(RecordingObserver::new()));
     engine.register_observer(Box::new(RecordingObserver::new()));
     assert_eq!(engine.observer_count(), 2);
@@ -507,8 +490,12 @@ fn test_permission_set_allows_authorized_operations() {
     permissions.allow("shell:exec:ls");
     permissions.allow("llm:chat");
 
-    assert!(check_permission(&permissions, &Permission::FsRead("/tmp/test.txt".to_string())).is_ok());
-    assert!(check_permission(&permissions, &Permission::FsRead("/tmp/subdir/file".to_string())).is_ok());
+    assert!(
+        check_permission(&permissions, &Permission::FsRead("/tmp/test.txt".to_string())).is_ok()
+    );
+    assert!(
+        check_permission(&permissions, &Permission::FsRead("/tmp/subdir/file".to_string())).is_ok()
+    );
     assert!(check_permission(&permissions, &Permission::ShellExec("echo".to_string())).is_ok());
     assert!(check_permission(&permissions, &Permission::ShellExec("ls".to_string())).is_ok());
     assert!(check_permission(&permissions, &Permission::LlmChat).is_ok());
@@ -520,11 +507,18 @@ fn test_permission_set_denies_unauthorized_operations() {
     permissions.allow("fs:read:/tmp/*");
     permissions.allow("shell:exec:echo");
 
-    assert!(check_permission(&permissions, &Permission::FsRead("/etc/passwd".to_string())).is_err());
+    assert!(
+        check_permission(&permissions, &Permission::FsRead("/etc/passwd".to_string())).is_err()
+    );
     assert!(check_permission(&permissions, &Permission::FsWrite("/tmp/file".to_string())).is_err());
     assert!(check_permission(&permissions, &Permission::ShellExec("rm".to_string())).is_err());
-    assert!(check_permission(&permissions, &Permission::ShellExec("rm -rf /".to_string())).is_err());
-    assert!(check_permission(&permissions, &Permission::HttpFetch("https://example.com".to_string())).is_err());
+    assert!(
+        check_permission(&permissions, &Permission::ShellExec("rm -rf /".to_string())).is_err()
+    );
+    assert!(
+        check_permission(&permissions, &Permission::HttpFetch("https://example.com".to_string()))
+            .is_err()
+    );
     assert!(check_permission(&permissions, &Permission::AcpCreate).is_err());
 }
 
@@ -535,9 +529,16 @@ fn test_permission_deny_pattern_overrides_allow() {
     permissions.deny("fs:read:/secret/*");
 
     assert!(check_permission(&permissions, &Permission::FsRead("/tmp/file".to_string())).is_ok());
-    assert!(check_permission(&permissions, &Permission::FsRead("/public/file".to_string())).is_ok());
-    assert!(check_permission(&permissions, &Permission::FsRead("/secret/data".to_string())).is_err());
-    assert!(check_permission(&permissions, &Permission::FsRead("/secret/subdir/file".to_string())).is_err());
+    assert!(
+        check_permission(&permissions, &Permission::FsRead("/public/file".to_string())).is_ok()
+    );
+    assert!(
+        check_permission(&permissions, &Permission::FsRead("/secret/data".to_string())).is_err()
+    );
+    assert!(
+        check_permission(&permissions, &Permission::FsRead("/secret/subdir/file".to_string()))
+            .is_err()
+    );
 }
 
 #[test]
@@ -547,13 +548,32 @@ fn test_permission_wildcard_patterns() {
     permissions.allow("http:fetch:https://*");
 
     assert!(check_permission(&permissions, &Permission::ShellExec("git".to_string())).is_ok());
-    assert!(check_permission(&permissions, &Permission::ShellExec("git status".to_string())).is_ok());
-    assert!(check_permission(&permissions, &Permission::ShellExec("git commit".to_string())).is_ok());
+    assert!(
+        check_permission(&permissions, &Permission::ShellExec("git status".to_string())).is_ok()
+    );
+    assert!(
+        check_permission(&permissions, &Permission::ShellExec("git commit".to_string())).is_ok()
+    );
     assert!(check_permission(&permissions, &Permission::ShellExec("grep".to_string())).is_err());
 
-    assert!(check_permission(&permissions, &Permission::HttpFetch("https://api.example.com".to_string())).is_ok());
-    assert!(check_permission(&permissions, &Permission::HttpFetch("https://www.example.com".to_string())).is_ok());
-    assert!(check_permission(&permissions, &Permission::HttpFetch("http://malicious.com".to_string())).is_err());
+    assert!(
+        check_permission(
+            &permissions,
+            &Permission::HttpFetch("https://api.example.com".to_string())
+        )
+        .is_ok()
+    );
+    assert!(
+        check_permission(
+            &permissions,
+            &Permission::HttpFetch("https://www.example.com".to_string())
+        )
+        .is_ok()
+    );
+    assert!(
+        check_permission(&permissions, &Permission::HttpFetch("http://malicious.com".to_string()))
+            .is_err()
+    );
 }
 
 #[test]
@@ -583,9 +603,13 @@ steps:
         next: end
 "#;
 
-    let workflow: WorkflowDefinition = serde_yaml::from_str(yaml).expect("Failed to parse workflow");
+    let workflow: WorkflowDefinition =
+        serde_yaml::from_str(yaml).expect("Failed to parse workflow");
     assert_eq!(workflow.name, "permission-workflow");
-    assert_eq!(workflow.globals.tools, Some(vec!["file_read".to_string(), "file_write".to_string()]));
+    assert_eq!(
+        workflow.globals.tools,
+        Some(vec!["file_read".to_string(), "file_write".to_string()])
+    );
 
     let allowed_tools = workflow.globals.tools.unwrap();
     assert!(allowed_tools.contains(&"file_read".to_string()));
@@ -602,11 +626,14 @@ fn test_permission_set_from_allowed_patterns() {
         "llm:chat",
     ]);
 
-    assert!(check_permission(&permissions, &Permission::FsRead("/workspace/src/main.rs".to_string())).is_ok());
+    assert!(
+        check_permission(&permissions, &Permission::FsRead("/workspace/src/main.rs".to_string()))
+            .is_ok()
+    );
     assert!(check_permission(&permissions, &Permission::ShellExec("echo".to_string())).is_ok());
     assert!(check_permission(&permissions, &Permission::ShellExec("cat".to_string())).is_ok());
     assert!(check_permission(&permissions, &Permission::LlmChat).is_ok());
-    
+
     assert!(check_permission(&permissions, &Permission::FsRead("/etc/hosts".to_string())).is_err());
     assert!(check_permission(&permissions, &Permission::ShellExec("rm".to_string())).is_err());
 }
@@ -629,13 +656,23 @@ allow llm:chat
 
     let permissions = PermissionSet::parse(input).expect("Failed to parse permission set");
 
-    assert!(check_permission(&permissions, &Permission::FsRead("/workspace/src/lib.rs".to_string())).is_ok());
-    assert!(check_permission(&permissions, &Permission::FsRead("/workspace/secret/key".to_string())).is_err());
-    assert!(check_permission(&permissions, &Permission::ShellExec("git status".to_string())).is_ok());
+    assert!(
+        check_permission(&permissions, &Permission::FsRead("/workspace/src/lib.rs".to_string()))
+            .is_ok()
+    );
+    assert!(
+        check_permission(&permissions, &Permission::FsRead("/workspace/secret/key".to_string()))
+            .is_err()
+    );
+    assert!(
+        check_permission(&permissions, &Permission::ShellExec("git status".to_string())).is_ok()
+    );
     assert!(check_permission(&permissions, &Permission::ShellExec("echo".to_string())).is_ok());
     assert!(check_permission(&permissions, &Permission::ShellExec("ls".to_string())).is_ok());
     assert!(check_permission(&permissions, &Permission::LlmChat).is_ok());
-    assert!(check_permission(&permissions, &Permission::ShellExec("rm -rf /".to_string())).is_err());
+    assert!(
+        check_permission(&permissions, &Permission::ShellExec("rm -rf /".to_string())).is_err()
+    );
 }
 
 // ============================================================================
@@ -645,7 +682,7 @@ allow llm:chat
 #[tokio::test]
 async fn test_workflow_engine_with_session_manager() {
     let session_manager = SessionManager::new();
-    
+
     let session = session_manager
         .create_session_with_id("workflow-session", "Workflow Test Session".to_string())
         .await;
@@ -654,22 +691,21 @@ async fn test_workflow_engine_with_session_manager() {
         name: "session-workflow".to_string(),
         description: Some("Workflow tied to a session".to_string()),
         globals: WorkflowGlobals::default(),
-        steps: vec![
-            Step {
-                id: "init".to_string(),
-                step_type: StepType::Initialize,
-                config: json!({"goal": "Session integration test"}),
-                transitions: vec![],
-            },
-        ],
+        steps: vec![Step {
+            id: "init".to_string(),
+            step_type: StepType::Initialize,
+            config: json!({"goal": "Session integration test"}),
+            transitions: vec![],
+        }],
     };
 
     let mut engine = WorkflowEngine::new();
-    engine.start_workflow(session.id.clone(), workflow.clone())
+    engine
+        .start_workflow(session.id.clone(), workflow.clone())
         .expect("Failed to start workflow for session");
 
-    let active_workflow = engine.get_workflow(&session.id)
-        .expect("Workflow should be active for session");
+    let active_workflow =
+        engine.get_workflow(&session.id).expect("Workflow should be active for session");
     assert_eq!(active_workflow.definition.name, "session-workflow");
     assert_eq!(active_workflow.session_id, session.id);
 }
@@ -679,12 +715,10 @@ async fn test_multiple_sessions_with_workflows() {
     let session_manager = SessionManager::new();
     let mut engine = WorkflowEngine::new();
 
-    let session1 = session_manager
-        .create_session_with_id("session-1", "First Session".to_string())
-        .await;
-    let session2 = session_manager
-        .create_session_with_id("session-2", "Second Session".to_string())
-        .await;
+    let session1 =
+        session_manager.create_session_with_id("session-1", "First Session".to_string()).await;
+    let session2 =
+        session_manager.create_session_with_id("session-2", "Second Session".to_string()).await;
 
     let workflow1 = WorkflowDefinition {
         name: "workflow-a".to_string(),

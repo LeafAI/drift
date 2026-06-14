@@ -20,10 +20,7 @@ impl Span {
 
 impl From<oxc_span::Span> for Span {
     fn from(s: oxc_span::Span) -> Self {
-        Self {
-            start: s.start,
-            end: s.end,
-        }
+        Self { start: s.start, end: s.end }
     }
 }
 
@@ -141,42 +138,14 @@ pub enum Expr {
     Ident(String),
     Array(Vec<ArrayElement>),
     Object(Vec<ObjectProperty>),
-    Lambda {
-        async_: bool,
-        params: Vec<Param>,
-        body: LambdaBody,
-    },
-    Call {
-        callee: Box<Expr>,
-        args: Vec<Expr>,
-    },
-    Member {
-        object: Box<Expr>,
-        property: String,
-    },
-    Index {
-        object: Box<Expr>,
-        index: Box<Expr>,
-    },
-    Unary {
-        op: UnaryOp,
-        operand: Box<Expr>,
-    },
-    Binary {
-        op: BinaryOp,
-        left: Box<Expr>,
-        right: Box<Expr>,
-    },
-    Conditional {
-        cond: Box<Expr>,
-        then: Box<Expr>,
-        else_: Box<Expr>,
-    },
-    Assign {
-        target: Box<Expr>,
-        op: AssignOp,
-        value: Box<Expr>,
-    },
+    Lambda { async_: bool, params: Vec<Param>, body: LambdaBody },
+    Call { callee: Box<Expr>, args: Vec<Expr> },
+    Member { object: Box<Expr>, property: String },
+    Index { object: Box<Expr>, index: Box<Expr> },
+    Unary { op: UnaryOp, operand: Box<Expr> },
+    Binary { op: BinaryOp, left: Box<Expr>, right: Box<Expr> },
+    Conditional { cond: Box<Expr>, then: Box<Expr>, else_: Box<Expr> },
+    Assign { target: Box<Expr>, op: AssignOp, value: Box<Expr> },
     Await(Box<Expr>),
     Template(Vec<TemplatePart>),
     Regex { pattern: String, flags: String },

@@ -40,10 +40,7 @@ fn native_fs_read() -> NativeFn {
                 Ok(content) => {
                     let mut map = HashMap::new();
                     map.insert("path".to_string(), DriftValue::String(Arc::new(path)));
-                    map.insert(
-                        "content".to_string(),
-                        DriftValue::String(Arc::new(content)),
-                    );
+                    map.insert("content".to_string(), DriftValue::String(Arc::new(content)));
                     DriftValue::Object(map)
                 }
                 Err(e) => error_object(&format!("fs.read: failed to read '{}': {}", path, e)),
@@ -66,11 +63,12 @@ fn native_fs_write() -> NativeFn {
 
             let p = Path::new(&path);
             if let Some(parent) = p.parent()
-                && let Err(e) = std::fs::create_dir_all(parent) {
-                    return error_object(&format!(
-                        "fs.write: failed to create parent directories for '{}': {}",
-                        path, e
-                    ));
+                && let Err(e) = std::fs::create_dir_all(parent)
+            {
+                return error_object(&format!(
+                    "fs.write: failed to create parent directories for '{}': {}",
+                    path, e
+                ));
             }
 
             match std::fs::write(&path, &content) {
@@ -103,11 +101,12 @@ fn native_fs_append() -> NativeFn {
 
             let p = Path::new(&path);
             if let Some(parent) = p.parent()
-                && let Err(e) = std::fs::create_dir_all(parent) {
-                    return error_object(&format!(
-                        "fs.append: failed to create parent directories for '{}': {}",
-                        path, e
-                    ));
+                && let Err(e) = std::fs::create_dir_all(parent)
+            {
+                return error_object(&format!(
+                    "fs.append: failed to create parent directories for '{}': {}",
+                    path, e
+                ));
             }
 
             match std::fs::OpenOptions::new().create(true).append(true).open(&path) {
@@ -129,10 +128,7 @@ fn native_fs_append() -> NativeFn {
                         )),
                     }
                 }
-                Err(e) => error_object(&format!(
-                    "fs.append: failed to open '{}': {}",
-                    path, e
-                )),
+                Err(e) => error_object(&format!("fs.append: failed to open '{}': {}", path, e)),
             }
         })
     })
@@ -152,11 +148,12 @@ fn native_fs_copy() -> NativeFn {
 
             let dst_path = Path::new(&dst);
             if let Some(parent) = dst_path.parent()
-                && let Err(e) = std::fs::create_dir_all(parent) {
-                    return error_object(&format!(
-                        "fs.copy: failed to create parent directories for '{}': {}",
-                        dst, e
-                    ));
+                && let Err(e) = std::fs::create_dir_all(parent)
+            {
+                return error_object(&format!(
+                    "fs.copy: failed to create parent directories for '{}': {}",
+                    dst, e
+                ));
             }
 
             match std::fs::copy(&src, &dst) {
@@ -167,10 +164,9 @@ fn native_fs_copy() -> NativeFn {
                     map.insert("bytesCopied".to_string(), DriftValue::Number(bytes as f64));
                     DriftValue::Object(map)
                 }
-                Err(e) => error_object(&format!(
-                    "fs.copy: failed to copy '{}' to '{}': {}",
-                    src, dst, e
-                )),
+                Err(e) => {
+                    error_object(&format!("fs.copy: failed to copy '{}' to '{}': {}", src, dst, e))
+                }
             }
         })
     })
@@ -190,11 +186,12 @@ fn native_fs_move() -> NativeFn {
 
             let dst_path = Path::new(&dst);
             if let Some(parent) = dst_path.parent()
-                && let Err(e) = std::fs::create_dir_all(parent) {
-                    return error_object(&format!(
-                        "fs.move: failed to create parent directories for '{}': {}",
-                        dst, e
-                    ));
+                && let Err(e) = std::fs::create_dir_all(parent)
+            {
+                return error_object(&format!(
+                    "fs.move: failed to create parent directories for '{}': {}",
+                    dst, e
+                ));
             }
 
             match std::fs::rename(&src, &dst) {
@@ -205,10 +202,9 @@ fn native_fs_move() -> NativeFn {
                     map.insert("moved".to_string(), DriftValue::Bool(true));
                     DriftValue::Object(map)
                 }
-                Err(e) => error_object(&format!(
-                    "fs.move: failed to move '{}' to '{}': {}",
-                    src, dst, e
-                )),
+                Err(e) => {
+                    error_object(&format!("fs.move: failed to move '{}' to '{}': {}", src, dst, e))
+                }
             }
         })
     })
@@ -223,11 +219,8 @@ fn native_fs_delete() -> NativeFn {
             };
 
             let p = Path::new(&path);
-            let result = if p.is_dir() {
-                std::fs::remove_dir_all(p)
-            } else {
-                std::fs::remove_file(p)
-            };
+            let result =
+                if p.is_dir() { std::fs::remove_dir_all(p) } else { std::fs::remove_file(p) };
 
             match result {
                 Ok(()) => {
@@ -236,9 +229,7 @@ fn native_fs_delete() -> NativeFn {
                     map.insert("deleted".to_string(), DriftValue::Bool(true));
                     DriftValue::Object(map)
                 }
-                Err(e) => {
-                    error_object(&format!("fs.delete: failed to delete '{}': {}", path, e))
-                }
+                Err(e) => error_object(&format!("fs.delete: failed to delete '{}': {}", path, e)),
             }
         })
     })
@@ -272,7 +263,7 @@ fn native_fs_info() -> NativeFn {
                     return error_object(&format!(
                         "fs.info: failed to get metadata for '{}': {}",
                         path, e
-                    ))
+                    ));
                 }
             };
 
@@ -335,10 +326,7 @@ fn native_fs_glob() -> NativeFn {
             }
 
             let mut map = HashMap::new();
-            map.insert(
-                "pattern".to_string(),
-                DriftValue::String(Arc::new(pattern)),
-            );
+            map.insert("pattern".to_string(), DriftValue::String(Arc::new(pattern)));
             map.insert("matches".to_string(), DriftValue::Array(entries.clone()));
             map.insert("count".to_string(), DriftValue::Number(entries.len() as f64));
             DriftValue::Object(map)
@@ -366,10 +354,7 @@ fn native_fs_grep() -> NativeFn {
             let matcher = match grep_regex::RegexMatcher::new(&pattern) {
                 Ok(m) => m,
                 Err(e) => {
-                    return error_object(&format!(
-                        "fs.grep: invalid pattern '{}': {}",
-                        pattern, e
-                    ))
+                    return error_object(&format!("fs.grep: invalid pattern '{}': {}", pattern, e));
                 }
             };
 
@@ -392,10 +377,7 @@ fn native_fs_grep() -> NativeFn {
                     let mut searcher = grep_searcher::Searcher::new();
                     let sink = grep_searcher::sinks::UTF8(|lnum, line| {
                         let mut m = HashMap::new();
-                        m.insert(
-                            "lineNumber".to_string(),
-                            DriftValue::Number(lnum as f64),
-                        );
+                        m.insert("lineNumber".to_string(), DriftValue::Number(lnum as f64));
                         m.insert(
                             "content".to_string(),
                             DriftValue::String(Arc::new(line.trim_end().to_string())),
@@ -412,14 +394,9 @@ fn native_fs_grep() -> NativeFn {
                         let mut file_map = HashMap::new();
                         file_map.insert(
                             "file".to_string(),
-                            DriftValue::String(Arc::new(
-                                file_path.to_string_lossy().to_string(),
-                            )),
+                            DriftValue::String(Arc::new(file_path.to_string_lossy().to_string())),
                         );
-                        file_map.insert(
-                            "matches".to_string(),
-                            DriftValue::Array(file_matches),
-                        );
+                        file_map.insert("matches".to_string(), DriftValue::Array(file_matches));
                         all_file_matches.push(DriftValue::Object(file_map));
                     }
                 }
@@ -428,15 +405,9 @@ fn native_fs_grep() -> NativeFn {
             let total_files = all_file_matches.len();
             let mut map = HashMap::new();
             map.insert("path".to_string(), DriftValue::String(Arc::new(path)));
-            map.insert(
-                "pattern".to_string(),
-                DriftValue::String(Arc::new(pattern)),
-            );
+            map.insert("pattern".to_string(), DriftValue::String(Arc::new(pattern)));
             map.insert("files".to_string(), DriftValue::Array(all_file_matches));
-            map.insert(
-                "totalFiles".to_string(),
-                DriftValue::Number(total_files as f64),
-            );
+            map.insert("totalFiles".to_string(), DriftValue::Number(total_files as f64));
             DriftValue::Object(map)
         })
     })
@@ -509,10 +480,7 @@ fn native_fs_read_lines() -> NativeFn {
                     map.insert("count".to_string(), DriftValue::Number(sliced.len() as f64));
                     DriftValue::Object(map)
                 }
-                Err(e) => error_object(&format!(
-                    "fs.readLines: failed to read '{}': {}",
-                    path, e
-                )),
+                Err(e) => error_object(&format!("fs.readLines: failed to read '{}': {}", path, e)),
             }
         })
     })
@@ -550,7 +518,7 @@ fn native_fs_join() -> NativeFn {
 mod tests {
     use super::*;
     use std::io::Write;
-    use tempfile::{tempdir, NamedTempFile};
+    use tempfile::{NamedTempFile, tempdir};
 
     async fn call_native(fn_: &NativeFn, args: Vec<DriftValue>) -> DriftValue {
         fn_(args).await
@@ -568,7 +536,9 @@ mod tests {
         .await;
 
         if let DriftValue::Object(map) = result {
-            assert!(matches!(map.get("content"), Some(DriftValue::String(s)) if s.as_str() == "hello world"));
+            assert!(
+                matches!(map.get("content"), Some(DriftValue::String(s)) if s.as_str() == "hello world")
+            );
         } else {
             panic!("expected object, got {:?}", result);
         }
@@ -840,11 +810,8 @@ mod tests {
         std::fs::write(dir.path().join("c.rs"), "c").unwrap();
 
         let pattern = format!("{}/*.txt", dir.path().to_str().unwrap());
-        let result = call_native(
-            &native_fs_glob(),
-            vec![DriftValue::String(Arc::new(pattern))],
-        )
-        .await;
+        let result =
+            call_native(&native_fs_glob(), vec![DriftValue::String(Arc::new(pattern))]).await;
 
         if let DriftValue::Object(map) = result {
             assert!(matches!(map.get("count"), Some(DriftValue::Number(n)) if *n == 2.0));
@@ -1106,11 +1073,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_fs_read_wrong_arg_type() {
-        let result = call_native(
-            &native_fs_read(),
-            vec![DriftValue::Number(42.0)],
-        )
-        .await;
+        let result = call_native(&native_fs_read(), vec![DriftValue::Number(42.0)]).await;
 
         if let DriftValue::Object(map) = result {
             assert!(map.get("error").is_some());
@@ -1210,10 +1173,7 @@ mod tests {
     async fn test_fs_join_wrong_type() {
         let result = call_native(
             &native_fs_join(),
-            vec![
-                DriftValue::String(Arc::new("/tmp".to_string())),
-                DriftValue::Number(42.0),
-            ],
+            vec![DriftValue::String(Arc::new("/tmp".to_string())), DriftValue::Number(42.0)],
         )
         .await;
         if let DriftValue::Object(map) = result {

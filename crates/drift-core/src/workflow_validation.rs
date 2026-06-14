@@ -27,9 +27,8 @@ pub fn validate_workflow(workflow: &WorkflowDefinition) -> Result<(), Vec<Valida
     let mut errors = Vec::new();
 
     if workflow.steps.is_empty() {
-        errors.push(ValidationError {
-            message: "workflow must have at least one step".to_string(),
-        });
+        errors
+            .push(ValidationError { message: "workflow must have at least one step".to_string() });
         return Err(errors);
     }
 
@@ -38,22 +37,12 @@ pub fn validate_workflow(workflow: &WorkflowDefinition) -> Result<(), Vec<Valida
     validate_transitions(workflow, &mut errors);
     validate_step_configs(workflow, &mut errors);
 
-    if errors.is_empty() {
-        Ok(())
-    } else {
-        Err(errors)
-    }
+    if errors.is_empty() { Ok(()) } else { Err(errors) }
 }
 
 fn validate_required_step_types(workflow: &WorkflowDefinition, errors: &mut Vec<ValidationError>) {
-    let has_initialize = workflow
-        .steps
-        .iter()
-        .any(|s| matches!(s.step_type, StepType::Initialize));
-    let has_evaluate = workflow
-        .steps
-        .iter()
-        .any(|s| matches!(s.step_type, StepType::Evaluate));
+    let has_initialize = workflow.steps.iter().any(|s| matches!(s.step_type, StepType::Initialize));
+    let has_evaluate = workflow.steps.iter().any(|s| matches!(s.step_type, StepType::Evaluate));
 
     if !has_initialize {
         errors.push(ValidationError {
@@ -73,16 +62,12 @@ fn validate_step_ids(workflow: &WorkflowDefinition, errors: &mut Vec<ValidationE
 
     for step in &workflow.steps {
         if step.id.is_empty() {
-            errors.push(ValidationError {
-                message: "step id must not be empty".to_string(),
-            });
+            errors.push(ValidationError { message: "step id must not be empty".to_string() });
             continue;
         }
 
         if !seen_ids.insert(&step.id) {
-            errors.push(ValidationError {
-                message: format!("duplicate step id: '{}'", step.id),
-            });
+            errors.push(ValidationError { message: format!("duplicate step id: '{}'", step.id) });
         }
     }
 }
@@ -152,12 +137,7 @@ mod tests {
     }
 
     fn make_step(id: &str, step_type: StepType, config: serde_json::Value) -> Step {
-        Step {
-            id: id.into(),
-            step_type,
-            config,
-            transitions: Vec::new(),
-        }
+        Step { id: id.into(), step_type, config, transitions: Vec::new() }
     }
 
     fn make_step_with_transitions(
@@ -166,12 +146,7 @@ mod tests {
         config: serde_json::Value,
         transitions: Vec<TransitionRule>,
     ) -> Step {
-        Step {
-            id: id.into(),
-            step_type,
-            config,
-            transitions,
-        }
+        Step { id: id.into(), step_type, config, transitions }
     }
 
     #[test]
@@ -195,32 +170,22 @@ mod tests {
 
     #[test]
     fn test_missing_initialize() {
-        let workflow = make_workflow(vec![make_step(
-            "check",
-            StepType::Evaluate,
-            serde_json::json!({}),
-        )]);
+        let workflow =
+            make_workflow(vec![make_step("check", StepType::Evaluate, serde_json::json!({}))]);
         let result = validate_workflow(&workflow);
         assert!(result.is_err());
         let errors = result.unwrap_err();
-        assert!(errors
-            .iter()
-            .any(|e| e.message.contains("'initialize' step")));
+        assert!(errors.iter().any(|e| e.message.contains("'initialize' step")));
     }
 
     #[test]
     fn test_missing_evaluate() {
-        let workflow = make_workflow(vec![make_step(
-            "init",
-            StepType::Initialize,
-            serde_json::json!({}),
-        )]);
+        let workflow =
+            make_workflow(vec![make_step("init", StepType::Initialize, serde_json::json!({}))]);
         let result = validate_workflow(&workflow);
         assert!(result.is_err());
         let errors = result.unwrap_err();
-        assert!(errors
-            .iter()
-            .any(|e| e.message.contains("'evaluate' step")));
+        assert!(errors.iter().any(|e| e.message.contains("'evaluate' step")));
     }
 
     #[test]
@@ -274,10 +239,7 @@ mod tests {
                 "init",
                 StepType::Initialize,
                 serde_json::json!({}),
-                vec![TransitionRule {
-                    condition: "on_complete".into(),
-                    next: "end".into(),
-                }],
+                vec![TransitionRule { condition: "on_complete".into(), next: "end".into() }],
             ),
             make_step("check", StepType::Evaluate, serde_json::json!({})),
         ]);
@@ -294,9 +256,7 @@ mod tests {
         let result = validate_workflow(&workflow);
         assert!(result.is_err());
         let errors = result.unwrap_err();
-        assert!(errors
-            .iter()
-            .any(|e| e.message.contains("missing required 'command'")));
+        assert!(errors.iter().any(|e| e.message.contains("missing required 'command'")));
     }
 
     #[test]
@@ -309,9 +269,7 @@ mod tests {
         let result = validate_workflow(&workflow);
         assert!(result.is_err());
         let errors = result.unwrap_err();
-        assert!(errors
-            .iter()
-            .any(|e| e.message.contains("missing required 'url'")));
+        assert!(errors.iter().any(|e| e.message.contains("missing required 'url'")));
     }
 
     #[test]
@@ -324,9 +282,7 @@ mod tests {
         let result = validate_workflow(&workflow);
         assert!(result.is_err());
         let errors = result.unwrap_err();
-        assert!(errors
-            .iter()
-            .any(|e| e.message.contains("missing required 'tool_name'")));
+        assert!(errors.iter().any(|e| e.message.contains("missing required 'tool_name'")));
     }
 
     #[test]
@@ -337,10 +293,7 @@ mod tests {
                 "dup",
                 StepType::ShellCommand,
                 serde_json::json!({}),
-                vec![TransitionRule {
-                    condition: "on_complete".into(),
-                    next: "nowhere".into(),
-                }],
+                vec![TransitionRule { condition: "on_complete".into(), next: "nowhere".into() }],
             ),
             make_step("dup", StepType::ShellCommand, serde_json::json!({})),
         ]);
@@ -348,12 +301,8 @@ mod tests {
         assert!(result.is_err());
         let errors = result.unwrap_err();
         assert!(errors.len() >= 5, "Expected at least 5 errors, got {}", errors.len());
-        assert!(errors
-            .iter()
-            .any(|e| e.message.contains("'initialize' step")));
-        assert!(errors
-            .iter()
-            .any(|e| e.message.contains("'evaluate' step")));
+        assert!(errors.iter().any(|e| e.message.contains("'initialize' step")));
+        assert!(errors.iter().any(|e| e.message.contains("'evaluate' step")));
         assert!(errors.iter().any(|e| e.message.contains("must not be empty")));
         assert!(errors.iter().any(|e| e.message.contains("duplicate step id")));
         assert!(errors.iter().any(|e| e.message.contains("dangling transition")));
@@ -361,9 +310,7 @@ mod tests {
 
     #[test]
     fn test_validation_error_display() {
-        let err = ValidationError {
-            message: "test error message".to_string(),
-        };
+        let err = ValidationError { message: "test error message".to_string() };
         assert_eq!(err.to_string(), "test error message");
     }
 }

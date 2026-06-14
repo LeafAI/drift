@@ -55,17 +55,11 @@ pub fn extract_signature(content: &str) -> Option<&str> {
 /// Extracts the content and signature from a script.
 ///
 /// Returns a tuple of (signable_content, signature_base64).
-pub fn extract_content_and_signature(
-    content: &str,
-) -> Result<(String, String), VerifyError> {
-    let signature = extract_signature(content)
-        .ok_or(VerifyError::NoSignature)?
-        .to_string();
+pub fn extract_content_and_signature(content: &str) -> Result<(String, String), VerifyError> {
+    let signature = extract_signature(content).ok_or(VerifyError::NoSignature)?.to_string();
 
     if signature.is_empty() {
-        return Err(VerifyError::InvalidSignatureFormat(
-            "Signature is empty".to_string(),
-        ));
+        return Err(VerifyError::InvalidSignatureFormat("Signature is empty".to_string()));
     }
 
     let signable_content = extract_signable_content(content);
@@ -97,9 +91,7 @@ pub fn verify_content_with_key(
     hasher.update(content.as_bytes());
     let hash = hasher.finalize();
 
-    verifying_key
-        .verify(&hash, &signature)
-        .map_err(|_| VerifyError::VerificationFailed)?;
+    verifying_key.verify(&hash, &signature).map_err(|_| VerifyError::VerificationFailed)?;
 
     Ok(())
 }
@@ -365,7 +357,8 @@ mod tests {
         let signing_key = generate_test_keypair(&dir, "test");
         let verifying_key = signing_key.verifying_key();
 
-        let script_path = create_test_script(&dir, "test.drift", "const x = 42;\nconsole.log(x);\n");
+        let script_path =
+            create_test_script(&dir, "test.drift", "const x = 42;\nconsole.log(x);\n");
 
         sign_script_with_key(&script_path, &signing_key).unwrap();
         assert!(verify_script_with_key(&script_path, &verifying_key).is_ok());
@@ -377,7 +370,8 @@ mod tests {
         let signing_key = generate_test_keypair(&dir, "test");
         let verifying_key = signing_key.verifying_key();
 
-        let script_path = create_test_script(&dir, "test.drift", "const x = 42;\nconsole.log(x);\n");
+        let script_path =
+            create_test_script(&dir, "test.drift", "const x = 42;\nconsole.log(x);\n");
 
         sign_script_with_key(&script_path, &signing_key).unwrap();
 
@@ -415,13 +409,15 @@ mod tests {
 
         fs::write(
             &pub_path1,
-            base64::engine::general_purpose::STANDARD.encode(signing_key1.verifying_key().as_bytes())
+            base64::engine::general_purpose::STANDARD
+                .encode(signing_key1.verifying_key().as_bytes())
                 + "\n",
         )
         .unwrap();
         fs::write(
             &pub_path2,
-            base64::engine::general_purpose::STANDARD.encode(signing_key2.verifying_key().as_bytes())
+            base64::engine::general_purpose::STANDARD
+                .encode(signing_key2.verifying_key().as_bytes())
                 + "\n",
         )
         .unwrap();
@@ -458,12 +454,7 @@ mod tests {
         ];
 
         for (input, expected) in test_cases {
-            assert_eq!(
-                extract_signature(input),
-                expected,
-                "Failed for input: '{}'",
-                input
-            );
+            assert_eq!(extract_signature(input), expected, "Failed for input: '{}'", input);
         }
     }
 

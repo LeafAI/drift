@@ -40,12 +40,7 @@ impl Vm {
     /// Run a compiled chunk. Returns the final value or a delegation request.
     pub fn run(&mut self, chunk: Arc<Chunk>) -> VmResult {
         // Push the initial frame
-        self.frames.push(CallFrame::new(
-            chunk,
-            0,
-            Vec::new(),
-            Some(self.globals.clone()),
-        ));
+        self.frames.push(CallFrame::new(chunk, 0, Vec::new(), Some(self.globals.clone())));
 
         loop {
             if self.frames.is_empty() {
@@ -245,7 +240,9 @@ impl Vm {
                 OpCode::MergeObject => {
                     let source = self.stack.pop().unwrap_or(DriftValue::Null);
                     let mut base = self.stack.pop().unwrap_or(DriftValue::Null);
-                    if let (DriftValue::Object(base_map), DriftValue::Object(source_map)) = (&mut base, &source) {
+                    if let (DriftValue::Object(base_map), DriftValue::Object(source_map)) =
+                        (&mut base, &source)
+                    {
                         for (k, v) in source_map {
                             base_map.insert(k.clone(), v.clone());
                         }
@@ -272,10 +269,7 @@ impl Vm {
                 OpCode::GetMember => {
                     let idx = inst.operand() as usize;
                     let name_val = chunk.constants.get(idx).cloned();
-                    let prop = name_val
-                        .as_ref()
-                        .map(|v| v.to_string_value())
-                        .unwrap_or_default();
+                    let prop = name_val.as_ref().map(|v| v.to_string_value()).unwrap_or_default();
                     let obj = self.stack.pop().unwrap_or(DriftValue::Undefined);
                     match obj {
                         DriftValue::Object(map) => {
@@ -290,10 +284,7 @@ impl Vm {
                 OpCode::SetMember => {
                     let idx = inst.operand() as usize;
                     let name_val = chunk.constants.get(idx).cloned();
-                    let prop = name_val
-                        .as_ref()
-                        .map(|v| v.to_string_value())
-                        .unwrap_or_default();
+                    let prop = name_val.as_ref().map(|v| v.to_string_value()).unwrap_or_default();
                     let val = self.stack.pop().unwrap_or(DriftValue::Undefined);
                     let obj = self.stack.pop().unwrap_or(DriftValue::Undefined);
                     match obj {
@@ -385,15 +376,14 @@ impl Vm {
             DriftValue::Function(func) => {
                 if func.async_ {
                     // Collect args and delegate to tree-walker
-                    let args: Vec<DriftValue> = self
-                        .stack
-                        .drain(callee_idx + 1..)
-                        .take(arg_count)
-                        .collect();
+                    let args: Vec<DriftValue> =
+                        self.stack.drain(callee_idx + 1..).take(arg_count).collect();
                     let func_val = self.stack.pop().unwrap();
                     // Return the function and args for the tree-walker
                     if let DriftValue::Function(f) = func_val {
-                        return Err(VmResult::DelegateToTreeWalker(Box::new(DelegateToTreeWalkerData { func: f, args })));
+                        return Err(VmResult::DelegateToTreeWalker(Box::new(
+                            DelegateToTreeWalkerData { func: f, args },
+                        )));
                     }
                     Ok(())
                 } else {
@@ -401,11 +391,8 @@ impl Vm {
                 }
             }
             DriftValue::NativeFunction(native) => {
-                let args: Vec<DriftValue> = self
-                    .stack
-                    .drain(callee_idx + 1..)
-                    .take(arg_count)
-                    .collect();
+                let args: Vec<DriftValue> =
+                    self.stack.drain(callee_idx + 1..).take(arg_count).collect();
                 self.stack.truncate(callee_idx);
                 // Run native function synchronously
                 let result = futures::executor::block_on(native(args));
@@ -432,11 +419,8 @@ impl Vm {
 
         if let Some(chunk) = compiled_chunk {
             // VM-compiled function call
-            let args: Vec<DriftValue> = self
-                .stack
-                .drain(callee_idx + 1..)
-                .take(arg_count)
-                .collect();
+            let args: Vec<DriftValue> =
+                self.stack.drain(callee_idx + 1..).take(arg_count).collect();
             self.stack.truncate(callee_idx); // remove function reference
 
             let stack_start = self.stack.len();
@@ -461,11 +445,8 @@ impl Vm {
             Ok(())
         } else {
             // Tree-walker function — delegate
-            let args: Vec<DriftValue> = self
-                .stack
-                .drain(callee_idx + 1..)
-                .take(arg_count)
-                .collect();
+            let args: Vec<DriftValue> =
+                self.stack.drain(callee_idx + 1..).take(arg_count).collect();
             self.stack.truncate(callee_idx);
             Err(VmResult::DelegateToTreeWalker(Box::new(DelegateToTreeWalkerData { func, args })))
         }
@@ -551,22 +532,13 @@ impl Vm {
         let b = self.stack.pop().unwrap_or(DriftValue::Undefined);
         let a = self.stack.pop().unwrap_or(DriftValue::Undefined);
 
-        let op = BinaryOpCode::from_byte(sub_op)
-            .unwrap_or(BinaryOpCode::Add);
+        let op = BinaryOpCode::from_byte(sub_op).unwrap_or(BinaryOpCode::Add);
 
         let result = match op {
-            BinaryOpCode::Eq => {
-                DriftValue::Bool(a == b)
-            }
-            BinaryOpCode::NotEq => {
-                DriftValue::Bool(a != b)
-            }
-            BinaryOpCode::StrictEq => {
-                DriftValue::Bool(Self::strict_eq(&a, &b))
-            }
-            BinaryOpCode::StrictNotEq => {
-                DriftValue::Bool(!Self::strict_eq(&a, &b))
-            }
+            BinaryOpCode::Eq => DriftValue::Bool(a == b),
+            BinaryOpCode::NotEq => DriftValue::Bool(a != b),
+            BinaryOpCode::StrictEq => DriftValue::Bool(Self::strict_eq(&a, &b)),
+            BinaryOpCode::StrictNotEq => DriftValue::Bool(!Self::strict_eq(&a, &b)),
             BinaryOpCode::Lt => Self::compare(&a, &b, |x, y| x < y)?,
             BinaryOpCode::Gt => Self::compare(&a, &b, |x, y| x > y)?,
             BinaryOpCode::Lte => Self::compare(&a, &b, |x, y| x <= y)?,
@@ -596,23 +568,17 @@ impl Vm {
             UnaryOpCode::Not => DriftValue::Bool(!val.is_truthy()),
             UnaryOpCode::Negate => match val {
                 DriftValue::Number(n) => DriftValue::Number(-n),
-                _ => {
-                    return Err(RuntimeError::Type(
-                        "cannot negate non-number value".to_string(),
-                    ))
-                }
+                _ => return Err(RuntimeError::Type("cannot negate non-number value".to_string())),
             },
             UnaryOpCode::Plus => match val {
                 DriftValue::Number(n) => DriftValue::Number(n),
                 _ => {
                     return Err(RuntimeError::Type(
                         "cannot apply unary plus to non-number value".to_string(),
-                    ))
+                    ));
                 }
             },
-            UnaryOpCode::Typeof => {
-                DriftValue::String(Arc::new(val.type_name().to_string()))
-            }
+            UnaryOpCode::Typeof => DriftValue::String(Arc::new(val.type_name().to_string())),
         };
 
         self.stack.push(result);
@@ -628,25 +594,13 @@ impl Vm {
 
         match meta {
             Some(DriftValue::Object(meta_map)) => {
-                let name = meta_map
-                    .get("name")
-                    .map(|v| v.to_string_value())
-                    .unwrap_or_default();
-                let async_ = meta_map
-                    .get("async")
-                    .map(|v| v.is_truthy())
-                    .unwrap_or(false);
-                let upvalue_count = meta_map
-                    .get("upvalue_count")
-                    .and_then(|v| v.to_number())
-                    .unwrap_or(0.0) as u16;
-                let arg_count = meta_map
-                    .get("arg_count")
-                    .and_then(|v| v.to_number())
-                    .unwrap_or(0.0) as u16;
-                let chunk_data = meta_map
-                    .get("__chunk_data")
-                    .map(|v| v.to_string_value());
+                let name = meta_map.get("name").map(|v| v.to_string_value()).unwrap_or_default();
+                let async_ = meta_map.get("async").map(|v| v.is_truthy()).unwrap_or(false);
+                let upvalue_count =
+                    meta_map.get("upvalue_count").and_then(|v| v.to_number()).unwrap_or(0.0) as u16;
+                let arg_count =
+                    meta_map.get("arg_count").and_then(|v| v.to_number()).unwrap_or(0.0) as u16;
+                let chunk_data = meta_map.get("__chunk_data").map(|v| v.to_string_value());
 
                 // Capture current stack upvalues
                 // Phase 5a: capture by stack slot for now
@@ -662,9 +616,13 @@ impl Vm {
                     async_,
                     params: Vec::new(), // params are encoded in the chunk
                     body: Vec::new(),   // body is the chunk
-                    closure: self.frames.last().unwrap().closure_env.clone().unwrap_or_else(|| {
-                        Arc::new(Environment::new())
-                    }),
+                    closure: self
+                        .frames
+                        .last()
+                        .unwrap()
+                        .closure_env
+                        .clone()
+                        .unwrap_or_else(|| Arc::new(Environment::new())),
                     compiled_chunk: None,
                     compiled_upvalues: Vec::new(),
                 };
@@ -703,12 +661,12 @@ impl Vm {
     where
         F: Fn(f64, f64) -> bool,
     {
-        let a_num = a.to_number().ok_or_else(|| {
-            RuntimeError::Type("cannot compare non-number values".to_string())
-        })?;
-        let b_num = b.to_number().ok_or_else(|| {
-            RuntimeError::Type("cannot compare non-number values".to_string())
-        })?;
+        let a_num = a
+            .to_number()
+            .ok_or_else(|| RuntimeError::Type("cannot compare non-number values".to_string()))?;
+        let b_num = b
+            .to_number()
+            .ok_or_else(|| RuntimeError::Type("cannot compare non-number values".to_string()))?;
         Ok(DriftValue::Bool(f(a_num, b_num)))
     }
 
@@ -718,15 +676,9 @@ impl Vm {
             (DriftValue::String(x), DriftValue::String(y)) => {
                 Ok(DriftValue::String(Arc::new(format!("{}{}", x, y))))
             }
-            (DriftValue::String(x), y) => {
-                Ok(DriftValue::String(Arc::new(format!("{}{}", x, y))))
-            }
-            (x, DriftValue::String(y)) => {
-                Ok(DriftValue::String(Arc::new(format!("{}{}", x, y))))
-            }
-            _ => Err(RuntimeError::Type(
-                "cannot add non-number/string values".to_string(),
-            )),
+            (DriftValue::String(x), y) => Ok(DriftValue::String(Arc::new(format!("{}{}", x, y)))),
+            (x, DriftValue::String(y)) => Ok(DriftValue::String(Arc::new(format!("{}{}", x, y)))),
+            _ => Err(RuntimeError::Type("cannot add non-number/string values".to_string())),
         }
     }
 
@@ -752,9 +704,7 @@ mod tests {
 
     fn run_script(source: &str) -> VmResult {
         let stmts = ScriptParser::new().parse(source).expect("parse failed");
-        let chunk = Compiler::new()
-            .compile_module(&stmts)
-            .expect("compile failed");
+        let chunk = Compiler::new().compile_module(&stmts).expect("compile failed");
         let globals = Arc::new(Environment::new());
         let mut vm = Vm::new(globals);
         vm.run(Arc::new(chunk))
@@ -910,10 +860,7 @@ mod tests {
 
     #[test]
     fn test_vm_while_loop() {
-        expect_number(
-            run_script("let i = 0; while (i < 3) { i = i + 1; } i;"),
-            3.0,
-        );
+        expect_number(run_script("let i = 0; while (i < 3) { i = i + 1; } i;"), 3.0);
     }
 
     #[test]
@@ -921,9 +868,7 @@ mod tests {
         // Simple non-capturing function should compile and run
         let source = "function add(a, b) { return a + b; } add(2, 3);";
         let stmts = ScriptParser::new().parse(source).expect("parse failed");
-        let chunk = Compiler::new()
-            .compile_module(&stmts)
-            .expect("compile failed");
+        let chunk = Compiler::new().compile_module(&stmts).expect("compile failed");
         let globals = Arc::new(Environment::new());
         let mut vm = Vm::new(globals);
         let result = vm.run(Arc::new(chunk));
@@ -941,17 +886,11 @@ mod tests {
 
     #[test]
     fn test_vm_template_literal() {
-        expect_string(
-            run_script("const name = 'world'; `Hello ${name}!`;"),
-            "Hello world!",
-        );
+        expect_string(run_script("const name = 'world'; `Hello ${name}!`;"), "Hello world!");
     }
 
     #[test]
     fn test_vm_nested_blocks() {
-        expect_number(
-            run_script("const x = 1; { const x = 2; } x;"),
-            1.0,
-        );
+        expect_number(run_script("const x = 1; { const x = 2; } x;"), 1.0);
     }
 }

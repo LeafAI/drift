@@ -32,11 +32,8 @@ impl MemoryBinding {
 
         let cwd = std::env::current_dir().ok()?;
         let sanitized = sanitize_path(&cwd);
-        let project_path = home
-            .join(".drift")
-            .join("projects")
-            .join(sanitized)
-            .join("memories.yaml");
+        let project_path =
+            home.join(".drift").join("projects").join(sanitized).join("memories.yaml");
         let project_manager = MemoryManager::with_storage(project_path);
 
         Some(Self {
@@ -50,10 +47,7 @@ impl MemoryBinding {
         user_manager: Arc<Mutex<MemoryManager>>,
         project_manager: Arc<Mutex<MemoryManager>>,
     ) -> Self {
-        Self {
-            user_manager,
-            project_manager,
-        }
+        Self { user_manager, project_manager }
     }
 
     /// Returns the user memory manager for external access.
@@ -139,10 +133,7 @@ fn create_memory_object(manager: Arc<Mutex<MemoryManager>>) -> HashMap<String, D
                         "content".to_string(),
                         DriftValue::String(Arc::new(e.content.clone())),
                     );
-                    obj.insert(
-                        "timestamp".to_string(),
-                        DriftValue::Number(e.timestamp as f64),
-                    );
+                    obj.insert("timestamp".to_string(), DriftValue::Number(e.timestamp as f64));
                     DriftValue::Object(obj)
                 })
                 .collect();
@@ -168,10 +159,7 @@ fn create_memory_object(manager: Arc<Mutex<MemoryManager>>) -> HashMap<String, D
                         "content".to_string(),
                         DriftValue::String(Arc::new(entry.content.clone())),
                     );
-                    obj.insert(
-                        "timestamp".to_string(),
-                        DriftValue::Number(entry.timestamp as f64),
-                    );
+                    obj.insert("timestamp".to_string(), DriftValue::Number(entry.timestamp as f64));
                     DriftValue::Object(obj)
                 }
                 None => make_error(&format!("Memory '{}' not found", id)),
@@ -259,10 +247,7 @@ impl BindingProvider for MemoryBinding {
 fn make_error(message: &str) -> DriftValue {
     let mut obj = HashMap::new();
     obj.insert("success".to_string(), DriftValue::Bool(false));
-    obj.insert(
-        "error".to_string(),
-        DriftValue::String(Arc::new(message.to_string())),
-    );
+    obj.insert("error".to_string(), DriftValue::String(Arc::new(message.to_string())));
     DriftValue::Object(obj)
 }
 
@@ -340,7 +325,8 @@ mod tests {
         binding.inject(&env);
 
         let add_fn = get_memory_fn(&env, "project", "add");
-        let result = add_fn(vec![DriftValue::String(Arc::new("project memory 1".to_string()))]).await;
+        let result =
+            add_fn(vec![DriftValue::String(Arc::new("project memory 1".to_string()))]).await;
 
         match result {
             DriftValue::Object(obj) => {
@@ -378,7 +364,8 @@ mod tests {
         binding.inject(&env);
 
         let add_fn = get_memory_fn(&env, "user", "add");
-        let add_result = add_fn(vec![DriftValue::String(Arc::new("test memory".to_string()))]).await;
+        let add_result =
+            add_fn(vec![DriftValue::String(Arc::new("test memory".to_string()))]).await;
 
         let id = match &add_result {
             DriftValue::Object(obj) => match obj.get("id").unwrap() {

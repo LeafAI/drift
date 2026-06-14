@@ -7,8 +7,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use drift_provider::{GenerateResponse, MockProvider, TextGenerator};
-use drift_script::{DriftValue, Interpreter, ScriptParser};
 use drift_script::value::NativeFn;
+use drift_script::{DriftValue, Interpreter, ScriptParser};
 use drift_script_ai::{DriftScriptAi, LlmBinding, McpBinding, MiddlewareHook};
 use tokio::sync::Mutex;
 
@@ -21,10 +21,7 @@ async fn run_script_with_ai(source: &str, ai: &DriftScriptAi) -> InterpretResult
     interp.evaluate(&stmts).await
 }
 
-async fn run_script_with_ai_and_stdlib(
-    source: &str,
-    ai: &DriftScriptAi,
-) -> InterpretResult {
+async fn run_script_with_ai_and_stdlib(source: &str, ai: &DriftScriptAi) -> InterpretResult {
     let stmts = ScriptParser::new().parse(source).expect("parse failed");
     let mut interp = Interpreter::new();
     let registry = drift_script_stdlib::BindingRegistry::new();
@@ -96,10 +93,7 @@ async fn test_llm_chat_basic_mock_response() {
 
     let result = run_script_with_ai(source, &ai).await.unwrap();
 
-    assert_eq!(
-        get_string_field(&result, "text").unwrap(),
-        "Hello from mock LLM!"
-    );
+    assert_eq!(get_string_field(&result, "text").unwrap(), "Hello from mock LLM!");
     assert!(get_bool_field(&result, "finished").unwrap());
 }
 
@@ -128,10 +122,7 @@ async fn test_llm_chat_returns_object_with_text_field() {
         DriftValue::Object(ref obj) => {
             assert!(matches!(obj.get("hasText").unwrap(), DriftValue::Bool(true)));
             assert!(matches!(obj.get("hasFinished").unwrap(), DriftValue::Bool(true)));
-            assert_eq!(
-                get_string_field(&result, "text").unwrap(),
-                "Response text here"
-            );
+            assert_eq!(get_string_field(&result, "text").unwrap(), "Response text here");
         }
         _ => panic!("Expected Object result"),
     }
@@ -180,7 +171,9 @@ async fn test_llm_chat_multiple_turns() {
                 _ => panic!("Expected string"),
             }
             match &arr[1] {
-                DriftValue::String(s) => assert_eq!(s.as_ref(), "I'm doing great, thanks for asking!"),
+                DriftValue::String(s) => {
+                    assert_eq!(s.as_ref(), "I'm doing great, thanks for asking!")
+                }
                 _ => panic!("Expected string"),
             }
             match &arr[2] {
@@ -253,10 +246,7 @@ async fn test_llm_stream_returns_chunks_and_text() {
             assert!(matches!(obj.get("hasChunks").unwrap(), DriftValue::Bool(true)));
             let chunk_count = get_number_field(&result, "chunkCount").unwrap();
             assert!(chunk_count > 0.0);
-            assert_eq!(
-                get_string_field(&result, "text").unwrap(),
-                "Streaming response text"
-            );
+            assert_eq!(get_string_field(&result, "text").unwrap(), "Streaming response text");
         }
         _ => panic!("Expected Object result"),
     }
@@ -321,10 +311,7 @@ async fn test_llm_exhausts_mock_responses() {
 
     let result = run_script_with_ai(source, &ai).await.unwrap();
 
-    assert!(matches!(
-        get_bool_field(&result, "success"),
-        Some(false)
-    ));
+    assert!(matches!(get_bool_field(&result, "success"), Some(false)));
     assert!(get_string_field(&result, "error").is_some());
 }
 
@@ -373,10 +360,7 @@ async fn test_llm_chat_with_tool_calls_response() {
                 get_string_field(&result, "text").unwrap(),
                 "Let me check the weather for you."
             );
-            assert_eq!(
-                get_string_field(&result, "toolName").unwrap(),
-                "get_weather"
-            );
+            assert_eq!(get_string_field(&result, "toolName").unwrap(), "get_weather");
             assert!(matches!(obj.get("finished").unwrap(), DriftValue::Bool(false)));
         }
         _ => panic!("Expected Object result"),
@@ -400,25 +384,16 @@ async fn test_mcp_mock_tool_direct_call() {
             };
 
             let mut result = HashMap::new();
-            result.insert(
-                "temperature".to_string(),
-                DriftValue::Number(72.0),
-            );
-            result.insert(
-                "condition".to_string(),
-                DriftValue::String(Arc::new("sunny".to_string())),
-            );
-            result.insert(
-                "city".to_string(),
-                DriftValue::String(Arc::new(city)),
-            );
+            result.insert("temperature".to_string(), DriftValue::Number(72.0));
+            result
+                .insert("condition".to_string(), DriftValue::String(Arc::new("sunny".to_string())));
+            result.insert("city".to_string(), DriftValue::String(Arc::new(city)));
             result.insert("success".to_string(), DriftValue::Bool(true));
             DriftValue::Object(result)
         })
     });
 
-    let mcp_binding =
-        McpBinding::with_mock_tools(vec![("get_weather".to_string(), get_weather)]);
+    let mcp_binding = McpBinding::with_mock_tools(vec![("get_weather".to_string(), get_weather)]);
 
     let ai = DriftScriptAi::builder().with_mcp_binding(mcp_binding).build();
 
@@ -430,14 +405,8 @@ async fn test_mcp_mock_tool_direct_call() {
     let result = run_script_with_ai(source, &ai).await.unwrap();
 
     assert!(get_bool_field(&result, "success").unwrap());
-    assert_eq!(
-        get_string_field(&result, "condition").unwrap(),
-        "sunny"
-    );
-    assert_eq!(
-        get_number_field(&result, "temperature").unwrap(),
-        72.0
-    );
+    assert_eq!(get_string_field(&result, "condition").unwrap(), "sunny");
+    assert_eq!(get_number_field(&result, "temperature").unwrap(), 72.0);
     assert_eq!(get_string_field(&result, "city").unwrap(), "New York");
 }
 
@@ -454,10 +423,7 @@ async fn test_mcp_mock_tool_call_via_call_method() {
             };
 
             let mut result = HashMap::new();
-            result.insert(
-                "echo".to_string(),
-                DriftValue::String(Arc::new(input.clone())),
-            );
+            result.insert("echo".to_string(), DriftValue::String(Arc::new(input.clone())));
             result.insert("success".to_string(), DriftValue::Bool(true));
             DriftValue::Object(result)
         })
@@ -475,10 +441,7 @@ async fn test_mcp_mock_tool_call_via_call_method() {
     let result = run_script_with_ai(source, &ai).await.unwrap();
 
     assert!(get_bool_field(&result, "success").unwrap());
-    assert_eq!(
-        get_string_field(&result, "echo").unwrap(),
-        "Hello MCP"
-    );
+    assert_eq!(get_string_field(&result, "echo").unwrap(), "Hello MCP");
 }
 
 #[tokio::test]
@@ -639,9 +602,7 @@ async fn test_workflow_define_and_run_simple() {
     let result = run_script_with_ai(source, &ai).await.unwrap();
 
     assert!(get_bool_field(&result, "success").unwrap());
-    assert!(get_string_field(&result, "text")
-        .unwrap()
-        .contains("initialized with goal"));
+    assert!(get_string_field(&result, "text").unwrap().contains("initialized with goal"));
     assert!(get_number_field(&result, "iterations").unwrap() > 0.0);
 }
 
@@ -773,14 +734,8 @@ async fn test_workflow_get_definition() {
 
     match result {
         DriftValue::Object(ref obj) => {
-            assert_eq!(
-                get_string_field(&result, "name").unwrap(),
-                "get-test"
-            );
-            assert_eq!(
-                get_number_field(&result, "step_count").unwrap(),
-                1.0
-            );
+            assert_eq!(get_string_field(&result, "name").unwrap(), "get-test");
+            assert_eq!(get_number_field(&result, "step_count").unwrap(), 1.0);
             if let Some(DriftValue::Array(steps)) = obj.get("steps") {
                 assert_eq!(steps.len(), 1);
                 if let DriftValue::Object(step_obj) = &steps[0] {
@@ -809,10 +764,7 @@ async fn test_workflow_run_nonexistent_returns_error() {
 
     let result = run_script_with_ai(source, &ai).await.unwrap();
 
-    assert!(matches!(
-        get_bool_field(&result, "success"),
-        Some(false)
-    ));
+    assert!(matches!(get_bool_field(&result, "success"), Some(false)));
     let error = get_string_field(&result, "error").unwrap();
     assert!(error.contains("not found"));
 }
@@ -835,10 +787,7 @@ async fn test_middleware_pre_request_modifies_messages() {
     let provider_arc: Arc<Mutex<Box<dyn TextGenerator>>> =
         Arc::new(Mutex::new(Box::new(mock_provider)));
 
-    let ai = DriftScriptAi::builder()
-        .with_llm(provider_arc)
-        .with_extensions()
-        .build();
+    let ai = DriftScriptAi::builder().with_llm(provider_arc).with_extensions().build();
 
     let extensions = ai.extensions().unwrap();
     let hooks = extensions.middleware_hooks();
@@ -857,9 +806,7 @@ async fn test_middleware_pre_request_modifies_messages() {
                     );
                     sys_msg.insert(
                         "content".to_string(),
-                        DriftValue::String(Arc::new(
-                            "PRE-MIDDLEWARE: Be concise.".to_string(),
-                        )),
+                        DriftValue::String(Arc::new("PRE-MIDDLEWARE: Be concise.".to_string())),
                     );
                     new_messages.insert(0, DriftValue::Object(sys_msg));
                     modified.insert("messages".to_string(), DriftValue::Array(new_messages));
@@ -870,10 +817,7 @@ async fn test_middleware_pre_request_modifies_messages() {
         })
     });
 
-    guard.push(MiddlewareHook {
-        pre_request: Some(pre),
-        post_response: None,
-    });
+    guard.push(MiddlewareHook { pre_request: Some(pre), post_response: None });
     drop(guard);
 
     let source = r#"
@@ -906,10 +850,7 @@ async fn test_middleware_post_response_modifies_response() {
     };
     let llm_binding = LlmBinding::with_mock(vec![mock_response]);
 
-    let ai = DriftScriptAi::builder()
-        .with_llm(llm_binding.provider())
-        .with_extensions()
-        .build();
+    let ai = DriftScriptAi::builder().with_llm(llm_binding.provider()).with_extensions().build();
 
     let extensions = ai.extensions().unwrap();
     let hooks = extensions.middleware_hooks();
@@ -934,10 +875,7 @@ async fn test_middleware_post_response_modifies_response() {
         })
     });
 
-    guard.push(MiddlewareHook {
-        pre_request: None,
-        post_response: Some(post),
-    });
+    guard.push(MiddlewareHook { pre_request: None, post_response: Some(post) });
     drop(guard);
 
     let source = r#"
@@ -975,10 +913,7 @@ async fn test_middleware_both_hooks_chain() {
     let pre_called_clone = pre_called.clone();
     let post_called_clone = post_called.clone();
 
-    let ai = DriftScriptAi::builder()
-        .with_llm(provider_arc)
-        .with_extensions()
-        .build();
+    let ai = DriftScriptAi::builder().with_llm(provider_arc).with_extensions().build();
 
     let extensions = ai.extensions().unwrap();
     let hooks = extensions.middleware_hooks();
@@ -1002,10 +937,7 @@ async fn test_middleware_both_hooks_chain() {
         })
     });
 
-    guard.push(MiddlewareHook {
-        pre_request: Some(pre),
-        post_response: Some(post),
-    });
+    guard.push(MiddlewareHook { pre_request: Some(pre), post_response: Some(post) });
     drop(guard);
 
     let source = r#"
@@ -1032,10 +964,7 @@ async fn test_middleware_stream_triggers_hooks() {
     let post_called = Arc::new(Mutex::new(false));
     let post_called_clone = post_called.clone();
 
-    let ai = DriftScriptAi::builder()
-        .with_llm(llm_binding.provider())
-        .with_extensions()
-        .build();
+    let ai = DriftScriptAi::builder().with_llm(llm_binding.provider()).with_extensions().build();
 
     let extensions = ai.extensions().unwrap();
     let hooks = extensions.middleware_hooks();
@@ -1051,10 +980,7 @@ async fn test_middleware_stream_triggers_hooks() {
                 if let Some(DriftValue::String(resp)) = modified.get("response") {
                     modified.insert(
                         "response".to_string(),
-                        DriftValue::String(Arc::new(format!(
-                            "[STREAM] {}",
-                            resp.as_ref()
-                        ))),
+                        DriftValue::String(Arc::new(format!("[STREAM] {}", resp.as_ref()))),
                     );
                 }
                 return DriftValue::Object(modified);
@@ -1063,10 +989,7 @@ async fn test_middleware_stream_triggers_hooks() {
         })
     });
 
-    guard.push(MiddlewareHook {
-        pre_request: None,
-        post_response: Some(post),
-    });
+    guard.push(MiddlewareHook { pre_request: None, post_response: Some(post) });
     drop(guard);
 
     let source = r#"
@@ -1097,10 +1020,7 @@ async fn test_middleware_multiple_hooks_order() {
     };
     let llm_binding = LlmBinding::with_mock(vec![mock_response]);
 
-    let ai = DriftScriptAi::builder()
-        .with_llm(llm_binding.provider())
-        .with_extensions()
-        .build();
+    let ai = DriftScriptAi::builder().with_llm(llm_binding.provider()).with_extensions().build();
 
     let extensions = ai.extensions().unwrap();
     let hooks = extensions.middleware_hooks();
@@ -1113,10 +1033,7 @@ async fn test_middleware_multiple_hooks_order() {
                 if let Some(DriftValue::String(resp)) = modified.get("response") {
                     modified.insert(
                         "response".to_string(),
-                        DriftValue::String(Arc::new(format!(
-                            "[A] {}",
-                            resp.as_ref()
-                        ))),
+                        DriftValue::String(Arc::new(format!("[A] {}", resp.as_ref()))),
                     );
                 }
                 return DriftValue::Object(modified);
@@ -1132,10 +1049,7 @@ async fn test_middleware_multiple_hooks_order() {
                 if let Some(DriftValue::String(resp)) = modified.get("response") {
                     modified.insert(
                         "response".to_string(),
-                        DriftValue::String(Arc::new(format!(
-                            "[B] {}",
-                            resp.as_ref()
-                        ))),
+                        DriftValue::String(Arc::new(format!("[B] {}", resp.as_ref()))),
                     );
                 }
                 return DriftValue::Object(modified);
@@ -1144,14 +1058,8 @@ async fn test_middleware_multiple_hooks_order() {
         })
     });
 
-    guard.push(MiddlewareHook {
-        pre_request: None,
-        post_response: Some(post1),
-    });
-    guard.push(MiddlewareHook {
-        pre_request: None,
-        post_response: Some(post2),
-    });
+    guard.push(MiddlewareHook { pre_request: None, post_response: Some(post1) });
+    guard.push(MiddlewareHook { pre_request: None, post_response: Some(post2) });
     drop(guard);
 
     let source = r#"

@@ -21,11 +21,7 @@ pub(crate) struct AnthropicCompatClient {
 
 impl AnthropicCompatClient {
     pub fn new(base_url: String, api_key: String, model: String) -> Self {
-        Self {
-            base_url,
-            api_key,
-            model,
-        }
+        Self { base_url, api_key, model }
     }
 
     pub fn name(&self) -> String {
@@ -160,13 +156,13 @@ impl AnthropicCompatClient {
                 }
                 aisdk::core::messages::Message::Assistant(a) => {
                     let content = match &a.content {
-                        aisdk::core::language_model::LanguageModelResponseContentType::Text(t) => t.clone(),
+                        aisdk::core::language_model::LanguageModelResponseContentType::Text(t) => {
+                            t.clone()
+                        }
                         _ => String::new(),
                     };
-                    anthropic_messages.push(AnthropicCompatMessage {
-                        role: "assistant".to_string(),
-                        content,
-                    });
+                    anthropic_messages
+                        .push(AnthropicCompatMessage { role: "assistant".to_string(), content });
                 }
                 aisdk::core::messages::Message::Tool(t) => {
                     anthropic_messages.push(AnthropicCompatMessage {
@@ -320,8 +316,12 @@ fn handle_sse_event(event: &str, data: &str) -> Option<String> {
             }
             None
         }
-        "message_start" | "content_block_start" | "content_block_stop"
-        | "message_delta" | "message_stop" | "ping" => None,
+        "message_start"
+        | "content_block_start"
+        | "content_block_stop"
+        | "message_delta"
+        | "message_stop"
+        | "ping" => None,
         _ => None,
     }
 }
@@ -501,14 +501,23 @@ mod tests {
 
     #[test]
     fn test_handle_sse_event_empty_text() {
-        let data = "{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"\"}}";
+        let data =
+            "{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"\"}}";
         let result = handle_sse_event("content_block_delta", data);
         assert_eq!(result, None);
     }
 
     #[test]
     fn test_handle_sse_event_other_events() {
-        let events = ["message_start", "content_block_start", "content_block_stop", "message_delta", "message_stop", "ping", "unknown_event"];
+        let events = [
+            "message_start",
+            "content_block_start",
+            "content_block_stop",
+            "message_delta",
+            "message_stop",
+            "ping",
+            "unknown_event",
+        ];
         for event in events.iter() {
             let result = handle_sse_event(event, "{}");
             assert_eq!(result, None);
