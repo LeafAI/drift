@@ -16,8 +16,9 @@ use agent_client_protocol::schema::{
 use agent_client_protocol::{
     Agent, Client, ConnectionTo, Dispatch, Error as AcpError, Stdio, on_receive_request,
 };
+use aisdk::core::language_model::LanguageModelResponseContentType;
 use aisdk::core::messages::Message;
-use aisdk::core::tools::ToolResultInfo as AisdkToolResultInfo;
+use aisdk::core::tools::{ToolCallInfo, ToolResultInfo as AisdkToolResultInfo};
 use drift_core::{
     SessionId as DriftSessionId, SessionManager, StepContext, TrajectoryEvent,
     workflow::{StepOutput, StepType, WorkflowDefinition, WorkflowEngine, WorkflowGlobals},
@@ -388,15 +389,38 @@ impl AcpServer {
         }
     }
 
-    /// Handles session load request — restores an existing session from disk.
+    /// Handles session load request — restores an *existing* session from disk.
+    ///
+    /// Per ACP `session/load` semantics, the session must already exist; an
+    /// unknown ID is an error rather than an implicit create. (Create-if-absent
+    /// behavior is reserved for `session/resume`, `session/prompt`, `set_mode`,
+    /// and `set_config_option`, which call [`ensure_session`].)
     async fn handle_load_session(
         state: ServerState,
         req: LoadSessionRequest,
         responder: agent_client_protocol::Responder<LoadSessionResponse>,
     ) {
         let raw_id: String = req.session_id.0.to_string();
-        Self::ensure_session(&state, &raw_id).await;
+
+        if !Self::session_loadable(&state, &raw_id).await {
+            let _ = responder.respond_with_error(AcpError::new(
+                -32602,
+                format!("session not found: {}", raw_id),
+            ));
+            return;
+        }
+
         let _ = responder.respond(LoadSessionResponse::new());
+    }
+
+    /// Returns whether a session with `raw_id` can be loaded: it is already in
+    /// memory, or it could be restored from disk. Restoring brings it into
+    /// memory as a side effect, but an unknown ID is never created here — that
+    /// is what distinguishes `session/load` from the create-if-absent paths.
+    async fn session_loadable(state: &ServerState, raw_id: &str) -> bool {
+        let session_id = DriftSessionId(raw_id.to_string());
+        state.session_manager.session_exists(&session_id).await
+            || state.session_manager.restore_session(&session_id).await.is_some()
     }
 
     /// Handles session resume request — restores a session so execution can continue.
@@ -733,10 +757,11 @@ impl AcpServer {
                 }
             }
 
-            state
-                .session_manager
-                .add_message(session_id, Message::Assistant(response.text.clone().into()))
-                .await?;
+            for msg in
+                Self::create_assistant_tool_call_messages(&response.text, &response.tool_calls)
+            {
+                state.session_manager.add_message(session_id, msg).await?;
+            }
 
             for result in &tool_results {
                 state
@@ -778,24 +803,24 @@ impl AcpServer {
                 let result = tokio::time::timeout(
                     tokio::time::Duration::from_secs(DEFAULT_TOOL_TIMEOUT_SECS),
                     tokio::task::spawn_blocking(move || {
-                        match registry_arc.get(&tool_name_inner) {
-                            Some(tool) => match tool.execute(&tool_args) {
-                                Ok(content) => ToolResult {
-                                    name: tool_name_inner.clone(),
-                                    content,
-                                    is_error: false,
-                                    id: tool_id_inner.clone(),
-                                },
-                                Err(e) => ToolResult {
-                                    name: tool_name_inner.clone(),
-                                    content: serde_json::json!({ "error": e.to_string() }),
-                                    is_error: true,
-                                    id: tool_id_inner.clone(),
-                                },
-                            },
-                            None => ToolResult {
+                        if registry_arc.get(&tool_name_inner).is_none() {
+                            return ToolResult {
                                 name: tool_name_inner.clone(),
                                 content: serde_json::json!({ "error": format!("Tool not found: {}", tool_name_inner) }),
+                                is_error: true,
+                                id: tool_id_inner.clone(),
+                            };
+                        }
+                        match registry_arc.execute_checked(&tool_name_inner, &tool_args) {
+                            Ok(content) => ToolResult {
+                                name: tool_name_inner.clone(),
+                                content,
+                                is_error: false,
+                                id: tool_id_inner.clone(),
+                            },
+                            Err(e) => ToolResult {
+                                name: tool_name_inner.clone(),
+                                content: serde_json::json!({ "error": e.to_string() }),
                                 is_error: true,
                                 id: tool_id_inner.clone(),
                             },
@@ -839,6 +864,36 @@ impl AcpServer {
                 },
             })
             .collect()
+    }
+
+    /// Builds the assistant-turn messages for a response that requested tools.
+    ///
+    /// Strict providers (Anthropic, OpenAI) require every `tool_result` to be
+    /// preceded by an assistant `tool_use`/`tool_call` block carrying the same
+    /// id. Persisting only the assistant *text* (and then the tool results)
+    /// leaves the results orphaned, so the next replay is rejected with HTTP
+    /// 400. We therefore emit the assistant text (when non-empty) followed by
+    /// one `ToolCall` assistant message per call, ids preserved.
+    fn create_assistant_tool_call_messages(text: &str, tool_calls: &[ToolCall]) -> Vec<Message> {
+        let mut messages = Vec::with_capacity(tool_calls.len() + 1);
+        if !text.is_empty() {
+            messages.push(Message::Assistant(aisdk::core::AssistantMessage {
+                content: LanguageModelResponseContentType::Text(text.to_string()),
+                usage: None,
+            }));
+        }
+        for tc in tool_calls {
+            let mut tool_info = ToolCallInfo::new(tc.name.clone());
+            if let Some(id) = &tc.id {
+                tool_info.id(id.clone());
+            }
+            tool_info.input(tc.arguments.clone());
+            messages.push(Message::Assistant(aisdk::core::AssistantMessage {
+                content: LanguageModelResponseContentType::ToolCall(tool_info),
+                usage: None,
+            }));
+        }
+        messages
     }
 
     /// Creates an aisdk Tool message from our ToolResult.
@@ -1141,10 +1196,11 @@ impl AcpServer {
                     .ok();
             }
 
-            state
-                .session_manager
-                .add_message(session_id, Message::Assistant(response.text.clone().into()))
-                .await?;
+            for msg in
+                Self::create_assistant_tool_call_messages(&response.text, &response.tool_calls)
+            {
+                state.session_manager.add_message(session_id, msg).await?;
+            }
 
             for result in &tool_results {
                 state
@@ -1348,6 +1404,7 @@ impl AcpServer {
         let messages = match state.session_manager.get_messages(&sub_id).await {
             Ok(m) => m,
             Err(e) => {
+                state.session_manager.delete_session(&sub_id).await.ok();
                 return Ok(StepOutput {
                     step_id: step.id.clone(),
                     success: false,
@@ -1367,26 +1424,31 @@ impl AcpServer {
         })
         .await;
 
-        match provider_result {
-            Ok(Ok(response)) => Ok(StepOutput {
+        // The sub-session is ephemeral: always remove it before returning so the
+        // session manager does not accumulate one entry per sub-task forever.
+        let output = match provider_result {
+            Ok(Ok(response)) => StepOutput {
                 step_id: step.id.clone(),
                 success: true,
                 text: response.text,
                 data: serde_json::json!({}),
-            }),
-            Ok(Err(e)) => Ok(StepOutput {
+            },
+            Ok(Err(e)) => StepOutput {
                 step_id: step.id.clone(),
                 success: false,
                 text: format!("Provider error: {}", e),
                 data: serde_json::json!({}),
-            }),
-            Err(_) => Ok(StepOutput {
+            },
+            Err(_) => StepOutput {
                 step_id: step.id.clone(),
                 success: false,
                 text: format!("ACP session timed out after {}s", timeout_secs),
                 data: serde_json::json!({ "timeout": true }),
-            }),
-        }
+            },
+        };
+
+        state.session_manager.delete_session(&sub_id).await.ok();
+        Ok(output)
     }
 
     /// Evaluates termination conditions for the workflow.
@@ -1514,6 +1576,46 @@ mod tests {
 
     fn make_acp_binding() -> AcpBinding {
         AcpBinding::new(make_session_manager())
+    }
+
+    #[test]
+    fn test_assistant_tool_call_messages_preserve_id_and_name() {
+        // Strict providers reject a tool_result whose id has no matching
+        // assistant tool_use. The persisted assistant turn must therefore carry
+        // a ToolCall block with the originating id/name, not just the text.
+        let calls = vec![ToolCall {
+            name: "get_weather".to_string(),
+            arguments: serde_json::json!({ "city": "NYC" }),
+            id: Some("call-abc".to_string()),
+        }];
+        let messages = AcpServer::create_assistant_tool_call_messages("Let me check.", &calls);
+
+        // One text message + one tool-call message.
+        assert_eq!(messages.len(), 2);
+        let tool_call = messages
+            .iter()
+            .find_map(|m| match m {
+                Message::Assistant(a) => match &a.content {
+                    LanguageModelResponseContentType::ToolCall(info) => Some(info),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("expected an assistant ToolCall message");
+        assert_eq!(tool_call.tool.id, "call-abc");
+        assert_eq!(tool_call.tool.name, "get_weather");
+    }
+
+    #[test]
+    fn test_assistant_tool_call_messages_skip_empty_text() {
+        let calls = vec![ToolCall {
+            name: "do_thing".to_string(),
+            arguments: serde_json::json!({}),
+            id: Some("call-1".to_string()),
+        }];
+        let messages = AcpServer::create_assistant_tool_call_messages("", &calls);
+        // Empty text must not produce a stray empty assistant text message.
+        assert_eq!(messages.len(), 1);
     }
 
     #[tokio::test]
@@ -4079,6 +4181,74 @@ steps:
     }
 
     #[tokio::test]
+    async fn test_execute_acp_session_cleans_up_sub_session() {
+        let responses = vec![GenerateResponse {
+            text: "done".to_string(),
+            tool_calls: vec![],
+            is_finished: true,
+            ..Default::default()
+        }];
+        let mock = MockProvider::new(responses);
+        let provider: Arc<Mutex<dyn TextGenerator>> = Arc::new(Mutex::new(mock));
+
+        let state = ServerState {
+            provider,
+            tool_registry: Arc::new(ToolRegistry::new()),
+            mcp_client_manager: Arc::new(McpClientManager::new()),
+            session_manager: make_session_manager(),
+            acp_binding: make_acp_binding(),
+            workflow_definition: None,
+            preload_session_id: None,
+        };
+
+        let session_id = DriftSessionId("parent-cleanup".to_string());
+        let step = drift_core::workflow::Step {
+            id: "acp_cleanup".to_string(),
+            step_type: StepType::AcpSession,
+            config: json!({ "prompt": "hi" }),
+            transitions: vec![],
+        };
+
+        let result = AcpServer::execute_acp_session(&state, &session_id, &step).await;
+        assert!(result.is_ok());
+
+        let sessions = state.session_manager.list_sessions().await;
+        let leaked: Vec<String> =
+            sessions.iter().map(|s| s.id.0.clone()).filter(|id| id.starts_with("sub-")).collect();
+        assert!(leaked.is_empty(), "sub-session leaked: {:?}", leaked);
+    }
+
+    #[tokio::test]
+    async fn test_execute_script_step_runs_inline_script() {
+        let mock = MockProvider::new(vec![]);
+        let provider: Arc<Mutex<dyn TextGenerator>> = Arc::new(Mutex::new(mock));
+
+        let state = ServerState {
+            provider,
+            tool_registry: Arc::new(ToolRegistry::new()),
+            mcp_client_manager: Arc::new(McpClientManager::new()),
+            session_manager: make_session_manager(),
+            acp_binding: make_acp_binding(),
+            workflow_definition: None,
+            preload_session_id: None,
+        };
+
+        let step = drift_core::workflow::Step {
+            id: "script_step".to_string(),
+            step_type: StepType::Script,
+            config: json!({ "source": "let x = 1 + 2;" }),
+            transitions: vec![],
+        };
+
+        let result = AcpServer::execute_script(&state, &step).await;
+        assert!(result.is_ok());
+        let output = result.unwrap();
+        assert_eq!(output.step_id, "script_step");
+        assert!(output.success, "script should run: {}", output.text);
+        assert_eq!(output.data["executed"], true);
+    }
+
+    #[tokio::test]
     async fn test_execute_acp_session_provider_error() {
         let responses = vec![];
         let mock = MockProvider::new(responses);
@@ -4431,6 +4601,52 @@ steps:
 
         // Should still exist with exactly the messages we added (no extra system message)
         assert!(state.session_manager.session_exists(&sid).await);
+    }
+
+    // ========================================================================
+    // session/load semantics — must NOT create a blank session for unknown IDs
+    // ========================================================================
+
+    #[tokio::test]
+    async fn test_session_loadable_false_for_unknown_id_and_does_not_create() {
+        let state = ServerState {
+            provider: Arc::new(Mutex::new(MockProvider::new(vec![]))),
+            tool_registry: Arc::new(ToolRegistry::new()),
+            mcp_client_manager: Arc::new(McpClientManager::new()),
+            session_manager: make_session_manager(),
+            acp_binding: make_acp_binding(),
+            workflow_definition: None,
+            preload_session_id: None,
+        };
+
+        let sid = DriftSessionId("never-created".to_string());
+        assert!(!state.session_manager.session_exists(&sid).await);
+
+        // Unknown ID is not loadable...
+        assert!(!AcpServer::session_loadable(&state, "never-created").await);
+
+        // ...and the check must not have created a blank session as a side effect.
+        assert!(!state.session_manager.session_exists(&sid).await);
+    }
+
+    #[tokio::test]
+    async fn test_session_loadable_true_for_in_memory_session() {
+        let state = ServerState {
+            provider: Arc::new(Mutex::new(MockProvider::new(vec![]))),
+            tool_registry: Arc::new(ToolRegistry::new()),
+            mcp_client_manager: Arc::new(McpClientManager::new()),
+            session_manager: make_session_manager(),
+            acp_binding: make_acp_binding(),
+            workflow_definition: None,
+            preload_session_id: None,
+        };
+
+        state
+            .session_manager
+            .create_session_with_id("live-session", "Existing".to_string())
+            .await;
+
+        assert!(AcpServer::session_loadable(&state, "live-session").await);
     }
 
     #[test]

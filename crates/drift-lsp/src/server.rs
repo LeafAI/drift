@@ -829,28 +829,30 @@ impl Backend {
     fn get_identifier_at_position(&self, text: &str, position: Position) -> Option<String> {
         let lines: Vec<&str> = text.lines().collect();
         let line = lines.get(position.line as usize)?;
-        let col = position.character as usize;
+        let col = utf16_offset_to_byte(line, position.character as usize);
 
+        let is_ident = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+
+        // Walk outward from the cursor over identifier chars, moving by whole
+        // code points so `start`/`end` always stay on char boundaries.
         let mut start = col;
-        while start > 0
-            && line
-                .chars()
-                .nth(start - 1)
-                .map(|c| c.is_alphanumeric() || c == '_' || c == '$')
-                .unwrap_or(false)
-        {
-            start -= 1;
+        while start > 0 {
+            let prev = line[..start].chars().next_back().unwrap();
+            if is_ident(prev) {
+                start -= prev.len_utf8();
+            } else {
+                break;
+            }
         }
 
         let mut end = col;
-        while end < line.len()
-            && line
-                .chars()
-                .nth(end)
-                .map(|c| c.is_alphanumeric() || c == '_' || c == '$')
-                .unwrap_or(false)
-        {
-            end += 1;
+        while end < line.len() {
+            let next = line[end..].chars().next().unwrap();
+            if is_ident(next) {
+                end += next.len_utf8();
+            } else {
+                break;
+            }
         }
 
         if start < end { Some(line[start..end].to_string()) } else { None }
@@ -861,7 +863,7 @@ impl Backend {
     fn get_text_before_cursor(text: &str, position: &Position) -> String {
         let lines: Vec<&str> = text.lines().collect();
         let line = lines.get(position.line as usize).copied().unwrap_or("");
-        let col = (position.character as usize).min(line.len());
+        let col = utf16_offset_to_byte(line, position.character as usize);
         line[..col].to_string()
     }
 
@@ -876,10 +878,7 @@ impl Backend {
             // Also check: cursor is on a member name like process.arg|s
             // Find the last dot before cursor
             if let Some(dot_pos) = prefix.rfind('.') {
-                let parent_start = prefix[..dot_pos]
-                    .rfind(|c: char| !c.is_alphanumeric() && c != '_' && c != '$')
-                    .map(|i| i + 1)
-                    .unwrap_or(0);
+                let parent_start = trailing_ident_start(&prefix[..dot_pos]);
                 let parent = &prefix[parent_start..dot_pos];
                 if Self::find_global(parent).is_some() {
                     return Some(parent.to_string());
@@ -890,10 +889,7 @@ impl Backend {
 
         // Cursor is right after a dot: text looks like "process."
         let before_dot = &prefix[..prefix.len() - 1];
-        let parent_start = before_dot
-            .rfind(|c: char| !c.is_alphanumeric() && c != '_' && c != '$')
-            .map(|i| i + 1)
-            .unwrap_or(0);
+        let parent_start = trailing_ident_start(before_dot);
         let parent = &before_dot[parent_start..];
 
         if Self::find_global(parent).is_some() { Some(parent.to_string()) } else { None }
@@ -1121,11 +1117,45 @@ fn find_name_offset(source: &str, search_start: u32, search_end: u32, name: &str
     None
 }
 
+/// Converts an LSP `character` offset (UTF-16 code units, per the LSP spec)
+/// into a byte offset within `line` that is guaranteed to land on a UTF-8
+/// char boundary. Clamps to `line.len()` when the offset runs past the line.
+/// Slicing a line at a raw `character` byte index panics on any non-ASCII
+/// content (e.g. CJK or astral-plane chars), so all line slicing must go
+/// through this conversion.
+fn utf16_offset_to_byte(line: &str, utf16_col: usize) -> usize {
+    let mut utf16_count = 0;
+    for (byte_idx, ch) in line.char_indices() {
+        if utf16_count >= utf16_col {
+            return byte_idx;
+        }
+        utf16_count += ch.len_utf16();
+    }
+    line.len()
+}
+
+/// Returns the byte offset where the trailing run of identifier characters in
+/// `s` begins (i.e. just after the last non-identifier char), or 0 if the whole
+/// string is identifier chars. Unlike `rfind(..).map(|i| i + 1)`, this is
+/// char-boundary safe: it never lands inside a multi-byte delimiter (e.g. a
+/// fullwidth comma), which would panic when used to slice `s`.
+fn trailing_ident_start(s: &str) -> usize {
+    let mut start = s.len();
+    for (idx, ch) in s.char_indices().rev() {
+        if ch.is_alphanumeric() || ch == '_' || ch == '$' {
+            start = idx;
+        } else {
+            break;
+        }
+    }
+    start
+}
+
 fn position_to_byte_offset(source: &str, position: &Position) -> usize {
     let mut bytes = 0;
     for (line_idx, line) in source.lines().enumerate() {
         if line_idx == position.line as usize {
-            bytes += (position.character as usize).min(line.len());
+            bytes += utf16_offset_to_byte(line, position.character as usize);
             return bytes;
         }
         bytes += line.len() + 1;
@@ -1239,10 +1269,79 @@ mod tests {
 
     // ── Completion tests ─────────────────────────────────────────
 
+    // ── UTF-16 → byte offset conversion (panic-safety) ───────────
+
+    #[test]
+    fn test_utf16_offset_to_byte_ascii() {
+        assert_eq!(utf16_offset_to_byte("foo bar", 4), 4);
+        assert_eq!(utf16_offset_to_byte("foo", 99), 3); // clamps past end
+    }
+
+    #[test]
+    fn test_utf16_offset_to_byte_lands_on_char_boundary() {
+        // "中" is 3 UTF-8 bytes / 1 UTF-16 unit. Column 1 must map to byte 3,
+        // not byte 1 (which is mid-codepoint and would panic when sliced).
+        let line = "中x";
+        let col = utf16_offset_to_byte(line, 1);
+        assert_eq!(col, 3);
+        assert!(line.is_char_boundary(col));
+        // The previously panicking slice now succeeds.
+        assert_eq!(&line[..col], "中");
+    }
+
+    #[test]
+    fn test_utf16_offset_to_byte_astral_plane() {
+        // "𝄞" is 4 UTF-8 bytes / 2 UTF-16 units (surrogate pair).
+        let line = "𝄞x";
+        assert_eq!(utf16_offset_to_byte(line, 2), 4);
+        assert!(line.is_char_boundary(utf16_offset_to_byte(line, 2)));
+    }
+
+    #[test]
+    fn test_get_text_before_cursor_non_ascii_no_panic() {
+        let text = "中x";
+        let pos = Position { line: 0, character: 1 };
+        // Before the fix this sliced at byte 1 (mid-codepoint) and panicked.
+        assert_eq!(Backend::get_text_before_cursor(text, &pos), "中");
+    }
+
+    #[test]
+    fn test_position_to_byte_offset_non_ascii() {
+        let source = "中x = 1";
+        let pos = Position { line: 0, character: 1 };
+        let off = position_to_byte_offset(source, &pos);
+        assert!(source.is_char_boundary(off));
+        assert_eq!(off, 3);
+    }
+
+    #[test]
+    fn test_trailing_ident_start_multibyte_delimiter() {
+        // "，" (fullwidth comma, U+FF0C) is 3 UTF-8 bytes. The trailing ident
+        // run "process" must start at byte 3 (a char boundary), not byte 1.
+        assert_eq!(trailing_ident_start("，process"), 3);
+        assert!("，process".is_char_boundary(trailing_ident_start("，process")));
+        assert_eq!(trailing_ident_start("process"), 0);
+        assert_eq!(trailing_ident_start("x = process"), 4);
+    }
+
+    #[test]
+    fn test_get_member_access_parent_multibyte_no_panic() {
+        // Before the fix, the `rfind(..).map(|i| i + 1)` byte arithmetic landed
+        // inside the 3-byte "，" and panicked when slicing.
+        let text = "，process.";
+        let pos = Position { line: 0, character: 9 }; // after the dot (8 chars + dot)
+        assert_eq!(Backend::get_member_access_parent(text, &pos), Some("process".to_string()));
+
+        // Member-name branch (cursor on the member, not right after the dot).
+        let text2 = "，process.cw";
+        let pos2 = Position { line: 0, character: 11 };
+        assert_eq!(Backend::get_member_access_parent(text2, &pos2), Some("process".to_string()));
+    }
+
     #[test]
     fn test_completion_includes_keywords_and_globals() {
         let items = Backend::get_completion_items();
-        // 21 keywords + 18 global bindings
+        // 21 keywords + 16 global bindings
         assert_eq!(items.len(), 37);
     }
 
