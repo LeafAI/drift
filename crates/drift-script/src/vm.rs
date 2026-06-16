@@ -8,7 +8,7 @@ use crate::chunk::{
     Upvalue, VmResult,
 };
 use crate::environment::Environment;
-use crate::interpreter::RuntimeError;
+use crate::interpreter::{valid_array_index, RuntimeError};
 use crate::value::{DriftFunction, DriftValue};
 
 /// Stack slot for exception handler info
@@ -304,8 +304,9 @@ impl Vm {
                     let obj = self.stack.pop().unwrap_or(DriftValue::Undefined);
                     match (obj, index) {
                         (DriftValue::Array(arr), DriftValue::Number(n)) => {
-                            let idx = n as usize;
-                            let val = arr.get(idx).cloned().unwrap_or(DriftValue::Undefined);
+                            let val = valid_array_index(n)
+                                .and_then(|idx| arr.get(idx).cloned())
+                                .unwrap_or(DriftValue::Undefined);
                             self.stack.push(val);
                         }
                         (_obj, DriftValue::Number(_)) => {
@@ -322,7 +323,15 @@ impl Vm {
                     let obj = self.stack.pop().unwrap_or(DriftValue::Undefined);
                     match (obj, index) {
                         (DriftValue::Array(mut arr), DriftValue::Number(n)) => {
-                            let idx = n as usize;
+                            let idx = match valid_array_index(n) {
+                                Some(i) => i,
+                                None => {
+                                    return VmResult::Error(RuntimeError::Range(format!(
+                                        "invalid or out-of-range array index {}",
+                                        n
+                                    )));
+                                }
+                            };
                             while arr.len() <= idx {
                                 arr.push(DriftValue::Undefined);
                             }
@@ -892,5 +901,47 @@ mod tests {
     #[test]
     fn test_vm_nested_blocks() {
         expect_number(run_script("const x = 1; { const x = 2; } x;"), 1.0);
+    }
+
+    #[test]
+    fn test_vm_array_index_read() {
+        expect_number(run_script("const a = [10, 20, 30]; a[1];"), 20.0);
+    }
+
+    #[test]
+    fn test_vm_array_negative_index_read_is_undefined() {
+        // A negative index must not alias element 0 via a saturating cast.
+        match run_script("const a = [10, 20, 30]; a[-1];") {
+            VmResult::Complete(DriftValue::Undefined) => {}
+            other => panic!("expected Undefined, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_vm_array_fractional_index_read_is_undefined() {
+        match run_script("const a = [10, 20, 30]; a[1.5];") {
+            VmResult::Complete(DriftValue::Undefined) => {}
+            other => panic!("expected Undefined, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_vm_set_index_huge_index_rejected() {
+        // A single out-of-range assignment must surface as a catchable Range
+        // error rather than driving a multi-GB allocation.
+        match run_script("const a = [1, 2, 3]; a[1000000000] = 1; a;") {
+            VmResult::Error(RuntimeError::Range(msg)) => {
+                assert!(msg.contains("array index"), "got {}", msg)
+            }
+            other => panic!("expected Range error, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_vm_set_index_negative_rejected() {
+        match run_script("const a = [1, 2, 3]; a[-1] = 9; a;") {
+            VmResult::Error(RuntimeError::Range(_)) => {}
+            other => panic!("expected Range error, got {:?}", other),
+        }
     }
 }

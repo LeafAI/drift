@@ -217,6 +217,10 @@ impl Compiler {
                     if has_base {
                         self.emit(OpCode::MergeArray, 0);
                     }
+                } else if !has_base {
+                    // Empty array literal `[]`: emit an empty array so the
+                    // expression leaves a value on the stack.
+                    self.emit(OpCode::NewArray, 0);
                 }
             }
             Expr::Object(properties) => {
@@ -252,6 +256,13 @@ impl Compiler {
                     if has_base {
                         self.emit(OpCode::MergeObject, 0);
                     }
+                } else if !has_base {
+                    // An object literal with no key/value pairs and no spread
+                    // (`{}`) must still push an empty object; otherwise the
+                    // expression leaves nothing on the stack and desyncs every
+                    // following local binding. `NewObject 0` drains zero entries
+                    // and pushes an empty map.
+                    self.emit(OpCode::NewObject, 0);
                 }
             }
             Expr::Lambda { async_, params, body } => {
