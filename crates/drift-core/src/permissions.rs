@@ -117,6 +117,17 @@ impl PermissionSet {
         self.denied.push(pattern.into());
     }
 
+    /// Returns true if `permission` matches an explicit `deny` pattern.
+    ///
+    /// Unlike [`check`](Self::check) this consults *only* the deny list — a
+    /// permission that is simply not in the allow set is **not** reported as
+    /// denied. Recursive tools use this to subtract explicitly-denied sub-paths
+    /// from a walk that a broad parent allow already authorized, without
+    /// changing behavior for allow-only policies (which have no deny patterns).
+    pub fn is_denied(&self, permission: &Permission) -> bool {
+        self.denied.iter().any(|pattern| permission.matches(pattern))
+    }
+
     pub fn check(&self, permission: &Permission) -> Result<(), PermissionError> {
         let perm_str = permission.to_pattern_string();
 
@@ -437,6 +448,25 @@ mod tests {
         assert!(set.check(&Permission::FsRead("/tmp".to_string())).is_ok());
         assert!(set.check(&Permission::FsRead("/data".to_string())).is_ok());
         assert!(set.check(&Permission::FsWrite("/tmp".to_string())).is_err());
+    }
+
+    #[test]
+    fn test_is_denied_only_consults_deny_list() {
+        let mut set = PermissionSet::new();
+        set.allow("fs:read:/project*");
+        set.deny("fs:read:/project/secret/*");
+
+        // Explicitly denied sub-path.
+        assert!(set.is_denied(&Permission::FsRead("/project/secret/key".to_string())));
+        // Allowed sub-path is not "denied" even though it is also not the deny target.
+        assert!(!set.is_denied(&Permission::FsRead("/project/src/main.rs".to_string())));
+        // A permission outside the allow set is NOT reported as denied (that is
+        // check()'s job) — is_denied only subtracts explicit denies.
+        assert!(!set.is_denied(&Permission::FsRead("/etc/passwd".to_string())));
+
+        // Allow-only policy (no deny patterns) never reports anything denied.
+        let allow_only = PermissionSet::from_allowed_patterns(vec!["fs:read:*"]);
+        assert!(!allow_only.is_denied(&Permission::FsRead("/anything".to_string())));
     }
 
     #[test]

@@ -1,8 +1,20 @@
 //! File operation tools for the Drift AI agent.
 
-use crate::{Tool, ToolError};
+use crate::{Tool, ToolError, fs_read_perm, fs_write_perm, normalize_path_lexically};
+use drift_core::permissions::{Permission, PermissionSet};
 use glob::glob;
 use std::path::Path;
+
+/// Returns true when an active policy explicitly denies reading `path`.
+///
+/// Consults only the deny list, so allow-only and no-policy configurations
+/// never skip anything — `file_glob` stays backward compatible while still
+/// honoring explicit sub-path denies discovered during traversal.
+fn path_denied(permissions: Option<&PermissionSet>, path: &Path) -> bool {
+    permissions.is_some_and(|p| {
+        p.is_denied(&Permission::FsRead(normalize_path_lexically(&path.to_string_lossy())))
+    })
+}
 
 /// Searches for files matching a glob pattern.
 pub struct FileGlobTool;
@@ -14,6 +26,17 @@ impl Tool for FileGlobTool {
 
     fn description(&self) -> &str {
         "Searches for files matching a glob pattern (e.g., '**/*.rs')."
+    }
+
+    fn required_permissions(&self, input: &serde_json::Value) -> Vec<Permission> {
+        let dir = input.get("working_dir").and_then(|v| v.as_str()).unwrap_or(".");
+        let pattern = input.get("pattern").and_then(|v| v.as_str()).unwrap_or("");
+        // `execute` globs `working_dir.join(pattern)`. An absolute or `..`-bearing
+        // pattern escapes working_dir (Path::join drops the base for absolute
+        // patterns), so the permission must reflect the real path the glob
+        // traverses — not just working_dir — or the check could be bypassed.
+        let target = Path::new(dir).join(pattern);
+        vec![Permission::FsRead(normalize_path_lexically(&target.to_string_lossy()))]
     }
 
     fn parameters_schema(&self) -> schemars::Schema {
@@ -37,6 +60,14 @@ impl Tool for FileGlobTool {
     fn execute(
         &self,
         input: &serde_json::Value,
+    ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+        self.execute_with_permissions(input, None)
+    }
+
+    fn execute_with_permissions(
+        &self,
+        input: &serde_json::Value,
+        permissions: Option<&PermissionSet>,
     ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
         let pattern = input["pattern"]
             .as_str()
@@ -78,6 +109,9 @@ impl Tool for FileGlobTool {
         for entry in entries {
             match entry {
                 Ok(path) => {
+                    if path_denied(permissions, &path) {
+                        continue;
+                    }
                     if let Ok(rel_path) = path.strip_prefix(&base_path) {
                         matches.push(rel_path.display().to_string());
                     } else {
@@ -114,6 +148,10 @@ impl Tool for FileDeleteTool {
 
     fn description(&self) -> &str {
         "Deletes a file at the specified path."
+    }
+
+    fn required_permissions(&self, input: &serde_json::Value) -> Vec<Permission> {
+        fs_write_perm(input, "path")
     }
 
     fn parameters_schema(&self) -> schemars::Schema {
@@ -174,6 +212,10 @@ impl Tool for FileAppendTool {
 
     fn description(&self) -> &str {
         "Appends content to a file. Creates the file if it does not exist."
+    }
+
+    fn required_permissions(&self, input: &serde_json::Value) -> Vec<Permission> {
+        fs_write_perm(input, "path")
     }
 
     fn parameters_schema(&self) -> schemars::Schema {
@@ -253,6 +295,12 @@ impl Tool for FileCopyTool {
 
     fn description(&self) -> &str {
         "Copies a file from source to destination. Overwrites if destination exists."
+    }
+
+    fn required_permissions(&self, input: &serde_json::Value) -> Vec<Permission> {
+        let mut perms = fs_read_perm(input, "source");
+        perms.extend(fs_write_perm(input, "destination"));
+        perms
     }
 
     fn parameters_schema(&self) -> schemars::Schema {
@@ -342,6 +390,14 @@ pub struct FileMoveTool;
 impl Tool for FileMoveTool {
     fn name(&self) -> &str {
         "file_move"
+    }
+
+    fn required_permissions(&self, input: &serde_json::Value) -> Vec<Permission> {
+        // A move reads and removes the source, then writes the destination.
+        let mut perms = fs_read_perm(input, "source");
+        perms.extend(fs_write_perm(input, "source"));
+        perms.extend(fs_write_perm(input, "destination"));
+        perms
     }
 
     fn description(&self) -> &str {
@@ -452,6 +508,10 @@ impl Tool for FileExistsTool {
         "Checks if a path exists and returns whether it is a file or directory."
     }
 
+    fn required_permissions(&self, input: &serde_json::Value) -> Vec<Permission> {
+        fs_read_perm(input, "path")
+    }
+
     fn parameters_schema(&self) -> schemars::Schema {
         serde_json::from_value(serde_json::json!({
             "type": "object",
@@ -503,6 +563,10 @@ impl Tool for FileEditTool {
 
     fn description(&self) -> &str {
         "Edits a file by replacing a range of lines (1-based) with new content."
+    }
+
+    fn required_permissions(&self, input: &serde_json::Value) -> Vec<Permission> {
+        fs_write_perm(input, "path")
     }
 
     fn parameters_schema(&self) -> schemars::Schema {
@@ -629,6 +693,26 @@ mod tests {
     }
 
     #[test]
+    fn test_file_glob_required_permission_reflects_resolved_target() {
+        // working_dir + relative pattern stays under working_dir.
+        let input = serde_json::json!({"pattern": "*.rs", "working_dir": "/srv/app"});
+        let perms = FileGlobTool.required_permissions(&input);
+        assert_eq!(perms, vec![Permission::FsRead("/srv/app/*.rs".to_string())]);
+
+        // Absolute pattern escapes working_dir; the declared permission must
+        // reflect the escaped target so policy can deny it.
+        let input = serde_json::json!({"pattern": "/etc/passwd", "working_dir": "/srv/app"});
+        let perms = FileGlobTool.required_permissions(&input);
+        assert_eq!(perms, vec![Permission::FsRead("/etc/passwd".to_string())]);
+
+        // `..` traversal is collapsed lexically, matching the rest of the fs tools,
+        // so the declared permission names the real escaped target.
+        let input = serde_json::json!({"pattern": "../../etc/*", "working_dir": "/srv/app"});
+        let perms = FileGlobTool.required_permissions(&input);
+        assert_eq!(perms, vec![Permission::FsRead("/etc/*".to_string())]);
+    }
+
+    #[test]
     fn test_file_glob_match_all_files() {
         let dir = tempdir().unwrap();
         fs::write(dir.path().join("file1.txt"), "content1").unwrap();
@@ -662,6 +746,45 @@ mod tests {
         let result = FileGlobTool.execute(&input).unwrap();
 
         assert_eq!(result["count"].as_u64().unwrap(), 2);
+    }
+
+    #[test]
+    fn test_file_glob_skips_explicitly_denied_subpath() {
+        let dir = tempdir().unwrap();
+        let subdir = dir.path().join("secret");
+        fs::create_dir(&subdir).unwrap();
+        fs::write(dir.path().join("root.txt"), "root").unwrap();
+        fs::write(subdir.join("nested.txt"), "nested").unwrap();
+
+        let input = serde_json::json!({
+            "pattern": "**/*.txt",
+            "working_dir": dir.path().to_str().unwrap()
+        });
+
+        // No policy: both files match (backward-compatible baseline).
+        let baseline = FileGlobTool.execute(&input).unwrap();
+        assert_eq!(baseline["count"].as_u64().unwrap(), 2);
+
+        // Allow-only policy never denies, so the result is unchanged.
+        let allow_only = PermissionSet::from_allowed_patterns([format!(
+            "fs:read:{}*",
+            normalize_path_lexically(&dir.path().to_string_lossy())
+        )]);
+        let allow_only_result =
+            FileGlobTool.execute_with_permissions(&input, Some(&allow_only)).unwrap();
+        assert_eq!(allow_only_result["count"].as_u64().unwrap(), 2);
+
+        // Explicit sub-path deny subtracts the secret/ match.
+        let mut denied = allow_only.clone();
+        denied.deny(format!(
+            "fs:read:{}*",
+            normalize_path_lexically(&subdir.to_string_lossy())
+        ));
+        let denied_result = FileGlobTool.execute_with_permissions(&input, Some(&denied)).unwrap();
+        assert_eq!(denied_result["count"].as_u64().unwrap(), 1);
+        let matches = denied_result["matches"].as_array().unwrap();
+        assert!(matches.iter().any(|m| m.as_str().unwrap().contains("root.txt")));
+        assert!(matches.iter().all(|m| !m.as_str().unwrap().contains("nested.txt")));
     }
 
     #[test]

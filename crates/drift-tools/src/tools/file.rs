@@ -1,11 +1,23 @@
 //! File system tools for the Drift AI agent.
 
-use crate::{Tool, ToolError};
+use crate::{Tool, ToolError, fs_read_perm, fs_write_perm, normalize_path_lexically};
+use drift_core::permissions::{Permission, PermissionSet};
 use grep_regex::RegexMatcher;
 use grep_searcher::Searcher;
 use grep_searcher::sinks::UTF8;
 use ignore::WalkBuilder;
 use std::path::Path;
+
+/// Returns true when an active policy explicitly denies reading `path`.
+///
+/// Consults only the deny list, so allow-only and no-policy configurations
+/// never skip anything — recursive tools stay backward compatible while still
+/// honoring explicit sub-path denies discovered during the walk.
+fn path_denied(permissions: Option<&PermissionSet>, path: &Path) -> bool {
+    permissions.is_some_and(|p| {
+        p.is_denied(&Permission::FsRead(normalize_path_lexically(&path.to_string_lossy())))
+    })
+}
 
 /// Reads a line range of a file. Both `start_line` and `end_line` are required
 /// (1-based, inclusive) to prevent accidental full-file reads.
@@ -18,6 +30,10 @@ impl Tool for FileReadTool {
 
     fn description(&self) -> &str {
         "Reads a line range of a file. Both `start_line` and `end_line` (1-based, inclusive) are required to prevent context pollution."
+    }
+
+    fn required_permissions(&self, input: &serde_json::Value) -> Vec<Permission> {
+        fs_read_perm(input, "path")
     }
 
     fn parameters_schema(&self) -> schemars::Schema {
@@ -113,6 +129,10 @@ impl Tool for FileWriteTool {
         "Writes content to a file. Creates parent directories if needed."
     }
 
+    fn required_permissions(&self, input: &serde_json::Value) -> Vec<Permission> {
+        fs_write_perm(input, "path")
+    }
+
     fn parameters_schema(&self) -> schemars::Schema {
         serde_json::from_value(serde_json::json!({
             "type": "object",
@@ -178,6 +198,10 @@ impl Tool for FileSearchTool {
 
     fn description(&self) -> &str {
         "Searches for lines matching a regular expression pattern in a file."
+    }
+
+    fn required_permissions(&self, input: &serde_json::Value) -> Vec<Permission> {
+        fs_read_perm(input, "path")
     }
 
     fn parameters_schema(&self) -> schemars::Schema {
@@ -282,6 +306,10 @@ impl Tool for FileInfoTool {
         "Gets metadata information about a file or directory."
     }
 
+    fn required_permissions(&self, input: &serde_json::Value) -> Vec<Permission> {
+        fs_read_perm(input, "path")
+    }
+
     fn parameters_schema(&self) -> schemars::Schema {
         serde_json::from_value(serde_json::json!({
             "type": "object",
@@ -350,6 +378,10 @@ impl Tool for FileGrepTool {
         "Recursively searches for lines matching a regular expression pattern in multiple files or directories. Respects .gitignore rules."
     }
 
+    fn required_permissions(&self, input: &serde_json::Value) -> Vec<Permission> {
+        fs_read_perm(input, "path")
+    }
+
     fn parameters_schema(&self) -> schemars::Schema {
         serde_json::from_value(serde_json::json!({
             "type": "object",
@@ -372,6 +404,14 @@ impl Tool for FileGrepTool {
     fn execute(
         &self,
         input: &serde_json::Value,
+    ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+        self.execute_with_permissions(input, None)
+    }
+
+    fn execute_with_permissions(
+        &self,
+        input: &serde_json::Value,
+        permissions: Option<&PermissionSet>,
     ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
         let path = input["path"]
             .as_str()
@@ -408,6 +448,11 @@ impl Tool for FileGrepTool {
 
             if entry.file_type().map(|ft| ft.is_file()).unwrap_or(false) {
                 let file_path = entry.path();
+
+                if path_denied(permissions, file_path) {
+                    continue;
+                }
+
                 let mut file_matches: Vec<serde_json::Value> = Vec::new();
 
                 let search_result = Searcher::new().search_path(
@@ -754,6 +799,45 @@ mod tests {
 
         assert_eq!(result["total_matches"].as_u64().unwrap(), 3);
         assert_eq!(result["total_files"].as_u64().unwrap(), 2);
+    }
+
+    #[test]
+    fn test_file_grep_skips_explicitly_denied_subpath() {
+        let dir = tempdir().unwrap();
+        let file1 = dir.path().join("file1.txt");
+        let subdir = dir.path().join("secret");
+        std::fs::create_dir(&subdir).unwrap();
+        let file2 = subdir.join("file2.txt");
+
+        std::fs::write(&file1, "hello world\n").unwrap();
+        std::fs::write(&file2, "hello secret\n").unwrap();
+
+        let input = serde_json::json!({"path": dir.path().to_str().unwrap(), "pattern": "hello"});
+
+        // No policy: both files match (backward-compatible baseline).
+        let baseline = FileGrepTool.execute(&input).unwrap();
+        assert_eq!(baseline["total_files"].as_u64().unwrap(), 2);
+
+        // Allow-only policy: never denies, so the walk is unchanged.
+        let allow_only = PermissionSet::from_allowed_patterns([format!(
+            "fs:read:{}*",
+            normalize_path_lexically(&dir.path().to_string_lossy())
+        )]);
+        let allow_only_result =
+            FileGrepTool.execute_with_permissions(&input, Some(&allow_only)).unwrap();
+        assert_eq!(allow_only_result["total_files"].as_u64().unwrap(), 2);
+
+        // Explicit sub-path deny: the secret/ file is subtracted from results.
+        let mut denied = allow_only.clone();
+        denied.deny(format!(
+            "fs:read:{}*",
+            normalize_path_lexically(&subdir.to_string_lossy())
+        ));
+        let denied_result = FileGrepTool.execute_with_permissions(&input, Some(&denied)).unwrap();
+        assert_eq!(denied_result["total_files"].as_u64().unwrap(), 1);
+        let only_file = denied_result["files"][0]["file"].as_str().unwrap();
+        assert!(only_file.contains("file1.txt"));
+        assert!(!only_file.contains("secret"));
     }
 
     #[test]

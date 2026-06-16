@@ -1,7 +1,14 @@
 //! Shell execution tool for the Drift AI agent.
 
 use crate::{Tool, ToolError};
-use std::process::Command;
+use drift_core::permissions::Permission;
+use std::io::Read;
+use std::process::{Child, Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// Default wall-clock timeout for a shell command, in seconds.
+const DEFAULT_TIMEOUT_SECS: u64 = 120;
 
 /// Executes a shell command and returns stdout, stderr, and exit code.
 pub struct ShellExecTool;
@@ -15,6 +22,13 @@ impl Tool for ShellExecTool {
         "Executes a shell command and returns stdout, stderr, and exit code."
     }
 
+    fn required_permissions(&self, input: &serde_json::Value) -> Vec<Permission> {
+        match input.get("command").and_then(|v| v.as_str()) {
+            Some(cmd) => vec![Permission::ShellExec(cmd.to_string())],
+            None => Vec::new(),
+        }
+    }
+
     fn parameters_schema(&self) -> schemars::Schema {
         serde_json::from_value(serde_json::json!({
             "type": "object",
@@ -26,6 +40,11 @@ impl Tool for ShellExecTool {
                 "cwd": {
                     "type": "string",
                     "description": "Optional working directory for the command"
+                },
+                "timeout_secs": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Optional wall-clock timeout in seconds (default 120). The command is killed if it exceeds this."
                 }
             },
             "required": ["command"],
@@ -46,21 +65,101 @@ impl Tool for ShellExecTool {
             return Err(Box::new(ToolError::InvalidInput("command must not be empty".into())));
         }
 
-        let output = if let Some(cwd) = input["cwd"].as_str() {
-            Command::new("sh").arg("-c").arg(command).current_dir(cwd).output().map_err(|e| {
-                ToolError::ExecutionError(format!("failed to execute command: {}", e))
-            })?
-        } else {
-            Command::new("sh").arg("-c").arg(command).output().map_err(|e| {
-                ToolError::ExecutionError(format!("failed to execute command: {}", e))
-            })?
+        let timeout = Duration::from_secs(
+            input["timeout_secs"].as_u64().filter(|&s| s > 0).unwrap_or(DEFAULT_TIMEOUT_SECS),
+        );
+
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg(command).stdout(Stdio::piped()).stderr(Stdio::piped());
+        if let Some(cwd) = input["cwd"].as_str() {
+            cmd.current_dir(cwd);
+        }
+        // Put the child in its own process group so a timeout can signal the
+        // whole group (the command plus any subprocesses it spawned).
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| ToolError::ExecutionError(format!("failed to execute command: {}", e)))?;
+
+        // Drain stdout/stderr on dedicated threads so a large output stream can
+        // never deadlock the child against a full pipe buffer.
+        let mut stdout_pipe = child.stdout.take();
+        let mut stderr_pipe = child.stderr.take();
+        let out_handle = thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(pipe) = stdout_pipe.as_mut() {
+                let _ = pipe.read_to_end(&mut buf);
+            }
+            buf
+        });
+        let err_handle = thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(pipe) = stderr_pipe.as_mut() {
+                let _ = pipe.read_to_end(&mut buf);
+            }
+            buf
+        });
+
+        let deadline = Instant::now() + timeout;
+        let status = loop {
+            match child
+                .try_wait()
+                .map_err(|e| ToolError::ExecutionError(format!("failed to wait on command: {}", e)))?
+            {
+                Some(status) => break status,
+                None => {
+                    if Instant::now() >= deadline {
+                        kill_child(&mut child);
+                        let _ = child.wait();
+                        let _ = out_handle.join();
+                        let _ = err_handle.join();
+                        return Err(Box::new(ToolError::ExecutionError(format!(
+                            "command timed out after {}s",
+                            timeout.as_secs()
+                        ))));
+                    }
+                    thread::sleep(Duration::from_millis(20));
+                }
+            }
         };
 
+        let stdout = out_handle.join().unwrap_or_default();
+        let stderr = err_handle.join().unwrap_or_default();
+
         Ok(serde_json::json!({
-            "stdout": String::from_utf8_lossy(&output.stdout).to_string(),
-            "stderr": String::from_utf8_lossy(&output.stderr).to_string(),
-            "exit_code": output.status.code()
+            "stdout": String::from_utf8_lossy(&stdout).to_string(),
+            "stderr": String::from_utf8_lossy(&stderr).to_string(),
+            "exit_code": status.code()
         }))
+    }
+}
+
+/// Kills a timed-out child. On Unix, signals the child's whole process group
+/// (negative PID) so subprocesses are torn down too, falling back to killing the
+/// direct child. On other platforms, kills just the child.
+fn kill_child(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        // The child is its own process-group leader, so pgid == child pid.
+        let pid = child.id() as i32;
+        let killed_group = Command::new("kill")
+            .arg("-KILL")
+            .arg(format!("-{}", pid))
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !killed_group {
+            let _ = child.kill();
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = child.kill();
     }
 }
 
@@ -110,6 +209,26 @@ mod tests {
         let result = ShellExecTool.execute(&input).unwrap();
 
         assert!(result["stderr"].as_str().unwrap().contains("error"));
+    }
+
+    #[test]
+    fn test_shell_exec_times_out() {
+        let input = serde_json::json!({"command": "sleep 10", "timeout_secs": 1});
+        let start = std::time::Instant::now();
+        let result = ShellExecTool.execute(&input);
+
+        assert!(result.is_err(), "expected timeout error");
+        assert!(result.unwrap_err().to_string().contains("timed out"));
+        assert!(start.elapsed().as_secs() < 5, "should kill promptly, not wait 10s");
+    }
+
+    #[test]
+    fn test_shell_exec_completes_within_timeout() {
+        let input = serde_json::json!({"command": "echo ok", "timeout_secs": 30});
+        let result = ShellExecTool.execute(&input).unwrap();
+
+        assert_eq!(result["exit_code"].as_i64().unwrap(), 0);
+        assert!(result["stdout"].as_str().unwrap().contains("ok"));
     }
 
     #[test]
