@@ -11,6 +11,39 @@ use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::pin::Pin;
 
+/// Renders an aisdk assistant content variant to a non-empty text string for
+/// the relaxed (text-only) compat wire format. Tool calls and reasoning are
+/// serialized into text so the assistant turn is never empty and the model
+/// retains a record of the tool calls it issued.
+fn render_assistant_content(
+    content: &aisdk::core::language_model::LanguageModelResponseContentType,
+) -> String {
+    use aisdk::core::language_model::LanguageModelResponseContentType as C;
+    match content {
+        C::Text(t) => t.clone(),
+        C::ToolCall(info) => format_tool_call(info),
+        C::Reasoning { content, .. } => content.clone(),
+        C::ReasonedResponse { reasoning, text, tool_calls, .. } => {
+            let mut parts: Vec<String> = Vec::new();
+            if !reasoning.is_empty() {
+                parts.push(reasoning.clone());
+            }
+            if !text.is_empty() {
+                parts.push(text.clone());
+            }
+            for tc in tool_calls {
+                parts.push(format_tool_call(tc));
+            }
+            parts.join("\n")
+        }
+        C::NotSupported(_) => String::new(),
+    }
+}
+
+fn format_tool_call(info: &aisdk::core::tools::ToolCallInfo) -> String {
+    format!("[Tool call: {} with input {}]", info.tool.name, info.input)
+}
+
 /// Relaxed Anthropic-compatible client.
 #[derive(Debug, Clone)]
 pub(crate) struct AnthropicCompatClient {
@@ -108,9 +141,13 @@ impl AnthropicCompatClient {
                 })
             })
             .scan(SseParserState::default(), |state, bytes| {
+                // Always yield `Some(Vec<_>)` so the stream is never terminated
+                // early: a chunk that does not complete an SSE event yields an
+                // empty Vec (consumed downstream), not end-of-stream. All events
+                // parsed from a single chunk are emitted, not just the first.
                 let bytes = match bytes {
                     Ok(b) => b,
-                    Err(e) => return futures::future::ready(Some(Err(e))),
+                    Err(e) => return futures::future::ready(Some(vec![Err(e)])),
                 };
 
                 state.buffer.extend_from_slice(&bytes);
@@ -122,12 +159,9 @@ impl AnthropicCompatClient {
                     }
                 }
 
-                if results.is_empty() {
-                    futures::future::ready(None)
-                } else {
-                    futures::future::ready(Some(results.remove(0)))
-                }
-            });
+                futures::future::ready(Some(results))
+            })
+            .flat_map(futures::stream::iter);
 
         Ok(Box::pin(mapped_stream))
     }
@@ -155,14 +189,19 @@ impl AnthropicCompatClient {
                     });
                 }
                 aisdk::core::messages::Message::Assistant(a) => {
-                    let content = match &a.content {
-                        aisdk::core::language_model::LanguageModelResponseContentType::Text(t) => {
-                            t.clone()
-                        }
-                        _ => String::new(),
-                    };
-                    anthropic_messages
-                        .push(AnthropicCompatMessage { role: "assistant".to_string(), content });
+                    // Render every assistant content variant to text. A tool-call
+                    // or reasoning turn must NOT collapse to an empty string: the
+                    // Anthropic-compatible API rejects messages with empty
+                    // `content`, and an empty turn also erases the model's record
+                    // of the tool call it just made (so it can't reason over the
+                    // matching "Tool result for …" user message that follows).
+                    let content = render_assistant_content(&a.content);
+                    if !content.is_empty() {
+                        anthropic_messages.push(AnthropicCompatMessage {
+                            role: "assistant".to_string(),
+                            content,
+                        });
+                    }
                 }
                 aisdk::core::messages::Message::Tool(t) => {
                     anthropic_messages.push(AnthropicCompatMessage {
@@ -270,18 +309,26 @@ struct SseTextDelta {
 }
 
 fn parse_next_sse_event(buffer: &mut Vec<u8>) -> Option<(String, String)> {
-    let mut event_name = String::new();
-    let mut data = String::new();
-    let mut event_found = false;
-    let mut data_found = false;
-    let mut i = 0;
+    loop {
+        // Locate the next `\n\n` block terminator.
+        let mut sep = None;
+        let mut i = 0;
+        while i < buffer.len().saturating_sub(1) {
+            if buffer[i] == b'\n' && buffer[i + 1] == b'\n' {
+                sep = Some(i);
+                break;
+            }
+            i += 1;
+        }
+        // No complete block yet: need more bytes from the stream.
+        let block_end = sep? + 2;
 
-    while i < buffer.len().saturating_sub(1) {
-        if buffer[i] == b'\n' && buffer[i + 1] == b'\n' {
-            let event_end = i + 2;
-            let event_bytes = &buffer[..event_end];
-            let event_str = String::from_utf8_lossy(event_bytes);
-
+        let mut event_name = String::new();
+        let mut data = String::new();
+        let mut event_found = false;
+        let mut data_found = false;
+        {
+            let event_str = String::from_utf8_lossy(&buffer[..block_end]);
             for line in event_str.split('\n') {
                 if let Some(rest) = line.strip_prefix("event: ") {
                     event_name = rest.trim().to_string();
@@ -291,19 +338,18 @@ fn parse_next_sse_event(buffer: &mut Vec<u8>) -> Option<(String, String)> {
                     data_found = true;
                 }
             }
-
-            buffer.drain(..event_end);
-
-            if event_found && data_found {
-                return Some((event_name, data));
-            }
-
-            return None;
         }
-        i += 1;
-    }
 
-    None
+        buffer.drain(..block_end);
+
+        if event_found && data_found {
+            return Some((event_name, data));
+        }
+        // A complete block that wasn't a full event (e.g. a `data:`-only
+        // keep-alive or `: comment`): skip it and keep scanning the remaining
+        // buffer rather than returning None, which would stop the caller's
+        // `while let` loop and drop any complete events still buffered behind it.
+    }
 }
 
 fn handle_sse_event(event: &str, data: &str) -> Option<String> {
@@ -493,6 +539,22 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_next_sse_event_skips_keepalive_block_before_real_event() {
+        // A `data:`-only keep-alive block (no `event:` line) followed by a real
+        // event must NOT cause the parser to return None and strand the real
+        // event behind it. The parser must skip the incomplete block and return
+        // the following complete event in the same call.
+        let sse = b": ping\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"Hi\"}}\n\n";
+        let mut buffer = sse.to_vec();
+
+        let result = parse_next_sse_event(&mut buffer);
+        assert!(result.is_some(), "real event behind a keep-alive must still be parsed");
+        let (event, data) = result.unwrap();
+        assert_eq!(event, "content_block_delta");
+        assert!(data.contains("\"text\":\"Hi\""));
+    }
+
+    #[test]
     fn test_handle_sse_event_content_block_delta() {
         let data = "{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"Hello World\"}}";
         let result = handle_sse_event("content_block_delta", data);
@@ -543,6 +605,39 @@ mod tests {
         assert!(state.buffer.is_empty());
     }
 
+    #[tokio::test]
+    async fn test_sse_scan_emits_all_events_and_survives_empty_chunks() {
+        // Mirrors the scan/flat_map pipeline used in stream_text. Chunks are
+        // crafted so that: chunk 0 carries two complete events (both must be
+        // emitted, not just the first), chunk 1 carries no complete event (must
+        // NOT terminate the stream), and chunk 2 completes the split event.
+        let chunks: Vec<Result<Vec<u8>, DriftProviderError>> = vec![
+            Ok(b"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"A\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"B\"}}\n\n".to_vec()),
+            Ok(b"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"C\"}}\n".to_vec()),
+            Ok(b"\n".to_vec()),
+        ];
+
+        let stream = futures::stream::iter(chunks)
+            .scan(SseParserState::default(), |state, bytes| {
+                let bytes = match bytes {
+                    Ok(b) => b,
+                    Err(e) => return futures::future::ready(Some(vec![Err(e)])),
+                };
+                state.buffer.extend_from_slice(&bytes);
+                let mut results = Vec::new();
+                while let Some((event, data)) = parse_next_sse_event(&mut state.buffer) {
+                    if let Some(text) = handle_sse_event(&event, &data) {
+                        results.push(Ok::<String, DriftProviderError>(text));
+                    }
+                }
+                futures::future::ready(Some(results))
+            })
+            .flat_map(futures::stream::iter);
+
+        let collected: Vec<String> = stream.map(|r| r.unwrap()).collect().await;
+        assert_eq!(collected, vec!["A", "B", "C"]);
+    }
+
     #[test]
     fn test_build_request_stream_flag() {
         let client = AnthropicCompatClient::new(
@@ -557,5 +652,59 @@ mod tests {
 
         let request2 = client.build_request(&messages, None, false, None, None);
         assert_eq!(request2.stream, Some(false));
+    }
+
+    #[test]
+    fn test_build_request_tool_call_assistant_is_not_empty() {
+        use aisdk::core::language_model::LanguageModelResponseContentType as C;
+        use aisdk::core::messages::{AssistantMessage, Message};
+        use aisdk::core::tools::ToolCallInfo;
+
+        let client = AnthropicCompatClient::new(
+            "https://api.example.com".to_string(),
+            "test-key".to_string(),
+            "test-model".to_string(),
+        );
+
+        let mut info = ToolCallInfo::new("get_weather");
+        info.id("call-1");
+        info.input(serde_json::json!({"city": "SF"}));
+
+        let messages: Messages = vec![
+            Message::User(aisdk::core::messages::UserMessage::new("weather?")),
+            Message::Assistant(AssistantMessage::new(C::ToolCall(info), None)),
+        ];
+
+        let request = client.build_request(&messages, None, false, None, None);
+
+        // The assistant tool-call turn must be present with non-empty content
+        // carrying the tool name — never collapsed to an empty string (which the
+        // compat API rejects and which loses the model's tool-call context).
+        let assistant = request
+            .messages
+            .iter()
+            .find(|m| m.role == "assistant")
+            .expect("assistant message must be present");
+        assert!(!assistant.content.is_empty(), "assistant content must not be empty");
+        assert!(
+            assistant.content.contains("get_weather"),
+            "assistant content should record the tool call name, got: {}",
+            assistant.content
+        );
+    }
+
+    #[test]
+    fn test_render_assistant_content_variants() {
+        use aisdk::core::language_model::LanguageModelResponseContentType as C;
+        use aisdk::core::tools::ToolCallInfo;
+
+        assert_eq!(render_assistant_content(&C::Text("hi".to_string())), "hi");
+        // An empty text turn renders empty and is skipped by build_request.
+        assert_eq!(render_assistant_content(&C::Text(String::new())), "");
+
+        let mut info = ToolCallInfo::new("search");
+        info.input(serde_json::json!({"q": "rust"}));
+        let rendered = render_assistant_content(&C::ToolCall(info));
+        assert!(rendered.contains("search") && rendered.contains("rust"));
     }
 }
