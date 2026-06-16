@@ -5,7 +5,7 @@ Drift is a composable AI agent framework written in pure Rust. It speaks the [Ag
 ## Architecture
 
 ```
-Workspace: 9 crates, ~38,000 lines of Rust, 1,234 tests
+Workspace: 9 crates, ~38,000 lines of Rust, 1,256 tests
 
   drift (binary)
   ├── drift-core          Session lifecycle, persistence, workflow engine, permissions, memory
@@ -20,7 +20,7 @@ Workspace: 9 crates, ~38,000 lines of Rust, 1,234 tests
 
 ## Crate Inventory
 
-### drift-core (2,600 lines, 202 tests)
+### drift-core (2,600 lines, 204 tests)
 
 Core types and infrastructure shared across the project.
 
@@ -34,7 +34,7 @@ Core types and infrastructure shared across the project.
 | `permissions` | 566 | `PermissionSet` — allow/deny pattern matching for `fs:read`, `fs:write`, `shell:exec`, `http:fetch`, `mcp:connect`, `acp:create`, `llm:chat` |
 | `observers` | 366 | `StepObserver` trait — step lifecycle hooks for workflows |
 
-### drift-provider (2,632 lines, 68 tests)
+### drift-provider (2,632 lines, 50 tests)
 
 LLM provider abstraction built on `aisdk.rs`.
 
@@ -51,7 +51,7 @@ Key types: `DriftProvider`, `DriftProviderConfig`, `ProviderRegistry`, `TextGene
 
 Utilities: `RetryConfig` (exponential backoff), `RateLimiter` (token bucket).
 
-### drift-tools (4,936 lines, ~123 tests)
+### drift-tools (4,936 lines, 198 tests)
 
 Tool registry with permission checking and MCP client management.
 
@@ -68,18 +68,30 @@ Tool registry with permission checking and MCP client management.
 
 **MCP Client:** `McpClientManager` manages stdio/HTTP MCP server connections. Tools are namespaced as `server__tool`. Supports `list_tools`, `list_server_tools`, `execute_tool`. Config loaded from project or global `mcp_servers.yaml`.
 
-**Permissions:** `ToolRegistry` applies `PermissionSet` checks. Tools declare required permissions via `Tool::required_permissions()`.
+**Permissions:** `ToolRegistry` enforces a `PermissionSet` on every tool call via `execute_checked()`. All built-in tools declare concrete required permissions (`fs:read`/`fs:write` paths, `shell:exec` command, `http:fetch` URL). The policy is configured from `~/.drift/config.yaml` `[permissions]` (`allow`/`deny` glob patterns, deny wins); absent → allow-all (backward compatible). `[security] block_private_network` (default off) additionally blocks `web_fetch`/`web_download` SSRF to loopback/private/link-local/metadata IPs.
 
 ### drift-script (language interpreter, 105 tests)
 
-Custom scripting language parsed via `oxc` (JavaScript parser), with 3-layer execution:
+Custom scripting language parsed via `oxc` (JavaScript parser). The default and
+fully-supported execution path is the **tree-walking interpreter**
+(`interpreter.rs`, `Interpreter::evaluate`), which covers all language features
+including async/await and try/catch/finally.
 
-| Layer | File | Lines |
-|-------|------|-------|
+| Layer | File | Role |
+|-------|------|------|
 | Parser (JS/TS → AST) | `parser.rs` | Uses oxc |
-| Compiler (AST → Chunk) | `compiler.rs`, `chunk.rs` | Bytecode generation |
-| VM (Chunk → execution) | `vm.rs` | Stack-based virtual machine |
-| Interpreter | `interpreter.rs` | Orchestrates parse→compile→execute |
+| Tree-walker (AST → execution) | `interpreter.rs` | **Default path** — `Interpreter::evaluate`, full feature coverage |
+| Compiler (AST → Chunk) | `compiler.rs`, `chunk.rs` | Experimental bytecode generation |
+| VM (Chunk → execution) | `vm.rs` | Experimental stack-based virtual machine |
+
+> **Experimental bytecode VM:** the `compiler.rs` + `vm.rs` path
+> (`Interpreter::evaluate_vm`, "Phase 5a") is opt-in and incomplete — it is
+> synchronous-only and is **not at value-parity with the tree-walker**. Known
+> gaps: `try`/`catch`/`finally` is non-functional (a thrown value escapes
+> uncaught), object indexing/assignment by string key (`o["k"]`) and `.length`
+> on arrays/strings return `undefined` instead of the real value. It is **not**
+> used by the default `evaluate` path; all shipped functionality runs on the
+> tree-walker. Do not opt into the VM for production use until parity lands.
 
 **Language features:**
 - `let`/`const` bindings, `function` declarations (sync + `async`)
@@ -87,11 +99,12 @@ Custom scripting language parsed via `oxc` (JavaScript parser), with 3-layer exe
 - `export`/`import` module system, `typeof` operator
 - Object literals with shorthand properties, array literals, template literals
 - Property access (dot + bracket), method calls, computed member expressions
-- Arrow functions, spread/rest patterns
+- Arrow functions; spread in array/object literals (`[...a]`, `{...o}`). Rest
+  parameters and spread in function-call arguments are not supported.
 - `await` for async execution
 - `true`, `false`, `null`, `undefined` values
 
-### drift-script-ai (176 tests)
+### drift-script-ai (177 tests)
 
 AI primitive bindings exposed to Drift Script. Each module provides a global object accessible in scripts.
 
@@ -102,12 +115,12 @@ AI primitive bindings exposed to Drift Script. Each module provides a global obj
 | `acp` | `acp` | `create()`, `listSessions()`, `closeAll()`, `send()`, `receive()` | 6 tests |
 | `workflow` | `workflow` | `define()` | 13 tests |
 | `tools` | `tools` | `call()`, `list()` | 5 tests |
-| `memory` | `memory` | `user()` (get/set/delete/list/clear), `project()` | 13 tests |
+| `memory` | `memory` | `user`/`project` objects, each with `add()`, `list()`, `get()`, `update()`, `delete()` | 13 tests |
 | `extensions` | `extensions` | `tool()`, `provider()`, `llm()` | 21 tests |
 | `lib` | — | `DriftScriptAi` builder, `create_conversation_object` | 19 tests |
-| `file_read_cache` | — | Transparent read caching for `file_read` tool calls | 10 tests |
+| `file_read_cache` | — | Transparent read caching for `file_read` tool calls | 11 tests |
 
-**Conversation object:** `llm.conversation()` creates a `Conversation` with `.send()`, `.messages()`, `.memory()`, `.clearFileReadCache()`, `.fileReadCacheStats()` methods. The conversation wraps an aisdk session with tool calling, MCP integration, and ACP sub-session support.
+**Conversation object:** `llm.conversation()` creates a `Conversation` with `.send()`, `.append()`, `.messages()`, `.history()`, `.clear()`, `.markCompactable()`, `.markUncompactable()`, `.compact()`, `.contextUsage()`, `.setContextLimit()`, `.clearFileReadCache()`, `.fileReadCacheStats()`, `.read()` methods. The conversation wraps an aisdk session with tool calling, MCP integration, and ACP sub-session support.
 
 ### drift-script-stdlib (112 tests)
 
@@ -126,17 +139,17 @@ Standard library bindings available in all Drift Script environments.
 | `os` | `os` | `sleep()`, `exit()` | 4 |
 | `console` | `console` | `log()`, `error()`, `warn()`, `info()` | 4 |
 
-### drift-script-signing (44 tests)
+### drift-script-signing (46 tests)
 
 Ed25519-based code signing for Drift Script files.
 
 | Module | Tests | Purpose |
 |--------|-------|---------|
-| `keygen` | 9 | Generate key pairs; store in `~/.drift/keys/` |
-| `sign` | 13 | Attach Ed25519 signature as `// @sig:` comment line |
+| `keygen` | 10 | Generate key pairs; store in `~/.drift/keys/` with `0o600` private-key permissions on Unix |
+| `sign` | 13 | Attach Ed25519 signature as `// drift-sig:` comment line |
 | `verify` | 22 | Verify signatures against trusted keys; supports `--allow-untrusted` override |
 
-### drift-lsp (1,712 lines, 28 tests)
+### drift-lsp (1,712 lines, 35 tests)
 
 TCP-based LSP server (default `127.0.0.1:2099`) providing:
 
@@ -148,7 +161,7 @@ TCP-based LSP server (default `127.0.0.1:2099`) providing:
 | Document symbols | Nested tree of variables and functions with export annotations |
 | Diagnostics | Parse errors as you type (publish on change) |
 
-### drift (binary, 7,516 lines, 323 tests including integration)
+### drift (binary, 7,516 lines, 329 tests including integration)
 
 The main CLI binary with 6 subcommands:
 
@@ -172,7 +185,7 @@ Key modules: `acp_server.rs` (4,459 lines — ACP handlers, workflow execution, 
 |--------|---------|-------|
 | `initialize` | `handle_initialize` | Advertises agent capabilities: `load_session`, `SessionCapabilities` (list/resume/close) |
 | `session/new` | `handle_new_session` | Creates a session with workflow if loaded |
-| `session/load` | `handle_load_session` | Shared `ensure_session()` path: restores from disk or creates fresh |
+| `session/load` | `handle_load_session` | Restores an *existing* session from disk/memory; returns an error for unknown IDs (does **not** create) |
 | `session/prompt` | `handle_prompt_request` | Main conversation loop — tool calling or workflow execution; trajectory recording; auto-save |
 | `session/list` | `handle_list_sessions` | Reads `metadata.json` for each persisted session |
 | `session/resume` | `handle_resume_session` | Shared `ensure_session()` path |
@@ -181,16 +194,17 @@ Key modules: `acp_server.rs` (4,459 lines — ACP handlers, workflow execution, 
 | `session/set_config_option` | `handle_set_config_option` | Updates key-value in `config` map in persistent `metadata.json` |
 | `authenticate` | `handle_authenticate` | No-op — Drift runs locally |
 
-### Unsupported (behind feature flags)
+### Not yet implemented
 
-These 4 methods are gated behind `agent-client-protocol` feature flags pending spec stabilization:
+These 4 methods from the evolving ACP spec are not yet implemented — there are
+no request handlers or feature gates for them in the codebase:
 
-| Method | Feature flag |
-|--------|-------|
-| `session/delete` | `unstable_session_delete` |
-| `session/fork` | `unstable_session_fork` |
-| `session/set_model` | `unstable_session_model` |
-| `logout` | `unstable_logout` |
+| Method |
+|--------|
+| `session/delete` |
+| `session/fork` |
+| `session/set_model` |
+| `logout` |
 
 ## CLI Reference
 
@@ -280,14 +294,14 @@ Features: Directed-graph transitions (built-in conditions + regex + `==` matchin
 
 | Crate | Tests | Key areas |
 |-------|-------|-----------|
-| drift-core | 202 | Session, persistence, workflow, memory, permissions, observers |
-| drift-provider | 68 | Provider config, registry, tool conversion, retry, rate limiting, SSE parsing |
-| drift-tools | 123 | All 18 tools, MCP client, config CRUD, permissions |
+| drift-core | 204 | Session, persistence (atomic writes), workflow, memory, permissions, observers |
+| drift-provider | 50 | Provider config, registry, tool conversion, retry, rate limiting, SSE parsing |
+| drift-tools | 198 | All 18 tools, MCP client, config CRUD, permission enforcement, SSRF block, shell/web timeouts |
 | drift-script | 105 | Parser, compiler, VM, interpreter, module system |
-| drift-script-ai | 176 | LLM, MCP, ACP, conversation, memory, workflow, file_read_cache |
+| drift-script-ai | 177 | LLM, MCP, ACP, conversation, memory, workflow, file_read_cache |
 | drift-script-stdlib | 112 | fs, string, http, json, shell, log, object, process, os, console |
-| drift-script-signing | 44 | Key generation, signing, verification, tamper detection |
-| drift-lsp | 28 | Completion, hover, goto-def, diagnostics, document symbols |
-| drift (unit) | 162 | ACP handlers, CLI parsing, config resolution, script config, run args |
+| drift-script-signing | 46 | Key generation, signing, verification, tamper detection |
+| drift-lsp | 35 | Completion, hover, goto-def, diagnostics, document symbols |
+| drift (unit) | 168 | ACP handlers, CLI parsing, config resolution (permissions/security), script config, run args |
 | drift (integration) | 161 | AI bindings, Drift Script comprehensive, workflow engine E2E |
-| **Total** | **1,234** | 21 test suites, 1 ignored, 1 filtered |
+| **Total** | **1,256** | 1 ignored |
