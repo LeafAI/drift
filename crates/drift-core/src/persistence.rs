@@ -124,7 +124,19 @@ pub enum StoredMessage {
     #[serde(rename = "reasoned_tool_call")]
     ReasonedToolCall { text: String, reasoning: String, tool_calls: Vec<StoredToolCall> },
     #[serde(rename = "tool")]
-    Tool { tool_name: String, tool_call_id: String, output: serde_json::Value },
+    Tool {
+        tool_name: String,
+        tool_call_id: String,
+        output: serde_json::Value,
+        /// Present when the tool call *failed*. aisdk models a tool result as
+        /// `Result<Value>`; collapsing an `Err` into a `null` `output` would
+        /// make a resumed session see a failed call as a successful one
+        /// returning null. We persist the error message here and rebuild an
+        /// `Err` on load. `#[serde(default)]` keeps older session files (which
+        /// have no `error` field) loading as successful results.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
 }
 
 impl From<&Message> for StoredMessage {
@@ -172,10 +184,19 @@ impl From<&Message> for StoredMessage {
                 }
                 _ => StoredMessage::Assistant { content: String::new(), reasoning: None },
             },
-            Message::Tool(t) => StoredMessage::Tool {
-                tool_name: t.tool.name.clone(),
-                tool_call_id: t.tool.id.clone(),
-                output: t.output.as_ref().cloned().unwrap_or(serde_json::Value::Null),
+            Message::Tool(t) => match &t.output {
+                Ok(value) => StoredMessage::Tool {
+                    tool_name: t.tool.name.clone(),
+                    tool_call_id: t.tool.id.clone(),
+                    output: value.clone(),
+                    error: None,
+                },
+                Err(e) => StoredMessage::Tool {
+                    tool_name: t.tool.name.clone(),
+                    tool_call_id: t.tool.id.clone(),
+                    output: serde_json::Value::Null,
+                    error: Some(e.to_string()),
+                },
             },
             Message::Developer(s) => StoredMessage::System { content: s.clone() },
         }
@@ -237,10 +258,13 @@ impl StoredMessage {
                     None,
                 ))
             }
-            StoredMessage::Tool { tool_name, tool_call_id, output } => {
+            StoredMessage::Tool { tool_name, tool_call_id, output, error } => {
                 Message::Tool(ToolResultInfo {
                     tool: ToolDetails { name: tool_name.clone(), id: tool_call_id.clone() },
-                    output: Ok(output.clone()),
+                    output: match error {
+                        Some(msg) => Err(aisdk::error::Error::ToolCallError(msg.clone())),
+                        None => Ok(output.clone()),
+                    },
                 })
             }
         }
@@ -1084,6 +1108,32 @@ mod tests {
             Message::Tool(t) => {
                 assert_eq!(t.tool.name, "file_read");
                 assert_eq!(t.tool.id, "call-1");
+            }
+            _ => panic!("Expected Tool message"),
+        }
+    }
+
+    #[test]
+    fn test_stored_message_tool_error_roundtrip_preserves_err() {
+        // A failed tool call must resume as a failure, not as a successful call
+        // returning null — otherwise the model thinks the action succeeded.
+        let msg = Message::Tool(ToolResultInfo {
+            tool: ToolDetails { name: "file_write".to_string(), id: "call-9".to_string() },
+            output: Err(aisdk::error::Error::ToolCallError("Permission denied".to_string())),
+        });
+        let stored = StoredMessage::from(&msg);
+        match &stored {
+            StoredMessage::Tool { error, .. } => {
+                let msg = error.as_deref().expect("error must be preserved");
+                assert!(msg.contains("Permission denied"));
+            }
+            _ => panic!("Expected StoredMessage::Tool"),
+        }
+        match stored.to_aisdk_message() {
+            Message::Tool(t) => {
+                assert_eq!(t.tool.name, "file_write");
+                assert_eq!(t.tool.id, "call-9");
+                assert!(t.output.is_err(), "tool error must survive round-trip as Err");
             }
             _ => panic!("Expected Tool message"),
         }

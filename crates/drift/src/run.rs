@@ -341,7 +341,7 @@ pub async fn run_script(args: RunArgs) -> Result<(), Box<dyn std::error::Error>>
     let env = Arc::new(Environment::new());
 
     // B2: AI primitive bindings (acp, mcp, llm, workflow)
-    let cfg = crate::config::DriftConfig::load();
+    let cfg = crate::config::DriftConfig::load()?;
     let provider_name = cfg.resolve_provider(args.provider.as_deref());
     let provider_config = cfg.providers.get(&provider_name);
     let provider_type = provider_config

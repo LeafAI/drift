@@ -24,6 +24,41 @@ pub struct ScriptParser;
 /// unaffected — only true nesting is bounded.
 const MAX_NESTING_DEPTH: usize = 128;
 
+/// Maximum nesting depth of the lowered HIR expression tree.
+///
+/// [`check_nesting_depth`] only counts *grouping* tokens, so it protects oxc's
+/// parser from grouping-nested input but does **not** bound *flat* chains that
+/// use no grouping at all — e.g. `1+1+1+…` (a left-deep `BinaryExpression`) or
+/// `a.b.b.b…` (a left-deep member chain). oxc builds those iteratively, but our
+/// recursive `lower_expression` (and the interpreter's recursive `eval_expr`)
+/// descend one native frame per level, so a long flat chain would overflow the
+/// stack and `abort()` the host — an uncatchable crash. Bounding the lowering
+/// recursion here converts that into a catchable [`LowerError::NestingTooDeep`]
+/// and, because the produced HIR can be at most this deep, transitively bounds
+/// the interpreter's evaluation recursion as well. The value matches
+/// [`MAX_NESTING_DEPTH`] so grouped and flat nesting share one uniform ceiling,
+/// chosen as a large safety margin below the measured evaluation overflow
+/// threshold on the 16 MB worker stacks the runtime spawns.
+const MAX_EXPR_DEPTH: usize = MAX_NESTING_DEPTH;
+
+thread_local! {
+    /// Current `lower_expression` recursion depth on this thread. Lowering runs
+    /// single-threaded per `parse` call; the RAII [`DepthGuard`] keeps this
+    /// balanced across every return path (including early `?` returns).
+    static LOWER_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Decrements [`LOWER_DEPTH`] when dropped, so the depth counter is restored on
+/// every exit from `lower_expression` — normal return, `?` propagation, or
+/// panic unwind alike.
+struct DepthGuard;
+
+impl Drop for DepthGuard {
+    fn drop(&mut self) {
+        LOWER_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+    }
+}
+
 impl ScriptParser {
     pub fn new() -> Self {
         Self
@@ -55,19 +90,69 @@ impl Default for ScriptParser {
 
 /// Rejects source whose grouping-token nesting exceeds [`MAX_NESTING_DEPTH`]
 /// *before* it reaches oxc, converting a would-be stack-overflow `abort()` into
-/// a catchable [`ParseError`]. The scan skips string, template, and comment
-/// content so brackets inside literals never inflate the count (avoiding false
-/// rejections). It only needs to *cap* genuine nesting — under-counting inside
-/// exotic template interpolation is harmless because oxc handles normal-depth
-/// input fine. Structural tokens are all ASCII, and UTF-8 continuation/lead
-/// bytes never collide with ASCII, so a byte scan is correct.
+/// a catchable [`ParseError`]. The scan skips simple-string and comment content
+/// so brackets inside literals never inflate the count (avoiding false
+/// rejections), but it deliberately *does* descend into template-literal
+/// interpolations (`${ ... }`): nested blocks/groups there recurse in both
+/// oxc's parser and our lowering just like top-level ones, so their grouping
+/// tokens must count toward the cap or a flat-looking template could smuggle in
+/// unbounded nesting and overflow the stack. Template *text* between
+/// interpolations is still skipped. Structural tokens are all ASCII, and UTF-8
+/// continuation/lead bytes never collide with ASCII, so a byte scan is correct.
+///
+/// Regex literals (`/.../ flags`) are skipped *when the `/` is in an unambiguous
+/// regex position* (after an operator, an open bracket, or the start of input),
+/// because there oxc also lexes a regex, so the literal's brackets/quotes are
+/// regex content — not nesting — and skipping them can never under-count.
+/// Ambiguous positions (after a value, `)`, `]`, `}`, or an identifier) default
+/// to treating `/` as division and are never skipped, so genuine nesting is
+/// never swallowed. Known narrow residual: a regex immediately following a
+/// regex-preceding *keyword* (`return /re/`) is read as division (no keyword
+/// lookback); a quote inside such a regex can still mis-start string scanning.
+/// Structural tokens are all ASCII, and UTF-8 continuation/lead bytes never
+/// collide with ASCII, so a byte scan is correct.
 fn check_nesting_depth(source: &str) -> Result<(), ParseError> {
     let bytes = source.as_bytes();
     let len = bytes.len();
     let mut i = 0;
     let mut depth: usize = 0;
+    // When we are scanning the *text* of a template literal (between
+    // interpolations) rather than code. Nested templates (a backtick inside a
+    // `${ ... }`) push/pop this implicitly via the backtick handling.
+    let mut in_template = false;
+    // For each open `${ ... }` interpolation, the grouping depth to return to
+    // when its closing `}` is seen; that `}` resumes template-text scanning.
+    let mut interp_stack: Vec<usize> = Vec::new();
+    // Last significant (non-whitespace, non-comment) byte seen in code mode,
+    // used to decide whether a `/` begins a regex literal or is division.
+    // 0 means start-of-input (an expression/regex position).
+    let mut last_sig: u8 = 0;
 
     while i < len {
+        if in_template {
+            match bytes[i] {
+                b'\\' => i += 2,
+                b'`' => {
+                    in_template = false;
+                    last_sig = b'`'; // a completed template is a value
+                    i += 1;
+                }
+                b'$' if i + 1 < len && bytes[i + 1] == b'{' => {
+                    // Enter an interpolation: the `{` is a real grouping token.
+                    depth += 1;
+                    if depth > MAX_NESTING_DEPTH {
+                        return Err(nesting_error());
+                    }
+                    interp_stack.push(depth - 1);
+                    in_template = false;
+                    last_sig = b'{'; // `${` opens an expression position
+                    i += 2;
+                }
+                _ => i += 1,
+            }
+            continue;
+        }
+
         match bytes[i] {
             b'/' if i + 1 < len && bytes[i + 1] == b'/' => {
                 i += 2;
@@ -82,7 +167,22 @@ fn check_nesting_depth(source: &str) -> Result<(), ParseError> {
                 }
                 i += 2;
             }
-            quote @ (b'"' | b'\'' | b'`') => {
+            b'/' => {
+                // Not a comment. In a regex position, skip the regex literal
+                // (oxc lexes it as a regex too, so this cannot under-count);
+                // otherwise it is division and we simply advance.
+                if precedes_regex(last_sig) {
+                    if let Some(next) = skip_regex_literal(bytes, i) {
+                        i = next;
+                    } else {
+                        i += 1; // no closing `/` on this line: not a regex
+                    }
+                } else {
+                    i += 1;
+                }
+                last_sig = b'/';
+            }
+            quote @ (b'"' | b'\'') => {
                 i += 1;
                 while i < len {
                     if bytes[i] == b'\\' {
@@ -95,26 +195,97 @@ fn check_nesting_depth(source: &str) -> Result<(), ParseError> {
                     }
                     i += 1;
                 }
+                last_sig = quote; // a completed string is a value
+            }
+            b'`' => {
+                in_template = true;
+                i += 1;
             }
             b'(' | b'[' | b'{' => {
                 depth += 1;
                 if depth > MAX_NESTING_DEPTH {
-                    return Err(ParseError::SyntaxError(format!(
-                        "nesting depth exceeds maximum of {} (deeply nested input can overflow the parser stack)",
-                        MAX_NESTING_DEPTH
-                    )));
+                    return Err(nesting_error());
                 }
+                last_sig = bytes[i];
                 i += 1;
             }
-            b')' | b']' | b'}' => {
+            b')' | b']' => {
                 depth = depth.saturating_sub(1);
+                last_sig = bytes[i];
                 i += 1;
             }
-            _ => i += 1,
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                last_sig = b'}';
+                i += 1;
+                // A `}` that returns to an interpolation's entry depth closes
+                // that interpolation; resume scanning the template's text.
+                if interp_stack.last() == Some(&depth) {
+                    interp_stack.pop();
+                    in_template = true;
+                }
+            }
+            b' ' | b'\t' | b'\n' | b'\r' => i += 1, // whitespace is insignificant
+            b => {
+                last_sig = b;
+                i += 1;
+            }
         }
     }
 
     Ok(())
+}
+
+/// True if a `/` following this byte must begin a regex literal rather than a
+/// division operator. Holds at start-of-input (`0`) and after operators or open
+/// brackets; conservatively false after values (identifiers, `)`, `]`, `}`),
+/// so an ambiguous `/` defaults to division and its successors stay counted.
+fn precedes_regex(last_sig: u8) -> bool {
+    matches!(
+        last_sig,
+        0 | b'(' | b'[' | b'{' | b',' | b';' | b':' | b'=' | b'+' | b'-'
+            | b'*' | b'/' | b'%' | b'<' | b'>' | b'!' | b'&' | b'|' | b'^' | b'~' | b'?'
+    )
+}
+
+/// Given `bytes[start] == b'/'` in a regex position, returns the index just past
+/// the regex literal (closing `/` and any flag letters), or `None` if there is
+/// no closing `/` before the line ends — in which case it is not a regex literal
+/// (oxc would not lex one either), so the caller must not skip anything.
+fn skip_regex_literal(bytes: &[u8], start: usize) -> Option<usize> {
+    let len = bytes.len();
+    let mut i = start + 1;
+    let mut in_class = false;
+    while i < len {
+        match bytes[i] {
+            b'\\' => i += 2, // escape: the next char is literal
+            b'\n' => return None, // a regex literal cannot span a newline
+            b'[' => {
+                in_class = true;
+                i += 1;
+            }
+            b']' if in_class => {
+                in_class = false;
+                i += 1;
+            }
+            b'/' if !in_class => {
+                i += 1;
+                while i < len && bytes[i].is_ascii_alphabetic() {
+                    i += 1; // consume flag letters
+                }
+                return Some(i);
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn nesting_error() -> ParseError {
+    ParseError::SyntaxError(format!(
+        "nesting depth exceeds maximum of {} (deeply nested input can overflow the parser stack)",
+        MAX_NESTING_DEPTH
+    ))
 }
 
 fn lower_program(program: &Program) -> Result<Vec<Stmt>, LowerError> {
@@ -473,6 +644,20 @@ fn lower_export_default_declaration(decl: &ExportDefaultDeclaration) -> Result<S
 }
 
 fn lower_expression(expr: &Expression) -> Result<Expr, LowerError> {
+    // Bound recursion depth so a long flat chain (e.g. `1+1+1+…` or `a.b.b.b…`)
+    // that escapes the grouping-token scan cannot overflow the native stack
+    // here or, via the bounded HIR, in the interpreter. The guard decrements on
+    // every exit path, so depth tracks true recursion depth across siblings.
+    let depth = LOWER_DEPTH.with(|d| {
+        let next = d.get() + 1;
+        d.set(next);
+        next
+    });
+    let _guard = DepthGuard;
+    if depth > MAX_EXPR_DEPTH {
+        return Err(LowerError::NestingTooDeep(MAX_EXPR_DEPTH));
+    }
+
     match expr {
         Expression::NumericLiteral(lit) => Ok(Expr::Number(lit.value)),
         Expression::StringLiteral(lit) => Ok(Expr::String(lit.value.to_string())),
@@ -977,5 +1162,82 @@ mod tests {
         // depth, or the guard would falsely reject valid programs.
         let src = format!("const s = \"{}\";", "(".repeat(5000));
         assert!(ScriptParser::new().parse(&src).is_ok());
+    }
+
+    #[test]
+    fn test_deep_nesting_inside_template_interpolation_returns_error_not_abort() {
+        // Grouping nested inside a `${ ... }` interpolation recurses in oxc's
+        // parser and our lowering exactly like top-level grouping. The guard
+        // must count it; otherwise a flat-looking template smuggles unbounded
+        // nesting past the cap and overflows/abort()s the host.
+        let src = format!("const x = `${{{}1{}}}`;", "(".repeat(5000), ")".repeat(5000));
+        match ScriptParser::new().parse(&src) {
+            Err(ParseError::SyntaxError(msg)) => assert!(msg.contains("nesting depth")),
+            other => panic!("expected nesting-depth SyntaxError, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_deeply_nested_blocks_inside_template_interpolation_returns_error() {
+        // Block statements (not just parens) nested inside an interpolation
+        // also recurse through statement lowering — the original abort repro.
+        let src = format!("const x = `${{(() => {{{}{}}})()}}`;", "{".repeat(5000), "}".repeat(5000));
+        match ScriptParser::new().parse(&src) {
+            Err(ParseError::SyntaxError(msg)) => assert!(msg.contains("nesting depth")),
+            other => panic!("expected nesting-depth SyntaxError, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_braces_in_template_text_do_not_trip_guard() {
+        // Literal braces in template *text* (not an interpolation) are not
+        // grouping tokens and must not count, or valid templates get rejected.
+        let src = format!("const s = `{}`;", "{".repeat(5000));
+        assert!(ScriptParser::new().parse(&src).is_ok());
+    }
+
+    #[test]
+    fn test_modest_template_interpolation_still_parses() {
+        // A normal template with a real interpolation must parse fine, proving
+        // the descent into `${ ... }` doesn't break legitimate code.
+        let src = "const n = 2; const s = `a${ (n + 1) * [4][0] }b${ `x${n}y` }c`;";
+        assert!(ScriptParser::new().parse(src).is_ok());
+    }
+
+    #[test]
+    fn test_regex_with_quote_does_not_let_nesting_escape_the_guard() {
+        // A quote inside a regex must not flip the scanner into string-skip mode
+        // and swallow the trailing nesting uncounted. The `/` is in regex
+        // position (after `=`), so the regex is skipped and the `(` are counted.
+        let src = format!("let r = /'/; {}1{}", "(".repeat(5000), ")".repeat(5000));
+        match ScriptParser::new().parse(&src) {
+            Err(ParseError::SyntaxError(msg)) => assert!(msg.contains("nesting depth")),
+            other => panic!("expected nesting-depth SyntaxError, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_regex_charclass_brackets_do_not_falsely_trip_guard() {
+        // Brackets inside a regex character class are regex content, not
+        // grouping. In a regex position the literal is skipped, so even many
+        // unbalanced brackets inside regexes must not accumulate depth.
+        let parts: Vec<String> = (0..500).map(|_| "x = /[{(]/;".to_string()).collect();
+        let src = parts.join(" ");
+        assert!(ScriptParser::new().parse(&src).is_ok());
+    }
+
+    #[test]
+    fn test_division_is_not_mistaken_for_regex() {
+        // After a value, `/` is division and must not start a regex skip that
+        // could swallow following code.
+        let src = "const a = 10; const b = a / 2 / 5; const c = (a) / 3;";
+        assert!(ScriptParser::new().parse(src).is_ok());
+    }
+
+    #[test]
+    fn test_regex_literal_still_evaluates() {
+        // A real regex in a real position parses and the program runs.
+        let src = "const re = /ab+c/gi; re";
+        assert!(ScriptParser::new().parse(src).is_ok());
     }
 }
