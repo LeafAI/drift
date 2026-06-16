@@ -79,6 +79,49 @@ pub(crate) fn valid_array_index(n: f64) -> Option<usize> {
 /// must lower their effective recursion needs or enlarge the stack accordingly.
 const MAX_CALL_DEPTH: usize = 48;
 
+/// Upper bound on the structural nesting depth of a runtime [`DriftValue`].
+///
+/// `DriftValue::Array`/`Object` own their children, so `Clone`, the derived
+/// `Drop`, and the recursive `to_string_value`/`Debug`/`PartialEq` impls all
+/// recurse once per nesting level. The parser caps *source* nesting
+/// (`parser::MAX_NESTING_DEPTH`), but a flat-source loop can still build an
+/// arbitrarily deep value at runtime — e.g. `let a = []; while (..) { a = [a] }`
+/// or `a[0] = a` — and the first clone/drop/compare/stringify of that value
+/// then overflows the native stack and aborts the host (uncatchable). Rejecting
+/// over-deep construction with a catchable `RangeError` closes that hole. The
+/// cap is far above any realistic nesting yet well below the overflow threshold
+/// (value frames are tiny), leaving headroom for the bounded extra depth a
+/// nested assignment path can add on top of an inserted value.
+pub(crate) const MAX_VALUE_DEPTH: usize = 256;
+
+/// Returns true if `root`'s structural nesting depth exceeds `limit`.
+///
+/// Iterative (an explicit stack, never recursive) so the check itself cannot
+/// overflow, and it early-exits the moment a node deeper than `limit` is seen,
+/// so the wrapping exploit costs `O(limit)` rather than walking a huge value.
+pub(crate) fn value_depth_exceeds(root: &DriftValue, limit: usize) -> bool {
+    let mut stack: Vec<(&DriftValue, usize)> = vec![(root, 0)];
+    while let Some((value, depth)) = stack.pop() {
+        if depth > limit {
+            return true;
+        }
+        match value {
+            DriftValue::Array(arr) => {
+                for item in arr {
+                    stack.push((item, depth + 1));
+                }
+            }
+            DriftValue::Object(map) => {
+                for item in map.values() {
+                    stack.push((item, depth + 1));
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 type EvalExprFuture = Pin<Box<dyn Future<Output = InterpretResult> + Send>>;
 type EvalStmtFuture = Pin<Box<dyn Future<Output = InterpretResult> + Send>>;
 
@@ -470,7 +513,14 @@ impl Interpreter {
                         }
                     }
                 }
-                Ok(DriftValue::Array(values))
+                let result = DriftValue::Array(values);
+                if value_depth_exceeds(&result, MAX_VALUE_DEPTH) {
+                    return Err(RuntimeError::Range(format!(
+                        "value nesting depth exceeds maximum of {}",
+                        MAX_VALUE_DEPTH
+                    )));
+                }
+                Ok(result)
             }
             Expr::Object(properties) => {
                 let mut map = HashMap::new();
@@ -488,7 +538,14 @@ impl Interpreter {
                         }
                     }
                 }
-                Ok(DriftValue::Object(map))
+                let result = DriftValue::Object(map);
+                if value_depth_exceeds(&result, MAX_VALUE_DEPTH) {
+                    return Err(RuntimeError::Range(format!(
+                        "value nesting depth exceeds maximum of {}",
+                        MAX_VALUE_DEPTH
+                    )));
+                }
+                Ok(result)
             }
             Expr::Lambda { async_, params, body } => {
                 let body_stmts = match body {
@@ -690,6 +747,17 @@ impl Interpreter {
                             }
                         }
                         segs.reverse();
+                        // The assigned value is nested at least one level inside
+                        // the container, so bound it below the cap to keep the
+                        // resulting value within `MAX_VALUE_DEPTH`. Without this,
+                        // `a[0] = a` in a loop builds an ever-deeper value that
+                        // aborts the host on its next clone/drop/compare.
+                        if value_depth_exceeds(&value_result, MAX_VALUE_DEPTH - 1) {
+                            return Err(RuntimeError::Range(format!(
+                                "value nesting depth exceeds maximum of {}",
+                                MAX_VALUE_DEPTH
+                            )));
+                        }
                         let mut root = self.env.get(&var_name).ok_or_else(|| {
                             RuntimeError::Reference(format!("{} is not defined", var_name))
                         })?;
@@ -1381,6 +1449,109 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(result, DriftValue::Number(820.0)), "got {:?}", result);
+    }
+
+    #[test]
+    fn test_runtime_value_wrapping_via_literal_yields_range_error_not_crash() {
+        // A flat-source loop that wraps a value in a new array each iteration
+        // (`a = [a]`) builds an arbitrarily deep value that would overflow the
+        // native stack on its next clone/drop. The depth guard must turn this
+        // into a catchable RangeError. Run on a big stack so that, were the
+        // guard absent, the crash would actually manifest here.
+        let result = run_script_big_stack(
+            "let a = []; let i = 0; while (i < 100000) { a = [a]; i = i + 1; } a",
+        );
+        match result {
+            Err(RuntimeError::Range(msg)) => assert!(msg.contains("nesting depth")),
+            other => panic!("expected RangeError, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_runtime_value_wrapping_via_index_assignment_yields_range_error() {
+        // The same unbounded nesting is reachable through nested assignment
+        // (`a[0] = a`), which routes through `assign_into` rather than an array
+        // literal; it must also be bounded.
+        let result = run_script_big_stack(
+            "let a = []; let i = 0; while (i < 100000) { a[0] = a; i = i + 1; } a",
+        );
+        match result {
+            Err(RuntimeError::Range(msg)) => assert!(msg.contains("nesting depth")),
+            other => panic!("expected RangeError, got {:?}", other),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_modestly_nested_value_still_builds() {
+        // Nesting well within the cap must succeed unaffected.
+        let result =
+            run_script("let a = []; let i = 0; while (i < 32) { a = [a]; i = i + 1; } a").await;
+        assert!(matches!(result, Ok(DriftValue::Array(_))), "got {:?}", result);
+    }
+
+    #[test]
+    fn test_value_depth_exceeds_is_iterative_and_early_exits() {
+        // Direct unit check: a flat-but-wide array has depth 1 (within limit);
+        // a hand-built deep array trips the limit. The helper is iterative, so
+        // it never overflows even on a value deeper than any native stack.
+        let wide = DriftValue::Array(vec![DriftValue::Number(1.0); 10_000]);
+        assert!(!value_depth_exceeds(&wide, MAX_VALUE_DEPTH));
+
+        let mut deep = DriftValue::Null;
+        for _ in 0..(MAX_VALUE_DEPTH + 10) {
+            deep = DriftValue::Array(vec![deep]);
+        }
+        assert!(value_depth_exceeds(&deep, MAX_VALUE_DEPTH));
+    }
+
+    #[test]
+    fn test_deep_flat_binary_chain_is_catchable_parse_error_not_crash() {
+        // A long flat operator chain (`1+1+1+…`) uses no grouping tokens, so the
+        // pre-parse grouping scan does not bound it; oxc builds it iteratively,
+        // but our recursive lowering (and the interpreter's eval) would descend
+        // one native frame per `+` and overflow the stack — an uncatchable abort.
+        // The lowering-depth guard must turn this into a recoverable parse error.
+        let mut src = String::from("let x = 1");
+        for _ in 0..50_000 {
+            src.push_str("+1");
+        }
+        src.push(';');
+        let err = ScriptParser::new().parse(&src).expect_err("deep chain must be rejected");
+        assert!(
+            format!("{err:?}").contains("NestingTooDeep"),
+            "expected NestingTooDeep, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn test_deep_member_chain_is_catchable_parse_error_not_crash() {
+        // The same unbounded-recursion vector via a flat member chain (`a.b.b.b…`),
+        // which lowers through a different path but is bounded by the same guard.
+        let mut src = String::from("let x = a");
+        for _ in 0..50_000 {
+            src.push_str(".b");
+        }
+        src.push(';');
+        let err = ScriptParser::new().parse(&src).expect_err("deep chain must be rejected");
+        assert!(
+            format!("{err:?}").contains("NestingTooDeep"),
+            "expected NestingTooDeep, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn test_modest_flat_chain_still_evaluates() {
+        // A chain well within the depth cap must still parse and evaluate. Eval
+        // recurses one frame per level, so run it on the roomy worker stack the
+        // runtime actually uses (the 2 MB default test stack is too small for
+        // even modest expression-eval recursion — exactly why the runtime spawns
+        // 16 MB workers). 1 + 1*100 == 101.
+        let result = run_script_big_stack({
+            // 100 `+1` terms appended to `1`.
+            "let x = 1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1; x"
+        })
+        .unwrap();
+        assert!(matches!(result, DriftValue::Number(101.0)), "got {result:?}");
     }
 
     #[tokio::test]
