@@ -50,11 +50,10 @@ impl ToolsBinding {
                     None => return make_error("tools.call: no tool registry configured"),
                 };
                 let guard = registry.lock().await;
-                let tool = match guard.get(&name) {
-                    Some(t) => t,
-                    None => return make_error(&format!("tools.call: tool '{}' not found", name)),
-                };
-                match tool.execute(&arguments_json) {
+                if guard.get(&name).is_none() {
+                    return make_error(&format!("tools.call: tool '{}' not found", name));
+                }
+                match guard.execute_checked(&name, &arguments_json) {
                     Ok(result) => make_success(result),
                     Err(e) => make_error(&e.to_string()),
                 }
