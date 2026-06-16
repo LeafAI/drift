@@ -1,5 +1,6 @@
 //! Global config (~/.drift/config.yaml) — multiple named providers, one default.
 
+use drift_core::permissions::PermissionSet;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -16,6 +17,44 @@ pub struct DriftConfig {
     /// Named provider configurations
     #[serde(default)]
     pub providers: HashMap<String, ProviderConfig>,
+
+    /// Tool permission policy. Absent → allow everything (backward compatible).
+    #[serde(default)]
+    pub permissions: Option<PermissionsConfig>,
+
+    /// Network/filesystem safety policy for built-in tools.
+    #[serde(default)]
+    pub security: SecurityConfig,
+}
+
+/// Allow/deny rules for the tool permission system. Patterns use the same
+/// syntax as [`drift_core::permissions`] (e.g. `fs:read:*`, `shell:exec:git*`,
+/// `http:fetch:https://api.example.com/*`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PermissionsConfig {
+    /// Allowed permission patterns. Empty → allow everything not explicitly denied.
+    #[serde(default)]
+    pub allow: Vec<String>,
+
+    /// Denied permission patterns. Deny takes priority over allow.
+    #[serde(default)]
+    pub deny: Vec<String>,
+}
+
+/// Opt-in safety policy. Defaults preserve historical permissive behavior.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SecurityConfig {
+    /// When true, `web_fetch`/`web_download` reject URLs that resolve to
+    /// private, loopback, or link-local addresses (SSRF / metadata protection).
+    #[serde(default)]
+    pub block_private_network: bool,
+
+    /// When true, filesystem permission checks additionally canonicalize an
+    /// existing target (resolving symlinks) and re-check the resolved path
+    /// against the policy, closing the symlink-escape gap. Default false keeps
+    /// the lexical-normalization contract unchanged.
+    #[serde(default)]
+    pub canonicalize_symlinks: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -58,6 +97,33 @@ impl DriftConfig {
             }
         } else {
             Self::default()
+        }
+    }
+
+    /// Builds the [`PermissionSet`] enforced on tool execution.
+    ///
+    /// - No `permissions` section → allow everything (`*`), backward compatible.
+    /// - Section present with empty `allow` → allow everything except `deny`
+    ///   patterns (deny-list mode).
+    /// - Section present with non-empty `allow` → only those patterns are
+    ///   permitted, minus any `deny` patterns (deny wins).
+    pub fn permission_set(&self) -> PermissionSet {
+        match &self.permissions {
+            None => PermissionSet::from_allowed_patterns(["*"]),
+            Some(p) => {
+                let mut set = PermissionSet::new();
+                if p.allow.is_empty() {
+                    set.allow("*");
+                } else {
+                    for pattern in &p.allow {
+                        set.allow(pattern.clone());
+                    }
+                }
+                for pattern in &p.deny {
+                    set.deny(pattern.clone());
+                }
+                set
+            }
         }
     }
 
@@ -179,6 +245,56 @@ providers:
             cfg.resolve_api_key("openai", Some("sk-from-cli")).as_deref(),
             Some("sk-from-cli")
         );
+    }
+
+    #[test]
+    fn test_permission_set_default_allows_all() {
+        use drift_core::permissions::Permission;
+        let cfg = DriftConfig::default();
+        let set = cfg.permission_set();
+        assert!(set.check(&Permission::FsRead("/etc/passwd".into())).is_ok());
+        assert!(set.check(&Permission::ShellExec("rm -rf /".into())).is_ok());
+    }
+
+    #[test]
+    fn test_permission_set_deny_list_mode() {
+        use drift_core::permissions::Permission;
+        let cfg = parse(
+            r#"
+permissions:
+  deny:
+    - "fs:read:/etc/*"
+"#,
+        );
+        let set = cfg.permission_set();
+        assert!(set.check(&Permission::FsRead("/home/user/file".into())).is_ok());
+        assert!(set.check(&Permission::FsRead("/etc/passwd".into())).is_err());
+    }
+
+    #[test]
+    fn test_permission_set_allow_list_mode() {
+        use drift_core::permissions::Permission;
+        let cfg = parse(
+            r#"
+permissions:
+  allow:
+    - "fs:read:*"
+    - "shell:exec:git*"
+"#,
+        );
+        let set = cfg.permission_set();
+        assert!(set.check(&Permission::FsRead("/tmp/x".into())).is_ok());
+        assert!(set.check(&Permission::ShellExec("git status".into())).is_ok());
+        assert!(set.check(&Permission::ShellExec("rm -rf /".into())).is_err());
+        assert!(set.check(&Permission::FsWrite("/tmp/x".into())).is_err());
+    }
+
+    #[test]
+    fn test_security_block_private_network_default_false() {
+        let cfg = DriftConfig::default();
+        assert!(!cfg.security.block_private_network);
+        let cfg = parse("security:\n  block_private_network: true");
+        assert!(cfg.security.block_private_network);
     }
 
     #[test]

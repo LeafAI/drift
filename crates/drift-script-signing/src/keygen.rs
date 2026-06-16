@@ -77,6 +77,7 @@ pub fn generate_keypair() -> Result<(PathBuf, PathBuf), KeyError> {
 
     fs::write(&private_key_path, signing_key.to_bytes())
         .map_err(|e| KeyError::WriteFailed(private_key_path.clone(), e))?;
+    set_private_key_permissions(&private_key_path)?;
 
     let public_key_bytes = verifying_key.to_bytes();
     let public_key_base64 = base64_encode(&public_key_bytes);
@@ -117,6 +118,7 @@ pub fn generate_keypair_at(
 
     fs::write(private_key_path, signing_key.to_bytes())
         .map_err(|e| KeyError::WriteFailed(private_key_path.to_path_buf(), e))?;
+    set_private_key_permissions(private_key_path)?;
 
     let public_key_bytes = verifying_key.to_bytes();
     let public_key_base64 = base64_encode(&public_key_bytes);
@@ -216,6 +218,24 @@ pub fn load_trusted_keys_from(trusted_dir: &Path) -> Result<Vec<VerifyingKey>, K
     Ok(keys)
 }
 
+/// Restricts a private key file to owner-only read/write (`0o600`) on Unix.
+///
+/// Ed25519 private keys must not be world- or group-readable; the default umask
+/// would otherwise leave them at `0o644`. No-op on non-Unix platforms.
+fn set_private_key_permissions(path: &Path) -> Result<(), KeyError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+            .map_err(|e| KeyError::WriteFailed(path.to_path_buf(), e))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
 fn base64_encode(bytes: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(bytes)
 }
@@ -244,6 +264,21 @@ mod tests {
         let verifying_key = load_verifying_key_from(&public_path).unwrap();
 
         assert_eq!(signing_key.verifying_key(), verifying_key);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_generated_private_key_has_restrictive_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let private_path = dir.path().join("test_key");
+        let public_path = dir.path().join("test_key.pub");
+
+        generate_keypair_at(&private_path, &public_path).unwrap();
+
+        let mode = fs::metadata(&private_path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "private key must be owner-only rw");
     }
 
     #[test]

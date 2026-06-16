@@ -403,7 +403,7 @@ pub async fn run_script(args: RunArgs) -> Result<(), Box<dyn std::error::Error>>
     let boxed: Box<dyn TextGenerator> = Box::new(provider);
     let mcp_manager = Arc::new(McpClientManager::new());
     super::auto_connect_mcp_servers(&mcp_manager).await;
-    let tool_registry = Arc::new(tokio::sync::Mutex::new(super::build_tool_registry()));
+    let tool_registry = Arc::new(tokio::sync::Mutex::new(super::build_tool_registry(&cfg)));
     let ai = DriftScriptAi::builder()
         .with_acp(Arc::new(drift_core::SessionManager::new()))
         .with_mcp(mcp_manager)

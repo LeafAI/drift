@@ -217,8 +217,19 @@ struct LoopsArgs {
     api_key: Option<String>,
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn Error>> {
+fn main() -> Result<(), Box<dyn Error>> {
+    // Drift Script recurses on the native stack at ~125 KB per call frame, so a
+    // default 2 MB worker stack overflows after ~15 levels — well before the
+    // interpreter's MAX_CALL_DEPTH guard can convert runaway recursion into a
+    // catchable error. Enlarge worker stacks so the guard fires first.
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_stack_size(16 * 1024 * 1024)
+        .build()?
+        .block_on(run_main())
+}
+
+async fn run_main() -> Result<(), Box<dyn Error>> {
     let cli = Cli::parse();
 
     let subscriber = tracing_subscriber::FmtSubscriber::builder()
@@ -263,7 +274,8 @@ fn derive_project_name() -> String {
         .unwrap_or_else(|_| "unknown-project".to_string())
 }
 
-pub(crate) fn build_tool_registry() -> ToolRegistry {
+pub(crate) fn build_tool_registry(cfg: &config::DriftConfig) -> ToolRegistry {
+    let block_private = cfg.security.block_private_network;
     let mut tool_registry = ToolRegistry::new();
     tool_registry.register("directory_create", DirectoryCreateTool);
     tool_registry.register("directory_list", DirectoryListTool);
@@ -281,8 +293,10 @@ pub(crate) fn build_tool_registry() -> ToolRegistry {
     tool_registry.register("file_write", FileWriteTool);
     tool_registry.register("script_exec", ScriptExecTool);
     tool_registry.register("shell_exec", ShellExecTool);
-    tool_registry.register("web_download", WebDownloadTool);
-    tool_registry.register("web_fetch", WebFetchTool);
+    tool_registry.register("web_download", WebDownloadTool::new(block_private));
+    tool_registry.register("web_fetch", WebFetchTool::new(block_private));
+    tool_registry.set_permissions(cfg.permission_set());
+    tool_registry.set_canonicalize_paths(cfg.security.canonicalize_symlinks);
     tool_registry
 }
 
@@ -370,7 +384,7 @@ async fn run_acp(args: AcpArgs) -> Result<(), Box<dyn Error>> {
         }
     };
 
-    let tool_registry = build_tool_registry();
+    let tool_registry = build_tool_registry(&cfg);
 
     let project_name = derive_project_name();
     let session_manager = if args.no_session_persistence {
@@ -461,7 +475,7 @@ async fn run_loops(args: LoopsArgs) -> Result<(), Box<dyn Error>> {
             provider_config = provider_config.with_api_key(k);
         }
 
-        let tool_registry = build_tool_registry();
+        let tool_registry = build_tool_registry(&cfg);
         let project_name = derive_project_name();
         let session_manager = SessionManager::with_persistence(
             dirs::home_dir().ok_or("HOME directory not found")?.join(".drift"),
@@ -832,7 +846,7 @@ mod tests {
 
     #[test]
     fn test_build_tool_registry_has_all_tools() {
-        let registry = super::build_tool_registry();
+        let registry = super::build_tool_registry(&super::config::DriftConfig::default());
         let tools = registry.list();
 
         let expected_tools = vec![
@@ -871,7 +885,7 @@ mod tests {
 
     #[test]
     fn test_build_tool_registry_no_duplicates() {
-        let registry = super::build_tool_registry();
+        let registry = super::build_tool_registry(&super::config::DriftConfig::default());
         let tools = registry.list();
         let mut sorted_tools = tools.clone();
         sorted_tools.sort();
