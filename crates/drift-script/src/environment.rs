@@ -77,6 +77,15 @@ impl Binding {
             }
         }
     }
+
+    /// Overwrites the contained value regardless of mutability. Used only for
+    /// in-place mutation of a binding's *contents* (e.g. `const a = {}; a.b = 1`),
+    /// which JS permits even though rebinding `a` itself is forbidden.
+    pub fn set_value_in_place(&mut self, value: DriftValue) {
+        match self {
+            Binding::Const(v) | Binding::Let(v) | Binding::Var(v) => *v = value,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -137,6 +146,24 @@ impl Environment {
         drop(bindings);
 
         if let Some(parent) = &self.parent { parent.set(name, value) } else { false }
+    }
+
+    /// Writes `value` back to an existing binding, bypassing the const guard.
+    /// Used when mutating the *contents* of a const object/array binding via a
+    /// member/index assignment; the binding itself is not being rebound.
+    pub fn update_in_place(&self, name: &str, value: DriftValue) -> bool {
+        let mut bindings = self.bindings.lock().unwrap();
+        if let Some(binding) = bindings.get_mut(name) {
+            binding.set_value_in_place(value);
+            return true;
+        }
+        drop(bindings);
+
+        if let Some(parent) = &self.parent {
+            parent.update_in_place(name, value)
+        } else {
+            false
+        }
     }
 
     pub fn has_local(&self, name: &str) -> bool {
