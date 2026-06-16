@@ -22,11 +22,21 @@ fn native_os_sleep() -> NativeFn {
                 }
             };
 
-            if ms < 0.0 {
-                return error_object("os.sleep: duration must be non-negative");
-            }
+            // `Duration::from_secs_f64` panics on NaN, negative, or overflowing
+            // input. `NaN < 0.0` is false, so the explicit negative check is not
+            // enough — use the fallible constructor so a hostile or accidental
+            // `os.sleep(0/0)` / `os.sleep(1e308)` surfaces as a catchable error
+            // instead of an uncatchable process abort.
+            let duration = match tokio::time::Duration::try_from_secs_f64(ms / 1000.0) {
+                Ok(d) => d,
+                Err(_) => {
+                    return error_object(
+                        "os.sleep: duration must be a non-negative, finite number of milliseconds",
+                    );
+                }
+            };
 
-            tokio::time::sleep(tokio::time::Duration::from_secs_f64(ms / 1000.0)).await;
+            tokio::time::sleep(duration).await;
 
             let mut map = std::collections::HashMap::new();
             map.insert("slept".to_string(), DriftValue::Number(ms));
@@ -91,6 +101,29 @@ mod tests {
             assert!(map.get("error").is_some());
         } else {
             panic!("expected error object");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_os_sleep_nan_returns_error_not_panic() {
+        // `Duration::from_secs_f64(NaN)` panics; the guard must catch NaN
+        // (which slips past `ms < 0.0`) and surface a catchable error instead.
+        let result = call_native(&native_os_sleep(), vec![DriftValue::Number(f64::NAN)]).await;
+        if let DriftValue::Object(map) = result {
+            assert!(map.get("error").is_some());
+        } else {
+            panic!("expected error object, got {:?}", result);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_os_sleep_overflow_returns_error_not_panic() {
+        // A value large enough to overflow `Duration` must error, not abort.
+        let result = call_native(&native_os_sleep(), vec![DriftValue::Number(f64::MAX)]).await;
+        if let DriftValue::Object(map) = result {
+            assert!(map.get("error").is_some());
+        } else {
+            panic!("expected error object, got {:?}", result);
         }
     }
 
