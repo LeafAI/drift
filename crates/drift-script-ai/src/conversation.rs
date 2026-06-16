@@ -151,6 +151,21 @@ impl Conversation {
         history.push(ConversationMessage::with_compactable(role, content, compactable));
     }
 
+    /// Appends a `tool`-role message carrying the originating tool-call id and
+    /// name. These must round-trip: `build_history_messages` re-emits them as the
+    /// `id`/`name` of the `Message::Tool`, which strict providers (Anthropic,
+    /// OpenAI) require to match the preceding `tool_use`/`tool_call` block. A
+    /// missing id/name produces an unmatched tool result and a 400.
+    async fn append_tool(
+        &self,
+        tool_call_id: impl Into<String>,
+        tool_name: impl Into<String>,
+        content: impl Into<String>,
+    ) {
+        let mut history = self.history.lock().await;
+        history.push(ConversationMessage::with_tool(tool_call_id, tool_name, content));
+    }
+
     /// Returns a copy of the current conversation history.
     pub async fn history(&self) -> Vec<ConversationMessage> {
         let history = self.history.lock().await;
@@ -213,19 +228,49 @@ impl Conversation {
             return 0;
         }
 
-        let mut kept_indices = Vec::new();
-        let mut compacted_indices = Vec::new();
-
         let recent_start = original_len.saturating_sub(keep_recent);
 
+        // Group an assistant message that carries tool_calls together with the
+        // `tool`-role result messages that immediately follow it. Strict
+        // providers (Anthropic, OpenAI) require every tool_result to follow its
+        // matching assistant tool_use; compacting only one side (e.g. the
+        // recency boundary lands between the call and its result) would orphan a
+        // tool_result and the next request would be rejected with HTTP 400.
+        // `group_of[i]` maps each message to its group's leader index.
+        let mut group_of = vec![0usize; original_len];
+        let mut current_leader: Option<usize> = None;
         for (i, msg) in history.iter().enumerate() {
-            if !msg.compactable {
-                kept_indices.push(i);
-            } else if keep_system && msg.role == "system" {
-                kept_indices.push(i);
-            } else if i >= recent_start {
-                kept_indices.push(i);
-            } else {
+            match msg.role.as_str() {
+                "tool" => group_of[i] = current_leader.unwrap_or(i),
+                "assistant"
+                    if msg.tool_calls.as_ref().is_some_and(|tcs| !tcs.is_empty()) =>
+                {
+                    current_leader = Some(i);
+                    group_of[i] = i;
+                }
+                _ => {
+                    current_leader = None;
+                    group_of[i] = i;
+                }
+            }
+        }
+
+        // Base keep rule, then promote to group granularity: a whole group is
+        // kept if ANY of its members must be kept, so a call/result pair is
+        // never split across the summary boundary.
+        let base_keep = |i: usize, msg: &ConversationMessage| {
+            !msg.compactable || (keep_system && msg.role == "system") || i >= recent_start
+        };
+        let mut group_kept = vec![false; original_len];
+        for (i, msg) in history.iter().enumerate() {
+            if base_keep(i, msg) {
+                group_kept[group_of[i]] = true;
+            }
+        }
+
+        let mut compacted_indices = Vec::new();
+        for i in 0..original_len {
+            if !group_kept[group_of[i]] {
                 compacted_indices.push(i);
             }
         }
@@ -439,16 +484,52 @@ impl Conversation {
                 history.push(conv_msg);
             }
 
-            if response.tool_calls.is_empty() || response.is_finished {
+            // Terminate only when the model requested no tool calls. `is_finished`
+            // must NOT end the loop here: the aisdk providers run each turn with
+            // `stop_when(|_| true)`, so aisdk always reports `StopReason::Hook`
+            // (is_finished == true) right after executing the requested tools.
+            // Breaking on that would skip the tool-result feedback below and the
+            // follow-up turn, leaving the model blind to its own tool output.
+            // When tool calls are present we always feed results back and take
+            // another turn; the loop is bounded by `max_tool_iterations`.
+            if response.tool_calls.is_empty() {
                 break;
             }
 
-            for tool_call in &response.tool_calls {
-                let tool_result = format!(
-                    "Tool {} called with arguments: {}",
-                    tool_call.name, tool_call.arguments
-                );
-                self.append("tool", tool_result).await;
+            if response.tool_results.is_empty() {
+                // The provider returned tool calls but did not execute them
+                // (e.g. the raw Anthropic-compatible client). Execute them
+                // here against the registry so the LLM sees real output. The
+                // aisdk providers execute tools internally and populate
+                // `tool_results`, so they take the branch below instead — this
+                // path never double-executes them.
+                for tool_call in &response.tool_calls {
+                    let tool_result = self.execute_uncalled_tool(tool_call).await;
+                    self.append_tool(
+                        tool_call.id.clone().unwrap_or_default(),
+                        tool_call.name.clone(),
+                        tool_result,
+                    )
+                    .await;
+                }
+            } else {
+                for result in &response.tool_results {
+                    let tool_result = if result.is_error {
+                        format!("Tool {} failed: {}", result.name, json_content_string(&result.content))
+                    } else {
+                        format!(
+                            "Tool {} returned: {}",
+                            result.name,
+                            json_content_string(&result.content)
+                        )
+                    };
+                    self.append_tool(
+                        result.id.clone().unwrap_or_default(),
+                        result.name.clone(),
+                        tool_result,
+                    )
+                    .await;
+                }
             }
 
             current_iteration += 1;
@@ -521,16 +602,52 @@ impl Conversation {
                 history.push(conv_msg);
             }
 
-            if response.tool_calls.is_empty() || response.is_finished {
+            // Terminate only when the model requested no tool calls. `is_finished`
+            // must NOT end the loop here: the aisdk providers run each turn with
+            // `stop_when(|_| true)`, so aisdk always reports `StopReason::Hook`
+            // (is_finished == true) right after executing the requested tools.
+            // Breaking on that would skip the tool-result feedback below and the
+            // follow-up turn, leaving the model blind to its own tool output.
+            // When tool calls are present we always feed results back and take
+            // another turn; the loop is bounded by `max_tool_iterations`.
+            if response.tool_calls.is_empty() {
                 break;
             }
 
-            for tool_call in &response.tool_calls {
-                let tool_result = format!(
-                    "Tool {} called with arguments: {}",
-                    tool_call.name, tool_call.arguments
-                );
-                self.append("tool", tool_result).await;
+            if response.tool_results.is_empty() {
+                // The provider returned tool calls but did not execute them
+                // (e.g. the raw Anthropic-compatible client). Execute them
+                // here against the registry so the LLM sees real output. The
+                // aisdk providers execute tools internally and populate
+                // `tool_results`, so they take the branch below instead — this
+                // path never double-executes them.
+                for tool_call in &response.tool_calls {
+                    let tool_result = self.execute_uncalled_tool(tool_call).await;
+                    self.append_tool(
+                        tool_call.id.clone().unwrap_or_default(),
+                        tool_call.name.clone(),
+                        tool_result,
+                    )
+                    .await;
+                }
+            } else {
+                for result in &response.tool_results {
+                    let tool_result = if result.is_error {
+                        format!("Tool {} failed: {}", result.name, json_content_string(&result.content))
+                    } else {
+                        format!(
+                            "Tool {} returned: {}",
+                            result.name,
+                            json_content_string(&result.content)
+                        )
+                    };
+                    self.append_tool(
+                        result.id.clone().unwrap_or_default(),
+                        result.name.clone(),
+                        tool_result,
+                    )
+                    .await;
+                }
             }
 
             current_iteration += 1;
@@ -553,6 +670,29 @@ impl Conversation {
             },
         );
         DriftValue::Object(obj)
+    }
+
+    /// Executes a tool call against the conversation's registry and returns a
+    /// result string for the LLM. Used only when the provider returned tool
+    /// calls without executing them (the raw Anthropic-compatible client);
+    /// aisdk providers execute tools themselves and surface results via
+    /// `response.tool_results`, so this is never reached for them. Falls back
+    /// to echoing the call when no registry is configured.
+    async fn execute_uncalled_tool(&self, tool_call: &ToolCall) -> String {
+        let registry = match &self.tool_registry {
+            Some(r) => r,
+            None => {
+                return format!(
+                    "Tool {} called with arguments: {}",
+                    tool_call.name, tool_call.arguments
+                );
+            }
+        };
+        let guard = registry.lock().await;
+        match guard.execute_checked(&tool_call.name, &tool_call.arguments) {
+            Ok(v) => format!("Tool {} returned: {}", tool_call.name, json_content_string(&v)),
+            Err(e) => format!("Tool {} failed: {}", tool_call.name, e),
+        }
     }
 
     async fn parse_tools(&self, tools: Option<DriftValue>) -> Option<ToolList> {
@@ -605,12 +745,13 @@ impl Conversation {
                         Ok(g) => g,
                         Err(_) => return Err("Tool registry lock failed".to_string()),
                     };
-                    match guard.get(&tool_name_owned) {
-                        Some(t) => {
-                            t.execute(&input).map(|v| v.to_string()).map_err(|e| e.to_string())
-                        }
-                        None => Err(format!("Tool not found: {}", tool_name_owned)),
+                    if guard.get(&tool_name_owned).is_none() {
+                        return Err(format!("Tool not found: {}", tool_name_owned));
                     }
+                    guard
+                        .execute_checked(&tool_name_owned, &input)
+                        .map(|v| v.to_string())
+                        .map_err(|e| e.to_string())
                 });
                 tools_vec.push(aisdk_tool);
             }
@@ -637,12 +778,17 @@ impl Conversation {
     pub async fn read(&self, path: &str, start_line: usize, end_line: usize) -> DriftValue {
         let file_path = Path::new(path);
 
-        // Check cache first
-        if let Ok(meta) = std::fs::metadata(file_path) {
+        // Check cache first. Use symlink_metadata so a symlink swap (which
+        // updates the link's own mtime) invalidates instead of being masked.
+        if let Ok(meta) = std::fs::symlink_metadata(file_path) {
             if let Ok(mtime) = meta.modified() {
-                if let Some(cached) =
-                    self.file_read_cache.try_serve(file_path, mtime, start_line, end_line)
-                {
+                if let Some(cached) = self.file_read_cache.try_serve(
+                    file_path,
+                    mtime,
+                    meta.len(),
+                    start_line,
+                    end_line,
+                ) {
                     let content =
                         cached.get("content").and_then(|v| v.as_str()).unwrap_or("").to_string();
                     let total_lines =
@@ -688,11 +834,12 @@ impl Conversation {
         let sliced = if start < end { lines[start..end].join("\n") } else { String::new() };
 
         // Update cache after successful read
-        if let Ok(meta) = std::fs::metadata(file_path) {
+        if let Ok(meta) = std::fs::symlink_metadata(file_path) {
             if let Ok(mtime) = meta.modified() {
                 self.file_read_cache.update(
                     file_path.to_path_buf(),
                     mtime,
+                    meta.len(),
                     path.to_string(),
                     start_line,
                     end_line,
@@ -794,9 +941,10 @@ fn try_serve_file_read_cache(cache: &FileReadCache, input: &str) -> Option<Resul
     let path = Path::new(path_str);
     let start_line = parsed.get("start_line").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
     let end_line = parsed.get("end_line").and_then(|v| v.as_u64())? as usize;
-    let mtime = std::fs::metadata(path).ok()?.modified().ok()?;
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    let mtime = meta.modified().ok()?;
 
-    cache.try_serve(path, mtime, start_line, end_line).map(|json| Ok(json.to_string()))
+    cache.try_serve(path, mtime, meta.len(), start_line, end_line).map(|json| Ok(json.to_string()))
 }
 
 /// Update the file read cache after a successful tool execution.
@@ -821,7 +969,11 @@ fn update_file_read_cache(cache: &FileReadCache, input: &str, result: &str) {
     let total_lines =
         parsed_result.get("total_lines").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
 
-    let mtime = match std::fs::metadata(path).and_then(|m| m.modified()) {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(_) => return,
+    };
+    let mtime = match meta.modified() {
         Ok(t) => t,
         Err(_) => return,
     };
@@ -829,11 +981,22 @@ fn update_file_read_cache(cache: &FileReadCache, input: &str, result: &str) {
     cache.update(
         path.to_path_buf(),
         mtime,
+        meta.len(),
         path_str.to_string(),
         start_line,
         end_line,
         total_lines,
     );
+}
+
+/// Renders a tool-result JSON value as a string for the LLM: unwraps a bare
+/// JSON string (so the model sees the raw text, not a quoted literal) and
+/// serializes anything else.
+fn json_content_string(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
 }
 
 fn make_error(message: &str) -> DriftValue {
