@@ -21,6 +21,10 @@ use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 
 mod anthropic_compat;
+pub mod rate_limiter;
+pub mod retry;
+pub use rate_limiter::{RateLimitError, RateLimiter};
+pub use retry::{with_retry, RetryConfig};
 use std::collections::HashMap;
 use std::fmt;
 use std::pin::Pin;
@@ -102,6 +106,10 @@ pub struct GenerateResponse {
     pub text: String,
     /// Tool calls requested by the LLM.
     pub tool_calls: Vec<ToolCall>,
+    /// Results of tools the provider executed during this turn, in call order.
+    /// Empty when the provider does not execute tools itself (e.g. the raw
+    /// Anthropic-compatible client) or when the LLM requested no tools.
+    pub tool_results: Vec<ToolResult>,
     /// Whether the LLM has finished (no more tool calls expected).
     pub is_finished: bool,
     /// Reasoning content from thinking models (DeepSeek R1, OpenAI o1).
@@ -166,11 +174,13 @@ pub fn create_filtered_tool_list_from_registry(
             let registry_arc = std::sync::Arc::clone(registry);
 
             let aisdk_tool = create_aisdk_tool(name, description, input_schema, move |input| {
-                if let Some(t) = registry_arc.get(&tool_name_clone) {
-                    t.execute(&input).map(|v| v.to_string()).map_err(|e| e.to_string())
-                } else {
-                    Err(format!("Tool not found: {}", tool_name_clone))
+                if registry_arc.get(&tool_name_clone).is_none() {
+                    return Err(format!("Tool not found: {}", tool_name_clone));
                 }
+                registry_arc
+                    .execute_checked(&tool_name_clone, &input)
+                    .map(|v| v.to_string())
+                    .map_err(|e| e.to_string())
             });
             tools.push(aisdk_tool);
         }
@@ -793,11 +803,27 @@ impl DriftProvider {
             })
             .unwrap_or_default();
 
+        let tool_results: Vec<ToolResult> = response
+            .tool_results()
+            .map(|results| {
+                results
+                    .into_iter()
+                    .map(|info| {
+                        let (content, is_error) = match info.output {
+                            Ok(v) => (v, false),
+                            Err(e) => (serde_json::Value::String(e.to_string()), true),
+                        };
+                        ToolResult { name: info.tool.name, content, is_error, id: Some(info.tool.id) }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
         let text = response.text().unwrap_or_default();
         let reasoning_content = response.reasoning_content();
         let is_finished = response.stop_reason().is_some();
 
-        Ok(GenerateResponse { text, tool_calls, is_finished, reasoning_content })
+        Ok(GenerateResponse { text, tool_calls, tool_results, is_finished, reasoning_content })
     }
 
     /// Builds a LanguageModelRequest builder with common configuration.
