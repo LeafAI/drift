@@ -45,6 +45,40 @@ pub enum RuntimeError {
 
 pub type InterpretResult = Result<DriftValue, RuntimeError>;
 
+/// Upper bound on dense-array growth from a single indexed assignment. Without
+/// it, `a[1_000_000_000] = 1` forces a multi-gigabyte `Vec` allocation that
+/// OOM-aborts the process. Real scripts build arrays incrementally and stay
+/// far below this; an out-of-range index now yields a catchable `RangeError`.
+pub(crate) const MAX_ARRAY_LENGTH: usize = 10_000_000;
+
+/// Convert a JS number to a valid dense-array index, or `None` if it is not a
+/// usable index: negative, fractional, non-finite, or `>= MAX_ARRAY_LENGTH`.
+/// A bare `n as usize` saturates negatives to 0 and truncates fractions, which
+/// silently aliases `a[-1]` / `a[1.9]` to element 0/1 (data corruption) and
+/// lets an enormous index drive an OOM-sized allocation. Reads treat `None` as
+/// `undefined`; writes reject it with a `RangeError`.
+pub(crate) fn valid_array_index(n: f64) -> Option<usize> {
+    if n.is_finite() && n >= 0.0 && n.fract() == 0.0 && n < MAX_ARRAY_LENGTH as f64 {
+        Some(n as usize)
+    } else {
+        None
+    }
+}
+
+/// Upper bound on nested Drift Script function-call depth. Each call recurses
+/// through the async interpreter, and one Drift-level frame costs roughly
+/// 125 KB of native stack (large tree-walking async state machines). Unbounded
+/// recursion (e.g. `function f() { return f(); } f();`) would exhaust the stack
+/// and SIGSEGV the process — an uncatchable crash. Hitting this limit instead
+/// yields a catchable `RangeError`.
+///
+/// 48 frames ≈ 6 MB of stack. The `drift` binary runs scripts on threads with
+/// at least an 8 MB stack (main thread) or the enlarged worker stack configured
+/// in `main.rs`, so the guard fires before the native ceiling. Embedders that
+/// run the interpreter on smaller stacks (e.g. a default 2 MB worker thread)
+/// must lower their effective recursion needs or enlarge the stack accordingly.
+const MAX_CALL_DEPTH: usize = 48;
+
 type EvalExprFuture = Pin<Box<dyn Future<Output = InterpretResult> + Send>>;
 type EvalStmtFuture = Pin<Box<dyn Future<Output = InterpretResult> + Send>>;
 
@@ -53,15 +87,27 @@ pub struct Interpreter {
     trace: bool,
     trace_json: bool,
     source: Option<Arc<String>>,
+    call_depth: usize,
 }
 
 impl Interpreter {
     pub fn new() -> Self {
-        Self { env: Arc::new(Environment::new()), trace: false, trace_json: false, source: None }
+        Self {
+            env: Arc::new(Environment::new()),
+            trace: false,
+            trace_json: false,
+            source: None,
+            call_depth: 0,
+        }
     }
 
     pub fn with_env(env: Arc<Environment>) -> Self {
-        Self { env, trace: false, trace_json: false, source: None }
+        Self { env, trace: false, trace_json: false, source: None, call_depth: 0 }
+    }
+
+    fn with_depth(mut self, depth: usize) -> Self {
+        self.call_depth = depth;
+        self
     }
 
     pub fn with_trace(mut self, trace: bool) -> Self {
@@ -151,11 +197,13 @@ impl Interpreter {
         let trace = self.trace;
         let trace_json = self.trace_json;
         let source = self.source.clone();
+        let call_depth = self.call_depth;
         Box::pin(async move {
             let mut interp = Interpreter::with_env(env)
                 .with_trace(trace)
                 .with_trace_json(trace_json)
-                .with_source(source);
+                .with_source(source)
+                .with_depth(call_depth);
             interp.eval_stmt_inner(&stmt).await
         })
     }
@@ -214,14 +262,16 @@ impl Interpreter {
                     let mut then_interp = Interpreter::with_env(then_env)
                         .with_trace(self.trace)
                         .with_trace_json(self.trace_json)
-                        .with_source(self.source.clone());
+                        .with_source(self.source.clone())
+                        .with_depth(self.call_depth);
                     then_interp.evaluate(then_branch).await
                 } else if let Some(else_branch) = else_branch {
                     let else_env = self.env.child_scope();
                     let mut else_interp = Interpreter::with_env(else_env)
                         .with_trace(self.trace)
                         .with_trace_json(self.trace_json)
-                        .with_source(self.source.clone());
+                        .with_source(self.source.clone())
+                        .with_depth(self.call_depth);
                     else_interp.evaluate(else_branch).await
                 } else {
                     Ok(DriftValue::Undefined)
@@ -244,7 +294,8 @@ impl Interpreter {
                     let mut loop_interp = Interpreter::with_env(loop_env)
                         .with_trace(self.trace)
                         .with_trace_json(self.trace_json)
-                        .with_source(self.source.clone());
+                        .with_source(self.source.clone())
+                        .with_depth(self.call_depth);
 
                     if let Stmt::VariableDecl { name, mutable, .. } = var.as_ref() {
                         if *mutable {
@@ -269,7 +320,8 @@ impl Interpreter {
                     let mut loop_interp = Interpreter::with_env(loop_env)
                         .with_trace(self.trace)
                         .with_trace_json(self.trace_json)
-                        .with_source(self.source.clone());
+                        .with_source(self.source.clone())
+                        .with_depth(self.call_depth);
                     result = loop_interp.evaluate(body).await?;
                 }
                 Ok(result)
@@ -291,7 +343,8 @@ impl Interpreter {
                 let mut try_interp = Interpreter::with_env(try_env)
                     .with_trace(self.trace)
                     .with_trace_json(self.trace_json)
-                    .with_source(self.source.clone());
+                    .with_source(self.source.clone())
+                        .with_depth(self.call_depth);
                 let result = try_interp.evaluate(body).await;
 
                 match result {
@@ -301,7 +354,8 @@ impl Interpreter {
                             let mut finally_interp = Interpreter::with_env(finally_env)
                                 .with_trace(self.trace)
                                 .with_trace_json(self.trace_json)
-                                .with_source(self.source.clone());
+                                .with_source(self.source.clone())
+                        .with_depth(self.call_depth);
                             finally_interp.evaluate(finally_stmts).await?;
                         }
                         Ok(v)
@@ -312,7 +366,8 @@ impl Interpreter {
                             let mut finally_interp = Interpreter::with_env(finally_env)
                                 .with_trace(self.trace)
                                 .with_trace_json(self.trace_json)
-                                .with_source(self.source.clone());
+                                .with_source(self.source.clone())
+                        .with_depth(self.call_depth);
                             finally_interp.evaluate(finally_stmts).await?;
                         }
                         Err(RuntimeError::Return(v))
@@ -330,7 +385,8 @@ impl Interpreter {
                             let mut catch_interp = Interpreter::with_env(catch_env)
                                 .with_trace(self.trace)
                                 .with_trace_json(self.trace_json)
-                                .with_source(self.source.clone());
+                                .with_source(self.source.clone())
+                        .with_depth(self.call_depth);
                             let catch_result =
                                 catch_interp.evaluate(catch_body.as_ref().unwrap()).await?;
                             if let Some(finally_stmts) = finally {
@@ -338,7 +394,8 @@ impl Interpreter {
                                 let mut finally_interp = Interpreter::with_env(finally_env)
                                     .with_trace(self.trace)
                                     .with_trace_json(self.trace_json)
-                                    .with_source(self.source.clone());
+                                    .with_source(self.source.clone())
+                        .with_depth(self.call_depth);
                                 finally_interp.evaluate(finally_stmts).await?;
                             }
                             Ok(catch_result)
@@ -348,7 +405,8 @@ impl Interpreter {
                                 let mut finally_interp = Interpreter::with_env(finally_env)
                                     .with_trace(self.trace)
                                     .with_trace_json(self.trace_json)
-                                    .with_source(self.source.clone());
+                                    .with_source(self.source.clone())
+                        .with_depth(self.call_depth);
                                 finally_interp.evaluate(finally_stmts).await?;
                             }
                             Err(e)
@@ -361,7 +419,8 @@ impl Interpreter {
                 let mut block_interp = Interpreter::with_env(block_env)
                     .with_trace(self.trace)
                     .with_trace_json(self.trace_json)
-                    .with_source(self.source.clone());
+                    .with_source(self.source.clone())
+                        .with_depth(self.call_depth);
                 block_interp.evaluate(body).await
             }
             Stmt::Expr { expr, .. } => self.eval_expr_inner(expr).await,
@@ -374,11 +433,13 @@ impl Interpreter {
         let trace = self.trace;
         let trace_json = self.trace_json;
         let source = self.source.clone();
+        let call_depth = self.call_depth;
         Box::pin(async move {
             let mut interp = Interpreter::with_env(env)
                 .with_trace(trace)
                 .with_trace_json(trace_json)
-                .with_source(source);
+                .with_source(source)
+                .with_depth(call_depth);
             interp.eval_expr_inner(&expr).await
         })
     }
@@ -486,11 +547,9 @@ impl Interpreter {
                 let index_value = self.eval_expr(index).await?;
                 match (obj_value, index_value) {
                     (DriftValue::Array(arr), DriftValue::Number(n)) => {
-                        let idx = n as usize;
-                        if idx < arr.len() {
-                            Ok(arr[idx].clone())
-                        } else {
-                            Ok(DriftValue::Undefined)
+                        match valid_array_index(n) {
+                            Some(idx) if idx < arr.len() => Ok(arr[idx].clone()),
+                            _ => Ok(DriftValue::Undefined),
                         }
                     }
                     (DriftValue::Object(map), DriftValue::String(key)) => {
@@ -586,197 +645,67 @@ impl Interpreter {
                     }
                 };
 
-                let final_value = match target.as_ref() {
-                    Expr::Ident(_) => match op {
-                        AssignOp::Eq => value_result,
-                        _ => {
-                            let current = self.env.get(&var_name).ok_or_else(|| {
-                                RuntimeError::Reference(format!("{} is not defined", var_name))
-                            })?;
-                            match op {
-                                AssignOp::AddEq => self.add_values(current, value_result)?,
-                                AssignOp::SubEq => {
-                                    self.binary_num_op(current, value_result, |a, b| a - b)?
-                                }
-                                AssignOp::MulEq => {
-                                    self.binary_num_op(current, value_result, |a, b| a * b)?
-                                }
-                                AssignOp::DivEq => {
-                                    self.binary_num_op(current, value_result, |a, b| a / b)?
-                                }
-                                AssignOp::PowEq => {
-                                    self.binary_num_op(current, value_result, |a, b| a.powf(b))?
-                                }
-                                AssignOp::Eq => unreachable!(),
-                            }
-                        }
-                    },
-                    Expr::Member { object: _, property } => {
-                        let current = self.env.get(&var_name).ok_or_else(|| {
-                            RuntimeError::Reference(format!("{} is not defined", var_name))
-                        })?;
-                        match current {
-                            DriftValue::Object(mut map) => {
-                                let new_val = match op {
-                                    AssignOp::Eq => value_result,
-                                    _ => {
-                                        let current_prop = map
-                                            .get(property.as_str())
-                                            .cloned()
-                                            .unwrap_or(DriftValue::Undefined);
-                                        match op {
-                                            AssignOp::AddEq => {
-                                                self.add_values(current_prop, value_result)?
-                                            }
-                                            AssignOp::SubEq => self.binary_num_op(
-                                                current_prop,
-                                                value_result,
-                                                |a, b| a - b,
-                                            )?,
-                                            AssignOp::MulEq => self.binary_num_op(
-                                                current_prop,
-                                                value_result,
-                                                |a, b| a * b,
-                                            )?,
-                                            AssignOp::DivEq => self.binary_num_op(
-                                                current_prop,
-                                                value_result,
-                                                |a, b| a / b,
-                                            )?,
-                                            AssignOp::PowEq => self.binary_num_op(
-                                                current_prop,
-                                                value_result,
-                                                |a, b| a.powf(b),
-                                            )?,
-                                            AssignOp::Eq => unreachable!(),
-                                        }
-                                    }
-                                };
-                                map.insert(property.clone(), new_val);
-                                DriftValue::Object(map)
-                            }
+                match target.as_ref() {
+                    Expr::Ident(_) => {
+                        let final_value = match op {
+                            AssignOp::Eq => value_result,
                             _ => {
-                                return Err(RuntimeError::Type(
-                                    "cannot assign property on non-object value".to_string(),
-                                ));
-                            }
-                        }
-                    }
-                    Expr::Index { object: _, index } => {
-                        let index_str = match self.eval_expr(index).await? {
-                            DriftValue::String(s) => s.to_string(),
-                            other => {
-                                return Err(RuntimeError::Type(format!(
-                                    "cannot index with non-string value: {}",
-                                    other.type_name()
-                                )));
+                                let current = self.env.get(&var_name).ok_or_else(|| {
+                                    RuntimeError::Reference(format!("{} is not defined", var_name))
+                                })?;
+                                self.apply_compound_op(op, current, value_result)?
                             }
                         };
-                        let current = self.env.get(&var_name).ok_or_else(|| {
-                            RuntimeError::Reference(format!("{} is not defined", var_name))
-                        })?;
-                        match current {
-                            DriftValue::Object(mut map) => {
-                                let new_val = match op {
-                                    AssignOp::Eq => value_result,
-                                    _ => {
-                                        let current_prop = map
-                                            .get(&index_str)
-                                            .cloned()
-                                            .unwrap_or(DriftValue::Undefined);
-                                        match op {
-                                            AssignOp::AddEq => {
-                                                self.add_values(current_prop, value_result)?
-                                            }
-                                            AssignOp::SubEq => self.binary_num_op(
-                                                current_prop,
-                                                value_result,
-                                                |a, b| a - b,
-                                            )?,
-                                            AssignOp::MulEq => self.binary_num_op(
-                                                current_prop,
-                                                value_result,
-                                                |a, b| a * b,
-                                            )?,
-                                            AssignOp::DivEq => self.binary_num_op(
-                                                current_prop,
-                                                value_result,
-                                                |a, b| a / b,
-                                            )?,
-                                            AssignOp::PowEq => self.binary_num_op(
-                                                current_prop,
-                                                value_result,
-                                                |a, b| a.powf(b),
-                                            )?,
-                                            AssignOp::Eq => unreachable!(),
-                                        }
-                                    }
-                                };
-                                map.insert(index_str, new_val);
-                                DriftValue::Object(map)
-                            }
-                            DriftValue::Array(mut arr) => {
-                                let idx = match index_str.parse::<usize>() {
-                                    Ok(i) => i,
-                                    Err(_) => {
-                                        return Err(RuntimeError::Type(
-                                            "array index must be a numeric string".to_string(),
-                                        ));
-                                    }
-                                };
-                                if idx >= arr.len() {
-                                    arr.resize(idx + 1, DriftValue::Undefined);
+                        if !self.env.set(&var_name, final_value.clone()) {
+                            return Err(RuntimeError::Reference(format!(
+                                "cannot assign to {}",
+                                var_name
+                            )));
+                        }
+                        Ok(final_value)
+                    }
+                    Expr::Member { .. } | Expr::Index { .. } => {
+                        // Collect the full access path (leaf-first) so nested
+                        // targets like `a.b.c` / `a[i].b` mutate the innermost
+                        // container instead of writing the leaf onto the root.
+                        let mut segs: Vec<PathSeg> = Vec::new();
+                        let mut cur = target.as_ref();
+                        loop {
+                            match cur {
+                                Expr::Ident(_) => break,
+                                Expr::Member { object, property } => {
+                                    segs.push(PathSeg::Key(property.clone()));
+                                    cur = object.as_ref();
                                 }
-                                let new_val = match op {
-                                    AssignOp::Eq => value_result,
-                                    _ => {
-                                        let current_val =
-                                            arr.get(idx).cloned().unwrap_or(DriftValue::Undefined);
-                                        match op {
-                                            AssignOp::AddEq => {
-                                                self.add_values(current_val, value_result)?
-                                            }
-                                            AssignOp::SubEq => self.binary_num_op(
-                                                current_val,
-                                                value_result,
-                                                |a, b| a - b,
-                                            )?,
-                                            AssignOp::MulEq => self.binary_num_op(
-                                                current_val,
-                                                value_result,
-                                                |a, b| a * b,
-                                            )?,
-                                            AssignOp::DivEq => self.binary_num_op(
-                                                current_val,
-                                                value_result,
-                                                |a, b| a / b,
-                                            )?,
-                                            AssignOp::PowEq => self.binary_num_op(
-                                                current_val,
-                                                value_result,
-                                                |a, b| a.powf(b),
-                                            )?,
-                                            AssignOp::Eq => unreachable!(),
-                                        }
-                                    }
-                                };
-                                arr[idx] = new_val;
-                                DriftValue::Array(arr)
-                            }
-                            _ => {
-                                return Err(RuntimeError::Type(
-                                    "cannot index non-object non-array value".to_string(),
-                                ));
+                                Expr::Index { object, index } => {
+                                    let iv = self.eval_expr(index).await?;
+                                    segs.push(PathSeg::Index(iv));
+                                    cur = object.as_ref();
+                                }
+                                _ => {
+                                    return Err(RuntimeError::Syntax(
+                                        "invalid assignment target".to_string(),
+                                    ));
+                                }
                             }
                         }
+                        segs.reverse();
+                        let mut root = self.env.get(&var_name).ok_or_else(|| {
+                            RuntimeError::Reference(format!("{} is not defined", var_name))
+                        })?;
+                        self.assign_into(&mut root, &segs, op, value_result)?;
+                        // Mutating a binding's contents is legal even for `const`,
+                        // so bypass the const guard when writing the root back.
+                        if !self.env.update_in_place(&var_name, root) {
+                            return Err(RuntimeError::Reference(format!(
+                                "{} is not defined",
+                                var_name
+                            )));
+                        }
+                        Ok(self.env.get(&var_name).unwrap_or(DriftValue::Undefined))
                     }
-                    _ => return Err(RuntimeError::Syntax("invalid assignment target".to_string())),
-                };
-
-                if !self.env.set(&var_name, final_value.clone()) {
-                    return Err(RuntimeError::Reference(format!("cannot assign to {}", var_name)));
+                    _ => Err(RuntimeError::Syntax("invalid assignment target".to_string())),
                 }
-                Ok(final_value)
             }
             Expr::Await(expr) => {
                 let value = self.eval_expr(expr).await?;
@@ -887,6 +816,114 @@ impl Interpreter {
         Ok(DriftValue::Number(f(a_num, b_num)))
     }
 
+    /// Applies a compound assignment operator (`=`, `+=`, `-=`, ...) to a
+    /// current value and the right-hand value.
+    fn apply_compound_op(
+        &self,
+        op: &AssignOp,
+        current: DriftValue,
+        value: DriftValue,
+    ) -> InterpretResult {
+        match op {
+            AssignOp::Eq => Ok(value),
+            AssignOp::AddEq => self.add_values(current, value),
+            AssignOp::SubEq => self.binary_num_op(current, value, |a, b| a - b),
+            AssignOp::MulEq => self.binary_num_op(current, value, |a, b| a * b),
+            AssignOp::DivEq => self.binary_num_op(current, value, |a, b| a / b),
+            AssignOp::PowEq => self.binary_num_op(current, value, |a, b| a.powf(b)),
+        }
+    }
+
+    /// Walks `segs` into `container`, creating intermediate objects as needed,
+    /// and assigns `value` (via `op`) at the leaf. Objects are keyed by string;
+    /// arrays are indexed by number (string indices are parsed for backward
+    /// compatibility) and grown with `Undefined` to fit.
+    fn assign_into(
+        &self,
+        container: &mut DriftValue,
+        segs: &[PathSeg],
+        op: &AssignOp,
+        value: DriftValue,
+    ) -> Result<(), RuntimeError> {
+        let (seg, rest) = match segs.split_first() {
+            Some(pair) => pair,
+            None => return Ok(()),
+        };
+        let is_leaf = rest.is_empty();
+
+        match container {
+            DriftValue::Object(map) => {
+                let key = match seg {
+                    PathSeg::Key(k) => k.clone(),
+                    PathSeg::Index(DriftValue::String(s)) => s.to_string(),
+                    PathSeg::Index(DriftValue::Number(n)) => n.to_string(),
+                    PathSeg::Index(other) => {
+                        return Err(RuntimeError::Type(format!(
+                            "cannot index object with {}",
+                            other.type_name()
+                        )));
+                    }
+                };
+                if is_leaf {
+                    let current = map.get(&key).cloned().unwrap_or(DriftValue::Undefined);
+                    let new_val = self.apply_compound_op(op, current, value)?;
+                    map.insert(key, new_val);
+                } else {
+                    let child = map.entry(key).or_insert(DriftValue::Undefined);
+                    self.assign_into(child, rest, op, value)?;
+                }
+                Ok(())
+            }
+            DriftValue::Array(arr) => {
+                let idx = match seg {
+                    PathSeg::Index(DriftValue::Number(n)) => {
+                        if !n.is_finite() || *n < 0.0 || n.fract() != 0.0 {
+                            return Err(RuntimeError::Range(format!("invalid array index {}", n)));
+                        }
+                        if *n >= MAX_ARRAY_LENGTH as f64 {
+                            return Err(RuntimeError::Range(format!(
+                                "array index {} exceeds maximum array length {}",
+                                n, MAX_ARRAY_LENGTH
+                            )));
+                        }
+                        *n as usize
+                    }
+                    PathSeg::Index(DriftValue::String(s)) => {
+                        let parsed = s.parse::<usize>().map_err(|_| {
+                            RuntimeError::Type("array index must be a numeric value".to_string())
+                        })?;
+                        if parsed >= MAX_ARRAY_LENGTH {
+                            return Err(RuntimeError::Range(format!(
+                                "array index {} exceeds maximum array length {}",
+                                parsed, MAX_ARRAY_LENGTH
+                            )));
+                        }
+                        parsed
+                    }
+                    PathSeg::Index(_) | PathSeg::Key(_) => {
+                        return Err(RuntimeError::Type(
+                            "cannot index array with non-numeric value".to_string(),
+                        ));
+                    }
+                };
+                if idx >= arr.len() {
+                    arr.resize(idx + 1, DriftValue::Undefined);
+                }
+                if is_leaf {
+                    let current = arr.get(idx).cloned().unwrap_or(DriftValue::Undefined);
+                    let new_val = self.apply_compound_op(op, current, value)?;
+                    arr[idx] = new_val;
+                } else {
+                    self.assign_into(&mut arr[idx], rest, op, value)?;
+                }
+                Ok(())
+            }
+            _ => Err(RuntimeError::Type(
+                "cannot assign property on non-object non-array value".to_string(),
+            )),
+        }
+    }
+
     fn call_function<'a>(
         &'a mut self,
         func: DriftValue,
@@ -895,9 +932,17 @@ impl Interpreter {
         let trace = self.trace;
         let trace_json = self.trace_json;
         let source = self.source.clone();
+        let call_depth = self.call_depth;
         Box::pin(async move {
             match func {
                 DriftValue::Function(f) => {
+                    if call_depth >= MAX_CALL_DEPTH {
+                        return Err(RuntimeError::Range(format!(
+                            "maximum call stack depth ({}) exceeded",
+                            MAX_CALL_DEPTH
+                        )));
+                    }
+                    let next_depth = call_depth + 1;
                     let mut evaluated_args = Vec::with_capacity(f.params.len());
                     for (i, param) in f.params.iter().enumerate() {
                         let value = if i < args.len() {
@@ -906,7 +951,8 @@ impl Interpreter {
                             let mut default_interp = Interpreter::with_env(f.closure.clone())
                                 .with_trace(trace)
                                 .with_trace_json(trace_json)
-                                .with_source(source.clone());
+                                .with_source(source.clone())
+                                .with_depth(next_depth);
                             default_interp.eval_expr_inner(default_expr).await?
                         } else {
                             DriftValue::Undefined
@@ -928,7 +974,8 @@ impl Interpreter {
                             let mut interp = Interpreter::with_env(interp_env)
                                 .with_trace(trace)
                                 .with_trace_json(trace_json)
-                                .with_source(source.clone());
+                                .with_source(source.clone())
+                                .with_depth(next_depth);
                             let result = interp.evaluate(&body).await;
                             match result {
                                 Ok(v) => promise_clone.resolve(v),
@@ -948,7 +995,8 @@ impl Interpreter {
                         let mut func_interp = Interpreter::with_env(func_env)
                             .with_trace(trace)
                             .with_trace_json(trace_json)
-                            .with_source(source.clone());
+                            .with_source(source.clone())
+                            .with_depth(next_depth);
                         match func_interp.evaluate(&f.body).await {
                             Ok(v) => Ok(v),
                             Err(RuntimeError::Return(v)) => Ok(v),
@@ -1014,6 +1062,13 @@ fn stmt_display(stmt: &Stmt) -> String {
         Stmt::Try { .. } => "try {{ ... }}".to_string(),
         _ => format!("{:?}", stmt),
     }
+}
+
+/// A single step in an assignment target path, e.g. `.foo` (Key) or `[expr]`
+/// (Index, with the index expression already evaluated).
+enum PathSeg {
+    Key(String),
+    Index(DriftValue),
 }
 
 fn expr_short(expr: &Expr) -> String {
@@ -1145,7 +1200,14 @@ fn value_json(v: &DriftValue) -> String {
 }
 
 fn truncate(s: &str, max: usize) -> String {
-    if s.len() <= max { s.to_string() } else { format!("{}...", &s[..max]) }
+    if s.len() <= max {
+        s.to_string()
+    } else {
+        // Snap down to a char boundary so we never slice through a multibyte
+        // UTF-8 scalar (which would panic on non-ASCII input).
+        let end = (0..=max).rev().find(|&i| s.is_char_boundary(i)).unwrap_or(0);
+        format!("{}...", &s[..end])
+    }
 }
 
 #[cfg(test)]
@@ -1209,6 +1271,125 @@ mod tests {
     async fn test_assignment() {
         let result = run_script("let x = 1; x += 2; x").await.unwrap();
         assert!(matches!(result, DriftValue::Number(3.0)));
+    }
+
+    #[tokio::test]
+    async fn test_nested_member_assignment() {
+        // Depth-2 member assignment must mutate the inner object, not the root.
+        let result = run_script("const a = { b: { c: 1 } }; a.b.c = 5; a.b.c").await.unwrap();
+        assert!(matches!(result, DriftValue::Number(5.0)), "got {:?}", result);
+    }
+
+    #[tokio::test]
+    async fn test_nested_member_assignment_preserves_siblings() {
+        let result =
+            run_script("const a = { b: { c: 1, d: 2 } }; a.b.c = 9; a.b.d").await.unwrap();
+        assert!(matches!(result, DriftValue::Number(2.0)), "sibling clobbered: {:?}", result);
+    }
+
+    #[tokio::test]
+    async fn test_nested_array_index_assignment() {
+        let result =
+            run_script("const a = { items: [10, 20, 30] }; a.items[1] = 99; a.items[1]")
+                .await
+                .unwrap();
+        assert!(matches!(result, DriftValue::Number(99.0)), "got {:?}", result);
+    }
+
+    #[tokio::test]
+    async fn test_nested_compound_assignment() {
+        let result = run_script("const a = { b: { c: 10 } }; a.b.c += 5; a.b.c").await.unwrap();
+        assert!(matches!(result, DriftValue::Number(15.0)), "got {:?}", result);
+    }
+
+    #[tokio::test]
+    async fn test_array_index_assignment_rejects_huge_index() {
+        // A single out-of-range index assignment must NOT force a multi-GB
+        // allocation; it must surface as a catchable RangeError instead of
+        // OOM-aborting the process.
+        let result = run_script("const a = []; a[100000000000] = 1; a").await;
+        match result {
+            Err(RuntimeError::Range(msg)) => assert!(msg.contains("maximum array length")),
+            other => panic!("expected RangeError, got {:?}", other),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_array_index_assignment_allows_modest_growth() {
+        let result = run_script("const a = []; a[5] = 42; a[5]").await.unwrap();
+        assert!(matches!(result, DriftValue::Number(42.0)), "got {:?}", result);
+    }
+
+    #[tokio::test]
+    async fn test_array_negative_index_read_is_undefined() {
+        // A negative index must not alias element 0 via a saturating cast.
+        let result = run_script("const a = [10, 20, 30]; a[-1]").await.unwrap();
+        assert!(matches!(result, DriftValue::Undefined), "got {:?}", result);
+    }
+
+    #[tokio::test]
+    async fn test_array_fractional_index_read_is_undefined() {
+        // A fractional index must not truncate to an aliased element.
+        let result = run_script("const a = [10, 20, 30]; a[1.9]").await.unwrap();
+        assert!(matches!(result, DriftValue::Undefined), "got {:?}", result);
+    }
+
+    #[tokio::test]
+    async fn test_array_negative_index_assignment_rejected() {
+        let result = run_script("const a = [1, 2, 3]; a[-1] = 99; a").await;
+        match result {
+            Err(RuntimeError::Range(msg)) => assert!(msg.contains("invalid array index")),
+            other => panic!("expected RangeError, got {:?}", other),
+        }
+    }
+
+    // Run a script on a dedicated thread with a large stack. Recursion tests
+    // need more than the ~2 MB the test harness gives each thread: at ~125 KB
+    // of native stack per Drift frame, MAX_CALL_DEPTH (48) frames cost ~6 MB, so
+    // the depth guard only fires before the native ceiling on a roomy stack.
+    fn run_script_big_stack(source: &'static str) -> InterpretResult {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .unwrap()
+                    .block_on(run_script(source))
+            })
+            .unwrap()
+            .join()
+            .unwrap()
+    }
+
+    #[test]
+    fn test_unbounded_recursion_yields_range_error_not_crash() {
+        // Infinite recursion must terminate with a catchable RangeError rather
+        // than exhausting the native stack and SIGSEGV-ing the process.
+        let result = run_script_big_stack("function f() { return f(); } f();");
+        match result {
+            Err(RuntimeError::Range(msg)) => assert!(msg.contains("call stack depth")),
+            other => panic!("expected RangeError, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_bounded_recursion_still_works() {
+        // Legitimate recursion within the depth limit must succeed. sum(40)
+        // recurses 40 deep, below MAX_CALL_DEPTH (48); 40*41/2 == 820.
+        let result = run_script_big_stack(
+            "function sum(n) { if (n <= 0) { return 0; } return n + sum(n - 1); } sum(40)",
+        )
+        .unwrap();
+        assert!(matches!(result, DriftValue::Number(820.0)), "got {:?}", result);
+    }
+
+    #[tokio::test]
+    async fn test_truncate_handles_non_ascii() {
+        // `truncate` must not panic when the byte cut lands mid-multibyte char.
+        let long = "你".repeat(50);
+        let out = truncate(&long, 40);
+        assert!(out.ends_with("..."));
+        assert!(out.is_char_boundary(out.len() - 3));
     }
 
     #[tokio::test]
@@ -1426,6 +1607,26 @@ mod tests {
         let tree = run_script(src).await.unwrap();
         let vm = run_script_vm(src).unwrap();
         assert_eq!(tree, vm, "template parity mismatch");
+    }
+
+    #[tokio::test]
+    async fn test_vm_empty_object_literal_does_not_desync_stack() {
+        // `{}` must push an empty object, not nothing. Binding it to a local and
+        // reading the local back proves the value is on the stack (a missing
+        // push would shift the binding and yield Undefined or a wrong value).
+        let src = "const o = {}; o;";
+        let tree = run_script(src).await.unwrap();
+        let vm = run_script_vm(src).unwrap();
+        assert_eq!(tree, vm, "empty object parity mismatch");
+        assert!(matches!(vm, DriftValue::Object(_)), "expected empty object, got {vm:?}");
+
+        // A binding after the empty object must still resolve correctly,
+        // confirming the stack did not desync.
+        let src2 = "const o = {}; const n = 7; n;";
+        let tree2 = run_script(src2).await.unwrap();
+        let vm2 = run_script_vm(src2).unwrap();
+        assert_eq!(tree2, vm2);
+        assert_eq!(vm2, DriftValue::Number(7.0));
     }
 
     #[tokio::test]

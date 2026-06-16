@@ -10,12 +10,27 @@ use crate::hir::*;
 
 pub struct ScriptParser;
 
+/// Maximum allowed nesting depth of grouping tokens (`(`, `[`, `{`) in source.
+///
+/// oxc's recursive-descent parser (and our own recursive HIR lowering) consume
+/// stack per nesting level, and a Rust stack overflow `abort()`s the whole host
+/// process — an *uncatchable* crash, not a recoverable `ParseError`. Empirically
+/// oxc 0.26 overflows an 8 MB stack between ~1000 and ~2000 levels of grouping
+/// nesting (proportionally lower on the 2 MB stacks used by spawned threads),
+/// and lowering then recurses to the same depth. 128 mirrors serde_json's
+/// default recursion limit: far beyond any realistic hand- or machine-written
+/// program, yet a large safety margin below the overflow threshold on every
+/// stack size. Flat constructs (e.g. `1+1+1+…`) are parsed iteratively and are
+/// unaffected — only true nesting is bounded.
+const MAX_NESTING_DEPTH: usize = 128;
+
 impl ScriptParser {
     pub fn new() -> Self {
         Self
     }
 
     pub fn parse(&self, source: &str) -> Result<Vec<Stmt>, ParseError> {
+        check_nesting_depth(source)?;
         let allocator = Allocator::default();
         let source_type = SourceType::default().with_module(true).with_typescript(true);
         let parser = Parser::new(&allocator, source, source_type);
@@ -36,6 +51,70 @@ impl Default for ScriptParser {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Rejects source whose grouping-token nesting exceeds [`MAX_NESTING_DEPTH`]
+/// *before* it reaches oxc, converting a would-be stack-overflow `abort()` into
+/// a catchable [`ParseError`]. The scan skips string, template, and comment
+/// content so brackets inside literals never inflate the count (avoiding false
+/// rejections). It only needs to *cap* genuine nesting — under-counting inside
+/// exotic template interpolation is harmless because oxc handles normal-depth
+/// input fine. Structural tokens are all ASCII, and UTF-8 continuation/lead
+/// bytes never collide with ASCII, so a byte scan is correct.
+fn check_nesting_depth(source: &str) -> Result<(), ParseError> {
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    let mut depth: usize = 0;
+
+    while i < len {
+        match bytes[i] {
+            b'/' if i + 1 < len && bytes[i + 1] == b'/' => {
+                i += 2;
+                while i < len && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if i + 1 < len && bytes[i + 1] == b'*' => {
+                i += 2;
+                while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i += 2;
+            }
+            quote @ (b'"' | b'\'' | b'`') => {
+                i += 1;
+                while i < len {
+                    if bytes[i] == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == quote {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'(' | b'[' | b'{' => {
+                depth += 1;
+                if depth > MAX_NESTING_DEPTH {
+                    return Err(ParseError::SyntaxError(format!(
+                        "nesting depth exceeds maximum of {} (deeply nested input can overflow the parser stack)",
+                        MAX_NESTING_DEPTH
+                    )));
+                }
+                i += 1;
+            }
+            b')' | b']' | b'}' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+
+    Ok(())
 }
 
 fn lower_program(program: &Program) -> Result<Vec<Stmt>, LowerError> {
@@ -659,19 +738,19 @@ fn lower_assignment_expression(expr: &AssignmentExpression) -> Result<Expr, Lowe
 }
 
 fn lower_assignment_target(target: &AssignmentTarget) -> Result<Expr, LowerError> {
-    if let Some(ident) = target.get_identifier() {
-        Ok(Expr::Ident(ident.to_string()))
-    } else if let Some(expr) = target.get_expression() {
-        if let Some(member_expr) = expr.as_member_expression() {
-            lower_member_expression(member_expr)
-        } else {
-            Err(LowerError::UnsupportedSyntax(
-                "complex assignment targets not supported".to_string(),
-            ))
-        }
-    } else {
-        Err(LowerError::UnsupportedSyntax("complex assignment targets not supported".to_string()))
+    // Member targets must be checked first: oxc's `get_identifier()` returns the
+    // *property* name for a static member target (e.g. `c` for `a.b.c`), which
+    // would mis-lower `a.b.c = x` into a write to a variable named `c`. The
+    // member-expression variants live directly on `AssignmentTarget`, so reach
+    // them via `as_member_expression()` (not `get_expression()`, which only
+    // covers TS wrapper expressions and returns None here).
+    if let Some(member_expr) = target.as_member_expression() {
+        return lower_member_expression(member_expr);
     }
+    if let Some(ident) = target.get_identifier() {
+        return Ok(Expr::Ident(ident.to_string()));
+    }
+    Err(LowerError::UnsupportedSyntax("complex assignment targets not supported".to_string()))
 }
 
 fn lower_await_expression(expr: &AwaitExpression) -> Result<Expr, LowerError> {
@@ -860,5 +939,43 @@ mod tests {
         // arr[i] — computed index with variable
         let stmts = parse("arr[i];");
         assert!(matches!(stmts[0], Stmt::Expr { .. }));
+    }
+
+    #[test]
+    fn test_deeply_nested_input_returns_error_not_abort() {
+        // ~5000 levels of grouping nesting would overflow oxc's recursive
+        // parser and abort() the host. The pre-parse guard must turn this into
+        // a catchable ParseError instead.
+        let src = format!("{}1{}", "(".repeat(5000), ")".repeat(5000));
+        let result = ScriptParser::new().parse(&src);
+        match result {
+            Err(ParseError::SyntaxError(msg)) => assert!(msg.contains("nesting depth")),
+            other => panic!("expected nesting-depth SyntaxError, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_deeply_nested_array_literal_returns_error() {
+        let src = format!("{}{}", "[".repeat(5000), "]".repeat(5000));
+        assert!(matches!(
+            ScriptParser::new().parse(&src),
+            Err(ParseError::SyntaxError(msg)) if msg.contains("nesting depth")
+        ));
+    }
+
+    #[test]
+    fn test_modestly_nested_input_still_parses() {
+        // Well under the limit — must parse normally, proving the guard does
+        // not reject legitimate nested code.
+        let src = format!("{}1{}", "(".repeat(50), ")".repeat(50));
+        assert!(ScriptParser::new().parse(&src).is_ok());
+    }
+
+    #[test]
+    fn test_brackets_inside_string_literal_do_not_trip_guard() {
+        // A string full of opening brackets must NOT count toward nesting
+        // depth, or the guard would falsely reject valid programs.
+        let src = format!("const s = \"{}\";", "(".repeat(5000));
+        assert!(ScriptParser::new().parse(&src).is_ok());
     }
 }
