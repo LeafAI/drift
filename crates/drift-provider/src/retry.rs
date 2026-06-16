@@ -55,7 +55,10 @@ impl RetryConfig {
 
     /// Calculates the delay for a given retry attempt using exponential backoff.
     fn calculate_delay(&self, attempt: u32) -> Duration {
-        let delay_ms = self.base_delay_ms * 2u64.pow(attempt);
+        // Saturating arithmetic: a large `attempt` would otherwise overflow
+        // `2u64.pow` (panic in debug) or the multiply. The result is clamped to
+        // `max_delay_ms` anyway, so saturation is behaviorally identical.
+        let delay_ms = self.base_delay_ms.saturating_mul(2u64.saturating_pow(attempt));
         let clamped_delay_ms = delay_ms.min(self.max_delay_ms);
         Duration::from_millis(clamped_delay_ms)
     }
