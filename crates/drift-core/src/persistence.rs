@@ -5,7 +5,7 @@
 
 use aisdk::core::language_model::LanguageModelResponseContentType;
 use aisdk::core::messages::{AssistantMessage, Message, SystemMessage, UserMessage};
-use aisdk::core::tools::{ToolDetails, ToolResultInfo};
+use aisdk::core::tools::{ToolCallInfo, ToolDetails, ToolResultInfo};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -86,6 +86,14 @@ pub enum TrajectoryEvent {
     },
 }
 
+/// A single tool call within a persisted assistant turn.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoredToolCall {
+    pub tool_name: String,
+    pub tool_call_id: String,
+    pub input: serde_json::Value,
+}
+
 /// Serializable message for session persistence.
 ///
 /// Mirrors `aisdk::core::messages::Message` but with serde derives for JSON I/O.
@@ -102,6 +110,19 @@ pub enum StoredMessage {
         #[serde(skip_serializing_if = "Option::is_none")]
         reasoning: Option<String>,
     },
+    /// An assistant turn that issues a tool call. Persisted as a distinct
+    /// variant so the originating `tool_use` block (and its id) survives a
+    /// save/load round-trip — without it, a resumed session would carry the
+    /// following `tool` results with no matching `tool_use`, which strict
+    /// providers (Anthropic/OpenAI) reject with HTTP 400.
+    #[serde(rename = "tool_call")]
+    ToolCall { tool_name: String, tool_call_id: String, input: serde_json::Value },
+    /// A thinking-model turn that carries reasoning/text *and* tool calls in one
+    /// message (`ReasonedResponse`). The tool calls must survive the round-trip
+    /// for the same reason as [`StoredMessage::ToolCall`] — otherwise a resumed
+    /// reasoning-model session orphans the following `tool` results (HTTP 400).
+    #[serde(rename = "reasoned_tool_call")]
+    ReasonedToolCall { text: String, reasoning: String, tool_calls: Vec<StoredToolCall> },
     #[serde(rename = "tool")]
     Tool { tool_name: String, tool_call_id: String, output: serde_json::Value },
 }
@@ -111,19 +132,46 @@ impl From<&Message> for StoredMessage {
         match msg {
             Message::System(s) => StoredMessage::System { content: s.content.clone() },
             Message::User(u) => StoredMessage::User { content: u.content.clone() },
-            Message::Assistant(a) => {
-                let (text, reasoning) = match &a.content {
-                    LanguageModelResponseContentType::Text(t) => (t.clone(), None),
-                    LanguageModelResponseContentType::ReasonedResponse {
-                        text, reasoning, ..
-                    } => (text.clone(), Some(reasoning.clone())),
-                    LanguageModelResponseContentType::Reasoning { content, .. } => {
-                        (String::new(), Some(content.clone()))
+            Message::Assistant(a) => match &a.content {
+                LanguageModelResponseContentType::ToolCall(info) => StoredMessage::ToolCall {
+                    tool_name: info.tool.name.clone(),
+                    tool_call_id: info.tool.id.clone(),
+                    input: info.input.clone(),
+                },
+                LanguageModelResponseContentType::Text(t) => {
+                    StoredMessage::Assistant { content: t.clone(), reasoning: None }
+                }
+                LanguageModelResponseContentType::ReasonedResponse {
+                    text,
+                    reasoning,
+                    tool_calls,
+                    ..
+                } => {
+                    if tool_calls.is_empty() {
+                        StoredMessage::Assistant {
+                            content: text.clone(),
+                            reasoning: Some(reasoning.clone()),
+                        }
+                    } else {
+                        StoredMessage::ReasonedToolCall {
+                            text: text.clone(),
+                            reasoning: reasoning.clone(),
+                            tool_calls: tool_calls
+                                .iter()
+                                .map(|c| StoredToolCall {
+                                    tool_name: c.tool.name.clone(),
+                                    tool_call_id: c.tool.id.clone(),
+                                    input: c.input.clone(),
+                                })
+                                .collect(),
+                        }
                     }
-                    _ => (String::new(), None),
-                };
-                StoredMessage::Assistant { content: text, reasoning }
-            }
+                }
+                LanguageModelResponseContentType::Reasoning { content, .. } => {
+                    StoredMessage::Assistant { content: String::new(), reasoning: Some(content.clone()) }
+                }
+                _ => StoredMessage::Assistant { content: String::new(), reasoning: None },
+            },
             Message::Tool(t) => StoredMessage::Tool {
                 tool_name: t.tool.name.clone(),
                 tool_call_id: t.tool.id.clone(),
@@ -159,6 +207,35 @@ impl StoredMessage {
                         None,
                     ))
                 }
+            }
+            StoredMessage::ToolCall { tool_name, tool_call_id, input } => {
+                let mut info = ToolCallInfo::new(tool_name.clone());
+                info.id(tool_call_id.clone());
+                info.input(input.clone());
+                Message::Assistant(AssistantMessage::new(
+                    LanguageModelResponseContentType::ToolCall(info),
+                    None,
+                ))
+            }
+            StoredMessage::ReasonedToolCall { text, reasoning, tool_calls } => {
+                let calls = tool_calls
+                    .iter()
+                    .map(|c| {
+                        let mut info = ToolCallInfo::new(c.tool_name.clone());
+                        info.id(c.tool_call_id.clone());
+                        info.input(c.input.clone());
+                        info
+                    })
+                    .collect();
+                Message::Assistant(AssistantMessage::new(
+                    LanguageModelResponseContentType::ReasonedResponse {
+                        reasoning: reasoning.clone(),
+                        text: text.clone(),
+                        tool_calls: calls,
+                        extensions: Default::default(),
+                    },
+                    None,
+                ))
             }
             StoredMessage::Tool { tool_name, tool_call_id, output } => {
                 Message::Tool(ToolResultInfo {
@@ -201,11 +278,11 @@ impl SessionStore {
         self.write_metadata(metadata)
     }
 
-    /// Writes (overwrites) `metadata.json`.
+    /// Writes (overwrites) `metadata.json` atomically.
     pub fn write_metadata(&self, metadata: &SessionMetadata) -> Result<(), CoreError> {
         let json = serde_json::to_string_pretty(metadata)
             .map_err(|e| CoreError::MemoryError(format!("Failed to serialize metadata: {}", e)))?;
-        fs::write(&self.metadata_path, json)
+        atomic_write(&self.metadata_path, json.as_bytes())
             .map_err(|e| CoreError::MemoryError(format!("Failed to write metadata: {}", e)))?;
         Ok(())
     }
@@ -266,7 +343,7 @@ impl SessionStore {
         let stored: Vec<StoredMessage> = messages.iter().map(StoredMessage::from).collect();
         let json = serde_json::to_string_pretty(&stored)
             .map_err(|e| CoreError::MemoryError(format!("Failed to serialize messages: {}", e)))?;
-        fs::write(&self.messages_path, json)
+        atomic_write(&self.messages_path, json.as_bytes())
             .map_err(|e| CoreError::MemoryError(format!("Failed to write messages: {}", e)))?;
         Ok(())
     }
@@ -409,6 +486,31 @@ impl SessionStore {
         }
 
         Ok(output)
+    }
+}
+
+/// Writes `contents` to `path` atomically by writing to a sibling `*.tmp`
+/// file, flushing it, then renaming over the target. `rename` is atomic on the
+/// same filesystem, so a crash mid-write leaves the original file intact rather
+/// than a truncated one.
+fn atomic_write(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    let tmp_path = match path.extension() {
+        Some(ext) => path.with_extension(format!("{}.tmp", ext.to_string_lossy())),
+        None => path.with_extension("tmp"),
+    };
+
+    {
+        let mut file = fs::File::create(&tmp_path)?;
+        file.write_all(contents)?;
+        file.sync_all()?;
+    }
+
+    match fs::rename(&tmp_path, path) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = fs::remove_file(&tmp_path);
+            Err(e)
+        }
     }
 }
 
@@ -988,6 +1090,131 @@ mod tests {
     }
 
     #[test]
+    fn test_stored_message_tool_call_roundtrip_preserves_id() {
+        let mut info = ToolCallInfo::new("get_weather");
+        info.id("call-abc");
+        info.input(serde_json::json!({"city": "SF"}));
+        let msg = Message::Assistant(AssistantMessage::new(
+            LanguageModelResponseContentType::ToolCall(info),
+            None,
+        ));
+
+        // Save → load must NOT collapse the tool_use to empty text; the id/name
+        // must survive or the following tool result is orphaned (HTTP 400).
+        let stored = StoredMessage::from(&msg);
+        assert!(matches!(stored, StoredMessage::ToolCall { .. }));
+        match stored.to_aisdk_message() {
+            Message::Assistant(a) => match a.content {
+                LanguageModelResponseContentType::ToolCall(info) => {
+                    assert_eq!(info.tool.name, "get_weather");
+                    assert_eq!(info.tool.id, "call-abc");
+                    assert_eq!(info.input, serde_json::json!({"city": "SF"}));
+                }
+                other => panic!("expected ToolCall content, got {:?}", other),
+            },
+            _ => panic!("expected Assistant message"),
+        }
+    }
+
+    #[test]
+    fn test_save_and_load_tool_call_then_result_not_orphaned() {
+        let dir = tempdir().unwrap();
+        let store = make_store(dir.path());
+
+        let mut info = ToolCallInfo::new("get_weather");
+        info.id("call-xyz");
+        info.input(serde_json::json!({"city": "SF"}));
+
+        let messages = vec![
+            Message::User(UserMessage::new("weather?")),
+            Message::Assistant(AssistantMessage::new(
+                LanguageModelResponseContentType::ToolCall(info),
+                None,
+            )),
+            Message::Tool(ToolResultInfo {
+                tool: ToolDetails { name: "get_weather".to_string(), id: "call-xyz".to_string() },
+                output: Ok(serde_json::json!({"temp": "72F"})),
+            }),
+        ];
+
+        store.save_messages(&messages).unwrap();
+        let loaded = store.load_messages().unwrap();
+        assert_eq!(loaded.len(), 3);
+
+        // The reloaded tool result must have a preceding assistant tool_use with
+        // the same id — i.e. the round-trip did not orphan it.
+        let tool_call_id = match &loaded[1] {
+            Message::Assistant(a) => match &a.content {
+                LanguageModelResponseContentType::ToolCall(info) => info.tool.id.clone(),
+                other => panic!("expected restored ToolCall, got {:?}", other),
+            },
+            _ => panic!("expected Assistant tool_call at index 1"),
+        };
+        match &loaded[2] {
+            Message::Tool(t) => assert_eq!(t.tool.id, tool_call_id),
+            _ => panic!("expected Tool result at index 2"),
+        }
+    }
+
+    #[test]
+    fn test_reasoned_response_tool_calls_survive_roundtrip() {
+        // A thinking-model turn carries reasoning + tool calls in one message.
+        // The tool calls must survive save/load or the following tool result is
+        // orphaned on resume (HTTP 400 from strict providers).
+        let mut call = ToolCallInfo::new("get_weather");
+        call.id("call-r1");
+        call.input(serde_json::json!({"city": "SF"}));
+        let msg = Message::Assistant(AssistantMessage::new(
+            LanguageModelResponseContentType::ReasonedResponse {
+                reasoning: "thinking about weather".to_string(),
+                text: "let me check".to_string(),
+                tool_calls: vec![call],
+                extensions: Default::default(),
+            },
+            None,
+        ));
+
+        let stored = StoredMessage::from(&msg);
+        assert!(matches!(stored, StoredMessage::ReasonedToolCall { .. }));
+        match stored.to_aisdk_message() {
+            Message::Assistant(a) => match a.content {
+                LanguageModelResponseContentType::ReasonedResponse {
+                    reasoning,
+                    text,
+                    tool_calls,
+                    ..
+                } => {
+                    assert_eq!(reasoning, "thinking about weather");
+                    assert_eq!(text, "let me check");
+                    assert_eq!(tool_calls.len(), 1);
+                    assert_eq!(tool_calls[0].tool.name, "get_weather");
+                    assert_eq!(tool_calls[0].tool.id, "call-r1");
+                    assert_eq!(tool_calls[0].input, serde_json::json!({"city": "SF"}));
+                }
+                other => panic!("expected ReasonedResponse content, got {:?}", other),
+            },
+            _ => panic!("expected Assistant message"),
+        }
+    }
+
+    #[test]
+    fn test_reasoned_response_without_tool_calls_stays_assistant() {
+        // Reasoning-only turns (no tool calls) keep the compact Assistant form,
+        // preserving the existing on-disk format.
+        let msg = Message::Assistant(AssistantMessage::new(
+            LanguageModelResponseContentType::ReasonedResponse {
+                reasoning: "just thinking".to_string(),
+                text: "the answer".to_string(),
+                tool_calls: Vec::new(),
+                extensions: Default::default(),
+            },
+            None,
+        ));
+        let stored = StoredMessage::from(&msg);
+        assert!(matches!(stored, StoredMessage::Assistant { .. }));
+    }
+
+    #[test]
     fn test_save_and_load_messages_roundtrip() {
         let dir = tempdir().unwrap();
         let store = make_store(dir.path());
@@ -1020,6 +1247,32 @@ mod tests {
             },
             _ => panic!("Expected Assistant"),
         }
+    }
+
+    #[test]
+    fn test_atomic_write_overwrites_and_leaves_no_tmp() {
+        let dir = tempdir().unwrap();
+        let target = dir.path().join("metadata.json");
+
+        atomic_write(&target, b"first").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"first");
+
+        atomic_write(&target, b"second").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"second");
+
+        // The sibling temp file must not linger after a successful write.
+        assert!(!dir.path().join("metadata.json.tmp").exists());
+    }
+
+    #[test]
+    fn test_write_metadata_is_atomic_and_reloads() {
+        let dir = tempdir().unwrap();
+        let store = make_store(dir.path());
+        store.write_metadata(&make_metadata()).unwrap();
+
+        assert!(!store.session_dir().join("metadata.json.tmp").exists());
+        let loaded = store.load_metadata().unwrap();
+        assert_eq!(loaded.id, "session-1");
     }
 
     #[test]
