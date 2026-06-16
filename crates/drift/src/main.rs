@@ -334,7 +334,7 @@ pub async fn auto_connect_mcp_servers(mcp_client_manager: &McpClientManager) {
 }
 
 async fn run_acp(args: AcpArgs) -> Result<(), Box<dyn Error>> {
-    let cfg = config::DriftConfig::load();
+    let cfg = config::DriftConfig::load()?;
     let provider_name = cfg.resolve_provider(args.provider.as_deref());
     let provider_type = cfg
         .providers
@@ -459,7 +459,7 @@ async fn run_loops(args: LoopsArgs) -> Result<(), Box<dyn Error>> {
             std::process::exit(1);
         }
 
-        let cfg = config::DriftConfig::load();
+        let cfg = config::DriftConfig::load()?;
         let provider_name = cfg.resolve_provider(args.provider.as_deref());
         let provider_type = cfg
             .providers

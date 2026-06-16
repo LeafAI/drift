@@ -8,6 +8,21 @@ use std::path::PathBuf;
 const CONFIG_DIR: &str = ".drift";
 const CONFIG_FILE: &str = "config.yaml";
 
+/// Error loading the global config. A malformed config is fatal (fail-closed)
+/// so a broken policy never silently degrades to allow-all.
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    #[error("failed to read config {path:?}: {source}")]
+    Read { path: PathBuf, source: std::io::Error },
+
+    #[error(
+        "failed to parse config {path:?}: {source} \
+         (refusing to start with an unparseable config rather than silently \
+         falling back to allow-all permissions)"
+    )]
+    Parse { path: PathBuf, source: serde_yaml::Error },
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DriftConfig {
     /// Which provider to use when CLI doesn't specify one
@@ -85,19 +100,30 @@ impl ProviderConfig {
 }
 
 impl DriftConfig {
-    pub fn load() -> Self {
-        let path = config_path();
-        if path.exists() {
-            match std::fs::read_to_string(&path) {
-                Ok(contents) => serde_yaml::from_str(&contents).unwrap_or_default(),
-                Err(e) => {
-                    tracing::warn!("Failed to read config {:?}: {}", path, e);
-                    Self::default()
-                }
-            }
-        } else {
-            Self::default()
+    /// Loads `~/.drift/config.yaml`.
+    ///
+    /// An absent config file is **not** an error: it yields the default
+    /// (allow-everything) config, the intended backward-compatible behavior for
+    /// users who have never written a policy. But a config file that *exists*
+    /// yet cannot be read or parsed is **fatal** — we refuse to start rather
+    /// than silently discarding the operator's policy and falling back to
+    /// allow-all. Previously a YAML typo in a `permissions.deny` list would make
+    /// `serde_yaml::from_str(..).unwrap_or_default()` return the permissive
+    /// default, silently disabling every deny rule (a fail-open regression).
+    pub fn load() -> Result<Self, ConfigError> {
+        Self::load_from(&config_path())
+    }
+
+    /// Loads from a specific path. An absent file yields the default config; an
+    /// existing-but-unreadable/unparseable file is a fatal [`ConfigError`].
+    pub fn load_from(path: &std::path::Path) -> Result<Self, ConfigError> {
+        if !path.exists() {
+            return Ok(Self::default());
         }
+        let contents = std::fs::read_to_string(path)
+            .map_err(|source| ConfigError::Read { path: path.to_path_buf(), source })?;
+        serde_yaml::from_str(&contents)
+            .map_err(|source| ConfigError::Parse { path: path.to_path_buf(), source })
     }
 
     /// Builds the [`PermissionSet`] enforced on tool execution.
@@ -302,5 +328,40 @@ permissions:
         let cfg = DriftConfig::default();
         assert_eq!(cfg.resolve_model("nonexistent", None), "gpt-4o");
         assert_eq!(cfg.resolve_api_key("nonexistent", None), None);
+    }
+
+    #[test]
+    fn test_load_from_absent_file_is_default_allow_all() {
+        // No config file → default (allow-all) config, the intended
+        // backward-compatible behavior for users who never wrote a policy.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        let cfg = DriftConfig::load_from(&path).expect("absent file must not error");
+        use drift_core::permissions::Permission;
+        assert!(cfg.permission_set().check(&Permission::FsRead("/etc/passwd".into())).is_ok());
+    }
+
+    #[test]
+    fn test_load_from_valid_file_applies_deny_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        std::fs::write(&path, "permissions:\n  deny:\n    - \"fs:read:/etc/*\"\n").unwrap();
+        let cfg = DriftConfig::load_from(&path).expect("valid file must load");
+        use drift_core::permissions::Permission;
+        assert!(cfg.permission_set().check(&Permission::FsRead("/etc/passwd".into())).is_err());
+    }
+
+    #[test]
+    fn test_load_from_malformed_file_fails_closed_not_allow_all() {
+        // A present-but-unparseable config must be fatal, NOT silently degrade
+        // to the permissive default — otherwise a YAML typo in a deny policy
+        // would re-open every tool (fail-open regression). Regression guard.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        // Valid YAML scalar but the wrong shape for DriftConfig (a string where
+        // a mapping is required) → serde_yaml parse error.
+        std::fs::write(&path, "permissions: \"this should be a mapping, not a string\"\n").unwrap();
+        let err = DriftConfig::load_from(&path).expect_err("malformed config must fail closed");
+        assert!(matches!(err, ConfigError::Parse { .. }), "got {err:?}");
     }
 }

@@ -51,4 +51,7 @@ pub enum LowerError {
 
     #[error("Invalid label: {0}")]
     InvalidLabel(String),
+
+    #[error("Expression nesting depth exceeds maximum of {0} (deeply nested or long chained expressions can overflow the interpreter stack)")]
+    NestingTooDeep(usize),
 }
