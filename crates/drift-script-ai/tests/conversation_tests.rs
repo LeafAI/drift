@@ -222,6 +222,232 @@ async fn test_conversation_send_with_tool_calls() {
 }
 
 #[tokio::test]
+async fn test_conversation_continues_when_aisdk_reports_finished_with_tool_calls() {
+    // Regression: the aisdk providers run each turn with `stop_when(|_| true)`,
+    // so aisdk always reports `StopReason::Hook` (is_finished == true) right
+    // after executing the requested tools — even though more turns are needed.
+    // The loop must NOT treat is_finished as terminal while tool calls are
+    // present; it must feed the real tool output back and take another turn so
+    // the model can reason over it. (Previously `|| is_finished` broke the loop
+    // immediately, leaving the model blind to its own tool output.)
+    let tool_call = drift_provider::ToolCall {
+        name: "get_weather".to_string(),
+        arguments: serde_json::json!({ "city": "NYC" }),
+        id: Some("call-123".to_string()),
+    };
+    let tool_result = drift_provider::ToolResult {
+        name: "get_weather".to_string(),
+        content: serde_json::json!("72F and sunny"),
+        is_error: false,
+        id: Some("call-123".to_string()),
+    };
+    let responses = vec![
+        // Mimics the aisdk path: tool call returned AND is_finished == true,
+        // with the real result already executed/populated by aisdk.
+        GenerateResponse {
+            text: String::new(),
+            tool_calls: vec![tool_call],
+            tool_results: vec![tool_result],
+            is_finished: true,
+            ..Default::default()
+        },
+        GenerateResponse {
+            text: "The weather in NYC is 72F and sunny.".to_string(),
+            tool_calls: vec![],
+            is_finished: true,
+            ..Default::default()
+        },
+    ];
+    let mock: Box<dyn TextGenerator> = Box::new(MockProvider::new(responses));
+    let conv = Conversation::new(Arc::new(Mutex::new(mock)));
+
+    let result = conv
+        .send(
+            DriftValue::String(Arc::new("What's the weather?".to_string())),
+            Some(DriftValue::Array(vec![DriftValue::String(Arc::new("get_weather".to_string()))])),
+        )
+        .await;
+
+    match result {
+        DriftValue::Object(obj) => {
+            // A second turn must have happened: final text comes from response 2.
+            if let DriftValue::String(text) = obj.get("text").unwrap() {
+                assert_eq!(text.as_ref(), "The weather in NYC is 72F and sunny.");
+            } else {
+                panic!("expected text string");
+            }
+            if let DriftValue::Number(iterations) = obj.get("iterations").unwrap() {
+                assert_eq!(*iterations, 1.0, "loop must have iterated once before finishing");
+            }
+        }
+        _ => panic!("Expected Object result"),
+    }
+
+    // The real tool output must be in history, not just the assistant turns.
+    let history = conv.history().await;
+    let has_tool_output = history.iter().any(|m| m.content.contains("72F and sunny"));
+    assert!(has_tool_output, "real tool output was never fed back into history");
+}
+
+#[tokio::test]
+async fn test_conversation_feeds_real_tool_results_into_history() {
+    // When the provider returns executed tool results, the conversation loop
+    // must feed the actual tool output back to the LLM, NOT a placeholder
+    // that merely echoes the call arguments.
+    let tool_call = drift_provider::ToolCall {
+        name: "get_weather".to_string(),
+        arguments: serde_json::json!({ "city": "NYC" }),
+        id: Some("call-123".to_string()),
+    };
+    let tool_result = drift_provider::ToolResult {
+        name: "get_weather".to_string(),
+        content: serde_json::json!("72F and sunny"),
+        is_error: false,
+        id: Some("call-123".to_string()),
+    };
+    let responses = vec![
+        GenerateResponse {
+            text: "Let me check the weather.".to_string(),
+            tool_calls: vec![tool_call],
+            tool_results: vec![tool_result],
+            is_finished: false,
+            ..Default::default()
+        },
+        GenerateResponse {
+            text: "The weather in NYC is sunny.".to_string(),
+            tool_calls: vec![],
+            is_finished: true,
+            ..Default::default()
+        },
+    ];
+    let mock: Box<dyn TextGenerator> = Box::new(MockProvider::new(responses));
+    let conv = Conversation::new(Arc::new(Mutex::new(mock)));
+
+    conv.send(
+        DriftValue::String(Arc::new("What's the weather?".to_string())),
+        Some(DriftValue::Array(vec![DriftValue::String(Arc::new("get_weather".to_string()))])),
+    )
+    .await;
+
+    let history = conv.history().await;
+    let tool_msg = history
+        .iter()
+        .find(|m| m.role == "tool")
+        .expect("expected a tool-role message in history");
+    assert!(
+        tool_msg.content.contains("72F and sunny"),
+        "tool message must carry the real tool output, got: {}",
+        tool_msg.content
+    );
+    assert!(
+        !tool_msg.content.contains("called with arguments"),
+        "tool message must not be the placeholder echo, got: {}",
+        tool_msg.content
+    );
+}
+
+#[tokio::test]
+async fn test_conversation_tool_result_preserves_id_and_name() {
+    // Strict providers (Anthropic/OpenAI) reject a tool result whose id does not
+    // match the originating tool_use/tool_call id. The conversation must persist
+    // the tool call's id and name onto the tool-role history message so that
+    // build_history_messages can re-emit them on the next turn.
+    let tool_call = drift_provider::ToolCall {
+        name: "get_weather".to_string(),
+        arguments: serde_json::json!({ "city": "NYC" }),
+        id: Some("call-xyz".to_string()),
+    };
+    let tool_result = drift_provider::ToolResult {
+        name: "get_weather".to_string(),
+        content: serde_json::json!("72F and sunny"),
+        is_error: false,
+        id: Some("call-xyz".to_string()),
+    };
+    let responses = vec![
+        GenerateResponse {
+            text: "Let me check the weather.".to_string(),
+            tool_calls: vec![tool_call],
+            tool_results: vec![tool_result],
+            is_finished: false,
+            ..Default::default()
+        },
+        GenerateResponse {
+            text: "The weather in NYC is sunny.".to_string(),
+            tool_calls: vec![],
+            is_finished: true,
+            ..Default::default()
+        },
+    ];
+    let mock: Box<dyn TextGenerator> = Box::new(MockProvider::new(responses));
+    let conv = Conversation::new(Arc::new(Mutex::new(mock)));
+
+    conv.send(
+        DriftValue::String(Arc::new("What's the weather?".to_string())),
+        Some(DriftValue::Array(vec![DriftValue::String(Arc::new("get_weather".to_string()))])),
+    )
+    .await;
+
+    let history = conv.history().await;
+    let tool_msg = history
+        .iter()
+        .find(|m| m.role == "tool")
+        .expect("expected a tool-role message in history");
+    assert_eq!(
+        tool_msg.tool_call_id.as_deref(),
+        Some("call-xyz"),
+        "tool message must carry the originating tool call id"
+    );
+    assert_eq!(
+        tool_msg.tool_name.as_deref(),
+        Some("get_weather"),
+        "tool message must carry the originating tool name"
+    );
+}
+
+#[tokio::test]
+async fn test_conversation_error_tool_result_marked_in_history() {
+    let tool_call = drift_provider::ToolCall {
+        name: "broken_tool".to_string(),
+        arguments: serde_json::json!({}),
+        id: Some("call-err".to_string()),
+    };
+    let tool_result = drift_provider::ToolResult {
+        name: "broken_tool".to_string(),
+        content: serde_json::json!("permission denied"),
+        is_error: true,
+        id: Some("call-err".to_string()),
+    };
+    let responses = vec![
+        GenerateResponse {
+            text: "Trying the tool.".to_string(),
+            tool_calls: vec![tool_call],
+            tool_results: vec![tool_result],
+            is_finished: false,
+            ..Default::default()
+        },
+        GenerateResponse {
+            text: "It failed.".to_string(),
+            tool_calls: vec![],
+            is_finished: true,
+            ..Default::default()
+        },
+    ];
+    let mock: Box<dyn TextGenerator> = Box::new(MockProvider::new(responses));
+    let conv = Conversation::new(Arc::new(Mutex::new(mock)));
+
+    conv.send(
+        DriftValue::String(Arc::new("Use the broken tool".to_string())),
+        Some(DriftValue::Array(vec![DriftValue::String(Arc::new("broken_tool".to_string()))])),
+    )
+    .await;
+
+    let history = conv.history().await;
+    let tool_msg = history.iter().find(|m| m.role == "tool").expect("expected a tool-role message");
+    assert!(tool_msg.content.contains("failed"), "error result must be flagged: {}", tool_msg.content);
+    assert!(tool_msg.content.contains("permission denied"));
+}
+
+#[tokio::test]
 async fn test_conversation_max_iterations_stops_loop() {
     let tool_call = drift_provider::ToolCall {
         name: "loop_tool".to_string(),
@@ -596,6 +822,23 @@ async fn test_conversation_with_registry_resolves_tools() {
 
     let history = conv.history().await;
     assert!(history.len() >= 4);
+    // The provider returned a tool call with no executed result, so the
+    // conversation must execute the tool via the registry and feed the real
+    // output back — not a placeholder echo of the arguments.
+    let tool_msg = history
+        .iter()
+        .find(|m| m.role == "tool")
+        .expect("expected a tool-role message in history");
+    assert!(
+        tool_msg.content.contains("72F") && tool_msg.content.contains("sunny"),
+        "tool message must carry executed tool output, got: {}",
+        tool_msg.content
+    );
+    assert!(
+        !tool_msg.content.contains("called with arguments"),
+        "tool message must not be the placeholder echo, got: {}",
+        tool_msg.content
+    );
 }
 
 #[tokio::test]
@@ -1031,6 +1274,76 @@ async fn test_conversation_compact_noop_when_few_messages() {
     let compacted = conv.compact(10, true).await;
     assert_eq!(compacted, 0);
     assert_eq!(conv.history().await.len(), 2);
+}
+
+#[tokio::test]
+async fn test_conversation_compact_does_not_orphan_tool_result_from_tool_call() {
+    // Compaction must never keep a `tool` result while dropping the assistant
+    // `tool_use` that produced it — strict providers (Anthropic/OpenAI) reject a
+    // tool_result whose id has no preceding tool_use with HTTP 400. The
+    // assistant-with-tool_calls and its following tool message form an atomic
+    // group: either both are kept or both are compacted.
+    let tool_call = drift_provider::ToolCall {
+        name: "get_weather".to_string(),
+        arguments: serde_json::json!({ "city": "NYC" }),
+        id: Some("call-grp".to_string()),
+    };
+    let tool_result = drift_provider::ToolResult {
+        name: "get_weather".to_string(),
+        content: serde_json::json!("72F and sunny"),
+        is_error: false,
+        id: Some("call-grp".to_string()),
+    };
+    let responses = vec![
+        GenerateResponse {
+            text: "Checking the weather.".to_string(),
+            tool_calls: vec![tool_call],
+            tool_results: vec![tool_result],
+            is_finished: false,
+            ..Default::default()
+        },
+        GenerateResponse {
+            text: "It is sunny.".to_string(),
+            tool_calls: vec![],
+            is_finished: true,
+            ..Default::default()
+        },
+    ];
+    let mock: Box<dyn TextGenerator> = Box::new(MockProvider::new(responses));
+    let conv = Conversation::new(Arc::new(Mutex::new(mock)));
+
+    // History becomes: [user, assistant(tool_calls=call-grp), tool(call-grp), assistant(final)].
+    conv.send(
+        DriftValue::String(Arc::new("What's the weather?".to_string())),
+        Some(DriftValue::Array(vec![DriftValue::String(Arc::new("get_weather".to_string()))])),
+    )
+    .await;
+    assert_eq!(conv.history().await.len(), 4);
+
+    // keep_recent = 2 puts the recency boundary between the assistant tool_use
+    // (index 1) and its tool result (index 2) — the exact split that orphaned a
+    // result before the grouping fix.
+    let compacted = conv.compact(2, true).await;
+    assert!(compacted > 0, "expected some messages to be compacted");
+
+    let history = conv.history().await;
+    // Every surviving tool result must have a surviving assistant tool_call with
+    // the same id ahead of it.
+    for (i, msg) in history.iter().enumerate() {
+        if msg.role == "tool" {
+            let id = msg.tool_call_id.clone().unwrap_or_default();
+            let has_matching_call = history[..i].iter().any(|m| {
+                m.role == "assistant"
+                    && m.tool_calls
+                        .as_ref()
+                        .is_some_and(|tcs| tcs.iter().any(|tc| tc.id == id))
+            });
+            assert!(
+                has_matching_call,
+                "tool result {id} was orphaned: its assistant tool_use was compacted away"
+            );
+        }
+    }
 }
 
 #[tokio::test]
