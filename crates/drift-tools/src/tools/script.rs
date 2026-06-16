@@ -4,6 +4,7 @@
 //! with access to the full B1 stdlib (fs, shell, http, log, console).
 
 use crate::{Tool, ToolError};
+use drift_core::permissions::Permission;
 
 /// Executes an inline Drift Script and returns the result.
 pub struct ScriptExecTool;
@@ -32,6 +33,10 @@ impl Tool for ScriptExecTool {
             "additionalProperties": false
         }))
         .unwrap()
+    }
+
+    fn required_permissions(&self, _input: &serde_json::Value) -> Vec<Permission> {
+        vec![Permission::ShellExec("drift_script_exec".to_string())]
     }
 
     fn execute(
@@ -117,6 +122,16 @@ mod tests {
         });
         let result = ScriptExecTool.execute(&input);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_script_exec_requires_shell_permission() {
+        let perms = ScriptExecTool.required_permissions(&serde_json::json!({"source": "1;"}));
+        assert_eq!(perms.len(), 1);
+        match &perms[0] {
+            Permission::ShellExec(s) => assert_eq!(s, "drift_script_exec"),
+            other => panic!("expected ShellExec, got {:?}", other),
+        }
     }
 
     #[test]

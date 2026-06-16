@@ -1,6 +1,7 @@
 //! Directory tools for the Drift AI agent.
 
-use crate::{Tool, ToolError};
+use crate::{Tool, ToolError, fs_read_perm, fs_write_perm};
+use drift_core::permissions::Permission;
 use std::path::Path;
 
 /// Creates a directory (and parent directories if needed) at the given path.
@@ -13,6 +14,10 @@ impl Tool for DirectoryCreateTool {
 
     fn description(&self) -> &str {
         "Creates a directory at the specified path. Creates parent directories if they don't exist (mkdir -p behavior)."
+    }
+
+    fn required_permissions(&self, input: &serde_json::Value) -> Vec<Permission> {
+        fs_write_perm(input, "path")
     }
 
     fn parameters_schema(&self) -> schemars::Schema {
@@ -83,6 +88,10 @@ impl Tool for DirectoryListTool {
 
     fn description(&self) -> &str {
         "Lists the contents of a directory, returning file and subdirectory names."
+    }
+
+    fn required_permissions(&self, input: &serde_json::Value) -> Vec<Permission> {
+        fs_read_perm(input, "path")
     }
 
     fn parameters_schema(&self) -> schemars::Schema {
