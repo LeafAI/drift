@@ -283,13 +283,16 @@ impl TextGenerator for DriftProvider {
             ProviderEnum::Deepseek(p) => stream_arm!(p),
             ProviderEnum::Llama(p) => stream_arm!(p),
             ProviderEnum::OpenAICompatible(p) => stream_arm!(p),
-            // TODO(task-3): wire real AnthropicCompatible streaming
-            ProviderEnum::AnthropicCompatible(_) => {
-                let response = self.generate_text_with_tools(messages, tools).await?;
-                if !response.text.is_empty() {
-                    let _ = sink.send(StreamDelta::Text(response.text.clone()));
-                }
-                Ok(response)
+            ProviderEnum::AnthropicCompatible(client) => {
+                client
+                    .generate_text_with_tools_streaming(
+                        &messages,
+                        tools.as_ref(),
+                        self.config.max_tokens,
+                        self.config.temperature,
+                        sink,
+                    )
+                    .await
             }
         }
     }
