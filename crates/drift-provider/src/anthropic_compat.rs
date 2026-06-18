@@ -166,6 +166,104 @@ impl AnthropicCompatClient {
         Ok(Box::pin(mapped_stream))
     }
 
+    /// Aggregates an Anthropic SSE byte stream into a GenerateResponse while
+    /// forwarding text/reasoning deltas to `sink`. Tool-use blocks are
+    /// assembled from content_block_start (id/name) + input_json_delta
+    /// (concatenated partial JSON) + content_block_stop.
+    pub(crate) async fn aggregate_sse_stream(
+        mut byte_stream: Pin<Box<dyn Stream<Item = Result<bytes::Bytes, DriftProviderError>> + Send>>,
+        sink: &tokio::sync::mpsc::UnboundedSender<crate::StreamDelta>,
+    ) -> DriftProviderResult<GenerateResponse> {
+        let mut state = SseParserState::default();
+        let mut text = String::new();
+        let mut reasoning = String::new();
+        let mut tool_calls: Vec<ToolCall> = Vec::new();
+        // Currently-open tool_use block: (id, name, accumulated partial JSON).
+        let mut open_tool: Option<(String, String, String)> = None;
+
+        while let Some(bytes) = byte_stream.next().await {
+            let bytes = bytes?;
+            state.buffer.extend_from_slice(&bytes);
+            while let Some((event, data)) = parse_next_sse_event(&mut state.buffer) {
+                match classify_sse_delta(&event, &data) {
+                    Some(SseDelta::Text(t)) => {
+                        let _ = sink.send(crate::StreamDelta::Text(t.clone()));
+                        text.push_str(&t);
+                    }
+                    Some(SseDelta::Reasoning(r)) => {
+                        let _ = sink.send(crate::StreamDelta::Reasoning(r.clone()));
+                        reasoning.push_str(&r);
+                    }
+                    Some(SseDelta::ToolUseStart { id, name }) => {
+                        open_tool = Some((id, name, String::new()));
+                    }
+                    Some(SseDelta::ToolInputJson(partial)) => {
+                        if let Some((_, _, ref mut json)) = open_tool {
+                            json.push_str(&partial);
+                        }
+                    }
+                    Some(SseDelta::BlockStop) => {
+                        if let Some((id, name, json)) = open_tool.take() {
+                            let arguments = serde_json::from_str(&json)
+                                .unwrap_or(serde_json::Value::Null);
+                            tool_calls.push(ToolCall { name, arguments, id: Some(id) });
+                        }
+                    }
+                    None => {}
+                }
+            }
+        }
+
+        Ok(GenerateResponse {
+            text,
+            tool_calls,
+            tool_results: Vec::new(), // compat client does not execute tools
+            is_finished: true,
+            reasoning_content: (!reasoning.is_empty()).then_some(reasoning),
+        })
+    }
+
+    /// Streaming counterpart of `generate_text`. Forwards text + thinking
+    /// deltas to `sink` and returns the aggregated response (including any
+    /// tool_use calls the model emitted).
+    pub(crate) async fn generate_text_with_tools_streaming(
+        &self,
+        messages: &Messages,
+        tools: Option<&ToolList>,
+        max_tokens: Option<u32>,
+        temperature: Option<f32>,
+        sink: tokio::sync::mpsc::UnboundedSender<crate::StreamDelta>,
+    ) -> DriftProviderResult<GenerateResponse> {
+        let request = self.build_request(messages, tools, true, max_tokens, temperature);
+        let url = format!("{}/messages", self.base_url.trim_end_matches('/'));
+
+        let client = reqwest::Client::new();
+        let resp = client
+            .post(&url)
+            .header("x-api-key", &self.api_key)
+            .header("anthropic-version", "2023-06-01")
+            .header("content-type", "application/json")
+            .json(&request)
+            .send()
+            .await
+            .map_err(|e| DriftProviderError::InitializationError(format!("HTTP error: {e}")))?;
+
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.map_err(|e| {
+                DriftProviderError::InitializationError(format!("Failed to read response: {e}"))
+            })?;
+            return Err(DriftProviderError::InitializationError(format!(
+                "API error: {status} - {body}"
+            )));
+        }
+
+        let byte_stream = resp.bytes_stream().map(|r| {
+            r.map_err(|e| DriftProviderError::InitializationError(format!("Stream error: {e}")))
+        });
+        Self::aggregate_sse_stream(Box::pin(byte_stream), &sink).await
+    }
+
     fn build_request(
         &self,
         messages: &Messages,
@@ -352,6 +450,75 @@ fn parse_next_sse_event(buffer: &mut Vec<u8>) -> Option<(String, String)> {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum SseDelta {
+    Text(String),
+    Reasoning(String),
+    ToolUseStart { id: String, name: String },
+    ToolInputJson(String),
+    BlockStop,
+}
+
+#[derive(Debug, Deserialize)]
+struct SseDeltaEnvelope {
+    #[serde(default)]
+    delta: SseDeltaInner,
+    #[serde(default)]
+    content_block: SseContentBlockStart,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct SseDeltaInner {
+    #[serde(default, rename = "type")]
+    kind: String,
+    #[serde(default)]
+    text: String,
+    #[serde(default)]
+    thinking: String,
+    #[serde(default)]
+    partial_json: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct SseContentBlockStart {
+    #[serde(default, rename = "type")]
+    kind: String,
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    name: String,
+}
+
+/// Classifies one Anthropic streaming SSE event into a typed delta. Returns
+/// `None` for events we ignore (message_start/stop, ping, empty deltas).
+pub(crate) fn classify_sse_delta(event: &str, data: &str) -> Option<SseDelta> {
+    match event {
+        "content_block_start" => {
+            let env: SseDeltaEnvelope = serde_json::from_str(data).ok()?;
+            if env.content_block.kind == "tool_use" {
+                return Some(SseDelta::ToolUseStart {
+                    id: env.content_block.id,
+                    name: env.content_block.name,
+                });
+            }
+            None
+        }
+        "content_block_delta" => {
+            let env: SseDeltaEnvelope = serde_json::from_str(data).ok()?;
+            match env.delta.kind.as_str() {
+                "text_delta" if !env.delta.text.is_empty() => Some(SseDelta::Text(env.delta.text)),
+                "thinking_delta" if !env.delta.thinking.is_empty() => {
+                    Some(SseDelta::Reasoning(env.delta.thinking))
+                }
+                "input_json_delta" => Some(SseDelta::ToolInputJson(env.delta.partial_json)),
+                _ => None,
+            }
+        }
+        "content_block_stop" => Some(SseDelta::BlockStop),
+        _ => None,
+    }
+}
+
 fn handle_sse_event(event: &str, data: &str) -> Option<String> {
     match event {
         "content_block_delta" => {
@@ -478,6 +645,61 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn classify_sse_delta_distinguishes_text_thinking_and_tool_use() {
+        let text = r#"{"type":"content_block_delta","delta":{"type":"text_delta","text":"Hi"}}"#;
+        assert_eq!(classify_sse_delta("content_block_delta", text), Some(SseDelta::Text("Hi".into())));
+
+        let think = r#"{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"hmm"}}"#;
+        assert_eq!(classify_sse_delta("content_block_delta", think), Some(SseDelta::Reasoning("hmm".into())));
+
+        let start = r#"{"type":"content_block_start","content_block":{"type":"tool_use","id":"t1","name":"search"}}"#;
+        assert_eq!(
+            classify_sse_delta("content_block_start", start),
+            Some(SseDelta::ToolUseStart { id: "t1".into(), name: "search".into() })
+        );
+
+        let input = r#"{"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":"{\"q\":"}}"#;
+        assert_eq!(classify_sse_delta("content_block_delta", input), Some(SseDelta::ToolInputJson("{\"q\":".into())));
+
+        assert_eq!(classify_sse_delta("content_block_stop", "{}"), Some(SseDelta::BlockStop));
+        assert_eq!(classify_sse_delta("message_stop", "{}"), None);
+    }
+
+    #[tokio::test]
+    async fn aggregate_sse_stream_collects_text_reasoning_and_tool_call() {
+        let sse = b"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"reason\"}}\n\n\
+event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n\
+event: content_block_start\ndata: {\"type\":\"content_block_start\",\"content_block\":{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"search\"}}\n\n\
+event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"q\\\":\\\"rust\\\"}\"}}\n\n\
+event: content_block_stop\ndata: {}\n\n";
+
+        let stream = futures::stream::iter(vec![Ok::<bytes::Bytes, DriftProviderError>(
+            bytes::Bytes::from_static(sse),
+        )]);
+        let (sink, mut rx) = tokio::sync::mpsc::unbounded_channel::<crate::StreamDelta>();
+
+        let out = AnthropicCompatClient::aggregate_sse_stream(Box::pin(stream), &sink)
+            .await
+            .expect("aggregate ok");
+
+        assert_eq!(out.text, "hi");
+        assert_eq!(out.reasoning_content.as_deref(), Some("reason"));
+        assert_eq!(out.tool_calls.len(), 1);
+        assert_eq!(out.tool_calls[0].name, "search");
+        assert_eq!(out.tool_calls[0].id.as_deref(), Some("t1"));
+        assert_eq!(out.tool_calls[0].arguments, serde_json::json!({ "q": "rust" }));
+
+        let mut deltas = Vec::new();
+        while let Ok(d) = rx.try_recv() {
+            deltas.push(d);
+        }
+        assert_eq!(deltas, vec![
+            crate::StreamDelta::Reasoning("reason".into()),
+            crate::StreamDelta::Text("hi".into()),
+        ]);
+    }
 
     #[test]
     fn test_parse_next_sse_event_single_event() {
