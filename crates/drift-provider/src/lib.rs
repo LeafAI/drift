@@ -117,6 +117,17 @@ pub struct GenerateResponse {
     pub reasoning_content: Option<String>,
 }
 
+/// An incremental piece of model output produced while streaming.
+/// ACP-agnostic: the ACP server maps `Text` to `AgentMessageChunk` and
+/// `Reasoning` to `AgentThoughtChunk`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StreamDelta {
+    /// A chunk of assistant-visible answer text.
+    Text(String),
+    /// A chunk of model reasoning / thinking.
+    Reasoning(String),
+}
+
 /// Common wrapper for creating aisdk Tool from execute function and metadata.
 pub fn create_aisdk_tool(
     name: String,
@@ -206,6 +217,25 @@ pub trait TextGenerator: Send + Sync {
         messages: Messages,
         tools: Option<ToolList>,
     ) -> DriftProviderResult<GenerateResponse>;
+
+    /// Generate text with tool support while streaming incremental output to
+    /// `sink`. Returns the same aggregated `GenerateResponse` as
+    /// `generate_text_with_tools`. The default impl is non-streaming: it calls
+    /// `generate_text_with_tools` and emits the whole reply as one `Text`
+    /// delta, so providers without real streaming (e.g. `MockProvider`) keep
+    /// working unchanged.
+    async fn generate_text_with_tools_streaming(
+        &mut self,
+        messages: Messages,
+        tools: Option<ToolList>,
+        sink: tokio::sync::mpsc::UnboundedSender<StreamDelta>,
+    ) -> DriftProviderResult<GenerateResponse> {
+        let response = self.generate_text_with_tools(messages, tools).await?;
+        if !response.text.is_empty() {
+            let _ = sink.send(StreamDelta::Text(response.text.clone()));
+        }
+        Ok(response)
+    }
 }
 
 #[async_trait::async_trait]
@@ -1701,5 +1731,29 @@ mod tests {
         let schema_json = serde_json::to_value(&aisdk_tool.input_schema).unwrap();
         assert_eq!(schema_json["type"], "object");
         assert!(schema_json["properties"].is_object());
+    }
+
+    #[tokio::test]
+    async fn mock_provider_streaming_default_emits_whole_text_once() {
+        let resp = GenerateResponse {
+            text: "hello world".to_string(),
+            ..Default::default()
+        };
+        let mut provider = MockProvider::new(vec![resp]);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<StreamDelta>();
+
+        let out = provider
+            .generate_text_with_tools_streaming(Messages::new(), None, tx)
+            .await
+            .expect("streaming default should succeed");
+
+        assert_eq!(out.text, "hello world");
+        let mut collected = String::new();
+        while let Ok(d) = rx.try_recv() {
+            if let StreamDelta::Text(t) = d {
+                collected.push_str(&t);
+            }
+        }
+        assert_eq!(collected, "hello world", "default impl streams the whole text as one Text delta");
     }
 }
