@@ -251,6 +251,48 @@ impl TextGenerator for DriftProvider {
     ) -> DriftProviderResult<GenerateResponse> {
         DriftProvider::generate_text_with_tools(self, messages, tools).await
     }
+
+    async fn generate_text_with_tools_streaming(
+        &mut self,
+        messages: Messages,
+        tools: Option<ToolList>,
+        sink: tokio::sync::mpsc::UnboundedSender<StreamDelta>,
+    ) -> DriftProviderResult<GenerateResponse> {
+        // Helper to attach tools + the stop-before-next-step hook to a builder.
+        macro_rules! stream_arm {
+            ($p:expr) => {{
+                let mut builder =
+                    Self::build_request_builder($p.clone(), messages, &self.config);
+                if let Some(tool_list) = tools {
+                    let guard =
+                        tool_list.tools.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    for tool in guard.iter() {
+                        builder = builder.with_tool(tool.clone());
+                    }
+                }
+                builder = builder.stop_when(|_| true);
+                let mut req = builder.build();
+                let resp = req.stream_text().await?;
+                Self::drain_stream(resp.stream, &sink).await
+            }};
+        }
+
+        match &mut self.provider {
+            ProviderEnum::OpenAI(p) => stream_arm!(p),
+            ProviderEnum::Anthropic(p) => stream_arm!(p),
+            ProviderEnum::Deepseek(p) => stream_arm!(p),
+            ProviderEnum::Llama(p) => stream_arm!(p),
+            ProviderEnum::OpenAICompatible(p) => stream_arm!(p),
+            // TODO(task-3): wire real AnthropicCompatible streaming
+            ProviderEnum::AnthropicCompatible(_) => {
+                let response = self.generate_text_with_tools(messages, tools).await?;
+                if !response.text.is_empty() {
+                    let _ = sink.send(StreamDelta::Text(response.text.clone()));
+                }
+                Ok(response)
+            }
+        }
+    }
 }
 
 /// Mock provider that returns preset responses for testing.
@@ -878,6 +920,73 @@ impl DriftProvider {
         }
 
         builder
+    }
+
+    /// Drains an aisdk stream, forwarding text/reasoning deltas to `sink` while
+    /// accumulating the final `GenerateResponse`. Tool calls that aisdk
+    /// executes inline during streaming are captured: `ToolCallAvailable` ->
+    /// `tool_calls`, `ToolCallEnd` -> `tool_results` (so the ACP loop reuses
+    /// them instead of re-executing).
+    async fn drain_stream(
+        mut stream: aisdk::core::language_model::LanguageModelStream,
+        sink: &tokio::sync::mpsc::UnboundedSender<StreamDelta>,
+    ) -> DriftProviderResult<GenerateResponse> {
+        let mut text = String::new();
+        let mut reasoning = String::new();
+        let mut tool_calls: Vec<ToolCall> = Vec::new();
+        let mut tool_results: Vec<ToolResult> = Vec::new();
+        let mut failure: Option<String> = None;
+
+        while let Some(chunk) = stream.next().await {
+            match chunk {
+                LanguageModelStreamChunkType::TextDelta(t) => {
+                    let _ = sink.send(StreamDelta::Text(t.clone()));
+                    text.push_str(&t);
+                }
+                LanguageModelStreamChunkType::ReasoningDelta(r) => {
+                    let _ = sink.send(StreamDelta::Reasoning(r.clone()));
+                    reasoning.push_str(&r);
+                }
+                LanguageModelStreamChunkType::ToolCallAvailable(info) => {
+                    tool_calls.push(ToolCall {
+                        name: info.tool.name,
+                        arguments: info.input,
+                        id: Some(info.tool.id),
+                    });
+                }
+                LanguageModelStreamChunkType::ToolCallEnd(info) => {
+                    let (content, is_error) = match info.output {
+                        Ok(v) => (v, false),
+                        Err(e) => (serde_json::Value::String(e.to_string()), true),
+                    };
+                    tool_results.push(ToolResult {
+                        name: info.tool.name,
+                        content,
+                        is_error,
+                        id: Some(info.tool.id),
+                    });
+                }
+                LanguageModelStreamChunkType::Failed(e) => {
+                    failure = Some(e);
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(e) = failure {
+            return Err(DriftProviderError::InitializationError(format!(
+                "streaming failed: {e}"
+            )));
+        }
+
+        Ok(GenerateResponse {
+            text,
+            tool_calls,
+            tool_results,
+            // No remaining tool calls => the turn is complete.
+            is_finished: true,
+            reasoning_content: (!reasoning.is_empty()).then_some(reasoning),
+        })
     }
 
     /// Convenience method to stream text from messages.
@@ -1731,6 +1840,58 @@ mod tests {
         let schema_json = serde_json::to_value(&aisdk_tool.input_schema).unwrap();
         assert_eq!(schema_json["type"], "object");
         assert!(schema_json["properties"].is_object());
+    }
+
+    #[tokio::test]
+    async fn drain_stream_aggregates_text_reasoning_and_tool_calls() {
+        use aisdk::core::language_model::LanguageModelStreamChunkType as C;
+        use aisdk::core::tools::{ToolCallInfo, ToolDetails, ToolResultInfo};
+
+        // Build a synthetic chunk sequence: reasoning, text, then a tool call+result.
+        let mut call = ToolCallInfo::default();
+        call.tool = ToolDetails { name: "search".into(), id: "call-1".into() };
+        call.input = serde_json::json!({ "q": "rust" });
+
+        let result = ToolResultInfo {
+            tool: ToolDetails { name: "search".into(), id: "call-1".into() },
+            output: Ok(serde_json::json!({ "hits": 3 })),
+        };
+
+        let chunks = vec![
+            C::ReasoningDelta("think".into()),
+            C::TextDelta("answer".into()),
+            C::ToolCallAvailable(call),
+            C::ToolCallEnd(result),
+        ];
+
+        // LanguageModelStream is constructed via its `new()` -> (sender, stream);
+        // push the chunks through the sender then drop it to close the stream.
+        let (tx_chunks, stream) = aisdk::core::language_model::LanguageModelStream::new();
+        for c in chunks {
+            let _ = tx_chunks.send(c);
+        }
+        drop(tx_chunks);
+
+        let (sink, mut rx) = tokio::sync::mpsc::unbounded_channel::<StreamDelta>();
+        let out = DriftProvider::drain_stream(stream, &sink).await.expect("drain ok");
+
+        assert_eq!(out.text, "answer");
+        assert_eq!(out.reasoning_content.as_deref(), Some("think"));
+        assert_eq!(out.tool_calls.len(), 1);
+        assert_eq!(out.tool_calls[0].name, "search");
+        assert_eq!(out.tool_calls[0].id.as_deref(), Some("call-1"));
+        assert_eq!(out.tool_results.len(), 1);
+        assert!(!out.tool_results[0].is_error);
+
+        // Sink received the text + reasoning deltas (order: reasoning, text).
+        let mut deltas = Vec::new();
+        while let Ok(d) = rx.try_recv() {
+            deltas.push(d);
+        }
+        assert_eq!(deltas, vec![
+            StreamDelta::Reasoning("think".into()),
+            StreamDelta::Text("answer".into()),
+        ]);
     }
 
     #[tokio::test]
