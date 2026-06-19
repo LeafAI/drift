@@ -20,7 +20,7 @@ pub use permissions::{Permission, PermissionError, PermissionSet};
 pub use persistence::{
     ExportFormat, SessionMetadata, SessionStatus, SessionStore, TrajectoryEvent,
 };
-pub use session::{Session, SessionManager};
+pub use session::{Session, SessionManager, SessionTokenUsage};
 pub use workflow::{WorkflowDefinition, WorkflowEngine, WorkflowLoader, WorkflowSource};
 pub use workflow_validation::validate_workflow;
 

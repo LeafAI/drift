@@ -180,11 +180,35 @@ impl AnthropicCompatClient {
         let mut tool_calls: Vec<ToolCall> = Vec::new();
         // Currently-open tool_use block: (id, name, accumulated partial JSON).
         let mut open_tool: Option<(String, String, String)> = None;
+        let mut usage: Option<crate::TokenUsage> = None;
 
         while let Some(bytes) = byte_stream.next().await {
             let bytes = bytes?;
             state.buffer.extend_from_slice(&bytes);
             while let Some((event, data)) = parse_next_sse_event(&mut state.buffer) {
+                match event.as_str() {
+                    "message_start" => {
+                        if let Ok(ms) = serde_json::from_str::<SseMessageStart>(&data) {
+                            if let Some(u) = ms.message.usage {
+                                usage = Some(crate::TokenUsage {
+                                    input_tokens: u.input_tokens as u64,
+                                    output_tokens: u.output_tokens as u64,
+                                    cache_read_tokens: u.cache_read_input_tokens as u64,
+                                    cache_creation_tokens: u.cache_creation_input_tokens as u64,
+                                });
+                            }
+                        }
+                    }
+                    "message_delta" => {
+                        if let Ok(md) = serde_json::from_str::<SseMessageDelta>(&data) {
+                            if let Some(out) = md.usage {
+                                let entry = usage.get_or_insert_with(Default::default);
+                                entry.output_tokens = out.output_tokens as u64;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
                 match classify_sse_delta(&event, &data) {
                     Some(SseDelta::Text(t)) => {
                         let _ = sink.send(crate::StreamDelta::Text(t.clone()));
@@ -220,6 +244,7 @@ impl AnthropicCompatClient {
             tool_results: Vec::new(), // compat client does not execute tools
             is_finished: true,
             reasoning_content: (!reasoning.is_empty()).then_some(reasoning),
+            usage,
         })
     }
 
@@ -373,6 +398,13 @@ impl AnthropicCompatClient {
             }
         }
 
+        let usage = Some(crate::TokenUsage {
+            input_tokens: response.usage.input_tokens as u64,
+            output_tokens: response.usage.output_tokens as u64,
+            cache_read_tokens: response.usage.cache_read_input_tokens as u64,
+            cache_creation_tokens: response.usage.cache_creation_input_tokens as u64,
+        });
+
         GenerateResponse {
             text,
             tool_calls,
@@ -380,6 +412,7 @@ impl AnthropicCompatClient {
                 .stop_reason
                 .as_deref()
                 .is_some_and(|r| r == "end_turn" || r == "stop_sequence"),
+            usage,
             ..Default::default()
         }
     }
@@ -404,6 +437,26 @@ struct SseContentBlockDelta {
 struct SseTextDelta {
     #[serde(default)]
     text: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct SseMessageStart {
+    message: SseMessageStartInner,
+}
+#[derive(Debug, Default, Deserialize)]
+struct SseMessageStartInner {
+    #[serde(default)]
+    usage: Option<AnthropicCompatUsage>,
+}
+#[derive(Debug, Default, Deserialize)]
+struct SseMessageDelta {
+    #[serde(default)]
+    usage: Option<SseOutputUsage>,
+}
+#[derive(Debug, Default, Deserialize)]
+struct SseOutputUsage {
+    #[serde(default)]
+    output_tokens: usize,
 }
 
 fn parse_next_sse_event(buffer: &mut Vec<u8>) -> Option<(String, String)> {
@@ -459,7 +512,7 @@ pub(crate) enum SseDelta {
     BlockStop,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 struct SseDeltaEnvelope {
     #[serde(default)]
     delta: SseDeltaInner,
@@ -928,5 +981,62 @@ event: content_block_stop\ndata: {}\n\n";
         info.input(serde_json::json!({"q": "rust"}));
         let rendered = render_assistant_content(&C::ToolCall(info));
         assert!(rendered.contains("search") && rendered.contains("rust"));
+    }
+
+    #[tokio::test]
+    async fn aggregate_sse_stream_captures_usage() {
+        // message_start carries input + cache fields; message_delta finalizes output.
+        let sse = b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":50,\"cache_creation_input_tokens\":7,\"cache_read_input_tokens\":3,\"output_tokens\":1}}}\n\n\
+event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n\
+event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":12}}\n\n\
+event: message_stop\ndata: {}\n\n";
+
+        let stream = futures::stream::iter(vec![Ok::<bytes::Bytes, DriftProviderError>(
+            bytes::Bytes::from_static(sse),
+        )]);
+        let (sink, _rx) = tokio::sync::mpsc::unbounded_channel::<crate::StreamDelta>();
+
+        let out = AnthropicCompatClient::aggregate_sse_stream(Box::pin(stream), &sink)
+            .await
+            .expect("aggregate ok");
+
+        let usage = out.usage.expect("streaming usage should be captured");
+        assert_eq!(usage.input_tokens, 50);
+        assert_eq!(usage.cache_creation_tokens, 7);
+        assert_eq!(usage.cache_read_tokens, 3);
+        assert_eq!(usage.output_tokens, 12, "message_delta output_tokens override the initial value");
+        assert_eq!(usage.total(), 3 + 7 + 12);
+    }
+
+    #[test]
+    fn response_to_generate_response_maps_usage_fields() {
+        let client = AnthropicCompatClient::new(
+            "https://api.example.com".to_string(),
+            "test-key".to_string(),
+            "test-model".to_string(),
+        );
+
+        let response = AnthropicCompatResponse {
+            id: "msg_test".to_string(),
+            content: vec![AnthropicCompatContentBlock::Text { text: "hello".to_string() }],
+            model: "claude-3-sonnet".to_string(),
+            stop_reason: Some("end_turn".to_string()),
+            usage: AnthropicCompatUsage {
+                input_tokens: 100,
+                output_tokens: 20,
+                cache_creation_input_tokens: 3,
+                cache_read_input_tokens: 5,
+            },
+        };
+
+        let result = client.response_to_generate_response(&response);
+
+        let usage = result.usage.expect("usage must be Some on the compat path");
+        assert_eq!(usage.input_tokens, 100);
+        assert_eq!(usage.output_tokens, 20);
+        assert_eq!(usage.cache_creation_tokens, 3);
+        assert_eq!(usage.cache_read_tokens, 5);
+        // total = cache_read + cache_creation + output
+        assert_eq!(usage.total(), 28);
     }
 }

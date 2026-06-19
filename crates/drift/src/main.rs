@@ -161,11 +161,11 @@ enum McpCommands {
 #[derive(Parser, Debug)]
 struct AcpArgs {
     /// Provider type (openai, anthropic, deepseek, llama). Uses config default if omitted.
-    #[arg(long)]
+    #[arg(short = 'p', long)]
     provider: Option<String>,
 
     /// Model name. Uses provider's configured model if omitted.
-    #[arg(long)]
+    #[arg(short = 'm', long)]
     model: Option<String>,
 
     /// API key. Uses provider config or env var if omitted.
@@ -188,6 +188,10 @@ struct AcpArgs {
     /// restored into memory before the ACP server starts accepting requests.
     #[arg(long)]
     session: Option<String>,
+
+    /// Stream LLM text/reasoning to the client incrementally (default: off).
+    #[arg(long)]
+    stream: bool,
 }
 
 #[derive(Parser, Debug)]
@@ -205,11 +209,11 @@ struct LoopsArgs {
     loops_dir: Option<String>,
 
     /// Provider type (openai, anthropic, deepseek, llama). Uses config default if omitted.
-    #[arg(long)]
+    #[arg(short = 'p', long)]
     provider: Option<String>,
 
     /// Model name. Uses provider's configured model if omitted.
-    #[arg(long)]
+    #[arg(short = 'm', long)]
     model: Option<String>,
 
     /// API key. Uses provider config or env var if omitted.
@@ -262,6 +266,7 @@ async fn run_main() -> Result<(), Box<dyn Error>> {
                 r#loop: "default".to_string(),
                 no_session_persistence: false,
                 session: None,
+                stream: false,
             })
             .await
         }
@@ -335,6 +340,7 @@ pub async fn auto_connect_mcp_servers(mcp_client_manager: &McpClientManager) {
 
 async fn run_acp(args: AcpArgs) -> Result<(), Box<dyn Error>> {
     let cfg = config::DriftConfig::load()?;
+    let stream = args.stream || cfg.stream;
     let provider_name = cfg.resolve_provider(args.provider.as_deref());
     let provider_type = cfg
         .providers
@@ -406,6 +412,7 @@ async fn run_acp(args: AcpArgs) -> Result<(), Box<dyn Error>> {
         session_manager,
         workflow_definition,
         args.session,
+        stream,
     )
     .map_err(|e| format!("Failed to create ACP server: {}", e))?;
 
@@ -491,6 +498,7 @@ async fn run_loops(args: LoopsArgs) -> Result<(), Box<dyn Error>> {
             session_manager,
             None,
             None,
+            false,
         )
         .map_err(|e| format!("Failed to create ACP server: {}", e))?;
 
@@ -845,6 +853,18 @@ mod tests {
     }
 
     #[test]
+    fn test_acp_provider_model_short_flags() {
+        let cli = super::Cli::parse_from(["drift", "acp", "-p", "agnes", "-m", "agnes-2.0-flash"]);
+        match cli.command {
+            Some(super::Commands::Acp(args)) => {
+                assert_eq!(args.provider.as_deref(), Some("agnes"));
+                assert_eq!(args.model.as_deref(), Some("agnes-2.0-flash"));
+            }
+            _ => panic!("expected acp subcommand"),
+        }
+    }
+
+    #[test]
     fn test_build_tool_registry_has_all_tools() {
         let registry = super::build_tool_registry(&super::config::DriftConfig::default());
         let tools = registry.list();
@@ -1009,6 +1029,20 @@ mod tests {
                 assert!(args.no_session_persistence);
             }
             _ => panic!("Expected Acp command"),
+        }
+    }
+
+    #[test]
+    fn test_cli_acp_stream_flag() {
+        let cli = super::Cli::parse_from(["drift", "acp"]);
+        match cli.command {
+            Some(super::Commands::Acp(args)) => assert!(!args.stream, "stream defaults OFF"),
+            _ => panic!("expected acp command"),
+        }
+        let cli_on = super::Cli::parse_from(["drift", "acp", "--stream"]);
+        match cli_on.command {
+            Some(super::Commands::Acp(args)) => assert!(args.stream, "--stream enables streaming"),
+            _ => panic!("expected acp command"),
         }
     }
 

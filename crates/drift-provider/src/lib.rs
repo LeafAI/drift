@@ -115,6 +115,29 @@ pub struct GenerateResponse {
     /// Reasoning content from thinking models (DeepSeek R1, OpenAI o1).
     /// Must be echoed back in subsequent requests.
     pub reasoning_content: Option<String>,
+    /// Token usage for this turn, when the provider reports it. `None` for
+    /// providers/paths that expose no usage (e.g. the aisdk streaming path).
+    #[serde(default)]
+    pub usage: Option<TokenUsage>,
+}
+
+/// Per-turn token usage. `total()` is defined as cache_read + cache_creation +
+/// output (the billable "new" work plus cached reads), matching the Anthropic
+/// usage model. `input_tokens` is reported for completeness but is NOT part of
+/// `total()`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TokenUsage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_creation_tokens: u64,
+}
+
+impl TokenUsage {
+    /// Billable total for the turn: cache_read + cache_creation + output.
+    pub fn total(&self) -> u64 {
+        self.cache_read_tokens + self.cache_creation_tokens + self.output_tokens
+    }
 }
 
 /// An incremental piece of model output produced while streaming.
@@ -272,8 +295,19 @@ impl TextGenerator for DriftProvider {
                 }
                 builder = builder.stop_when(|_| true);
                 let mut req = builder.build();
-                let resp = req.stream_text().await?;
-                Self::drain_stream(resp.stream, &sink).await
+                let mut resp = req.stream_text().await?;
+                let mut generated = Self::drain_stream(&mut resp.stream, &sink).await?;
+                // aisdk populates usage from the stream's Done chunk; available
+                // only after the stream is fully drained.
+                let u = resp.usage().await;
+                generated.usage = Some(TokenUsage {
+                    input_tokens: u.input_tokens.unwrap_or(0) as u64,
+                    output_tokens: u.output_tokens.unwrap_or(0) as u64,
+                    cache_read_tokens: u.cached_tokens.unwrap_or(0) as u64,
+                    // aisdk does not expose cache-creation tokens.
+                    cache_creation_tokens: 0,
+                });
+                Ok(generated)
             }};
         }
 
@@ -864,8 +898,16 @@ impl DriftProvider {
     fn extract_tool_calls_from_response(
         response: aisdk::core::language_model::generate_text::GenerateTextResponse,
     ) -> DriftProviderResult<GenerateResponse> {
-        let tool_calls: Vec<ToolCall> = response
-            .tool_calls()
+        // aisdk's `tool_calls()`/`tool_results()` aggregate across the WHOLE
+        // message history, including the prior tool call we re-send when the
+        // drift loop re-prompts. Scope to the last step so we only report what
+        // THIS model turn produced — otherwise a plain-text follow-up response
+        // would still surface the historical call and the loop would never end.
+        let last_step = response.last_step();
+
+        let tool_calls: Vec<ToolCall> = last_step
+            .as_ref()
+            .and_then(|step| step.tool_calls())
             .map(|calls| {
                 calls
                     .into_iter()
@@ -878,8 +920,9 @@ impl DriftProvider {
             })
             .unwrap_or_default();
 
-        let tool_results: Vec<ToolResult> = response
-            .tool_results()
+        let tool_results: Vec<ToolResult> = last_step
+            .as_ref()
+            .and_then(|step| step.tool_results())
             .map(|results| {
                 results
                     .into_iter()
@@ -898,7 +941,16 @@ impl DriftProvider {
         let reasoning_content = response.reasoning_content();
         let is_finished = response.stop_reason().is_some();
 
-        Ok(GenerateResponse { text, tool_calls, tool_results, is_finished, reasoning_content })
+        let aisdk_usage = response.usage();
+        let usage = Some(TokenUsage {
+            input_tokens: aisdk_usage.input_tokens.unwrap_or(0) as u64,
+            output_tokens: aisdk_usage.output_tokens.unwrap_or(0) as u64,
+            cache_read_tokens: aisdk_usage.cached_tokens.unwrap_or(0) as u64,
+            // aisdk does not expose cache-creation tokens.
+            cache_creation_tokens: 0,
+        });
+
+        Ok(GenerateResponse { text, tool_calls, tool_results, is_finished, reasoning_content, usage })
     }
 
     /// Builds a LanguageModelRequest builder with common configuration.
@@ -931,7 +983,7 @@ impl DriftProvider {
     /// `tool_calls`, `ToolCallEnd` -> `tool_results` (so the ACP loop reuses
     /// them instead of re-executing).
     async fn drain_stream(
-        mut stream: aisdk::core::language_model::LanguageModelStream,
+        stream: &mut aisdk::core::language_model::LanguageModelStream,
         sink: &tokio::sync::mpsc::UnboundedSender<StreamDelta>,
     ) -> DriftProviderResult<GenerateResponse> {
         let mut text = String::new();
@@ -989,6 +1041,7 @@ impl DriftProvider {
             // No remaining tool calls => the turn is complete.
             is_finished: true,
             reasoning_content: (!reasoning.is_empty()).then_some(reasoning),
+            usage: None,
         })
     }
 
@@ -1869,14 +1922,14 @@ mod tests {
 
         // LanguageModelStream is constructed via its `new()` -> (sender, stream);
         // push the chunks through the sender then drop it to close the stream.
-        let (tx_chunks, stream) = aisdk::core::language_model::LanguageModelStream::new();
+        let (tx_chunks, mut stream) = aisdk::core::language_model::LanguageModelStream::new();
         for c in chunks {
             let _ = tx_chunks.send(c);
         }
         drop(tx_chunks);
 
         let (sink, mut rx) = tokio::sync::mpsc::unbounded_channel::<StreamDelta>();
-        let out = DriftProvider::drain_stream(stream, &sink).await.expect("drain ok");
+        let out = DriftProvider::drain_stream(&mut stream, &sink).await.expect("drain ok");
 
         assert_eq!(out.text, "answer");
         assert_eq!(out.reasoning_content.as_deref(), Some("think"));
@@ -1919,5 +1972,27 @@ mod tests {
             }
         }
         assert_eq!(collected, "hello world", "default impl streams the whole text as one Text delta");
+    }
+
+    // ========================================================================
+    // TokenUsage Tests
+    // ========================================================================
+
+    #[test]
+    fn token_usage_total_is_cache_read_plus_new_plus_output() {
+        let u = TokenUsage {
+            input_tokens: 100,
+            output_tokens: 20,
+            cache_read_tokens: 5,
+            cache_creation_tokens: 3,
+        };
+        // total = cache_read + cache_new + output (NOT input).
+        assert_eq!(u.total(), 28);
+    }
+
+    #[test]
+    fn generate_response_usage_defaults_to_none() {
+        let r = GenerateResponse::default();
+        assert!(r.usage.is_none(), "usage must default to None for backward compatibility");
     }
 }
