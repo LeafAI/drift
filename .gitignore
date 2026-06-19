@@ -21,3 +21,6 @@
 # Runtime data
 .drift/
 **/bin/
+
+.claude/
+docs/superpowers/
