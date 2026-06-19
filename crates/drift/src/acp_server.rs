@@ -11,10 +11,15 @@ use agent_client_protocol::schema::{
     ResumeSessionResponse, SessionCapabilities, SessionCloseCapabilities, SessionId, SessionInfo,
     SessionListCapabilities, SessionNotification, SessionResumeCapabilities, SessionUpdate,
     SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, SetSessionModeRequest,
-    SetSessionModeResponse, StopReason, TextContent,
+    SetSessionModeResponse, StopReason, TextContent, UsageUpdate,
+};
+use agent_client_protocol::schema::{
+    CancelNotification, Content as AcpContent, ToolCall as AcpToolCall, ToolCallContent,
+    ToolCallId, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind as AcpToolKind,
 };
 use agent_client_protocol::{
-    Agent, Client, ConnectionTo, Dispatch, Error as AcpError, Stdio, on_receive_request,
+    Agent, Client, ConnectionTo, Dispatch, Error as AcpError, Stdio, on_receive_notification,
+    on_receive_request,
 };
 use aisdk::core::language_model::LanguageModelResponseContentType;
 use aisdk::core::messages::Message;
@@ -30,11 +35,57 @@ use drift_provider::{
 use drift_script::{BindingProvider, Environment, Interpreter, ScriptParser};
 use drift_script_ai::{AcpBinding, DriftScriptAi};
 use drift_tools::{McpClientManager, McpClientProvider, ToolRegistry};
+use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use thiserror::Error;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 use tracing::{debug, error, info};
+
+/// A lightweight, clonable cancellation signal for an in-flight prompt turn.
+///
+/// `cancel()` is called from the `session/cancel` notification handler (which
+/// runs on the dispatch loop and must not block), while the prompt task awaits
+/// [`cancelled`](CancelToken::cancelled) inside a `tokio::select!`.
+#[derive(Clone, Default)]
+pub struct CancelToken {
+    flag: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+}
+
+impl CancelToken {
+    /// Signals cancellation and wakes any task awaiting [`cancelled`].
+    pub fn cancel(&self) {
+        self.flag.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+
+    /// Returns true once [`cancel`](CancelToken::cancel) has been called.
+    pub fn is_cancelled(&self) -> bool {
+        self.flag.load(Ordering::SeqCst)
+    }
+
+    /// Resolves as soon as cancellation has been (or is) signalled.
+    ///
+    /// Registers the wakeup future before re-checking the flag so a `cancel()`
+    /// racing with this call cannot be missed.
+    pub async fn cancelled(&self) {
+        loop {
+            if self.is_cancelled() {
+                return;
+            }
+            let notified = self.notify.notified();
+            if self.is_cancelled() {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+/// Registry of cancellation tokens keyed by ACP session id.
+type CancelRegistry = Arc<Mutex<HashMap<String, CancelToken>>>;
 
 /// Errors that can occur in the ACP server.
 #[derive(Error, Debug)]
@@ -88,6 +139,11 @@ pub struct ServerState {
     pub workflow_definition: Option<WorkflowDefinition>,
     /// Session ID to pre-restore before accepting ACP requests.
     pub preload_session_id: Option<String>,
+    /// When true, the prompt path streams text/reasoning deltas over ACP.
+    pub stream: bool,
+    /// Active prompt cancellation tokens, keyed by ACP session id. Populated
+    /// while a prompt turn is in flight so `session/cancel` can abort it.
+    pub cancellations: CancelRegistry,
 }
 
 /// Extracts text content from a list of ContentBlocks.
@@ -107,6 +163,97 @@ fn create_text_content_block(text: String) -> ContentBlock {
     ContentBlock::Text(TextContent::new(text))
 }
 
+/// Maps a provider tool name to an ACP [`ToolKind`](AcpToolKind) so clients can
+/// pick an appropriate icon. Falls back to `Other` for unrecognized names.
+fn map_tool_kind(name: &str) -> AcpToolKind {
+    let n = name.to_lowercase();
+    if n.contains("read") || n.contains("cat") || n.contains("view") {
+        AcpToolKind::Read
+    } else if n.contains("write") || n.contains("edit") || n.contains("create") || n.contains("append")
+    {
+        AcpToolKind::Edit
+    } else if n.contains("delete") || n.contains("remove") || n.contains("rm") {
+        AcpToolKind::Delete
+    } else if n.contains("move") || n.contains("rename") {
+        AcpToolKind::Move
+    } else if n.contains("search") || n.contains("grep") || n.contains("find") || n.contains("glob") {
+        AcpToolKind::Search
+    } else if n.contains("exec")
+        || n.contains("run")
+        || n.contains("bash")
+        || n.contains("shell")
+        || n.contains("command")
+    {
+        AcpToolKind::Execute
+    } else if n.contains("fetch") || n.contains("http") || n.contains("web") || n.contains("curl") {
+        AcpToolKind::Fetch
+    } else {
+        AcpToolKind::Other
+    }
+}
+
+/// Derives a stable ACP tool-call id. Uses the provider-assigned id when
+/// present, otherwise falls back to the tool name so the `tool_call_update`
+/// can still correlate with its originating `tool_call`.
+fn acp_tool_call_id(id: &Option<String>, name: &str) -> ToolCallId {
+    ToolCallId::new(id.clone().unwrap_or_else(|| name.to_string()))
+}
+
+/// Renders a tool result value as display text for a tool-call content block.
+fn tool_result_text(content: &serde_json::Value) -> String {
+    match content {
+        serde_json::Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// Emits a `tool_call` session update announcing the start of a tool
+/// invocation. No-op when no notification sink is wired.
+fn send_tool_call_started(
+    session_id: &DriftSessionId,
+    tc: &ToolCall,
+    sink: &Option<tokio::sync::mpsc::UnboundedSender<SessionNotification>>,
+) {
+    let Some(sink) = sink else { return };
+    let acp_call = AcpToolCall::new(acp_tool_call_id(&tc.id, &tc.name), tc.name.clone())
+        .kind(map_tool_kind(&tc.name))
+        .status(ToolCallStatus::InProgress)
+        .raw_input(tc.arguments.clone());
+    let notification = SessionNotification::new(
+        SessionId::new(session_id.0.clone()),
+        SessionUpdate::ToolCall(acp_call),
+    );
+    let _ = sink.send(notification);
+}
+
+/// Emits a `tool_call_update` session update reporting the outcome of a tool
+/// invocation. No-op when no notification sink is wired.
+fn send_tool_call_completed(
+    session_id: &DriftSessionId,
+    result: &ToolResult,
+    sink: &Option<tokio::sync::mpsc::UnboundedSender<SessionNotification>>,
+) {
+    let Some(sink) = sink else { return };
+    let status = if result.is_error {
+        ToolCallStatus::Failed
+    } else {
+        ToolCallStatus::Completed
+    };
+    let content = vec![ToolCallContent::Content(AcpContent::new(
+        create_text_content_block(tool_result_text(&result.content)),
+    ))];
+    let fields = ToolCallUpdateFields::new()
+        .status(status)
+        .content(content)
+        .raw_output(result.content.clone());
+    let update = ToolCallUpdate::new(acp_tool_call_id(&result.id, &result.name), fields);
+    let notification = SessionNotification::new(
+        SessionId::new(session_id.0.clone()),
+        SessionUpdate::ToolCallUpdate(update),
+    );
+    let _ = sink.send(notification);
+}
+
 /// ACP Server for the Drift AI agent framework.
 pub struct AcpServer {
     /// Shared server state.
@@ -122,6 +269,7 @@ impl AcpServer {
         session_manager: SessionManager,
         workflow_definition: Option<WorkflowDefinition>,
         preload_session_id: Option<String>,
+        stream: bool,
     ) -> AcpServerResult<Self> {
         let provider = DriftProvider::new(provider_config)?;
         let acp_binding = AcpBinding::with_shared(Arc::new(session_manager.clone()));
@@ -134,6 +282,8 @@ impl AcpServer {
             acp_binding,
             workflow_definition,
             preload_session_id,
+            stream,
+            cancellations: Default::default(),
         };
 
         Ok(Self { state })
@@ -190,6 +340,7 @@ impl AcpServer {
         let state_config = state.clone();
         let state_auth = state.clone();
         let state_prompt = state.clone();
+        let state_cancel = state.clone();
 
         Agent
             .builder()
@@ -285,14 +436,34 @@ impl AcpServer {
                 on_receive_request!(),
             )
             .on_receive_request(
-                move |prompt: PromptRequest, responder, connection| {
+                move |prompt: PromptRequest, responder, connection: ConnectionTo<Client>| {
                     let state = state_prompt.clone();
                     async move {
-                        Self::handle_prompt_request(state, prompt, responder, connection).await;
+                        // Offload prompt processing to a spawned task so the
+                        // dispatch loop stays free to receive `session/cancel`
+                        // notifications mid-turn. Handlers run on the single
+                        // dispatch task and block all other messages until they
+                        // return, so awaiting the prompt here would make
+                        // cancellation impossible.
+                        let spawn_conn = connection.clone();
+                        connection.spawn(async move {
+                            Self::handle_prompt_request(state, prompt, responder, spawn_conn).await;
+                            Ok::<(), AcpError>(())
+                        })?;
                         Ok(())
                     }
                 },
                 on_receive_request!(),
+            )
+            .on_receive_notification(
+                move |cancel: CancelNotification, _connection| {
+                    let state = state_cancel.clone();
+                    async move {
+                        Self::handle_cancel(state, cancel).await;
+                        Ok(())
+                    }
+                },
+                on_receive_notification!(),
             )
             .on_receive_dispatch(
                 move |message: Dispatch, _cx: ConnectionTo<Client>| {
@@ -522,6 +693,16 @@ impl AcpServer {
     }
 
     /// Handles a prompt request with tool calling support.
+    /// Handles a `session/cancel` notification by signalling the cancellation
+    /// token for the targeted session, if a prompt turn is currently in flight.
+    async fn handle_cancel(state: ServerState, cancel: CancelNotification) {
+        let sid = cancel.session_id.0.to_string();
+        debug!("Received cancel notification for session: {}", sid);
+        if let Some(token) = state.cancellations.lock().await.get(&sid) {
+            token.cancel();
+        }
+    }
+
     async fn handle_prompt_request(
         state: ServerState,
         req: PromptRequest,
@@ -613,22 +794,104 @@ impl AcpServer {
             }
         });
 
-        // Check if session has a workflow
-        let result = match state.session_manager.get_session(&session_id).await {
-            Ok(session) => {
-                if let Some(workflow) = session.workflow {
-                    Self::run_workflow(state.clone(), &session_id.0, &workflow).await
-                } else {
-                    Self::run_tool_calling_loop(state.clone(), &session_id).await
+        // Optional streaming sink: forwards provider deltas to the client as
+        // typed session updates. Only created when --stream is on.
+        let (stream_sink, stream_handle) = if state.stream {
+            let (sd_tx, mut sd_rx) =
+                tokio::sync::mpsc::unbounded_channel::<drift_provider::StreamDelta>();
+            let sid = req.session_id.clone();
+            let conn = connection.clone();
+            let handle = tokio::spawn(async move {
+                while let Some(delta) = sd_rx.recv().await {
+                    let update = match delta {
+                        drift_provider::StreamDelta::Text(t) => SessionUpdate::AgentMessageChunk(
+                            ContentChunk::new(create_text_content_block(t)),
+                        ),
+                        drift_provider::StreamDelta::Reasoning(r) => {
+                            SessionUpdate::AgentThoughtChunk(ContentChunk::new(
+                                create_text_content_block(r),
+                            ))
+                        }
+                    };
+                    let notification = SessionNotification::new(sid.clone(), update);
+                    if conn.send_notification(notification).is_err() {
+                        break;
+                    }
+                }
+            });
+            (Some(sd_tx), Some(handle))
+        } else {
+            (None, None)
+        };
+
+        // Usage update forwarder — always created (not gated on --stream) so
+        // per-turn token usage is reported regardless of streaming mode.
+        let (usage_tx, mut usage_rx) = tokio::sync::mpsc::unbounded_channel::<SessionNotification>();
+        let usage_conn = connection.clone();
+        let usage_handle = tokio::spawn(async move {
+            while let Some(notification) = usage_rx.recv().await {
+                if let Err(e) = usage_conn.send_notification(notification) {
+                    error!("Failed to send usage notification: {}", e);
+                    break;
                 }
             }
-            Err(e) => Err(AcpServerError::CoreError(e)),
+        });
+
+        // Register a cancellation token so a `session/cancel` notification can
+        // abort this turn. Removed in the cleanup below once the turn settles.
+        let cancel_token = CancelToken::default();
+        state
+            .cancellations
+            .lock()
+            .await
+            .insert(session_id.0.clone(), cancel_token.clone());
+
+        // Run the turn, racing it against cancellation. A `None` result means
+        // the client cancelled before the turn finished; dropping the in-flight
+        // future aborts the provider call and releases its locks.
+        let turn = async {
+            match state.session_manager.get_session(&session_id).await {
+                Ok(session) => {
+                    if let Some(workflow) = session.workflow {
+                        Self::run_workflow(state.clone(), &session_id.0, &workflow).await
+                    } else {
+                        Self::run_tool_calling_loop(
+                            state.clone(),
+                            &session_id,
+                            stream_sink.clone(),
+                            Some(usage_tx),
+                        )
+                        .await
+                    }
+                }
+                Err(e) => Err(AcpServerError::CoreError(e)),
+            }
         };
+
+        let result = tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => None,
+            r = turn => Some(r),
+        };
+
+        // Turn settled (or was cancelled) — deregister the token.
+        state.cancellations.lock().await.remove(&session_id.0);
+
+        drop(stream_sink);
+        // Drain the streaming forwarder before the final PromptResponse is
+        // enqueued, so trailing chunks can't be ordered after end-of-turn.
+        if let Some(handle) = stream_handle {
+            let _ = handle.await;
+        }
 
         // Clean up session context — drops the sender so notify task exits
         state.acp_binding.clear_session_context().await;
         // Wait for any pending outbox messages to flush
         let _ = notify_handle.await;
+        // usage_tx was moved into run_tool_calling_loop (or dropped at the match
+        // arm for the workflow/error paths), so the usage channel is already
+        // closed here; await lets the forwarder drain and exit.
+        let _ = usage_handle.await;
 
         // Save messages to disk after each turn for session resume
         if let Err(e) = state.session_manager.save_messages(&session_id).await {
@@ -636,20 +899,26 @@ impl AcpServer {
         }
 
         match result {
-            Ok(final_response) => {
-                let chunk = ContentChunk::new(create_text_content_block(final_response));
-                let notification = SessionNotification::new(
-                    req.session_id.clone(),
-                    SessionUpdate::AgentMessageChunk(chunk),
-                );
+            None => {
+                info!("Prompt turn for session {} cancelled by client", session_id.0);
+                let _ = responder.respond(PromptResponse::new(StopReason::Cancelled));
+            }
+            Some(Ok(final_response)) => {
+                if !state.stream {
+                    let chunk = ContentChunk::new(create_text_content_block(final_response));
+                    let notification = SessionNotification::new(
+                        req.session_id.clone(),
+                        SessionUpdate::AgentMessageChunk(chunk),
+                    );
 
-                if let Err(e) = connection.send_notification(notification) {
-                    error!("Failed to send notification: {}", e);
+                    if let Err(e) = connection.send_notification(notification) {
+                        error!("Failed to send notification: {}", e);
+                    }
                 }
 
                 let _ = responder.respond(PromptResponse::new(StopReason::EndTurn));
             }
-            Err(e) => {
+            Some(Err(e)) => {
                 error!("Error handling prompt: {}", e);
                 let _ = responder.respond_with_error(AcpError::new(
                     -32603,
@@ -663,6 +932,8 @@ impl AcpServer {
     async fn run_tool_calling_loop(
         state: ServerState,
         session_id: &DriftSessionId,
+        stream_sink: Option<tokio::sync::mpsc::UnboundedSender<drift_provider::StreamDelta>>,
+        usage_sink: Option<tokio::sync::mpsc::UnboundedSender<SessionNotification>>,
     ) -> AcpServerResult<String> {
         const MAX_TOOL_ITERATIONS: u32 = 10;
         let mut iteration = 0;
@@ -676,8 +947,47 @@ impl AcpServer {
 
             let response = {
                 let mut provider = state.provider.lock().await;
-                provider.generate_text_with_tools(messages, Some(tool_list)).await?
+                match &stream_sink {
+                    Some(sink) => {
+                        provider
+                            .generate_text_with_tools_streaming(
+                                messages,
+                                Some(tool_list),
+                                sink.clone(),
+                            )
+                            .await?
+                    }
+                    None => provider.generate_text_with_tools(messages, Some(tool_list)).await?,
+                }
             };
+
+            // Accumulate per-turn token usage into the session and emit a
+            // UsageUpdate notification. No-op when usage is absent.
+            if let Some(usage) = &response.usage {
+                state
+                    .session_manager
+                    .add_token_usage(
+                        session_id,
+                        usage.input_tokens,
+                        usage.output_tokens,
+                        usage.cache_read_tokens,
+                        usage.cache_creation_tokens,
+                    )
+                    .await;
+
+                let turn_total = usage.total();
+                tracing::info!(
+                    target: "drift::usage",
+                    input = usage.input_tokens,
+                    output = usage.output_tokens,
+                    cache_read = usage.cache_read_tokens,
+                    cache_new = usage.cache_creation_tokens,
+                    turn_total,
+                    "per-turn token usage"
+                );
+
+                Self::send_usage_update(&state, session_id, usage, &usage_sink).await;
+            }
 
             if response.tool_calls.is_empty() {
                 state
@@ -728,10 +1038,19 @@ impl AcpServer {
                         e
                     );
                 }
+
+                // Announce the tool invocation to the client so it can render
+                // in-progress tool activity.
+                send_tool_call_started(session_id, tc, &usage_sink);
             }
 
-            let tool_results =
-                Self::execute_tool_calls(&state.tool_registry, &response.tool_calls).await;
+            // Streaming pre-executes tools inline (aisdk). Reuse those results;
+            // otherwise execute the calls ourselves (non-streaming path).
+            let tool_results = if !response.tool_results.is_empty() {
+                response.tool_results.clone()
+            } else {
+                Self::execute_tool_calls(&state.tool_registry, &response.tool_calls).await
+            };
 
             // Record tool result events
             for result in &tool_results {
@@ -755,6 +1074,9 @@ impl AcpServer {
                         e
                     );
                 }
+
+                // Report the tool outcome (completed/failed) to the client.
+                send_tool_call_completed(session_id, result, &usage_sink);
             }
 
             for msg in
@@ -908,6 +1230,46 @@ impl AcpServer {
             tool_info.output(result.content.clone());
         }
         Message::Tool(tool_info)
+    }
+
+    /// Builds and sends a per-turn `SessionUpdate::UsageUpdate` notification.
+    ///
+    /// Reads the post-accumulation session totals and emits a `UsageUpdate`
+    /// with a `_meta` breakdown (turn-level and session-level counters).
+    /// Best-effort: any channel error is silently discarded.
+    async fn send_usage_update(
+        state: &ServerState,
+        session_id: &DriftSessionId,
+        usage: &drift_provider::TokenUsage,
+        sink: &Option<tokio::sync::mpsc::UnboundedSender<SessionNotification>>,
+    ) {
+        let sink = match sink {
+            Some(s) => s,
+            None => return,
+        };
+
+        let totals = match state.session_manager.get_session(session_id).await {
+            Ok(s) => s.token_usage,
+            Err(_) => return,
+        };
+
+        let mut meta = serde_json::Map::new();
+        meta.insert("input".into(), usage.input_tokens.into());
+        meta.insert("output".into(), usage.output_tokens.into());
+        meta.insert("cacheRead".into(), usage.cache_read_tokens.into());
+        meta.insert("cacheNew".into(), usage.cache_creation_tokens.into());
+        meta.insert("turnTotal".into(), usage.total().into());
+        meta.insert("sessionCacheHitTokens".into(), totals.cache_hit_tokens.into());
+        meta.insert("sessionTotalTokens".into(), totals.total_tokens.into());
+
+        let update = SessionUpdate::UsageUpdate(
+            UsageUpdate::new(usage.total(), 0).meta(meta),
+        );
+        let notification = SessionNotification::new(
+            SessionId::new(session_id.0.clone()),
+            update,
+        );
+        let _ = sink.send(notification);
     }
 
     /// Gets the current state of the server.
@@ -1636,7 +1998,7 @@ mod tests {
         let mcp_manager = McpClientManager::new();
         let session_manager = make_session_manager();
 
-        let server = AcpServer::new(config, registry, mcp_manager, session_manager, None, None).unwrap();
+        let server = AcpServer::new(config, registry, mcp_manager, session_manager, None, None, false).unwrap();
         assert!(server.list_tools().is_empty());
     }
 
@@ -1648,7 +2010,7 @@ mod tests {
         let mcp_manager = McpClientManager::new();
         let session_manager = make_session_manager();
 
-        let server = AcpServer::new(config, registry, mcp_manager, session_manager, None, None).unwrap();
+        let server = AcpServer::new(config, registry, mcp_manager, session_manager, None, None, false).unwrap();
         let tools = server.list_tools();
         assert_eq!(tools.len(), 1);
         assert!(tools.contains(&"mock_tool".to_string()));
@@ -1661,7 +2023,7 @@ mod tests {
         let mcp_manager = McpClientManager::new();
         let session_manager = make_session_manager();
 
-        let server = AcpServer::new(config, registry, mcp_manager, session_manager, None, None).unwrap();
+        let server = AcpServer::new(config, registry, mcp_manager, session_manager, None, None, false).unwrap();
         let state = server.state();
         assert!(state.tool_registry.list().is_empty());
     }
@@ -2321,6 +2683,8 @@ mod tests {
             acp_binding: make_acp_binding(),
             workflow_definition: None,
             preload_session_id: None,
+            stream: false,
+            cancellations: Default::default(),
         };
 
         let session_id = DriftSessionId("eval-test-session".to_string());
@@ -2367,6 +2731,8 @@ mod tests {
             acp_binding: make_acp_binding(),
             workflow_definition: None,
             preload_session_id: None,
+            stream: false,
+            cancellations: Default::default(),
         };
 
         let session_id = DriftSessionId("eval-test-not-met".to_string());
@@ -2413,6 +2779,8 @@ mod tests {
             acp_binding: make_acp_binding(),
             workflow_definition: None,
             preload_session_id: None,
+            stream: false,
+            cancellations: Default::default(),
         };
 
         let session_id = DriftSessionId("eval-custom-prompt".to_string());
@@ -2462,6 +2830,8 @@ mod tests {
             acp_binding: make_acp_binding(),
             workflow_definition: None,
             preload_session_id: None,
+            stream: false,
+            cancellations: Default::default(),
         };
 
         let session_id = DriftSessionId("eval-no-tool-calls-true".to_string());
@@ -2510,6 +2880,8 @@ mod tests {
             acp_binding: make_acp_binding(),
             workflow_definition: None,
             preload_session_id: None,
+            stream: false,
+            cancellations: Default::default(),
         };
 
         let session_id = DriftSessionId("eval-no-tool-calls-false".to_string());
@@ -2588,6 +2960,8 @@ mod tests {
             acp_binding: make_acp_binding(),
             workflow_definition: None,
             preload_session_id: None,
+            stream: false,
+            cancellations: Default::default(),
         };
 
         let yaml = r#"
@@ -2698,6 +3072,8 @@ steps:
             acp_binding: AcpBinding::new(make_session_manager()),
             workflow_definition: None,
             preload_session_id: None,
+            stream: false,
+            cancellations: Default::default(),
         };
 
         // Verify the session has the workflow
@@ -2731,6 +3107,8 @@ steps:
             acp_binding: make_acp_binding(),
             workflow_definition: None,
             preload_session_id: None,
+            stream: false,
+            cancellations: Default::default(),
         }
     }
 
@@ -2898,6 +3276,8 @@ steps:
             acp_binding: make_acp_binding(),
             workflow_definition: None,
             preload_session_id: None,
+            stream: false,
+            cancellations: Default::default(),
         };
 
         let yaml = r#"
@@ -2994,6 +3374,8 @@ steps:
             acp_binding: make_acp_binding(),
             workflow_definition: None,
             preload_session_id: None,
+            stream: false,
+            cancellations: Default::default(),
         };
 
         let yaml = r#"
@@ -3098,6 +3480,8 @@ steps:
             acp_binding: make_acp_binding(),
             workflow_definition: None,
             preload_session_id: None,
+            stream: false,
+            cancellations: Default::default(),
         };
 
         let session_id = DriftSessionId("globals-tools-test".to_string());
@@ -3163,6 +3547,8 @@ steps:
             acp_binding: make_acp_binding(),
             workflow_definition: None,
             preload_session_id: None,
+            stream: false,
+            cancellations: Default::default(),
         };
 
         let session_id = DriftSessionId("globals-max-iter-test".to_string());
@@ -3230,6 +3616,8 @@ steps:
             acp_binding: make_acp_binding(),
             workflow_definition: None,
             preload_session_id: None,
+            stream: false,
+            cancellations: Default::default(),
         };
 
         let session_id = DriftSessionId("execute-step-globals-test".to_string());
@@ -3292,6 +3680,8 @@ steps:
             acp_binding: make_acp_binding(),
             workflow_definition: None,
             preload_session_id: None,
+            stream: false,
+            cancellations: Default::default(),
         };
 
         let session_id = DriftSessionId("init-adds-messages".to_string());
@@ -3336,6 +3726,8 @@ steps:
             acp_binding: make_acp_binding(),
             workflow_definition: None,
             preload_session_id: None,
+            stream: false,
+            cancellations: Default::default(),
         };
 
         let session_id = DriftSessionId("init-custom-system-prompt".to_string());
@@ -3972,6 +4364,8 @@ steps:
             acp_binding: make_acp_binding(),
             workflow_definition: None,
             preload_session_id: None,
+            stream: false,
+            cancellations: Default::default(),
         }
     }
 
@@ -4159,6 +4553,8 @@ steps:
             acp_binding: make_acp_binding(),
             workflow_definition: None,
             preload_session_id: None,
+            stream: false,
+            cancellations: Default::default(),
         };
 
         let session_id = DriftSessionId("parent-session".to_string());
@@ -4199,6 +4595,8 @@ steps:
             acp_binding: make_acp_binding(),
             workflow_definition: None,
             preload_session_id: None,
+            stream: false,
+            cancellations: Default::default(),
         };
 
         let session_id = DriftSessionId("parent-cleanup".to_string());
@@ -4231,6 +4629,8 @@ steps:
             acp_binding: make_acp_binding(),
             workflow_definition: None,
             preload_session_id: None,
+            stream: false,
+            cancellations: Default::default(),
         };
 
         let step = drift_core::workflow::Step {
@@ -4262,6 +4662,8 @@ steps:
             acp_binding: make_acp_binding(),
             workflow_definition: None,
             preload_session_id: None,
+            stream: false,
+            cancellations: Default::default(),
         };
 
         let session_id = DriftSessionId("parent-session-error".to_string());
@@ -4296,6 +4698,8 @@ steps:
             acp_binding: make_acp_binding(),
             workflow_definition: None,
             preload_session_id: None,
+            stream: false,
+            cancellations: Default::default(),
         };
 
         let session_id = DriftSessionId("parent-session-timeout".to_string());
@@ -4346,6 +4750,8 @@ steps:
             acp_binding: make_acp_binding(),
             workflow_definition: None,
             preload_session_id: None,
+            stream: false,
+            cancellations: Default::default(),
         };
 
         let session_id = DriftSessionId("parent-session-empty".to_string());
@@ -4385,6 +4791,8 @@ steps:
             acp_binding: make_acp_binding(),
             workflow_definition: None,
             preload_session_id: None,
+            stream: false,
+            cancellations: Default::default(),
         };
 
         let session_id = DriftSessionId("parent-session-sys".to_string());
@@ -4425,6 +4833,8 @@ steps:
             acp_binding: make_acp_binding(),
             workflow_definition: None,
             preload_session_id: None,
+            stream: false,
+            cancellations: Default::default(),
         };
 
         let session_id = DriftSessionId("parent-session-default-timeout".to_string());
@@ -4467,6 +4877,8 @@ steps:
             acp_binding: make_acp_binding(),
             workflow_definition: None,
             preload_session_id: None,
+            stream: false,
+            cancellations: Default::default(),
         };
 
         let session_id = DriftSessionId("parent-session-tools".to_string());
@@ -4506,6 +4918,8 @@ steps:
             acp_binding: make_acp_binding(),
             workflow_definition: None,
             preload_session_id: None,
+            stream: false,
+            cancellations: Default::default(),
         };
 
         let session_id = DriftSessionId("parent-session-whitespace".to_string());
@@ -4540,6 +4954,8 @@ steps:
             acp_binding: make_acp_binding(),
             workflow_definition: None,
             preload_session_id: Some("preload-test-session".to_string()),
+            stream: false,
+            cancellations: Default::default(),
         };
 
         // Verify session does NOT exist before pre-restore
@@ -4570,6 +4986,8 @@ steps:
             acp_binding: make_acp_binding(),
             workflow_definition: None,
             preload_session_id: None,
+            stream: false,
+            cancellations: Default::default(),
         };
 
         // Should not panic or create any sessions
@@ -4586,6 +5004,8 @@ steps:
             acp_binding: make_acp_binding(),
             workflow_definition: None,
             preload_session_id: Some("already-loaded".to_string()),
+            stream: false,
+            cancellations: Default::default(),
         };
 
         // Create session in memory first
@@ -4617,6 +5037,8 @@ steps:
             acp_binding: make_acp_binding(),
             workflow_definition: None,
             preload_session_id: None,
+            stream: false,
+            cancellations: Default::default(),
         };
 
         let sid = DriftSessionId("never-created".to_string());
@@ -4639,6 +5061,8 @@ steps:
             acp_binding: make_acp_binding(),
             workflow_definition: None,
             preload_session_id: None,
+            stream: false,
+            cancellations: Default::default(),
         };
 
         state
@@ -4657,7 +5081,7 @@ steps:
         let session_manager = make_session_manager();
 
         let server =
-            AcpServer::new(config, registry, mcp_manager, session_manager, None, Some("my-session".to_string()))
+            AcpServer::new(config, registry, mcp_manager, session_manager, None, Some("my-session".to_string()), false)
                 .unwrap();
         assert_eq!(server.state().preload_session_id, Some("my-session".to_string()));
     }
@@ -4669,7 +5093,293 @@ steps:
         let mcp_manager = McpClientManager::new();
         let session_manager = make_session_manager();
 
-        let server = AcpServer::new(config, registry, mcp_manager, session_manager, None, None).unwrap();
+        let server = AcpServer::new(config, registry, mcp_manager, session_manager, None, None, false).unwrap();
         assert_eq!(server.state().preload_session_id, None);
+    }
+
+    #[tokio::test]
+    async fn loop_uses_captured_tool_results_without_reexecuting() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use drift_provider::{GenerateResponse, ToolCall, ToolResult};
+
+        // A counter tool — proves the loop must NOT re-execute when
+        // results are already present in response.tool_results.
+        struct CounterTool {
+            counter: Arc<AtomicUsize>,
+        }
+
+        impl DriftTool for CounterTool {
+            fn name(&self) -> &str {
+                "noop"
+            }
+
+            fn description(&self) -> &str {
+                "Counts executions"
+            }
+
+            fn execute(
+                &self,
+                _input: &Value,
+            ) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
+                self.counter.fetch_add(1, Ordering::SeqCst);
+                Ok(serde_json::json!({ "ok": true }))
+            }
+        }
+
+        let counter = Arc::new(AtomicUsize::new(0));
+        let mut registry = ToolRegistry::new();
+        registry.register("noop", CounterTool { counter: counter.clone() });
+
+        let first = GenerateResponse {
+            text: String::new(),
+            tool_calls: vec![ToolCall {
+                name: "noop".into(),
+                arguments: serde_json::json!({}),
+                id: Some("c1".into()),
+            }],
+            tool_results: vec![ToolResult {
+                name: "noop".into(),
+                content: serde_json::json!({ "ok": true }),
+                is_error: false,
+                id: Some("c1".into()),
+            }],
+            is_finished: false,
+            reasoning_content: None,
+            usage: None,
+        };
+        let final_resp = GenerateResponse { text: "done".into(), ..Default::default() };
+
+        let mock = MockProvider::new(vec![first, final_resp]);
+        let provider: Arc<tokio::sync::Mutex<dyn TextGenerator>> =
+            Arc::new(tokio::sync::Mutex::new(mock));
+
+        let state = ServerState {
+            provider,
+            tool_registry: Arc::new(registry),
+            mcp_client_manager: Arc::new(McpClientManager::new()),
+            session_manager: make_session_manager(),
+            acp_binding: make_acp_binding(),
+            workflow_definition: None,
+            preload_session_id: None,
+            stream: false,
+            cancellations: Default::default(),
+        };
+
+        let session_id = DriftSessionId("capture-test".to_string());
+        state.session_manager.create_session_with_id(&session_id.0, "test".to_string()).await;
+        state
+            .session_manager
+            .add_message(&session_id, Message::User("run noop".into()))
+            .await
+            .unwrap();
+
+        let out = AcpServer::run_tool_calling_loop(state, &session_id, None, None)
+            .await
+            .expect("loop ok");
+
+        assert_eq!(out, "done");
+        assert_eq!(
+            counter.load(Ordering::SeqCst),
+            0,
+            "tool registry must not be invoked when results are pre-captured"
+        );
+    }
+
+    #[tokio::test]
+    async fn loop_accumulates_token_usage_into_session() {
+        use drift_provider::{GenerateResponse, ToolCall, ToolResult, TokenUsage};
+
+        // `first` carries usage and a pre-captured tool result — the loop
+        // forwards the tool result without re-executing, then calls the
+        // provider a second time to get `final_resp`.
+        let first = GenerateResponse {
+            text: String::new(),
+            tool_calls: vec![ToolCall {
+                name: "noop".into(),
+                arguments: serde_json::json!({}),
+                id: Some("u1".into()),
+            }],
+            tool_results: vec![ToolResult {
+                name: "noop".into(),
+                content: serde_json::json!({ "ok": true }),
+                is_error: false,
+                id: Some("u1".into()),
+            }],
+            is_finished: false,
+            usage: Some(TokenUsage {
+                input_tokens: 100,
+                output_tokens: 20,
+                cache_read_tokens: 5,
+                cache_creation_tokens: 3,
+            }),
+            reasoning_content: None,
+        };
+        let final_resp = GenerateResponse { text: "done".into(), ..Default::default() };
+
+        let mock = MockProvider::new(vec![first, final_resp]);
+        let provider: Arc<tokio::sync::Mutex<dyn TextGenerator>> =
+            Arc::new(tokio::sync::Mutex::new(mock));
+        let state = ServerState {
+            provider,
+            tool_registry: Arc::new(ToolRegistry::new()),
+            mcp_client_manager: Arc::new(McpClientManager::new()),
+            session_manager: make_session_manager(),
+            acp_binding: make_acp_binding(),
+            workflow_definition: None,
+            preload_session_id: None,
+            stream: false,
+            cancellations: Default::default(),
+        };
+        let session_id = DriftSessionId("usage-test".to_string());
+        state.session_manager.create_session_with_id(&session_id.0, "t".to_string()).await;
+        state.session_manager.add_message(&session_id, Message::User("hi".into())).await.unwrap();
+
+        let out = AcpServer::run_tool_calling_loop(state.clone(), &session_id, None, None)
+            .await
+            .unwrap();
+        assert_eq!(out, "done");
+
+        // Only `first` had usage — `final_resp` had none — so totals come
+        // solely from `first`: total = cache_read(5) + cache_creation(3) + output(20) = 28.
+        let s = state.session_manager.get_session(&session_id).await.unwrap();
+        assert_eq!(s.token_usage.total_tokens, 28);
+        assert_eq!(s.token_usage.cache_hit_tokens, 5);
+    }
+
+    #[tokio::test]
+    async fn cancel_token_signals_pending_waiter() {
+        let token = CancelToken::default();
+        assert!(!token.is_cancelled());
+
+        let waiter = {
+            let token = token.clone();
+            tokio::spawn(async move {
+                token.cancelled().await;
+            })
+        };
+
+        // Give the waiter a chance to register, then cancel.
+        tokio::task::yield_now().await;
+        token.cancel();
+
+        tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("cancelled() must resolve after cancel()")
+            .expect("waiter task joins cleanly");
+        assert!(token.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn cancel_token_resolves_when_already_cancelled() {
+        let token = CancelToken::default();
+        token.cancel();
+        // Must return immediately even though cancel happened before the await.
+        tokio::time::timeout(Duration::from_millis(200), token.cancelled())
+            .await
+            .expect("cancelled() resolves when flag already set");
+    }
+
+    #[tokio::test]
+    async fn handle_cancel_cancels_registered_token() {
+        let mock = MockProvider::new(vec![]);
+        let provider: Arc<tokio::sync::Mutex<dyn TextGenerator>> =
+            Arc::new(tokio::sync::Mutex::new(mock));
+        let state = ServerState {
+            provider,
+            tool_registry: Arc::new(ToolRegistry::new()),
+            mcp_client_manager: Arc::new(McpClientManager::new()),
+            session_manager: make_session_manager(),
+            acp_binding: make_acp_binding(),
+            workflow_definition: None,
+            preload_session_id: None,
+            stream: false,
+            cancellations: Default::default(),
+        };
+
+        let token = CancelToken::default();
+        state
+            .cancellations
+            .lock()
+            .await
+            .insert("sess-cancel".to_string(), token.clone());
+
+        AcpServer::handle_cancel(state.clone(), CancelNotification::new(SessionId::new("sess-cancel")))
+            .await;
+        assert!(token.is_cancelled(), "registered token must be cancelled");
+
+        // Cancelling an unknown session is a harmless no-op.
+        AcpServer::handle_cancel(state, CancelNotification::new(SessionId::new("missing"))).await;
+    }
+
+    #[tokio::test]
+    async fn loop_emits_tool_call_and_update_notifications() {
+        use drift_provider::{GenerateResponse, ToolCall, ToolResult};
+
+        // `first` carries a pre-captured tool result so the loop forwards it
+        // without touching the registry, then calls the provider again to get
+        // `final_resp`.
+        let first = GenerateResponse {
+            text: String::new(),
+            tool_calls: vec![ToolCall {
+                name: "file_read".into(),
+                arguments: json!({ "path": "/tmp/x" }),
+                id: Some("call-1".into()),
+            }],
+            tool_results: vec![ToolResult {
+                name: "file_read".into(),
+                content: json!("file contents"),
+                is_error: false,
+                id: Some("call-1".into()),
+            }],
+            is_finished: false,
+            usage: None,
+            reasoning_content: None,
+        };
+        let final_resp = GenerateResponse { text: "done".into(), ..Default::default() };
+
+        let mock = MockProvider::new(vec![first, final_resp]);
+        let provider: Arc<tokio::sync::Mutex<dyn TextGenerator>> =
+            Arc::new(tokio::sync::Mutex::new(mock));
+        let state = ServerState {
+            provider,
+            tool_registry: Arc::new(ToolRegistry::new()),
+            mcp_client_manager: Arc::new(McpClientManager::new()),
+            session_manager: make_session_manager(),
+            acp_binding: make_acp_binding(),
+            workflow_definition: None,
+            preload_session_id: None,
+            stream: false,
+            cancellations: Default::default(),
+        };
+        let session_id = DriftSessionId("toolcall-notif-test".to_string());
+        state.session_manager.create_session_with_id(&session_id.0, "t".to_string()).await;
+        state.session_manager.add_message(&session_id, Message::User("read it".into())).await.unwrap();
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<SessionNotification>();
+        let out = AcpServer::run_tool_calling_loop(state.clone(), &session_id, None, Some(tx))
+            .await
+            .unwrap();
+        assert_eq!(out, "done");
+
+        let mut started: Option<AcpToolCall> = None;
+        let mut completed: Option<ToolCallUpdate> = None;
+        while let Ok(n) = rx.try_recv() {
+            match n.update {
+                SessionUpdate::ToolCall(tc) => started = Some(tc),
+                SessionUpdate::ToolCallUpdate(u) => completed = Some(u),
+                _ => {}
+            }
+        }
+
+        let started = started.expect("a tool_call notification must be emitted");
+        assert_eq!(started.tool_call_id.0.as_ref(), "call-1");
+        assert_eq!(started.status, ToolCallStatus::InProgress);
+        assert_eq!(started.kind, AcpToolKind::Read);
+        assert_eq!(started.raw_input, Some(json!({ "path": "/tmp/x" })));
+
+        let completed = completed.expect("a tool_call_update notification must be emitted");
+        assert_eq!(completed.tool_call_id.0.as_ref(), "call-1");
+        assert_eq!(completed.fields.status, Some(ToolCallStatus::Completed));
+        assert_eq!(completed.fields.raw_output, Some(json!("file contents")));
     }
 }

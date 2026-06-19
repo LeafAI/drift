@@ -489,6 +489,63 @@ Sequential. Only worth doing once Drift Script sees real compute-bound workloads
 
 ---
 
+## Phase 6 — ACP Streaming & Reasoning Reporting
+
+**Status:** IN PROGRESS (started 2026-06-18). Opt-in `--stream` flag, default OFF.
+
+**Why:** The ACP prompt path is non-streaming today — it buffers the whole LLM
+reply and sends a single `AgentMessageChunk` at end of turn (`acp_server.rs:640`),
+and `reasoning_content` is only recorded into the trajectory, never sent over ACP.
+Clients get no incremental tokens and no visible thinking. This phase streams text
+as it arrives and reports model reasoning via ACP `AgentThoughtChunk`.
+
+### Confirmed design decision (user-approved 2026-06-18)
+
+**Tool execution in streaming mode = "Capture aisdk results" (Option 1).**
+
+Root cause that forced the decision: aisdk's `stream_text`
+(`~/.cargo/git/.../stream_text.rs:175`) **auto-executes tool calls inline**
+(`options.handle_tool_call(...)`) *before* `stop_when` can halt the step. The
+non-streaming path relies on `stop_when(|_| true)` to return tool calls *without*
+executing them, so drift's `run_tool_calling_loop` owns execution. Naively adding
+tools to a streaming request would therefore double-execute.
+
+Resolution: in streaming mode let aisdk execute tools inline, **capture** the
+results from the stream (`ToolCallAvailable` → `tool_calls`, `ToolCallEnd` →
+`tool_results`), return them in `GenerateResponse`, and have the loop **use the
+captured results instead of re-executing** when `tool_results` is non-empty.
+
+- Single execution; permissions still enforced (same registry-backed tools via
+  `build_tool_list`).
+- Accepted tradeoff: streaming-mode tools run sequentially/inline via aisdk,
+  losing drift's parallel exec + 30s timeout wrapper (`execute_tool_calls`). The
+  non-streaming default path is unchanged and keeps parallel+timeout semantics.
+
+### Other approved decisions
+- `--stream` default **OFF** (opt-in). MockProvider/tests keep working via a
+  default trait impl that falls back to non-streaming (emits one `Text` delta).
+- Wire **AnthropicCompatible** streaming too (not a fallback) — extend the
+  relaxed SSE parser to emit text + `thinking` reasoning (and tool_use capture).
+- E2E tests included but **done last** (wiremock SSE + agnes `--stream` assertions).
+
+### Tasks (Task 64 — ACP streaming)
+
+- [ ] **64.1** `drift-provider/src/lib.rs`: add `pub enum StreamDelta { Text(String), Reasoning(String) }`.
+- [ ] **64.2** `TextGenerator` trait: add `generate_text_with_tools_streaming(&mut self, messages, tools, sink: UnboundedSender<StreamDelta>) -> DriftProviderResult<GenerateResponse>` with a **default impl** that calls `generate_text_with_tools` and emits the whole text as one `Text` delta (keeps MockProvider + `Arc<Mutex<MockProvider>>` working unchanged).
+- [ ] **64.3** `DriftProvider` real impl: per-`ProviderEnum` build the request builder WITH tools + `stop_when(|_| true)`, call `stream_text()`, then a shared `drain_stream(stream, &sink)` helper: `TextDelta`→sink Text + accumulate, `ReasoningDelta`→sink Reasoning + accumulate, `ToolCallAvailable`→push `tool_calls`, `ToolCallEnd`→push `tool_results`, `Failed`→error. Assemble `GenerateResponse` (mirror `extract_tool_calls_from_response` field shapes: `info.tool.name`, `info.input`, `info.tool.id`, `info.output`).
+- [ ] **64.4** `AnthropicCompatible` branch: add `AnthropicCompatClient::generate_text_with_tools_streaming` — extend SSE handling (`handle_sse_event`) to forward `text_delta`→Text and `thinking_delta`→Reasoning, accumulate full text+reasoning, capture `tool_use` (`content_block_start` + `input_json_delta` + `content_block_stop`).
+- [ ] **64.5** `acp_server.rs`: in `run_tool_calling_loop`, when `state.stream` is on, call the streaming method threading an `mpsc::UnboundedSender<StreamDelta>`; **branch the loop** to use `response.tool_results` directly when non-empty (skip `execute_tool_calls`). In `handle_prompt_request` spawn a forwarder task mapping `StreamDelta::Text`→`SessionUpdate::AgentMessageChunk`, `StreamDelta::Reasoning`→`SessionUpdate::AgentThoughtChunk`. **Guard the final whole-text `AgentMessageChunk` (line 640) when streaming** so text isn't duplicated.
+- [ ] **64.6** `main.rs`/`config.rs`: add `--stream` flag (default false) + optional `stream` config bool; thread to `ServerState` (add `stream: bool` field).
+- [ ] **64.7** Unit tests: provider typed-chunk aggregation (text/reasoning/tool capture); acp_server `StreamDelta`→`SessionUpdate` mapping; non-stream default path unchanged.
+- [ ] **64.8** E2E (LAST): wiremock SSE provider asserting multiple `AgentMessageChunk` + an `AgentThoughtChunk`; extend `acp_e2e_agnes.rs` with a `--stream` variant asserting >1 streamed chunk.
+- [ ] **64.9** `cargo build` + `cargo test --workspace` green (via `rtk proxy cargo`), 0 clippy.
+
+**Key files:** `crates/drift-provider/src/lib.rs`, `crates/drift-provider/src/anthropic_compat.rs`, `crates/drift/src/acp_server.rs`, `crates/drift/src/main.rs`, `crates/drift/src/config.rs`, `crates/drift/tests/acp_e2e.rs`, `crates/drift/tests/acp_e2e_agnes.rs`.
+
+**ACP schema note:** `SessionUpdate` has both `AgentMessageChunk(ContentChunk)` and `AgentThoughtChunk(ContentChunk)` (same shape) — thought reporting is `SessionUpdate::AgentThoughtChunk(ContentChunk::new(create_text_content_block(reasoning)))`.
+
+---
+
 ## Execution Order
 
 ```dot
@@ -774,3 +831,24 @@ digraph execution_order {
 
 **Next:**
 - Engine improvements surfaced by these tests are now in place
+
+### 2026-06-18 — Task 64: ACP Streaming & Reasoning Reporting (IN PROGRESS)
+
+**Goal:** opt-in `--stream` (default OFF) that streams LLM text incrementally and
+reports model reasoning via ACP `AgentThoughtChunk`. Full design + task checklist
+in **Phase 6** above.
+
+**Key discovery (drove the design):** aisdk `stream_text` auto-executes tool calls
+inline *before* `stop_when` halts the step (`stream_text.rs:175`), unlike the
+non-streaming path that returns tool calls without executing. **User-approved
+resolution:** capture aisdk's inline-executed results from the stream and feed them
+into `run_tool_calling_loop` (single execution; loop uses `response.tool_results`
+when non-empty). Accepted tradeoff: streaming-mode tools run sequential/inline,
+losing drift's parallel + 30s-timeout wrapper. Non-streaming default unchanged.
+
+**Decisions:** (1) `--stream` default OFF; (2) wire AnthropicCompatible streaming
+(not fallback); (3) e2e tests last.
+
+**Status:** design locked, implementation not yet started. Resume at Task 64.1.
+
+**Next:** implement 64.1 → 64.9 in order (see Phase 6 checklist).

@@ -20,7 +20,7 @@ use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::time::timeout;
-use wiremock::matchers::{method, path};
+use wiremock::matchers::{body_string_contains, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 /// Marker text the mock LLM returns; assertions look for it in the stream.
@@ -46,6 +46,35 @@ fn chat_completion_body(content: &str) -> Value {
                 "tool_call_id": null
             },
             "finish_reason": "stop"
+        }],
+        "usage": { "prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2 }
+    })
+}
+
+/// Builds an OpenAI chat-completions body whose assistant message carries a
+/// single `tool_calls` entry (and `finish_reason: "tool_calls"`). aisdk parses
+/// this, executes the named tool inline, then halts on `stop_when`, so the
+/// drift loop sees a populated `tool_results` and must run a *second* cycle to
+/// obtain the final text. `arguments` is a JSON-encoded string per the OpenAI
+/// schema (`function.arguments`).
+fn tool_call_completion_body(call_id: &str, tool_name: &str, arguments: &str) -> Value {
+    json!({
+        "id": "chatcmpl-e2e-toolcall",
+        "object": "chat.completion",
+        "created": 0,
+        "model": "gpt-4o-mini",
+        "choices": [{
+            "index": 0,
+            "message": {
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{
+                    "id": call_id,
+                    "type": "function",
+                    "function": { "name": tool_name, "arguments": arguments }
+                }]
+            },
+            "finish_reason": "tool_calls"
         }],
         "usage": { "prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2 }
     })
@@ -115,6 +144,65 @@ fn write_config(home: &std::path::Path, base_url: &str) {
         \x20   base_url: {base_url}\n"
     );
     std::fs::write(dir.join("config.yaml"), yaml).unwrap();
+}
+
+/// Writes a config file declaring an `anthropic-compatible` provider.
+/// The AnthropicCompatible client POSTs to `{base_url}/messages` and streams
+/// SSE, so the mock must return an SSE body on that path.
+fn write_anthropic_compat_config(home: &std::path::Path, base_url: &str) {
+    let dir = home.join(".drift");
+    std::fs::create_dir_all(&dir).unwrap();
+    let yaml = format!(
+        "default_provider: mock\n\
+         providers:\n\
+        \x20 mock:\n\
+        \x20   type: anthropic-compatible\n\
+        \x20   model: claude-3-5-sonnet\n\
+        \x20   api_key: test-key\n\
+        \x20   base_url: {base_url}\n"
+    );
+    std::fs::write(dir.join("config.yaml"), yaml).unwrap();
+}
+
+/// Spawns `drift acp --stream` with `$HOME` isolated to `home`.
+fn spawn_drift_streaming(home: &std::path::Path) -> Child {
+    Command::new(env!("CARGO_BIN_EXE_drift"))
+        .args([
+            "--log-level",
+            "error",
+            "acp",
+            "--no-session-persistence",
+            "--loop",
+            "__e2e_none__",
+            "--stream",
+        ])
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn drift binary with --stream")
+}
+
+/// Extracts assistant text from a `session/update` notification.
+/// Checks `params.update.content.text`, `params.update.text`, and
+/// `params.update.content` (bare string) — mirrors the shape used in
+/// the agnes file's `extract_update_text`.
+fn extract_chunk_text(v: &Value) -> Option<String> {
+    let params = v.get("params")?;
+    let update = params.get("update").unwrap_or(params);
+    if let Some(t) = update.get("content").and_then(|c| c.get("text")).and_then(|t| t.as_str()) {
+        return Some(t.to_string());
+    }
+    if let Some(t) = update.get("text").and_then(|t| t.as_str()) {
+        return Some(t.to_string());
+    }
+    if let Some(t) = update.get("content").and_then(|t| t.as_str()) {
+        return Some(t.to_string());
+    }
+    None
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -203,6 +291,515 @@ async fn acp_binary_initialize_new_session_and_prompt() {
     assert!(
         !mock.received_requests().await.unwrap().is_empty(),
         "the spawned binary must have called the mock LLM endpoint"
+    );
+
+    drop(stdin);
+    let _ = child.kill().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_binary_drives_multi_cycle_tool_calling_loop() {
+    // 1. Deterministic mock LLM that answers the SAME endpoint differently
+    //    across two calls, driving two cycles of the tool-calling loop:
+    //      - Cycle 1: a tool_call (file_exists) -> aisdk executes it inline,
+    //                 drift feeds the result back into the conversation.
+    //      - Cycle 2: a plain text reply -> loop terminates.
+    //    The two cycles are distinguished by request *content*, not call order:
+    //    cycle 1's request carries only the user prompt, while cycle 2's request
+    //    carries the fed-back tool call (id `call_e2e_1`). The final-text mock is
+    //    given higher priority (lower number) and only matches once the body
+    //    contains that id, so it answers cycle 2+; the tool-call mock is the
+    //    fallback that answers cycle 1. This is robust regardless of wiremock's
+    //    per-mock match-count bookkeeping across separate connections.
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .and(body_string_contains("call_e2e_1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(chat_completion_body(MOCK_REPLY)))
+        .with_priority(1)
+        .mount(&mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(tool_call_completion_body(
+            "call_e2e_1",
+            "file_exists",
+            "{\"path\":\".\"}",
+        )))
+        .mount(&mock)
+        .await;
+
+    // 2. Isolated config pointing the binary at the mock (openai-compatible,
+    //    non-streaming path — exercises generate_text's inline tool execution).
+    let home = TempDir::new().unwrap();
+    write_config(home.path(), &mock.uri());
+
+    // 3. Spawn the real binary and grab its stdio.
+    let mut child = spawn_drift(home.path());
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+
+    // 4. initialize
+    send(&mut stdin, 1, "initialize", json!({ "protocolVersion": 1, "clientCapabilities": {} }))
+        .await;
+    let init_result: Value = read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(1))).then(|| v.get("result").cloned())?
+    })
+    .await;
+    assert_eq!(init_result["protocolVersion"], json!(1), "initialize must echo protocolVersion=1");
+
+    // 5. session/new
+    let cwd = home.path().to_str().expect("temp path is utf-8");
+    send(&mut stdin, 2, "session/new", json!({ "cwd": cwd, "mcpServers": [] })).await;
+    let session_result: Value = read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(2))).then(|| v.get("result").cloned())?
+    })
+    .await;
+    let session_id = session_result["sessionId"]
+        .as_str()
+        .expect("session/new must return a string sessionId")
+        .to_string();
+    assert!(!session_id.is_empty(), "sessionId must be non-empty");
+
+    // 6. session/prompt — drives the multi-cycle tool-calling loop.
+    send(
+        &mut stdin,
+        3,
+        "session/prompt",
+        json!({ "sessionId": session_id, "prompt": [{ "type": "text", "text": "Hello" }] }),
+    )
+    .await;
+
+    // The final assistant text (from cycle 2) is streamed, then a PromptResponse
+    // ends the turn. Accept either order.
+    let mut saw_reply = false;
+    let mut saw_stop = false;
+    while !(saw_reply && saw_stop) {
+        let (reply, stop): (bool, bool) = read_until(&mut reader, |v, raw| {
+            let reply = raw.contains(MOCK_REPLY);
+            let stop = v.get("id") == Some(&json!(3)) && v.get("result").is_some();
+            if v.get("id") == Some(&json!(3)) {
+                assert!(
+                    v.get("error").is_none(),
+                    "session/prompt failed: {}",
+                    v.get("error").map(|e| e.to_string()).unwrap_or_default()
+                );
+            }
+            (reply || stop).then_some((reply, stop))
+        })
+        .await;
+        saw_reply |= reply;
+        saw_stop |= stop;
+    }
+
+    assert!(saw_reply, "the cycle-2 LLM reply should be streamed back to the client");
+    assert!(saw_stop, "session/prompt should return a PromptResponse");
+
+    // 7. The decisive multi-cycle assertion: the loop must have called the LLM
+    //    TWICE — once to get the tool call, once to get the final reply. A
+    //    single-cycle (no tool call) turn would produce exactly one request.
+    let requests = mock.received_requests().await.unwrap();
+    assert_eq!(
+        requests.len(),
+        2,
+        "multi-cycle loop must call the LLM twice (tool call -> result -> final), got {}",
+        requests.len()
+    );
+
+    // 8. The second request must carry the tool result fed back from cycle 1:
+    //    the assistant tool-call message + the tool-role result both reference
+    //    `file_exists`, proving the loop re-prompted with the executed result
+    //    rather than re-issuing the call.
+    let second_body = String::from_utf8_lossy(&requests[1].body);
+    assert!(
+        second_body.contains("file_exists"),
+        "second LLM request must include the fed-back tool result for file_exists; body: {second_body}"
+    );
+
+    drop(stdin);
+    let _ = child.kill().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_binary_emits_tool_call_notifications() {
+    // Same two-cycle setup as the multi-cycle loop test: cycle 1 returns a
+    // `file_exists` tool call (executed inline by aisdk, fed back into the loop),
+    // cycle 2 returns the final text. The drift loop emits a `tool_call`
+    // (in_progress) notification before execution and a `tool_call_update`
+    // (completed) notification after — this test asserts both are sent.
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .and(body_string_contains("call_e2e_1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(chat_completion_body(MOCK_REPLY)))
+        .with_priority(1)
+        .mount(&mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(tool_call_completion_body(
+            "call_e2e_1",
+            "file_exists",
+            "{\"path\":\".\"}",
+        )))
+        .mount(&mock)
+        .await;
+
+    let home = TempDir::new().unwrap();
+    write_config(home.path(), &mock.uri());
+
+    let mut child = spawn_drift(home.path());
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+
+    send(&mut stdin, 1, "initialize", json!({ "protocolVersion": 1, "clientCapabilities": {} }))
+        .await;
+    read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(1))).then(|| v.get("result").cloned())?
+    })
+    .await;
+
+    let cwd = home.path().to_str().expect("temp path is utf-8");
+    send(&mut stdin, 2, "session/new", json!({ "cwd": cwd, "mcpServers": [] })).await;
+    let session_result: Value = read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(2))).then(|| v.get("result").cloned())?
+    })
+    .await;
+    let session_id = session_result["sessionId"].as_str().expect("sessionId").to_string();
+
+    send(
+        &mut stdin,
+        3,
+        "session/prompt",
+        json!({ "sessionId": session_id, "prompt": [{ "type": "text", "text": "Hello" }] }),
+    )
+    .await;
+
+    // Collect tool_call / tool_call_update notifications until the turn ends.
+    let mut started: Option<Value> = None;
+    let mut completed: Option<Value> = None;
+    let mut saw_stop = false;
+    while !saw_stop {
+        let (start, complete, stop): (Option<Value>, Option<Value>, bool) =
+            read_until(&mut reader, |v, _| {
+                if v.get("id") == Some(&json!(3)) {
+                    assert!(
+                        v.get("error").is_none(),
+                        "session/prompt failed: {}",
+                        v.get("error").map(|e| e.to_string()).unwrap_or_default()
+                    );
+                    if v.get("result").is_some() {
+                        return Some((None, None, true));
+                    }
+                }
+                if let Some(tc) = extract_tool_call(v, "tool_call") {
+                    return Some((Some(tc), None, false));
+                }
+                if let Some(tcu) = extract_tool_call(v, "tool_call_update") {
+                    return Some((None, Some(tcu), false));
+                }
+                None
+            })
+            .await;
+        if started.is_none() {
+            started = start;
+        }
+        if completed.is_none() {
+            completed = complete;
+        }
+        saw_stop |= stop;
+    }
+
+    let started = started.expect("a tool_call (in_progress) notification must be emitted");
+    assert_eq!(
+        started["status"],
+        json!("in_progress"),
+        "the tool_call notification must report in_progress status"
+    );
+    assert_eq!(
+        started["toolCallId"],
+        json!("call_e2e_1"),
+        "the tool_call notification must carry the LLM-provided call id"
+    );
+
+    let completed = completed.expect("a tool_call_update (completed) notification must be emitted");
+    assert_eq!(
+        completed["status"],
+        json!("completed"),
+        "the tool_call_update notification must report completed status"
+    );
+    assert_eq!(
+        completed["toolCallId"],
+        json!("call_e2e_1"),
+        "the tool_call_update must reference the same call id"
+    );
+
+    drop(stdin);
+    let _ = child.kill().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_binary_honors_session_cancel() {
+    // The mock LLM delays its response long enough for an in-flight turn to be
+    // cancelled mid-flight. After session/prompt is dispatched (and the cancel
+    // token registered), the client sends a `session/cancel` notification; the
+    // server must abort the turn and return stopReason "cancelled".
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(chat_completion_body(MOCK_REPLY))
+                .set_delay(Duration::from_secs(10)),
+        )
+        .mount(&mock)
+        .await;
+
+    let home = TempDir::new().unwrap();
+    write_config(home.path(), &mock.uri());
+
+    let mut child = spawn_drift(home.path());
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+
+    send(&mut stdin, 1, "initialize", json!({ "protocolVersion": 1, "clientCapabilities": {} }))
+        .await;
+    read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(1))).then(|| v.get("result").cloned())?
+    })
+    .await;
+
+    let cwd = home.path().to_str().expect("temp path is utf-8");
+    send(&mut stdin, 2, "session/new", json!({ "cwd": cwd, "mcpServers": [] })).await;
+    let session_result: Value = read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(2))).then(|| v.get("result").cloned())?
+    })
+    .await;
+    let session_id = session_result["sessionId"].as_str().expect("sessionId").to_string();
+
+    // Dispatch the prompt; the mock will stall for 10s before replying.
+    send(
+        &mut stdin,
+        3,
+        "session/prompt",
+        json!({ "sessionId": session_id, "prompt": [{ "type": "text", "text": "Hello" }] }),
+    )
+    .await;
+
+    // Give the spawned prompt task a moment to register its cancel token before
+    // we race it. session/cancel is a notification (no id, no response).
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let cancel = json!({
+        "jsonrpc": "2.0",
+        "method": "session/cancel",
+        "params": { "sessionId": session_id }
+    });
+    let mut line = serde_json::to_string(&cancel).unwrap();
+    line.push('\n');
+    stdin.write_all(line.as_bytes()).await.expect("write cancel");
+    stdin.flush().await.expect("flush cancel");
+
+    // The prompt must resolve with stopReason "cancelled" well before the
+    // mock's 10s delay would have elapsed.
+    let stop_reason: String = read_until(&mut reader, |v, _| {
+        if v.get("id") == Some(&json!(3)) {
+            assert!(
+                v.get("error").is_none(),
+                "session/prompt failed: {}",
+                v.get("error").map(|e| e.to_string()).unwrap_or_default()
+            );
+            return v.get("result")?.get("stopReason")?.as_str().map(|s| s.to_string());
+        }
+        None
+    })
+    .await;
+    assert_eq!(
+        stop_reason, "cancelled",
+        "a session/cancel notification must abort the turn with stopReason=cancelled"
+    );
+
+    drop(stdin);
+    let _ = child.kill().await;
+}
+
+/// SSE body with a `message_start` (usage: input 40, cache_creation 4,
+/// cache_read 6, output 1), two `content_block_delta` text events, and a
+/// `message_delta` (output_tokens 15). The streaming path uses `message_start`
+/// and `message_delta` to build token usage; the two text deltas produce at
+/// least two `AgentMessageChunk` notifications.
+///
+/// Expected billable total: cache_read(6) + cache_creation(4) + output(15) = 25.
+const SSE_BODY: &[u8] = b"\
+event: message_start\n\
+data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":40,\"cache_creation_input_tokens\":4,\"cache_read_input_tokens\":6,\"output_tokens\":1}}}\n\n\
+event: content_block_delta\n\
+data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"Lorem\"}}\n\n\
+event: content_block_delta\n\
+data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\" ipsum\"}}\n\n\
+event: content_block_stop\n\
+data: {}\n\n\
+event: message_delta\n\
+data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":15}}\n\n\
+event: message_stop\n\
+data: {}\n\n";
+
+/// Extracts a `UsageUpdate` payload from a `session/update` notification.
+///
+/// The `SessionUpdate` enum serialises with a `"sessionUpdate"` discriminator
+/// tag (`rename_all = "snake_case"`), so the usage variant arrives as:
+///
+/// ```json
+/// { "sessionUpdate": "usage_update", "used": N, "size": 0, "_meta": {...} }
+/// ```
+///
+/// Returns the entire update object (which contains `used`, `size`, `_meta`)
+/// when the discriminator matches, `None` otherwise.
+fn extract_usage_update(v: &Value) -> Option<Value> {
+    let params = v.get("params")?;
+    let update = params.get("update").unwrap_or(params);
+    if update.get("sessionUpdate").and_then(|t| t.as_str()) == Some("usage_update") {
+        Some(update.clone())
+    } else {
+        None
+    }
+}
+
+/// Returns the `update` object of a `session/update` notification when its
+/// `sessionUpdate` discriminator matches `kind` (`"tool_call"` for the
+/// started/in-progress event, `"tool_call_update"` for the completion event).
+/// The `ToolCall`/`ToolCallUpdate` schema structs flatten their fields directly
+/// onto the update object (alongside the discriminator), so callers read
+/// `status`, `toolCallId`, etc. straight off the returned value.
+fn extract_tool_call(v: &Value, kind: &str) -> Option<Value> {
+    if v.get("method").and_then(|m| m.as_str()) != Some("session/update") {
+        return None;
+    }
+    let params = v.get("params")?;
+    let update = params.get("update").unwrap_or(params);
+    if update.get("sessionUpdate").and_then(|t| t.as_str()) == Some(kind) {
+        Some(update.clone())
+    } else {
+        None
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_binary_streams_multiple_message_chunks() {
+    // 1. Deterministic mock LLM returning an SSE body of two text_delta events.
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(SSE_BODY, "text/event-stream"))
+        .mount(&mock)
+        .await;
+
+    // 2. Isolated config pointing the binary at the mock via anthropic-compatible.
+    //    The compat client POSTs to {base_url}/messages, so base_url = mock_root/v1.
+    let home = TempDir::new().unwrap();
+    write_anthropic_compat_config(home.path(), &format!("{}/v1", mock.uri()));
+
+    // 3. Spawn the real binary with --stream and grab its stdio.
+    let mut child = spawn_drift_streaming(home.path());
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+
+    // 4. initialize
+    send(&mut stdin, 1, "initialize", json!({ "protocolVersion": 1, "clientCapabilities": {} }))
+        .await;
+    let init_result: Value = read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(1))).then(|| v.get("result").cloned())?
+    })
+    .await;
+    assert_eq!(init_result["protocolVersion"], json!(1), "initialize must echo protocolVersion=1");
+
+    // 5. session/new
+    let cwd = home.path().to_str().expect("temp path is utf-8");
+    send(&mut stdin, 2, "session/new", json!({ "cwd": cwd, "mcpServers": [] })).await;
+    let session_result: Value = read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(2))).then(|| v.get("result").cloned())?
+    })
+    .await;
+    let session_id = session_result["sessionId"]
+        .as_str()
+        .expect("session/new must return a string sessionId")
+        .to_string();
+    assert!(!session_id.is_empty(), "sessionId must be non-empty");
+
+    // 6. session/prompt — drives the streaming tool-calling loop against the mock.
+    send(
+        &mut stdin,
+        3,
+        "session/prompt",
+        json!({ "sessionId": session_id, "prompt": [{ "type": "text", "text": "Hello" }] }),
+    )
+    .await;
+
+    // 7. Count `session/update` notifications carrying AgentMessageChunk text
+    //    and capture the first UsageUpdate notification, until the id=3
+    //    PromptResponse result arrives.
+    let mut chunk_count: usize = 0;
+    let mut usage_update: Option<Value> = None;
+    let mut saw_stop = false;
+    while !saw_stop {
+        let (chunk_text, usage, stop): (Option<String>, Option<Value>, bool) =
+            read_until(&mut reader, |v, _| {
+                // Terminating response for our prompt request.
+                if v.get("id") == Some(&json!(3)) {
+                    assert!(
+                        v.get("error").is_none(),
+                        "session/prompt failed: {}",
+                        v.get("error").map(|e| e.to_string()).unwrap_or_default()
+                    );
+                    if v.get("result").is_some() {
+                        return Some((None, None, true));
+                    }
+                }
+                // session/update notifications.
+                if v.get("method").and_then(|m| m.as_str()) == Some("session/update") {
+                    // Check for usage update (discriminator tag = "usage_update").
+                    if let Some(u) = extract_usage_update(v) {
+                        return Some((None, Some(u), false));
+                    }
+                    // Check for assistant text chunks.
+                    let chunk = extract_chunk_text(v);
+                    if chunk.as_ref().is_some_and(|c| !c.is_empty()) {
+                        return Some((chunk, None, false));
+                    }
+                }
+                None
+            })
+            .await;
+        if chunk_text.is_some() {
+            chunk_count += 1;
+        }
+        if usage_update.is_none() {
+            usage_update = usage;
+        }
+        saw_stop |= stop;
+    }
+
+    // 8. The two text_delta SSE events should have produced >= 2 notifications.
+    assert!(
+        chunk_count >= 2,
+        "streaming should emit multiple message chunks, got {chunk_count}"
+    );
+    assert!(saw_stop, "session/prompt should return a PromptResponse");
+
+    // 9. A UsageUpdate notification must have been emitted with the billable
+    //    turn total: cache_read(6) + cache_creation(4) + output(15) = 25.
+    let usage = usage_update.expect("a usageUpdate session/update must be sent when --stream");
+    assert_eq!(usage["used"], json!(25), "used must equal the billable turn total (25)");
+    let meta = &usage["_meta"];
+    assert_eq!(meta["cacheRead"], json!(6), "_meta.cacheRead must be 6");
+    assert_eq!(meta["cacheNew"], json!(4), "_meta.cacheNew must be 4");
+    assert_eq!(meta["output"], json!(15), "_meta.output must be 15");
+    assert_eq!(meta["turnTotal"], json!(25), "_meta.turnTotal must be 25");
+    assert_eq!(meta["sessionTotalTokens"], json!(25), "_meta.sessionTotalTokens must be 25");
+
+    // The binary must have called the mock endpoint.
+    assert!(
+        !mock.received_requests().await.unwrap().is_empty(),
+        "the spawned binary must have called the mock SSE endpoint"
     );
 
     drop(stdin);
