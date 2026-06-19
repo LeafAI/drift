@@ -350,12 +350,18 @@ async fn run_acp(args: AcpArgs) -> Result<(), Box<dyn Error>> {
     let model = cfg.resolve_model(&provider_name, args.model.as_deref());
     let api_key = cfg.resolve_api_key(&provider_name, args.api_key.as_deref());
     let base_url = cfg.resolve_base_url(&provider_name, args.base_url.as_deref());
+    let stream_include_usage = cfg
+        .providers
+        .get(&provider_name)
+        .map(|pc| pc.stream_include_usage)
+        .unwrap_or(false);
 
     tracing::info!("Starting Drift ACP server...");
     tracing::info!("Provider: {}, Model: {}", provider_name, model);
     tracing::info!("Loop: {}", args.r#loop);
 
-    let mut provider_config = DriftProviderConfig::new(provider_type, model);
+    let mut provider_config = DriftProviderConfig::new(provider_type, model)
+        .with_stream_include_usage(stream_include_usage);
 
     if let Some(k) = api_key {
         provider_config = provider_config.with_api_key(k);
@@ -475,8 +481,14 @@ async fn run_loops(args: LoopsArgs) -> Result<(), Box<dyn Error>> {
             .unwrap_or_else(|| provider_name.clone());
         let model = cfg.resolve_model(&provider_name, args.model.as_deref());
         let api_key = cfg.resolve_api_key(&provider_name, args.api_key.as_deref());
+        let stream_include_usage = cfg
+            .providers
+            .get(&provider_name)
+            .map(|pc| pc.stream_include_usage)
+            .unwrap_or(false);
 
-        let mut provider_config = DriftProviderConfig::new(provider_type, model);
+        let mut provider_config = DriftProviderConfig::new(provider_type, model)
+            .with_stream_include_usage(stream_include_usage);
 
         if let Some(k) = api_key {
             provider_config = provider_config.with_api_key(k);

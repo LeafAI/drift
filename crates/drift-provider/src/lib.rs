@@ -294,6 +294,14 @@ impl TextGenerator for DriftProvider {
                     }
                 }
                 builder = builder.stop_when(|_| true);
+                if self.config.stream_include_usage {
+                    // OpenAI chat-completions providers only emit token usage in
+                    // the terminal SSE chunk when this flag is present. aisdk omits
+                    // it by default, so inject it via the public body passthrough
+                    // (streaming request only).
+                    builder = builder
+                        .body(serde_json::json!({"stream_options": {"include_usage": true}}));
+                }
                 let mut req = builder.build();
                 let mut resp = req.stream_text().await?;
                 let mut generated = Self::drain_stream(&mut resp.stream, &sink).await?;
@@ -426,6 +434,13 @@ pub struct DriftProviderConfig {
     /// Optional temperature setting (0.0 - 1.0).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub temperature: Option<f32>,
+
+    /// When true, streaming requests inject `stream_options: { include_usage:
+    /// true }` so OpenAI chat-completions providers emit token usage in the
+    /// terminal SSE chunk. Default false (opt-in: some compatible endpoints
+    /// reject the field).
+    #[serde(default)]
+    pub stream_include_usage: bool,
 }
 
 impl DriftProviderConfig {
@@ -438,6 +453,7 @@ impl DriftProviderConfig {
             model: model.into(),
             max_tokens: None,
             temperature: None,
+            stream_include_usage: false,
         }
     }
 
@@ -462,6 +478,13 @@ impl DriftProviderConfig {
     /// Sets the temperature.
     pub fn with_temperature(mut self, temperature: f32) -> Self {
         self.temperature = Some(temperature);
+        self
+    }
+
+    /// Enables `stream_options.include_usage` injection for streaming requests
+    /// (OpenAI chat-completions providers only).
+    pub fn with_stream_include_usage(mut self, enabled: bool) -> Self {
+        self.stream_include_usage = enabled;
         self
     }
 
