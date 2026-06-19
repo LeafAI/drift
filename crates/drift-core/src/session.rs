@@ -16,6 +16,19 @@ use crate::persistence::{SessionMetadata, SessionStatus, SessionStore, Trajector
 use crate::workflow::WorkflowDefinition;
 use crate::{CoreError, SessionId};
 
+/// Per-session running token totals. `cache_hit_tokens` mirrors
+/// `cache_read_tokens` (the spec's named summary). `total_tokens` sums each
+/// turn's billable total = cache_read + cache_creation + output.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SessionTokenUsage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_creation_tokens: u64,
+    pub cache_hit_tokens: u64,
+    pub total_tokens: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Session {
     pub id: SessionId,
@@ -28,6 +41,9 @@ pub struct Session {
     pub messages: Vec<Message>,
     #[serde(skip)]
     store: Option<Arc<SessionStore>>,
+    /// Running token usage totals for the session.
+    #[serde(default)]
+    pub token_usage: SessionTokenUsage,
 }
 
 impl Session {
@@ -46,6 +62,7 @@ impl Session {
             memory: MemoryManager::new(),
             messages: Vec::new(),
             store: None,
+            token_usage: SessionTokenUsage::default(),
         }
     }
 
@@ -63,6 +80,7 @@ impl Session {
             memory: MemoryManager::new(),
             messages: Vec::new(),
             store: None,
+            token_usage: SessionTokenUsage::default(),
         }
     }
 
@@ -231,6 +249,29 @@ impl SessionManager {
         Ok(())
     }
 
+    /// Accumulate one turn's token usage into the session's running totals.
+    /// No-op if the session does not exist. `total_tokens` grows by the
+    /// billable turn total (cache_read + cache_creation + output).
+    pub async fn add_token_usage(
+        &self,
+        id: &SessionId,
+        input: u64,
+        output: u64,
+        cache_read: u64,
+        cache_creation: u64,
+    ) {
+        let mut sessions = self.sessions.write().await;
+        if let Some(session) = sessions.get_mut(id) {
+            let u = &mut session.token_usage;
+            u.input_tokens += input;
+            u.output_tokens += output;
+            u.cache_read_tokens += cache_read;
+            u.cache_creation_tokens += cache_creation;
+            u.cache_hit_tokens += cache_read;
+            u.total_tokens += cache_read + cache_creation + output;
+        }
+    }
+
     /// Returns all messages in the session.
     pub async fn get_messages(&self, id: &SessionId) -> Result<Vec<Message>, CoreError> {
         let sessions = self.sessions.read().await;
@@ -342,6 +383,8 @@ impl SessionManager {
             memory: MemoryManager::new(),
             messages,
             store: Some(Arc::new(store)),
+            // Token totals are not persisted; a restored session re-accumulates from zero.
+            token_usage: SessionTokenUsage::default(),
         };
 
         info!("Restored session from disk: {} ({})", session.name, id.0);
@@ -986,6 +1029,30 @@ steps:
         let fake_id = SessionId("no-persist".to_string());
         let restored = manager.restore_session(&fake_id).await;
         assert!(restored.is_none());
+    }
+
+    #[tokio::test]
+    async fn session_manager_accumulates_token_usage() {
+        let mgr = SessionManager::new();
+        mgr.create_session_with_id("s1", "test".to_string()).await;
+        let id = SessionId("s1".to_string());
+
+        // turn 1
+        mgr.add_token_usage(&id, 100, 20, 5, 3).await;
+        // turn 2
+        mgr.add_token_usage(&id, 50, 10, 2, 0).await;
+
+        let s = mgr.get_session(&id).await.expect("session");
+        let u = s.token_usage;
+        assert_eq!(u.input_tokens, 150);
+        assert_eq!(u.output_tokens, 30);
+        assert_eq!(u.cache_read_tokens, 7);
+        assert_eq!(u.cache_creation_tokens, 3);
+        // cache_hit == cache_read
+        assert_eq!(u.cache_hit_tokens, 7);
+        // total = sum of per-turn (cache_read + cache_creation + output)
+        // turn1: 5+3+20=28; turn2: 2+0+10=12; sum=40
+        assert_eq!(u.total_tokens, 40);
     }
 
     #[tokio::test]

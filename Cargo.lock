@@ -924,6 +924,7 @@ version = "0.1.0"
 dependencies = [
  "aisdk",
  "async-trait",
+ "bytes",
  "drift-tools",
  "futures",
  "reqwest 0.12.28",

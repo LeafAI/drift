@@ -40,6 +40,10 @@ pub struct DriftConfig {
     /// Network/filesystem safety policy for built-in tools.
     #[serde(default)]
     pub security: SecurityConfig,
+
+    /// Stream ACP output incrementally. Default false (CLI `--stream` overrides).
+    #[serde(default)]
+    pub stream: bool,
 }
 
 /// Allow/deny rules for the tool permission system. Patterns use the same
