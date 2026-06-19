@@ -164,6 +164,24 @@ fn write_anthropic_compat_config(home: &std::path::Path, base_url: &str) {
     std::fs::write(dir.join("config.yaml"), yaml).unwrap();
 }
 
+/// Writes an `openai-compatible` config with `stream_include_usage: true`,
+/// opting the streaming path into injecting `stream_options.include_usage`.
+fn write_openai_compat_usage_config(home: &std::path::Path, base_url: &str) {
+    let dir = home.join(".drift");
+    std::fs::create_dir_all(&dir).unwrap();
+    let yaml = format!(
+        "default_provider: mock\n\
+         providers:\n\
+        \x20 mock:\n\
+        \x20   type: openai-compatible\n\
+        \x20   model: gpt-4o-mini\n\
+        \x20   api_key: test-key\n\
+        \x20   base_url: {base_url}\n\
+        \x20   stream_include_usage: true\n"
+    );
+    std::fs::write(dir.join("config.yaml"), yaml).unwrap();
+}
+
 /// Spawns `drift acp --stream` with `$HOME` isolated to `home`.
 fn spawn_drift_streaming(home: &std::path::Path) -> Child {
     Command::new(env!("CARGO_BIN_EXE_drift"))
@@ -800,6 +818,152 @@ async fn acp_binary_streams_multiple_message_chunks() {
     assert!(
         !mock.received_requests().await.unwrap().is_empty(),
         "the spawned binary must have called the mock SSE endpoint"
+    );
+
+    drop(stdin);
+    let _ = child.kill().await;
+}
+
+/// OpenAI chat-completions streaming SSE body: two content deltas, a final
+/// chunk carrying `usage` (as `stream_options.include_usage` would produce),
+/// then the `[DONE]` sentinel.
+const OPENAI_SSE_BODY: &[u8] = b"\
+data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gpt-4o-mini\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Lorem\"},\"finish_reason\":null}]}\n\n\
+data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gpt-4o-mini\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" ipsum\"},\"finish_reason\":null}]}\n\n\
+data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gpt-4o-mini\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15}}\n\n\
+data: [DONE]\n\n";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_binary_streaming_injects_stream_options_when_enabled() {
+    // When the provider config sets `stream_include_usage: true`, the
+    // openai-compatible streaming path must inject
+    // `stream_options: { include_usage: true }` into the request body so the
+    // terminal SSE chunk carries token usage.
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(OPENAI_SSE_BODY, "text/event-stream"))
+        .mount(&mock)
+        .await;
+
+    let home = TempDir::new().unwrap();
+    write_openai_compat_usage_config(home.path(), &mock.uri());
+
+    let mut child = spawn_drift_streaming(home.path());
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+
+    send(&mut stdin, 1, "initialize", json!({ "protocolVersion": 1, "clientCapabilities": {} }))
+        .await;
+    read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(1))).then(|| v.get("result").cloned())?
+    })
+    .await;
+
+    let cwd = home.path().to_str().expect("temp path is utf-8");
+    send(&mut stdin, 2, "session/new", json!({ "cwd": cwd, "mcpServers": [] })).await;
+    let session_result: Value = read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(2))).then(|| v.get("result").cloned())?
+    })
+    .await;
+    let session_id = session_result["sessionId"].as_str().expect("sessionId").to_string();
+
+    send(
+        &mut stdin,
+        3,
+        "session/prompt",
+        json!({ "sessionId": session_id, "prompt": [{ "type": "text", "text": "Hello" }] }),
+    )
+    .await;
+
+    // Drive to the terminating PromptResponse for id=3.
+    read_until(&mut reader, |v, _| {
+        if v.get("id") == Some(&json!(3)) {
+            assert!(
+                v.get("error").is_none(),
+                "session/prompt failed: {}",
+                v.get("error").map(|e| e.to_string()).unwrap_or_default()
+            );
+            return v.get("result").is_some().then_some(());
+        }
+        None
+    })
+    .await;
+
+    // The decisive assertion: the streaming request body must carry the
+    // injected `stream_options.include_usage`.
+    let requests = mock.received_requests().await.unwrap();
+    assert!(!requests.is_empty(), "the binary must have called the mock streaming endpoint");
+    let body: Value = serde_json::from_slice(&requests[0].body)
+        .expect("streaming request body must be valid JSON");
+    assert_eq!(
+        body["stream_options"]["include_usage"],
+        json!(true),
+        "stream_include_usage=true must inject stream_options.include_usage; body: {body}"
+    );
+
+    drop(stdin);
+    let _ = child.kill().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_binary_streaming_omits_stream_options_by_default() {
+    // Default config (no `stream_include_usage`) must NOT inject
+    // `stream_options` — some OpenAI-compatible endpoints reject the field, so
+    // it stays strictly opt-in.
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(OPENAI_SSE_BODY, "text/event-stream"))
+        .mount(&mock)
+        .await;
+
+    let home = TempDir::new().unwrap();
+    write_config(home.path(), &mock.uri());
+
+    let mut child = spawn_drift_streaming(home.path());
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+
+    send(&mut stdin, 1, "initialize", json!({ "protocolVersion": 1, "clientCapabilities": {} }))
+        .await;
+    read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(1))).then(|| v.get("result").cloned())?
+    })
+    .await;
+
+    let cwd = home.path().to_str().expect("temp path is utf-8");
+    send(&mut stdin, 2, "session/new", json!({ "cwd": cwd, "mcpServers": [] })).await;
+    let session_result: Value = read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(2))).then(|| v.get("result").cloned())?
+    })
+    .await;
+    let session_id = session_result["sessionId"].as_str().expect("sessionId").to_string();
+
+    send(
+        &mut stdin,
+        3,
+        "session/prompt",
+        json!({ "sessionId": session_id, "prompt": [{ "type": "text", "text": "Hello" }] }),
+    )
+    .await;
+
+    read_until(&mut reader, |v, _| {
+        if v.get("id") == Some(&json!(3)) {
+            assert!(v.get("error").is_none(), "session/prompt should not error");
+            return v.get("result").is_some().then_some(());
+        }
+        None
+    })
+    .await;
+
+    let requests = mock.received_requests().await.unwrap();
+    assert!(!requests.is_empty(), "the binary must have called the mock streaming endpoint");
+    let body: Value = serde_json::from_slice(&requests[0].body)
+        .expect("streaming request body must be valid JSON");
+    assert!(
+        body.get("stream_options").is_none(),
+        "default config must not inject stream_options; body: {body}"
     );
 
     drop(stdin);

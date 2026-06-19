@@ -94,6 +94,13 @@ pub struct ProviderConfig {
     /// Custom base URL
     #[serde(default)]
     pub base_url: Option<String>,
+
+    /// When true, streaming requests to this (OpenAI chat-completions style)
+    /// provider include `stream_options: { include_usage: true }` so the
+    /// terminal SSE chunk carries token usage. Default false: some
+    /// OpenAI-compatible endpoints reject the field, so it stays opt-in.
+    #[serde(default)]
+    pub stream_include_usage: bool,
 }
 
 impl ProviderConfig {

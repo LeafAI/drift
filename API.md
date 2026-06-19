@@ -734,8 +734,15 @@ impl DriftProviderConfig {
     pub fn with_base_url(self, url: &str) -> Self;
     pub fn with_max_tokens(self, tokens: u32) -> Self;
     pub fn with_temperature(self, temp: f64) -> Self;
+    pub fn with_stream_include_usage(self, enabled: bool) -> Self;
 }
 ```
+
+`with_stream_include_usage(true)` makes streaming requests to OpenAI
+chat-completions providers inject `stream_options: { include_usage: true }`, so
+the terminal SSE chunk carries token usage. Default `false` (opt-in): some
+OpenAI-compatible endpoints reject the field. In `~/.drift/config.yaml`, set it
+per provider via `stream_include_usage: true`.
 
 ### ProviderRegistry
 
