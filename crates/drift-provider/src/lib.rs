@@ -71,6 +71,34 @@ pub enum DriftProviderError {
 /// Result type for DriftProvider operations.
 pub type DriftProviderResult<T> = Result<T, DriftProviderError>;
 
+/// Phrases (lowercased) that distinguish a context-length / payload-too-large
+/// rejection from other 4xx errors. Extend as new providers surface new wording.
+const CONTEXT_OVERFLOW_PHRASES: &[&str] = &[
+    "context length",
+    "context_length_exceeded",
+    "maximum context",
+    "context window",
+    "too many tokens",
+    "prompt is too long",
+    "reduce the length",
+    "string too long",
+];
+
+/// Returns true when `err` represents a provider rejection caused by the
+/// request context being too long. Matches both the structured aisdk
+/// `ApiError` shape and the anthropic-compatible client's formatted string,
+/// requiring both a 400/413-class status signal and a context-length phrase
+/// so unrelated 4xx errors are not misclassified.
+pub fn is_context_overflow(err: &DriftProviderError) -> bool {
+    let text = err.to_string().to_lowercase();
+    let has_status = text.contains("400")
+        || text.contains("413")
+        || text.contains("bad request")
+        || text.contains("payload too large");
+    let has_phrase = CONTEXT_OVERFLOW_PHRASES.iter().any(|p| text.contains(p));
+    has_status && has_phrase
+}
+
 // ============================================================================
 // Section: Tool Call Types
 // ============================================================================
@@ -1259,6 +1287,51 @@ impl ProviderClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ========================================================================
+    // is_context_overflow Tests
+    // ========================================================================
+
+    #[test]
+    fn context_overflow_detects_aisdk_apierror_400_with_phrase() {
+        let err = DriftProviderError::AiSdkError(aisdk::error::Error::ApiError {
+            details: "This model's maximum context length is 128000 tokens".to_string(),
+            status_code: Some(reqwest::StatusCode::BAD_REQUEST),
+        });
+        assert!(is_context_overflow(&err));
+    }
+
+    #[test]
+    fn context_overflow_ignores_400_without_phrase() {
+        let err = DriftProviderError::AiSdkError(aisdk::error::Error::ApiError {
+            details: "invalid api key".to_string(),
+            status_code: Some(reqwest::StatusCode::BAD_REQUEST),
+        });
+        assert!(!is_context_overflow(&err));
+    }
+
+    #[test]
+    fn context_overflow_ignores_500_with_phrase() {
+        let err = DriftProviderError::AiSdkError(aisdk::error::Error::ApiError {
+            details: "context length exceeded".to_string(),
+            status_code: Some(reqwest::StatusCode::INTERNAL_SERVER_ERROR),
+        });
+        assert!(!is_context_overflow(&err));
+    }
+
+    #[test]
+    fn context_overflow_detects_anthropic_compat_string_form() {
+        let err = DriftProviderError::InitializationError(
+            "API error: 400 Bad Request - {\"error\":{\"message\":\"prompt is too long: 250000 tokens\"}}".to_string(),
+        );
+        assert!(is_context_overflow(&err));
+    }
+
+    #[test]
+    fn context_overflow_false_for_unrelated_errors() {
+        assert!(!is_context_overflow(&DriftProviderError::ProviderNotFound("x".into())));
+        assert!(!is_context_overflow(&DriftProviderError::MissingConfigField("api_key".into())));
+    }
 
     // ========================================================================
     // DriftProviderConfig Tests

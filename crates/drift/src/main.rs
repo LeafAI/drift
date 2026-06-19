@@ -409,6 +409,12 @@ async fn run_acp(args: AcpArgs) -> Result<(), Box<dyn Error>> {
         )
     };
 
+    let compaction = cfg
+        .providers
+        .get(&provider_name)
+        .map(|pc| pc.compaction.clone())
+        .unwrap_or_default();
+
     let mcp_client_manager = McpClientManager::new();
     auto_connect_mcp_servers(&mcp_client_manager).await;
     let server = AcpServer::new(
@@ -419,6 +425,7 @@ async fn run_acp(args: AcpArgs) -> Result<(), Box<dyn Error>> {
         workflow_definition,
         args.session,
         stream,
+        compaction,
     )
     .map_err(|e| format!("Failed to create ACP server: {}", e))?;
 
@@ -501,6 +508,12 @@ async fn run_loops(args: LoopsArgs) -> Result<(), Box<dyn Error>> {
             project_name,
         );
 
+        let compaction = cfg
+            .providers
+            .get(&provider_name)
+            .map(|pc| pc.compaction.clone())
+            .unwrap_or_default();
+
         let mcp_client_manager = McpClientManager::new();
         auto_connect_mcp_servers(&mcp_client_manager).await;
         let server = AcpServer::new(
@@ -511,6 +524,7 @@ async fn run_loops(args: LoopsArgs) -> Result<(), Box<dyn Error>> {
             None,
             None,
             false,
+            compaction,
         )
         .map_err(|e| format!("Failed to create ACP server: {}", e))?;
 
