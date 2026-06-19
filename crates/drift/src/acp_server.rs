@@ -34,6 +34,7 @@ use drift_provider::{
 };
 use drift_script::{BindingProvider, Environment, Interpreter, ScriptParser};
 use drift_script_ai::{AcpBinding, DriftScriptAi};
+use crate::config::CompactionConfig;
 use drift_tools::{McpClientManager, McpClientProvider, ToolRegistry};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -141,6 +142,8 @@ pub struct ServerState {
     pub preload_session_id: Option<String>,
     /// When true, the prompt path streams text/reasoning deltas over ACP.
     pub stream: bool,
+    /// Reactive context-compaction policy for this server's provider.
+    pub compaction: CompactionConfig,
     /// Active prompt cancellation tokens, keyed by ACP session id. Populated
     /// while a prompt turn is in flight so `session/cancel` can abort it.
     pub cancellations: CancelRegistry,
@@ -270,6 +273,7 @@ impl AcpServer {
         workflow_definition: Option<WorkflowDefinition>,
         preload_session_id: Option<String>,
         stream: bool,
+        compaction: CompactionConfig,
     ) -> AcpServerResult<Self> {
         let provider = DriftProvider::new(provider_config)?;
         let acp_binding = AcpBinding::with_shared(Arc::new(session_manager.clone()));
@@ -283,6 +287,7 @@ impl AcpServer {
             workflow_definition,
             preload_session_id,
             stream,
+            compaction,
             cancellations: Default::default(),
         };
 
@@ -941,25 +946,9 @@ impl AcpServer {
         while iteration < MAX_TOOL_ITERATIONS {
             iteration += 1;
 
-            let messages = state.session_manager.get_messages(session_id).await?;
-
-            let tool_list = create_tool_list_from_registry(&state.tool_registry);
-
-            let response = {
-                let mut provider = state.provider.lock().await;
-                match &stream_sink {
-                    Some(sink) => {
-                        provider
-                            .generate_text_with_tools_streaming(
-                                messages,
-                                Some(tool_list),
-                                sink.clone(),
-                            )
-                            .await?
-                    }
-                    None => provider.generate_text_with_tools(messages, Some(tool_list)).await?,
-                }
-            };
+            let response =
+                Self::generate_with_compaction(&state, session_id, &stream_sink, &usage_sink)
+                    .await?;
 
             // Accumulate per-turn token usage into the session and emit a
             // UsageUpdate notification. No-op when usage is absent.
@@ -1269,6 +1258,190 @@ impl AcpServer {
             SessionId::new(session_id.0.clone()),
             update,
         );
+        let _ = sink.send(notification);
+    }
+
+    /// Runs one provider turn with reactive context-compaction recovery.
+    ///
+    /// On a "context too long" rejection (and when compaction is enabled),
+    /// summarizes older messages via the provider, persists a single detectable
+    /// summary in place of them, and retries — bounded by `max_rounds`,
+    /// shrinking the kept window each round. Surfaces the original error if
+    /// recovery is impossible or summarization itself fails.
+    async fn generate_with_compaction(
+        state: &ServerState,
+        session_id: &DriftSessionId,
+        stream_sink: &Option<tokio::sync::mpsc::UnboundedSender<drift_provider::StreamDelta>>,
+        usage_sink: &Option<tokio::sync::mpsc::UnboundedSender<SessionNotification>>,
+    ) -> AcpServerResult<drift_provider::GenerateResponse> {
+        let tool_list = create_tool_list_from_registry(&state.tool_registry);
+        let mut messages = state.session_manager.get_messages(session_id).await?;
+
+        let mut last_err = match Self::call_provider(
+            state,
+            messages.clone(),
+            tool_list.clone(),
+            stream_sink,
+        )
+        .await
+        {
+            Ok(resp) => return Ok(resp),
+            Err(e) => e,
+        };
+
+        if !state.compaction.enabled || !drift_provider::is_context_overflow(&last_err) {
+            return Err(last_err.into());
+        }
+
+        let mut round: u32 = 0;
+        while round < state.compaction.max_rounds {
+            round += 1;
+            let keep = std::cmp::max(2, state.compaction.keep_recent_messages >> (round - 1));
+            let plan = drift_core::compaction::plan_compaction(&messages, keep);
+            if plan.summarize.is_empty() {
+                break; // nothing left to compact
+            }
+
+            let summarized_count = plan.summarize.len();
+            let summary_prompt = Self::build_summary_prompt(&plan.summarize);
+            let summary_text = {
+                let mut provider = state.provider.lock().await;
+                match provider.generate_text(summary_prompt).await {
+                    Ok(resp) => resp.text,
+                    Err(_) => break, // summarization failed -> surface original error
+                }
+            };
+
+            let mut new_messages = plan.head;
+            new_messages.extend(Self::make_summary_messages(&summary_text));
+            new_messages.extend(plan.tail);
+
+            state
+                .session_manager
+                .replace_messages(session_id, new_messages.clone())
+                .await?;
+            let _ = state.session_manager.save_messages(session_id).await;
+            Self::emit_compaction_notice(session_id, summarized_count, usage_sink).await;
+            messages = new_messages;
+
+            match Self::call_provider(state, messages.clone(), tool_list.clone(), stream_sink).await
+            {
+                Ok(resp) => return Ok(resp),
+                Err(e) if drift_provider::is_context_overflow(&e) => {
+                    last_err = e;
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+
+        Err(last_err.into())
+    }
+
+    /// Issues a single provider call (streaming or not) over `messages`.
+    async fn call_provider(
+        state: &ServerState,
+        messages: aisdk::core::messages::Messages,
+        tool_list: aisdk::core::tools::ToolList,
+        stream_sink: &Option<tokio::sync::mpsc::UnboundedSender<drift_provider::StreamDelta>>,
+    ) -> drift_provider::DriftProviderResult<drift_provider::GenerateResponse> {
+        let mut provider = state.provider.lock().await;
+        match stream_sink {
+            Some(sink) => {
+                provider
+                    .generate_text_with_tools_streaming(messages, Some(tool_list), sink.clone())
+                    .await
+            }
+            None => provider.generate_text_with_tools(messages, Some(tool_list)).await,
+        }
+    }
+
+    /// Builds the prompt for the summarization call from the messages being
+    /// dropped. The instruction asks for a concise, information-preserving prose
+    /// summary.
+    fn build_summary_prompt(to_summarize: &[Message]) -> aisdk::core::messages::Messages {
+        use aisdk::core::messages::{SystemMessage, UserMessage};
+        let mut transcript = String::new();
+        for m in to_summarize {
+            transcript.push_str(&Self::render_message_for_summary(m));
+            transcript.push('\n');
+        }
+        let instruction = "You are compacting a conversation to save context. \
+            Summarize the following earlier messages into a concise summary that \
+            preserves key facts, decisions, tool results, and open tasks. Write \
+            in plain prose. Do not omit information needed to continue the task.";
+        vec![
+            Message::System(SystemMessage::new(instruction)),
+            Message::User(UserMessage::new(format!(
+                "Earlier conversation to summarize:\n\n{transcript}"
+            ))),
+        ]
+    }
+
+    /// Renders one message as a single transcript line for summarization input.
+    fn render_message_for_summary(m: &Message) -> String {
+        use aisdk::core::language_model::LanguageModelResponseContentType as Content;
+        match m {
+            Message::System(s) => format!("[system] {}", s.content),
+            Message::Developer(d) => format!("[developer] {d}"),
+            Message::User(u) => format!("[user] {}", u.content),
+            Message::Assistant(a) => {
+                let body = match &a.content {
+                    Content::Text(t) => t.clone(),
+                    Content::Reasoning { content, .. } => format!("(reasoning) {content}"),
+                    Content::ToolCall(tc) => format!("(tool call: {})", tc.tool.name),
+                    Content::ReasonedResponse { text, tool_calls, .. } => {
+                        let names: Vec<&str> =
+                            tool_calls.iter().map(|c| c.tool.name.as_str()).collect();
+                        if names.is_empty() {
+                            text.clone()
+                        } else {
+                            format!("{text} (tool calls: {})", names.join(", "))
+                        }
+                    }
+                    Content::NotSupported(s) => format!("(unsupported: {s})"),
+                };
+                format!("[assistant] {body}")
+            }
+            Message::Tool(t) => {
+                let rendered = match &t.output {
+                    Ok(v) => v.to_string(),
+                    Err(e) => format!("error: {e}"),
+                };
+                format!("[tool result {}] {}", t.tool.name, rendered)
+            }
+        }
+    }
+
+    /// Builds the synthetic User+Assistant pair that carries the summary. The
+    /// User message bears `COMPACTION_MARKER` so it is detectable and is folded
+    /// (not duplicated) on subsequent compactions.
+    fn make_summary_messages(summary: &str) -> Vec<Message> {
+        use aisdk::core::messages::{AssistantMessage, UserMessage};
+        use drift_core::compaction::COMPACTION_MARKER;
+        vec![
+            Message::User(UserMessage::new(format!("{COMPACTION_MARKER} {summary}"))),
+            Message::Assistant(AssistantMessage::from("Understood.".to_string())),
+        ]
+    }
+
+    /// Emits a client-visible `AgentThoughtChunk` notice that compaction ran.
+    /// Best-effort: a closed channel is ignored.
+    async fn emit_compaction_notice(
+        session_id: &DriftSessionId,
+        summarized_count: usize,
+        sink: &Option<tokio::sync::mpsc::UnboundedSender<SessionNotification>>,
+    ) {
+        let sink = match sink {
+            Some(s) => s,
+            None => return,
+        };
+        let update = SessionUpdate::AgentThoughtChunk(ContentChunk::new(
+            create_text_content_block(format!(
+                "[context compacted: summarized {summarized_count} earlier messages]"
+            )),
+        ));
+        let notification = SessionNotification::new(SessionId::new(session_id.0.clone()), update);
         let _ = sink.send(notification);
     }
 
@@ -1903,7 +2076,7 @@ mod tests {
     use aisdk::core::messages::Messages;
     use aisdk::core::tools::ToolList;
     use async_trait::async_trait;
-    use drift_provider::{GenerateResponse, MockProvider};
+    use drift_provider::{DriftProviderError, DriftProviderResult, GenerateResponse, MockProvider};
     use drift_tools::Tool as DriftTool;
     use serde_json::Value;
     use serde_json::json;
@@ -1938,6 +2111,126 @@ mod tests {
 
     fn make_acp_binding() -> AcpBinding {
         AcpBinding::new(make_session_manager())
+    }
+
+    /// Provider mock that pops a queued result on every generate call. Main
+    /// turns and the summarization call all draw from the same queue in order.
+    struct QueueProvider {
+        results: std::sync::Mutex<std::collections::VecDeque<DriftProviderResult<GenerateResponse>>>,
+    }
+
+    #[async_trait]
+    impl TextGenerator for QueueProvider {
+        async fn generate_text(&mut self, _messages: Messages) -> DriftProviderResult<GenerateResponse> {
+            self.results.lock().unwrap().pop_front().expect("queue empty (generate_text)")
+        }
+        async fn generate_text_with_tools(
+            &mut self,
+            _messages: Messages,
+            _tools: Option<ToolList>,
+        ) -> DriftProviderResult<GenerateResponse> {
+            self.results.lock().unwrap().pop_front().expect("queue empty (with_tools)")
+        }
+    }
+
+    fn overflow_err() -> DriftProviderError {
+        DriftProviderError::AiSdkError(aisdk::error::Error::ApiError {
+            details: "maximum context length exceeded".to_string(),
+            status_code: Some(reqwest::StatusCode::BAD_REQUEST),
+        })
+    }
+
+    fn ok_text(s: &str) -> GenerateResponse {
+        GenerateResponse { text: s.to_string(), ..Default::default() }
+    }
+
+    #[tokio::test]
+    async fn compaction_recovers_and_persists_summary() {
+        use aisdk::core::messages::{AssistantMessage, Message, SystemMessage, UserMessage};
+        use drift_core::compaction::COMPACTION_MARKER;
+
+        // Queue: turn fails (overflow) -> summarization OK -> retry OK.
+        let mut q = std::collections::VecDeque::new();
+        q.push_back(Err(overflow_err()));
+        q.push_back(Ok(ok_text("SUMMARY OF EARLIER MESSAGES")));
+        q.push_back(Ok(ok_text("final answer")));
+        let provider = QueueProvider { results: std::sync::Mutex::new(q) };
+
+        let session_manager = SessionManager::new();
+        let session = session_manager.create_session("t".to_string()).await;
+        let sid = session.id;
+        for m in [
+            Message::System(SystemMessage::new("sys")),
+            Message::User(UserMessage::new("u1")),
+            Message::Assistant(AssistantMessage::from("a1".to_string())),
+            Message::User(UserMessage::new("u2")),
+            Message::Assistant(AssistantMessage::from("a2".to_string())),
+            Message::User(UserMessage::new("u3")),
+        ] {
+            session_manager.add_message(&sid, m).await.unwrap();
+        }
+        let state = ServerState {
+            provider: std::sync::Arc::new(tokio::sync::Mutex::new(provider))
+                as std::sync::Arc<tokio::sync::Mutex<dyn TextGenerator>>,
+            tool_registry: std::sync::Arc::new(ToolRegistry::new()),
+            mcp_client_manager: std::sync::Arc::new(McpClientManager::new()),
+            session_manager: session_manager.clone(),
+            acp_binding: AcpBinding::with_shared(std::sync::Arc::new(session_manager.clone())),
+            workflow_definition: None,
+            preload_session_id: None,
+            stream: false,
+            compaction: CompactionConfig { enabled: true, keep_recent_messages: 2, max_rounds: 2 },
+            cancellations: Default::default(),
+        };
+
+        let out = AcpServer::run_tool_calling_loop(state, &sid, None, None).await.unwrap();
+        assert_eq!(out, "final answer");
+
+        let after = session_manager.get_messages(&sid).await.unwrap();
+        // The summary carries a detectable marker so future turns can recognize it.
+        assert!(
+            after
+                .iter()
+                .any(|m| matches!(m, Message::User(u) if u.content.starts_with(COMPACTION_MARKER))),
+            "a detectable summary message must be present"
+        );
+        // Compaction drops the summarized originals from persisted history.
+        let originals_gone = !after.iter().any(|m| matches!(
+            m,
+            Message::User(u) if u.content == "u1" || u.content == "u2"
+        ));
+        assert!(originals_gone, "summarized originals must be dropped from history");
+    }
+
+    #[tokio::test]
+    async fn disabled_compaction_surfaces_overflow_error() {
+        use aisdk::core::messages::{Message, SystemMessage, UserMessage};
+        let mut q = std::collections::VecDeque::new();
+        q.push_back(Err(overflow_err()));
+        let provider = QueueProvider { results: std::sync::Mutex::new(q) };
+
+        let session_manager = SessionManager::new();
+        let session = session_manager.create_session("t".to_string()).await;
+        let sid = session.id;
+        session_manager.add_message(&sid, Message::System(SystemMessage::new("sys"))).await.unwrap();
+        session_manager.add_message(&sid, Message::User(UserMessage::new("u1"))).await.unwrap();
+
+        let state = ServerState {
+            provider: std::sync::Arc::new(tokio::sync::Mutex::new(provider))
+                as std::sync::Arc<tokio::sync::Mutex<dyn TextGenerator>>,
+            tool_registry: std::sync::Arc::new(ToolRegistry::new()),
+            mcp_client_manager: std::sync::Arc::new(McpClientManager::new()),
+            session_manager: session_manager.clone(),
+            acp_binding: AcpBinding::with_shared(std::sync::Arc::new(session_manager.clone())),
+            workflow_definition: None,
+            preload_session_id: None,
+            stream: false,
+            compaction: CompactionConfig { enabled: false, keep_recent_messages: 8, max_rounds: 2 },
+            cancellations: Default::default(),
+        };
+
+        let res = AcpServer::run_tool_calling_loop(state, &sid, None, None).await;
+        assert!(res.is_err(), "disabled compaction must surface the overflow error");
     }
 
     #[test]
@@ -1998,7 +2291,7 @@ mod tests {
         let mcp_manager = McpClientManager::new();
         let session_manager = make_session_manager();
 
-        let server = AcpServer::new(config, registry, mcp_manager, session_manager, None, None, false).unwrap();
+        let server = AcpServer::new(config, registry, mcp_manager, session_manager, None, None, false, CompactionConfig::default()).unwrap();
         assert!(server.list_tools().is_empty());
     }
 
@@ -2010,7 +2303,7 @@ mod tests {
         let mcp_manager = McpClientManager::new();
         let session_manager = make_session_manager();
 
-        let server = AcpServer::new(config, registry, mcp_manager, session_manager, None, None, false).unwrap();
+        let server = AcpServer::new(config, registry, mcp_manager, session_manager, None, None, false, CompactionConfig::default()).unwrap();
         let tools = server.list_tools();
         assert_eq!(tools.len(), 1);
         assert!(tools.contains(&"mock_tool".to_string()));
@@ -2023,7 +2316,7 @@ mod tests {
         let mcp_manager = McpClientManager::new();
         let session_manager = make_session_manager();
 
-        let server = AcpServer::new(config, registry, mcp_manager, session_manager, None, None, false).unwrap();
+        let server = AcpServer::new(config, registry, mcp_manager, session_manager, None, None, false, CompactionConfig::default()).unwrap();
         let state = server.state();
         assert!(state.tool_registry.list().is_empty());
     }
@@ -2684,6 +2977,7 @@ mod tests {
             workflow_definition: None,
             preload_session_id: None,
             stream: false,
+            compaction: CompactionConfig::default(),
             cancellations: Default::default(),
         };
 
@@ -2732,6 +3026,7 @@ mod tests {
             workflow_definition: None,
             preload_session_id: None,
             stream: false,
+            compaction: CompactionConfig::default(),
             cancellations: Default::default(),
         };
 
@@ -2780,6 +3075,7 @@ mod tests {
             workflow_definition: None,
             preload_session_id: None,
             stream: false,
+            compaction: CompactionConfig::default(),
             cancellations: Default::default(),
         };
 
@@ -2831,6 +3127,7 @@ mod tests {
             workflow_definition: None,
             preload_session_id: None,
             stream: false,
+            compaction: CompactionConfig::default(),
             cancellations: Default::default(),
         };
 
@@ -2881,6 +3178,7 @@ mod tests {
             workflow_definition: None,
             preload_session_id: None,
             stream: false,
+            compaction: CompactionConfig::default(),
             cancellations: Default::default(),
         };
 
@@ -2961,6 +3259,7 @@ mod tests {
             workflow_definition: None,
             preload_session_id: None,
             stream: false,
+            compaction: CompactionConfig::default(),
             cancellations: Default::default(),
         };
 
@@ -3073,6 +3372,7 @@ steps:
             workflow_definition: None,
             preload_session_id: None,
             stream: false,
+            compaction: CompactionConfig::default(),
             cancellations: Default::default(),
         };
 
@@ -3108,6 +3408,7 @@ steps:
             workflow_definition: None,
             preload_session_id: None,
             stream: false,
+            compaction: CompactionConfig::default(),
             cancellations: Default::default(),
         }
     }
@@ -3277,6 +3578,7 @@ steps:
             workflow_definition: None,
             preload_session_id: None,
             stream: false,
+            compaction: CompactionConfig::default(),
             cancellations: Default::default(),
         };
 
@@ -3375,6 +3677,7 @@ steps:
             workflow_definition: None,
             preload_session_id: None,
             stream: false,
+            compaction: CompactionConfig::default(),
             cancellations: Default::default(),
         };
 
@@ -3481,6 +3784,7 @@ steps:
             workflow_definition: None,
             preload_session_id: None,
             stream: false,
+            compaction: CompactionConfig::default(),
             cancellations: Default::default(),
         };
 
@@ -3548,6 +3852,7 @@ steps:
             workflow_definition: None,
             preload_session_id: None,
             stream: false,
+            compaction: CompactionConfig::default(),
             cancellations: Default::default(),
         };
 
@@ -3617,6 +3922,7 @@ steps:
             workflow_definition: None,
             preload_session_id: None,
             stream: false,
+            compaction: CompactionConfig::default(),
             cancellations: Default::default(),
         };
 
@@ -3681,6 +3987,7 @@ steps:
             workflow_definition: None,
             preload_session_id: None,
             stream: false,
+            compaction: CompactionConfig::default(),
             cancellations: Default::default(),
         };
 
@@ -3727,6 +4034,7 @@ steps:
             workflow_definition: None,
             preload_session_id: None,
             stream: false,
+            compaction: CompactionConfig::default(),
             cancellations: Default::default(),
         };
 
@@ -4365,6 +4673,7 @@ steps:
             workflow_definition: None,
             preload_session_id: None,
             stream: false,
+            compaction: CompactionConfig::default(),
             cancellations: Default::default(),
         }
     }
@@ -4554,6 +4863,7 @@ steps:
             workflow_definition: None,
             preload_session_id: None,
             stream: false,
+            compaction: CompactionConfig::default(),
             cancellations: Default::default(),
         };
 
@@ -4596,6 +4906,7 @@ steps:
             workflow_definition: None,
             preload_session_id: None,
             stream: false,
+            compaction: CompactionConfig::default(),
             cancellations: Default::default(),
         };
 
@@ -4630,6 +4941,7 @@ steps:
             workflow_definition: None,
             preload_session_id: None,
             stream: false,
+            compaction: CompactionConfig::default(),
             cancellations: Default::default(),
         };
 
@@ -4663,6 +4975,7 @@ steps:
             workflow_definition: None,
             preload_session_id: None,
             stream: false,
+            compaction: CompactionConfig::default(),
             cancellations: Default::default(),
         };
 
@@ -4699,6 +5012,7 @@ steps:
             workflow_definition: None,
             preload_session_id: None,
             stream: false,
+            compaction: CompactionConfig::default(),
             cancellations: Default::default(),
         };
 
@@ -4751,6 +5065,7 @@ steps:
             workflow_definition: None,
             preload_session_id: None,
             stream: false,
+            compaction: CompactionConfig::default(),
             cancellations: Default::default(),
         };
 
@@ -4792,6 +5107,7 @@ steps:
             workflow_definition: None,
             preload_session_id: None,
             stream: false,
+            compaction: CompactionConfig::default(),
             cancellations: Default::default(),
         };
 
@@ -4834,6 +5150,7 @@ steps:
             workflow_definition: None,
             preload_session_id: None,
             stream: false,
+            compaction: CompactionConfig::default(),
             cancellations: Default::default(),
         };
 
@@ -4878,6 +5195,7 @@ steps:
             workflow_definition: None,
             preload_session_id: None,
             stream: false,
+            compaction: CompactionConfig::default(),
             cancellations: Default::default(),
         };
 
@@ -4919,6 +5237,7 @@ steps:
             workflow_definition: None,
             preload_session_id: None,
             stream: false,
+            compaction: CompactionConfig::default(),
             cancellations: Default::default(),
         };
 
@@ -4955,6 +5274,7 @@ steps:
             workflow_definition: None,
             preload_session_id: Some("preload-test-session".to_string()),
             stream: false,
+            compaction: CompactionConfig::default(),
             cancellations: Default::default(),
         };
 
@@ -4987,6 +5307,7 @@ steps:
             workflow_definition: None,
             preload_session_id: None,
             stream: false,
+            compaction: CompactionConfig::default(),
             cancellations: Default::default(),
         };
 
@@ -5005,6 +5326,7 @@ steps:
             workflow_definition: None,
             preload_session_id: Some("already-loaded".to_string()),
             stream: false,
+            compaction: CompactionConfig::default(),
             cancellations: Default::default(),
         };
 
@@ -5038,6 +5360,7 @@ steps:
             workflow_definition: None,
             preload_session_id: None,
             stream: false,
+            compaction: CompactionConfig::default(),
             cancellations: Default::default(),
         };
 
@@ -5062,6 +5385,7 @@ steps:
             workflow_definition: None,
             preload_session_id: None,
             stream: false,
+            compaction: CompactionConfig::default(),
             cancellations: Default::default(),
         };
 
@@ -5081,7 +5405,7 @@ steps:
         let session_manager = make_session_manager();
 
         let server =
-            AcpServer::new(config, registry, mcp_manager, session_manager, None, Some("my-session".to_string()), false)
+            AcpServer::new(config, registry, mcp_manager, session_manager, None, Some("my-session".to_string()), false, CompactionConfig::default())
                 .unwrap();
         assert_eq!(server.state().preload_session_id, Some("my-session".to_string()));
     }
@@ -5093,7 +5417,7 @@ steps:
         let mcp_manager = McpClientManager::new();
         let session_manager = make_session_manager();
 
-        let server = AcpServer::new(config, registry, mcp_manager, session_manager, None, None, false).unwrap();
+        let server = AcpServer::new(config, registry, mcp_manager, session_manager, None, None, false, CompactionConfig::default()).unwrap();
         assert_eq!(server.state().preload_session_id, None);
     }
 
@@ -5162,6 +5486,7 @@ steps:
             workflow_definition: None,
             preload_session_id: None,
             stream: false,
+            compaction: CompactionConfig::default(),
             cancellations: Default::default(),
         };
 
@@ -5228,6 +5553,7 @@ steps:
             workflow_definition: None,
             preload_session_id: None,
             stream: false,
+            compaction: CompactionConfig::default(),
             cancellations: Default::default(),
         };
         let session_id = DriftSessionId("usage-test".to_string());
@@ -5293,6 +5619,7 @@ steps:
             workflow_definition: None,
             preload_session_id: None,
             stream: false,
+            compaction: CompactionConfig::default(),
             cancellations: Default::default(),
         };
 
@@ -5349,6 +5676,7 @@ steps:
             workflow_definition: None,
             preload_session_id: None,
             stream: false,
+            compaction: CompactionConfig::default(),
             cancellations: Default::default(),
         };
         let session_id = DriftSessionId("toolcall-notif-test".to_string());

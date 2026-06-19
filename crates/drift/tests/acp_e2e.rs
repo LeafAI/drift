@@ -117,6 +117,28 @@ where
     timeout(READ_TIMEOUT, fut).await.expect("timed out waiting for ACP message")
 }
 
+/// Writes an `openai-compatible` config whose `compaction` block keeps only the
+/// 2 most recent messages, so a short history (3 messages) still has something
+/// to summarize when a context-overflow rejection triggers reactive compaction.
+fn write_compaction_config(home: &std::path::Path, base_url: &str) {
+    let dir = home.join(".drift");
+    std::fs::create_dir_all(&dir).unwrap();
+    let yaml = format!(
+        "default_provider: mock\n\
+         providers:\n\
+        \x20 mock:\n\
+        \x20   type: openai-compatible\n\
+        \x20   model: gpt-4o-mini\n\
+        \x20   api_key: test-key\n\
+        \x20   base_url: {base_url}\n\
+        \x20   compaction:\n\
+        \x20     enabled: true\n\
+        \x20     keep_recent_messages: 2\n\
+        \x20     max_rounds: 2\n"
+    );
+    std::fs::write(dir.join("config.yaml"), yaml).unwrap();
+}
+
 /// Spawns `drift acp` with `$HOME` isolated to `home`, pointed at the mock LLM.
 fn spawn_drift(home: &std::path::Path) -> Child {
     Command::new(env!("CARGO_BIN_EXE_drift"))
@@ -964,6 +986,169 @@ async fn acp_binary_streaming_omits_stream_options_by_default() {
     assert!(
         body.get("stream_options").is_none(),
         "default config must not inject stream_options; body: {body}"
+    );
+
+    drop(stdin);
+    let _ = child.kill().await;
+}
+
+/// The stable marker carried by the synthetic summary message drift inserts
+/// after compaction (must match `drift_core::compaction::COMPACTION_MARKER`).
+const COMPACTION_MARKER: &str = "[drift:compaction-summary v1]";
+
+/// An OpenAI-style 400 error body whose message carries a context-length
+/// phrase, so `is_context_overflow` classifies it as a "context too long"
+/// rejection (status 400 + phrase "maximum context length").
+fn context_overflow_error_body() -> Value {
+    json!({
+        "error": {
+            "message": "This model's maximum context length is 8192 tokens. \
+                         However, your messages resulted in 9001 tokens.",
+            "type": "invalid_request_error",
+            "code": "context_length_exceeded"
+        }
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_binary_compacts_and_retries_on_context_overflow() {
+    // Reactive compaction over the real binary. Two prompts build a 3-message
+    // history; the second turn's first LLM call is rejected as context-too-long,
+    // so drift summarizes the oldest message, replaces it with a detectable
+    // marker summary, and retries — finally streaming the canned reply.
+    //
+    // The four LLM calls are distinguished by request *body content*, not order:
+    //   1. Turn-1 prompt (contains MARKER_TURN_ONE only)        -> success reply
+    //   2. Turn-2 first call (contains MARKER_TURN_TWO)          -> 400 overflow
+    //   3. Summarization call (contains "compacting a conversation") -> summary
+    //   4. Retry after compaction (contains COMPACTION_MARKER)   -> final reply
+    // Priorities (lower = higher precedence) resolve overlaps deterministically.
+    const MARKER_TURN_ONE: &str = "MARKER_TURN_ONE_a1";
+    const MARKER_TURN_TWO: &str = "MARKER_TURN_TWO_b2";
+
+    let mock = MockServer::start().await;
+    // 3. Summarization call — highest priority.
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .and(body_string_contains("compacting a conversation"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(chat_completion_body("COMPACTED_SUMMARY_TEXT")),
+        )
+        .with_priority(1)
+        .mount(&mock)
+        .await;
+    // 4. Retry after compaction — body carries the inserted summary marker.
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .and(body_string_contains(COMPACTION_MARKER))
+        .respond_with(ResponseTemplate::new(200).set_body_json(chat_completion_body(MOCK_REPLY)))
+        .with_priority(2)
+        .mount(&mock)
+        .await;
+    // 2. Turn-2 first call — rejected as context-too-long.
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .and(body_string_contains(MARKER_TURN_TWO))
+        .respond_with(ResponseTemplate::new(400).set_body_json(context_overflow_error_body()))
+        .with_priority(3)
+        .mount(&mock)
+        .await;
+    // 1. Fallback — turn-1 prompt succeeds and seeds the history.
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(chat_completion_body("TURN_ONE_REPLY")))
+        .with_priority(4)
+        .mount(&mock)
+        .await;
+
+    let home = TempDir::new().unwrap();
+    write_compaction_config(home.path(), &mock.uri());
+
+    let mut child = spawn_drift(home.path());
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+
+    send(&mut stdin, 1, "initialize", json!({ "protocolVersion": 1, "clientCapabilities": {} }))
+        .await;
+    read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(1))).then(|| v.get("result").cloned())?
+    })
+    .await;
+
+    let cwd = home.path().to_str().expect("temp path is utf-8");
+    send(&mut stdin, 2, "session/new", json!({ "cwd": cwd, "mcpServers": [] })).await;
+    let session_result: Value = read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(2))).then(|| v.get("result").cloned())?
+    })
+    .await;
+    let session_id = session_result["sessionId"].as_str().expect("sessionId").to_string();
+
+    // Turn 1: seed the history with a User+Assistant pair.
+    send(
+        &mut stdin,
+        3,
+        "session/prompt",
+        json!({
+            "sessionId": session_id,
+            "prompt": [{ "type": "text", "text": format!("first {MARKER_TURN_ONE}") }]
+        }),
+    )
+    .await;
+    read_until(&mut reader, |v, _| {
+        if v.get("id") == Some(&json!(3)) {
+            assert!(v.get("error").is_none(), "turn 1 should not error");
+            return v.get("result").is_some().then_some(());
+        }
+        None
+    })
+    .await;
+
+    // Turn 2: first call overflows -> compaction -> retry -> final reply.
+    send(
+        &mut stdin,
+        4,
+        "session/prompt",
+        json!({
+            "sessionId": session_id,
+            "prompt": [{ "type": "text", "text": format!("second {MARKER_TURN_TWO}") }]
+        }),
+    )
+    .await;
+
+    let mut saw_reply = false;
+    let mut saw_stop = false;
+    while !(saw_reply && saw_stop) {
+        let (reply, stop): (bool, bool) = read_until(&mut reader, |v, raw| {
+            let reply = raw.contains(MOCK_REPLY);
+            let stop = v.get("id") == Some(&json!(4)) && v.get("result").is_some();
+            if v.get("id") == Some(&json!(4)) {
+                assert!(
+                    v.get("error").is_none(),
+                    "turn 2 must recover via compaction, not error: {}",
+                    v.get("error").map(|e| e.to_string()).unwrap_or_default()
+                );
+            }
+            (reply || stop).then_some((reply, stop))
+        })
+        .await;
+        saw_reply |= reply;
+        saw_stop |= stop;
+    }
+    assert!(saw_reply, "the post-compaction retry reply must be streamed to the client");
+    assert!(saw_stop, "turn 2 must return a PromptResponse");
+
+    // Decisive assertions on the request log: compaction actually ran.
+    let requests = mock.received_requests().await.unwrap();
+    let bodies: Vec<String> =
+        requests.iter().map(|r| String::from_utf8_lossy(&r.body).into_owned()).collect();
+    assert!(
+        bodies.iter().any(|b| b.contains("compacting a conversation")),
+        "a summarization request must have been issued"
+    );
+    assert!(
+        bodies.iter().any(|b| b.contains(COMPACTION_MARKER)),
+        "the retry request must carry the inserted compaction marker"
     );
 
     drop(stdin);

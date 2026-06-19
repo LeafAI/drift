@@ -6,6 +6,7 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub mod compaction;
 pub mod memory;
 pub mod observers;
 pub mod permissions;
