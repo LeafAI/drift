@@ -235,6 +235,39 @@ servers:
 
 You can also edit this file directly — the `drift mcp` commands are shortcuts.
 
+### Context compaction
+
+Drift recovers from "context too long" provider rejections automatically. The
+behavior is **reactive** (it only fires when a turn is actually rejected — never
+preemptively) and **on by default**.
+
+When a turn overflows, drift:
+
+1. Keeps the leading system/developer messages and the most recent
+   `keep_recent_messages` messages verbatim; tool-call and tool-result pairs are
+   kept together and never split across the boundary.
+2. Summarizes the older middle of the conversation with the LLM into one concise
+   message. The summary is detectable — its user message is prefixed with
+   `[drift:compaction-summary v1]` — and a prior summary is folded back in on
+   re-compaction so history keeps exactly one.
+3. Replaces the summarized messages with that summary in the persisted session,
+   emits an `AgentThoughtChunk` notice to the client, and retries the turn.
+
+If the retry still overflows, drift compacts again with a smaller window (halved
+each round, floored at 2), up to `max_rounds`. If recovery is impossible or the
+summarization call itself fails, the original context-length error is surfaced.
+
+Configure it per provider in `~/.drift/config.yaml` (see API.md for the full key
+table). To opt out and surface the raw error instead:
+
+```yaml
+providers:
+  minimax:
+    type: anthropic-compatible
+    compaction:
+      enabled: false
+```
+
 ## Workflows
 
 Workflows are YAML files that define multi-step agent loops. Each step has a type, configuration, and transition rules that route to the next step.

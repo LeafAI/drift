@@ -101,12 +101,56 @@ pub struct ProviderConfig {
     /// OpenAI-compatible endpoints reject the field, so it stays opt-in.
     #[serde(default)]
     pub stream_include_usage: bool,
+
+    /// Reactive context-compaction policy for this provider. Defaults to
+    /// enabled: when the provider rejects a turn as too long, drift summarizes
+    /// older messages and retries (see `CompactionConfig`).
+    #[serde(default)]
+    pub compaction: CompactionConfig,
 }
 
 impl ProviderConfig {
     /// Returns the effective provider type: explicit `type` field, or the key name.
     pub fn effective_type(&self, key_name: &str) -> String {
         self.r#type.clone().unwrap_or_else(|| key_name.to_string())
+    }
+}
+
+/// Reactive context-compaction policy. On by default: enabling only changes
+/// behavior on a turn that would otherwise hard-error with a context-length
+/// rejection.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompactionConfig {
+    /// Master switch. Default true.
+    #[serde(default = "default_compaction_enabled")]
+    pub enabled: bool,
+    /// Number of most-recent messages kept verbatim on the first round.
+    /// Halved each subsequent round (floored at 2). Default 8.
+    #[serde(default = "default_keep_recent_messages")]
+    pub keep_recent_messages: usize,
+    /// Maximum compaction+retry rounds before surfacing the original error.
+    /// Default 2.
+    #[serde(default = "default_max_rounds")]
+    pub max_rounds: u32,
+}
+
+fn default_compaction_enabled() -> bool {
+    true
+}
+fn default_keep_recent_messages() -> usize {
+    8
+}
+fn default_max_rounds() -> u32 {
+    2
+}
+
+impl Default for CompactionConfig {
+    fn default() -> Self {
+        Self {
+            enabled: default_compaction_enabled(),
+            keep_recent_messages: default_keep_recent_messages(),
+            max_rounds: default_max_rounds(),
+        }
     }
 }
 
@@ -215,6 +259,49 @@ mod tests {
 
     fn parse(yaml: &str) -> DriftConfig {
         serde_yaml::from_str(yaml).unwrap()
+    }
+
+    #[test]
+    fn compaction_defaults_on_when_absent() {
+        let yaml = r#"
+providers:
+  p:
+    model: m
+"#;
+        let cfg = parse(yaml);
+        let c = &cfg.providers.get("p").unwrap().compaction;
+        assert!(c.enabled);
+        assert_eq!(c.keep_recent_messages, 8);
+        assert_eq!(c.max_rounds, 2);
+    }
+
+    #[test]
+    fn compaction_partial_block_fills_defaults() {
+        let yaml = r#"
+providers:
+  p:
+    model: m
+    compaction:
+      keep_recent_messages: 4
+"#;
+        let cfg = parse(yaml);
+        let c = &cfg.providers.get("p").unwrap().compaction;
+        assert!(c.enabled); // default
+        assert_eq!(c.keep_recent_messages, 4); // overridden
+        assert_eq!(c.max_rounds, 2); // default
+    }
+
+    #[test]
+    fn compaction_can_be_disabled() {
+        let yaml = r#"
+providers:
+  p:
+    model: m
+    compaction:
+      enabled: false
+"#;
+        let cfg = parse(yaml);
+        assert!(!cfg.providers.get("p").unwrap().compaction.enabled);
     }
 
     #[test]

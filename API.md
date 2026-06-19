@@ -744,6 +744,29 @@ the terminal SSE chunk carries token usage. Default `false` (opt-in): some
 OpenAI-compatible endpoints reject the field. In `~/.drift/config.yaml`, set it
 per provider via `stream_include_usage: true`.
 
+#### `compaction` (per provider)
+
+Reactive context compaction. **On by default.** When the provider rejects a
+turn because the context is too long, drift summarizes older messages with the
+LLM, replaces them with a single detectable summary
+(`[drift:compaction-summary v1] …`), and retries the turn.
+
+| Key | Type | Default | Meaning |
+|-----|------|---------|---------|
+| `enabled` | bool | `true` | Master switch. Set `false` to surface the raw context-length error instead. |
+| `keep_recent_messages` | int | `8` | Most-recent messages kept verbatim (halved each retry round, floored at 2). |
+| `max_rounds` | int | `2` | Max compaction+retry rounds before surfacing the original error. |
+
+```yaml
+providers:
+  minimax:
+    type: anthropic-compatible
+    compaction:
+      enabled: true
+      keep_recent_messages: 8
+      max_rounds: 2
+```
+
 ### ProviderRegistry
 
 ```rust

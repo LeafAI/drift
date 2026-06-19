@@ -249,6 +249,21 @@ impl SessionManager {
         Ok(())
     }
 
+    /// Replaces a session's entire in-memory message history. Used by reactive
+    /// context compaction to swap the original messages for a compacted set
+    /// (head + summary + recent tail). Errors if the session does not exist.
+    pub async fn replace_messages(
+        &self,
+        id: &SessionId,
+        messages: Vec<Message>,
+    ) -> Result<(), CoreError> {
+        let mut sessions = self.sessions.write().await;
+        let session =
+            sessions.get_mut(id).ok_or_else(|| CoreError::SessionNotFound(id.0.clone()))?;
+        session.messages = messages;
+        Ok(())
+    }
+
     /// Accumulate one turn's token usage into the session's running totals.
     /// No-op if the session does not exist. `total_tokens` grows by the
     /// billable turn total (cache_read + cache_creation + output).
@@ -467,6 +482,31 @@ impl Clone for SessionManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn replace_messages_swaps_history() {
+        use aisdk::core::messages::{Message, UserMessage};
+        let mgr = SessionManager::new();
+        let session = mgr.create_session("t".to_string()).await;
+        let id = session.id;
+        mgr.add_message(&id, Message::User(UserMessage::new("a"))).await.unwrap();
+        mgr.add_message(&id, Message::User(UserMessage::new("b"))).await.unwrap();
+
+        mgr.replace_messages(&id, vec![Message::User(UserMessage::new("only"))])
+            .await
+            .unwrap();
+
+        let msgs = mgr.get_messages(&id).await.unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert!(matches!(&msgs[0], Message::User(u) if u.content == "only"));
+    }
+
+    #[tokio::test]
+    async fn replace_messages_unknown_session_errors() {
+        let mgr = SessionManager::new();
+        let missing = SessionId("nope".to_string());
+        assert!(mgr.replace_messages(&missing, vec![]).await.is_err());
+    }
 
     #[tokio::test]
     async fn test_session_manager_new() {
