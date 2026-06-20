@@ -159,11 +159,7 @@ impl Environment {
         }
         drop(bindings);
 
-        if let Some(parent) = &self.parent {
-            parent.update_in_place(name, value)
-        } else {
-            false
-        }
+        if let Some(parent) = &self.parent { parent.update_in_place(name, value) } else { false }
     }
 
     pub fn has_local(&self, name: &str) -> bool {

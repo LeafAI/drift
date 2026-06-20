@@ -21,15 +21,6 @@ async fn run_script_with_ai(source: &str, ai: &DriftScriptAi) -> InterpretResult
     interp.evaluate(&stmts).await
 }
 
-async fn run_script_with_ai_and_stdlib(source: &str, ai: &DriftScriptAi) -> InterpretResult {
-    let stmts = ScriptParser::new().parse(source).expect("parse failed");
-    let mut interp = Interpreter::new();
-    let registry = drift_script_stdlib::BindingRegistry::new();
-    registry.register_to(&interp);
-    ai.inject_all(&interp.env());
-    interp.evaluate(&stmts).await
-}
-
 fn get_string_field(value: &DriftValue, field: &str) -> Option<String> {
     match value {
         DriftValue::Object(obj) => match obj.get(field) {
@@ -54,16 +45,6 @@ fn get_number_field(value: &DriftValue, field: &str) -> Option<f64> {
     match value {
         DriftValue::Object(obj) => match obj.get(field) {
             Some(DriftValue::Number(n)) => Some(*n),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
-fn get_array_field(value: &DriftValue, field: &str) -> Option<Vec<DriftValue>> {
-    match value {
-        DriftValue::Object(obj) => match obj.get(field) {
-            Some(DriftValue::Array(arr)) => Some(arr.clone()),
             _ => None,
         },
         _ => None,

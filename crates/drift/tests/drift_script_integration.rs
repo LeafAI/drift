@@ -785,7 +785,7 @@ async fn test_fs_read_nonexistent_file_returns_error() {
     let result = run_script_with_stdlib(source).await.unwrap();
 
     if let DriftValue::Object(map) = result {
-        assert!(map.get("error").is_some(), "expected error key in result");
+        assert!(map.contains_key("error"), "expected error key in result");
     } else {
         panic!("expected object, got {:?}", result);
     }
@@ -859,7 +859,7 @@ async fn test_shell_exec_empty_command_returns_error() {
     let result = run_script_with_stdlib(source).await.unwrap();
 
     if let DriftValue::Object(map) = result {
-        assert!(map.get("error").is_some(), "expected error key for empty command");
+        assert!(map.contains_key("error"), "expected error key for empty command");
     } else {
         panic!("expected object, got {:?}", result);
     }

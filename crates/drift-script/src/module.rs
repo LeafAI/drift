@@ -332,21 +332,24 @@ mod tests {
     #[tokio::test]
     async fn test_relative_path_resolution() {
         let tmp = TempModuleDir::new();
-        tmp.write_file("lib.drift", "export const PI = 3.14;");
-        tmp.write_file("main.drift", "import { PI } from './lib.drift'; export const result = PI;");
+        tmp.write_file("lib.drift", "export const VALUE = 1.5;");
+        tmp.write_file(
+            "main.drift",
+            "import { VALUE } from './lib.drift'; export const result = VALUE;",
+        );
 
         let main_path = tmp.path().join("main.drift");
         let mut loader = ModuleLoader::new();
         let module = loader.load(&main_path).await.expect("load failed");
 
         let result = module.get_export("result").expect("export not found");
-        assert!(matches!(result, DriftValue::Number(n) if (n - 3.14).abs() < f64::EPSILON));
+        assert!(matches!(result, DriftValue::Number(n) if (n - 1.5).abs() < f64::EPSILON));
 
         let lib_path = tmp.path().join("lib.drift");
         let lib_canonical = lib_path.canonicalize().expect("canonicalize");
         let lib_module = loader.cache.get(&lib_canonical).expect("lib in cache");
-        let pi = lib_module.get_export("PI").expect("PI not found in lib");
-        assert!(matches!(pi, DriftValue::Number(n) if (n - 3.14).abs() < f64::EPSILON));
+        let value = lib_module.get_export("VALUE").expect("VALUE not found in lib");
+        assert!(matches!(value, DriftValue::Number(n) if (n - 1.5).abs() < f64::EPSILON));
     }
 
     #[tokio::test]

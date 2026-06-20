@@ -24,7 +24,7 @@ mod anthropic_compat;
 pub mod rate_limiter;
 pub mod retry;
 pub use rate_limiter::{RateLimitError, RateLimiter};
-pub use retry::{with_retry, RetryConfig};
+pub use retry::{RetryConfig, with_retry};
 use std::collections::HashMap;
 use std::fmt;
 use std::pin::Pin;
@@ -191,7 +191,7 @@ pub fn create_aisdk_tool(
         description,
         input_schema,
         execute: ToolExecute::from_sync(move |_ctx, input| {
-            execute_fn(input).map_err(|e| aisdk::error::Error::ToolCallError(e))
+            execute_fn(input).map_err(aisdk::error::Error::ToolCallError)
         }),
     }
 }
@@ -248,6 +248,39 @@ pub fn create_filtered_tool_list_from_registry(
         }
     }
     ToolList::new(tools)
+}
+
+/// Builds an aisdk Tool that invokes an MCP tool through the given client.
+///
+/// The MCP tool is namespaced (`server__tool`) and executed asynchronously via
+/// [`ToolExecute::from_async`], so no blocking is needed. A malformed MCP input
+/// schema falls back to an empty object schema rather than dropping the tool.
+pub fn create_mcp_aisdk_tool(
+    info: drift_tools::McpToolInfo,
+    mcp_client: Arc<dyn drift_tools::McpClientProvider + Send + Sync>,
+) -> aisdk::core::tools::Tool {
+    let name = info.name;
+    let description = info.description.unwrap_or_default();
+    let input_schema: schemars::Schema = serde_json::from_value(info.input_schema)
+        .unwrap_or_else(|_| serde_json::from_value(serde_json::json!({"type": "object"})).unwrap());
+
+    let tool_name = name.clone();
+    aisdk::core::tools::Tool {
+        name,
+        description,
+        input_schema,
+        execute: ToolExecute::from_async(move |_ctx, input| {
+            let mcp_client = Arc::clone(&mcp_client);
+            let tool_name = tool_name.clone();
+            async move {
+                mcp_client
+                    .execute_tool(&tool_name, input)
+                    .await
+                    .map(|v| v.to_string())
+                    .map_err(|e| AiSdkError::ToolCallError(e.to_string()))
+            }
+        }),
+    }
 }
 
 // ============================================================================
@@ -469,6 +502,12 @@ pub struct DriftProviderConfig {
     /// reject the field).
     #[serde(default)]
     pub stream_include_usage: bool,
+
+    /// Total context-window size of the model, in tokens. Reported to ACP
+    /// clients as the usage denominator (`UsageUpdate.size`). `None` when
+    /// unknown, in which case clients receive `0` and show no context budget.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u32>,
 }
 
 impl DriftProviderConfig {
@@ -482,6 +521,7 @@ impl DriftProviderConfig {
             max_tokens: None,
             temperature: None,
             stream_include_usage: false,
+            context_window: None,
         }
     }
 
@@ -513,6 +553,13 @@ impl DriftProviderConfig {
     /// (OpenAI chat-completions providers only).
     pub fn with_stream_include_usage(mut self, enabled: bool) -> Self {
         self.stream_include_usage = enabled;
+        self
+    }
+
+    /// Sets the model's total context-window size, reported to ACP clients as
+    /// the usage denominator.
+    pub fn with_context_window(mut self, context_window: u32) -> Self {
+        self.context_window = Some(context_window);
         self
     }
 
@@ -982,7 +1029,12 @@ impl DriftProvider {
                             Ok(v) => (v, false),
                             Err(e) => (serde_json::Value::String(e.to_string()), true),
                         };
-                        ToolResult { name: info.tool.name, content, is_error, id: Some(info.tool.id) }
+                        ToolResult {
+                            name: info.tool.name,
+                            content,
+                            is_error,
+                            id: Some(info.tool.id),
+                        }
                     })
                     .collect()
             })
@@ -1001,7 +1053,14 @@ impl DriftProvider {
             cache_creation_tokens: 0,
         });
 
-        Ok(GenerateResponse { text, tool_calls, tool_results, is_finished, reasoning_content, usage })
+        Ok(GenerateResponse {
+            text,
+            tool_calls,
+            tool_results,
+            is_finished,
+            reasoning_content,
+            usage,
+        })
     }
 
     /// Builds a LanguageModelRequest builder with common configuration.
@@ -1080,9 +1139,7 @@ impl DriftProvider {
         }
 
         if let Some(e) = failure {
-            return Err(DriftProviderError::InitializationError(format!(
-                "streaming failed: {e}"
-            )));
+            return Err(DriftProviderError::InitializationError(format!("streaming failed: {e}")));
         }
 
         Ok(GenerateResponse {
@@ -1994,15 +2051,142 @@ mod tests {
         assert!(schema_json["properties"].is_object());
     }
 
+    struct FakeMcpClient {
+        captured: std::sync::Mutex<Option<(String, serde_json::Value)>>,
+        reply: serde_json::Value,
+    }
+
+    impl drift_tools::McpClientProvider for FakeMcpClient {
+        fn execute_tool<'a>(
+            &'a self,
+            tool_name: &'a str,
+            arguments: serde_json::Value,
+        ) -> Pin<
+            Box<
+                dyn std::future::Future<Output = Result<serde_json::Value, drift_tools::McpError>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            *self.captured.lock().unwrap() = Some((tool_name.to_string(), arguments));
+            let reply = self.reply.clone();
+            Box::pin(async move { Ok(reply) })
+        }
+
+        fn list_tools_with_schema<'a>(
+            &'a self,
+        ) -> Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<Vec<drift_tools::McpToolInfo>, drift_tools::McpError>,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async move { Ok(Vec::new()) })
+        }
+
+        fn connect_stdio<'a>(
+            &'a self,
+            _name: String,
+            _command: String,
+            _args: Vec<String>,
+        ) -> Pin<Box<dyn std::future::Future<Output = Result<(), drift_tools::McpError>> + Send + 'a>>
+        {
+            Box::pin(async move { Ok(()) })
+        }
+
+        fn connect_http<'a>(
+            &'a self,
+            _name: String,
+            _url: String,
+            _auth_header: Option<String>,
+        ) -> Pin<Box<dyn std::future::Future<Output = Result<(), drift_tools::McpError>> + Send + 'a>>
+        {
+            Box::pin(async move { Ok(()) })
+        }
+
+        fn disconnect<'a>(
+            &'a self,
+            _name: String,
+        ) -> Pin<Box<dyn std::future::Future<Output = Result<(), drift_tools::McpError>> + Send + 'a>>
+        {
+            Box::pin(async move { Ok(()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn create_mcp_aisdk_tool_preserves_metadata_and_invokes_client() {
+        use aisdk::core::tools::ToolContext;
+
+        let info = drift_tools::McpToolInfo {
+            name: "files__read".to_string(),
+            description: Some("Read a file".to_string()),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": { "path": { "type": "string" } }
+            }),
+        };
+        let client = Arc::new(FakeMcpClient {
+            captured: std::sync::Mutex::new(None),
+            reply: serde_json::json!({ "content": "hello" }),
+        });
+
+        let tool = create_mcp_aisdk_tool(
+            info,
+            Arc::clone(&client) as Arc<dyn drift_tools::McpClientProvider + Send + Sync>,
+        );
+
+        assert_eq!(tool.name, "files__read");
+        assert_eq!(tool.description, "Read a file");
+        let schema_json = serde_json::to_value(&tool.input_schema).unwrap();
+        assert_eq!(schema_json["type"], "object");
+
+        let out = tool
+            .execute
+            .call(ToolContext::default(), serde_json::json!({ "path": "/tmp/x" }))
+            .await
+            .expect("tool call succeeds");
+        assert!(out.contains("hello"));
+
+        let captured = client.captured.lock().unwrap();
+        let (name, args) = captured.as_ref().expect("execute_tool was called");
+        assert_eq!(name, "files__read");
+        assert_eq!(args["path"], "/tmp/x");
+    }
+
+    #[tokio::test]
+    async fn create_mcp_aisdk_tool_falls_back_on_invalid_schema() {
+        let info = drift_tools::McpToolInfo {
+            name: "srv__tool".to_string(),
+            description: None,
+            input_schema: serde_json::json!("not-a-schema-object"),
+        };
+        let client = Arc::new(FakeMcpClient {
+            captured: std::sync::Mutex::new(None),
+            reply: serde_json::Value::Null,
+        });
+
+        let tool = create_mcp_aisdk_tool(
+            info,
+            client as Arc<dyn drift_tools::McpClientProvider + Send + Sync>,
+        );
+        assert_eq!(tool.description, "");
+        let schema_json = serde_json::to_value(&tool.input_schema).unwrap();
+        assert_eq!(schema_json["type"], "object");
+    }
+
     #[tokio::test]
     async fn drain_stream_aggregates_text_reasoning_and_tool_calls() {
         use aisdk::core::language_model::LanguageModelStreamChunkType as C;
         use aisdk::core::tools::{ToolCallInfo, ToolDetails, ToolResultInfo};
 
         // Build a synthetic chunk sequence: reasoning, text, then a tool call+result.
-        let mut call = ToolCallInfo::default();
-        call.tool = ToolDetails { name: "search".into(), id: "call-1".into() };
-        call.input = serde_json::json!({ "q": "rust" });
+        let call = ToolCallInfo {
+            tool: ToolDetails { name: "search".into(), id: "call-1".into() },
+            input: serde_json::json!({ "q": "rust" }),
+            ..Default::default()
+        };
 
         let result = ToolResultInfo {
             tool: ToolDetails { name: "search".into(), id: "call-1".into() },
@@ -2040,18 +2224,15 @@ mod tests {
         while let Ok(d) = rx.try_recv() {
             deltas.push(d);
         }
-        assert_eq!(deltas, vec![
-            StreamDelta::Reasoning("think".into()),
-            StreamDelta::Text("answer".into()),
-        ]);
+        assert_eq!(
+            deltas,
+            vec![StreamDelta::Reasoning("think".into()), StreamDelta::Text("answer".into()),]
+        );
     }
 
     #[tokio::test]
     async fn mock_provider_streaming_default_emits_whole_text_once() {
-        let resp = GenerateResponse {
-            text: "hello world".to_string(),
-            ..Default::default()
-        };
+        let resp = GenerateResponse { text: "hello world".to_string(), ..Default::default() };
         let mut provider = MockProvider::new(vec![resp]);
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<StreamDelta>();
 
@@ -2067,7 +2248,10 @@ mod tests {
                 collected.push_str(&t);
             }
         }
-        assert_eq!(collected, "hello world", "default impl streams the whole text as one Text delta");
+        assert_eq!(
+            collected, "hello world",
+            "default impl streams the whole text as one Text delta"
+        );
     }
 
     // ========================================================================

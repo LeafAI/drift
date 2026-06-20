@@ -49,9 +49,7 @@ pub fn plan_compaction(messages: &[Message], keep_recent: usize) -> CompactionPl
 
     // 1. Head: leading System/Developer messages.
     let mut head_end = 0;
-    while head_end < n
-        && matches!(messages[head_end], Message::System(_) | Message::Developer(_))
-    {
+    while head_end < n && matches!(messages[head_end], Message::System(_) | Message::Developer(_)) {
         head_end += 1;
     }
 
@@ -115,36 +113,21 @@ mod tests {
 
     #[test]
     fn system_kept_in_head_recent_in_tail() {
-        let msgs = vec![
-            sys("s"),
-            user("u1"),
-            asst("a1"),
-            user("u2"),
-            asst("a2"),
-            user("u3"),
-            asst("a3"),
-        ];
+        let msgs =
+            vec![sys("s"), user("u1"), asst("a1"), user("u2"), asst("a2"), user("u3"), asst("a3")];
         let plan = plan_compaction(&msgs, 2);
         assert!(matches!(plan.head.first(), Some(Message::System(_))));
         assert_eq!(plan.tail.len(), 2);
         assert!(!plan.summarize.is_empty());
         // total preserved
-        assert_eq!(
-            plan.head.len() + plan.summarize.len() + plan.tail.len(),
-            msgs.len()
-        );
+        assert_eq!(plan.head.len() + plan.summarize.len() + plan.tail.len(), msgs.len());
     }
 
     #[test]
     fn tool_pair_not_split_across_summarize_tail_boundary() {
         // boundary at keep_recent=1 would otherwise put the Tool result in tail
         // and leave the Assistant tool-call in summarize.
-        let msgs = vec![
-            sys("s"),
-            user("u1"),
-            asst_toolcall("read_file"),
-            tool_result("read_file"),
-        ];
+        let msgs = vec![sys("s"), user("u1"), asst_toolcall("read_file"), tool_result("read_file")];
         let plan = plan_compaction(&msgs, 1);
         // tail must not begin with a Tool message orphaned from its call
         if let Some(Message::Tool(_)) = plan.tail.first() {
@@ -174,23 +157,17 @@ mod tests {
             .iter()
             .any(|m| matches!(m, Message::User(u) if u.content.starts_with(COMPACTION_MARKER)));
         assert!(!in_head && !in_tail);
-        assert!(plan
-            .summarize
-            .iter()
-            .any(|m| matches!(m, Message::User(u) if u.content.starts_with(COMPACTION_MARKER))));
+        assert!(
+            plan.summarize
+                .iter()
+                .any(|m| matches!(m, Message::User(u) if u.content.starts_with(COMPACTION_MARKER)))
+        );
     }
 
     #[test]
     fn smaller_keep_recent_summarizes_more() {
-        let msgs = vec![
-            sys("s"),
-            user("u1"),
-            asst("a1"),
-            user("u2"),
-            asst("a2"),
-            user("u3"),
-            asst("a3"),
-        ];
+        let msgs =
+            vec![sys("s"), user("u1"), asst("a1"), user("u2"), asst("a2"), user("u3"), asst("a3")];
         let big = plan_compaction(&msgs, 4);
         let small = plan_compaction(&msgs, 2);
         assert!(small.summarize.len() >= big.summarize.len());

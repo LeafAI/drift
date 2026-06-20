@@ -92,7 +92,7 @@ enum SessionCommands {
 
 #[derive(Parser, Debug)]
 struct McpArgs {
-    /// Use global config (~/.drift/mcp_servers.yaml) instead of project config
+    /// Use global config (~/.drift/mcp.yaml) instead of project config
     #[arg(long, global = true)]
     global: bool,
 
@@ -305,6 +305,8 @@ pub(crate) fn build_tool_registry(cfg: &config::DriftConfig) -> ToolRegistry {
     tool_registry
 }
 
+/// Connect all enabled MCP servers from config once, for runtimes that do not
+/// run the ACP config poller (e.g. the `drift run` script path).
 pub async fn auto_connect_mcp_servers(mcp_client_manager: &McpClientManager) {
     match McpServersConfig::load_all() {
         Ok(entries) => {
@@ -350,11 +352,9 @@ async fn run_acp(args: AcpArgs) -> Result<(), Box<dyn Error>> {
     let model = cfg.resolve_model(&provider_name, args.model.as_deref());
     let api_key = cfg.resolve_api_key(&provider_name, args.api_key.as_deref());
     let base_url = cfg.resolve_base_url(&provider_name, args.base_url.as_deref());
-    let stream_include_usage = cfg
-        .providers
-        .get(&provider_name)
-        .map(|pc| pc.stream_include_usage)
-        .unwrap_or(false);
+    let stream_include_usage =
+        cfg.providers.get(&provider_name).map(|pc| pc.stream_include_usage).unwrap_or(false);
+    let context_window = cfg.providers.get(&provider_name).and_then(|pc| pc.context_window);
 
     tracing::info!("Starting Drift ACP server...");
     tracing::info!("Provider: {}, Model: {}", provider_name, model);
@@ -362,6 +362,9 @@ async fn run_acp(args: AcpArgs) -> Result<(), Box<dyn Error>> {
 
     let mut provider_config = DriftProviderConfig::new(provider_type, model)
         .with_stream_include_usage(stream_include_usage);
+    if let Some(cw) = context_window {
+        provider_config = provider_config.with_context_window(cw);
+    }
 
     if let Some(k) = api_key {
         provider_config = provider_config.with_api_key(k);
@@ -409,14 +412,10 @@ async fn run_acp(args: AcpArgs) -> Result<(), Box<dyn Error>> {
         )
     };
 
-    let compaction = cfg
-        .providers
-        .get(&provider_name)
-        .map(|pc| pc.compaction.clone())
-        .unwrap_or_default();
+    let compaction =
+        cfg.providers.get(&provider_name).map(|pc| pc.compaction.clone()).unwrap_or_default();
 
     let mcp_client_manager = McpClientManager::new();
-    auto_connect_mcp_servers(&mcp_client_manager).await;
     let server = AcpServer::new(
         provider_config,
         tool_registry,
@@ -428,6 +427,8 @@ async fn run_acp(args: AcpArgs) -> Result<(), Box<dyn Error>> {
         compaction,
     )
     .map_err(|e| format!("Failed to create ACP server: {}", e))?;
+
+    server.start_mcp_config_polling().await;
 
     tracing::info!("ACP server created, starting stdio transport...");
 
@@ -488,14 +489,15 @@ async fn run_loops(args: LoopsArgs) -> Result<(), Box<dyn Error>> {
             .unwrap_or_else(|| provider_name.clone());
         let model = cfg.resolve_model(&provider_name, args.model.as_deref());
         let api_key = cfg.resolve_api_key(&provider_name, args.api_key.as_deref());
-        let stream_include_usage = cfg
-            .providers
-            .get(&provider_name)
-            .map(|pc| pc.stream_include_usage)
-            .unwrap_or(false);
+        let stream_include_usage =
+            cfg.providers.get(&provider_name).map(|pc| pc.stream_include_usage).unwrap_or(false);
+        let context_window = cfg.providers.get(&provider_name).and_then(|pc| pc.context_window);
 
         let mut provider_config = DriftProviderConfig::new(provider_type, model)
             .with_stream_include_usage(stream_include_usage);
+        if let Some(cw) = context_window {
+            provider_config = provider_config.with_context_window(cw);
+        }
 
         if let Some(k) = api_key {
             provider_config = provider_config.with_api_key(k);
@@ -508,14 +510,10 @@ async fn run_loops(args: LoopsArgs) -> Result<(), Box<dyn Error>> {
             project_name,
         );
 
-        let compaction = cfg
-            .providers
-            .get(&provider_name)
-            .map(|pc| pc.compaction.clone())
-            .unwrap_or_default();
+        let compaction =
+            cfg.providers.get(&provider_name).map(|pc| pc.compaction.clone()).unwrap_or_default();
 
         let mcp_client_manager = McpClientManager::new();
-        auto_connect_mcp_servers(&mcp_client_manager).await;
         let server = AcpServer::new(
             provider_config,
             tool_registry,
@@ -527,6 +525,8 @@ async fn run_loops(args: LoopsArgs) -> Result<(), Box<dyn Error>> {
             compaction,
         )
         .map_err(|e| format!("Failed to create ACP server: {}", e))?;
+
+        server.start_mcp_config_polling().await;
 
         let result = acp_server::AcpServer::run_workflow(
             server.state().clone(),
@@ -1291,7 +1291,6 @@ mod tests {
             description: None,
             enabled: true,
             env: std::collections::HashMap::new(),
-            ..Default::default()
         }
     }
 
@@ -1453,7 +1452,6 @@ mod tests {
                 description: None,
                 enabled: true,
                 env: std::collections::HashMap::new(),
-                ..Default::default()
             },
             drift_tools::McpServerConfig {
                 name: "disabled-srv".to_string(),
@@ -1469,7 +1467,6 @@ mod tests {
                 description: None,
                 enabled: false,
                 env: std::collections::HashMap::new(),
-                ..Default::default()
             },
         ]);
         super::save_config_at(&config, false, Some(dir.path())).unwrap();

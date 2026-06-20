@@ -171,7 +171,9 @@ impl AnthropicCompatClient {
     /// assembled from content_block_start (id/name) + input_json_delta
     /// (concatenated partial JSON) + content_block_stop.
     pub(crate) async fn aggregate_sse_stream(
-        mut byte_stream: Pin<Box<dyn Stream<Item = Result<bytes::Bytes, DriftProviderError>> + Send>>,
+        mut byte_stream: Pin<
+            Box<dyn Stream<Item = Result<bytes::Bytes, DriftProviderError>> + Send>,
+        >,
         sink: &tokio::sync::mpsc::UnboundedSender<crate::StreamDelta>,
     ) -> DriftProviderResult<GenerateResponse> {
         let mut state = SseParserState::default();
@@ -188,23 +190,23 @@ impl AnthropicCompatClient {
             while let Some((event, data)) = parse_next_sse_event(&mut state.buffer) {
                 match event.as_str() {
                     "message_start" => {
-                        if let Ok(ms) = serde_json::from_str::<SseMessageStart>(&data) {
-                            if let Some(u) = ms.message.usage {
-                                usage = Some(crate::TokenUsage {
-                                    input_tokens: u.input_tokens as u64,
-                                    output_tokens: u.output_tokens as u64,
-                                    cache_read_tokens: u.cache_read_input_tokens as u64,
-                                    cache_creation_tokens: u.cache_creation_input_tokens as u64,
-                                });
-                            }
+                        if let Ok(ms) = serde_json::from_str::<SseMessageStart>(&data)
+                            && let Some(u) = ms.message.usage
+                        {
+                            usage = Some(crate::TokenUsage {
+                                input_tokens: u.input_tokens as u64,
+                                output_tokens: u.output_tokens as u64,
+                                cache_read_tokens: u.cache_read_input_tokens as u64,
+                                cache_creation_tokens: u.cache_creation_input_tokens as u64,
+                            });
                         }
                     }
                     "message_delta" => {
-                        if let Ok(md) = serde_json::from_str::<SseMessageDelta>(&data) {
-                            if let Some(out) = md.usage {
-                                let entry = usage.get_or_insert_with(Default::default);
-                                entry.output_tokens = out.output_tokens as u64;
-                            }
+                        if let Ok(md) = serde_json::from_str::<SseMessageDelta>(&data)
+                            && let Some(out) = md.usage
+                        {
+                            let entry = usage.get_or_insert_with(Default::default);
+                            entry.output_tokens = out.output_tokens as u64;
                         }
                     }
                     _ => {}
@@ -228,8 +230,8 @@ impl AnthropicCompatClient {
                     }
                     Some(SseDelta::BlockStop) => {
                         if let Some((id, name, json)) = open_tool.take() {
-                            let arguments = serde_json::from_str(&json)
-                                .unwrap_or(serde_json::Value::Null);
+                            let arguments =
+                                serde_json::from_str(&json).unwrap_or(serde_json::Value::Null);
                             tool_calls.push(ToolCall { name, arguments, id: Some(id) });
                         }
                     }
@@ -702,10 +704,17 @@ mod tests {
     #[test]
     fn classify_sse_delta_distinguishes_text_thinking_and_tool_use() {
         let text = r#"{"type":"content_block_delta","delta":{"type":"text_delta","text":"Hi"}}"#;
-        assert_eq!(classify_sse_delta("content_block_delta", text), Some(SseDelta::Text("Hi".into())));
+        assert_eq!(
+            classify_sse_delta("content_block_delta", text),
+            Some(SseDelta::Text("Hi".into()))
+        );
 
-        let think = r#"{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"hmm"}}"#;
-        assert_eq!(classify_sse_delta("content_block_delta", think), Some(SseDelta::Reasoning("hmm".into())));
+        let think =
+            r#"{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"hmm"}}"#;
+        assert_eq!(
+            classify_sse_delta("content_block_delta", think),
+            Some(SseDelta::Reasoning("hmm".into()))
+        );
 
         let start = r#"{"type":"content_block_start","content_block":{"type":"tool_use","id":"t1","name":"search"}}"#;
         assert_eq!(
@@ -714,7 +723,10 @@ mod tests {
         );
 
         let input = r#"{"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":"{\"q\":"}}"#;
-        assert_eq!(classify_sse_delta("content_block_delta", input), Some(SseDelta::ToolInputJson("{\"q\":".into())));
+        assert_eq!(
+            classify_sse_delta("content_block_delta", input),
+            Some(SseDelta::ToolInputJson("{\"q\":".into()))
+        );
 
         assert_eq!(classify_sse_delta("content_block_stop", "{}"), Some(SseDelta::BlockStop));
         assert_eq!(classify_sse_delta("message_stop", "{}"), None);
@@ -748,10 +760,13 @@ event: content_block_stop\ndata: {}\n\n";
         while let Ok(d) = rx.try_recv() {
             deltas.push(d);
         }
-        assert_eq!(deltas, vec![
-            crate::StreamDelta::Reasoning("reason".into()),
-            crate::StreamDelta::Text("hi".into()),
-        ]);
+        assert_eq!(
+            deltas,
+            vec![
+                crate::StreamDelta::Reasoning("reason".into()),
+                crate::StreamDelta::Text("hi".into()),
+            ]
+        );
     }
 
     #[test]
@@ -1004,7 +1019,10 @@ event: message_stop\ndata: {}\n\n";
         assert_eq!(usage.input_tokens, 50);
         assert_eq!(usage.cache_creation_tokens, 7);
         assert_eq!(usage.cache_read_tokens, 3);
-        assert_eq!(usage.output_tokens, 12, "message_delta output_tokens override the initial value");
+        assert_eq!(
+            usage.output_tokens, 12,
+            "message_delta output_tokens override the initial value"
+        );
         assert_eq!(usage.total(), 3 + 7 + 12);
     }
 

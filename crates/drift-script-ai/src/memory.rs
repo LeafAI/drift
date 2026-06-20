@@ -312,7 +312,7 @@ mod tests {
         match result {
             DriftValue::Object(obj) => {
                 assert!(matches!(obj.get("success").unwrap(), DriftValue::Bool(true)));
-                assert!(obj.get("id").is_some());
+                assert!(obj.contains_key("id"));
             }
             _ => panic!("Expected Object result"),
         }

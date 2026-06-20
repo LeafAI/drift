@@ -134,7 +134,7 @@ async fn test_conversation_send_invalid_input_returns_error() {
             if let DriftValue::Bool(success) = obj.get("success").unwrap() {
                 assert!(!*success);
             }
-            assert!(obj.get("error").is_some());
+            assert!(obj.contains_key("error"));
         }
         _ => panic!("Expected Object result"),
     }
@@ -330,10 +330,8 @@ async fn test_conversation_feeds_real_tool_results_into_history() {
     .await;
 
     let history = conv.history().await;
-    let tool_msg = history
-        .iter()
-        .find(|m| m.role == "tool")
-        .expect("expected a tool-role message in history");
+    let tool_msg =
+        history.iter().find(|m| m.role == "tool").expect("expected a tool-role message in history");
     assert!(
         tool_msg.content.contains("72F and sunny"),
         "tool message must carry the real tool output, got: {}",
@@ -388,10 +386,8 @@ async fn test_conversation_tool_result_preserves_id_and_name() {
     .await;
 
     let history = conv.history().await;
-    let tool_msg = history
-        .iter()
-        .find(|m| m.role == "tool")
-        .expect("expected a tool-role message in history");
+    let tool_msg =
+        history.iter().find(|m| m.role == "tool").expect("expected a tool-role message in history");
     assert_eq!(
         tool_msg.tool_call_id.as_deref(),
         Some("call-xyz"),
@@ -443,7 +439,11 @@ async fn test_conversation_error_tool_result_marked_in_history() {
 
     let history = conv.history().await;
     let tool_msg = history.iter().find(|m| m.role == "tool").expect("expected a tool-role message");
-    assert!(tool_msg.content.contains("failed"), "error result must be flagged: {}", tool_msg.content);
+    assert!(
+        tool_msg.content.contains("failed"),
+        "error result must be flagged: {}",
+        tool_msg.content
+    );
     assert!(tool_msg.content.contains("permission denied"));
 }
 
@@ -512,7 +512,7 @@ async fn test_llm_conversation_binding_exists() {
     let llm_obj = env.get("llm").unwrap();
     match llm_obj {
         DriftValue::Object(obj) => {
-            assert!(obj.get("conversation").is_some());
+            assert!(obj.contains_key("conversation"));
         }
         _ => panic!("Expected Object for llm"),
     }
@@ -699,7 +699,7 @@ async fn test_conversation_object_append_invalid_args() {
                             if let DriftValue::Bool(success) = res_obj.get("success").unwrap() {
                                 assert!(!*success);
                             }
-                            assert!(res_obj.get("error").is_some());
+                            assert!(res_obj.contains_key("error"));
                         }
                         _ => panic!("Expected Object result"),
                     }
@@ -825,10 +825,8 @@ async fn test_conversation_with_registry_resolves_tools() {
     // The provider returned a tool call with no executed result, so the
     // conversation must execute the tool via the registry and feed the real
     // output back — not a placeholder echo of the arguments.
-    let tool_msg = history
-        .iter()
-        .find(|m| m.role == "tool")
-        .expect("expected a tool-role message in history");
+    let tool_msg =
+        history.iter().find(|m| m.role == "tool").expect("expected a tool-role message in history");
     assert!(
         tool_msg.content.contains("72F") && tool_msg.content.contains("sunny"),
         "tool message must carry executed tool output, got: {}",
@@ -1334,9 +1332,7 @@ async fn test_conversation_compact_does_not_orphan_tool_result_from_tool_call() 
             let id = msg.tool_call_id.clone().unwrap_or_default();
             let has_matching_call = history[..i].iter().any(|m| {
                 m.role == "assistant"
-                    && m.tool_calls
-                        .as_ref()
-                        .is_some_and(|tcs| tcs.iter().any(|tc| tc.id == id))
+                    && m.tool_calls.as_ref().is_some_and(|tcs| tcs.iter().any(|tc| tc.id == id))
             });
             assert!(
                 has_matching_call,
@@ -1708,7 +1704,7 @@ async fn test_conversation_read_errors() {
             if let DriftValue::Bool(success) = obj.get("success").unwrap() {
                 assert!(!*success);
             }
-            assert!(obj.get("error").is_some());
+            assert!(obj.contains_key("error"));
         }
         _ => panic!("Expected error Object"),
     }

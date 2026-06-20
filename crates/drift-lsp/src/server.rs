@@ -961,10 +961,10 @@ impl LanguageServer for Backend {
             let position = params.text_document_position.position;
 
             // If cursor is after a dot (member access), offer member completions
-            if let Some(parent) = Self::get_member_access_parent(text, &position) {
-                if let Some(members) = Self::get_member_completions(&parent) {
-                    return Ok(Some(CompletionResponse::Array(members)));
-                }
+            if let Some(parent) = Self::get_member_access_parent(text, &position)
+                && let Some(members) = Self::get_member_completions(&parent)
+            {
+                return Ok(Some(CompletionResponse::Array(members)));
             }
         }
 
@@ -978,18 +978,17 @@ impl LanguageServer for Backend {
 
         if let Some(text) = self.documents.read().unwrap().get(&uri) {
             // Try member hover first: "process.args" → hover on "args"
-            if let Some(parent) = Self::get_member_access_parent(text, &position) {
-                if let Some(ident) = self.get_identifier_at_position(text, position) {
-                    if let Some(doc) = Self::find_member_doc(&parent, &ident) {
-                        return Ok(Some(Hover {
-                            contents: HoverContents::Markup(MarkupContent {
-                                kind: MarkupKind::Markdown,
-                                value: doc,
-                            }),
-                            range: None,
-                        }));
-                    }
-                }
+            if let Some(parent) = Self::get_member_access_parent(text, &position)
+                && let Some(ident) = self.get_identifier_at_position(text, position)
+                && let Some(doc) = Self::find_member_doc(&parent, &ident)
+            {
+                return Ok(Some(Hover {
+                    contents: HoverContents::Markup(MarkupContent {
+                        kind: MarkupKind::Markdown,
+                        value: doc,
+                    }),
+                    range: None,
+                }));
             }
 
             // Fall back to simple identifier hover
@@ -1228,15 +1227,15 @@ fn collect_definitions(
             }
             Stmt::Try { body, catch_var, catch_body, finally, span } => {
                 defs.extend(collect_definitions(body, source, span.start, span.end));
-                if let Some(name) = catch_var {
-                    if let Some(offset) = find_name_offset(source, span.start, span.end, name) {
-                        defs.push(DefEntry {
-                            name: name.clone(),
-                            def_offset: offset,
-                            scope_start: span.start,
-                            scope_end: span.end,
-                        });
-                    }
+                if let Some(name) = catch_var
+                    && let Some(offset) = find_name_offset(source, span.start, span.end, name)
+                {
+                    defs.push(DefEntry {
+                        name: name.clone(),
+                        def_offset: offset,
+                        scope_start: span.start,
+                        scope_end: span.end,
+                    });
                 }
                 if let Some(cb) = catch_body {
                     defs.extend(collect_definitions(cb, source, span.start, span.end));

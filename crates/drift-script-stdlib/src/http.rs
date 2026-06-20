@@ -212,7 +212,7 @@ mod tests {
     async fn test_http_get_missing_url() {
         let result = call_native(&native_http_get(), vec![]).await;
         if let DriftValue::Object(map) = result {
-            assert!(map.get("error").is_some());
+            assert!(map.contains_key("error"));
         } else {
             panic!("expected error object");
         }
@@ -224,7 +224,7 @@ mod tests {
             call_native(&native_http_get(), vec![DriftValue::String(Arc::new("".to_string()))])
                 .await;
         if let DriftValue::Object(map) = result {
-            assert!(map.get("error").is_some());
+            assert!(map.contains_key("error"));
         } else {
             panic!("expected error object");
         }
@@ -234,7 +234,7 @@ mod tests {
     async fn test_http_get_wrong_type() {
         let result = call_native(&native_http_get(), vec![DriftValue::Number(42.0)]).await;
         if let DriftValue::Object(map) = result {
-            assert!(map.get("error").is_some());
+            assert!(map.contains_key("error"));
         } else {
             panic!("expected error object");
         }
@@ -299,7 +299,7 @@ mod tests {
         .await;
 
         if let DriftValue::Object(map) = result {
-            assert!(map.get("error").is_some());
+            assert!(map.contains_key("error"));
         } else {
             panic!("expected error object");
         }
@@ -401,7 +401,7 @@ mod tests {
         .await;
 
         if let DriftValue::Object(map) = result {
-            assert!(map.get("error").is_some());
+            assert!(map.contains_key("error"));
         } else {
             panic!("expected error object");
         }
@@ -411,7 +411,7 @@ mod tests {
     async fn test_http_fetch_missing_url() {
         let result = call_native(&native_http_fetch(), vec![]).await;
         if let DriftValue::Object(map) = result {
-            assert!(map.get("error").is_some());
+            assert!(map.contains_key("error"));
         } else {
             panic!("expected error object");
         }
@@ -423,7 +423,7 @@ mod tests {
             call_native(&native_http_fetch(), vec![DriftValue::String(Arc::new("".to_string()))])
                 .await;
         if let DriftValue::Object(map) = result {
-            assert!(map.get("error").is_some());
+            assert!(map.contains_key("error"));
         } else {
             panic!("expected error object");
         }
@@ -441,7 +441,7 @@ mod tests {
         .await;
 
         if let DriftValue::Object(map) = result {
-            assert!(map.get("error").is_some());
+            assert!(map.contains_key("error"));
         } else {
             panic!("expected error object");
         }

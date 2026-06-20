@@ -728,9 +728,9 @@ mod tests {
         let result = FileInfoTool.execute(&input).unwrap();
 
         assert_eq!(result["size"].as_u64().unwrap(), 11);
-        assert_eq!(result["is_file"].as_bool().unwrap(), true);
-        assert_eq!(result["is_directory"].as_bool().unwrap(), false);
-        assert_eq!(result["is_symlink"].as_bool().unwrap(), false);
+        assert!(result["is_file"].as_bool().unwrap());
+        assert!(!result["is_directory"].as_bool().unwrap());
+        assert!(!result["is_symlink"].as_bool().unwrap());
         assert!(result["modified"].is_number());
     }
 
@@ -741,9 +741,9 @@ mod tests {
         let input = serde_json::json!({"path": dir.path().to_str().unwrap()});
         let result = FileInfoTool.execute(&input).unwrap();
 
-        assert_eq!(result["is_file"].as_bool().unwrap(), false);
-        assert_eq!(result["is_directory"].as_bool().unwrap(), true);
-        assert_eq!(result["is_symlink"].as_bool().unwrap(), false);
+        assert!(!result["is_file"].as_bool().unwrap());
+        assert!(result["is_directory"].as_bool().unwrap());
+        assert!(!result["is_symlink"].as_bool().unwrap());
     }
 
     #[test]
@@ -829,10 +829,7 @@ mod tests {
 
         // Explicit sub-path deny: the secret/ file is subtracted from results.
         let mut denied = allow_only.clone();
-        denied.deny(format!(
-            "fs:read:{}*",
-            normalize_path_lexically(&subdir.to_string_lossy())
-        ));
+        denied.deny(format!("fs:read:{}*", normalize_path_lexically(&subdir.to_string_lossy())));
         let denied_result = FileGrepTool.execute_with_permissions(&input, Some(&denied)).unwrap();
         assert_eq!(denied_result["total_files"].as_u64().unwrap(), 1);
         let only_file = denied_result["files"][0]["file"].as_str().unwrap();

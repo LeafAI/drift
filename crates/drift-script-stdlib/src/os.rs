@@ -88,7 +88,7 @@ mod tests {
     async fn test_os_sleep_negative() {
         let result = call_native(&native_os_sleep(), vec![DriftValue::Number(-10.0)]).await;
         if let DriftValue::Object(map) = result {
-            assert!(map.get("error").is_some());
+            assert!(map.contains_key("error"));
         } else {
             panic!("expected error object");
         }
@@ -98,7 +98,7 @@ mod tests {
     async fn test_os_sleep_no_args() {
         let result = call_native(&native_os_sleep(), vec![]).await;
         if let DriftValue::Object(map) = result {
-            assert!(map.get("error").is_some());
+            assert!(map.contains_key("error"));
         } else {
             panic!("expected error object");
         }
@@ -110,7 +110,7 @@ mod tests {
         // (which slips past `ms < 0.0`) and surface a catchable error instead.
         let result = call_native(&native_os_sleep(), vec![DriftValue::Number(f64::NAN)]).await;
         if let DriftValue::Object(map) = result {
-            assert!(map.get("error").is_some());
+            assert!(map.contains_key("error"));
         } else {
             panic!("expected error object, got {:?}", result);
         }
@@ -121,7 +121,7 @@ mod tests {
         // A value large enough to overflow `Duration` must error, not abort.
         let result = call_native(&native_os_sleep(), vec![DriftValue::Number(f64::MAX)]).await;
         if let DriftValue::Object(map) = result {
-            assert!(map.get("error").is_some());
+            assert!(map.contains_key("error"));
         } else {
             panic!("expected error object, got {:?}", result);
         }
@@ -133,7 +133,7 @@ mod tests {
             call_native(&native_os_sleep(), vec![DriftValue::String(Arc::new("100".to_string()))])
                 .await;
         if let DriftValue::Object(map) = result {
-            assert!(map.get("error").is_some());
+            assert!(map.contains_key("error"));
         } else {
             panic!("expected error object");
         }

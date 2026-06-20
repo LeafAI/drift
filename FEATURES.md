@@ -66,7 +66,7 @@ Tool registry with permission checking and MCP client management.
 | Script | `script_exec` (inline Drift Script) |
 | Web | `web_fetch` (HTTP GET), `web_download` (streaming save) |
 
-**MCP Client:** `McpClientManager` manages stdio/HTTP MCP server connections. Tools are namespaced as `server__tool`. Supports `list_tools`, `list_server_tools`, `execute_tool`. Config loaded from project or global `mcp_servers.yaml`.
+**MCP Client:** `McpClientManager` manages stdio/HTTP MCP server connections. Tools are namespaced as `server__tool`. Supports `list_tools`, `list_server_tools`, `execute_tool`. Config loaded from project or global `mcp.yaml`.
 
 **Permissions:** `ToolRegistry` enforces a `PermissionSet` on every tool call via `execute_checked()`. All built-in tools declare concrete required permissions (`fs:read`/`fs:write` paths, `shell:exec` command, `http:fetch` URL). The policy is configured from `~/.drift/config.yaml` `[permissions]` (`allow`/`deny` glob patterns, deny wins); absent → allow-all (backward compatible). `[security] block_private_network` (default off) additionally blocks `web_fetch`/`web_download` SSRF to loopback/private/link-local/metadata IPs.
 

@@ -111,7 +111,7 @@ mod tests {
         .await;
 
         if let DriftValue::Object(map) = result {
-            assert!(map.get("error").is_some());
+            assert!(map.contains_key("error"));
         } else {
             panic!("expected error object");
         }
@@ -121,7 +121,7 @@ mod tests {
     async fn test_process_chdir_missing_arg() {
         let result = call_native(&native_process_chdir(), vec![]).await;
         if let DriftValue::Object(map) = result {
-            assert!(map.get("error").is_some());
+            assert!(map.contains_key("error"));
         } else {
             panic!("expected error object");
         }

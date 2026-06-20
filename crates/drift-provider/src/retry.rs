@@ -17,22 +17,14 @@ pub struct RetryConfig {
 
 impl Default for RetryConfig {
     fn default() -> Self {
-        Self {
-            max_retries: 3,
-            base_delay_ms: 100,
-            max_delay_ms: 5000,
-        }
+        Self { max_retries: 3, base_delay_ms: 100, max_delay_ms: 5000 }
     }
 }
 
 impl RetryConfig {
     /// Creates a new RetryConfig with the specified settings.
     pub fn new(max_retries: u32, base_delay_ms: u64, max_delay_ms: u64) -> Self {
-        Self {
-            max_retries,
-            base_delay_ms,
-            max_delay_ms,
-        }
+        Self { max_retries, base_delay_ms, max_delay_ms }
     }
 
     /// Sets the maximum number of retries.
@@ -102,8 +94,8 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, Ordering};
 
     #[tokio::test]
     async fn test_retry_success_first_attempt() {
@@ -132,11 +124,7 @@ mod tests {
             let count = Arc::clone(&call_count);
             async move {
                 let current = count.fetch_add(1, Ordering::SeqCst);
-                if current < 2 {
-                    Err("temporary failure".to_string())
-                } else {
-                    Ok(42)
-                }
+                if current < 2 { Err("temporary failure".to_string()) } else { Ok(42) }
             }
         })
         .await;
