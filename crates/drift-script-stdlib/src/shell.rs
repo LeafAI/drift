@@ -202,7 +202,7 @@ mod tests {
         .await;
 
         if let DriftValue::Object(map) = result {
-            assert!(map.get("error").is_some());
+            assert!(map.contains_key("error"));
         } else {
             panic!("expected error object");
         }
@@ -213,7 +213,7 @@ mod tests {
         let result = call_native(&native_shell_exec(), vec![]).await;
 
         if let DriftValue::Object(map) = result {
-            assert!(map.get("error").is_some());
+            assert!(map.contains_key("error"));
         } else {
             panic!("expected error object");
         }
@@ -224,7 +224,7 @@ mod tests {
         let result = call_native(&native_shell_exec(), vec![DriftValue::Number(42.0)]).await;
 
         if let DriftValue::Object(map) = result {
-            assert!(map.get("error").is_some());
+            assert!(map.contains_key("error"));
         } else {
             panic!("expected error object");
         }
@@ -255,7 +255,7 @@ mod tests {
         .await;
 
         if let DriftValue::Object(map) = result {
-            assert!(map.get("error").is_some());
+            assert!(map.contains_key("error"));
         } else {
             panic!("expected error object");
         }
@@ -266,7 +266,7 @@ mod tests {
         let result = call_native(&native_shell_spawn(), vec![]).await;
 
         if let DriftValue::Object(map) = result {
-            assert!(map.get("error").is_some());
+            assert!(map.contains_key("error"));
         } else {
             panic!("expected error object");
         }

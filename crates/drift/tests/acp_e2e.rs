@@ -15,7 +15,7 @@
 use std::process::Stdio;
 use std::time::Duration;
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
@@ -107,10 +107,10 @@ where
             if trimmed.is_empty() {
                 continue;
             }
-            if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
-                if let Some(found) = pred(&v, trimmed) {
-                    return found;
-                }
+            if let Ok(v) = serde_json::from_str::<Value>(trimmed)
+                && let Some(found) = pred(&v, trimmed)
+            {
+                return found;
             }
         }
     };
@@ -272,7 +272,8 @@ async fn acp_binary_initialize_new_session_and_prompt() {
     })
     .await;
     assert_eq!(
-        init_result["protocolVersion"], json!(1),
+        init_result["protocolVersion"],
+        json!(1),
         "agent should echo the negotiated protocol version"
     );
     assert!(
@@ -819,10 +820,7 @@ async fn acp_binary_streams_multiple_message_chunks() {
     }
 
     // 8. The two text_delta SSE events should have produced >= 2 notifications.
-    assert!(
-        chunk_count >= 2,
-        "streaming should emit multiple message chunks, got {chunk_count}"
-    );
+    assert!(chunk_count >= 2, "streaming should emit multiple message chunks, got {chunk_count}");
     assert!(saw_stop, "session/prompt should return a PromptResponse");
 
     // 9. A UsageUpdate notification must have been emitted with the billable
@@ -1057,7 +1055,9 @@ async fn acp_binary_compacts_and_retries_on_context_overflow() {
     // 1. Fallback — turn-1 prompt succeeds and seeds the history.
     Mock::given(method("POST"))
         .and(path("/chat/completions"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(chat_completion_body("TURN_ONE_REPLY")))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(chat_completion_body("TURN_ONE_REPLY")),
+        )
         .with_priority(4)
         .mount(&mock)
         .await;

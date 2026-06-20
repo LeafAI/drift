@@ -35,8 +35,7 @@ fn file_read_allow_deny_enforced_through_registry() {
     let ok = registry.execute_checked("file_read", &allowed_input).unwrap();
     assert_eq!(ok["content"].as_str().unwrap(), "visible line");
 
-    let denied_input =
-        json!({ "path": secret.to_string_lossy(), "start_line": 1, "end_line": 1 });
+    let denied_input = json!({ "path": secret.to_string_lossy(), "start_line": 1, "end_line": 1 });
     let err = registry.execute_checked("file_read", &denied_input);
     assert!(err.is_err(), "explicitly denied path must be rejected before execution");
 }

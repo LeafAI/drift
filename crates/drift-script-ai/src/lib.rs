@@ -380,10 +380,10 @@ mod tests {
         ai.inject_all(&env);
 
         let extensions = env.get("extensions").unwrap();
-        if let DriftValue::Object(ext_obj) = extensions {
-            if let DriftValue::Object(tool_obj) = ext_obj.get("tool").unwrap() {
-                assert!(tool_obj.contains_key("register"));
-            }
+        if let DriftValue::Object(ext_obj) = extensions
+            && let DriftValue::Object(tool_obj) = ext_obj.get("tool").unwrap()
+        {
+            assert!(tool_obj.contains_key("register"));
         }
     }
 
@@ -394,10 +394,10 @@ mod tests {
         ai.inject_all(&env);
 
         let extensions = env.get("extensions").unwrap();
-        if let DriftValue::Object(ext_obj) = extensions {
-            if let DriftValue::Object(provider_obj) = ext_obj.get("provider").unwrap() {
-                assert!(provider_obj.contains_key("register"));
-            }
+        if let DriftValue::Object(ext_obj) = extensions
+            && let DriftValue::Object(provider_obj) = ext_obj.get("provider").unwrap()
+        {
+            assert!(provider_obj.contains_key("register"));
         }
     }
 
@@ -408,10 +408,10 @@ mod tests {
         ai.inject_all(&env);
 
         let extensions = env.get("extensions").unwrap();
-        if let DriftValue::Object(ext_obj) = extensions {
-            if let DriftValue::Object(llm_obj) = ext_obj.get("llm").unwrap() {
-                assert!(llm_obj.contains_key("use"));
-            }
+        if let DriftValue::Object(ext_obj) = extensions
+            && let DriftValue::Object(llm_obj) = ext_obj.get("llm").unwrap()
+        {
+            assert!(llm_obj.contains_key("use"));
         }
     }
 

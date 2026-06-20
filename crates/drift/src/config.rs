@@ -102,6 +102,13 @@ pub struct ProviderConfig {
     #[serde(default)]
     pub stream_include_usage: bool,
 
+    /// Total context-window size of the model, in tokens. Reported to ACP
+    /// clients as the usage denominator (`UsageUpdate.size`) so they can show a
+    /// "tokens used / context window" budget. Unset (`None`) means unknown —
+    /// clients then receive `0` and display no budget.
+    #[serde(default)]
+    pub context_window: Option<u32>,
+
     /// Reactive context-compaction policy for this provider. Defaults to
     /// enabled: when the provider rejects a turn as too long, drift summarizes
     /// older messages and retries (see `CompactionConfig`).

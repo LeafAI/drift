@@ -243,8 +243,26 @@ fn check_nesting_depth(source: &str) -> Result<(), ParseError> {
 fn precedes_regex(last_sig: u8) -> bool {
     matches!(
         last_sig,
-        0 | b'(' | b'[' | b'{' | b',' | b';' | b':' | b'=' | b'+' | b'-'
-            | b'*' | b'/' | b'%' | b'<' | b'>' | b'!' | b'&' | b'|' | b'^' | b'~' | b'?'
+        0 | b'('
+            | b'['
+            | b'{'
+            | b','
+            | b';'
+            | b':'
+            | b'='
+            | b'+'
+            | b'-'
+            | b'*'
+            | b'/'
+            | b'%'
+            | b'<'
+            | b'>'
+            | b'!'
+            | b'&'
+            | b'|'
+            | b'^'
+            | b'~'
+            | b'?'
     )
 }
 
@@ -258,7 +276,7 @@ fn skip_regex_literal(bytes: &[u8], start: usize) -> Option<usize> {
     let mut in_class = false;
     while i < len {
         match bytes[i] {
-            b'\\' => i += 2, // escape: the next char is literal
+            b'\\' => i += 2,      // escape: the next char is literal
             b'\n' => return None, // a regex literal cannot span a newline
             b'[' => {
                 in_class = true;
@@ -1181,7 +1199,8 @@ mod tests {
     fn test_deeply_nested_blocks_inside_template_interpolation_returns_error() {
         // Block statements (not just parens) nested inside an interpolation
         // also recurse through statement lowering — the original abort repro.
-        let src = format!("const x = `${{(() => {{{}{}}})()}}`;", "{".repeat(5000), "}".repeat(5000));
+        let src =
+            format!("const x = `${{(() => {{{}{}}})()}}`;", "{".repeat(5000), "}".repeat(5000));
         match ScriptParser::new().parse(&src) {
             Err(ParseError::SyntaxError(msg)) => assert!(msg.contains("nesting depth")),
             other => panic!("expected nesting-depth SyntaxError, got {:?}", other),

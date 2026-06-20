@@ -1,5 +1,10 @@
 //! Stack-based bytecode VM for Drift Script (Phase 5a: sync-only)
 
+// `VmResult` is a control-flow signal that carries `DriftValue`s (Complete,
+// Error) by value through the VM. Boxing it would ripple across every call
+// site without benefit, so the large-Err lint is suppressed crate-locally here.
+#![allow(clippy::result_large_err)]
+
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -8,7 +13,7 @@ use crate::chunk::{
     Upvalue, VmResult,
 };
 use crate::environment::Environment;
-use crate::interpreter::{valid_array_index, RuntimeError};
+use crate::interpreter::{RuntimeError, valid_array_index};
 use crate::value::{DriftFunction, DriftValue};
 
 /// Stack slot for exception handler info

@@ -64,9 +64,10 @@ impl RateLimiter {
     ///
     /// Tokens are automatically refilled based on elapsed time.
     pub fn acquire(&self) -> Result<(), RateLimitError> {
-        let mut state = self.state.lock().map_err(|_| {
-            RateLimitError::Exceeded("rate limiter mutex poisoned".to_string())
-        })?;
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| RateLimitError::Exceeded("rate limiter mutex poisoned".to_string()))?;
 
         self.refill_tokens(&mut state);
 
@@ -168,7 +169,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(5500));
 
         let available = limiter.available_tokens();
-        assert!(available >= 4 && available <= 6);
+        assert!((4..=6).contains(&available));
     }
 
     #[test]

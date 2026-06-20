@@ -33,7 +33,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use serde_yaml::Value as Yaml;
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -77,10 +77,10 @@ where
             if trimmed.is_empty() {
                 continue;
             }
-            if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
-                if let Some(found) = pred(&v, trimmed) {
-                    return found;
-                }
+            if let Ok(v) = serde_json::from_str::<Value>(trimmed)
+                && let Some(found) = pred(&v, trimmed)
+            {
+                return found;
             }
         }
     };
@@ -89,9 +89,7 @@ where
 
 /// Locates the operator's real `~/.drift/config.yaml`.
 fn real_config_path() -> Option<PathBuf> {
-    let home = std::env::var("HOME")
-        .ok()
-        .or_else(|| std::env::var("USERPROFILE").ok())?;
+    let home = std::env::var("HOME").ok().or_else(|| std::env::var("USERPROFILE").ok())?;
     let path = PathBuf::from(home).join(".drift").join("config.yaml");
     path.exists().then_some(path)
 }
@@ -108,16 +106,13 @@ fn require_agnes_provider() -> Yaml {
     });
     let contents = std::fs::read_to_string(&path).expect("read ~/.drift/config.yaml");
     let root: Yaml = serde_yaml::from_str(&contents).expect("parse ~/.drift/config.yaml");
-    root.get("providers")
-        .and_then(|p| p.get("agnes"))
-        .cloned()
-        .unwrap_or_else(|| {
-            panic!(
-                "config at {path:?} has no `providers.agnes` entry — add an \
+    root.get("providers").and_then(|p| p.get("agnes")).cloned().unwrap_or_else(|| {
+        panic!(
+            "config at {path:?} has no `providers.agnes` entry — add an \
                  openai-compatible provider named `agnes` (type, model, \
                  api_key, base_url) to run this test"
-            )
-        })
+        )
+    })
 }
 
 /// Writes a temp config that pins `agnes` as the default provider, copying the
@@ -142,14 +137,8 @@ fn write_agnes_config(home: &Path, agnes: Yaml) {
 /// When `stream` is `true`, appends `--stream` to enable SSE streaming mode.
 fn spawn_drift(home: &Path, stderr_log: &Path, stream: bool) -> Child {
     let stderr = std::fs::File::create(stderr_log).expect("create stderr log");
-    let mut args = vec![
-        "--log-level",
-        "error",
-        "acp",
-        "--no-session-persistence",
-        "--loop",
-        "__e2e_none__",
-    ];
+    let mut args =
+        vec!["--log-level", "error", "acp", "--no-session-persistence", "--loop", "__e2e_none__"];
     if stream {
         args.push("--stream");
     }
@@ -192,7 +181,8 @@ async fn acp_binary_real_agnes_provider_prompt() {
     )
     .await;
     assert_eq!(
-        init_result["protocolVersion"], json!(1),
+        init_result["protocolVersion"],
+        json!(1),
         "agent should echo the negotiated protocol version"
     );
     assert!(
@@ -238,27 +228,27 @@ async fn acp_binary_real_agnes_provider_prompt() {
         let (text_chunk, stop): (Option<String>, bool) = read_until(
             &mut reader,
             |v, raw| {
-            // Terminating response for our prompt request.
-            if v.get("id") == Some(&json!(3)) {
-                assert!(
-                    v.get("error").is_none(),
-                    "session/prompt failed against the live agnes provider: {}",
-                    v.get("error").map(|e| e.to_string()).unwrap_or_default()
-                );
-                if v.get("result").is_some() {
-                    return Some((None, true));
+                // Terminating response for our prompt request.
+                if v.get("id") == Some(&json!(3)) {
+                    assert!(
+                        v.get("error").is_none(),
+                        "session/prompt failed against the live agnes provider: {}",
+                        v.get("error").map(|e| e.to_string()).unwrap_or_default()
+                    );
+                    if v.get("result").is_some() {
+                        return Some((None, true));
+                    }
                 }
-            }
-            // Any session/update notification carrying assistant text.
-            if v.get("method").and_then(|m| m.as_str()) == Some("session/update") {
-                let chunk = extract_update_text(v);
-                if chunk.as_ref().is_some_and(|c| !c.is_empty()) {
-                    return Some((chunk, false));
+                // Any session/update notification carrying assistant text.
+                if v.get("method").and_then(|m| m.as_str()) == Some("session/update") {
+                    let chunk = extract_update_text(v);
+                    if chunk.as_ref().is_some_and(|c| !c.is_empty()) {
+                        return Some((chunk, false));
+                    }
                 }
-            }
-            // Fallback: capture any line that looks like content for diagnostics.
-            let _ = raw;
-            None
+                // Fallback: capture any line that looks like content for diagnostics.
+                let _ = raw;
+                None
             },
             read_stderr,
         )
@@ -314,7 +304,8 @@ async fn acp_binary_real_agnes_provider_streaming() {
     )
     .await;
     assert_eq!(
-        init_result["protocolVersion"], json!(1),
+        init_result["protocolVersion"],
+        json!(1),
         "agent should echo the negotiated protocol version"
     );
     assert!(
@@ -406,10 +397,7 @@ async fn acp_binary_real_agnes_provider_streaming() {
         !streamed.trim().is_empty(),
         "the live agnes provider should stream back non-empty assistant text"
     );
-    assert!(
-        chunk_count > 1,
-        "streaming should split the reply across updates, got {chunk_count}"
-    );
+    assert!(chunk_count > 1, "streaming should split the reply across updates, got {chunk_count}");
     if !streamed.to_ascii_uppercase().contains("PONG") {
         eprintln!(
             "[warn] agnes reply did not contain 'PONG' (model formatting varies): {streamed:?}"

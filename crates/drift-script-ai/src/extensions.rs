@@ -424,10 +424,10 @@ mod tests {
         let env = Arc::new(Environment::new());
         binding.inject(&env);
 
-        if let DriftValue::Object(ext_obj) = env.get("extensions").unwrap() {
-            if let DriftValue::Object(tool_obj) = ext_obj.get("tool").unwrap() {
-                assert!(tool_obj.contains_key("register"));
-            }
+        if let DriftValue::Object(ext_obj) = env.get("extensions").unwrap()
+            && let DriftValue::Object(tool_obj) = ext_obj.get("tool").unwrap()
+        {
+            assert!(tool_obj.contains_key("register"));
         }
     }
 
@@ -437,10 +437,10 @@ mod tests {
         let env = Arc::new(Environment::new());
         binding.inject(&env);
 
-        if let DriftValue::Object(ext_obj) = env.get("extensions").unwrap() {
-            if let DriftValue::Object(provider_obj) = ext_obj.get("provider").unwrap() {
-                assert!(provider_obj.contains_key("register"));
-            }
+        if let DriftValue::Object(ext_obj) = env.get("extensions").unwrap()
+            && let DriftValue::Object(provider_obj) = ext_obj.get("provider").unwrap()
+        {
+            assert!(provider_obj.contains_key("register"));
         }
     }
 
@@ -450,10 +450,10 @@ mod tests {
         let env = Arc::new(Environment::new());
         binding.inject(&env);
 
-        if let DriftValue::Object(ext_obj) = env.get("extensions").unwrap() {
-            if let DriftValue::Object(llm_obj) = ext_obj.get("llm").unwrap() {
-                assert!(llm_obj.contains_key("use"));
-            }
+        if let DriftValue::Object(ext_obj) = env.get("extensions").unwrap()
+            && let DriftValue::Object(llm_obj) = ext_obj.get("llm").unwrap()
+        {
+            assert!(llm_obj.contains_key("use"));
         }
     }
 
