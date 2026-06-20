@@ -776,10 +776,7 @@ mod tests {
 
         // Explicit sub-path deny subtracts the secret/ match.
         let mut denied = allow_only.clone();
-        denied.deny(format!(
-            "fs:read:{}*",
-            normalize_path_lexically(&subdir.to_string_lossy())
-        ));
+        denied.deny(format!("fs:read:{}*", normalize_path_lexically(&subdir.to_string_lossy())));
         let denied_result = FileGlobTool.execute_with_permissions(&input, Some(&denied)).unwrap();
         assert_eq!(denied_result["count"].as_u64().unwrap(), 1);
         let matches = denied_result["matches"].as_array().unwrap();
@@ -863,7 +860,7 @@ mod tests {
         });
         let result = FileEditTool.execute(&input).unwrap();
 
-        assert_eq!(result["edited"].as_bool().unwrap(), true);
+        assert!(result["edited"].as_bool().unwrap());
         assert_eq!(result["total_lines_before"].as_u64().unwrap(), 3);
         assert_eq!(result["total_lines_after"].as_u64().unwrap(), 3);
 
@@ -888,7 +885,7 @@ mod tests {
         });
         let result = FileEditTool.execute(&input).unwrap();
 
-        assert_eq!(result["edited"].as_bool().unwrap(), true);
+        assert!(result["edited"].as_bool().unwrap());
         assert_eq!(result["total_lines_before"].as_u64().unwrap(), 4);
         assert_eq!(result["total_lines_after"].as_u64().unwrap(), 4);
 
@@ -911,7 +908,7 @@ mod tests {
         });
         let result = FileEditTool.execute(&input).unwrap();
 
-        assert_eq!(result["edited"].as_bool().unwrap(), true);
+        assert!(result["edited"].as_bool().unwrap());
         assert_eq!(result["actual_end_line"].as_u64().unwrap(), 2);
 
         let content = fs::read_to_string(tmp.path()).unwrap();
@@ -933,7 +930,7 @@ mod tests {
         });
         let result = FileEditTool.execute(&input).unwrap();
 
-        assert_eq!(result["edited"].as_bool().unwrap(), true);
+        assert!(result["edited"].as_bool().unwrap());
 
         let content = fs::read_to_string(tmp.path()).unwrap();
         let lines: Vec<&str> = content.lines().collect();
@@ -1018,7 +1015,7 @@ mod tests {
         let input = serde_json::json!({"path": path_str});
         let result = FileDeleteTool.execute(&input).unwrap();
 
-        assert_eq!(result["deleted"].as_bool().unwrap(), true);
+        assert!(result["deleted"].as_bool().unwrap());
         assert!(!tmp.path().exists());
     }
 
@@ -1052,7 +1049,7 @@ mod tests {
     #[test]
     fn test_file_append_existing_file() {
         let mut tmp = NamedTempFile::new().unwrap();
-        write!(tmp, "initial content\n").unwrap();
+        writeln!(tmp, "initial content").unwrap();
 
         let input = serde_json::json!({
             "path": tmp.path().to_str().unwrap(),
@@ -1118,9 +1115,9 @@ mod tests {
         let input = serde_json::json!({"path": tmp.path().to_str().unwrap()});
         let result = FileExistsTool.execute(&input).unwrap();
 
-        assert_eq!(result["exists"].as_bool().unwrap(), true);
-        assert_eq!(result["is_file"].as_bool().unwrap(), true);
-        assert_eq!(result["is_dir"].as_bool().unwrap(), false);
+        assert!(result["exists"].as_bool().unwrap());
+        assert!(result["is_file"].as_bool().unwrap());
+        assert!(!result["is_dir"].as_bool().unwrap());
     }
 
     #[test]
@@ -1130,9 +1127,9 @@ mod tests {
         let input = serde_json::json!({"path": dir.path().to_str().unwrap()});
         let result = FileExistsTool.execute(&input).unwrap();
 
-        assert_eq!(result["exists"].as_bool().unwrap(), true);
-        assert_eq!(result["is_file"].as_bool().unwrap(), false);
-        assert_eq!(result["is_dir"].as_bool().unwrap(), true);
+        assert!(result["exists"].as_bool().unwrap());
+        assert!(!result["is_file"].as_bool().unwrap());
+        assert!(result["is_dir"].as_bool().unwrap());
     }
 
     #[test]
@@ -1140,9 +1137,9 @@ mod tests {
         let input = serde_json::json!({"path": "/nonexistent/path"});
         let result = FileExistsTool.execute(&input).unwrap();
 
-        assert_eq!(result["exists"].as_bool().unwrap(), false);
-        assert_eq!(result["is_file"].as_bool().unwrap(), false);
-        assert_eq!(result["is_dir"].as_bool().unwrap(), false);
+        assert!(!result["exists"].as_bool().unwrap());
+        assert!(!result["is_file"].as_bool().unwrap());
+        assert!(!result["is_dir"].as_bool().unwrap());
     }
 
     #[test]
@@ -1178,7 +1175,7 @@ mod tests {
         });
         let result = FileCopyTool.execute(&input).unwrap();
 
-        assert_eq!(result["copied"].as_bool().unwrap(), true);
+        assert!(result["copied"].as_bool().unwrap());
         assert_eq!(result["bytes_copied"].as_u64().unwrap(), 15);
         assert!(dest_path.exists());
         assert_eq!(std::fs::read_to_string(&dest_path).unwrap(), "content to copy");
@@ -1199,7 +1196,7 @@ mod tests {
         });
         let result = FileCopyTool.execute(&input).unwrap();
 
-        assert_eq!(result["copied"].as_bool().unwrap(), true);
+        assert!(result["copied"].as_bool().unwrap());
         assert_eq!(std::fs::read_to_string(dest.path()).unwrap(), "new content");
     }
 
@@ -1265,7 +1262,7 @@ mod tests {
         });
         let result = FileCopyTool.execute(&input).unwrap();
 
-        assert_eq!(result["copied"].as_bool().unwrap(), true);
+        assert!(result["copied"].as_bool().unwrap());
         assert!(dest_path.exists());
     }
 
@@ -1287,7 +1284,7 @@ mod tests {
         });
         let result = FileMoveTool.execute(&input).unwrap();
 
-        assert_eq!(result["moved"].as_bool().unwrap(), true);
+        assert!(result["moved"].as_bool().unwrap());
         assert!(dest_path.exists());
         assert!(!src_path.exists());
         assert_eq!(std::fs::read_to_string(&dest_path).unwrap(), "content to move");
@@ -1307,7 +1304,7 @@ mod tests {
         });
         let result = FileMoveTool.execute(&input).unwrap();
 
-        assert_eq!(result["moved"].as_bool().unwrap(), true);
+        assert!(result["moved"].as_bool().unwrap());
         assert_eq!(std::fs::read_to_string(&dest_path).unwrap(), "new content");
         assert!(!src_path.exists());
     }
@@ -1373,7 +1370,7 @@ mod tests {
         });
         let result = FileMoveTool.execute(&input).unwrap();
 
-        assert_eq!(result["moved"].as_bool().unwrap(), true);
+        assert!(result["moved"].as_bool().unwrap());
         assert!(dest_path.exists());
         assert!(!src_path.exists());
     }

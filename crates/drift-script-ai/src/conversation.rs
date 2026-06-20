@@ -242,9 +242,7 @@ impl Conversation {
         for (i, msg) in history.iter().enumerate() {
             match msg.role.as_str() {
                 "tool" => group_of[i] = current_leader.unwrap_or(i),
-                "assistant"
-                    if msg.tool_calls.as_ref().is_some_and(|tcs| !tcs.is_empty()) =>
-                {
+                "assistant" if msg.tool_calls.as_ref().is_some_and(|tcs| !tcs.is_empty()) => {
                     current_leader = Some(i);
                     group_of[i] = i;
                 }
@@ -515,7 +513,11 @@ impl Conversation {
             } else {
                 for result in &response.tool_results {
                     let tool_result = if result.is_error {
-                        format!("Tool {} failed: {}", result.name, json_content_string(&result.content))
+                        format!(
+                            "Tool {} failed: {}",
+                            result.name,
+                            json_content_string(&result.content)
+                        )
                     } else {
                         format!(
                             "Tool {} returned: {}",
@@ -633,7 +635,11 @@ impl Conversation {
             } else {
                 for result in &response.tool_results {
                     let tool_result = if result.is_error {
-                        format!("Tool {} failed: {}", result.name, json_content_string(&result.content))
+                        format!(
+                            "Tool {} failed: {}",
+                            result.name,
+                            json_content_string(&result.content)
+                        )
                     } else {
                         format!(
                             "Tool {} returned: {}",
@@ -780,32 +786,22 @@ impl Conversation {
 
         // Check cache first. Use symlink_metadata so a symlink swap (which
         // updates the link's own mtime) invalidates instead of being masked.
-        if let Ok(meta) = std::fs::symlink_metadata(file_path) {
-            if let Ok(mtime) = meta.modified() {
-                if let Some(cached) = self.file_read_cache.try_serve(
-                    file_path,
-                    mtime,
-                    meta.len(),
-                    start_line,
-                    end_line,
-                ) {
-                    let content =
-                        cached.get("content").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                    let total_lines =
-                        cached.get("total_lines").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                    let mut result_obj = HashMap::new();
-                    result_obj
-                        .insert("path".to_string(), DriftValue::String(Arc::new(path.to_string())));
-                    result_obj.insert("content".to_string(), DriftValue::String(Arc::new(content)));
-                    result_obj
-                        .insert("total_lines".to_string(), DriftValue::Number(total_lines as f64));
-                    result_obj
-                        .insert("start_line".to_string(), DriftValue::Number(start_line as f64));
-                    result_obj.insert("end_line".to_string(), DriftValue::Number(end_line as f64));
-                    result_obj.insert("cached".to_string(), DriftValue::Bool(true));
-                    return make_success(DriftValue::Object(result_obj));
-                }
-            }
+        if let Ok(meta) = std::fs::symlink_metadata(file_path)
+            && let Ok(mtime) = meta.modified()
+            && let Some(cached) =
+                self.file_read_cache.try_serve(file_path, mtime, meta.len(), start_line, end_line)
+        {
+            let content = cached.get("content").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let total_lines =
+                cached.get("total_lines").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let mut result_obj = HashMap::new();
+            result_obj.insert("path".to_string(), DriftValue::String(Arc::new(path.to_string())));
+            result_obj.insert("content".to_string(), DriftValue::String(Arc::new(content)));
+            result_obj.insert("total_lines".to_string(), DriftValue::Number(total_lines as f64));
+            result_obj.insert("start_line".to_string(), DriftValue::Number(start_line as f64));
+            result_obj.insert("end_line".to_string(), DriftValue::Number(end_line as f64));
+            result_obj.insert("cached".to_string(), DriftValue::Bool(true));
+            return make_success(DriftValue::Object(result_obj));
         }
 
         // Cache miss: read the file directly (same logic as FileReadTool)
@@ -834,18 +830,18 @@ impl Conversation {
         let sliced = if start < end { lines[start..end].join("\n") } else { String::new() };
 
         // Update cache after successful read
-        if let Ok(meta) = std::fs::symlink_metadata(file_path) {
-            if let Ok(mtime) = meta.modified() {
-                self.file_read_cache.update(
-                    file_path.to_path_buf(),
-                    mtime,
-                    meta.len(),
-                    path.to_string(),
-                    start_line,
-                    end_line,
-                    total,
-                );
-            }
+        if let Ok(meta) = std::fs::symlink_metadata(file_path)
+            && let Ok(mtime) = meta.modified()
+        {
+            self.file_read_cache.update(
+                file_path.to_path_buf(),
+                mtime,
+                meta.len(),
+                path.to_string(),
+                start_line,
+                end_line,
+                total,
+            );
         }
 
         let mut result_obj = HashMap::new();
@@ -1012,9 +1008,6 @@ fn make_success(result: DriftValue) -> DriftValue {
     obj.insert("result".to_string(), result);
     DriftValue::Object(obj)
 }
-
-/// Format messages as an OpenAI-style chat completions request body for debugging.
-/// This matches the JSON payload format that most LLM providers receive over the wire.
 
 /// Creates the `conversation` native function that returns a Conversation object.
 pub fn conversation_fn(

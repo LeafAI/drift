@@ -73,6 +73,33 @@ pub trait McpClientProvider: Send + Sync {
         tool_name: &'a str,
         arguments: serde_json::Value,
     ) -> Pin<Box<dyn Future<Output = Result<serde_json::Value, McpError>> + Send + 'a>>;
+
+    /// Lists all connected tools with their schema, namespaced as `server__tool`.
+    fn list_tools_with_schema<'a>(
+        &'a self,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<McpToolInfo>, McpError>> + Send + 'a>>;
+
+    /// Connects a stdio-transport MCP server.
+    fn connect_stdio<'a>(
+        &'a self,
+        name: String,
+        command: String,
+        args: Vec<String>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), McpError>> + Send + 'a>>;
+
+    /// Connects an HTTP-transport MCP server.
+    fn connect_http<'a>(
+        &'a self,
+        name: String,
+        url: String,
+        auth_header: Option<String>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), McpError>> + Send + 'a>>;
+
+    /// Disconnects a previously connected MCP server by name.
+    fn disconnect<'a>(
+        &'a self,
+        name: String,
+    ) -> Pin<Box<dyn Future<Output = Result<(), McpError>> + Send + 'a>>;
 }
 
 #[derive(Clone)]
@@ -335,6 +362,39 @@ impl McpClientProvider for McpClientManager {
         arguments: serde_json::Value,
     ) -> Pin<Box<dyn Future<Output = Result<serde_json::Value, McpError>> + Send + 'a>> {
         Box::pin(async move { McpClientManager::execute_tool(self, tool_name, arguments).await })
+    }
+
+    fn list_tools_with_schema<'a>(
+        &'a self,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<McpToolInfo>, McpError>> + Send + 'a>> {
+        Box::pin(async move { McpClientManager::list_tools_with_schema(self).await })
+    }
+
+    fn connect_stdio<'a>(
+        &'a self,
+        name: String,
+        command: String,
+        args: Vec<String>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), McpError>> + Send + 'a>> {
+        Box::pin(async move { McpClientManager::add_server_stdio(self, name, command, args).await })
+    }
+
+    fn connect_http<'a>(
+        &'a self,
+        name: String,
+        url: String,
+        auth_header: Option<String>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), McpError>> + Send + 'a>> {
+        Box::pin(
+            async move { McpClientManager::add_server_http(self, name, url, auth_header).await },
+        )
+    }
+
+    fn disconnect<'a>(
+        &'a self,
+        name: String,
+    ) -> Pin<Box<dyn Future<Output = Result<(), McpError>> + Send + 'a>> {
+        Box::pin(async move { McpClientManager::remove_server(self, &name).await })
     }
 }
 
@@ -667,12 +727,9 @@ mod tests {
             )
             .await;
 
-        match result {
-            Ok(val) => {
-                let result_str = serde_json::to_string(&val).expect("Failed to serialize result");
-                assert!(!result_str.is_empty(), "execute_tool should return a non-empty result");
-            }
-            Err(_) => {}
+        if let Ok(val) = result {
+            let result_str = serde_json::to_string(&val).expect("Failed to serialize result");
+            assert!(!result_str.is_empty(), "execute_tool should return a non-empty result");
         }
     });
 

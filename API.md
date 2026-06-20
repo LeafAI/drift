@@ -735,6 +735,7 @@ impl DriftProviderConfig {
     pub fn with_max_tokens(self, tokens: u32) -> Self;
     pub fn with_temperature(self, temp: f64) -> Self;
     pub fn with_stream_include_usage(self, enabled: bool) -> Self;
+    pub fn with_context_window(self, context_window: u32) -> Self;
 }
 ```
 
@@ -743,6 +744,12 @@ chat-completions providers inject `stream_options: { include_usage: true }`, so
 the terminal SSE chunk carries token usage. Default `false` (opt-in): some
 OpenAI-compatible endpoints reject the field. In `~/.drift/config.yaml`, set it
 per provider via `stream_include_usage: true`.
+
+`with_context_window(n)` sets the model's total context-window size in tokens.
+drift reports it to ACP clients as the usage denominator (`UsageUpdate.size`),
+so they can display a "tokens used / context window" budget. Unset by default —
+clients then receive `0` and show no budget. In `~/.drift/config.yaml`, set it
+per provider via `context_window: 128000`.
 
 #### `compaction` (per provider)
 

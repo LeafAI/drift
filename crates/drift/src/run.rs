@@ -352,8 +352,8 @@ pub async fn run_script(args: RunArgs) -> Result<(), Box<dyn std::error::Error>>
     let stream_include_usage = provider_config.map(|pc| pc.stream_include_usage).unwrap_or(false);
     let run_provider = provider_type.clone();
     let run_model = model.clone();
-    let mut provider_builder =
-        DriftProviderConfig::new(provider_type, model).with_stream_include_usage(stream_include_usage);
+    let mut provider_builder = DriftProviderConfig::new(provider_type, model)
+        .with_stream_include_usage(stream_include_usage);
     if let Some(api_key) = cfg.resolve_api_key(&provider_name, None) {
         provider_builder = provider_builder.with_api_key(api_key);
     }

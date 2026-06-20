@@ -3,10 +3,11 @@
 //! Implements the ACP server wiring layer for the Drift AI agent framework,
 //! handling stdio transport, prompt requests, and MCP tool registration.
 
+use crate::config::CompactionConfig;
 use agent_client_protocol::schema::{
     AgentCapabilities, AuthenticateRequest, AuthenticateResponse, CloseSessionRequest,
     CloseSessionResponse, ContentBlock, ContentChunk, InitializeRequest, InitializeResponse,
-    ListSessionsRequest, ListSessionsResponse, LoadSessionRequest, LoadSessionResponse,
+    ListSessionsRequest, ListSessionsResponse, LoadSessionRequest, LoadSessionResponse, McpServer,
     NewSessionRequest, NewSessionResponse, PromptRequest, PromptResponse, ResumeSessionRequest,
     ResumeSessionResponse, SessionCapabilities, SessionCloseCapabilities, SessionId, SessionInfo,
     SessionListCapabilities, SessionNotification, SessionResumeCapabilities, SessionUpdate,
@@ -34,15 +35,17 @@ use drift_provider::{
 };
 use drift_script::{BindingProvider, Environment, Interpreter, ScriptParser};
 use drift_script_ai::{AcpBinding, DriftScriptAi};
-use crate::config::CompactionConfig;
-use drift_tools::{McpClientManager, McpClientProvider, ToolRegistry};
+use drift_tools::{
+    McpClientManager, McpClientProvider, McpServerConfig, McpServersConfig, McpTransport,
+    ToolRegistry,
+};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use thiserror::Error;
 use tokio::sync::{Mutex, Notify};
-use tracing::{debug, error, info};
+use tracing::{debug, error, info, warn};
 
 /// A lightweight, clonable cancellation signal for an in-flight prompt turn.
 ///
@@ -144,6 +147,9 @@ pub struct ServerState {
     pub stream: bool,
     /// Reactive context-compaction policy for this server's provider.
     pub compaction: CompactionConfig,
+    /// Provider's total context-window size in tokens, reported to ACP clients
+    /// as the usage denominator (`UsageUpdate.size`). `0` when unknown.
+    pub context_window: u64,
     /// Active prompt cancellation tokens, keyed by ACP session id. Populated
     /// while a prompt turn is in flight so `session/cancel` can abort it.
     pub cancellations: CancelRegistry,
@@ -172,14 +178,18 @@ fn map_tool_kind(name: &str) -> AcpToolKind {
     let n = name.to_lowercase();
     if n.contains("read") || n.contains("cat") || n.contains("view") {
         AcpToolKind::Read
-    } else if n.contains("write") || n.contains("edit") || n.contains("create") || n.contains("append")
+    } else if n.contains("write")
+        || n.contains("edit")
+        || n.contains("create")
+        || n.contains("append")
     {
         AcpToolKind::Edit
     } else if n.contains("delete") || n.contains("remove") || n.contains("rm") {
         AcpToolKind::Delete
     } else if n.contains("move") || n.contains("rename") {
         AcpToolKind::Move
-    } else if n.contains("search") || n.contains("grep") || n.contains("find") || n.contains("glob") {
+    } else if n.contains("search") || n.contains("grep") || n.contains("find") || n.contains("glob")
+    {
         AcpToolKind::Search
     } else if n.contains("exec")
         || n.contains("run")
@@ -237,14 +247,10 @@ fn send_tool_call_completed(
     sink: &Option<tokio::sync::mpsc::UnboundedSender<SessionNotification>>,
 ) {
     let Some(sink) = sink else { return };
-    let status = if result.is_error {
-        ToolCallStatus::Failed
-    } else {
-        ToolCallStatus::Completed
-    };
-    let content = vec![ToolCallContent::Content(AcpContent::new(
-        create_text_content_block(tool_result_text(&result.content)),
-    ))];
+    let status = if result.is_error { ToolCallStatus::Failed } else { ToolCallStatus::Completed };
+    let content = vec![ToolCallContent::Content(AcpContent::new(create_text_content_block(
+        tool_result_text(&result.content),
+    )))];
     let fields = ToolCallUpdateFields::new()
         .status(status)
         .content(content)
@@ -257,6 +263,140 @@ fn send_tool_call_completed(
     let _ = sink.send(notification);
 }
 
+/// Interval between MCP config file polls for runtime reconciliation.
+const MCP_CONFIG_POLL_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Reconcile state owned by the MCP config polling task.
+///
+/// Tracks the last-seen modification times of the project and global config
+/// files (for a cheap early-out) and the set of config-sourced servers this
+/// poller currently manages. ACP-session-provided servers are never recorded
+/// here, so reconciliation never disconnects them.
+#[derive(Default)]
+struct McpConfigWatch {
+    loaded: bool,
+    project_mtime: Option<SystemTime>,
+    global_mtime: Option<SystemTime>,
+    managed: HashMap<String, McpServerConfig>,
+}
+
+fn file_mtime(path: &std::path::Path) -> Option<SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
+/// Format a token count as a compact human-readable string.
+///
+/// Below 1,000 the raw number is returned; 1,000+ is scaled to `K` and
+/// 1,000,000+ to `M`, each with one decimal place (trailing `.0` trimmed).
+/// e.g. `512` → `"512"`, `1_200` → `"1.2K"`, `128_000` → `"128K"`,
+/// `1_500_000` → `"1.5M"`.
+fn format_token_count(n: u64) -> String {
+    fn scale(n: u64, unit: u64, suffix: &str) -> String {
+        let whole = n / unit;
+        let tenths = (n % unit) * 10 / unit;
+        if tenths == 0 { format!("{whole}{suffix}") } else { format!("{whole}.{tenths}{suffix}") }
+    }
+    if n >= 1_000_000 {
+        scale(n, 1_000_000, "M")
+    } else if n >= 1_000 {
+        scale(n, 1_000, "K")
+    } else {
+        n.to_string()
+    }
+}
+
+/// Reconcile connected MCP servers against the on-disk config.
+///
+/// Connects newly-added or changed enabled servers, and disconnects servers
+/// that were removed, disabled, or changed. Only servers previously connected
+/// by this function (tracked in `watch.managed`) are eligible for
+/// disconnection — ACP-session servers are left untouched. An mtime early-out
+/// skips the reload entirely when neither config file has changed.
+async fn reconcile_mcp_config(
+    manager: &Arc<dyn McpClientProvider + Send + Sync>,
+    watch: &mut McpConfigWatch,
+) {
+    let project_path = McpServersConfig::project_config_path().ok();
+    let global_path = McpServersConfig::global_config_path();
+    let project_mtime = project_path.as_deref().and_then(file_mtime);
+    let global_mtime = file_mtime(&global_path);
+
+    if watch.loaded && watch.project_mtime == project_mtime && watch.global_mtime == global_mtime {
+        return;
+    }
+
+    let desired = match McpServersConfig::load_all() {
+        Ok(servers) => servers,
+        Err(e) => {
+            warn!("Failed to load MCP config for reconcile: {}", e);
+            return;
+        }
+    };
+
+    apply_mcp_reconcile(manager, watch, desired.into_iter().map(|e| e.config).collect()).await;
+
+    watch.loaded = true;
+    watch.project_mtime = project_mtime;
+    watch.global_mtime = global_mtime;
+}
+
+/// Apply a desired set of MCP server configs against the currently-managed
+/// set, connecting new/changed servers and disconnecting removed/disabled/
+/// changed ones. Pure of filesystem IO so it can be tested directly.
+async fn apply_mcp_reconcile(
+    manager: &Arc<dyn McpClientProvider + Send + Sync>,
+    watch: &mut McpConfigWatch,
+    desired_configs: Vec<McpServerConfig>,
+) {
+    let mut desired_map: HashMap<String, McpServerConfig> = HashMap::new();
+    for config in desired_configs {
+        if config.enabled {
+            desired_map.insert(config.name.clone(), config);
+        }
+    }
+
+    let to_remove: Vec<String> = watch
+        .managed
+        .iter()
+        .filter(|(name, prev)| desired_map.get(*name).map(|cur| cur != *prev).unwrap_or(true))
+        .map(|(name, _)| name.clone())
+        .collect();
+    for name in &to_remove {
+        match manager.disconnect(name.clone()).await {
+            Ok(()) => info!("Disconnected MCP server '{}' (config change)", name),
+            Err(drift_tools::McpError::ServerNotFound(_)) => {}
+            Err(e) => warn!("Failed to disconnect MCP server '{}': {}", name, e),
+        }
+        watch.managed.remove(name);
+    }
+
+    for (name, config) in &desired_map {
+        let needs_connect = watch.managed.get(name).map(|prev| prev != config).unwrap_or(true);
+        if !needs_connect {
+            continue;
+        }
+        let result = match config.transport {
+            McpTransport::Http => {
+                let url = config.url.clone().unwrap_or_default();
+                manager.connect_http(name.clone(), url, config.auth_header.clone()).await
+            }
+            McpTransport::Stdio => {
+                manager
+                    .connect_stdio(name.clone(), config.command.clone(), config.args.clone())
+                    .await
+            }
+        };
+        match result {
+            Ok(()) => info!("Connected MCP server '{}' from config", name),
+            Err(drift_tools::McpError::DuplicateServer(_)) => {}
+            Err(e) => warn!("Failed to connect MCP server '{}': {}", name, e),
+        }
+        // Record the attempted config regardless of outcome so a failing server
+        // is only retried when its config actually changes (avoids per-tick spam).
+        watch.managed.insert(name.clone(), config.clone());
+    }
+}
+
 /// ACP Server for the Drift AI agent framework.
 pub struct AcpServer {
     /// Shared server state.
@@ -265,6 +405,7 @@ pub struct AcpServer {
 
 impl AcpServer {
     /// Creates a new AcpServer with the given configuration.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         provider_config: DriftProviderConfig,
         tool_registry: ToolRegistry,
@@ -275,6 +416,7 @@ impl AcpServer {
         stream: bool,
         compaction: CompactionConfig,
     ) -> AcpServerResult<Self> {
+        let context_window = provider_config.context_window.unwrap_or(0) as u64;
         let provider = DriftProvider::new(provider_config)?;
         let acp_binding = AcpBinding::with_shared(Arc::new(session_manager.clone()));
 
@@ -288,6 +430,7 @@ impl AcpServer {
             preload_session_id,
             stream,
             compaction,
+            context_window,
             cancellations: Default::default(),
         };
 
@@ -306,7 +449,11 @@ impl AcpServer {
                     if let Some(ref workflow) = state.workflow_definition {
                         state
                             .session_manager
-                            .create_session_with_id_and_workflow(sid, "ACP Session".to_string(), workflow.clone())
+                            .create_session_with_id_and_workflow(
+                                sid,
+                                "ACP Session".to_string(),
+                                workflow.clone(),
+                            )
                             .await;
                     } else {
                         state
@@ -511,12 +658,78 @@ impl AcpServer {
         );
     }
 
+    /// Connects the MCP servers supplied in an ACP `session/new` request into
+    /// the shared client manager. Stdio and HTTP transports are supported;
+    /// other transports and connection failures are logged and skipped so a
+    /// bad server entry never fails session creation. A server whose name is
+    /// already connected is left as-is.
+    async fn connect_acp_mcp_servers(state: &ServerState, servers: &[McpServer]) {
+        for server in servers {
+            let result = match server {
+                McpServer::Stdio(s) => {
+                    state
+                        .mcp_client_manager
+                        .connect_stdio(
+                            s.name.clone(),
+                            s.command.to_string_lossy().to_string(),
+                            s.args.clone(),
+                        )
+                        .await
+                }
+                McpServer::Http(h) => {
+                    let auth_header = h
+                        .headers
+                        .iter()
+                        .find(|hdr| hdr.name.eq_ignore_ascii_case("authorization"))
+                        .map(|hdr| hdr.value.clone());
+                    state
+                        .mcp_client_manager
+                        .connect_http(h.name.clone(), h.url.clone(), auth_header)
+                        .await
+                }
+                other => {
+                    warn!("Skipping ACP MCP server with unsupported transport: {:?}", other);
+                    continue;
+                }
+            };
+            match result {
+                Ok(()) => info!("Connected ACP-provided MCP server"),
+                Err(drift_tools::McpError::DuplicateServer(name)) => {
+                    info!("ACP MCP server '{}' already connected; reusing", name);
+                }
+                Err(e) => warn!("Failed to connect ACP-provided MCP server: {}", e),
+            }
+        }
+    }
+
+    /// Connect MCP servers from config and start a background poller that
+    /// reconciles connected servers whenever the config files change.
+    ///
+    /// Performs one synchronous reconcile (the startup connect) before
+    /// spawning the polling task, so configured servers are available by the
+    /// time this returns.
+    pub async fn start_mcp_config_polling(&self) {
+        let manager = Arc::clone(&self.state.mcp_client_manager);
+        let mut watch = McpConfigWatch::default();
+        reconcile_mcp_config(&manager, &mut watch).await;
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(MCP_CONFIG_POLL_INTERVAL);
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                reconcile_mcp_config(&manager, &mut watch).await;
+            }
+        });
+    }
+
     /// Handles new session request.
     async fn handle_new_session(
         state: ServerState,
-        _req: NewSessionRequest,
+        req: NewSessionRequest,
         responder: agent_client_protocol::Responder<NewSessionResponse>,
     ) {
+        Self::connect_acp_mcp_servers(&state, &req.mcp_servers).await;
+
         let session = if let Some(workflow) = state.workflow_definition.clone() {
             state
                 .session_manager
@@ -831,7 +1044,8 @@ impl AcpServer {
 
         // Usage update forwarder — always created (not gated on --stream) so
         // per-turn token usage is reported regardless of streaming mode.
-        let (usage_tx, mut usage_rx) = tokio::sync::mpsc::unbounded_channel::<SessionNotification>();
+        let (usage_tx, mut usage_rx) =
+            tokio::sync::mpsc::unbounded_channel::<SessionNotification>();
         let usage_conn = connection.clone();
         let usage_handle = tokio::spawn(async move {
             while let Some(notification) = usage_rx.recv().await {
@@ -845,11 +1059,7 @@ impl AcpServer {
         // Register a cancellation token so a `session/cancel` notification can
         // abort this turn. Removed in the cleanup below once the turn settles.
         let cancel_token = CancelToken::default();
-        state
-            .cancellations
-            .lock()
-            .await
-            .insert(session_id.0.clone(), cancel_token.clone());
+        state.cancellations.lock().await.insert(session_id.0.clone(), cancel_token.clone());
 
         // Run the turn, racing it against cancellation. A `None` result means
         // the client cancelled before the turn finished; dropping the in-flight
@@ -1251,13 +1461,21 @@ impl AcpServer {
         meta.insert("sessionCacheHitTokens".into(), totals.cache_hit_tokens.into());
         meta.insert("sessionTotalTokens".into(), totals.total_tokens.into());
 
+        // Human-readable (M/K) variants for clients that surface `_meta`.
+        meta.insert("usedHuman".into(), format_token_count(usage.total()).into());
+        meta.insert("sizeHuman".into(), format_token_count(state.context_window).into());
+        meta.insert("inputHuman".into(), format_token_count(usage.input_tokens).into());
+        meta.insert("outputHuman".into(), format_token_count(usage.output_tokens).into());
+        meta.insert("turnTotalHuman".into(), format_token_count(usage.total()).into());
+        meta.insert(
+            "sessionTotalTokensHuman".into(),
+            format_token_count(totals.total_tokens).into(),
+        );
+
         let update = SessionUpdate::UsageUpdate(
-            UsageUpdate::new(usage.total(), 0).meta(meta),
+            UsageUpdate::new(usage.total(), state.context_window).meta(meta),
         );
-        let notification = SessionNotification::new(
-            SessionId::new(session_id.0.clone()),
-            update,
-        );
+        let notification = SessionNotification::new(SessionId::new(session_id.0.clone()), update);
         let _ = sink.send(notification);
     }
 
@@ -1268,13 +1486,36 @@ impl AcpServer {
     /// summary in place of them, and retries — bounded by `max_rounds`,
     /// shrinking the kept window each round. Surfaces the original error if
     /// recovery is impossible or summarization itself fails.
+    /// Builds the LLM tool list for the prompt path: built-in registry tools
+    /// plus any tools exposed by currently-connected MCP servers (config- and
+    /// session-connected alike, resolved live so newly-connected servers are
+    /// visible). MCP listing failures are logged and skipped rather than
+    /// aborting the turn.
+    async fn build_llm_tool_list(state: &ServerState) -> aisdk::core::tools::ToolList {
+        let mut tool_list = create_tool_list_from_registry(&state.tool_registry);
+        match state.mcp_client_manager.list_tools_with_schema().await {
+            Ok(mcp_tools) => {
+                for info in mcp_tools {
+                    tool_list.add_tool(drift_provider::create_mcp_aisdk_tool(
+                        info,
+                        Arc::clone(&state.mcp_client_manager),
+                    ));
+                }
+            }
+            Err(e) => {
+                tracing::warn!("Failed to list MCP tools for LLM tool list: {}", e);
+            }
+        }
+        tool_list
+    }
+
     async fn generate_with_compaction(
         state: &ServerState,
         session_id: &DriftSessionId,
         stream_sink: &Option<tokio::sync::mpsc::UnboundedSender<drift_provider::StreamDelta>>,
         usage_sink: &Option<tokio::sync::mpsc::UnboundedSender<SessionNotification>>,
     ) -> AcpServerResult<drift_provider::GenerateResponse> {
-        let tool_list = create_tool_list_from_registry(&state.tool_registry);
+        let tool_list = Self::build_llm_tool_list(state).await;
         let mut messages = state.session_manager.get_messages(session_id).await?;
 
         let mut last_err = match Self::call_provider(
@@ -1316,10 +1557,7 @@ impl AcpServer {
             new_messages.extend(Self::make_summary_messages(&summary_text));
             new_messages.extend(plan.tail);
 
-            state
-                .session_manager
-                .replace_messages(session_id, new_messages.clone())
-                .await?;
+            state.session_manager.replace_messages(session_id, new_messages.clone()).await?;
             let _ = state.session_manager.save_messages(session_id).await;
             Self::emit_compaction_notice(session_id, summarized_count, usage_sink).await;
             messages = new_messages;
@@ -1436,11 +1674,10 @@ impl AcpServer {
             Some(s) => s,
             None => return,
         };
-        let update = SessionUpdate::AgentThoughtChunk(ContentChunk::new(
-            create_text_content_block(format!(
-                "[context compacted: summarized {summarized_count} earlier messages]"
-            )),
-        ));
+        let update =
+            SessionUpdate::AgentThoughtChunk(ContentChunk::new(create_text_content_block(
+                format!("[context compacted: summarized {summarized_count} earlier messages]"),
+            )));
         let notification = SessionNotification::new(SessionId::new(session_id.0.clone()), update);
         let _ = sink.send(notification);
     }
@@ -2116,12 +2353,16 @@ mod tests {
     /// Provider mock that pops a queued result on every generate call. Main
     /// turns and the summarization call all draw from the same queue in order.
     struct QueueProvider {
-        results: std::sync::Mutex<std::collections::VecDeque<DriftProviderResult<GenerateResponse>>>,
+        results:
+            std::sync::Mutex<std::collections::VecDeque<DriftProviderResult<GenerateResponse>>>,
     }
 
     #[async_trait]
     impl TextGenerator for QueueProvider {
-        async fn generate_text(&mut self, _messages: Messages) -> DriftProviderResult<GenerateResponse> {
+        async fn generate_text(
+            &mut self,
+            _messages: Messages,
+        ) -> DriftProviderResult<GenerateResponse> {
             self.results.lock().unwrap().pop_front().expect("queue empty (generate_text)")
         }
         async fn generate_text_with_tools(
@@ -2180,6 +2421,7 @@ mod tests {
             preload_session_id: None,
             stream: false,
             compaction: CompactionConfig { enabled: true, keep_recent_messages: 2, max_rounds: 2 },
+            context_window: 0,
             cancellations: Default::default(),
         };
 
@@ -2195,10 +2437,12 @@ mod tests {
             "a detectable summary message must be present"
         );
         // Compaction drops the summarized originals from persisted history.
-        let originals_gone = !after.iter().any(|m| matches!(
-            m,
-            Message::User(u) if u.content == "u1" || u.content == "u2"
-        ));
+        let originals_gone = !after.iter().any(|m| {
+            matches!(
+                m,
+                Message::User(u) if u.content == "u1" || u.content == "u2"
+            )
+        });
         assert!(originals_gone, "summarized originals must be dropped from history");
     }
 
@@ -2212,7 +2456,10 @@ mod tests {
         let session_manager = SessionManager::new();
         let session = session_manager.create_session("t".to_string()).await;
         let sid = session.id;
-        session_manager.add_message(&sid, Message::System(SystemMessage::new("sys"))).await.unwrap();
+        session_manager
+            .add_message(&sid, Message::System(SystemMessage::new("sys")))
+            .await
+            .unwrap();
         session_manager.add_message(&sid, Message::User(UserMessage::new("u1"))).await.unwrap();
 
         let state = ServerState {
@@ -2226,6 +2473,7 @@ mod tests {
             preload_session_id: None,
             stream: false,
             compaction: CompactionConfig { enabled: false, keep_recent_messages: 8, max_rounds: 2 },
+            context_window: 0,
             cancellations: Default::default(),
         };
 
@@ -2291,7 +2539,17 @@ mod tests {
         let mcp_manager = McpClientManager::new();
         let session_manager = make_session_manager();
 
-        let server = AcpServer::new(config, registry, mcp_manager, session_manager, None, None, false, CompactionConfig::default()).unwrap();
+        let server = AcpServer::new(
+            config,
+            registry,
+            mcp_manager,
+            session_manager,
+            None,
+            None,
+            false,
+            CompactionConfig::default(),
+        )
+        .unwrap();
         assert!(server.list_tools().is_empty());
     }
 
@@ -2303,7 +2561,17 @@ mod tests {
         let mcp_manager = McpClientManager::new();
         let session_manager = make_session_manager();
 
-        let server = AcpServer::new(config, registry, mcp_manager, session_manager, None, None, false, CompactionConfig::default()).unwrap();
+        let server = AcpServer::new(
+            config,
+            registry,
+            mcp_manager,
+            session_manager,
+            None,
+            None,
+            false,
+            CompactionConfig::default(),
+        )
+        .unwrap();
         let tools = server.list_tools();
         assert_eq!(tools.len(), 1);
         assert!(tools.contains(&"mock_tool".to_string()));
@@ -2316,7 +2584,17 @@ mod tests {
         let mcp_manager = McpClientManager::new();
         let session_manager = make_session_manager();
 
-        let server = AcpServer::new(config, registry, mcp_manager, session_manager, None, None, false, CompactionConfig::default()).unwrap();
+        let server = AcpServer::new(
+            config,
+            registry,
+            mcp_manager,
+            session_manager,
+            None,
+            None,
+            false,
+            CompactionConfig::default(),
+        )
+        .unwrap();
         let state = server.state();
         assert!(state.tool_registry.list().is_empty());
     }
@@ -2978,6 +3256,7 @@ mod tests {
             preload_session_id: None,
             stream: false,
             compaction: CompactionConfig::default(),
+            context_window: 0,
             cancellations: Default::default(),
         };
 
@@ -3027,6 +3306,7 @@ mod tests {
             preload_session_id: None,
             stream: false,
             compaction: CompactionConfig::default(),
+            context_window: 0,
             cancellations: Default::default(),
         };
 
@@ -3076,6 +3356,7 @@ mod tests {
             preload_session_id: None,
             stream: false,
             compaction: CompactionConfig::default(),
+            context_window: 0,
             cancellations: Default::default(),
         };
 
@@ -3128,6 +3409,7 @@ mod tests {
             preload_session_id: None,
             stream: false,
             compaction: CompactionConfig::default(),
+            context_window: 0,
             cancellations: Default::default(),
         };
 
@@ -3179,6 +3461,7 @@ mod tests {
             preload_session_id: None,
             stream: false,
             compaction: CompactionConfig::default(),
+            context_window: 0,
             cancellations: Default::default(),
         };
 
@@ -3260,6 +3543,7 @@ mod tests {
             preload_session_id: None,
             stream: false,
             compaction: CompactionConfig::default(),
+            context_window: 0,
             cancellations: Default::default(),
         };
 
@@ -3373,6 +3657,7 @@ steps:
             preload_session_id: None,
             stream: false,
             compaction: CompactionConfig::default(),
+            context_window: 0,
             cancellations: Default::default(),
         };
 
@@ -3409,6 +3694,7 @@ steps:
             preload_session_id: None,
             stream: false,
             compaction: CompactionConfig::default(),
+            context_window: 0,
             cancellations: Default::default(),
         }
     }
@@ -3579,6 +3865,7 @@ steps:
             preload_session_id: None,
             stream: false,
             compaction: CompactionConfig::default(),
+            context_window: 0,
             cancellations: Default::default(),
         };
 
@@ -3678,6 +3965,7 @@ steps:
             preload_session_id: None,
             stream: false,
             compaction: CompactionConfig::default(),
+            context_window: 0,
             cancellations: Default::default(),
         };
 
@@ -3785,6 +4073,7 @@ steps:
             preload_session_id: None,
             stream: false,
             compaction: CompactionConfig::default(),
+            context_window: 0,
             cancellations: Default::default(),
         };
 
@@ -3853,6 +4142,7 @@ steps:
             preload_session_id: None,
             stream: false,
             compaction: CompactionConfig::default(),
+            context_window: 0,
             cancellations: Default::default(),
         };
 
@@ -3923,6 +4213,7 @@ steps:
             preload_session_id: None,
             stream: false,
             compaction: CompactionConfig::default(),
+            context_window: 0,
             cancellations: Default::default(),
         };
 
@@ -3988,6 +4279,7 @@ steps:
             preload_session_id: None,
             stream: false,
             compaction: CompactionConfig::default(),
+            context_window: 0,
             cancellations: Default::default(),
         };
 
@@ -4035,6 +4327,7 @@ steps:
             preload_session_id: None,
             stream: false,
             compaction: CompactionConfig::default(),
+            context_window: 0,
             cancellations: Default::default(),
         };
 
@@ -4659,6 +4952,43 @@ steps:
                 self.preset_result.lock().unwrap().take().unwrap_or(Ok(Value::Null))
             })
         }
+
+        fn list_tools_with_schema<'a>(
+            &'a self,
+        ) -> Pin<
+            Box<
+                dyn Future<Output = Result<Vec<drift_tools::McpToolInfo>, drift_tools::McpError>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async move { Ok(Vec::new()) })
+        }
+
+        fn connect_stdio<'a>(
+            &'a self,
+            _name: String,
+            _command: String,
+            _args: Vec<String>,
+        ) -> Pin<Box<dyn Future<Output = Result<(), drift_tools::McpError>> + Send + 'a>> {
+            Box::pin(async move { Ok(()) })
+        }
+
+        fn connect_http<'a>(
+            &'a self,
+            _name: String,
+            _url: String,
+            _auth_header: Option<String>,
+        ) -> Pin<Box<dyn Future<Output = Result<(), drift_tools::McpError>> + Send + 'a>> {
+            Box::pin(async move { Ok(()) })
+        }
+
+        fn disconnect<'a>(
+            &'a self,
+            _name: String,
+        ) -> Pin<Box<dyn Future<Output = Result<(), drift_tools::McpError>> + Send + 'a>> {
+            Box::pin(async move { Ok(()) })
+        }
     }
 
     fn make_server_state_with_mcp(mock: MockMcpClientManager) -> ServerState {
@@ -4674,8 +5004,247 @@ steps:
             preload_session_id: None,
             stream: false,
             compaction: CompactionConfig::default(),
+            context_window: 0,
             cancellations: Default::default(),
         }
+    }
+
+    /// Mock that reports a fixed set of MCP tools and records connection
+    /// requests, for exercising `build_llm_tool_list` and
+    /// `connect_acp_mcp_servers`.
+    struct RecordingMcpClient {
+        tools: Vec<drift_tools::McpToolInfo>,
+        stdio_connects: std::sync::Mutex<Vec<(String, String, Vec<String>)>>,
+        http_connects: std::sync::Mutex<Vec<(String, String, Option<String>)>>,
+        disconnects: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl RecordingMcpClient {
+        fn new(tools: Vec<drift_tools::McpToolInfo>) -> Self {
+            Self {
+                tools,
+                stdio_connects: std::sync::Mutex::new(Vec::new()),
+                http_connects: std::sync::Mutex::new(Vec::new()),
+                disconnects: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl McpClientProvider for RecordingMcpClient {
+        fn execute_tool<'a>(
+            &'a self,
+            _tool_name: &'a str,
+            _arguments: Value,
+        ) -> Pin<Box<dyn Future<Output = Result<Value, drift_tools::McpError>> + Send + 'a>>
+        {
+            Box::pin(async move { Ok(Value::Null) })
+        }
+
+        fn list_tools_with_schema<'a>(
+            &'a self,
+        ) -> Pin<
+            Box<
+                dyn Future<Output = Result<Vec<drift_tools::McpToolInfo>, drift_tools::McpError>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            let tools = self.tools.clone();
+            Box::pin(async move { Ok(tools) })
+        }
+
+        fn connect_stdio<'a>(
+            &'a self,
+            name: String,
+            command: String,
+            args: Vec<String>,
+        ) -> Pin<Box<dyn Future<Output = Result<(), drift_tools::McpError>> + Send + 'a>> {
+            self.stdio_connects.lock().unwrap().push((name, command, args));
+            Box::pin(async move { Ok(()) })
+        }
+
+        fn connect_http<'a>(
+            &'a self,
+            name: String,
+            url: String,
+            auth_header: Option<String>,
+        ) -> Pin<Box<dyn Future<Output = Result<(), drift_tools::McpError>> + Send + 'a>> {
+            self.http_connects.lock().unwrap().push((name, url, auth_header));
+            Box::pin(async move { Ok(()) })
+        }
+
+        fn disconnect<'a>(
+            &'a self,
+            name: String,
+        ) -> Pin<Box<dyn Future<Output = Result<(), drift_tools::McpError>> + Send + 'a>> {
+            self.disconnects.lock().unwrap().push(name);
+            Box::pin(async move { Ok(()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn build_llm_tool_list_merges_registry_and_mcp_tools() {
+        let mcp_tools = vec![drift_tools::McpToolInfo {
+            name: "files__read".to_string(),
+            description: Some("Read".to_string()),
+            input_schema: json!({"type": "object"}),
+        }];
+        let mock = RecordingMcpClient::new(mcp_tools);
+
+        let mut registry = ToolRegistry::new();
+        registry.register("directory_create", drift_tools::DirectoryCreateTool);
+        let provider: Arc<Mutex<dyn TextGenerator>> =
+            Arc::new(Mutex::new(MockProvider::new(vec![])));
+        let state = ServerState {
+            provider,
+            tool_registry: Arc::new(registry),
+            mcp_client_manager: Arc::new(mock),
+            session_manager: make_session_manager(),
+            acp_binding: make_acp_binding(),
+            workflow_definition: None,
+            preload_session_id: None,
+            stream: false,
+            compaction: CompactionConfig::default(),
+            context_window: 0,
+            cancellations: Default::default(),
+        };
+
+        let tool_list = AcpServer::build_llm_tool_list(&state).await;
+        let names: Vec<String> =
+            tool_list.tools.lock().unwrap().iter().map(|t| t.name.clone()).collect();
+        assert!(
+            names.contains(&"directory_create".to_string()),
+            "registry tool present: {:?}",
+            names
+        );
+        assert!(names.contains(&"files__read".to_string()), "mcp tool present: {:?}", names);
+    }
+
+    #[tokio::test]
+    async fn connect_acp_mcp_servers_connects_stdio_and_http_skips_others() {
+        use agent_client_protocol::schema::{HttpHeader, McpServerHttp, McpServerStdio};
+
+        let mock = RecordingMcpClient::new(Vec::new());
+        let mock = Arc::new(mock);
+        let provider: Arc<Mutex<dyn TextGenerator>> =
+            Arc::new(Mutex::new(MockProvider::new(vec![])));
+        let state = ServerState {
+            provider,
+            tool_registry: Arc::new(ToolRegistry::new()),
+            mcp_client_manager: Arc::clone(&mock) as Arc<dyn McpClientProvider + Send + Sync>,
+            session_manager: make_session_manager(),
+            acp_binding: make_acp_binding(),
+            workflow_definition: None,
+            preload_session_id: None,
+            stream: false,
+            compaction: CompactionConfig::default(),
+            context_window: 0,
+            cancellations: Default::default(),
+        };
+
+        let stdio = McpServer::Stdio(
+            McpServerStdio::new("fs", "/usr/bin/mcp-fs")
+                .args(vec!["--root".to_string(), "/tmp".to_string()]),
+        );
+        let http = McpServer::Http({
+            let mut h = McpServerHttp::new("remote", "https://example.com/mcp");
+            h.headers = vec![HttpHeader::new("Authorization", "Bearer xyz")];
+            h
+        });
+
+        AcpServer::connect_acp_mcp_servers(&state, &[stdio, http]).await;
+
+        let stdio_connects = mock.stdio_connects.lock().unwrap();
+        assert_eq!(stdio_connects.len(), 1);
+        assert_eq!(stdio_connects[0].0, "fs");
+        assert_eq!(stdio_connects[0].1, "/usr/bin/mcp-fs");
+        assert_eq!(stdio_connects[0].2, vec!["--root".to_string(), "/tmp".to_string()]);
+
+        let http_connects = mock.http_connects.lock().unwrap();
+        assert_eq!(http_connects.len(), 1);
+        assert_eq!(http_connects[0].0, "remote");
+        assert_eq!(http_connects[0].1, "https://example.com/mcp");
+        assert_eq!(http_connects[0].2, Some("Bearer xyz".to_string()));
+    }
+
+    fn stdio_config(name: &str, command: &str) -> McpServerConfig {
+        McpServerConfig {
+            name: name.to_string(),
+            transport: McpTransport::Stdio,
+            command: command.to_string(),
+            args: vec![],
+            url: None,
+            auth_header: None,
+            description: None,
+            enabled: true,
+            env: HashMap::new(),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn apply_mcp_reconcile_connects_new_servers() {
+        let mock = Arc::new(RecordingMcpClient::new(Vec::new()));
+        let manager = Arc::clone(&mock) as Arc<dyn McpClientProvider + Send + Sync>;
+        let mut watch = McpConfigWatch::default();
+
+        apply_mcp_reconcile(&manager, &mut watch, vec![stdio_config("fs", "/bin/fs")]).await;
+
+        assert_eq!(mock.stdio_connects.lock().unwrap().len(), 1);
+        assert_eq!(mock.stdio_connects.lock().unwrap()[0].0, "fs");
+        assert!(watch.managed.contains_key("fs"));
+    }
+
+    #[tokio::test]
+    async fn apply_mcp_reconcile_skips_unchanged_and_disconnects_removed() {
+        let mock = Arc::new(RecordingMcpClient::new(Vec::new()));
+        let manager = Arc::clone(&mock) as Arc<dyn McpClientProvider + Send + Sync>;
+        let mut watch = McpConfigWatch::default();
+
+        apply_mcp_reconcile(&manager, &mut watch, vec![stdio_config("fs", "/bin/fs")]).await;
+        // Second reconcile with the SAME config must not reconnect.
+        apply_mcp_reconcile(&manager, &mut watch, vec![stdio_config("fs", "/bin/fs")]).await;
+        assert_eq!(
+            mock.stdio_connects.lock().unwrap().len(),
+            1,
+            "unchanged server not reconnected"
+        );
+
+        // Removing the server from desired set disconnects it.
+        apply_mcp_reconcile(&manager, &mut watch, vec![]).await;
+        assert_eq!(mock.disconnects.lock().unwrap().clone(), vec!["fs".to_string()]);
+        assert!(!watch.managed.contains_key("fs"));
+    }
+
+    #[tokio::test]
+    async fn apply_mcp_reconcile_reconnects_changed_server() {
+        let mock = Arc::new(RecordingMcpClient::new(Vec::new()));
+        let manager = Arc::clone(&mock) as Arc<dyn McpClientProvider + Send + Sync>;
+        let mut watch = McpConfigWatch::default();
+
+        apply_mcp_reconcile(&manager, &mut watch, vec![stdio_config("fs", "/bin/fs")]).await;
+        // Same name, different command → disconnect old, connect new.
+        apply_mcp_reconcile(&manager, &mut watch, vec![stdio_config("fs", "/bin/fs2")]).await;
+
+        assert_eq!(mock.disconnects.lock().unwrap().clone(), vec!["fs".to_string()]);
+        let connects = mock.stdio_connects.lock().unwrap();
+        assert_eq!(connects.len(), 2);
+        assert_eq!(connects[1].1, "/bin/fs2");
+    }
+
+    #[tokio::test]
+    async fn apply_mcp_reconcile_disconnects_disabled_server() {
+        let mock = Arc::new(RecordingMcpClient::new(Vec::new()));
+        let manager = Arc::clone(&mock) as Arc<dyn McpClientProvider + Send + Sync>;
+        let mut watch = McpConfigWatch::default();
+
+        apply_mcp_reconcile(&manager, &mut watch, vec![stdio_config("fs", "/bin/fs")]).await;
+        let mut disabled = stdio_config("fs", "/bin/fs");
+        disabled.enabled = false;
+        apply_mcp_reconcile(&manager, &mut watch, vec![disabled]).await;
+
+        assert_eq!(mock.disconnects.lock().unwrap().clone(), vec!["fs".to_string()]);
+        assert!(!watch.managed.contains_key("fs"));
     }
 
     #[tokio::test]
@@ -4864,6 +5433,7 @@ steps:
             preload_session_id: None,
             stream: false,
             compaction: CompactionConfig::default(),
+            context_window: 0,
             cancellations: Default::default(),
         };
 
@@ -4907,6 +5477,7 @@ steps:
             preload_session_id: None,
             stream: false,
             compaction: CompactionConfig::default(),
+            context_window: 0,
             cancellations: Default::default(),
         };
 
@@ -4942,6 +5513,7 @@ steps:
             preload_session_id: None,
             stream: false,
             compaction: CompactionConfig::default(),
+            context_window: 0,
             cancellations: Default::default(),
         };
 
@@ -4976,6 +5548,7 @@ steps:
             preload_session_id: None,
             stream: false,
             compaction: CompactionConfig::default(),
+            context_window: 0,
             cancellations: Default::default(),
         };
 
@@ -5013,6 +5586,7 @@ steps:
             preload_session_id: None,
             stream: false,
             compaction: CompactionConfig::default(),
+            context_window: 0,
             cancellations: Default::default(),
         };
 
@@ -5066,6 +5640,7 @@ steps:
             preload_session_id: None,
             stream: false,
             compaction: CompactionConfig::default(),
+            context_window: 0,
             cancellations: Default::default(),
         };
 
@@ -5108,6 +5683,7 @@ steps:
             preload_session_id: None,
             stream: false,
             compaction: CompactionConfig::default(),
+            context_window: 0,
             cancellations: Default::default(),
         };
 
@@ -5151,6 +5727,7 @@ steps:
             preload_session_id: None,
             stream: false,
             compaction: CompactionConfig::default(),
+            context_window: 0,
             cancellations: Default::default(),
         };
 
@@ -5196,6 +5773,7 @@ steps:
             preload_session_id: None,
             stream: false,
             compaction: CompactionConfig::default(),
+            context_window: 0,
             cancellations: Default::default(),
         };
 
@@ -5238,6 +5816,7 @@ steps:
             preload_session_id: None,
             stream: false,
             compaction: CompactionConfig::default(),
+            context_window: 0,
             cancellations: Default::default(),
         };
 
@@ -5275,6 +5854,7 @@ steps:
             preload_session_id: Some("preload-test-session".to_string()),
             stream: false,
             compaction: CompactionConfig::default(),
+            context_window: 0,
             cancellations: Default::default(),
         };
 
@@ -5308,6 +5888,7 @@ steps:
             preload_session_id: None,
             stream: false,
             compaction: CompactionConfig::default(),
+            context_window: 0,
             cancellations: Default::default(),
         };
 
@@ -5327,6 +5908,7 @@ steps:
             preload_session_id: Some("already-loaded".to_string()),
             stream: false,
             compaction: CompactionConfig::default(),
+            context_window: 0,
             cancellations: Default::default(),
         };
 
@@ -5361,6 +5943,7 @@ steps:
             preload_session_id: None,
             stream: false,
             compaction: CompactionConfig::default(),
+            context_window: 0,
             cancellations: Default::default(),
         };
 
@@ -5386,13 +5969,11 @@ steps:
             preload_session_id: None,
             stream: false,
             compaction: CompactionConfig::default(),
+            context_window: 0,
             cancellations: Default::default(),
         };
 
-        state
-            .session_manager
-            .create_session_with_id("live-session", "Existing".to_string())
-            .await;
+        state.session_manager.create_session_with_id("live-session", "Existing".to_string()).await;
 
         assert!(AcpServer::session_loadable(&state, "live-session").await);
     }
@@ -5404,9 +5985,17 @@ steps:
         let mcp_manager = McpClientManager::new();
         let session_manager = make_session_manager();
 
-        let server =
-            AcpServer::new(config, registry, mcp_manager, session_manager, None, Some("my-session".to_string()), false, CompactionConfig::default())
-                .unwrap();
+        let server = AcpServer::new(
+            config,
+            registry,
+            mcp_manager,
+            session_manager,
+            None,
+            Some("my-session".to_string()),
+            false,
+            CompactionConfig::default(),
+        )
+        .unwrap();
         assert_eq!(server.state().preload_session_id, Some("my-session".to_string()));
     }
 
@@ -5417,14 +6006,24 @@ steps:
         let mcp_manager = McpClientManager::new();
         let session_manager = make_session_manager();
 
-        let server = AcpServer::new(config, registry, mcp_manager, session_manager, None, None, false, CompactionConfig::default()).unwrap();
+        let server = AcpServer::new(
+            config,
+            registry,
+            mcp_manager,
+            session_manager,
+            None,
+            None,
+            false,
+            CompactionConfig::default(),
+        )
+        .unwrap();
         assert_eq!(server.state().preload_session_id, None);
     }
 
     #[tokio::test]
     async fn loop_uses_captured_tool_results_without_reexecuting() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
         use drift_provider::{GenerateResponse, ToolCall, ToolResult};
+        use std::sync::atomic::{AtomicUsize, Ordering};
 
         // A counter tool — proves the loop must NOT re-execute when
         // results are already present in response.tool_results.
@@ -5487,6 +6086,7 @@ steps:
             preload_session_id: None,
             stream: false,
             compaction: CompactionConfig::default(),
+            context_window: 0,
             cancellations: Default::default(),
         };
 
@@ -5512,7 +6112,7 @@ steps:
 
     #[tokio::test]
     async fn loop_accumulates_token_usage_into_session() {
-        use drift_provider::{GenerateResponse, ToolCall, ToolResult, TokenUsage};
+        use drift_provider::{GenerateResponse, TokenUsage, ToolCall, ToolResult};
 
         // `first` carries usage and a pre-captured tool result — the loop
         // forwards the tool result without re-executing, then calls the
@@ -5554,15 +6154,15 @@ steps:
             preload_session_id: None,
             stream: false,
             compaction: CompactionConfig::default(),
+            context_window: 0,
             cancellations: Default::default(),
         };
         let session_id = DriftSessionId("usage-test".to_string());
         state.session_manager.create_session_with_id(&session_id.0, "t".to_string()).await;
         state.session_manager.add_message(&session_id, Message::User("hi".into())).await.unwrap();
 
-        let out = AcpServer::run_tool_calling_loop(state.clone(), &session_id, None, None)
-            .await
-            .unwrap();
+        let out =
+            AcpServer::run_tool_calling_loop(state.clone(), &session_id, None, None).await.unwrap();
         assert_eq!(out, "done");
 
         // Only `first` had usage — `final_resp` had none — so totals come
@@ -5620,18 +6220,18 @@ steps:
             preload_session_id: None,
             stream: false,
             compaction: CompactionConfig::default(),
+            context_window: 0,
             cancellations: Default::default(),
         };
 
         let token = CancelToken::default();
-        state
-            .cancellations
-            .lock()
-            .await
-            .insert("sess-cancel".to_string(), token.clone());
+        state.cancellations.lock().await.insert("sess-cancel".to_string(), token.clone());
 
-        AcpServer::handle_cancel(state.clone(), CancelNotification::new(SessionId::new("sess-cancel")))
-            .await;
+        AcpServer::handle_cancel(
+            state.clone(),
+            CancelNotification::new(SessionId::new("sess-cancel")),
+        )
+        .await;
         assert!(token.is_cancelled(), "registered token must be cancelled");
 
         // Cancelling an unknown session is a harmless no-op.
@@ -5677,11 +6277,16 @@ steps:
             preload_session_id: None,
             stream: false,
             compaction: CompactionConfig::default(),
+            context_window: 0,
             cancellations: Default::default(),
         };
         let session_id = DriftSessionId("toolcall-notif-test".to_string());
         state.session_manager.create_session_with_id(&session_id.0, "t".to_string()).await;
-        state.session_manager.add_message(&session_id, Message::User("read it".into())).await.unwrap();
+        state
+            .session_manager
+            .add_message(&session_id, Message::User("read it".into()))
+            .await
+            .unwrap();
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<SessionNotification>();
         let out = AcpServer::run_tool_calling_loop(state.clone(), &session_id, None, Some(tx))
@@ -5709,5 +6314,108 @@ steps:
         assert_eq!(completed.tool_call_id.0.as_ref(), "call-1");
         assert_eq!(completed.fields.status, Some(ToolCallStatus::Completed));
         assert_eq!(completed.fields.raw_output, Some(json!("file contents")));
+    }
+
+    #[tokio::test]
+    async fn usage_update_reports_context_window_as_size() {
+        use drift_provider::TokenUsage;
+
+        let provider: Arc<tokio::sync::Mutex<dyn TextGenerator>> =
+            Arc::new(tokio::sync::Mutex::new(MockProvider::new(vec![])));
+        let state = ServerState {
+            provider,
+            tool_registry: Arc::new(ToolRegistry::new()),
+            mcp_client_manager: Arc::new(McpClientManager::new()),
+            session_manager: make_session_manager(),
+            acp_binding: make_acp_binding(),
+            workflow_definition: None,
+            preload_session_id: None,
+            stream: false,
+            compaction: CompactionConfig::default(),
+            context_window: 128_000,
+            cancellations: Default::default(),
+        };
+        let session_id = DriftSessionId("usage-size-test".to_string());
+        state.session_manager.create_session_with_id(&session_id.0, "t".to_string()).await;
+
+        let usage = TokenUsage {
+            input_tokens: 100,
+            output_tokens: 20,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+        };
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<SessionNotification>();
+        AcpServer::send_usage_update(&state, &session_id, &usage, &Some(tx)).await;
+
+        let notification = rx.try_recv().expect("a usage update must be emitted");
+        match notification.update {
+            SessionUpdate::UsageUpdate(u) => {
+                assert_eq!(u.size, 128_000, "size must equal the configured context window");
+                assert_eq!(u.used, usage.total(), "used must equal the turn total");
+                let meta = u.meta.expect("meta must be attached");
+                assert_eq!(meta["sizeHuman"], "128K", "sizeHuman is the formatted window");
+                assert_eq!(meta["usedHuman"], "20", "usedHuman is the formatted turn total");
+                assert_eq!(meta["inputHuman"], "100", "inputHuman is the formatted input");
+                assert_eq!(meta["outputHuman"], "20", "outputHuman is the formatted output");
+                assert_eq!(meta["turnTotalHuman"], "20", "turnTotalHuman matches the total");
+            }
+            other => panic!("expected a UsageUpdate, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn format_token_count_scales_to_k_and_m() {
+        assert_eq!(format_token_count(0), "0");
+        assert_eq!(format_token_count(512), "512");
+        assert_eq!(format_token_count(999), "999");
+        assert_eq!(format_token_count(1_000), "1K");
+        assert_eq!(format_token_count(1_200), "1.2K");
+        assert_eq!(format_token_count(128_000), "128K");
+        assert_eq!(format_token_count(999_999), "999.9K");
+        assert_eq!(format_token_count(1_000_000), "1M");
+        assert_eq!(format_token_count(1_500_000), "1.5M");
+        assert_eq!(format_token_count(12_340_000), "12.3M");
+    }
+
+    #[tokio::test]
+    async fn usage_update_size_is_zero_when_context_window_unset() {
+        use drift_provider::TokenUsage;
+
+        let provider: Arc<tokio::sync::Mutex<dyn TextGenerator>> =
+            Arc::new(tokio::sync::Mutex::new(MockProvider::new(vec![])));
+        let state = ServerState {
+            provider,
+            tool_registry: Arc::new(ToolRegistry::new()),
+            mcp_client_manager: Arc::new(McpClientManager::new()),
+            session_manager: make_session_manager(),
+            acp_binding: make_acp_binding(),
+            workflow_definition: None,
+            preload_session_id: None,
+            stream: false,
+            compaction: CompactionConfig::default(),
+            context_window: 0,
+            cancellations: Default::default(),
+        };
+        let session_id = DriftSessionId("usage-size-unset-test".to_string());
+        state.session_manager.create_session_with_id(&session_id.0, "t".to_string()).await;
+
+        let usage = TokenUsage {
+            input_tokens: 10,
+            output_tokens: 2,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+        };
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<SessionNotification>();
+        AcpServer::send_usage_update(&state, &session_id, &usage, &Some(tx)).await;
+
+        let notification = rx.try_recv().expect("a usage update must be emitted");
+        match notification.update {
+            SessionUpdate::UsageUpdate(u) => {
+                assert_eq!(u.size, 0, "size stays 0 when context window is unknown");
+            }
+            other => panic!("expected a UsageUpdate, got {other:?}"),
+        }
     }
 }

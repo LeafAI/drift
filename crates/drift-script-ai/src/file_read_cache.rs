@@ -93,6 +93,7 @@ impl FileReadCache {
     }
 
     /// Record a successful file read, extending or inserting a cache entry.
+    #[allow(clippy::too_many_arguments)]
     pub fn update(
         &self,
         path: PathBuf,

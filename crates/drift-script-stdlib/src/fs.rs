@@ -548,7 +548,7 @@ mod tests {
     async fn test_fs_read_missing_path() {
         let result = call_native(&native_fs_read(), vec![]).await;
         if let DriftValue::Object(map) = result {
-            assert!(map.get("error").is_some());
+            assert!(map.contains_key("error"));
         } else {
             panic!("expected error object");
         }
@@ -562,7 +562,7 @@ mod tests {
         )
         .await;
         if let DriftValue::Object(map) = result {
-            assert!(map.get("error").is_some());
+            assert!(map.contains_key("error"));
         } else {
             panic!("expected error object");
         }
@@ -652,7 +652,7 @@ mod tests {
         .await;
 
         if let DriftValue::Object(map) = result {
-            assert!(matches!(map.get("moved"), None));
+            assert!(!map.contains_key("moved"));
             assert!(matches!(map.get("bytesCopied"), Some(DriftValue::Number(_))));
         } else {
             panic!("expected object");
@@ -735,7 +735,7 @@ mod tests {
         )
         .await;
         if let DriftValue::Object(map) = result {
-            assert!(map.get("error").is_some());
+            assert!(map.contains_key("error"));
         } else {
             panic!("expected error object");
         }
@@ -796,7 +796,7 @@ mod tests {
         .await;
 
         if let DriftValue::Object(map) = result {
-            assert!(map.get("error").is_some());
+            assert!(map.contains_key("error"));
         } else {
             panic!("expected error object");
         }
@@ -854,7 +854,7 @@ mod tests {
         .await;
 
         if let DriftValue::Object(map) = result {
-            assert!(map.get("error").is_some());
+            assert!(map.contains_key("error"));
         } else {
             panic!("expected error object");
         }
@@ -1023,7 +1023,7 @@ mod tests {
         .await;
 
         if let DriftValue::Object(map) = result {
-            assert!(map.get("error").is_some());
+            assert!(map.contains_key("error"));
         } else {
             panic!("expected error object");
         }
@@ -1044,7 +1044,7 @@ mod tests {
         .await;
 
         if let DriftValue::Object(map) = result {
-            assert!(map.get("error").is_some());
+            assert!(map.contains_key("error"));
         } else {
             panic!("expected error object");
         }
@@ -1065,7 +1065,7 @@ mod tests {
         .await;
 
         if let DriftValue::Object(map) = result {
-            assert!(map.get("error").is_some());
+            assert!(map.contains_key("error"));
         } else {
             panic!("expected error object");
         }
@@ -1076,7 +1076,7 @@ mod tests {
         let result = call_native(&native_fs_read(), vec![DriftValue::Number(42.0)]).await;
 
         if let DriftValue::Object(map) = result {
-            assert!(map.get("error").is_some());
+            assert!(map.contains_key("error"));
         } else {
             panic!("expected error object");
         }
@@ -1091,7 +1091,7 @@ mod tests {
         .await;
 
         if let DriftValue::Object(map) = result {
-            assert!(map.get("error").is_some());
+            assert!(map.contains_key("error"));
         } else {
             panic!("expected error object");
         }
@@ -1163,7 +1163,7 @@ mod tests {
     async fn test_fs_join_empty_args() {
         let result = call_native(&native_fs_join(), vec![]).await;
         if let DriftValue::Object(map) = result {
-            assert!(map.get("error").is_some());
+            assert!(map.contains_key("error"));
         } else {
             panic!("expected error object");
         }
@@ -1177,7 +1177,7 @@ mod tests {
         )
         .await;
         if let DriftValue::Object(map) = result {
-            assert!(map.get("error").is_some());
+            assert!(map.contains_key("error"));
         } else {
             panic!("expected error object");
         }

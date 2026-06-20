@@ -387,7 +387,7 @@ impl Interpreter {
                     .with_trace(self.trace)
                     .with_trace_json(self.trace_json)
                     .with_source(self.source.clone())
-                        .with_depth(self.call_depth);
+                    .with_depth(self.call_depth);
                 let result = try_interp.evaluate(body).await;
 
                 match result {
@@ -398,7 +398,7 @@ impl Interpreter {
                                 .with_trace(self.trace)
                                 .with_trace_json(self.trace_json)
                                 .with_source(self.source.clone())
-                        .with_depth(self.call_depth);
+                                .with_depth(self.call_depth);
                             finally_interp.evaluate(finally_stmts).await?;
                         }
                         Ok(v)
@@ -410,7 +410,7 @@ impl Interpreter {
                                 .with_trace(self.trace)
                                 .with_trace_json(self.trace_json)
                                 .with_source(self.source.clone())
-                        .with_depth(self.call_depth);
+                                .with_depth(self.call_depth);
                             finally_interp.evaluate(finally_stmts).await?;
                         }
                         Err(RuntimeError::Return(v))
@@ -429,7 +429,7 @@ impl Interpreter {
                                 .with_trace(self.trace)
                                 .with_trace_json(self.trace_json)
                                 .with_source(self.source.clone())
-                        .with_depth(self.call_depth);
+                                .with_depth(self.call_depth);
                             let catch_result =
                                 catch_interp.evaluate(catch_body.as_ref().unwrap()).await?;
                             if let Some(finally_stmts) = finally {
@@ -438,7 +438,7 @@ impl Interpreter {
                                     .with_trace(self.trace)
                                     .with_trace_json(self.trace_json)
                                     .with_source(self.source.clone())
-                        .with_depth(self.call_depth);
+                                    .with_depth(self.call_depth);
                                 finally_interp.evaluate(finally_stmts).await?;
                             }
                             Ok(catch_result)
@@ -449,7 +449,7 @@ impl Interpreter {
                                     .with_trace(self.trace)
                                     .with_trace_json(self.trace_json)
                                     .with_source(self.source.clone())
-                        .with_depth(self.call_depth);
+                                    .with_depth(self.call_depth);
                                 finally_interp.evaluate(finally_stmts).await?;
                             }
                             Err(e)
@@ -463,7 +463,7 @@ impl Interpreter {
                     .with_trace(self.trace)
                     .with_trace_json(self.trace_json)
                     .with_source(self.source.clone())
-                        .with_depth(self.call_depth);
+                    .with_depth(self.call_depth);
                 block_interp.evaluate(body).await
             }
             Stmt::Expr { expr, .. } => self.eval_expr_inner(expr).await,
@@ -603,12 +603,10 @@ impl Interpreter {
                 let obj_value = self.eval_expr(object).await?;
                 let index_value = self.eval_expr(index).await?;
                 match (obj_value, index_value) {
-                    (DriftValue::Array(arr), DriftValue::Number(n)) => {
-                        match valid_array_index(n) {
-                            Some(idx) if idx < arr.len() => Ok(arr[idx].clone()),
-                            _ => Ok(DriftValue::Undefined),
-                        }
-                    }
+                    (DriftValue::Array(arr), DriftValue::Number(n)) => match valid_array_index(n) {
+                        Some(idx) if idx < arr.len() => Ok(arr[idx].clone()),
+                        _ => Ok(DriftValue::Undefined),
+                    },
                     (DriftValue::Object(map), DriftValue::String(key)) => {
                         Ok(map.get(key.as_ref()).cloned().unwrap_or(DriftValue::Undefined))
                     }
@@ -1350,17 +1348,15 @@ mod tests {
 
     #[tokio::test]
     async fn test_nested_member_assignment_preserves_siblings() {
-        let result =
-            run_script("const a = { b: { c: 1, d: 2 } }; a.b.c = 9; a.b.d").await.unwrap();
+        let result = run_script("const a = { b: { c: 1, d: 2 } }; a.b.c = 9; a.b.d").await.unwrap();
         assert!(matches!(result, DriftValue::Number(2.0)), "sibling clobbered: {:?}", result);
     }
 
     #[tokio::test]
     async fn test_nested_array_index_assignment() {
-        let result =
-            run_script("const a = { items: [10, 20, 30] }; a.items[1] = 99; a.items[1]")
-                .await
-                .unwrap();
+        let result = run_script("const a = { items: [10, 20, 30] }; a.items[1] = 99; a.items[1]")
+            .await
+            .unwrap();
         assert!(matches!(result, DriftValue::Number(99.0)), "got {:?}", result);
     }
 

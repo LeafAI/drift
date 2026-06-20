@@ -22,9 +22,8 @@ const MAX_BODY_BYTES: u64 = 100 * 1024 * 1024;
 /// remote server cannot redirect (e.g. 302) to a private/loopback address and
 /// bypass the SSRF check applied to the initial URL only.
 fn http_agent(block_private: bool) -> ureq::Agent {
-    let mut builder = ureq::AgentBuilder::new()
-        .timeout_connect(CONNECT_TIMEOUT)
-        .timeout_read(READ_TIMEOUT);
+    let mut builder =
+        ureq::AgentBuilder::new().timeout_connect(CONNECT_TIMEOUT).timeout_read(READ_TIMEOUT);
     if block_private {
         builder = builder.redirects(0);
     }
@@ -48,8 +47,7 @@ fn host_and_port(url: &str) -> Option<(String, u16)> {
     if let Some(after) = hostport.strip_prefix('[') {
         // IPv6 literal: [::1] or [::1]:8080
         let (host, tail) = after.split_once(']')?;
-        let port =
-            tail.strip_prefix(':').and_then(|p| p.parse().ok()).unwrap_or(default_port);
+        let port = tail.strip_prefix(':').and_then(|p| p.parse().ok()).unwrap_or(default_port);
         return Some((host.to_string(), port));
     }
     match hostport.rsplit_once(':') {
@@ -91,8 +89,9 @@ fn is_blocked_ip(ip: IpAddr) -> bool {
 /// loopback, or otherwise internal. Guards against SSRF and DNS-rebinding to
 /// internal services / cloud metadata endpoints.
 fn enforce_no_private_address(url: &str) -> Result<(), ToolError> {
-    let (host, port) = host_and_port(url)
-        .ok_or_else(|| ToolError::InvalidInput(format!("could not parse host from url: {}", url)))?;
+    let (host, port) = host_and_port(url).ok_or_else(|| {
+        ToolError::InvalidInput(format!("could not parse host from url: {}", url))
+    })?;
     let addrs = (host.as_str(), port).to_socket_addrs().map_err(|e| {
         ToolError::ExecutionError(format!("failed to resolve host {}: {}", host, e))
     })?;
@@ -185,13 +184,9 @@ impl Tool for WebFetchTool {
         // Read at most MAX_BODY_BYTES + 1 so we can detect an over-limit body
         // without buffering the entire (potentially multi-GB) response.
         let mut buf = Vec::new();
-        response
-            .into_reader()
-            .take(MAX_BODY_BYTES + 1)
-            .read_to_end(&mut buf)
-            .map_err(|e| {
-                ToolError::ExecutionError(format!("failed to read response body: {}", e))
-            })?;
+        response.into_reader().take(MAX_BODY_BYTES + 1).read_to_end(&mut buf).map_err(|e| {
+            ToolError::ExecutionError(format!("failed to read response body: {}", e))
+        })?;
 
         if buf.len() as u64 > MAX_BODY_BYTES {
             return Err(Box::new(ToolError::ExecutionError(format!(
@@ -398,7 +393,8 @@ mod tests {
 
     #[test]
     fn test_enforce_blocks_metadata_ip() {
-        let err = enforce_no_private_address("http://169.254.169.254/latest/meta-data/").unwrap_err();
+        let err =
+            enforce_no_private_address("http://169.254.169.254/latest/meta-data/").unwrap_err();
         assert!(err.to_string().contains("private/internal address"));
     }
 
@@ -544,7 +540,7 @@ mod tests {
 
         match result {
             Ok(val) => {
-                assert_eq!(val["downloaded"].as_bool().unwrap(), true);
+                assert!(val["downloaded"].as_bool().unwrap());
                 assert!(dest_path.exists());
             }
             Err(_e) => {
@@ -566,7 +562,7 @@ mod tests {
 
         match result {
             Ok(val) => {
-                assert_eq!(val["downloaded"].as_bool().unwrap(), true);
+                assert!(val["downloaded"].as_bool().unwrap());
                 assert_eq!(val["status"].as_u64().unwrap(), 200);
                 assert!(dest_path.exists());
                 assert!(val["bytes_downloaded"].as_u64().unwrap() > 0);

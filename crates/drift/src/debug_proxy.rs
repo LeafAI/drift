@@ -204,11 +204,12 @@ async fn try_handle_connection(
     // Forward response headers (strip transport-level ones — we recompute Content-Length)
     for (name, value) in resp.headers().iter() {
         let lower = name.as_str().to_lowercase();
-        if lower != "transfer-encoding" && lower != "content-encoding" && lower != "content-length"
+        if lower != "transfer-encoding"
+            && lower != "content-encoding"
+            && lower != "content-length"
+            && let Ok(v) = value.to_str()
         {
-            if let Ok(v) = value.to_str() {
-                response.push_str(&format!("{}: {}\r\n", name, v));
-            }
+            response.push_str(&format!("{}: {}\r\n", name, v));
         }
     }
 

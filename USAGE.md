@@ -140,7 +140,7 @@ drift mcp enable <NAME>
 drift mcp disable <NAME>
 drift mcp tools <NAME>
 
-# --global applies to ~/.drift/mcp_servers.yaml instead of .drift/mcp_servers.yaml
+# --global applies to ~/.drift/mcp.yaml instead of .drift/mcp.yaml
 ```
 
 **Examples:**
@@ -201,8 +201,8 @@ drift run --allow-untrusted ./scripts/my-tool.drift  # skips verification
 
 | File | Purpose | Scope |
 |------|---------|-------|
-| `.drift/mcp_servers.yaml` | MCP server configs | Per-project |
-| `~/.drift/mcp_servers.yaml` | MCP server configs | Global |
+| `.drift/mcp.yaml` | MCP server configs | Per-project |
+| `~/.drift/mcp.yaml` | MCP server configs | Global |
 | `.drift/loops/<name>/loop.yaml` | Workflow definitions | Per-project |
 | `~/.drift/loops/<name>/loop.yaml` | Workflow definitions | Global |
 | `~/.drift/memories.yaml` | User memories | Global |
@@ -212,7 +212,7 @@ drift run --allow-untrusted ./scripts/my-tool.drift  # skips verification
 
 Project-level configs override global configs. MCP servers are merged by name; workflows are searched project-first.
 
-### MCP Server Config (`mcp_servers.yaml`)
+### MCP Server Config (`mcp.yaml`)
 
 ```yaml
 servers:
@@ -1198,7 +1198,7 @@ The generated `health-report.md` includes the full AI analysis, git history, and
 ```
 my-project/
 ├── .drift/
-│   ├── mcp_servers.yaml       # Project MCP servers
+│   ├── mcp.yaml       # Project MCP servers
 │   └── loops/
 │       ├── default/
 │       │   └── loop.yaml      # Default workflow
@@ -1216,7 +1216,7 @@ my-project/
 ```
 ~/.drift/
 ├── config.yaml                # Provider configuration
-├── mcp_servers.yaml           # Global MCP servers
+├── mcp.yaml           # Global MCP servers
 ├── memories.yaml              # User memories (cross-project)
 ├── projects/
 │   └── <sanitized-path>/

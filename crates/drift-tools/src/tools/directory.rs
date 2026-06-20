@@ -191,9 +191,9 @@ mod tests {
         let input = serde_json::json!({"path": new_dir_path.to_str().unwrap()});
         let result = DirectoryCreateTool.execute(&input).unwrap();
 
-        assert_eq!(result["created"].as_bool().unwrap(), true);
-        assert_eq!(result["already_exists"].as_bool().unwrap(), false);
-        assert_eq!(result["is_directory"].as_bool().unwrap(), true);
+        assert!(result["created"].as_bool().unwrap());
+        assert!(!result["already_exists"].as_bool().unwrap());
+        assert!(result["is_directory"].as_bool().unwrap());
         assert!(new_dir_path.exists());
         assert!(new_dir_path.is_dir());
     }
@@ -206,7 +206,7 @@ mod tests {
         let input = serde_json::json!({"path": nested_dir_path.to_str().unwrap()});
         let result = DirectoryCreateTool.execute(&input).unwrap();
 
-        assert_eq!(result["created"].as_bool().unwrap(), true);
+        assert!(result["created"].as_bool().unwrap());
         assert!(nested_dir_path.exists());
         assert!(nested_dir_path.is_dir());
     }
@@ -218,9 +218,9 @@ mod tests {
         let input = serde_json::json!({"path": dir.path().to_str().unwrap()});
         let result = DirectoryCreateTool.execute(&input).unwrap();
 
-        assert_eq!(result["created"].as_bool().unwrap(), false);
-        assert_eq!(result["already_exists"].as_bool().unwrap(), true);
-        assert_eq!(result["is_directory"].as_bool().unwrap(), true);
+        assert!(!result["created"].as_bool().unwrap());
+        assert!(result["already_exists"].as_bool().unwrap());
+        assert!(result["is_directory"].as_bool().unwrap());
     }
 
     #[test]

@@ -121,7 +121,7 @@ mod tests {
     async fn test_log_info_missing_arg() {
         let result = call_native(&native_log_info(), vec![]).await;
         if let DriftValue::Object(map) = result {
-            assert!(map.get("error").is_some());
+            assert!(map.contains_key("error"));
         } else {
             panic!("expected error object");
         }
@@ -131,7 +131,7 @@ mod tests {
     async fn test_log_error_wrong_type() {
         let result = call_native(&native_log_error(), vec![DriftValue::Number(42.0)]).await;
         if let DriftValue::Object(map) = result {
-            assert!(map.get("error").is_some());
+            assert!(map.contains_key("error"));
         } else {
             panic!("expected error object");
         }

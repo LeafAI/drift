@@ -180,7 +180,10 @@ impl From<&Message> for StoredMessage {
                     }
                 }
                 LanguageModelResponseContentType::Reasoning { content, .. } => {
-                    StoredMessage::Assistant { content: String::new(), reasoning: Some(content.clone()) }
+                    StoredMessage::Assistant {
+                        content: String::new(),
+                        reasoning: Some(content.clone()),
+                    }
                 }
                 _ => StoredMessage::Assistant { content: String::new(), reasoning: None },
             },

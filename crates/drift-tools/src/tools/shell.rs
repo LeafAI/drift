@@ -107,10 +107,9 @@ impl Tool for ShellExecTool {
 
         let deadline = Instant::now() + timeout;
         let status = loop {
-            match child
-                .try_wait()
-                .map_err(|e| ToolError::ExecutionError(format!("failed to wait on command: {}", e)))?
-            {
+            match child.try_wait().map_err(|e| {
+                ToolError::ExecutionError(format!("failed to wait on command: {}", e))
+            })? {
                 Some(status) => break status,
                 None => {
                     if Instant::now() >= deadline {

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 pub const DEFAULT_CONFIG_DIR: &str = ".drift";
-pub const DEFAULT_CONFIG_FILE: &str = "mcp_servers.yaml";
+pub const DEFAULT_CONFIG_FILE: &str = "mcp.yaml";
 
 fn default_enabled() -> bool {
     true
@@ -171,7 +171,12 @@ impl McpServersConfig {
         Ok(result)
     }
 
-    /// Compute the global config path: `~/.drift/mcp_servers.yaml`.
+    /// Compute the project config path: `<cwd>/.drift/mcp.yaml`.
+    pub fn project_config_path() -> Result<PathBuf, McpConfigError> {
+        Ok(config_path_from(&std::env::current_dir()?))
+    }
+
+    /// Compute the global config path: `~/.drift/mcp.yaml`.
     pub fn global_config_path() -> PathBuf {
         dirs::home_dir()
             .unwrap_or_else(|| PathBuf::from("."))
@@ -204,7 +209,7 @@ impl McpServersConfig {
         Ok(())
     }
 
-    /// Save config to the global path (`~/.drift/mcp_servers.yaml`).
+    /// Save config to the global path (`~/.drift/mcp.yaml`).
     pub fn save_global(&self) -> Result<(), McpConfigError> {
         self.save_to_path(&Self::global_config_path())
     }
@@ -236,7 +241,6 @@ mod tests {
                     description: None,
                     enabled: true,
                     env: HashMap::new(),
-                    ..Default::default()
                 },
                 McpServerConfig {
                     name: "server2".to_string(),
@@ -252,7 +256,6 @@ mod tests {
                     description: None,
                     enabled: true,
                     env: HashMap::new(),
-                    ..Default::default()
                 },
             ],
         };
@@ -285,7 +288,6 @@ mod tests {
                 description: None,
                 enabled: true,
                 env: HashMap::new(),
-                ..Default::default()
             }],
         };
 
@@ -331,7 +333,6 @@ mod tests {
                 description: None,
                 enabled: true,
                 env: HashMap::new(),
-                ..Default::default()
             }],
         };
         config.save_to(dir.path()).unwrap();
@@ -358,7 +359,6 @@ mod tests {
                 description: None,
                 enabled: true,
                 env: HashMap::new(),
-                ..Default::default()
             }],
         };
         let expected_path = dir.path().join(DEFAULT_CONFIG_DIR).join(DEFAULT_CONFIG_FILE);
@@ -385,7 +385,6 @@ mod tests {
                 description: None,
                 enabled: true,
                 env: HashMap::new(),
-                ..Default::default()
             }],
         };
         config1.save_to(dir.path()).unwrap();
@@ -405,7 +404,6 @@ mod tests {
                 description: None,
                 enabled: true,
                 env: HashMap::new(),
-                ..Default::default()
             }],
         };
         config2.save_to(dir.path()).unwrap();
@@ -430,7 +428,6 @@ mod tests {
             description: None,
             enabled: true,
             env: HashMap::new(),
-            ..Default::default()
         };
         let b = McpServerConfig {
             name: "n".to_string(),
@@ -446,7 +443,6 @@ mod tests {
             description: None,
             enabled: true,
             env: HashMap::new(),
-            ..Default::default()
         };
         assert_eq!(a, b);
     }
@@ -467,7 +463,6 @@ mod tests {
             description: None,
             enabled: true,
             env: HashMap::new(),
-            ..Default::default()
         };
         let b = McpServerConfig {
             name: "n2".to_string(),
@@ -483,7 +478,6 @@ mod tests {
             description: None,
             enabled: true,
             env: HashMap::new(),
-            ..Default::default()
         };
         assert_ne!(a, b);
     }
@@ -504,7 +498,6 @@ mod tests {
             description: None,
             enabled: true,
             env: HashMap::new(),
-            ..Default::default()
         };
         let b = a.clone();
         assert_eq!(a, b);
@@ -565,7 +558,6 @@ mod tests {
                     description: None,
                     enabled: true,
                     env: HashMap::new(),
-                    ..Default::default()
                 },
                 McpServerConfig {
                     name: "b".to_string(),
@@ -581,7 +573,6 @@ mod tests {
                     description: None,
                     enabled: true,
                     env: HashMap::new(),
-                    ..Default::default()
                 },
                 McpServerConfig {
                     name: "c".to_string(),
@@ -597,7 +588,6 @@ mod tests {
                     description: None,
                     enabled: true,
                     env: HashMap::new(),
-                    ..Default::default()
                 },
             ],
         };

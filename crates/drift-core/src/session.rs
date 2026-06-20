@@ -447,15 +447,15 @@ impl SessionManager {
     pub async fn close_session(&self, id: &SessionId) -> Result<(), CoreError> {
         {
             let sessions = self.sessions.read().await;
-            if let Some(session) = sessions.get(id) {
-                if let Some(ref store) = session.store {
-                    store.save_messages(&session.messages)?;
-                    if let Ok(metadata) = store.load_metadata() {
-                        store.write_metadata(&SessionMetadata {
-                            status: SessionStatus::Completed,
-                            ..metadata
-                        })?;
-                    }
+            if let Some(session) = sessions.get(id)
+                && let Some(ref store) = session.store
+            {
+                store.save_messages(&session.messages)?;
+                if let Ok(metadata) = store.load_metadata() {
+                    store.write_metadata(&SessionMetadata {
+                        status: SessionStatus::Completed,
+                        ..metadata
+                    })?;
                 }
             }
         }
@@ -492,9 +492,7 @@ mod tests {
         mgr.add_message(&id, Message::User(UserMessage::new("a"))).await.unwrap();
         mgr.add_message(&id, Message::User(UserMessage::new("b"))).await.unwrap();
 
-        mgr.replace_messages(&id, vec![Message::User(UserMessage::new("only"))])
-            .await
-            .unwrap();
+        mgr.replace_messages(&id, vec![Message::User(UserMessage::new("only"))]).await.unwrap();
 
         let msgs = mgr.get_messages(&id).await.unwrap();
         assert_eq!(msgs.len(), 1);
@@ -858,10 +856,7 @@ steps:
 
         let session = manager.create_session("Config Test".to_string()).await;
 
-        manager
-            .set_session_config_option(&session.id, "temperature", "0.7")
-            .await
-            .unwrap();
+        manager.set_session_config_option(&session.id, "temperature", "0.7").await.unwrap();
 
         let session_dir = dir.path().join("sessions").join("test-project").join(&session.id.0);
         let metadata_path = session_dir.join("metadata.json");
@@ -882,29 +877,22 @@ steps:
     async fn test_set_session_config_option_without_persistence() {
         let manager = SessionManager::new();
         let session = manager.create_session("No Persist Config".to_string()).await;
-        let result = manager
-            .set_session_config_option(&session.id, "max_tokens", "4096")
-            .await;
+        let result = manager.set_session_config_option(&session.id, "max_tokens", "4096").await;
         assert!(result.is_ok());
     }
 
     #[tokio::test]
     async fn test_set_session_config_option_persists_across_reload() {
         let dir = tempfile::tempdir().unwrap();
-        let manager = SessionManager::with_persistence(
-            dir.path().to_path_buf(),
-            "test-project".to_string(),
-        );
+        let manager =
+            SessionManager::with_persistence(dir.path().to_path_buf(), "test-project".to_string());
 
         let session = manager
             .create_session_with_id("config-save-reload", "Config Save Reload".to_string())
             .await;
 
         // Set a config option; it should write to metadata.json
-        manager
-            .set_session_config_option(&session.id, "theme", "dark")
-            .await
-            .unwrap();
+        manager.set_session_config_option(&session.id, "theme", "dark").await.unwrap();
 
         // Verify on disk
         let metadata_path = dir
