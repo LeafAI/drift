@@ -12,7 +12,7 @@ use agent_client_protocol::schema::{
 };
 use agent_client_protocol::{Client, ConnectionTo};
 use drift_core::permissions::{Permission, PermissionSet};
-use drift_tools::{PermissionPrompter, PromptDecision, PromptedCall, SessionPermissionOverlay};
+use drift_tools::{PermissionPrompter, PromptDecision, PromptedCall, SessionPermissionOverlay, UserPrompter};
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -90,6 +90,75 @@ impl PermissionPrompter for AcpPermissionPrompter {
     }
 }
 
+/// Builds the list of [`PermissionOption`]s for an `ask_user` question.
+/// Option `i` gets id `opt-{i}`, display name equal to the label, and
+/// kind [`PermissionOptionKind::AllowOnce`] (the only mid-turn kind the
+/// ACP schema exposes for non-permission prompts).
+pub(crate) fn user_prompt_options(labels: &[String]) -> Vec<PermissionOption> {
+    labels
+        .iter()
+        .enumerate()
+        .map(|(i, label)| {
+            PermissionOption::new(format!("opt-{i}"), label.clone(), PermissionOptionKind::AllowOnce)
+        })
+        .collect()
+}
+
+/// Maps an ACP permission outcome back to the user-visible option label.
+/// Returns `None` for `Cancelled`, unknown ids, or out-of-range indices.
+pub(crate) fn label_from_outcome(
+    outcome: &RequestPermissionOutcome,
+    labels: &[String],
+) -> Option<String> {
+    match outcome {
+        RequestPermissionOutcome::Selected(sel) => {
+            let id = sel.option_id.0.as_ref();
+            let index = id.strip_prefix("opt-")?.parse::<usize>().ok()?;
+            labels.get(index).cloned()
+        }
+        _ => None,
+    }
+}
+
+/// A [`UserPrompter`] that asks the connected ACP client a clarifying
+/// question via `session/request_permission`, reusing the only mid-turn
+/// input channel stock ACP clients expose.
+pub struct AcpUserPrompter {
+    session_id: String,
+    connection: ConnectionTo<Client>,
+}
+
+impl AcpUserPrompter {
+    pub fn new(session_id: String, connection: ConnectionTo<Client>) -> Self {
+        Self { session_id, connection }
+    }
+}
+
+#[async_trait::async_trait]
+impl UserPrompter for AcpUserPrompter {
+    async fn ask_question(&self, question: &str, options: &[String]) -> Option<String> {
+        let fields = ToolCallUpdateFields::new()
+            .kind(map_tool_kind("ask_user"))
+            .status(ToolCallStatus::Pending)
+            .title(question.to_string());
+        let tool_call = ToolCallUpdate::new(acp_tool_call_id(&None, "ask_user"), fields);
+
+        let request = RequestPermissionRequest::new(
+            SessionId::new(self.session_id.clone()),
+            tool_call,
+            user_prompt_options(options),
+        );
+
+        match self.connection.send_request(request).block_task().await {
+            Ok(response) => label_from_outcome(&response.outcome, options),
+            Err(e) => {
+                tracing::warn!("ask_question request_permission failed: {}", e);
+                None
+            }
+        }
+    }
+}
+
 /// Handle to one session's `*Always` overlay.
 pub type SessionOverlay = Arc<Mutex<SessionPermissionOverlay>>;
 /// Map of session id -> overlay handle.
@@ -137,6 +206,43 @@ impl PermissionRuntime {
 mod tests {
     use super::*;
     use agent_client_protocol::schema::SelectedPermissionOutcome;
+
+    #[test]
+    fn user_option_ids_are_index_based() {
+        let labels = vec!["Yes".to_string(), "No".to_string(), "Maybe".to_string()];
+        let opts = user_prompt_options(&labels);
+        assert_eq!(opts.len(), 3);
+        assert_eq!(opts[0].option_id.0.as_ref(), "opt-0");
+        assert_eq!(opts[1].option_id.0.as_ref(), "opt-1");
+        assert_eq!(opts[2].option_id.0.as_ref(), "opt-2");
+        assert_eq!(opts[0].name, "Yes");
+        assert_eq!(opts[1].name, "No");
+        assert_eq!(opts[2].name, "Maybe");
+    }
+
+    #[test]
+    fn label_from_outcome_maps_selected_index() {
+        let labels = vec!["Alpha".to_string(), "Beta".to_string()];
+        let sel = |id: &str| {
+            RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(id.to_string()))
+        };
+        assert_eq!(label_from_outcome(&sel("opt-0"), &labels), Some("Alpha".to_string()));
+        assert_eq!(label_from_outcome(&sel("opt-1"), &labels), Some("Beta".to_string()));
+    }
+
+    #[test]
+    fn label_from_outcome_unknown_or_cancelled_is_none() {
+        let labels = vec!["Alpha".to_string(), "Beta".to_string()];
+        let sel = |id: &str| {
+            RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(id.to_string()))
+        };
+        // Unknown id
+        assert_eq!(label_from_outcome(&sel("opt-99"), &labels), None);
+        // Bogus non-opt id
+        assert_eq!(label_from_outcome(&sel("bogus"), &labels), None);
+        // Cancelled
+        assert_eq!(label_from_outcome(&RequestPermissionOutcome::Cancelled, &labels), None);
+    }
 
     #[test]
     fn options_cover_all_four_kinds() {

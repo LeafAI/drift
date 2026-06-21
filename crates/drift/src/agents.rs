@@ -248,6 +248,17 @@ mod tests {
         assert!(names.contains(&"general"), "general builtin must exist");
         for a in &builtins {
             assert!(!a.system_prompt.is_empty(), "{} prompt must be non-empty", a.name);
+            // Both built-ins must steer the model toward plan-first, ask-when-unsure.
+            assert!(
+                a.system_prompt.contains("plan"),
+                "{} prompt must reference the plan tool",
+                a.name
+            );
+            assert!(
+                a.system_prompt.contains("ask_user"),
+                "{} prompt must reference the ask_user tool",
+                a.name
+            );
         }
         let coding = builtins.iter().find(|a| a.name == "coding").unwrap();
         assert!(coding.system_prompt.contains("file_edit"), "coding must reference drift tools");

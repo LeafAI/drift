@@ -1004,6 +1004,43 @@ impl AcpServer {
             }
         }
 
+        // Constructed early so the new-task carryover hook below can prompt the
+        // user before this turn's message is added. Shares raw_id + connection
+        // with the permission prompter built later.
+        let user_prompter: Option<Arc<dyn drift_tools::UserPrompter>> =
+            Some(Arc::new(crate::acp_permission::AcpUserPrompter::new(
+                raw_id.clone(),
+                connection.clone(),
+            )));
+
+        // New-task hook: if a prior turn left unclosed plan items, ask the user
+        // once whether to continue or clear before starting this turn. The
+        // carryover flag is derived on restore and set at turn-end; taking it
+        // resets it so this fires only on the first fresh prompt after items
+        // were left dangling, not on every follow-up within an active task.
+        if state.session_manager.take_plan_carryover(&session_id).await
+            && state.session_manager.has_open_plan_items(&session_id).await
+        {
+            if let Some(p) = user_prompter.as_ref() {
+                let open = state.session_manager.get_plan(&session_id).await.unwrap_or_default();
+                let n = open
+                    .iter()
+                    .filter(|i| i.status != drift_core::plan::PlanItemStatus::Closed)
+                    .count();
+                let question =
+                    format!("You have {n} open plan items. Continue working on them, or clear the plan?");
+                let answer = p
+                    .ask_question(&question, &["Continue".to_string(), "Clear".to_string()])
+                    .await;
+                if answer.as_deref() == Some("Clear") {
+                    if let Err(e) = state.session_manager.clear_plan(&session_id).await {
+                        tracing::warn!("Failed to clear plan for session {}: {}", session_id.0, e);
+                    }
+                }
+            }
+            // If no prompter, keep the plan (flag already reset by take).
+        }
+
         let user_text = extract_text_from_prompt(&req.prompt);
         if let Err(e) = state
             .session_manager
@@ -1129,6 +1166,7 @@ impl AcpServer {
                             stream_sink.clone(),
                             Some(usage_tx),
                             prompter.clone(),
+                            user_prompter.clone(),
                         )
                         .await
                     }
@@ -1204,6 +1242,7 @@ impl AcpServer {
         stream_sink: Option<tokio::sync::mpsc::UnboundedSender<drift_provider::StreamDelta>>,
         usage_sink: Option<tokio::sync::mpsc::UnboundedSender<SessionNotification>>,
         prompter: Option<Arc<dyn drift_tools::PermissionPrompter>>,
+        user_prompter: Option<Arc<dyn drift_tools::UserPrompter>>,
     ) -> AcpServerResult<String> {
         const MAX_TOOL_ITERATIONS: u32 = 10;
         let mut iteration = 0;
@@ -1243,7 +1282,53 @@ impl AcpServer {
                 Self::send_usage_update(&state, session_id, usage, &usage_sink).await;
             }
 
-            if response.tool_calls.is_empty() {
+            // Partition schema-only special tools from normal tool calls. The
+            // special ones are intercepted here (async + SessionManager +
+            // prompter in scope); aisdk's pre-executed placeholder results for
+            // them are dropped so side effects are never reused. A response that
+            // carries only `plan`/`ask_user` calls (no normal work) still falls
+            // through below and re-queries the LLM, so a plan-only turn always
+            // auto-continues into executing the plan rather than ending.
+            let (special_calls, normal_calls): (Vec<ToolCall>, Vec<ToolCall>) = response
+                .tool_calls
+                .iter()
+                .cloned()
+                .partition(|tc| drift_tools::is_special_tool(&tc.name));
+
+            if special_calls.is_empty() && normal_calls.is_empty() {
+                // No-progress nudge: the LLM ended a turn without tool calls but
+                // the plan still has open items. Re-query it to close/update them
+                // or keep working, bounded by the iteration cap so a stuck model
+                // still ends the turn gracefully instead of erroring out.
+                if state.session_manager.has_open_plan_items(session_id).await
+                    && iteration < MAX_TOOL_ITERATIONS
+                {
+                    let open = state.session_manager.get_plan(session_id).await.unwrap_or_default();
+                    let lines: Vec<String> = open
+                        .iter()
+                        .filter(|i| i.status != drift_core::plan::PlanItemStatus::Closed)
+                        .map(|i| format!("{}) {}", i.id, i.content))
+                        .collect();
+                    let nudge = format!(
+                        "[plan-check] Your plan still has open items: {}. Close or update each \
+                         finished item with the `plan` tool, or continue working. If they are \
+                         intentionally incomplete, say so.",
+                        lines.join("; ")
+                    );
+                    state
+                        .session_manager
+                        .add_message(session_id, Message::User(nudge.into()))
+                        .await?;
+                    continue; // re-query the LLM
+                }
+
+                // No open items, or the iteration cap is reached: end the turn.
+                // If open items remain, set carryover so the next fresh prompt
+                // asks to continue/clear (Feature 3).
+                if state.session_manager.has_open_plan_items(session_id).await {
+                    state.session_manager.set_plan_carryover(session_id, true).await;
+                }
+
                 state
                     .session_manager
                     .add_message(session_id, Message::Assistant(response.text.clone().into()))
@@ -1271,7 +1356,7 @@ impl AcpServer {
                 return Ok(response.text);
             }
 
-            // Record tool use events before execution
+            // Record tool use events before execution (all calls, including special)
             for tc in &response.tool_calls {
                 if let Err(e) = state
                     .session_manager
@@ -1298,6 +1383,16 @@ impl AcpServer {
                 send_tool_call_started(session_id, tc, &usage_sink);
             }
 
+            // Pre-executed results from aisdk for normal (non-special) calls only.
+            // Special-tool placeholder results are intentionally excluded here so
+            // their no-op output is never fed back to the LLM as a real result.
+            let normal_pre: Vec<ToolResult> = response
+                .tool_results
+                .iter()
+                .filter(|r| !drift_tools::is_special_tool(&r.name))
+                .cloned()
+                .collect();
+
             let ask_owned = match (&prompter, state.permissions.mode) {
                 (Some(p), crate::config::PermissionMode::Ask) => {
                     let overlay = state.permissions.overlay_for(&session_id.0).await;
@@ -1318,7 +1413,7 @@ impl AcpServer {
             // latter would double-execute side effects or fail with "Tool not
             // found". Outside ask mode, reuse aisdk's inline results when
             // present, else execute ourselves.
-            let tool_results = if let Some((p, overlay)) = ask_owned.as_ref() {
+            let mut tool_results = if let Some((p, overlay)) = ask_owned.as_ref() {
                 let ask = AskResolution {
                     base: &state.permissions.base,
                     prompter: p.as_ref(),
@@ -1327,7 +1422,7 @@ impl AcpServer {
 
                 let mut gap_calls: Vec<ToolCall> = Vec::new();
                 let mut gap_indices: Vec<usize> = Vec::new();
-                for (idx, tc) in response.tool_calls.iter().enumerate() {
+                for (idx, tc) in normal_calls.iter().enumerate() {
                     if Self::needs_ask_resolution(
                         &state.tool_registry,
                         &state.permissions.base,
@@ -1348,12 +1443,12 @@ impl AcpServer {
                     gap_indices.into_iter().zip(gap_results).collect();
                 let mut fallback_calls: Vec<ToolCall> = Vec::new();
                 let mut fallback_indices: Vec<usize> = Vec::new();
-                for (idx, tc) in response.tool_calls.iter().enumerate() {
+                for (idx, tc) in normal_calls.iter().enumerate() {
                     if by_index.contains_key(&idx) {
                         continue;
                     }
                     let pre = tc.id.as_ref().and_then(|id| {
-                        response.tool_results.iter().find(|r| r.id.as_deref() == Some(id))
+                        normal_pre.iter().find(|r| r.id.as_deref() == Some(id))
                     });
                     match pre {
                         Some(result) => {
@@ -1374,16 +1469,46 @@ impl AcpServer {
                         by_index.insert(idx, result);
                     }
                 }
-                (0..response.tool_calls.len())
+                (0..normal_calls.len())
                     .map(|i| {
                         by_index.remove(&i).expect("every tool call resolves to exactly one result")
                     })
                     .collect::<Vec<_>>()
-            } else if !response.tool_results.is_empty() {
-                response.tool_results.clone()
+            } else if !normal_pre.is_empty() {
+                normal_pre
             } else {
-                Self::execute_tool_calls(&state.tool_registry, &response.tool_calls, None).await
+                Self::execute_tool_calls(&state.tool_registry, &normal_calls, None).await
             };
+
+            // Execute special calls out-of-band and append results.
+            for tc in &special_calls {
+                let result =
+                    Self::execute_special_tool(&state, session_id, &user_prompter, tc).await;
+                tool_results.push(result);
+            }
+
+            // Reorder merged results to match response.tool_calls order by id
+            // (special + normal). Falls back to name match when id is absent.
+            let ordered_results: Vec<ToolResult> = response
+                .tool_calls
+                .iter()
+                .map(|tc| {
+                    let pos = tool_results.iter().position(|r| match (&r.id, &tc.id) {
+                        (Some(a), Some(b)) => a == b,
+                        _ => r.name == tc.name,
+                    });
+                    match pos {
+                        Some(i) => tool_results.remove(i),
+                        None => ToolResult {
+                            name: tc.name.clone(),
+                            content: serde_json::json!({ "error": "no result produced" }),
+                            is_error: true,
+                            id: tc.id.clone(),
+                        },
+                    }
+                })
+                .collect();
+            let tool_results = ordered_results;
 
             // Record tool result events
             for result in &tool_results {
@@ -1449,6 +1574,122 @@ impl AcpServer {
             return false;
         }
         required.iter().any(|p| base.classify(p) != Decision::Allow)
+    }
+
+    /// Parses a `plan` tool-call argument object into a `PlanOp`. Returns a
+    /// human-readable error for unknown ops, missing required ids, or invalid
+    /// status strings.
+    fn parse_plan_op(args: &serde_json::Value) -> Result<drift_core::plan::PlanOp, String> {
+        use drift_core::plan::{PlanItemStatus, PlanOp};
+        let op = args.get("op").and_then(|v| v.as_str()).ok_or("missing 'op'")?;
+        let parse_status = |args: &serde_json::Value| -> Result<Option<PlanItemStatus>, String> {
+            match args.get("status").and_then(|v| v.as_str()) {
+                None => Ok(None),
+                Some("open") => Ok(Some(PlanItemStatus::Open)),
+                Some("in_progress") => Ok(Some(PlanItemStatus::InProgress)),
+                Some("closed") => Ok(Some(PlanItemStatus::Closed)),
+                Some(other) => Err(format!("invalid status '{other}'")),
+            }
+        };
+        let id = |args: &serde_json::Value| args.get("id").and_then(|v| v.as_u64()).map(|n| n as u32);
+        let order = args.get("order").and_then(|v| v.as_u64()).map(|n| n as u32);
+        let content = args.get("content").and_then(|v| v.as_str()).map(|s| s.to_string());
+        match op {
+            "add" => {
+                let content = content.ok_or("'add' requires 'content'")?;
+                Ok(PlanOp::Add { content, order })
+            }
+            "update" => {
+                let id = id(args).ok_or("'update' requires 'id'")?;
+                Ok(PlanOp::Update { id, content, order, status: parse_status(args)? })
+            }
+            "close" => {
+                let id = id(args).ok_or("'close' requires 'id'")?;
+                Ok(PlanOp::Close { id })
+            }
+            "list" => Ok(PlanOp::List),
+            other => Err(format!("unknown op '{other}'")),
+        }
+    }
+
+    /// Executes a schema-only special tool (`plan` or `ask_user`) out-of-band.
+    /// Returns the synthetic `ToolResult` to feed back to the LLM. Never panics
+    /// on bad input — returns a structured error result so the LLM self-corrects.
+    async fn execute_special_tool(
+        state: &ServerState,
+        session_id: &DriftSessionId,
+        user_prompter: &Option<Arc<dyn drift_tools::UserPrompter>>,
+        tc: &ToolCall,
+    ) -> ToolResult {
+        let err_result = |msg: String| ToolResult {
+            name: tc.name.clone(),
+            content: serde_json::json!({ "error": msg }),
+            is_error: true,
+            id: tc.id.clone(),
+        };
+        match tc.name.as_str() {
+            n if n == drift_tools::PLAN_TOOL_NAME => {
+                let op = match Self::parse_plan_op(&tc.arguments) {
+                    Ok(op) => op,
+                    Err(e) => return err_result(e),
+                };
+                match state.session_manager.apply_plan_op(session_id, op).await {
+                    Ok(plan) => ToolResult {
+                        name: tc.name.clone(),
+                        content: serde_json::json!({ "plan": plan }),
+                        is_error: false,
+                        id: tc.id.clone(),
+                    },
+                    Err(e) => err_result(e.to_string()),
+                }
+            }
+            n if n == drift_tools::ASK_USER_TOOL_NAME => {
+                let question = tc
+                    .arguments
+                    .get("question")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let options: Vec<String> = tc
+                    .arguments
+                    .get("options")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
+                    .unwrap_or_default();
+                if options.len() < 2 || options.len() > 4 {
+                    return err_result("ask_user requires 2-4 string options".to_string());
+                }
+                match user_prompter {
+                    Some(p) => match p.ask_question(&question, &options).await {
+                        Some(label) => ToolResult {
+                            name: tc.name.clone(),
+                            content: serde_json::json!({ "answer": label }),
+                            is_error: false,
+                            id: tc.id.clone(),
+                        },
+                        None => ToolResult {
+                            name: tc.name.clone(),
+                            content: serde_json::json!({
+                                "answer": null,
+                                "note": "user cancelled or did not answer; proceed with best judgment"
+                            }),
+                            is_error: false,
+                            id: tc.id.clone(),
+                        },
+                    },
+                    None => ToolResult {
+                        name: tc.name.clone(),
+                        content: serde_json::json!({
+                            "answer": null,
+                            "note": "no interactive user available; proceed with best judgment"
+                        }),
+                        is_error: false,
+                        id: tc.id.clone(),
+                    },
+                }
+            }
+            _ => err_result(format!("not a special tool: {}", tc.name)),
+        }
     }
 
     /// Executes tool calls with timeout protection and returns results, in
@@ -1729,6 +1970,27 @@ impl AcpServer {
                 tracing::warn!("Failed to list MCP tools for LLM tool list: {}", e);
             }
         }
+        // Schema-only special tools: surfaced to the LLM but intercepted in the
+        // loop. Their placeholder execute is never used — pre-executed results
+        // are filtered out and re-run out-of-band where async + SessionManager
+        // + prompter are in scope.
+        let ask_user_schema: schemars::Schema =
+            serde_json::from_value(drift_tools::ask_user_tool_schema())
+                .expect("ask_user schema is valid");
+        tool_list.add_tool(drift_provider::create_aisdk_tool(
+            drift_tools::ASK_USER_TOOL_NAME.to_string(),
+            drift_tools::ask_user_tool_description().to_string(),
+            ask_user_schema,
+            |_input| Ok(serde_json::json!({ "note": "intercepted" }).to_string()),
+        ));
+        let plan_schema: schemars::Schema =
+            serde_json::from_value(drift_tools::plan_tool_schema()).expect("plan schema is valid");
+        tool_list.add_tool(drift_provider::create_aisdk_tool(
+            drift_tools::PLAN_TOOL_NAME.to_string(),
+            drift_tools::plan_tool_description().to_string(),
+            plan_schema,
+            |_input| Ok(serde_json::json!({ "note": "intercepted" }).to_string()),
+        ));
         tool_list
     }
 
@@ -2670,7 +2932,7 @@ mod tests {
             system_prompt: String::new(),
         };
 
-        let out = AcpServer::run_tool_calling_loop(state, &sid, None, None, None).await.unwrap();
+        let out = AcpServer::run_tool_calling_loop(state, &sid, None, None, None, None).await.unwrap();
         assert_eq!(out, "final answer");
 
         let after = session_manager.get_messages(&sid).await.unwrap();
@@ -2724,7 +2986,7 @@ mod tests {
             system_prompt: String::new(),
         };
 
-        let res = AcpServer::run_tool_calling_loop(state, &sid, None, None, None).await;
+        let res = AcpServer::run_tool_calling_loop(state, &sid, None, None, None, None).await;
         assert!(res.is_err(), "disabled compaction must surface the overflow error");
     }
 
@@ -6505,7 +6767,7 @@ steps:
             .await
             .unwrap();
 
-        let out = AcpServer::run_tool_calling_loop(state, &session_id, None, None, None)
+        let out = AcpServer::run_tool_calling_loop(state, &session_id, None, None, None, None)
             .await
             .expect("loop ok");
 
@@ -6571,7 +6833,7 @@ steps:
         state.session_manager.add_message(&session_id, Message::User("hi".into())).await.unwrap();
 
         let out =
-            AcpServer::run_tool_calling_loop(state.clone(), &session_id, None, None, None).await.unwrap();
+            AcpServer::run_tool_calling_loop(state.clone(), &session_id, None, None, None, None).await.unwrap();
         assert_eq!(out, "done");
 
         // Only `first` had usage — `final_resp` had none — so totals come
@@ -6702,7 +6964,7 @@ steps:
             .unwrap();
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<SessionNotification>();
-        let out = AcpServer::run_tool_calling_loop(state.clone(), &session_id, None, Some(tx), None)
+        let out = AcpServer::run_tool_calling_loop(state.clone(), &session_id, None, Some(tx), None, None)
             .await
             .unwrap();
         assert_eq!(out, "done");
@@ -7011,7 +7273,7 @@ steps:
             .unwrap();
 
         let out =
-            AcpServer::run_tool_calling_loop(state.clone(), &session_id, None, None, Some(prompter))
+            AcpServer::run_tool_calling_loop(state.clone(), &session_id, None, None, Some(prompter), None)
                 .await
                 .unwrap();
         assert_eq!(out, "done");
@@ -7098,6 +7360,7 @@ steps:
             None,
             Some(tx),
             Some(prompter),
+            None,
         )
         .await
         .unwrap();
@@ -7227,5 +7490,213 @@ steps:
         let r = AcpServer::execute_tool_calls(&registry, &calls, None).await;
         assert!(!r[0].is_error);
         assert_eq!(r[0].content, serde_json::json!("file-contents"));
+    }
+
+    #[test]
+    fn parse_plan_op_add_and_close_and_list() {
+        let add = AcpServer::parse_plan_op(&serde_json::json!({"op": "add", "content": "x"})).unwrap();
+        assert!(matches!(add, drift_core::plan::PlanOp::Add { .. }));
+        let close = AcpServer::parse_plan_op(&serde_json::json!({"op": "close", "id": 3})).unwrap();
+        assert!(matches!(close, drift_core::plan::PlanOp::Close { id: 3 }));
+        let list = AcpServer::parse_plan_op(&serde_json::json!({"op": "list"})).unwrap();
+        assert!(matches!(list, drift_core::plan::PlanOp::List));
+    }
+
+    #[test]
+    fn parse_plan_op_update_maps_status_enum() {
+        let upd = AcpServer::parse_plan_op(
+            &serde_json::json!({"op": "update", "id": 1, "status": "in_progress"}),
+        )
+        .unwrap();
+        match upd {
+            drift_core::plan::PlanOp::Update { id, status, .. } => {
+                assert_eq!(id, 1);
+                assert_eq!(status, Some(drift_core::plan::PlanItemStatus::InProgress));
+            }
+            _ => panic!("expected update"),
+        }
+    }
+
+    #[test]
+    fn parse_plan_op_rejects_unknown_op_and_missing_id() {
+        assert!(AcpServer::parse_plan_op(&serde_json::json!({"op": "bogus"})).is_err());
+        assert!(AcpServer::parse_plan_op(&serde_json::json!({"op": "close"})).is_err());
+    }
+
+    #[tokio::test]
+    async fn carryover_clear_wipes_plan() {
+        use drift_core::plan::PlanOp;
+        let mgr = drift_core::session::SessionManager::new();
+        let id = mgr.create_session("t".into()).await.id;
+        mgr.apply_plan_op(&id, PlanOp::Add { content: "x".into(), order: None }).await.unwrap();
+        mgr.set_plan_carryover(&id, true).await;
+
+        // Simulate the hook: take flag, confirm open, "Clear" answer wipes.
+        assert!(mgr.take_plan_carryover(&id).await);
+        assert!(mgr.has_open_plan_items(&id).await);
+        mgr.clear_plan(&id).await.unwrap();
+        assert!(mgr.get_plan(&id).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn carryover_continue_keeps_plan() {
+        use drift_core::plan::PlanOp;
+        let mgr = drift_core::session::SessionManager::new();
+        let id = mgr.create_session("t".into()).await.id;
+        mgr.apply_plan_op(&id, PlanOp::Add { content: "x".into(), order: None }).await.unwrap();
+        mgr.set_plan_carryover(&id, true).await;
+
+        // "Continue" path: take flag, do not clear.
+        assert!(mgr.take_plan_carryover(&id).await);
+        assert_eq!(mgr.get_plan(&id).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn no_progress_nudges_repeatedly_then_sets_carryover() {
+        use aisdk::core::messages::Message;
+        // Provider returns a no-tool-call response on every turn. With an open
+        // plan item the loop should nudge on each no-progress turn (no longer
+        // capped at one) until the iteration limit ends the turn gracefully.
+        // Supply more responses than the iteration cap so the loop ends on the
+        // cap, not on a drained provider.
+        let mut q = std::collections::VecDeque::new();
+        for _ in 0..12 {
+            q.push_back(Ok(ok_text("stop")));
+        }
+        let provider = QueueProvider { results: std::sync::Mutex::new(q) };
+
+        let session_manager = SessionManager::new();
+        let session = session_manager.create_session("t".to_string()).await;
+        let sid = session.id;
+        session_manager
+            .apply_plan_op(
+                &sid,
+                drift_core::plan::PlanOp::Add { content: "y".into(), order: None },
+            )
+            .await
+            .unwrap();
+
+        let state = ServerState {
+            provider: std::sync::Arc::new(tokio::sync::Mutex::new(provider))
+                as std::sync::Arc<tokio::sync::Mutex<dyn TextGenerator>>,
+            tool_registry: std::sync::Arc::new(ToolRegistry::new()),
+            mcp_client_manager: std::sync::Arc::new(McpClientManager::new()),
+            session_manager: session_manager.clone(),
+            acp_binding: AcpBinding::with_shared(std::sync::Arc::new(session_manager.clone())),
+            workflow_definition: None,
+            preload_session_id: None,
+            stream: false,
+            compaction: CompactionConfig { enabled: false, keep_recent_messages: 2, max_rounds: 2 },
+            context_window: 0,
+            cancellations: Default::default(),
+            permissions: Default::default(),
+            system_prompt: String::new(),
+        };
+
+        let out =
+            AcpServer::run_tool_calling_loop(state, &sid, None, None, None, None).await.unwrap();
+        assert_eq!(out, "stop");
+
+        // The model was nudged more than once (the once-per-turn cap is gone):
+        // every no-progress turn before the iteration cap injects a [plan-check].
+        let msgs = session_manager.get_messages(&sid).await.unwrap();
+        let nudges = msgs
+            .iter()
+            .filter(|m| matches!(m, Message::User(u) if u.content.contains("[plan-check]")))
+            .count();
+        assert!(nudges > 1, "expected repeated nudges, got {nudges}");
+
+        // Carryover set because an open item remained at turn end.
+        assert!(session_manager.take_plan_carryover(&sid).await);
+    }
+
+    #[tokio::test]
+    async fn plan_tool_call_is_intercepted_and_persisted() {
+        use drift_provider::{GenerateResponse, ToolCall, ToolResult};
+
+        // Turn 1: provider returns a `plan` tool call with op=add, content="do X"
+        // along with a pre-executed placeholder result (simulating aisdk behavior).
+        let first = GenerateResponse {
+            text: String::new(),
+            tool_calls: vec![ToolCall {
+                name: drift_tools::PLAN_TOOL_NAME.into(),
+                arguments: serde_json::json!({"op": "add", "content": "do X"}),
+                id: Some("p1".into()),
+            }],
+            tool_results: vec![ToolResult {
+                name: drift_tools::PLAN_TOOL_NAME.into(),
+                content: serde_json::json!({ "note": "intercepted" }),
+                is_error: false,
+                id: Some("p1".into()),
+            }],
+            is_finished: false,
+            reasoning_content: None,
+            usage: None,
+        };
+        // Turn 2: close the item (id 1) so no open items remain — otherwise the
+        // no-progress nudge would re-query until the iteration cap. This keeps
+        // the test focused on interception + persistence.
+        let close = GenerateResponse {
+            text: String::new(),
+            tool_calls: vec![ToolCall {
+                name: drift_tools::PLAN_TOOL_NAME.into(),
+                arguments: serde_json::json!({"op": "close", "id": 1}),
+                id: Some("p2".into()),
+            }],
+            tool_results: vec![ToolResult {
+                name: drift_tools::PLAN_TOOL_NAME.into(),
+                content: serde_json::json!({ "note": "intercepted" }),
+                is_error: false,
+                id: Some("p2".into()),
+            }],
+            is_finished: false,
+            reasoning_content: None,
+            usage: None,
+        };
+        // Turn 3: no tool calls -> text "done", turn ends (no open items).
+        let final_resp = GenerateResponse { text: "done".into(), ..Default::default() };
+
+        let mock = MockProvider::new(vec![first, close, final_resp]);
+        let provider: Arc<tokio::sync::Mutex<dyn TextGenerator>> =
+            Arc::new(tokio::sync::Mutex::new(mock));
+
+        let session_manager = make_session_manager();
+        let session_id = DriftSessionId("plan-intercept-test".to_string());
+        session_manager.create_session_with_id(&session_id.0, "test".to_string()).await;
+        session_manager
+            .add_message(&session_id, Message::User("plan something".into()))
+            .await
+            .unwrap();
+
+        let state = ServerState {
+            provider,
+            tool_registry: Arc::new(ToolRegistry::new()),
+            mcp_client_manager: Arc::new(McpClientManager::new()),
+            session_manager: session_manager.clone(),
+            acp_binding: make_acp_binding(),
+            workflow_definition: None,
+            preload_session_id: None,
+            stream: false,
+            compaction: CompactionConfig::default(),
+            context_window: 0,
+            cancellations: Default::default(),
+            permissions: Default::default(),
+            system_prompt: String::new(),
+        };
+
+        let out = AcpServer::run_tool_calling_loop(
+            state.clone(),
+            &session_id,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out, "done");
+        let plan = state.session_manager.get_plan(&session_id).await.unwrap();
+        assert_eq!(plan.len(), 1);
+        assert_eq!(plan[0].content, "do X");
     }
 }

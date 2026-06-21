@@ -244,6 +244,45 @@ drift run ./scripts/my-tool.drift               # verifies
 drift run --allow-untrusted ./scripts/my-tool.drift  # skips verification
 ```
 
+## Reliable-agent tools
+
+drift surfaces two extra tools to the LLM to make multi-step work more reliable.
+
+### `ask_user`
+
+When a decision is ambiguous or needs information only you have, the agent can
+ask a clarifying question with 2-4 options. In an interactive ACP client (e.g.
+Zed) this appears as a permission-style prompt; the option you pick is returned
+to the model. In a non-interactive context the model is told no user is
+available and proceeds with its best judgment.
+
+### `plan`
+
+The agent maintains an ordered, per-session task plan persisted to
+`plan.jsonl` in the session directory. Operations:
+
+- `add` — create an item (optional explicit `order`).
+- `update` — change an item's `content`, `order`, or `status`
+  (`open` / `in_progress` / `closed`).
+- `close` — mark an item done.
+- `list` — read the current plan.
+
+The plan survives session restart.
+
+### Plan lifecycle hooks
+
+- **New-task continue/clear:** when a fresh prompt arrives and a prior turn
+  left unclosed plan items, drift asks once whether to *Continue* working on
+  them or *Clear* the plan.
+- **Plan-only auto-continue:** a response whose only tool call is `plan`
+  (it created or updated items but did no other work) never ends the turn —
+  drift re-queries the model so it proceeds to execute the plan.
+- **No-progress nudge:** if the model ends a turn with no tool calls while the
+  plan still has open items, drift nudges it to close/update those items or
+  keep working, and re-queries. This repeats on each no-progress turn until the
+  plan has no open items or the per-turn iteration limit is reached, at which
+  point the turn ends and the unclosed items carry over to the next prompt.
+
 ## Configuration Files
 
 | File | Purpose | Scope |
