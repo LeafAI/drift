@@ -5,6 +5,7 @@
 
 pub mod acp_permission;
 pub mod acp_server;
+pub mod agents;
 pub mod config;
 pub mod debug_proxy;
 pub mod run;
@@ -193,6 +194,11 @@ struct AcpArgs {
     /// Stream LLM text/reasoning to the client incrementally (default: off).
     #[arg(long)]
     stream: bool,
+
+    /// Name of the agent (system prompt) to activate. Defaults to `default_agent`
+    /// in config, else the built-in `coding` agent.
+    #[arg(long)]
+    agent: Option<String>,
 }
 
 #[derive(Parser, Debug)]
@@ -268,6 +274,7 @@ async fn run_main() -> Result<(), Box<dyn Error>> {
                 no_session_persistence: false,
                 session: None,
                 stream: false,
+                agent: None,
             })
             .await
         }
@@ -347,6 +354,14 @@ pub async fn auto_connect_mcp_servers(mcp_client_manager: &McpClientManager) {
 
 async fn run_acp(args: AcpArgs) -> Result<(), Box<dyn Error>> {
     let cfg = config::DriftConfig::load()?;
+    let cwd = std::env::current_dir()?;
+    let discovered = crate::agents::discover_agents(&cwd, dirs::home_dir().as_deref());
+    let active_agent = crate::agents::resolve_active_agent(
+        &discovered,
+        args.agent.as_deref(),
+        cfg.default_agent.as_deref(),
+    )?;
+    tracing::info!("Active agent: {}", active_agent.name);
     let stream = args.stream || cfg.stream;
     let provider_name = cfg.resolve_provider(args.provider.as_deref());
     let provider_type = cfg
@@ -435,6 +450,7 @@ async fn run_acp(args: AcpArgs) -> Result<(), Box<dyn Error>> {
         stream,
         compaction,
         permission_runtime,
+        active_agent.system_prompt,
     )
     .map_err(|e| format!("Failed to create ACP server: {}", e))?;
 
@@ -528,6 +544,12 @@ async fn run_loops(args: LoopsArgs) -> Result<(), Box<dyn Error>> {
             cfg.permission_mode(),
             cfg.classify_permission_set(),
         );
+        let discovered = crate::agents::discover_agents(
+            &std::env::current_dir()?,
+            dirs::home_dir().as_deref(),
+        );
+        let active_agent =
+            crate::agents::resolve_active_agent(&discovered, None, cfg.default_agent.as_deref())?;
         let server = AcpServer::new(
             provider_config,
             tool_registry,
@@ -538,6 +560,7 @@ async fn run_loops(args: LoopsArgs) -> Result<(), Box<dyn Error>> {
             false,
             compaction,
             permission_runtime,
+            active_agent.system_prompt,
         )
         .map_err(|e| format!("Failed to create ACP server: {}", e))?;
 

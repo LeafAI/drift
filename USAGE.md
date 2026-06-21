@@ -64,8 +64,55 @@ drift serve [OPTIONS]
 | `--api-key` | env var | Override API key |
 | `--base-url` | — | Custom API base URL |
 | `--loop` | `default` | Workflow to use for each session |
+| `--agent` | `coding` | Active agent (system prompt) for the session |
 
 The server communicates over stdio using the [Agent Client Protocol](https://github.com/agentclientprotocol). Connect any ACP-compatible client to its stdin/stdout.
+
+## Agents
+
+An *agent* is a named system prompt that gives drift its persona. Two are built in:
+
+- `coding` (default) — software-engineering assistant tuned for drift's tools.
+- `general` — general-purpose assistant.
+
+Select the active agent for a session:
+
+```bash
+drift acp --agent general
+```
+
+Resolution order: `--agent` flag → `default_agent` in `~/.drift/config.yaml` → built-in `coding`.
+
+```yaml
+# ~/.drift/config.yaml
+default_agent: general
+```
+
+### Custom agents
+
+Define your own agents as Markdown files with YAML frontmatter (the same format as
+Claude Code subagents). drift uses the `name` and the Markdown body (the system
+prompt); `description`, `tools`, and `model` are accepted but currently ignored.
+
+```markdown
+---
+name: reviewer
+description: Strict code reviewer
+---
+You are a meticulous code reviewer. Focus on correctness, security, and clarity.
+```
+
+drift discovers agent files from these locations (highest precedence first):
+
+1. `./.agents/*.md` (project, vendor-neutral)
+2. `./.claude/agents/*.md` (project, Claude Code)
+3. `~/.agents/*.md` (user, vendor-neutral)
+4. `~/.claude/agents/*.md` (user, Claude Code)
+5. Built-in (`coding`, `general`)
+
+When two files share a `name`, the higher-precedence location wins; a user file
+named `coding` overrides the built-in. Selecting an agent that does not exist is a
+startup error that lists the available names.
 
 ### `drift run` — Execute a Drift Script
 

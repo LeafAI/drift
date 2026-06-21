@@ -159,6 +159,9 @@ pub struct ServerState {
     /// per-session `*Always` overlays. `Default` is `enforce` with an empty
     /// base, preserving today's behavior.
     pub permissions: PermissionRuntime,
+    /// System prompt for the active agent, injected as the first message of
+    /// every freshly created session (workflow or not).
+    pub system_prompt: String,
 }
 
 /// Extracts text content from a list of ContentBlocks.
@@ -430,6 +433,7 @@ impl AcpServer {
         stream: bool,
         compaction: CompactionConfig,
         permissions: PermissionRuntime,
+        system_prompt: String,
     ) -> AcpServerResult<Self> {
         let context_window = provider_config.context_window.unwrap_or(0) as u64;
         let provider = DriftProvider::new(provider_config)?;
@@ -448,6 +452,7 @@ impl AcpServer {
             context_window,
             cancellations: Default::default(),
             permissions,
+            system_prompt,
         };
 
         Ok(Self { state })
@@ -476,15 +481,16 @@ impl AcpServer {
                             .session_manager
                             .create_session_with_id(sid, "ACP Session".to_string())
                             .await;
-                        state
-                            .session_manager
-                            .add_message(
-                                &session_id,
-                                Message::System("You are a helpful AI assistant. Respond concisely and accurately.".into()),
-                            )
-                            .await
-                            .ok();
                     }
+                    // Inject the active agent's system prompt for both branches.
+                    state
+                        .session_manager
+                        .add_message(
+                            &session_id,
+                            Message::System(state.system_prompt.as_str().into()),
+                        )
+                        .await
+                        .ok();
                 }
             }
         }
@@ -762,6 +768,15 @@ impl AcpServer {
         } else {
             state.session_manager.create_session("ACP Session".to_string()).await
         };
+        // Inject the active agent's system prompt (both branches add none today).
+        state
+            .session_manager
+            .add_message(
+                &DriftSessionId(session.id.0.clone()),
+                Message::System(state.system_prompt.as_str().into()),
+            )
+            .await
+            .ok();
         info!("Creating new session: {}", session.id.0);
 
         let acp_session_id: SessionId = session.id.0.clone().into();
@@ -789,17 +804,16 @@ impl AcpServer {
                 .await;
         } else {
             state.session_manager.create_session_with_id(raw_id, "ACP Session".to_string()).await;
-            state
-                .session_manager
-                .add_message(
-                    &session_id,
-                    Message::System(
-                        "You are a helpful AI assistant. Respond concisely and accurately.".into(),
-                    ),
-                )
-                .await
-                .ok();
         }
+        // Inject the active agent's system prompt for both branches.
+        state
+            .session_manager
+            .add_message(
+                &session_id,
+                Message::System(state.system_prompt.as_str().into()),
+            )
+            .await
+            .ok();
     }
 
     /// Handles session load request — restores an *existing* session from disk.
@@ -977,18 +991,16 @@ impl AcpServer {
                         .session_manager
                         .create_session_with_id(&raw_id, "ACP Session".to_string())
                         .await;
-                    state
-                        .session_manager
-                        .add_message(
-                            &session_id,
-                            Message::System(
-                                "You are a helpful AI assistant. Respond concisely and accurately."
-                                    .into(),
-                            ),
-                        )
-                        .await
-                        .ok();
                 }
+                // Inject the active agent's system prompt for both branches.
+                state
+                    .session_manager
+                    .add_message(
+                        &session_id,
+                        Message::System(state.system_prompt.as_str().into()),
+                    )
+                    .await
+                    .ok();
             }
         }
 
@@ -2655,6 +2667,7 @@ mod tests {
             context_window: 0,
             cancellations: Default::default(),
             permissions: Default::default(),
+            system_prompt: String::new(),
         };
 
         let out = AcpServer::run_tool_calling_loop(state, &sid, None, None, None).await.unwrap();
@@ -2708,6 +2721,7 @@ mod tests {
             context_window: 0,
             cancellations: Default::default(),
             permissions: Default::default(),
+            system_prompt: String::new(),
         };
 
         let res = AcpServer::run_tool_calling_loop(state, &sid, None, None, None).await;
@@ -2782,6 +2796,7 @@ mod tests {
             false,
             CompactionConfig::default(),
             PermissionRuntime::default(),
+            String::new(),
         )
         .unwrap();
         assert!(server.list_tools().is_empty());
@@ -2805,6 +2820,7 @@ mod tests {
             false,
             CompactionConfig::default(),
             PermissionRuntime::default(),
+            String::new(),
         )
         .unwrap();
         let tools = server.list_tools();
@@ -2829,6 +2845,7 @@ mod tests {
             false,
             CompactionConfig::default(),
             PermissionRuntime::default(),
+            String::new(),
         )
         .unwrap();
         let state = server.state();
@@ -3495,6 +3512,7 @@ mod tests {
             context_window: 0,
             cancellations: Default::default(),
             permissions: Default::default(),
+            system_prompt: String::new(),
         };
 
         let session_id = DriftSessionId("eval-test-session".to_string());
@@ -3546,6 +3564,7 @@ mod tests {
             context_window: 0,
             cancellations: Default::default(),
             permissions: Default::default(),
+            system_prompt: String::new(),
         };
 
         let session_id = DriftSessionId("eval-test-not-met".to_string());
@@ -3597,6 +3616,7 @@ mod tests {
             context_window: 0,
             cancellations: Default::default(),
             permissions: Default::default(),
+            system_prompt: String::new(),
         };
 
         let session_id = DriftSessionId("eval-custom-prompt".to_string());
@@ -3651,6 +3671,7 @@ mod tests {
             context_window: 0,
             cancellations: Default::default(),
             permissions: Default::default(),
+            system_prompt: String::new(),
         };
 
         let session_id = DriftSessionId("eval-no-tool-calls-true".to_string());
@@ -3704,6 +3725,7 @@ mod tests {
             context_window: 0,
             cancellations: Default::default(),
             permissions: Default::default(),
+            system_prompt: String::new(),
         };
 
         let session_id = DriftSessionId("eval-no-tool-calls-false".to_string());
@@ -3787,6 +3809,7 @@ mod tests {
             context_window: 0,
             cancellations: Default::default(),
             permissions: Default::default(),
+            system_prompt: String::new(),
         };
 
         let yaml = r#"
@@ -3902,6 +3925,7 @@ steps:
             context_window: 0,
             cancellations: Default::default(),
             permissions: Default::default(),
+            system_prompt: String::new(),
         };
 
         // Verify the session has the workflow
@@ -3940,6 +3964,89 @@ steps:
             context_window: 0,
             cancellations: Default::default(),
             permissions: Default::default(),
+            system_prompt: String::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn ensure_session_injects_active_system_prompt() {
+        let mock = MockProvider::new(vec![]);
+        let provider: Arc<tokio::sync::Mutex<dyn TextGenerator>> =
+            Arc::new(tokio::sync::Mutex::new(mock));
+        let session_manager = make_session_manager();
+        let state = ServerState {
+            provider,
+            tool_registry: Arc::new(ToolRegistry::new()),
+            mcp_client_manager: Arc::new(McpClientManager::new()),
+            session_manager: session_manager.clone(),
+            acp_binding: make_acp_binding(),
+            workflow_definition: None,
+            preload_session_id: None,
+            stream: false,
+            compaction: CompactionConfig::default(),
+            context_window: 0,
+            cancellations: Default::default(),
+            permissions: Default::default(),
+            system_prompt: "AGENT-PROMPT-XYZ".to_string(),
+        };
+        AcpServer::ensure_session(&state, "sess-inject").await;
+        let msgs = session_manager
+            .get_messages(&DriftSessionId("sess-inject".to_string()))
+            .await
+            .unwrap();
+        match &msgs[0] {
+            Message::System(s) => assert!(format!("{:?}", s.content).contains("AGENT-PROMPT-XYZ")),
+            other => panic!("expected first message to be System, got {:?}", other),
+        }
+    }
+
+    #[tokio::test]
+    async fn ensure_session_injects_active_system_prompt_workflow_branch() {
+        let yaml = r#"
+name: inject_workflow_test
+description: workflow-branch injection test
+globals:
+  tools: [mock_tool]
+  max_tool_iterations: 3
+steps:
+  - id: init
+    type: initialize
+    config:
+      goal: "Complete the task successfully"
+    transitions:
+      - condition: on_complete
+        next: end
+"#;
+        let wf = WorkflowDefinition::from_yaml(yaml).unwrap();
+        let mock = MockProvider::new(vec![]);
+        let provider: Arc<tokio::sync::Mutex<dyn TextGenerator>> =
+            Arc::new(tokio::sync::Mutex::new(mock));
+        let session_manager = make_session_manager();
+        let state = ServerState {
+            provider,
+            tool_registry: Arc::new(ToolRegistry::new()),
+            mcp_client_manager: Arc::new(McpClientManager::new()),
+            session_manager: session_manager.clone(),
+            acp_binding: make_acp_binding(),
+            workflow_definition: Some(wf),
+            preload_session_id: None,
+            stream: false,
+            compaction: CompactionConfig::default(),
+            context_window: 0,
+            cancellations: Default::default(),
+            permissions: Default::default(),
+            system_prompt: "WORKFLOW-AGENT-PROMPT".to_string(),
+        };
+        AcpServer::ensure_session(&state, "sess-wf-inject").await;
+        let msgs = session_manager
+            .get_messages(&DriftSessionId("sess-wf-inject".to_string()))
+            .await
+            .unwrap();
+        match &msgs[0] {
+            Message::System(s) => {
+                assert!(format!("{:?}", s.content).contains("WORKFLOW-AGENT-PROMPT"))
+            }
+            other => panic!("expected first message to be System, got {:?}", other),
         }
     }
 
@@ -4112,6 +4219,7 @@ steps:
             context_window: 0,
             cancellations: Default::default(),
             permissions: Default::default(),
+            system_prompt: String::new(),
         };
 
         let yaml = r#"
@@ -4213,6 +4321,7 @@ steps:
             context_window: 0,
             cancellations: Default::default(),
             permissions: Default::default(),
+            system_prompt: String::new(),
         };
 
         let yaml = r#"
@@ -4322,6 +4431,7 @@ steps:
             context_window: 0,
             cancellations: Default::default(),
             permissions: Default::default(),
+            system_prompt: String::new(),
         };
 
         let session_id = DriftSessionId("globals-tools-test".to_string());
@@ -4392,6 +4502,7 @@ steps:
             context_window: 0,
             cancellations: Default::default(),
             permissions: Default::default(),
+            system_prompt: String::new(),
         };
 
         let session_id = DriftSessionId("globals-max-iter-test".to_string());
@@ -4464,6 +4575,7 @@ steps:
             context_window: 0,
             cancellations: Default::default(),
             permissions: Default::default(),
+            system_prompt: String::new(),
         };
 
         let session_id = DriftSessionId("execute-step-globals-test".to_string());
@@ -4531,6 +4643,7 @@ steps:
             context_window: 0,
             cancellations: Default::default(),
             permissions: Default::default(),
+            system_prompt: String::new(),
         };
 
         let session_id = DriftSessionId("init-adds-messages".to_string());
@@ -4580,6 +4693,7 @@ steps:
             context_window: 0,
             cancellations: Default::default(),
             permissions: Default::default(),
+            system_prompt: String::new(),
         };
 
         let session_id = DriftSessionId("init-custom-system-prompt".to_string());
@@ -5258,6 +5372,7 @@ steps:
             context_window: 0,
             cancellations: Default::default(),
             permissions: Default::default(),
+            system_prompt: String::new(),
         }
     }
 
@@ -5360,6 +5475,7 @@ steps:
             context_window: 0,
             cancellations: Default::default(),
             permissions: Default::default(),
+            system_prompt: String::new(),
         };
 
         let tool_list = AcpServer::build_llm_tool_list(&state).await;
@@ -5394,6 +5510,7 @@ steps:
             context_window: 0,
             cancellations: Default::default(),
             permissions: Default::default(),
+            system_prompt: String::new(),
         };
 
         let stdio = McpServer::Stdio(
@@ -5690,6 +5807,7 @@ steps:
             context_window: 0,
             cancellations: Default::default(),
             permissions: Default::default(),
+            system_prompt: String::new(),
         };
 
         let session_id = DriftSessionId("parent-session".to_string());
@@ -5735,6 +5853,7 @@ steps:
             context_window: 0,
             cancellations: Default::default(),
             permissions: Default::default(),
+            system_prompt: String::new(),
         };
 
         let session_id = DriftSessionId("parent-cleanup".to_string());
@@ -5772,6 +5891,7 @@ steps:
             context_window: 0,
             cancellations: Default::default(),
             permissions: Default::default(),
+            system_prompt: String::new(),
         };
 
         let step = drift_core::workflow::Step {
@@ -5808,6 +5928,7 @@ steps:
             context_window: 0,
             cancellations: Default::default(),
             permissions: Default::default(),
+            system_prompt: String::new(),
         };
 
         let session_id = DriftSessionId("parent-session-error".to_string());
@@ -5847,6 +5968,7 @@ steps:
             context_window: 0,
             cancellations: Default::default(),
             permissions: Default::default(),
+            system_prompt: String::new(),
         };
 
         let session_id = DriftSessionId("parent-session-timeout".to_string());
@@ -5902,6 +6024,7 @@ steps:
             context_window: 0,
             cancellations: Default::default(),
             permissions: Default::default(),
+            system_prompt: String::new(),
         };
 
         let session_id = DriftSessionId("parent-session-empty".to_string());
@@ -5946,6 +6069,7 @@ steps:
             context_window: 0,
             cancellations: Default::default(),
             permissions: Default::default(),
+            system_prompt: String::new(),
         };
 
         let session_id = DriftSessionId("parent-session-sys".to_string());
@@ -5991,6 +6115,7 @@ steps:
             context_window: 0,
             cancellations: Default::default(),
             permissions: Default::default(),
+            system_prompt: String::new(),
         };
 
         let session_id = DriftSessionId("parent-session-default-timeout".to_string());
@@ -6038,6 +6163,7 @@ steps:
             context_window: 0,
             cancellations: Default::default(),
             permissions: Default::default(),
+            system_prompt: String::new(),
         };
 
         let session_id = DriftSessionId("parent-session-tools".to_string());
@@ -6082,6 +6208,7 @@ steps:
             context_window: 0,
             cancellations: Default::default(),
             permissions: Default::default(),
+            system_prompt: String::new(),
         };
 
         let session_id = DriftSessionId("parent-session-whitespace".to_string());
@@ -6121,6 +6248,7 @@ steps:
             context_window: 0,
             cancellations: Default::default(),
             permissions: Default::default(),
+            system_prompt: "PRELOAD-AGENT-PROMPT".to_string(),
         };
 
         // Verify session does NOT exist before pre-restore
@@ -6132,11 +6260,11 @@ steps:
         // Verify session was created
         assert!(state.session_manager.session_exists(&sid).await);
 
-        // Verify system message was added
+        // Verify the active agent's system message was injected
         let messages = state.session_manager.get_messages(&sid).await.unwrap();
         assert_eq!(messages.len(), 1);
         match &messages[0] {
-            Message::System(text) => assert!(text.content.contains("helpful AI assistant")),
+            Message::System(text) => assert!(text.content.contains("PRELOAD-AGENT-PROMPT")),
             _ => panic!("Expected system message"),
         }
     }
@@ -6156,6 +6284,7 @@ steps:
             context_window: 0,
             cancellations: Default::default(),
             permissions: Default::default(),
+            system_prompt: String::new(),
         };
 
         // Should not panic or create any sessions
@@ -6177,6 +6306,7 @@ steps:
             context_window: 0,
             cancellations: Default::default(),
             permissions: Default::default(),
+            system_prompt: String::new(),
         };
 
         // Create session in memory first
@@ -6213,6 +6343,7 @@ steps:
             context_window: 0,
             cancellations: Default::default(),
             permissions: Default::default(),
+            system_prompt: String::new(),
         };
 
         let sid = DriftSessionId("never-created".to_string());
@@ -6240,6 +6371,7 @@ steps:
             context_window: 0,
             cancellations: Default::default(),
             permissions: Default::default(),
+            system_prompt: String::new(),
         };
 
         state.session_manager.create_session_with_id("live-session", "Existing".to_string()).await;
@@ -6264,6 +6396,7 @@ steps:
             false,
             CompactionConfig::default(),
             PermissionRuntime::default(),
+            String::new(),
         )
         .unwrap();
         assert_eq!(server.state().preload_session_id, Some("my-session".to_string()));
@@ -6286,6 +6419,7 @@ steps:
             false,
             CompactionConfig::default(),
             PermissionRuntime::default(),
+            String::new(),
         )
         .unwrap();
         assert_eq!(server.state().preload_session_id, None);
@@ -6360,6 +6494,7 @@ steps:
             context_window: 0,
             cancellations: Default::default(),
             permissions: Default::default(),
+            system_prompt: String::new(),
         };
 
         let session_id = DriftSessionId("capture-test".to_string());
@@ -6429,6 +6564,7 @@ steps:
             context_window: 0,
             cancellations: Default::default(),
             permissions: Default::default(),
+            system_prompt: String::new(),
         };
         let session_id = DriftSessionId("usage-test".to_string());
         state.session_manager.create_session_with_id(&session_id.0, "t".to_string()).await;
@@ -6496,6 +6632,7 @@ steps:
             context_window: 0,
             cancellations: Default::default(),
             permissions: Default::default(),
+            system_prompt: String::new(),
         };
 
         let token = CancelToken::default();
@@ -6554,6 +6691,7 @@ steps:
             context_window: 0,
             cancellations: Default::default(),
             permissions: Default::default(),
+            system_prompt: String::new(),
         };
         let session_id = DriftSessionId("toolcall-notif-test".to_string());
         state.session_manager.create_session_with_id(&session_id.0, "t".to_string()).await;
@@ -6610,6 +6748,7 @@ steps:
             context_window: 128_000,
             cancellations: Default::default(),
             permissions: Default::default(),
+            system_prompt: String::new(),
         };
         let session_id = DriftSessionId("usage-size-test".to_string());
         state.session_manager.create_session_with_id(&session_id.0, "t".to_string()).await;
@@ -6673,6 +6812,7 @@ steps:
             context_window: 0,
             cancellations: Default::default(),
             permissions: Default::default(),
+            system_prompt: String::new(),
         };
         let session_id = DriftSessionId("usage-size-unset-test".to_string());
         state.session_manager.create_session_with_id(&session_id.0, "t".to_string()).await;
@@ -6860,6 +7000,7 @@ steps:
                 crate::config::PermissionMode::Ask,
                 drift_core::permissions::PermissionSet::new(),
             ),
+            system_prompt: String::new(),
         };
         let session_id = DriftSessionId("ask-loop-test".to_string());
         state.session_manager.create_session_with_id(&session_id.0, "t".to_string()).await;
@@ -6940,6 +7081,7 @@ steps:
                 crate::config::PermissionMode::Ask,
                 drift_core::permissions::PermissionSet::new(),
             ),
+            system_prompt: String::new(),
         };
         let session_id = DriftSessionId("ask-mcp-reuse-test".to_string());
         state.session_manager.create_session_with_id(&session_id.0, "t".to_string()).await;
@@ -7034,6 +7176,7 @@ steps:
                 crate::config::PermissionMode::Ask,
                 drift_core::permissions::PermissionSet::new(),
             ),
+            system_prompt: String::new(),
         };
 
         let yaml = r#"
