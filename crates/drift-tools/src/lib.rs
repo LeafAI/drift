@@ -124,6 +124,7 @@ pub mod mcp_client;
 pub mod mcp_config;
 pub mod permission_prompt;
 pub mod tools;
+pub mod user_prompt;
 pub use mcp_client::{McpClientManager, McpClientProvider, McpError, McpToolInfo};
 pub use mcp_config::{
     McpConfigError, McpConfigSource, McpServerConfig, McpServerWithSource, McpServersConfig,
@@ -133,6 +134,7 @@ pub use permission_prompt::{
     PermissionPrompter, PromptDecision, PromptedCall, ResolvedPermission,
     SessionPermissionOverlay, resolve_permission,
 };
+pub use user_prompt::UserPrompter;
 pub use tools::directory::{DirectoryCreateTool, DirectoryListTool};
 pub use tools::file::{FileGrepTool, FileInfoTool, FileReadTool, FileSearchTool, FileWriteTool};
 pub use tools::file_ops::{
@@ -288,6 +290,58 @@ impl ToolRegistry {
 
         Ok(())
     }
+}
+
+/// Tool name surfaced to the LLM for the clarifying-question tool.
+pub const ASK_USER_TOOL_NAME: &str = "ask_user";
+/// Tool name surfaced to the LLM for the ordered-plan tool.
+pub const PLAN_TOOL_NAME: &str = "plan";
+
+/// True for tools that are schema-only and intercepted in the loop rather than
+/// dispatched through the `ToolRegistry`.
+pub fn is_special_tool(name: &str) -> bool {
+    name == ASK_USER_TOOL_NAME || name == PLAN_TOOL_NAME
+}
+
+pub fn ask_user_tool_description() -> &'static str {
+    "Ask the user a clarifying question when a decision is ambiguous or you lack \
+     information only the user has. Provide 2-4 concrete options."
+}
+
+pub fn ask_user_tool_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "properties": {
+            "question": { "type": "string", "description": "The question to ask." },
+            "options": {
+                "type": "array",
+                "items": { "type": "string" },
+                "description": "2-4 answer choices."
+            }
+        },
+        "required": ["question", "options"],
+        "additionalProperties": false
+    })
+}
+
+pub fn plan_tool_description() -> &'static str {
+    "Manage an ordered task plan. Use 'add' to create items, 'update' to change \
+     content/status/order, 'close' to mark done, 'list' to read the current plan."
+}
+
+pub fn plan_tool_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "properties": {
+            "op": { "type": "string", "enum": ["add", "update", "close", "list"] },
+            "id": { "type": "integer", "description": "Item id (update/close)." },
+            "content": { "type": "string", "description": "Item text (add/update)." },
+            "order": { "type": "integer", "description": "Explicit order (add/update)." },
+            "status": { "type": "string", "enum": ["open", "in_progress", "closed"] }
+        },
+        "required": ["op"],
+        "additionalProperties": false
+    })
 }
 
 /// Returns the canonicalized form of an `FsRead`/`FsWrite` permission when the
@@ -1096,5 +1150,36 @@ mod tests {
         registry.register("shell_tool", ShellTool);
         let result = registry.check_tool_permissions("shell_tool", &serde_json::json!({}));
         assert!(result.is_err());
+    }
+}
+
+#[cfg(test)]
+mod schema_tests {
+    use super::*;
+
+    #[test]
+    fn ask_user_schema_requires_question_and_options() {
+        let s = ask_user_tool_schema();
+        let required = s["required"].as_array().unwrap();
+        assert!(required.iter().any(|v| v == "question"));
+        assert!(required.iter().any(|v| v == "options"));
+        assert_eq!(s["properties"]["options"]["type"], "array");
+    }
+
+    #[test]
+    fn plan_schema_enumerates_ops() {
+        let s = plan_tool_schema();
+        let ops = s["properties"]["op"]["enum"].as_array().unwrap();
+        for op in ["add", "update", "close", "list"] {
+            assert!(ops.iter().any(|v| v == op), "missing op {op}");
+        }
+        assert!(s["required"].as_array().unwrap().iter().any(|v| v == "op"));
+    }
+
+    #[test]
+    fn is_special_tool_matches_both() {
+        assert!(is_special_tool("ask_user"));
+        assert!(is_special_tool("plan"));
+        assert!(!is_special_tool("file_read"));
     }
 }

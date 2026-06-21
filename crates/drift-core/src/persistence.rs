@@ -281,6 +281,7 @@ pub struct SessionStore {
     trajectory_path: PathBuf,
     metadata_path: PathBuf,
     messages_path: PathBuf,
+    plan_path: PathBuf,
 }
 
 impl SessionStore {
@@ -290,6 +291,7 @@ impl SessionStore {
         let trajectory_path = session_dir.join("trajectory.jsonl");
         let metadata_path = session_dir.join("metadata.json");
         let messages_path = session_dir.join("messages.json");
+        let plan_path = session_dir.join("plan.jsonl");
 
         fs::create_dir_all(&session_dir).map_err(|e| {
             CoreError::MemoryError(format!("Failed to create session dir {:?}: {}", session_dir, e))
@@ -297,7 +299,7 @@ impl SessionStore {
 
         info!("Session directory: {:?}", session_dir);
 
-        Ok(Self { session_dir, trajectory_path, metadata_path, messages_path })
+        Ok(Self { session_dir, trajectory_path, metadata_path, messages_path, plan_path })
     }
 
     /// Initializes the session by writing metadata. Idempotent — overwrites existing.
@@ -388,6 +390,41 @@ impl SessionStore {
             CoreError::MemoryError(format!("Failed to deserialize messages: {}", e))
         })?;
         Ok(stored.iter().map(|s| s.to_aisdk_message()).collect())
+    }
+
+    /// Writes the plan as JSON Lines (one `PlanItem` per line) to `plan.jsonl`.
+    pub fn save_plan(&self, plan: &[crate::plan::PlanItem]) -> Result<(), CoreError> {
+        let mut buf = String::new();
+        for item in plan {
+            let line = serde_json::to_string(item)
+                .map_err(|e| CoreError::MemoryError(format!("Failed to serialize plan item: {}", e)))?;
+            buf.push_str(&line);
+            buf.push('\n');
+        }
+        atomic_write(&self.plan_path, buf.as_bytes())
+            .map_err(|e| CoreError::MemoryError(format!("Failed to write plan: {}", e)))?;
+        Ok(())
+    }
+
+    /// Loads the plan from `plan.jsonl`. Returns an empty Vec when the file is
+    /// absent. Blank lines are skipped.
+    pub fn load_plan(&self) -> Result<Vec<crate::plan::PlanItem>, CoreError> {
+        if !self.plan_path.exists() {
+            return Ok(Vec::new());
+        }
+        let text = fs::read_to_string(&self.plan_path)
+            .map_err(|e| CoreError::MemoryError(format!("Failed to read plan: {}", e)))?;
+        let mut items = Vec::new();
+        for line in text.lines() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let item: crate::plan::PlanItem = serde_json::from_str(line).map_err(|e| {
+                CoreError::MemoryError(format!("Failed to deserialize plan item: {}", e))
+            })?;
+            items.push(item);
+        }
+        Ok(items)
     }
 
     /// Lists all session IDs for a given project directory.
@@ -1022,6 +1059,40 @@ mod tests {
     fn test_export_format_display() {
         assert_eq!(ExportFormat::Jsonl.to_string(), "jsonl");
         assert_eq!(ExportFormat::Markdown.to_string(), "md");
+    }
+
+    // ========================================================================
+    // Plan persistence tests
+    // ========================================================================
+
+    #[test]
+    fn save_and_load_plan_round_trips() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(tmp.path(), "proj", "sess").unwrap();
+        let plan = vec![
+            crate::plan::PlanItem {
+                id: 1,
+                order: 0,
+                content: "a".into(),
+                status: crate::plan::PlanItemStatus::Open,
+            },
+            crate::plan::PlanItem {
+                id: 2,
+                order: 1,
+                content: "b".into(),
+                status: crate::plan::PlanItemStatus::Closed,
+            },
+        ];
+        store.save_plan(&plan).unwrap();
+        let loaded = store.load_plan().unwrap();
+        assert_eq!(loaded, plan);
+    }
+
+    #[test]
+    fn load_plan_absent_is_empty() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(tmp.path(), "proj", "sess").unwrap();
+        assert!(store.load_plan().unwrap().is_empty());
     }
 
     // ========================================================================

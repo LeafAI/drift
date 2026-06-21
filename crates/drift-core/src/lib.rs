@@ -11,6 +11,7 @@ pub mod memory;
 pub mod observers;
 pub mod permissions;
 pub mod persistence;
+pub mod plan;
 pub mod session;
 pub mod workflow;
 pub mod workflow_validation;
@@ -21,6 +22,7 @@ pub use permissions::{Permission, PermissionError, PermissionSet};
 pub use persistence::{
     ExportFormat, SessionMetadata, SessionStatus, SessionStore, TrajectoryEvent,
 };
+pub use plan::{PlanItem, PlanItemStatus, PlanOp};
 pub use session::{Session, SessionManager, SessionTokenUsage};
 pub use workflow::{WorkflowDefinition, WorkflowEngine, WorkflowLoader, WorkflowSource};
 pub use workflow_validation::validate_workflow;
@@ -53,6 +55,9 @@ pub enum CoreError {
 
     #[error("AI SDK error: {0}")]
     AiSdkError(#[from] aisdk::Error),
+
+    #[error("Invalid plan operation: {0}")]
+    PlanError(String),
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, Hash)]
