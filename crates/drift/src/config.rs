@@ -29,6 +29,10 @@ pub struct DriftConfig {
     #[serde(default)]
     pub default_provider: Option<String>,
 
+    /// Name of the agent to activate when CLI `--agent` is omitted.
+    #[serde(default)]
+    pub default_agent: Option<String>,
+
     /// Named provider configurations
     #[serde(default)]
     pub providers: HashMap<String, ProviderConfig>,
@@ -306,6 +310,19 @@ mod tests {
 
     fn parse(yaml: &str) -> DriftConfig {
         serde_yaml::from_str(yaml).unwrap()
+    }
+
+    #[test]
+    fn parses_default_agent_field() {
+        let yaml = "default_agent: general\n";
+        let cfg: DriftConfig = serde_yaml::from_str(yaml).unwrap();
+        assert_eq!(cfg.default_agent.as_deref(), Some("general"));
+    }
+
+    #[test]
+    fn default_agent_absent_is_none() {
+        let cfg: DriftConfig = serde_yaml::from_str("{}").unwrap();
+        assert_eq!(cfg.default_agent, None);
     }
 
     #[test]
