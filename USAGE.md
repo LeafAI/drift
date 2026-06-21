@@ -235,6 +235,49 @@ servers:
 
 You can also edit this file directly — the `drift mcp` commands are shortcuts.
 
+### Permissions
+
+Tool execution is governed by a permission policy in `~/.drift/config.yaml`. Each
+permissioned tool declares the permissions it needs (e.g. `fs:read:/path`,
+`shell:exec:git`, `http:fetch:example.com`); the policy decides whether the call
+proceeds:
+
+```yaml
+permissions:
+  allow:
+    - "fs:read:/project/*"
+  deny:
+    - "fs:read:/project/.env"
+```
+
+- `deny` always hard-blocks (it wins over `allow`).
+- `allow` always hard-allows.
+- An absent `permissions:` section means allow-all (backward compatible).
+- Patterns support a trailing `*` wildcard.
+
+#### Ask mode
+
+By default (`mode: enforce`, or no `mode:` key) a permission that matches neither
+`allow` nor `deny` is **denied**. Set `mode: ask` to instead prompt the connected
+ACP client (via `session/request_permission`) for any such gap:
+
+```yaml
+permissions:
+  mode: ask
+  allow:
+    - "fs:read:/project/*"
+  deny:
+    - "fs:read:/project/.env"
+```
+
+- `deny` always hard-blocks; `allow` always hard-allows; everything else asks.
+- With an empty `allow` list, every permissioned tool prompts.
+- "Allow always" / "Reject always" choices are remembered for the **exact**
+  permission string for the **current session only** (never written to disk).
+- Gaps **deny** when no interactive client can be reached: the CLI `run` path,
+  `--stream` mode, a client lacking the capability, a transport error, or a
+  cancelled prompt. Ask mode never silently grants.
+
 ### Context compaction
 
 Drift recovers from "context too long" provider rejections automatically. The

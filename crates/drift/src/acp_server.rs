@@ -3,6 +3,7 @@
 //! Implements the ACP server wiring layer for the Drift AI agent framework,
 //! handling stdio transport, prompt requests, and MCP tool registration.
 
+use crate::acp_permission::PermissionRuntime;
 use crate::config::CompactionConfig;
 use agent_client_protocol::schema::{
     AgentCapabilities, AuthenticateRequest, AuthenticateResponse, CloseSessionRequest,
@@ -35,9 +36,10 @@ use drift_provider::{
 };
 use drift_script::{BindingProvider, Environment, Interpreter, ScriptParser};
 use drift_script_ai::{AcpBinding, DriftScriptAi};
+use drift_core::permissions::{Decision, PermissionSet};
 use drift_tools::{
     McpClientManager, McpClientProvider, McpServerConfig, McpServersConfig, McpTransport,
-    ToolRegistry,
+    PromptedCall, ResolvedPermission, ToolRegistry, resolve_permission,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -153,6 +155,10 @@ pub struct ServerState {
     /// Active prompt cancellation tokens, keyed by ACP session id. Populated
     /// while a prompt turn is in flight so `session/cancel` can abort it.
     pub cancellations: CancelRegistry,
+    /// Permission enforcement mode, gap-classification base policy, and
+    /// per-session `*Always` overlays. `Default` is `enforce` with an empty
+    /// base, preserving today's behavior.
+    pub permissions: PermissionRuntime,
 }
 
 /// Extracts text content from a list of ContentBlocks.
@@ -174,7 +180,7 @@ fn create_text_content_block(text: String) -> ContentBlock {
 
 /// Maps a provider tool name to an ACP [`ToolKind`](AcpToolKind) so clients can
 /// pick an appropriate icon. Falls back to `Other` for unrecognized names.
-fn map_tool_kind(name: &str) -> AcpToolKind {
+pub(crate) fn map_tool_kind(name: &str) -> AcpToolKind {
     let n = name.to_lowercase();
     if n.contains("read") || n.contains("cat") || n.contains("view") {
         AcpToolKind::Read
@@ -208,7 +214,7 @@ fn map_tool_kind(name: &str) -> AcpToolKind {
 /// Derives a stable ACP tool-call id. Uses the provider-assigned id when
 /// present, otherwise falls back to the tool name so the `tool_call_update`
 /// can still correlate with its originating `tool_call`.
-fn acp_tool_call_id(id: &Option<String>, name: &str) -> ToolCallId {
+pub(crate) fn acp_tool_call_id(id: &Option<String>, name: &str) -> ToolCallId {
     ToolCallId::new(id.clone().unwrap_or_else(|| name.to_string()))
 }
 
@@ -403,6 +409,14 @@ pub struct AcpServer {
     state: ServerState,
 }
 
+/// Inputs that turn the tool-execution path into ask-mode: the gap
+/// classification base, the interactive prompter, and the session overlay.
+pub(crate) struct AskResolution<'a> {
+    pub base: &'a PermissionSet,
+    pub prompter: &'a dyn drift_tools::PermissionPrompter,
+    pub overlay: crate::acp_permission::SessionOverlay,
+}
+
 impl AcpServer {
     /// Creates a new AcpServer with the given configuration.
     #[allow(clippy::too_many_arguments)]
@@ -415,6 +429,7 @@ impl AcpServer {
         preload_session_id: Option<String>,
         stream: bool,
         compaction: CompactionConfig,
+        permissions: PermissionRuntime,
     ) -> AcpServerResult<Self> {
         let context_window = provider_config.context_window.unwrap_or(0) as u64;
         let provider = DriftProvider::new(provider_config)?;
@@ -432,6 +447,7 @@ impl AcpServer {
             compaction,
             context_window,
             cancellations: Default::default(),
+            permissions,
         };
 
         Ok(Self { state })
@@ -620,12 +636,20 @@ impl AcpServer {
             .on_receive_dispatch(
                 move |message: Dispatch, _cx: ConnectionTo<Client>| {
                     async move {
-                        // Silently drop unhandled dispatch messages.
-                        // Notifications are fire-and-forget — erroring on them
-                        // breaks session resume where clients may replay cached
-                        // dispatches the server no longer cares about.
-                        let _ = message;
-                        Ok(())
+                        match message {
+                            // Responses to requests *we* initiated (e.g.
+                            // `session/request_permission`) must be forwarded to
+                            // the awaiting task; dropping the router cancels its
+                            // oneshot and the request fails with "never received".
+                            Dispatch::Response(result, router) => {
+                                router.respond_with_result(result)
+                            }
+                            // Unhandled requests/notifications are fire-and-forget:
+                            // erroring on them breaks session resume where clients
+                            // may replay cached dispatches the server no longer
+                            // cares about.
+                            _ => Ok(()),
+                        }
                     }
                 },
                 agent_client_protocol::on_receive_dispatch!(),
@@ -834,6 +858,7 @@ impl AcpServer {
         if let Err(e) = state.session_manager.close_session(&session_id).await {
             tracing::warn!("Failed to close session {}: {}", session_id.0, e);
         }
+        state.permissions.remove(&session_id.0).await;
         let _ = responder.respond(CloseSessionResponse::new());
     }
 
@@ -1061,6 +1086,16 @@ impl AcpServer {
         let cancel_token = CancelToken::default();
         state.cancellations.lock().await.insert(session_id.0.clone(), cancel_token.clone());
 
+        let prompter: Option<Arc<dyn drift_tools::PermissionPrompter>> =
+            if state.permissions.mode == crate::config::PermissionMode::Ask {
+                Some(Arc::new(crate::acp_permission::AcpPermissionPrompter::new(
+                    raw_id.clone(),
+                    connection.clone(),
+                )))
+            } else {
+                None
+            };
+
         // Run the turn, racing it against cancellation. A `None` result means
         // the client cancelled before the turn finished; dropping the in-flight
         // future aborts the provider call and releases its locks.
@@ -1068,13 +1103,20 @@ impl AcpServer {
             match state.session_manager.get_session(&session_id).await {
                 Ok(session) => {
                     if let Some(workflow) = session.workflow {
-                        Self::run_workflow(state.clone(), &session_id.0, &workflow).await
+                        Self::run_workflow(
+                            state.clone(),
+                            &session_id.0,
+                            &workflow,
+                            prompter.clone(),
+                        )
+                        .await
                     } else {
                         Self::run_tool_calling_loop(
                             state.clone(),
                             &session_id,
                             stream_sink.clone(),
                             Some(usage_tx),
+                            prompter.clone(),
                         )
                         .await
                     }
@@ -1149,6 +1191,7 @@ impl AcpServer {
         session_id: &DriftSessionId,
         stream_sink: Option<tokio::sync::mpsc::UnboundedSender<drift_provider::StreamDelta>>,
         usage_sink: Option<tokio::sync::mpsc::UnboundedSender<SessionNotification>>,
+        prompter: Option<Arc<dyn drift_tools::PermissionPrompter>>,
     ) -> AcpServerResult<String> {
         const MAX_TOOL_ITERATIONS: u32 = 10;
         let mut iteration = 0;
@@ -1243,12 +1286,91 @@ impl AcpServer {
                 send_tool_call_started(session_id, tc, &usage_sink);
             }
 
-            // Streaming pre-executes tools inline (aisdk). Reuse those results;
-            // otherwise execute the calls ourselves (non-streaming path).
-            let tool_results = if !response.tool_results.is_empty() {
+            let ask_owned = match (&prompter, state.permissions.mode) {
+                (Some(p), crate::config::PermissionMode::Ask) => {
+                    let overlay = state.permissions.overlay_for(&session_id.0).await;
+                    Some((Arc::clone(p), overlay))
+                }
+                _ => None,
+            };
+            // Ask mode must prompt for every permission gap regardless of
+            // streaming. aisdk pre-executes tools inline via the *enforce*
+            // policy (in both the streaming and non-streaming generation
+            // paths) using the static `base` set: a gap (base allows neither)
+            // is silently denied inline instead of asked. Only those gap calls
+            // need ask-aware re-execution — we resolve them via
+            // `session/request_permission` over stdio and honor the reply.
+            // Every other call already ran inline successfully and is reused by
+            // id: zero-permission built-ins, statically-allowed tools, and MCP
+            // tools (which aren't in `tool_registry` at all). Re-running the
+            // latter would double-execute side effects or fail with "Tool not
+            // found". Outside ask mode, reuse aisdk's inline results when
+            // present, else execute ourselves.
+            let tool_results = if let Some((p, overlay)) = ask_owned.as_ref() {
+                let ask = AskResolution {
+                    base: &state.permissions.base,
+                    prompter: p.as_ref(),
+                    overlay: overlay.clone(),
+                };
+
+                let mut gap_calls: Vec<ToolCall> = Vec::new();
+                let mut gap_indices: Vec<usize> = Vec::new();
+                for (idx, tc) in response.tool_calls.iter().enumerate() {
+                    if Self::needs_ask_resolution(
+                        &state.tool_registry,
+                        &state.permissions.base,
+                        tc,
+                    ) {
+                        gap_indices.push(idx);
+                        gap_calls.push(tc.clone());
+                    }
+                }
+                let gap_results = if gap_calls.is_empty() {
+                    Vec::new()
+                } else {
+                    Self::execute_tool_calls(&state.tool_registry, &gap_calls, Some(&ask)).await
+                };
+
+                // Reassemble in original tool-call order.
+                let mut by_index: HashMap<usize, ToolResult> =
+                    gap_indices.into_iter().zip(gap_results).collect();
+                let mut fallback_calls: Vec<ToolCall> = Vec::new();
+                let mut fallback_indices: Vec<usize> = Vec::new();
+                for (idx, tc) in response.tool_calls.iter().enumerate() {
+                    if by_index.contains_key(&idx) {
+                        continue;
+                    }
+                    let pre = tc.id.as_ref().and_then(|id| {
+                        response.tool_results.iter().find(|r| r.id.as_deref() == Some(id))
+                    });
+                    match pre {
+                        Some(result) => {
+                            by_index.insert(idx, result.clone());
+                        }
+                        // No inline result to reuse (e.g. a provider path that
+                        // doesn't pre-execute): run it ourselves, non-ask.
+                        None => {
+                            fallback_indices.push(idx);
+                            fallback_calls.push(tc.clone());
+                        }
+                    }
+                }
+                if !fallback_calls.is_empty() {
+                    let fallback =
+                        Self::execute_tool_calls(&state.tool_registry, &fallback_calls, None).await;
+                    for (idx, result) in fallback_indices.into_iter().zip(fallback) {
+                        by_index.insert(idx, result);
+                    }
+                }
+                (0..response.tool_calls.len())
+                    .map(|i| {
+                        by_index.remove(&i).expect("every tool call resolves to exactly one result")
+                    })
+                    .collect::<Vec<_>>()
+            } else if !response.tool_results.is_empty() {
                 response.tool_results.clone()
             } else {
-                Self::execute_tool_calls(&state.tool_registry, &response.tool_calls).await
+                Self::execute_tool_calls(&state.tool_registry, &response.tool_calls, None).await
             };
 
             // Record tool result events
@@ -1298,20 +1420,111 @@ impl AcpServer {
         )))
     }
 
-    /// Executes tool calls with timeout protection and returns results.
-    /// Tool calls are executed in parallel while maintaining result order.
+    /// Whether a tool call must go through ask-aware resolution in ask mode.
+    /// True only when the tool is in the registry, requires at least one
+    /// permission, and the static `base` policy does not already allow all of
+    /// them — i.e. aisdk's inline enforce pass would have denied it, so its
+    /// pre-executed result is a denial we must replace. Statically-allowed
+    /// tools, zero-permission tools, and MCP tools (absent from the registry)
+    /// return `false`: their inline result is reused instead.
+    fn needs_ask_resolution(
+        registry: &Arc<ToolRegistry>,
+        base: &PermissionSet,
+        tool_call: &ToolCall,
+    ) -> bool {
+        let required = registry.required_permissions(&tool_call.name, &tool_call.arguments);
+        if required.is_empty() {
+            return false;
+        }
+        required.iter().any(|p| base.classify(p) != Decision::Allow)
+    }
+
+    /// Executes tool calls with timeout protection and returns results, in
+    /// input order. When `ask` is `Some`, each call's required permissions are
+    /// resolved first (sequentially, one prompt at a time); authorized calls
+    /// run via `execute_checked_with` with an effective set that allows exactly
+    /// the resolved permissions, and denied calls become permission-error
+    /// results without executing. When `ask` is `None`, behavior is identical
+    /// to the historical path (`execute_checked`).
     async fn execute_tool_calls(
         registry: &Arc<ToolRegistry>,
         tool_calls: &[ToolCall],
+        ask: Option<&AskResolution<'_>>,
     ) -> Vec<ToolResult> {
         #[cfg(not(test))]
         const DEFAULT_TOOL_TIMEOUT_SECS: u64 = 30;
         #[cfg(test)]
         const DEFAULT_TOOL_TIMEOUT_SECS: u64 = 1;
 
-        let mut handles = Vec::with_capacity(tool_calls.len());
+        // Phase 1: authorization plan, in input order.
+        // `Run(None)` -> execute_checked (registry policy); `Run(Some(eff))` ->
+        // execute_checked_with(Some(eff)); `Denied(result)` -> do not execute.
+        enum Plan {
+            Run(Option<PermissionSet>),
+            Denied(ToolResult),
+        }
 
+        let mut plan: Vec<Plan> = Vec::with_capacity(tool_calls.len());
         for tool_call in tool_calls {
+            match ask {
+                None => plan.push(Plan::Run(None)),
+                Some(ask) => {
+                    let call = PromptedCall {
+                        id: tool_call.id.clone(),
+                        name: tool_call.name.clone(),
+                        input: tool_call.arguments.clone(),
+                    };
+                    let required =
+                        registry.required_permissions(&tool_call.name, &tool_call.arguments);
+                    let mut eff = PermissionSet::new();
+                    let mut authorized = true;
+                    for perm in &required {
+                        match resolve_permission(
+                            ask.base,
+                            ask.overlay.as_ref(),
+                            ask.prompter,
+                            &call,
+                            perm,
+                        )
+                        .await
+                        {
+                            ResolvedPermission::Allow => eff.allow(perm.to_pattern_string()),
+                            ResolvedPermission::Deny => {
+                                authorized = false;
+                                break;
+                            }
+                        }
+                    }
+                    if authorized {
+                        plan.push(Plan::Run(Some(eff)));
+                    } else {
+                        plan.push(Plan::Denied(ToolResult {
+                            name: tool_call.name.clone(),
+                            content: serde_json::json!({
+                                "error": format!(
+                                    "permission denied for tool '{}'", tool_call.name
+                                )
+                            }),
+                            is_error: true,
+                            id: tool_call.id.clone(),
+                        }));
+                    }
+                }
+            }
+        }
+
+        // Phase 2: execute authorized calls in parallel; denied calls pass
+        // through. Indices keep input order on reassembly.
+        let mut handles = Vec::new();
+        let mut denied: Vec<(usize, ToolResult)> = Vec::new();
+        for (idx, (tool_call, entry)) in tool_calls.iter().zip(plan.into_iter()).enumerate() {
+            let eff = match entry {
+                Plan::Denied(result) => {
+                    denied.push((idx, result));
+                    continue;
+                }
+                Plan::Run(eff) => eff,
+            };
             let registry_arc = Arc::clone(registry);
             let tool_name = tool_call.name.clone();
             let tool_args = tool_call.arguments.clone();
@@ -1320,7 +1533,6 @@ impl AcpServer {
             let handle = tokio::spawn(async move {
                 let tool_name_inner = tool_name.clone();
                 let tool_id_inner = tool_id.clone();
-
                 let result = tokio::time::timeout(
                     tokio::time::Duration::from_secs(DEFAULT_TOOL_TIMEOUT_SECS),
                     tokio::task::spawn_blocking(move || {
@@ -1332,7 +1544,7 @@ impl AcpServer {
                                 id: tool_id_inner.clone(),
                             };
                         }
-                        match registry_arc.execute_checked(&tool_name_inner, &tool_args) {
+                        match registry_arc.execute_checked_with(&tool_name_inner, &tool_args, eff.as_ref()) {
                             Ok(content) => ToolResult {
                                 name: tool_name_inner.clone(),
                                 content,
@@ -1366,25 +1578,24 @@ impl AcpServer {
                     },
                 }
             });
-
-            handles.push(handle);
+            handles.push((idx, tool_call.name.clone(), tool_call.id.clone(), handle));
         }
 
-        let results = futures::future::join_all(handles).await;
-
-        results
-            .into_iter()
-            .zip(tool_calls.iter())
-            .map(|(result, tool_call)| match result {
+        let mut indexed: Vec<(usize, ToolResult)> = denied;
+        for (idx, name, id, handle) in handles {
+            let result = match handle.await {
                 Ok(tool_result) => tool_result,
                 Err(join_error) => ToolResult {
-                    name: tool_call.name.clone(),
+                    name,
                     content: serde_json::json!({ "error": format!("Tool task failed: {}", join_error) }),
                     is_error: true,
-                    id: tool_call.id.clone(),
+                    id,
                 },
-            })
-            .collect()
+            };
+            indexed.push((idx, result));
+        }
+        indexed.sort_by_key(|(idx, _)| *idx);
+        indexed.into_iter().map(|(_, r)| r).collect()
     }
 
     /// Builds the assistant-turn messages for a response that requested tools.
@@ -1697,6 +1908,7 @@ impl AcpServer {
         state: ServerState,
         session_id: &str,
         definition: &WorkflowDefinition,
+        prompter: Option<Arc<dyn drift_tools::PermissionPrompter>>,
     ) -> AcpServerResult<String> {
         const MAX_TOTAL_ITERATIONS: u32 = 100;
         let sid = DriftSessionId(session_id.to_string());
@@ -1768,6 +1980,7 @@ impl AcpServer {
                 let step_clone = step.clone();
                 let globals_clone = definition.globals.clone();
                 let sid_clone = sid.clone();
+                let prompter_clone = prompter.clone();
                 engine
                     .execute_step_with_observers(&sid, &step, &context, || async move {
                         match tokio::time::timeout(
@@ -1777,6 +1990,7 @@ impl AcpServer {
                                 &sid_clone,
                                 &step_clone,
                                 &globals_clone,
+                                prompter_clone,
                             ),
                         )
                         .await
@@ -1829,10 +2043,13 @@ impl AcpServer {
         session_id: &DriftSessionId,
         step: &drift_core::workflow::Step,
         globals: &WorkflowGlobals,
+        prompter: Option<Arc<dyn drift_tools::PermissionPrompter>>,
     ) -> AcpServerResult<StepOutput> {
         match step.step_type {
             StepType::Initialize => Self::execute_initialize(state, session_id, step).await,
-            StepType::AgentTurn => Self::execute_agent_turn(state, session_id, step, globals).await,
+            StepType::AgentTurn => {
+                Self::execute_agent_turn(state, session_id, step, globals, prompter).await
+            }
             StepType::ShellCommand => Self::execute_shell_command(step).await,
             StepType::HttpCall => Self::execute_http_call(step).await,
             StepType::McpCall => Self::execute_mcp_call(state, step).await,
@@ -1882,6 +2099,7 @@ impl AcpServer {
         session_id: &DriftSessionId,
         step: &drift_core::workflow::Step,
         globals: &WorkflowGlobals,
+        prompter: Option<Arc<dyn drift_tools::PermissionPrompter>>,
     ) -> AcpServerResult<StepOutput> {
         let max_tool_iters = step
             .config
@@ -1948,8 +2166,21 @@ impl AcpServer {
                     .ok();
             }
 
+            let ask_owned = match (&prompter, state.permissions.mode) {
+                (Some(p), crate::config::PermissionMode::Ask) => {
+                    let overlay = state.permissions.overlay_for(&session_id.0).await;
+                    Some((Arc::clone(p), overlay))
+                }
+                _ => None,
+            };
+            let ask = ask_owned.as_ref().map(|(p, overlay)| AskResolution {
+                base: &state.permissions.base,
+                prompter: p.as_ref(),
+                overlay: overlay.clone(),
+            });
             let tool_results =
-                Self::execute_tool_calls(&state.tool_registry, &response.tool_calls).await;
+                Self::execute_tool_calls(&state.tool_registry, &response.tool_calls, ask.as_ref())
+                    .await;
 
             for result in &tool_results {
                 state
@@ -2423,9 +2654,10 @@ mod tests {
             compaction: CompactionConfig { enabled: true, keep_recent_messages: 2, max_rounds: 2 },
             context_window: 0,
             cancellations: Default::default(),
+            permissions: Default::default(),
         };
 
-        let out = AcpServer::run_tool_calling_loop(state, &sid, None, None).await.unwrap();
+        let out = AcpServer::run_tool_calling_loop(state, &sid, None, None, None).await.unwrap();
         assert_eq!(out, "final answer");
 
         let after = session_manager.get_messages(&sid).await.unwrap();
@@ -2475,9 +2707,10 @@ mod tests {
             compaction: CompactionConfig { enabled: false, keep_recent_messages: 8, max_rounds: 2 },
             context_window: 0,
             cancellations: Default::default(),
+            permissions: Default::default(),
         };
 
-        let res = AcpServer::run_tool_calling_loop(state, &sid, None, None).await;
+        let res = AcpServer::run_tool_calling_loop(state, &sid, None, None, None).await;
         assert!(res.is_err(), "disabled compaction must surface the overflow error");
     }
 
@@ -2548,6 +2781,7 @@ mod tests {
             None,
             false,
             CompactionConfig::default(),
+            PermissionRuntime::default(),
         )
         .unwrap();
         assert!(server.list_tools().is_empty());
@@ -2570,6 +2804,7 @@ mod tests {
             None,
             false,
             CompactionConfig::default(),
+            PermissionRuntime::default(),
         )
         .unwrap();
         let tools = server.list_tools();
@@ -2593,6 +2828,7 @@ mod tests {
             None,
             false,
             CompactionConfig::default(),
+            PermissionRuntime::default(),
         )
         .unwrap();
         let state = server.state();
@@ -2674,7 +2910,7 @@ mod tests {
         let registry = Arc::new(ToolRegistry::new());
         let tool_calls: Vec<drift_provider::ToolCall> = Vec::new();
 
-        let results = AcpServer::execute_tool_calls(&registry, &tool_calls).await;
+        let results = AcpServer::execute_tool_calls(&registry, &tool_calls, None).await;
         assert!(results.is_empty());
     }
 
@@ -2690,7 +2926,7 @@ mod tests {
             id: Some("call-1".to_string()),
         }];
 
-        let results = AcpServer::execute_tool_calls(&registry, &tool_calls).await;
+        let results = AcpServer::execute_tool_calls(&registry, &tool_calls, None).await;
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].name, "mock_tool");
         assert!(!results[0].is_error);
@@ -2707,7 +2943,7 @@ mod tests {
             id: None,
         }];
 
-        let results = AcpServer::execute_tool_calls(&registry, &tool_calls).await;
+        let results = AcpServer::execute_tool_calls(&registry, &tool_calls, None).await;
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].name, "nonexistent_tool");
         assert!(results[0].is_error);
@@ -2747,7 +2983,7 @@ mod tests {
             },
         ];
 
-        let results = AcpServer::execute_tool_calls(&registry, &tool_calls).await;
+        let results = AcpServer::execute_tool_calls(&registry, &tool_calls, None).await;
         assert_eq!(results.len(), 2);
         assert_eq!(results[0].name, "mock_tool");
         assert_eq!(results[1].name, "echo_tool");
@@ -2886,7 +3122,7 @@ mod tests {
         ];
 
         let start = std::time::Instant::now();
-        let results = AcpServer::execute_tool_calls(&registry, &tool_calls).await;
+        let results = AcpServer::execute_tool_calls(&registry, &tool_calls, None).await;
         let elapsed = start.elapsed();
 
         assert_eq!(results.len(), 3);
@@ -2942,7 +3178,7 @@ mod tests {
             },
         ];
 
-        let results = AcpServer::execute_tool_calls(&registry, &tool_calls).await;
+        let results = AcpServer::execute_tool_calls(&registry, &tool_calls, None).await;
 
         assert_eq!(results.len(), 3);
         for (i, result) in results.iter().enumerate() {
@@ -3004,7 +3240,7 @@ mod tests {
             },
         ];
 
-        let results = AcpServer::execute_tool_calls(&registry, &tool_calls).await;
+        let results = AcpServer::execute_tool_calls(&registry, &tool_calls, None).await;
 
         assert_eq!(results.len(), 4);
 
@@ -3066,7 +3302,7 @@ mod tests {
             },
         ];
 
-        let results = AcpServer::execute_tool_calls(&registry, &tool_calls).await;
+        let results = AcpServer::execute_tool_calls(&registry, &tool_calls, None).await;
 
         assert_eq!(results.len(), 3);
 
@@ -3103,7 +3339,7 @@ mod tests {
             },
         ];
 
-        let results = AcpServer::execute_tool_calls(&registry, &tool_calls).await;
+        let results = AcpServer::execute_tool_calls(&registry, &tool_calls, None).await;
 
         assert_eq!(results.len(), 2);
         for (i, result) in results.iter().enumerate() {
@@ -3148,7 +3384,7 @@ mod tests {
             id: Some("call-timeout-1".to_string()),
         }];
 
-        let results = AcpServer::execute_tool_calls(&registry, &tool_calls).await;
+        let results = AcpServer::execute_tool_calls(&registry, &tool_calls, None).await;
 
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].name, "hanging_tool");
@@ -3258,6 +3494,7 @@ mod tests {
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            permissions: Default::default(),
         };
 
         let session_id = DriftSessionId("eval-test-session".to_string());
@@ -3308,6 +3545,7 @@ mod tests {
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            permissions: Default::default(),
         };
 
         let session_id = DriftSessionId("eval-test-not-met".to_string());
@@ -3358,6 +3596,7 @@ mod tests {
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            permissions: Default::default(),
         };
 
         let session_id = DriftSessionId("eval-custom-prompt".to_string());
@@ -3411,6 +3650,7 @@ mod tests {
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            permissions: Default::default(),
         };
 
         let session_id = DriftSessionId("eval-no-tool-calls-true".to_string());
@@ -3463,6 +3703,7 @@ mod tests {
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            permissions: Default::default(),
         };
 
         let session_id = DriftSessionId("eval-no-tool-calls-false".to_string());
@@ -3545,6 +3786,7 @@ mod tests {
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            permissions: Default::default(),
         };
 
         let yaml = r#"
@@ -3577,7 +3819,7 @@ steps:
 
         let wf: WorkflowDefinition = WorkflowDefinition::from_yaml(yaml).unwrap();
 
-        let result = AcpServer::run_workflow(state, "e2e-test-session", &wf).await;
+        let result = AcpServer::run_workflow(state, "e2e-test-session", &wf, None).await;
 
         assert!(result.is_ok(), "E2E workflow should complete: {:?}", result.err());
         let text = result.unwrap();
@@ -3659,6 +3901,7 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            permissions: Default::default(),
         };
 
         // Verify the session has the workflow
@@ -3666,7 +3909,7 @@ steps:
         assert!(session.workflow.is_some());
 
         // Test that we can call run_workflow (we don't need to fully test handle_prompt_request's ACP parts)
-        let result = AcpServer::run_workflow(state, session_id_str, &wf).await;
+        let result = AcpServer::run_workflow(state, session_id_str, &wf, None).await;
         assert!(result.is_ok());
     }
 
@@ -3696,6 +3939,7 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            permissions: Default::default(),
         }
     }
 
@@ -3717,7 +3961,7 @@ steps:
 "#;
         state.session_manager.create_session_with_id("timeout-trigger", "test".to_string()).await;
         let wf = WorkflowDefinition::from_yaml(yaml).unwrap();
-        let result = AcpServer::run_workflow(state, "timeout-trigger", &wf).await;
+        let result = AcpServer::run_workflow(state, "timeout-trigger", &wf, None).await;
         assert!(result.is_ok(), "workflow should complete even on timeout: {:?}", result.err());
         let text = result.unwrap();
         assert!(
@@ -3755,7 +3999,7 @@ steps:
             .create_session_with_id("timeout-transition", "test".to_string())
             .await;
         let wf = WorkflowDefinition::from_yaml(yaml).unwrap();
-        let result = AcpServer::run_workflow(state, "timeout-transition", &wf).await;
+        let result = AcpServer::run_workflow(state, "timeout-transition", &wf, None).await;
         assert!(result.is_ok(), "workflow should end via on_timeout: {:?}", result.err());
         let text = result.unwrap();
         assert!(
@@ -3786,7 +4030,7 @@ steps:
         state.session_manager.create_session_with_id("timeout-override", "test".to_string()).await;
         let wf = WorkflowDefinition::from_yaml(yaml).unwrap();
         let start = std::time::Instant::now();
-        let result = AcpServer::run_workflow(state, "timeout-override", &wf).await;
+        let result = AcpServer::run_workflow(state, "timeout-override", &wf, None).await;
         let elapsed = start.elapsed();
         assert!(
             result.is_ok(),
@@ -3867,6 +4111,7 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            permissions: Default::default(),
         };
 
         let yaml = r#"
@@ -3899,7 +4144,7 @@ steps:
 "#;
         state.session_manager.create_session_with_id("max-iter-test", "test".to_string()).await;
         let wf = WorkflowDefinition::from_yaml(yaml).unwrap();
-        let result = AcpServer::run_workflow(state, "max-iter-test", &wf).await;
+        let result = AcpServer::run_workflow(state, "max-iter-test", &wf, None).await;
 
         assert!(result.is_ok(), "Workflow should complete: {:?}", result.err());
         let text = result.unwrap();
@@ -3967,6 +4212,7 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            permissions: Default::default(),
         };
 
         let yaml = r#"
@@ -4001,7 +4247,7 @@ steps:
             .create_session_with_id("max-iter-none-test", "test".to_string())
             .await;
         let wf = WorkflowDefinition::from_yaml(yaml).unwrap();
-        let result = AcpServer::run_workflow(state, "max-iter-none-test", &wf).await;
+        let result = AcpServer::run_workflow(state, "max-iter-none-test", &wf, None).await;
 
         assert!(result.is_ok(), "Workflow should complete: {:?}", result.err());
         let text = result.unwrap();
@@ -4075,6 +4321,7 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            permissions: Default::default(),
         };
 
         let session_id = DriftSessionId("globals-tools-test".to_string());
@@ -4098,7 +4345,7 @@ steps:
             timeout_seconds: None,
         };
 
-        let result = AcpServer::execute_agent_turn(&state, &session_id, &step, &globals).await;
+        let result = AcpServer::execute_agent_turn(&state, &session_id, &step, &globals, None).await;
         assert!(result.is_ok());
 
         let all_tools = state.tool_registry.list();
@@ -4144,6 +4391,7 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            permissions: Default::default(),
         };
 
         let session_id = DriftSessionId("globals-max-iter-test".to_string());
@@ -4164,7 +4412,7 @@ steps:
         let globals =
             WorkflowGlobals { tools: None, max_tool_iterations: Some(15), timeout_seconds: None };
 
-        let result = AcpServer::execute_agent_turn(&state, &session_id, &step, &globals).await;
+        let result = AcpServer::execute_agent_turn(&state, &session_id, &step, &globals, None).await;
         assert!(result.is_ok());
         let output = result.unwrap();
         assert!(output.success);
@@ -4184,7 +4432,7 @@ steps:
         };
 
         let result2 =
-            AcpServer::execute_agent_turn(&state, &session_id, &step_with_override, &globals).await;
+            AcpServer::execute_agent_turn(&state, &session_id, &step_with_override, &globals, None).await;
         assert!(result2.is_ok());
         let output2 = result2.unwrap();
         assert!(output2.success);
@@ -4215,6 +4463,7 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            permissions: Default::default(),
         };
 
         let session_id = DriftSessionId("execute-step-globals-test".to_string());
@@ -4238,7 +4487,7 @@ steps:
             timeout_seconds: None,
         };
 
-        let result = AcpServer::execute_step(&state, &session_id, &agent_step, &globals).await;
+        let result = AcpServer::execute_step(&state, &session_id, &agent_step, &globals, None).await;
         assert!(result.is_ok());
         let output = result.unwrap();
         assert!(output.success);
@@ -4251,7 +4500,7 @@ steps:
             transitions: vec![],
         };
 
-        let result2 = AcpServer::execute_step(&state, &session_id, &init_step, &globals).await;
+        let result2 = AcpServer::execute_step(&state, &session_id, &init_step, &globals, None).await;
         assert!(result2.is_ok());
         let output2 = result2.unwrap();
         assert!(output2.success);
@@ -4281,6 +4530,7 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            permissions: Default::default(),
         };
 
         let session_id = DriftSessionId("init-adds-messages".to_string());
@@ -4329,6 +4579,7 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            permissions: Default::default(),
         };
 
         let session_id = DriftSessionId("init-custom-system-prompt".to_string());
@@ -5006,6 +5257,7 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            permissions: Default::default(),
         }
     }
 
@@ -5107,6 +5359,7 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            permissions: Default::default(),
         };
 
         let tool_list = AcpServer::build_llm_tool_list(&state).await;
@@ -5140,6 +5393,7 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            permissions: Default::default(),
         };
 
         let stdio = McpServer::Stdio(
@@ -5435,6 +5689,7 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            permissions: Default::default(),
         };
 
         let session_id = DriftSessionId("parent-session".to_string());
@@ -5479,6 +5734,7 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            permissions: Default::default(),
         };
 
         let session_id = DriftSessionId("parent-cleanup".to_string());
@@ -5515,6 +5771,7 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            permissions: Default::default(),
         };
 
         let step = drift_core::workflow::Step {
@@ -5550,6 +5807,7 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            permissions: Default::default(),
         };
 
         let session_id = DriftSessionId("parent-session-error".to_string());
@@ -5588,6 +5846,7 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            permissions: Default::default(),
         };
 
         let session_id = DriftSessionId("parent-session-timeout".to_string());
@@ -5642,6 +5901,7 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            permissions: Default::default(),
         };
 
         let session_id = DriftSessionId("parent-session-empty".to_string());
@@ -5685,6 +5945,7 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            permissions: Default::default(),
         };
 
         let session_id = DriftSessionId("parent-session-sys".to_string());
@@ -5729,6 +5990,7 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            permissions: Default::default(),
         };
 
         let session_id = DriftSessionId("parent-session-default-timeout".to_string());
@@ -5775,6 +6037,7 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            permissions: Default::default(),
         };
 
         let session_id = DriftSessionId("parent-session-tools".to_string());
@@ -5818,6 +6081,7 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            permissions: Default::default(),
         };
 
         let session_id = DriftSessionId("parent-session-whitespace".to_string());
@@ -5856,6 +6120,7 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            permissions: Default::default(),
         };
 
         // Verify session does NOT exist before pre-restore
@@ -5890,6 +6155,7 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            permissions: Default::default(),
         };
 
         // Should not panic or create any sessions
@@ -5910,6 +6176,7 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            permissions: Default::default(),
         };
 
         // Create session in memory first
@@ -5945,6 +6212,7 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            permissions: Default::default(),
         };
 
         let sid = DriftSessionId("never-created".to_string());
@@ -5971,6 +6239,7 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            permissions: Default::default(),
         };
 
         state.session_manager.create_session_with_id("live-session", "Existing".to_string()).await;
@@ -5994,6 +6263,7 @@ steps:
             Some("my-session".to_string()),
             false,
             CompactionConfig::default(),
+            PermissionRuntime::default(),
         )
         .unwrap();
         assert_eq!(server.state().preload_session_id, Some("my-session".to_string()));
@@ -6015,6 +6285,7 @@ steps:
             None,
             false,
             CompactionConfig::default(),
+            PermissionRuntime::default(),
         )
         .unwrap();
         assert_eq!(server.state().preload_session_id, None);
@@ -6088,6 +6359,7 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            permissions: Default::default(),
         };
 
         let session_id = DriftSessionId("capture-test".to_string());
@@ -6098,7 +6370,7 @@ steps:
             .await
             .unwrap();
 
-        let out = AcpServer::run_tool_calling_loop(state, &session_id, None, None)
+        let out = AcpServer::run_tool_calling_loop(state, &session_id, None, None, None)
             .await
             .expect("loop ok");
 
@@ -6156,13 +6428,14 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            permissions: Default::default(),
         };
         let session_id = DriftSessionId("usage-test".to_string());
         state.session_manager.create_session_with_id(&session_id.0, "t".to_string()).await;
         state.session_manager.add_message(&session_id, Message::User("hi".into())).await.unwrap();
 
         let out =
-            AcpServer::run_tool_calling_loop(state.clone(), &session_id, None, None).await.unwrap();
+            AcpServer::run_tool_calling_loop(state.clone(), &session_id, None, None, None).await.unwrap();
         assert_eq!(out, "done");
 
         // Only `first` had usage — `final_resp` had none — so totals come
@@ -6222,6 +6495,7 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            permissions: Default::default(),
         };
 
         let token = CancelToken::default();
@@ -6279,6 +6553,7 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            permissions: Default::default(),
         };
         let session_id = DriftSessionId("toolcall-notif-test".to_string());
         state.session_manager.create_session_with_id(&session_id.0, "t".to_string()).await;
@@ -6289,7 +6564,7 @@ steps:
             .unwrap();
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<SessionNotification>();
-        let out = AcpServer::run_tool_calling_loop(state.clone(), &session_id, None, Some(tx))
+        let out = AcpServer::run_tool_calling_loop(state.clone(), &session_id, None, Some(tx), None)
             .await
             .unwrap();
         assert_eq!(out, "done");
@@ -6334,6 +6609,7 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 128_000,
             cancellations: Default::default(),
+            permissions: Default::default(),
         };
         let session_id = DriftSessionId("usage-size-test".to_string());
         state.session_manager.create_session_with_id(&session_id.0, "t".to_string()).await;
@@ -6396,6 +6672,7 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            permissions: Default::default(),
         };
         let session_id = DriftSessionId("usage-size-unset-test".to_string());
         state.session_manager.create_session_with_id(&session_id.0, "t".to_string()).await;
@@ -6417,5 +6694,395 @@ steps:
             }
             other => panic!("expected a UsageUpdate, got {other:?}"),
         }
+    }
+
+    // ========================================================================
+    // Ask-mode permission resolution tests
+    // ========================================================================
+
+    // A prompter that returns a fixed decision and counts invocations.
+    struct ScriptedPrompter {
+        decision: drift_tools::PromptDecision,
+        asks: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+    #[async_trait::async_trait]
+    impl drift_tools::PermissionPrompter for ScriptedPrompter {
+        async fn ask(
+            &self,
+            _call: &drift_tools::PromptedCall,
+            _perm: &drift_core::permissions::Permission,
+        ) -> drift_tools::PromptDecision {
+            self.asks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.decision
+        }
+    }
+
+    // Minimal permissioned tool: requires fs:read:<path> from the "path" field.
+    struct AskFsReadTool;
+    impl drift_tools::Tool for AskFsReadTool {
+        fn name(&self) -> &str { "file_read" }
+        fn description(&self) -> &str { "reads a path" }
+        fn required_permissions(&self, input: &serde_json::Value) -> Vec<drift_core::permissions::Permission> {
+            drift_tools::fs_read_perm_for_test(input, "path")
+        }
+        fn execute(&self, _input: &serde_json::Value)
+            -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+            Ok(serde_json::json!("file-contents"))
+        }
+    }
+
+    fn ask_registry() -> std::sync::Arc<ToolRegistry> {
+        let mut registry = ToolRegistry::new();
+        registry.register("file_read", AskFsReadTool);
+        // Strict base: empty allow -> every fs:read:<path> is a gap (Ask).
+        registry.set_permissions(drift_core::permissions::PermissionSet::new());
+        std::sync::Arc::new(registry)
+    }
+
+    fn read_call() -> drift_provider::ToolCall {
+        drift_provider::ToolCall {
+            id: Some("c1".into()),
+            name: "file_read".into(),
+            arguments: serde_json::json!({ "path": "/p/a.rs" }),
+        }
+    }
+
+    #[tokio::test]
+    async fn ask_allow_once_executes_and_does_not_cache() {
+        let registry = ask_registry();
+        let base = drift_core::permissions::PermissionSet::new();
+        let asks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let prompter = ScriptedPrompter { decision: drift_tools::PromptDecision::AllowOnce, asks: asks.clone() };
+        let overlay = std::sync::Arc::new(tokio::sync::Mutex::new(
+            drift_tools::SessionPermissionOverlay::default(),
+        ));
+        let ask = AskResolution { base: &base, prompter: &prompter, overlay: overlay.clone() };
+
+        let calls = vec![read_call()];
+        let r1 = AcpServer::execute_tool_calls(&registry, &calls, Some(&ask)).await;
+        assert!(!r1[0].is_error);
+        assert_eq!(r1[0].content, serde_json::json!("file-contents"));
+        // Allow-once is not cached: a second turn asks again.
+        let r2 = AcpServer::execute_tool_calls(&registry, &calls, Some(&ask)).await;
+        assert!(!r2[0].is_error);
+        assert_eq!(asks.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn ask_allow_always_suppresses_reask_for_same_permission() {
+        let registry = ask_registry();
+        let base = drift_core::permissions::PermissionSet::new();
+        let asks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let prompter = ScriptedPrompter { decision: drift_tools::PromptDecision::AllowAlways, asks: asks.clone() };
+        let overlay = std::sync::Arc::new(tokio::sync::Mutex::new(
+            drift_tools::SessionPermissionOverlay::default(),
+        ));
+        let ask = AskResolution { base: &base, prompter: &prompter, overlay: overlay.clone() };
+
+        let calls = vec![read_call()];
+        let _ = AcpServer::execute_tool_calls(&registry, &calls, Some(&ask)).await;
+        let _ = AcpServer::execute_tool_calls(&registry, &calls, Some(&ask)).await;
+        assert_eq!(asks.load(std::sync::atomic::Ordering::SeqCst), 1, "same exact perm not re-asked");
+
+        // A different path is a different gap -> asks again.
+        let other = drift_provider::ToolCall {
+            id: Some("c2".into()),
+            name: "file_read".into(),
+            arguments: serde_json::json!({ "path": "/p/b.rs" }),
+        };
+        let _ = AcpServer::execute_tool_calls(&registry, &[other], Some(&ask)).await;
+        assert_eq!(asks.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn ask_reject_once_yields_permission_error_without_executing() {
+        let registry = ask_registry();
+        let base = drift_core::permissions::PermissionSet::new();
+        let asks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let prompter = ScriptedPrompter { decision: drift_tools::PromptDecision::RejectOnce, asks: asks.clone() };
+        let overlay = std::sync::Arc::new(tokio::sync::Mutex::new(
+            drift_tools::SessionPermissionOverlay::default(),
+        ));
+        let ask = AskResolution { base: &base, prompter: &prompter, overlay };
+
+        let calls = vec![read_call()];
+        let r = AcpServer::execute_tool_calls(&registry, &calls, Some(&ask)).await;
+        assert!(r[0].is_error);
+        assert!(r[0].content.to_string().contains("permission"));
+        assert_eq!(asks.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn loop_invokes_prompter_when_provider_returns_empty_tool_results() {
+        // Reproduces the minimax/anthropic-compatible case: the provider returns
+        // tool_calls with EMPTY tool_results, so run_tool_calling_loop must run
+        // the ask flow (prompter invoked) instead of denying via execute_checked.
+        use drift_provider::{GenerateResponse, ToolCall};
+
+        let first = GenerateResponse {
+            text: String::new(),
+            tool_calls: vec![ToolCall {
+                name: "file_read".into(),
+                arguments: json!({ "path": "/p/a.rs" }),
+                id: Some("call-1".into()),
+            }],
+            tool_results: Vec::new(),
+            is_finished: false,
+            usage: None,
+            reasoning_content: None,
+        };
+        let final_resp = GenerateResponse { text: "done".into(), ..Default::default() };
+        let mock = MockProvider::new(vec![first, final_resp]);
+        let provider: Arc<tokio::sync::Mutex<dyn TextGenerator>> =
+            Arc::new(tokio::sync::Mutex::new(mock));
+
+        // ask_registry(): file_read requiring fs:read:<path>, strict empty policy.
+        let registry = ask_registry();
+        let asks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let prompter: Arc<dyn drift_tools::PermissionPrompter> = Arc::new(ScriptedPrompter {
+            decision: drift_tools::PromptDecision::AllowOnce,
+            asks: asks.clone(),
+        });
+
+        let state = ServerState {
+            provider,
+            tool_registry: registry,
+            mcp_client_manager: Arc::new(McpClientManager::new()),
+            session_manager: make_session_manager(),
+            acp_binding: make_acp_binding(),
+            workflow_definition: None,
+            preload_session_id: None,
+            stream: false,
+            compaction: CompactionConfig::default(),
+            context_window: 0,
+            cancellations: Default::default(),
+            permissions: crate::acp_permission::PermissionRuntime::new(
+                crate::config::PermissionMode::Ask,
+                drift_core::permissions::PermissionSet::new(),
+            ),
+        };
+        let session_id = DriftSessionId("ask-loop-test".to_string());
+        state.session_manager.create_session_with_id(&session_id.0, "t".to_string()).await;
+        state
+            .session_manager
+            .add_message(&session_id, Message::User("read it".into()))
+            .await
+            .unwrap();
+
+        let out =
+            AcpServer::run_tool_calling_loop(state.clone(), &session_id, None, None, Some(prompter))
+                .await
+                .unwrap();
+        assert_eq!(out, "done");
+        assert_eq!(
+            asks.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "prompter must be invoked for the fs:read gap"
+        );
+    }
+
+    #[tokio::test]
+    async fn loop_reuses_inline_result_for_mcp_tool_in_ask_mode() {
+        // Reproduces the ask-mode MCP regression: an MCP tool
+        // (`contexts__execute_tool`) lives only in the LLM tool list, never in
+        // `state.tool_registry`. aisdk executes it inline and returns its
+        // result in `tool_results`. In ask mode the loop must REUSE that inline
+        // result, not re-run it through the registry (which yields
+        // "Tool not found: contexts__execute_tool") and must NOT prompt for it
+        // (it's not a permission gap).
+        use drift_provider::{GenerateResponse, ToolCall, ToolResult};
+
+        let mcp_output = json!({ "pages": ["about:blank"] });
+        let first = GenerateResponse {
+            text: String::new(),
+            tool_calls: vec![ToolCall {
+                name: "contexts__execute_tool".into(),
+                arguments: json!({ "server": "chrome", "tool": "list_pages" }),
+                id: Some("mcp-1".into()),
+            }],
+            tool_results: vec![ToolResult {
+                name: "contexts__execute_tool".into(),
+                content: mcp_output.clone(),
+                is_error: false,
+                id: Some("mcp-1".into()),
+            }],
+            is_finished: false,
+            usage: None,
+            reasoning_content: None,
+        };
+        let final_resp = GenerateResponse { text: "done".into(), ..Default::default() };
+        let mock = MockProvider::new(vec![first, final_resp]);
+        let provider: Arc<tokio::sync::Mutex<dyn TextGenerator>> =
+            Arc::new(tokio::sync::Mutex::new(mock));
+
+        // ask_registry() does NOT contain `contexts__execute_tool`, mirroring
+        // production where MCP tools are absent from the built-in registry.
+        let registry = ask_registry();
+        let asks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let prompter: Arc<dyn drift_tools::PermissionPrompter> = Arc::new(ScriptedPrompter {
+            decision: drift_tools::PromptDecision::RejectOnce,
+            asks: asks.clone(),
+        });
+
+        let state = ServerState {
+            provider,
+            tool_registry: registry,
+            mcp_client_manager: Arc::new(McpClientManager::new()),
+            session_manager: make_session_manager(),
+            acp_binding: make_acp_binding(),
+            workflow_definition: None,
+            preload_session_id: None,
+            stream: false,
+            compaction: CompactionConfig::default(),
+            context_window: 0,
+            cancellations: Default::default(),
+            permissions: crate::acp_permission::PermissionRuntime::new(
+                crate::config::PermissionMode::Ask,
+                drift_core::permissions::PermissionSet::new(),
+            ),
+        };
+        let session_id = DriftSessionId("ask-mcp-reuse-test".to_string());
+        state.session_manager.create_session_with_id(&session_id.0, "t".to_string()).await;
+        state
+            .session_manager
+            .add_message(&session_id, Message::User("list pages".into()))
+            .await
+            .unwrap();
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<SessionNotification>();
+        let out = AcpServer::run_tool_calling_loop(
+            state.clone(),
+            &session_id,
+            None,
+            Some(tx),
+            Some(prompter),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out, "done");
+
+        // The MCP tool is not a permission gap: the prompter must not be asked.
+        assert_eq!(
+            asks.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "an MCP tool must not trigger a permission prompt"
+        );
+
+        // The tool result fed back must be the reused inline output, not a
+        // "Tool not found" registry error.
+        let mut completed: Option<ToolCallUpdate> = None;
+        while let Ok(n) = rx.try_recv() {
+            if let SessionUpdate::ToolCallUpdate(u) = n.update {
+                completed = Some(u);
+            }
+        }
+        let completed = completed.expect("a tool_call_update notification must be emitted");
+        assert_eq!(completed.tool_call_id.0.as_ref(), "mcp-1");
+        assert_eq!(completed.fields.status, Some(ToolCallStatus::Completed));
+        assert_eq!(completed.fields.raw_output, Some(mcp_output));
+    }
+
+    #[tokio::test]
+    async fn workflow_agent_turn_invokes_prompter_for_permission_gap() {
+        // Reproduces the live `drift acp` bug: when a "default" workflow is
+        // loaded, prompts run through run_workflow -> execute_agent_turn, which
+        // must run the ask flow (prompter invoked) for permission gaps instead
+        // of denying via execute_checked ("not in allowed set").
+        use drift_provider::{GenerateResponse, ToolCall};
+
+        let first = GenerateResponse {
+            text: String::new(),
+            tool_calls: vec![ToolCall {
+                name: "file_read".into(),
+                arguments: json!({ "path": "/p/a.rs" }),
+                id: Some("call-1".into()),
+            }],
+            tool_results: Vec::new(),
+            is_finished: false,
+            usage: None,
+            reasoning_content: None,
+        };
+        let final_resp = GenerateResponse {
+            text: "workflow done".into(),
+            is_finished: true,
+            ..Default::default()
+        };
+        let mock = MockProvider::new(vec![first, final_resp]);
+        let provider: Arc<tokio::sync::Mutex<dyn TextGenerator>> =
+            Arc::new(tokio::sync::Mutex::new(mock));
+
+        let registry = ask_registry();
+        let asks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let prompter: Arc<dyn drift_tools::PermissionPrompter> = Arc::new(ScriptedPrompter {
+            decision: drift_tools::PromptDecision::AllowOnce,
+            asks: asks.clone(),
+        });
+
+        let state = ServerState {
+            provider,
+            tool_registry: registry,
+            mcp_client_manager: Arc::new(McpClientManager::new()),
+            session_manager: make_session_manager(),
+            acp_binding: make_acp_binding(),
+            workflow_definition: None,
+            preload_session_id: None,
+            stream: false,
+            compaction: CompactionConfig::default(),
+            context_window: 0,
+            cancellations: Default::default(),
+            permissions: crate::acp_permission::PermissionRuntime::new(
+                crate::config::PermissionMode::Ask,
+                drift_core::permissions::PermissionSet::new(),
+            ),
+        };
+
+        let yaml = r#"
+name: ask_workflow_test
+description: workflow that exercises the ask flow in an agent_turn step
+globals:
+  tools: [file_read]
+  max_tool_iterations: 3
+steps:
+  - id: agent
+    type: agent_turn
+    config:
+      tools: [file_read]
+      max_tool_iterations: 3
+    transitions:
+      - condition: on_complete
+        next: end
+"#;
+        state
+            .session_manager
+            .create_session_with_id("ask-workflow-test", "t".to_string())
+            .await;
+        let wf: WorkflowDefinition = WorkflowDefinition::from_yaml(yaml).unwrap();
+
+        let result =
+            AcpServer::run_workflow(state, "ask-workflow-test", &wf, Some(prompter)).await;
+
+        assert!(result.is_ok(), "workflow should complete: {:?}", result.err());
+        assert_eq!(
+            asks.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "prompter must be invoked for the fs:read gap on the workflow path"
+        );
+    }
+
+    #[tokio::test]
+    async fn no_ask_resolution_preserves_existing_execution() {
+        // ask = None must behave exactly like today (execute_checked, allow-all
+        // because the registry has no policy configured -> here we set one).
+        let mut registry = ToolRegistry::new();
+        registry.register("file_read", AskFsReadTool);
+        let mut perms = drift_core::permissions::PermissionSet::new();
+        perms.allow("fs:read:*");
+        registry.set_permissions(perms);
+        let registry = std::sync::Arc::new(registry);
+
+        let calls = vec![read_call()];
+        let r = AcpServer::execute_tool_calls(&registry, &calls, None).await;
+        assert!(!r[0].is_error);
+        assert_eq!(r[0].content, serde_json::json!("file-contents"));
     }
 }

@@ -25,6 +25,15 @@ pub enum Permission {
     LlmChat,
 }
 
+/// Three-way outcome of evaluating a permission against a policy: an explicit
+/// allow, an explicit deny, or a gap (`Ask`) that matches neither list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Decision {
+    Allow,
+    Deny,
+    Ask,
+}
+
 impl Permission {
     pub fn to_pattern_string(&self) -> String {
         match self {
@@ -147,6 +156,21 @@ impl PermissionSet {
         }
 
         Err(PermissionError::Denied(format!("Permission {} not in allowed set", perm_str)))
+    }
+
+    /// Classifies a permission without the allow-all-on-gap semantics of
+    /// [`check`](Self::check). A deny match returns [`Decision::Deny`], an allow
+    /// match returns [`Decision::Allow`], and anything matching neither list
+    /// returns [`Decision::Ask`]. `check()` is intentionally left unchanged so the
+    /// enforce path and all existing callers keep denying gaps.
+    pub fn classify(&self, permission: &Permission) -> Decision {
+        if self.denied.iter().any(|p| permission.matches(p)) {
+            return Decision::Deny;
+        }
+        if self.allowed.iter().any(|p| permission.matches(p)) {
+            return Decision::Allow;
+        }
+        Decision::Ask
     }
 
     pub fn parse(input: &str) -> Result<Self, PermissionError> {
@@ -592,5 +616,26 @@ allow llm:chat
         assert!(set.check(&Permission::McpConnect("trusted-server1".to_string())).is_ok());
         assert!(set.check(&Permission::McpConnect("trusted-server2".to_string())).is_ok());
         assert!(set.check(&Permission::McpConnect("untrusted-server".to_string())).is_err());
+    }
+
+    #[test]
+    fn test_classify_allow_deny_ask() {
+        let mut set = PermissionSet::new();
+        set.allow("fs:read:/project/*");
+        set.deny("fs:read:/project/.env");
+
+        // deny wins over allow
+        assert_eq!(set.classify(&Permission::FsRead("/project/.env".into())), Decision::Deny);
+        // explicit allow
+        assert_eq!(set.classify(&Permission::FsRead("/project/main.rs".into())), Decision::Allow);
+        // gap -> ask
+        assert_eq!(set.classify(&Permission::FsRead("/etc/passwd".into())), Decision::Ask);
+        // wildcard allow
+        let mut wild = PermissionSet::new();
+        wild.allow("*");
+        assert_eq!(wild.classify(&Permission::ShellExec("anything".into())), Decision::Allow);
+        // empty set: everything is a gap
+        let empty = PermissionSet::new();
+        assert_eq!(empty.classify(&Permission::LlmChat), Decision::Ask);
     }
 }
