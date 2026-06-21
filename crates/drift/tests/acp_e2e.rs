@@ -139,6 +139,97 @@ fn write_compaction_config(home: &std::path::Path, base_url: &str) {
     std::fs::write(dir.join("config.yaml"), yaml).unwrap();
 }
 
+/// Writes one JSON-RPC *response* (a result for a server-initiated request) as
+/// a single newline-terminated line. Used to reply to the server's
+/// `session/request_permission` request.
+async fn send_result(stdin: &mut ChildStdin, id: &Value, result: Value) {
+    let resp = json!({ "jsonrpc": "2.0", "id": id, "result": result });
+    let mut line = serde_json::to_string(&resp).unwrap();
+    line.push('\n');
+    stdin.write_all(line.as_bytes()).await.expect("write response");
+    stdin.flush().await.expect("flush response");
+}
+
+/// Writes an `openai-compatible` config with `permissions.mode: ask` and empty
+/// allow/deny lists. With no explicit rules, every required permission is a
+/// "gap" that resolves to `Ask`, so any tool call triggers an interactive
+/// `session/request_permission` round-trip.
+fn write_ask_config(home: &std::path::Path, base_url: &str) {
+    let dir = home.join(".drift");
+    std::fs::create_dir_all(&dir).unwrap();
+    let yaml = format!(
+        "default_provider: mock\n\
+         providers:\n\
+        \x20 mock:\n\
+        \x20   type: openai-compatible\n\
+        \x20   model: gpt-4o-mini\n\
+        \x20   api_key: test-key\n\
+        \x20   base_url: {base_url}\n\
+         permissions:\n\
+        \x20 mode: ask\n\
+        \x20 allow: []\n\
+        \x20 deny: []\n"
+    );
+    std::fs::write(dir.join("config.yaml"), yaml).unwrap();
+}
+
+/// Writes a minimal workflow at `$HOME/.drift/loops/<name>/loop.yaml`: an
+/// `initialize` step, a single `agent_turn`, then an `evaluate` whose
+/// `max_iterations: 0` makes it terminate on first reach (iteration_count 0 >= 0)
+/// — so the workflow runs exactly one agent turn and ends, with no evaluate LLM
+/// call. Validation requires at least one initialize and one evaluate step.
+fn write_loop(home: &std::path::Path, name: &str) {
+    let dir = home.join(".drift").join("loops").join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    let yaml = format!(
+        "name: {name}\n\
+         description: \"e2e ask-permission workflow\"\n\
+         globals:\n\
+        \x20 max_tool_iterations: 5\n\
+         steps:\n\
+        \x20 - id: init\n\
+        \x20   type: initialize\n\
+        \x20   config:\n\
+        \x20     goal: \"Read the file\"\n\
+        \x20   transitions:\n\
+        \x20     - condition: on_complete\n\
+        \x20       next: agent\n\
+        \x20 - id: agent\n\
+        \x20   type: agent_turn\n\
+        \x20   config: {{}}\n\
+        \x20   transitions:\n\
+        \x20     - condition: on_complete\n\
+        \x20       next: evaluate\n\
+        \x20 - id: evaluate\n\
+        \x20   type: evaluate\n\
+        \x20   config:\n\
+        \x20     max_iterations: 0\n\
+        \x20     no_tool_calls: true\n\
+        \x20   transitions:\n\
+        \x20     - condition: terminated\n\
+        \x20       next: end\n\
+        \x20     - condition: continue\n\
+        \x20       next: agent\n"
+    );
+    std::fs::write(dir.join("loop.yaml"), yaml).unwrap();
+}
+
+/// Spawns `drift acp --loop <name>`, so the live workflow path (init -> agent
+/// -> evaluate) drives each session — this is the path that must thread the
+/// permission prompter through to tool execution.
+fn spawn_drift_with_loop(home: &std::path::Path, loop_name: &str) -> Child {
+    Command::new(env!("CARGO_BIN_EXE_drift"))
+        .args(["--log-level", "error", "acp", "--no-session-persistence", "--loop", loop_name])
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn drift binary with --loop")
+}
+
 /// Spawns `drift acp` with `$HOME` isolated to `home`, pointed at the mock LLM.
 fn spawn_drift(home: &std::path::Path) -> Child {
     Command::new(env!("CARGO_BIN_EXE_drift"))
@@ -1153,4 +1244,379 @@ async fn acp_binary_compacts_and_retries_on_context_overflow() {
 
     drop(stdin);
     let _ = child.kill().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_binary_ask_mode_requests_permission_and_grants_over_stdio() {
+    // End-to-end proof of the "ask permission" mode over the *live workflow path*
+    // (`drift acp --loop <name>`): a tool call whose required permission matches
+    // neither allow nor deny is a gap; in `mode: ask` the agent must ask the
+    // connected client via a `session/request_permission` request over stdio
+    // (NOT deny it), and on `allow-once` the tool must actually execute.
+    //
+    // Two LLM cycles, distinguished by request *body content* (not call order):
+    //   - Cycle 1: a `file_read` tool call (the gap)        -> permission asked
+    //   - Cycle 2: body carries the fed-back result `call_ask_1` -> final text
+    // The evaluate step has `max_iterations: 0`, so it terminates immediately
+    // after the single agent turn without issuing its own LLM call.
+    const ASK_FILE_MARKER: &str = "ASK_E2E_FILE_CONTENT_3f9a";
+
+    // A file the LLM will ask to read. Its content becomes the tool result that
+    // gets fed back into cycle 2 — proving the tool ran *after* the grant.
+    let home = TempDir::new().unwrap();
+    let ask_file = home.path().join("ask_e2e.txt");
+    std::fs::write(&ask_file, format!("{ASK_FILE_MARKER}\n")).unwrap();
+    let ask_file_path = ask_file.to_str().expect("temp path is utf-8").to_string();
+    let arguments =
+        json!({ "path": ask_file_path, "start_line": 1, "end_line": 1 }).to_string();
+
+    let mock = MockServer::start().await;
+    // Cycle 2 (higher priority): the fed-back tool result references call_ask_1.
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .and(body_string_contains("call_ask_1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(chat_completion_body(MOCK_REPLY)))
+        .with_priority(1)
+        .mount(&mock)
+        .await;
+    // Cycle 1 (fallback): emit the file_read tool call that triggers the gap.
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(tool_call_completion_body(
+            "call_ask_1",
+            "file_read",
+            &arguments,
+        )))
+        .mount(&mock)
+        .await;
+
+    write_ask_config(home.path(), &mock.uri());
+    write_loop(home.path(), "ask_e2e");
+
+    let mut child = spawn_drift_with_loop(home.path(), "ask_e2e");
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+
+    // initialize
+    send(&mut stdin, 1, "initialize", json!({ "protocolVersion": 1, "clientCapabilities": {} }))
+        .await;
+    read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(1))).then(|| v.get("result").cloned())?
+    })
+    .await;
+
+    // session/new
+    let cwd = home.path().to_str().expect("temp path is utf-8");
+    send(&mut stdin, 2, "session/new", json!({ "cwd": cwd, "mcpServers": [] })).await;
+    let session_result: Value = read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(2))).then(|| v.get("result").cloned())?
+    })
+    .await;
+    let session_id = session_result["sessionId"].as_str().expect("sessionId").to_string();
+
+    // session/prompt — drives the workflow; cycle 1's tool call hits the gap.
+    send(
+        &mut stdin,
+        3,
+        "session/prompt",
+        json!({ "sessionId": session_id, "prompt": [{ "type": "text", "text": "Read it" }] }),
+    )
+    .await;
+
+    // DECISIVE #1: the server must send a `session/request_permission` *request*
+    // (server-initiated, carries its own id) referencing the file_read gap.
+    let (perm_id, perm_params): (Value, Value) = read_until(&mut reader, |v, _| {
+        if v.get("method").and_then(|m| m.as_str()) == Some("session/request_permission") {
+            let id = v.get("id").cloned().expect("request_permission must carry a request id");
+            let params = v.get("params").cloned().expect("request_permission must carry params");
+            return Some((id, params));
+        }
+        // The turn must NOT silently end before asking — a stopReason here means
+        // the gap was denied instead of prompted (the original bug).
+        if v.get("id") == Some(&json!(3)) && v.get("result").is_some() {
+            panic!(
+                "turn ended without asking for permission (gap was denied, not prompted): {v}"
+            );
+        }
+        None
+    })
+    .await;
+    let perm_str = perm_params.to_string();
+    assert!(
+        perm_str.contains("file_read") && perm_str.contains("fs:read"),
+        "the permission request must reference the file_read gap (fs:read); params: {perm_str}"
+    );
+
+    // Grant it: allow-once.
+    send_result(
+        &mut stdin,
+        &perm_id,
+        json!({ "outcome": { "outcome": "selected", "optionId": "allow-once" } }),
+    )
+    .await;
+
+    // After the grant, the turn must complete successfully (no error). The
+    // workflow streams its *final step's* text (the evaluate termination
+    // message), so we wait for the id=3 PromptResponse rather than a specific
+    // chunk — execution is proven decisively below via the fed-back result.
+    read_until(&mut reader, |v, _| {
+        if v.get("id") == Some(&json!(3)) {
+            assert!(
+                v.get("error").is_none(),
+                "session/prompt failed after grant: {}",
+                v.get("error").map(|e| e.to_string()).unwrap_or_default()
+            );
+            return v.get("result").is_some().then_some(());
+        }
+        None
+    })
+    .await;
+
+    // DECISIVE #2: the granted tool actually executed. The cycle-2 LLM request
+    // must carry the file's content marker, fed back as the file_read result —
+    // proving the grant led to execution, not denial.
+    let requests = mock.received_requests().await.unwrap();
+    let bodies: Vec<String> =
+        requests.iter().map(|r| String::from_utf8_lossy(&r.body).into_owned()).collect();
+    assert!(
+        bodies.iter().any(|b| b.contains(ASK_FILE_MARKER)),
+        "after granting allow-once, file_read must execute and feed its content \
+         ({ASK_FILE_MARKER}) back into the next LLM request"
+    );
+
+    drop(stdin);
+    let _ = child.kill().await;
+}
+
+/// Marker body the mock web server returns for the granted `web_fetch`, proving
+/// the tool executed (its body is fed back into the next LLM request).
+const WEB_FETCH_MARKER: &str = "ASK_E2E_WEB_BODY_5c1d";
+
+/// Writes an `anthropic-compatible` config with `permissions.mode: ask` and
+/// empty allow/deny lists. Mirrors [`write_ask_config`] but for the streaming
+/// path: the AnthropicCompatible client streams SSE from `{base_url}/messages`,
+/// and (unlike aisdk's openai streaming) does NOT pre-execute tools, so the
+/// aggregated response carries `tool_calls` with an empty `tool_results`.
+fn write_ask_anthropic_compat_config(home: &std::path::Path, base_url: &str) {
+    let dir = home.join(".drift");
+    std::fs::create_dir_all(&dir).unwrap();
+    let yaml = format!(
+        "default_provider: mock\n\
+         providers:\n\
+        \x20 mock:\n\
+        \x20   type: anthropic-compatible\n\
+        \x20   model: claude-3-5-sonnet\n\
+        \x20   api_key: test-key\n\
+        \x20   base_url: {base_url}\n\
+         permissions:\n\
+        \x20 mode: ask\n\
+        \x20 allow: []\n\
+        \x20 deny: []\n"
+    );
+    std::fs::write(dir.join("config.yaml"), yaml).unwrap();
+}
+
+/// Builds an Anthropic streaming SSE body whose single content block is a
+/// `tool_use` for `tool_name` with `{"url": fetch_url}` input. The compat
+/// parser assembles it from `content_block_start` (id/name) +
+/// `input_json_delta` (the escaped input JSON) + `content_block_stop`.
+fn anthropic_sse_tool_use_body(call_id: &str, tool_name: &str, fetch_url: &str) -> String {
+    let input = json!({ "url": fetch_url }).to_string();
+    // partial_json carries the tool input as an escaped JSON *string* value.
+    let partial = serde_json::to_string(&input).unwrap();
+    format!(
+        "event: message_start\n\
+         data: {{\"type\":\"message_start\",\"message\":{{\"usage\":{{\"input_tokens\":10,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0,\"output_tokens\":1}}}}}}\n\n\
+         event: content_block_start\n\
+         data: {{\"type\":\"content_block_start\",\"content_block\":{{\"type\":\"tool_use\",\"id\":\"{call_id}\",\"name\":\"{tool_name}\"}}}}\n\n\
+         event: content_block_delta\n\
+         data: {{\"type\":\"content_block_delta\",\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":{partial}}}}}\n\n\
+         event: content_block_stop\n\
+         data: {{}}\n\n\
+         event: message_delta\n\
+         data: {{\"type\":\"message_delta\",\"usage\":{{\"output_tokens\":15}}}}\n\n\
+         event: message_stop\n\
+         data: {{}}\n\n"
+    )
+}
+
+/// Shared protocol round-trip for the no-workflow ask-mode `web_fetch`
+/// regression. Given a spawned binary (already pointed at a mock LLM that emits
+/// a `web_fetch` tool call on cycle 1 and a final text reply on cycle 2) plus a
+/// GET endpoint the granted fetch will hit, it drives initialize -> session/new
+/// -> session/prompt, then asserts a `session/request_permission` is sent for
+/// the `http:fetch` gap (rather than a silent denial), grants it, and verifies
+/// the tool actually executed (its body is fed back into the next LLM request).
+///
+/// This exercises the *non-workflow* path (`run_tool_calling_loop`). The
+/// non-streaming variant additionally proves the fix discards aisdk's inline
+/// (enforce-path) pre-executed results; the streaming variant proves the same
+/// ask-aware execution runs on the streaming dispatch.
+async fn drive_ask_web_fetch_protocol(mock: &MockServer, mut child: Child, cwd: &str) {
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+
+    // initialize
+    send(&mut stdin, 1, "initialize", json!({ "protocolVersion": 1, "clientCapabilities": {} }))
+        .await;
+    read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(1))).then(|| v.get("result").cloned())?
+    })
+    .await;
+
+    // session/new
+    send(&mut stdin, 2, "session/new", json!({ "cwd": cwd, "mcpServers": [] })).await;
+    let session_result: Value = read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(2))).then(|| v.get("result").cloned())?
+    })
+    .await;
+    let session_id = session_result["sessionId"].as_str().expect("sessionId").to_string();
+
+    // session/prompt — drives the no-workflow tool-calling loop.
+    send(
+        &mut stdin,
+        3,
+        "session/prompt",
+        json!({ "sessionId": session_id, "prompt": [{ "type": "text", "text": "Fetch it" }] }),
+    )
+    .await;
+
+    // DECISIVE #1: the server must ask for permission for the http:fetch gap,
+    // not silently deny it (the original bug — aisdk's inline enforce path).
+    let (perm_id, perm_params): (Value, Value) = read_until(&mut reader, |v, _| {
+        if v.get("method").and_then(|m| m.as_str()) == Some("session/request_permission") {
+            let id = v.get("id").cloned().expect("request_permission must carry a request id");
+            let params = v.get("params").cloned().expect("request_permission must carry params");
+            return Some((id, params));
+        }
+        if v.get("id") == Some(&json!(3)) && v.get("result").is_some() {
+            panic!(
+                "turn ended without asking for permission (web_fetch gap was denied, not prompted): {v}"
+            );
+        }
+        None
+    })
+    .await;
+    let perm_str = perm_params.to_string();
+    assert!(
+        perm_str.contains("web_fetch") && perm_str.contains("http:fetch"),
+        "the permission request must reference the web_fetch gap (http:fetch); params: {perm_str}"
+    );
+
+    // Grant it: allow-once.
+    send_result(
+        &mut stdin,
+        &perm_id,
+        json!({ "outcome": { "outcome": "selected", "optionId": "allow-once" } }),
+    )
+    .await;
+
+    // After the grant, the turn must complete without error.
+    read_until(&mut reader, |v, _| {
+        if v.get("id") == Some(&json!(3)) {
+            assert!(
+                v.get("error").is_none(),
+                "session/prompt failed after grant: {}",
+                v.get("error").map(|e| e.to_string()).unwrap_or_default()
+            );
+            return v.get("result").is_some().then_some(());
+        }
+        None
+    })
+    .await;
+
+    // DECISIVE #2: the granted tool actually executed. The cycle-2 LLM request
+    // must carry the fetched body marker, fed back as the web_fetch result.
+    let requests = mock.received_requests().await.unwrap();
+    let bodies: Vec<String> =
+        requests.iter().map(|r| String::from_utf8_lossy(&r.body).into_owned()).collect();
+    assert!(
+        bodies.iter().any(|b| b.contains(WEB_FETCH_MARKER)),
+        "after granting allow-once, web_fetch must execute and feed its body \
+         ({WEB_FETCH_MARKER}) back into the next LLM request"
+    );
+
+    drop(stdin);
+    let _ = child.kill().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_binary_ask_mode_prompts_for_web_fetch_non_streaming_stdio() {
+    // No-workflow, non-streaming session: aisdk's `generate_text` pre-executes
+    // the tool inline via the enforce policy, populating `tool_results`. Ask
+    // mode must discard those and still prompt.
+    let home = TempDir::new().unwrap();
+    let mock = MockServer::start().await;
+    let fetch_url = format!("{}/fetched", mock.uri());
+    let arguments = json!({ "url": fetch_url }).to_string();
+
+    // GET endpoint that `web_fetch` hits once permission is granted.
+    Mock::given(method("GET"))
+        .and(path("/fetched"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(WEB_FETCH_MARKER))
+        .mount(&mock)
+        .await;
+    // Cycle 2 (higher priority): the fed-back tool result references call_web_1.
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .and(body_string_contains("call_web_1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(chat_completion_body(MOCK_REPLY)))
+        .with_priority(1)
+        .mount(&mock)
+        .await;
+    // Cycle 1 (fallback): emit the web_fetch tool call that triggers the gap.
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(tool_call_completion_body(
+            "call_web_1",
+            "web_fetch",
+            &arguments,
+        )))
+        .mount(&mock)
+        .await;
+
+    write_ask_config(home.path(), &mock.uri());
+    let cwd = home.path().to_str().expect("temp path is utf-8").to_string();
+    let child = spawn_drift(home.path());
+    drive_ask_web_fetch_protocol(&mock, child, &cwd).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_binary_ask_mode_prompts_for_web_fetch_streaming_stdio() {
+    // No-workflow, streaming session over the anthropic-compatible SSE path.
+    // The aggregated streaming response carries the `web_fetch` tool call; ask
+    // mode must prompt before executing it — proving the fix runs on the
+    // streaming dispatch too, not just the non-streaming one.
+    let home = TempDir::new().unwrap();
+    let mock = MockServer::start().await;
+    let fetch_url = format!("{}/fetched", mock.uri());
+
+    // GET endpoint that `web_fetch` hits once permission is granted.
+    Mock::given(method("GET"))
+        .and(path("/fetched"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(WEB_FETCH_MARKER))
+        .mount(&mock)
+        .await;
+    // Cycle 2 (higher priority): once the fetch executes, its body marker is fed
+    // back in the next request; reply with a plain-text SSE so the loop ends.
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .and(body_string_contains(WEB_FETCH_MARKER))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(SSE_BODY, "text/event-stream"))
+        .with_priority(1)
+        .mount(&mock)
+        .await;
+    // Cycle 1 (fallback): stream a tool_use block for web_fetch (the gap).
+    let tool_sse = anthropic_sse_tool_use_body("call_web_1", "web_fetch", &fetch_url);
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(tool_sse, "text/event-stream"))
+        .mount(&mock)
+        .await;
+
+    // The compat client POSTs to {base_url}/messages, so base_url = mock/v1.
+    write_ask_anthropic_compat_config(home.path(), &format!("{}/v1", mock.uri()));
+    let cwd = home.path().to_str().expect("temp path is utf-8").to_string();
+    let child = spawn_drift_streaming(home.path());
+    drive_ask_web_fetch_protocol(&mock, child, &cwd).await;
 }

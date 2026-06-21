@@ -23,6 +23,7 @@ ignore = "0.4"
 dirs = "5"
 rmcp = { version = "1", features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest", "auth"] }
 tracing = { workspace = true }
+async-trait = "0.1"
 
 [dev-dependencies]
 tempfile = "3"

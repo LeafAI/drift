@@ -3,6 +3,7 @@
 //! A composable AI agent built in pure Rust. It runs as an ACP (Agent Client Protocol)
 //! agent, communicating over stdio using the official Rust ACP SDK.
 
+pub mod acp_permission;
 pub mod acp_server;
 pub mod config;
 pub mod debug_proxy;
@@ -300,7 +301,11 @@ pub(crate) fn build_tool_registry(cfg: &config::DriftConfig) -> ToolRegistry {
     tool_registry.register("shell_exec", ShellExecTool);
     tool_registry.register("web_download", WebDownloadTool::new(block_private));
     tool_registry.register("web_fetch", WebFetchTool::new(block_private));
-    tool_registry.set_permissions(cfg.permission_set());
+    let perms = match cfg.permission_mode() {
+        config::PermissionMode::Ask => cfg.classify_permission_set(),
+        config::PermissionMode::Enforce => cfg.permission_set(),
+    };
+    tool_registry.set_permissions(perms);
     tool_registry.set_canonicalize_paths(cfg.security.canonicalize_symlinks);
     tool_registry
 }
@@ -416,6 +421,10 @@ async fn run_acp(args: AcpArgs) -> Result<(), Box<dyn Error>> {
         cfg.providers.get(&provider_name).map(|pc| pc.compaction.clone()).unwrap_or_default();
 
     let mcp_client_manager = McpClientManager::new();
+    let permission_runtime = crate::acp_permission::PermissionRuntime::new(
+        cfg.permission_mode(),
+        cfg.classify_permission_set(),
+    );
     let server = AcpServer::new(
         provider_config,
         tool_registry,
@@ -425,6 +434,7 @@ async fn run_acp(args: AcpArgs) -> Result<(), Box<dyn Error>> {
         args.session,
         stream,
         compaction,
+        permission_runtime,
     )
     .map_err(|e| format!("Failed to create ACP server: {}", e))?;
 
@@ -514,6 +524,10 @@ async fn run_loops(args: LoopsArgs) -> Result<(), Box<dyn Error>> {
             cfg.providers.get(&provider_name).map(|pc| pc.compaction.clone()).unwrap_or_default();
 
         let mcp_client_manager = McpClientManager::new();
+        let permission_runtime = crate::acp_permission::PermissionRuntime::new(
+            cfg.permission_mode(),
+            cfg.classify_permission_set(),
+        );
         let server = AcpServer::new(
             provider_config,
             tool_registry,
@@ -523,6 +537,7 @@ async fn run_loops(args: LoopsArgs) -> Result<(), Box<dyn Error>> {
             None,
             false,
             compaction,
+            permission_runtime,
         )
         .map_err(|e| format!("Failed to create ACP server: {}", e))?;
 
@@ -532,6 +547,7 @@ async fn run_loops(args: LoopsArgs) -> Result<(), Box<dyn Error>> {
             server.state().clone(),
             &workflow_name,
             &workflow_def,
+            None,
         )
         .await
         .map_err(|e| format!("Workflow execution error: {}", e))?;

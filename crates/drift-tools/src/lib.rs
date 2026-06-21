@@ -2,7 +2,8 @@
 //!
 //! Collection of 25+ ACP-compatible built-in tools for the Drift AI Agent framework.
 
-use drift_core::permissions::{Permission, PermissionError, PermissionSet};
+use drift_core::permissions::{PermissionError, PermissionSet};
+pub(crate) use drift_core::permissions::Permission;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -35,6 +36,12 @@ pub(crate) fn fs_read_perm(input: &serde_json::Value, field: &str) -> Vec<Permis
         Some(p) => vec![Permission::FsRead(normalize_path_lexically(p))],
         None => Vec::new(),
     }
+}
+
+/// Public re-export of [`fs_read_perm`] for cross-crate tests.
+#[doc(hidden)]
+pub fn fs_read_perm_for_test(input: &serde_json::Value, field: &str) -> Vec<Permission> {
+    fs_read_perm(input, field)
 }
 
 /// Builds an `FsWrite` permission from a string `field` in `input`.
@@ -115,11 +122,16 @@ pub struct ToolOutput {
 
 pub mod mcp_client;
 pub mod mcp_config;
+pub mod permission_prompt;
 pub mod tools;
 pub use mcp_client::{McpClientManager, McpClientProvider, McpError, McpToolInfo};
 pub use mcp_config::{
     McpConfigError, McpConfigSource, McpServerConfig, McpServerWithSource, McpServersConfig,
     McpTransport,
+};
+pub use permission_prompt::{
+    PermissionPrompter, PromptDecision, PromptedCall, ResolvedPermission,
+    SessionPermissionOverlay, resolve_permission,
 };
 pub use tools::directory::{DirectoryCreateTool, DirectoryListTool};
 pub use tools::file::{FileGrepTool, FileInfoTool, FileReadTool, FileSearchTool, FileWriteTool};
@@ -178,59 +190,95 @@ impl ToolRegistry {
 
     /// Checks permissions for `name` against `input`, then executes the tool.
     ///
-    /// This is the enforcement entry point: all runtime call sites should route
-    /// tool execution through here rather than calling [`Tool::execute`] directly,
-    /// so that a configured [`PermissionSet`] is honored. When no `PermissionSet`
-    /// is configured and a tool declares no permissions, this is equivalent to a
-    /// plain execute (backward compatible).
+    /// Equivalent to [`execute_checked_with`](Self::execute_checked_with) with
+    /// `None`, i.e. the registry's own configured policy and the opt-in
+    /// allow-all bypass when no policy is set (backward compatible).
     pub fn execute_checked(
         &self,
         name: &str,
         input: &serde_json::Value,
     ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+        self.execute_checked_with(name, input, None)
+    }
+
+    /// Like [`execute_checked`](Self::execute_checked) but the authorization
+    /// check runs against a caller-supplied `check_set` when provided.
+    ///
+    /// - `check_set = None`: check against the registry's configured policy with
+    ///   the opt-in allow-all bypass (identical to the historical
+    ///   `execute_checked`).
+    /// - `check_set = Some(set)`: enforce strictly against `set` (no bypass).
+    ///   Used by the ask-permission flow to authorize a call against an
+    ///   effective set built from the per-session grants.
+    ///
+    /// In both cases `execute_with_permissions` receives the registry's own
+    /// `self.permissions`, so recursive tools (`file_grep`, `file_glob`) keep
+    /// subtracting explicitly-denied sub-paths via the configured deny list.
+    pub fn execute_checked_with(
+        &self,
+        name: &str,
+        input: &serde_json::Value,
+        check_set: Option<&PermissionSet>,
+    ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
         let tool = self.get(name).ok_or_else(|| {
             Box::new(ToolError::ToolNotFound(name.to_string()))
                 as Box<dyn std::error::Error + Send + Sync>
         })?;
-        self.check_tool_permissions(name, input)
+        self.check_tool_permissions_with(name, input, check_set)
             .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
         tool.execute_with_permissions(input, self.permissions.as_ref())
     }
 
+    /// Returns the permissions a tool requires for `input`, or an empty vec when
+    /// the tool is unknown. Drives ask-mode classification before execution.
+    pub fn required_permissions(
+        &self,
+        name: &str,
+        input: &serde_json::Value,
+    ) -> Vec<Permission> {
+        self.get(name).map(|t| t.required_permissions(input)).unwrap_or_default()
+    }
+
+    /// Backward-compatible public check entry point: checks `name`/`input`
+    /// against the registry's configured policy (with the opt-in allow-all
+    /// bypass).
     pub fn check_tool_permissions(
         &self,
         name: &str,
         input: &serde_json::Value,
+    ) -> Result<(), PermissionError> {
+        self.check_tool_permissions_with(name, input, None)
+    }
+
+    /// Core permission check. When `check_set` is `Some`, enforces strictly
+    /// against it; when `None`, uses the registry's configured policy and the
+    /// opt-in allow-all bypass (no policy configured -> allow). Applies the
+    /// opt-in symlink canonicalization re-check against the same set.
+    fn check_tool_permissions_with(
+        &self,
+        name: &str,
+        input: &serde_json::Value,
+        check_set: Option<&PermissionSet>,
     ) -> Result<(), PermissionError> {
         let tool = self
             .get(name)
             .ok_or_else(|| PermissionError::Denied(format!("Tool not found: {}", name)))?;
 
         let required_permissions = tool.required_permissions(input);
-
         if required_permissions.is_empty() {
             return Ok(());
         }
 
-        // Enforcement is opt-in: when no PermissionSet has been configured the
-        // registry is in its permissive default (allow-all), matching the
-        // documented backward-compatible behavior. A policy only takes effect
-        // once one is explicitly set (e.g. the binary always installs `["*"]`
-        // from config). Without this, embedding `ToolRegistry` without a policy
-        // would deny every permissioned tool — a silent backward-compat break.
-        let permissions = match self.permissions.as_ref() {
+        let permissions = match check_set {
             Some(p) => p,
-            None => return Ok(()),
+            None => match self.permissions.as_ref() {
+                Some(p) => p,
+                None => return Ok(()),
+            },
         };
 
         for perm in required_permissions {
             permissions.check(&perm)?;
-
-            // Opt-in symlink-aware re-check: if the lexically-declared path
-            // exists and resolves (via symlinks) to a different target, the
-            // resolved target must also satisfy the policy. Non-existent paths
-            // (legitimate write destinations) and the default (disabled) mode
-            // are untouched.
             if self.canonicalize_paths
                 && let Some(resolved) = canonicalize_fs_permission(&perm)
             {
@@ -941,6 +989,80 @@ mod tests {
         let registry = ToolRegistry::new();
         let result = registry.execute_checked("missing", &serde_json::json!({}));
         assert!(result.unwrap_err().to_string().contains("not found"));
+    }
+
+    #[test]
+    fn test_required_permissions_accessor() {
+        let mut registry = ToolRegistry::new();
+        struct FsReadTool;
+        impl Tool for FsReadTool {
+            fn name(&self) -> &str { "fs_read" }
+            fn description(&self) -> &str { "Reads files" }
+            fn required_permissions(&self, input: &serde_json::Value) -> Vec<Permission> {
+                fs_read_perm(input, "path")
+            }
+            fn execute(&self, _input: &serde_json::Value)
+                -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+                Ok(serde_json::json!("ok"))
+            }
+        }
+        registry.register("fs_read", FsReadTool);
+        let perms = registry.required_permissions("fs_read", &serde_json::json!({"path": "/tmp/a"}));
+        assert_eq!(perms, vec![Permission::FsRead("/tmp/a".to_string())]);
+        // Unknown tool -> empty (drives "no perms" authorization upstream).
+        assert!(registry.required_permissions("missing", &serde_json::json!({})).is_empty());
+    }
+
+    #[test]
+    fn test_execute_checked_with_supplied_set_overrides_registry() {
+        let mut registry = ToolRegistry::new();
+        struct FsReadTool;
+        impl Tool for FsReadTool {
+            fn name(&self) -> &str { "fs_read" }
+            fn description(&self) -> &str { "Reads files" }
+            fn required_permissions(&self, _input: &serde_json::Value) -> Vec<Permission> {
+                vec![Permission::FsRead("/project/a.rs".to_string())]
+            }
+            fn execute(&self, _input: &serde_json::Value)
+                -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+                Ok(serde_json::json!("ran"))
+            }
+        }
+        // Registry policy is empty (would deny /project/a.rs under check()).
+        registry.set_permissions(PermissionSet::new());
+        registry.register("fs_read", FsReadTool);
+
+        // No supplied set -> uses registry policy -> denied.
+        assert!(registry.execute_checked_with("fs_read", &serde_json::json!({}), None).is_err());
+
+        // Supplied set that allows the exact perm -> runs.
+        let mut eff = PermissionSet::new();
+        eff.allow("fs:read:/project/a.rs");
+        let out = registry.execute_checked_with("fs_read", &serde_json::json!({}), Some(&eff));
+        assert_eq!(out.unwrap(), serde_json::json!("ran"));
+    }
+
+    #[test]
+    fn test_execute_checked_delegates_unchanged() {
+        // execute_checked must still allow when no policy is configured (opt-in bypass).
+        let mut registry = ToolRegistry::new();
+        struct FsReadTool;
+        impl Tool for FsReadTool {
+            fn name(&self) -> &str { "fs_read" }
+            fn description(&self) -> &str { "Reads files" }
+            fn required_permissions(&self, _input: &serde_json::Value) -> Vec<Permission> {
+                vec![Permission::FsRead("/tmp/x".to_string())]
+            }
+            fn execute(&self, _input: &serde_json::Value)
+                -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+                Ok(serde_json::json!("ok"))
+            }
+        }
+        registry.register("fs_read", FsReadTool);
+        assert_eq!(
+            registry.execute_checked("fs_read", &serde_json::json!({})).unwrap(),
+            serde_json::json!("ok")
+        );
     }
 
     #[test]

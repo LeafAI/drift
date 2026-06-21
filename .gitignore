@@ -23,5 +23,6 @@
 **/bin/
 
 .claude/
-docs/superpowers/*
+.superpowers/
 !docs/superpowers/specs/
+docs/superpowers/

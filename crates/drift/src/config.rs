@@ -46,11 +46,28 @@ pub struct DriftConfig {
     pub stream: bool,
 }
 
+/// Permission enforcement mode. `Enforce` (default) preserves historical
+/// behavior: a permission matching neither allow nor deny is denied. `Ask`
+/// turns such gaps into an interactive `session/request_permission` on the ACP
+/// path (gaps deny when no interactive client is available).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PermissionMode {
+    #[default]
+    Enforce,
+    Ask,
+}
+
 /// Allow/deny rules for the tool permission system. Patterns use the same
 /// syntax as [`drift_core::permissions`] (e.g. `fs:read:*`, `shell:exec:git*`,
 /// `http:fetch:https://api.example.com/*`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PermissionsConfig {
+    /// Enforcement mode. Default `enforce` (gaps deny). `ask` prompts the
+    /// client on gaps via ACP.
+    #[serde(default)]
+    pub mode: PermissionMode,
+
     /// Allowed permission patterns. Empty → allow everything not explicitly denied.
     #[serde(default)]
     pub allow: Vec<String>,
@@ -213,6 +230,29 @@ impl DriftConfig {
                 set
             }
         }
+    }
+
+    /// The configured [`PermissionMode`]; `Enforce` when no `permissions`
+    /// section is present.
+    pub fn permission_mode(&self) -> PermissionMode {
+        self.permissions.as_ref().map(|p| p.mode).unwrap_or_default()
+    }
+
+    /// Builds the strict policy used in `ask` mode for both registry
+    /// enforcement and gap classification: allow/deny patterns are taken
+    /// verbatim with **no** `*` injection, so a permission matching neither
+    /// list stays a gap (and, on the streaming path, denies — fail safe).
+    pub fn classify_permission_set(&self) -> PermissionSet {
+        let mut set = PermissionSet::new();
+        if let Some(p) = &self.permissions {
+            for pattern in &p.allow {
+                set.allow(pattern.clone());
+            }
+            for pattern in &p.deny {
+                set.deny(pattern.clone());
+            }
+        }
+        set
     }
 
     /// Resolve provider name: CLI arg > config default_provider > "openai"
@@ -468,5 +508,34 @@ permissions:
         std::fs::write(&path, "permissions: \"this should be a mapping, not a string\"\n").unwrap();
         let err = DriftConfig::load_from(&path).expect_err("malformed config must fail closed");
         assert!(matches!(err, ConfigError::Parse { .. }), "got {err:?}");
+    }
+
+    #[test]
+    fn test_permission_mode_defaults_to_enforce() {
+        let cfg = DriftConfig::default();
+        assert_eq!(cfg.permission_mode(), PermissionMode::Enforce);
+
+        let cfg: DriftConfig = serde_yaml::from_str("permissions:\n  allow:\n    - \"fs:read:*\"\n").unwrap();
+        assert_eq!(cfg.permission_mode(), PermissionMode::Enforce);
+    }
+
+    #[test]
+    fn test_permission_mode_ask_parses() {
+        let cfg: DriftConfig =
+            serde_yaml::from_str("permissions:\n  mode: ask\n  allow:\n    - \"fs:read:/p/*\"\n").unwrap();
+        assert_eq!(cfg.permission_mode(), PermissionMode::Ask);
+    }
+
+    #[test]
+    fn test_classify_permission_set_does_not_inject_wildcard() {
+        // ask mode with an empty allow list: every permission must be a gap (Ask),
+        // not silently allowed.
+        let cfg: DriftConfig =
+            serde_yaml::from_str("permissions:\n  mode: ask\n  deny:\n    - \"fs:read:/etc/*\"\n").unwrap();
+        let set = cfg.classify_permission_set();
+        use drift_core::permissions::Decision;
+        use drift_core::permissions::Permission;
+        assert_eq!(set.classify(&Permission::FsRead("/anything".into())), Decision::Ask);
+        assert_eq!(set.classify(&Permission::FsRead("/etc/passwd".into())), Decision::Deny);
     }
 }
