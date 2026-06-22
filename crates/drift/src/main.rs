@@ -8,6 +8,7 @@ pub mod acp_server;
 pub mod agents;
 pub mod config;
 pub mod debug_proxy;
+pub mod log_writer;
 pub mod run;
 
 use acp_server::AcpServer;
@@ -243,6 +244,12 @@ fn main() -> Result<(), Box<dyn Error>> {
 async fn run_main() -> Result<(), Box<dyn Error>> {
     let cli = Cli::parse();
 
+    // Logs go to per-session files (and a global fallback), never stderr —
+    // stderr is part of the ACP stdio channel and any output there leaks into
+    // the client's transcript.
+    if let Some(home) = dirs::home_dir() {
+        log_writer::set_fallback_log(home.join(".drift").join("drift.log"));
+    }
     let subscriber = tracing_subscriber::FmtSubscriber::builder()
         .with_max_level(match cli.log_level.as_str() {
             "trace" => tracing::Level::TRACE,
@@ -251,6 +258,8 @@ async fn run_main() -> Result<(), Box<dyn Error>> {
             "error" => tracing::Level::ERROR,
             _ => tracing::Level::INFO,
         })
+        .with_writer(log_writer::SessionLogMakeWriter)
+        .with_ansi(false)
         .finish();
 
     tracing::subscriber::set_global_default(subscriber)?;

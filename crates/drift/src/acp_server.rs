@@ -27,7 +27,8 @@ use aisdk::core::language_model::LanguageModelResponseContentType;
 use aisdk::core::messages::Message;
 use aisdk::core::tools::{ToolCallInfo, ToolResultInfo as AisdkToolResultInfo};
 use drift_core::{
-    SessionId as DriftSessionId, SessionManager, StepContext, TrajectoryEvent,
+    ProviderIoEvent, SessionId as DriftSessionId, SessionManager, StepContext, StoredMessage,
+    TrajectoryEvent,
     workflow::{StepOutput, StepType, WorkflowDefinition, WorkflowEngine, WorkflowGlobals},
 };
 use drift_provider::{
@@ -226,6 +227,22 @@ fn tool_result_text(content: &serde_json::Value) -> String {
     match content {
         serde_json::Value::String(s) => s.clone(),
         other => other.to_string(),
+    }
+}
+
+/// Builds the error text for a permission-denied tool result. When the user
+/// supplied a reason (via the permission response `_meta`), it is quoted so the
+/// model can adapt; either way the model is told not to retry the same tool.
+fn permission_denied_message(tool: &str, reason: Option<&str>) -> String {
+    match reason {
+        Some(reason) => format!(
+            "permission denied for tool '{tool}' by user: \"{reason}\". \
+             Do not retry this tool; adjust your approach based on the user's reason."
+        ),
+        None => format!(
+            "permission denied for tool '{tool}' by user. \
+             Do not retry this tool; reconsider your approach."
+        ),
     }
 }
 
@@ -1004,6 +1021,12 @@ impl AcpServer {
             }
         }
 
+        // Route tracing for this turn into the session's own drift.log so logs
+        // never reach stderr (part of the ACP stdio channel).
+        crate::log_writer::set_session_log(
+            state.session_manager.session_log_path(&session_id).await,
+        );
+
         // Constructed early so the new-task carryover hook below can prompt the
         // user before this turn's message is added. Shares raw_id + connection
         // with the permission prompter built later.
@@ -1094,20 +1117,76 @@ impl AcpServer {
             let sid = req.session_id.clone();
             let conn = connection.clone();
             let handle = tokio::spawn(async move {
-                while let Some(delta) = sd_rx.recv().await {
-                    let update = match delta {
-                        drift_provider::StreamDelta::Text(t) => SessionUpdate::AgentMessageChunk(
-                            ContentChunk::new(create_text_content_block(t)),
-                        ),
-                        drift_provider::StreamDelta::Reasoning(r) => {
-                            SessionUpdate::AgentThoughtChunk(ContentChunk::new(
-                                create_text_content_block(r),
-                            ))
-                        }
+                // Reasoning deltas arrive token-by-token, which renders as choppy
+                // text on the client. Coalesce consecutive thinking pieces into
+                // one thought chunk, flushing when any of these happens first:
+                //   - ~1s of quiet since the last thinking delta (a debounce that
+                //     keeps a coherent thought together until the model pauses),
+                //   - answer text begins (the model moved past thinking), or
+                //   - the stream closes (the response — possibly tool-call-only —
+                //     completed).
+                // Answer text is forwarded immediately, unbuffered.
+                let mut thinking = String::new();
+                // Deadline pushed forward on every thinking delta, so it fires ~1s
+                // after the model stops emitting reasoning rather than mid-thought.
+                let mut flush_deadline: Option<tokio::time::Instant> = None;
+
+                let send_thought = |text: String| -> bool {
+                    let update = SessionUpdate::AgentThoughtChunk(ContentChunk::new(
+                        create_text_content_block(text),
+                    ));
+                    conn.send_notification(SessionNotification::new(sid.clone(), update)).is_ok()
+                };
+
+                loop {
+                    let delta = match flush_deadline {
+                        Some(deadline) => tokio::select! {
+                            biased;
+                            d = sd_rx.recv() => d,
+                            _ = tokio::time::sleep_until(deadline) => {
+                                if !send_thought(std::mem::take(&mut thinking)) {
+                                    break;
+                                }
+                                flush_deadline = None;
+                                continue;
+                            }
+                        },
+                        None => sd_rx.recv().await,
                     };
-                    let notification = SessionNotification::new(sid.clone(), update);
-                    if conn.send_notification(notification).is_err() {
-                        break;
+
+                    match delta {
+                        Some(drift_provider::StreamDelta::Reasoning(r)) => {
+                            thinking.push_str(&r);
+                            // Reset the debounce: flush only once the model goes
+                            // quiet for ~1s, keeping a single thought intact.
+                            flush_deadline = Some(
+                                tokio::time::Instant::now() + std::time::Duration::from_secs(1),
+                            );
+                        }
+                        Some(drift_provider::StreamDelta::Text(t)) => {
+                            // Answer text is starting: flush pending thinking first
+                            // so it renders as a complete block before the answer.
+                            if !thinking.is_empty() && !send_thought(std::mem::take(&mut thinking)) {
+                                break;
+                            }
+                            flush_deadline = None;
+                            let update = SessionUpdate::AgentMessageChunk(ContentChunk::new(
+                                create_text_content_block(t),
+                            ));
+                            if conn
+                                .send_notification(SessionNotification::new(sid.clone(), update))
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        None => {
+                            // Stream closed: flush any trailing thinking.
+                            if !thinking.is_empty() {
+                                let _ = send_thought(std::mem::take(&mut thinking));
+                            }
+                            break;
+                        }
                     }
                 }
             });
@@ -1227,6 +1306,23 @@ impl AcpServer {
             }
             Some(Err(e)) => {
                 error!("Error handling prompt: {}", e);
+                if let Err(rec_err) = state
+                    .session_manager
+                    .record_event(
+                        &session_id,
+                        TrajectoryEvent::Error {
+                            timestamp: chrono::Utc::now().to_rfc3339(),
+                            message: e.to_string(),
+                        },
+                    )
+                    .await
+                {
+                    tracing::warn!(
+                        "Failed to record error event for session {}: {}",
+                        session_id.0,
+                        rec_err
+                    );
+                }
                 let _ = responder.respond_with_error(AcpError::new(
                     -32603,
                     format!("Failed to generate response: {}", e),
@@ -1244,12 +1340,13 @@ impl AcpServer {
         prompter: Option<Arc<dyn drift_tools::PermissionPrompter>>,
         user_prompter: Option<Arc<dyn drift_tools::UserPrompter>>,
     ) -> AcpServerResult<String> {
-        const MAX_TOOL_ITERATIONS: u32 = 10;
-        let mut iteration = 0;
+        // No iteration cap: as an ACP server, drift drives the tool loop until
+        // the model stops requesting work. `nudged_for_open_plan` bounds the
+        // no-progress nudge to one per stall so a stuck model can't spin the
+        // loop forever.
+        let mut nudged_for_open_plan = false;
 
-        while iteration < MAX_TOOL_ITERATIONS {
-            iteration += 1;
-
+        loop {
             let response =
                 Self::generate_with_compaction(&state, session_id, &stream_sink, &usage_sink)
                     .await?;
@@ -1297,12 +1394,13 @@ impl AcpServer {
 
             if special_calls.is_empty() && normal_calls.is_empty() {
                 // No-progress nudge: the LLM ended a turn without tool calls but
-                // the plan still has open items. Re-query it to close/update them
-                // or keep working, bounded by the iteration cap so a stuck model
-                // still ends the turn gracefully instead of erroring out.
+                // the plan still has open items. Re-query it once to close/update
+                // them or keep working. Bounded to a single nudge per stall so a
+                // stuck model ends the turn gracefully instead of looping forever.
                 if state.session_manager.has_open_plan_items(session_id).await
-                    && iteration < MAX_TOOL_ITERATIONS
+                    && !nudged_for_open_plan
                 {
+                    nudged_for_open_plan = true;
                     let open = state.session_manager.get_plan(session_id).await.unwrap_or_default();
                     let lines: Vec<String> = open
                         .iter()
@@ -1355,6 +1453,10 @@ impl AcpServer {
 
                 return Ok(response.text);
             }
+
+            // Productive iteration: clear the stall guard so a later genuine
+            // stall can be nudged again.
+            nudged_for_open_plan = false;
 
             // Record tool use events before execution (all calls, including special)
             for tc in &response.tool_calls {
@@ -1537,9 +1639,11 @@ impl AcpServer {
                 send_tool_call_completed(session_id, result, &usage_sink);
             }
 
-            for msg in
-                Self::create_assistant_tool_call_messages(&response.text, &response.tool_calls)
-            {
+            for msg in Self::create_assistant_tool_call_messages(
+                &response.text,
+                &response.tool_calls,
+                response.reasoning_content.as_deref(),
+            ) {
                 state.session_manager.add_message(session_id, msg).await?;
             }
 
@@ -1550,11 +1654,6 @@ impl AcpServer {
                     .await?;
             }
         }
-
-        Err(AcpServerError::InvalidRequest(format!(
-            "Maximum tool iterations ({}) exceeded",
-            MAX_TOOL_ITERATIONS
-        )))
     }
 
     /// Whether a tool call must go through ask-aware resolution in ask mode.
@@ -1731,6 +1830,7 @@ impl AcpServer {
                         registry.required_permissions(&tool_call.name, &tool_call.arguments);
                     let mut eff = PermissionSet::new();
                     let mut authorized = true;
+                    let mut deny_reason: Option<String> = None;
                     for perm in &required {
                         match resolve_permission(
                             ask.base,
@@ -1742,8 +1842,9 @@ impl AcpServer {
                         .await
                         {
                             ResolvedPermission::Allow => eff.allow(perm.to_pattern_string()),
-                            ResolvedPermission::Deny => {
+                            ResolvedPermission::Deny(reason) => {
                                 authorized = false;
+                                deny_reason = reason;
                                 break;
                             }
                         }
@@ -1754,8 +1855,9 @@ impl AcpServer {
                         plan.push(Plan::Denied(ToolResult {
                             name: tool_call.name.clone(),
                             content: serde_json::json!({
-                                "error": format!(
-                                    "permission denied for tool '{}'", tool_call.name
+                                "error": permission_denied_message(
+                                    &tool_call.name,
+                                    deny_reason.as_deref(),
                                 )
                             }),
                             is_error: true,
@@ -1859,7 +1961,41 @@ impl AcpServer {
     /// leaves the results orphaned, so the next replay is rejected with HTTP
     /// 400. We therefore emit the assistant text (when non-empty) followed by
     /// one `ToolCall` assistant message per call, ids preserved.
-    fn create_assistant_tool_call_messages(text: &str, tool_calls: &[ToolCall]) -> Vec<Message> {
+    ///
+    /// Thinking models (e.g. DeepSeek) additionally require the assistant's
+    /// `reasoning_content` to be replayed alongside its tool calls — without it
+    /// the tool-result continuation fails with "reasoning_content in the
+    /// thinking mode must be passed back to the API" (HTTP 400). When reasoning
+    /// is present we emit a single `ReasonedResponse`, which aisdk serializes
+    /// into one well-formed API message carrying reasoning + text + tool_calls.
+    fn create_assistant_tool_call_messages(
+        text: &str,
+        tool_calls: &[ToolCall],
+        reasoning_content: Option<&str>,
+    ) -> Vec<Message> {
+        if let Some(reasoning) = reasoning_content.filter(|r| !r.is_empty()) {
+            let tool_infos = tool_calls
+                .iter()
+                .map(|tc| {
+                    let mut info = ToolCallInfo::new(tc.name.clone());
+                    if let Some(id) = &tc.id {
+                        info.id(id.clone());
+                    }
+                    info.input(tc.arguments.clone());
+                    info
+                })
+                .collect();
+            return vec![Message::Assistant(aisdk::core::AssistantMessage {
+                content: LanguageModelResponseContentType::ReasonedResponse {
+                    reasoning: reasoning.to_string(),
+                    text: text.to_string(),
+                    tool_calls: tool_infos,
+                    extensions: aisdk::extensions::Extensions::default(),
+                },
+                usage: None,
+            })];
+        }
+
         let mut messages = Vec::with_capacity(tool_calls.len() + 1);
         if !text.is_empty() {
             messages.push(Message::Assistant(aisdk::core::AssistantMessage {
@@ -2003,8 +2139,9 @@ impl AcpServer {
         let tool_list = Self::build_llm_tool_list(state).await;
         let mut messages = state.session_manager.get_messages(session_id).await?;
 
-        let mut last_err = match Self::call_provider(
+        let mut last_err = match Self::call_provider_logged(
             state,
+            session_id,
             messages.clone(),
             tool_list.clone(),
             stream_sink,
@@ -2047,7 +2184,14 @@ impl AcpServer {
             Self::emit_compaction_notice(session_id, summarized_count, usage_sink).await;
             messages = new_messages;
 
-            match Self::call_provider(state, messages.clone(), tool_list.clone(), stream_sink).await
+            match Self::call_provider_logged(
+                state,
+                session_id,
+                messages.clone(),
+                tool_list.clone(),
+                stream_sink,
+            )
+            .await
             {
                 Ok(resp) => return Ok(resp),
                 Err(e) if drift_provider::is_context_overflow(&e) => {
@@ -2059,6 +2203,47 @@ impl AcpServer {
         }
 
         Err(last_err.into())
+    }
+
+    /// Wraps [`Self::call_provider`] with per-session I/O logging: records the
+    /// request before the call and the response (or error) after, each to the
+    /// session's `io.jsonl`. Logging failures are warnings, never fatal.
+    async fn call_provider_logged(
+        state: &ServerState,
+        session_id: &DriftSessionId,
+        messages: aisdk::core::messages::Messages,
+        tool_list: aisdk::core::tools::ToolList,
+        stream_sink: &Option<tokio::sync::mpsc::UnboundedSender<drift_provider::StreamDelta>>,
+    ) -> drift_provider::DriftProviderResult<drift_provider::GenerateResponse> {
+        let rendered: Vec<StoredMessage> = messages.iter().map(StoredMessage::from).collect();
+        let request = ProviderIoEvent::Request {
+            timestamp: chrono::Utc::now().to_rfc3339(),
+            message_count: messages.len(),
+            messages: serde_json::to_value(&rendered).unwrap_or(serde_json::Value::Null),
+        };
+        if let Err(e) = state.session_manager.record_io_event(session_id, request).await {
+            tracing::warn!("Failed to record io request for session {}: {}", session_id.0, e);
+        }
+
+        let result = Self::call_provider(state, messages, tool_list, stream_sink).await;
+
+        let event = match &result {
+            Ok(resp) => ProviderIoEvent::Response {
+                timestamp: chrono::Utc::now().to_rfc3339(),
+                text: resp.text.clone(),
+                reasoning: resp.reasoning_content.clone(),
+                tool_calls: resp.tool_calls.iter().map(|tc| tc.name.clone()).collect(),
+            },
+            Err(e) => ProviderIoEvent::Error {
+                timestamp: chrono::Utc::now().to_rfc3339(),
+                message: e.to_string(),
+            },
+        };
+        if let Err(e) = state.session_manager.record_io_event(session_id, event).await {
+            tracing::warn!("Failed to record io response for session {}: {}", session_id.0, e);
+        }
+
+        result
     }
 
     /// Issues a single provider call (streaming or not) over `messages`.
@@ -2473,9 +2658,11 @@ impl AcpServer {
                     .ok();
             }
 
-            for msg in
-                Self::create_assistant_tool_call_messages(&response.text, &response.tool_calls)
-            {
+            for msg in Self::create_assistant_tool_call_messages(
+                &response.text,
+                &response.tool_calls,
+                response.reasoning_content.as_deref(),
+            ) {
                 state.session_manager.add_message(session_id, msg).await?;
             }
 
@@ -3000,7 +3187,8 @@ mod tests {
             arguments: serde_json::json!({ "city": "NYC" }),
             id: Some("call-abc".to_string()),
         }];
-        let messages = AcpServer::create_assistant_tool_call_messages("Let me check.", &calls);
+        let messages =
+            AcpServer::create_assistant_tool_call_messages("Let me check.", &calls, None);
 
         // One text message + one tool-call message.
         assert_eq!(messages.len(), 2);
@@ -3025,9 +3213,46 @@ mod tests {
             arguments: serde_json::json!({}),
             id: Some("call-1".to_string()),
         }];
-        let messages = AcpServer::create_assistant_tool_call_messages("", &calls);
+        let messages = AcpServer::create_assistant_tool_call_messages("", &calls, None);
         // Empty text must not produce a stray empty assistant text message.
         assert_eq!(messages.len(), 1);
+    }
+
+    #[test]
+    fn test_assistant_tool_call_messages_preserve_reasoning() {
+        // Thinking models (DeepSeek) require reasoning_content to be replayed
+        // with the tool call, collapsed into one ReasonedResponse message.
+        let calls = vec![ToolCall {
+            name: "file_glob".to_string(),
+            arguments: serde_json::json!({ "pattern": "**/*jvm*" }),
+            id: Some("call-r1".to_string()),
+        }];
+        let messages = AcpServer::create_assistant_tool_call_messages(
+            "Let me search.",
+            &calls,
+            Some("The user wants jvm files, so I will glob."),
+        );
+
+        // Reasoning collapses text + tool calls into a single assistant message.
+        assert_eq!(messages.len(), 1);
+        match &messages[0] {
+            Message::Assistant(a) => match &a.content {
+                LanguageModelResponseContentType::ReasonedResponse {
+                    reasoning,
+                    text,
+                    tool_calls,
+                    ..
+                } => {
+                    assert_eq!(reasoning, "The user wants jvm files, so I will glob.");
+                    assert_eq!(text, "Let me search.");
+                    assert_eq!(tool_calls.len(), 1);
+                    assert_eq!(tool_calls[0].tool.id, "call-r1");
+                    assert_eq!(tool_calls[0].tool.name, "file_glob");
+                }
+                other => panic!("expected ReasonedResponse, got {other:?}"),
+            },
+            _ => panic!("expected an assistant message"),
+        }
     }
 
     #[tokio::test]
@@ -3268,13 +3493,6 @@ mod tests {
         assert_eq!(results[1].name, "echo_tool");
         assert!(!results[0].is_error);
         assert!(!results[1].is_error);
-    }
-
-    #[test]
-    fn test_acp_server_error_max_iterations_display() {
-        let error =
-            AcpServerError::InvalidRequest("Maximum tool iterations (10) exceeded".to_string());
-        assert!(error.to_string().contains("10"));
     }
 
     // ========================================================================
@@ -7115,7 +7333,7 @@ steps:
             _perm: &drift_core::permissions::Permission,
         ) -> drift_tools::PromptDecision {
             self.asks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            self.decision
+            self.decision.clone()
         }
     }
 
@@ -7201,7 +7419,7 @@ steps:
         let registry = ask_registry();
         let base = drift_core::permissions::PermissionSet::new();
         let asks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let prompter = ScriptedPrompter { decision: drift_tools::PromptDecision::RejectOnce, asks: asks.clone() };
+        let prompter = ScriptedPrompter { decision: drift_tools::PromptDecision::RejectOnce(None), asks: asks.clone() };
         let overlay = std::sync::Arc::new(tokio::sync::Mutex::new(
             drift_tools::SessionPermissionOverlay::default(),
         ));
@@ -7323,7 +7541,7 @@ steps:
         let registry = ask_registry();
         let asks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let prompter: Arc<dyn drift_tools::PermissionPrompter> = Arc::new(ScriptedPrompter {
-            decision: drift_tools::PromptDecision::RejectOnce,
+            decision: drift_tools::PromptDecision::RejectOnce(None),
             asks: asks.clone(),
         });
 
@@ -7552,15 +7770,17 @@ steps:
     }
 
     #[tokio::test]
-    async fn no_progress_nudges_repeatedly_then_sets_carryover() {
+    async fn no_progress_nudges_once_then_sets_carryover() {
         use aisdk::core::messages::Message;
         // Provider returns a no-tool-call response on every turn. With an open
-        // plan item the loop should nudge on each no-progress turn (no longer
-        // capped at one) until the iteration limit ends the turn gracefully.
-        // Supply more responses than the iteration cap so the loop ends on the
-        // cap, not on a drained provider.
+        // plan item the loop nudges exactly once: the first no-progress turn
+        // injects a [plan-check], and if the next turn still makes no progress
+        // the loop ends the turn gracefully (with carryover) instead of nudging
+        // forever. The tool loop itself is uncapped, so the one-nudge guard is
+        // what stops a stuck model from spinning. Three queued responses prove
+        // the loop terminates on the guard, not on a drained provider.
         let mut q = std::collections::VecDeque::new();
-        for _ in 0..12 {
+        for _ in 0..3 {
             q.push_back(Ok(ok_text("stop")));
         }
         let provider = QueueProvider { results: std::sync::Mutex::new(q) };
@@ -7597,14 +7817,14 @@ steps:
             AcpServer::run_tool_calling_loop(state, &sid, None, None, None, None).await.unwrap();
         assert_eq!(out, "stop");
 
-        // The model was nudged more than once (the once-per-turn cap is gone):
-        // every no-progress turn before the iteration cap injects a [plan-check].
+        // The model was nudged exactly once: the first stall injects a
+        // [plan-check]; the next stall ends the turn instead of nudging again.
         let msgs = session_manager.get_messages(&sid).await.unwrap();
         let nudges = msgs
             .iter()
             .filter(|m| matches!(m, Message::User(u) if u.content.contains("[plan-check]")))
             .count();
-        assert!(nudges > 1, "expected repeated nudges, got {nudges}");
+        assert_eq!(nudges, 1, "expected exactly one nudge, got {nudges}");
 
         // Carryover set because an open item remained at turn end.
         assert!(session_manager.take_plan_carryover(&sid).await);

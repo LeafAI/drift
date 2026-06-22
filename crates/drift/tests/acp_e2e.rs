@@ -1388,6 +1388,125 @@ async fn acp_binary_ask_mode_requests_permission_and_grants_over_stdio() {
     let _ = child.kill().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_binary_cancel_during_permission_prompt_consumes_late_response() {
+    // Regression: a `session/cancel` arriving while a `session/request_permission`
+    // is still outstanding used to drop the response awaiter along with the turn.
+    // The user's later answer then reached a dropped receiver, and the transport
+    // reported a spurious `-32603 Internal error` *response* carrying the
+    // permission request id back to the client. The detached round-trip must
+    // instead keep the receiver alive and consume that late answer silently.
+    const MARKER: &str = "CANCEL_PERM_E2E_2b7c";
+    let home = TempDir::new().unwrap();
+    let ask_file = home.path().join("cancel_perm.txt");
+    std::fs::write(&ask_file, format!("{MARKER}\n")).unwrap();
+    let ask_file_path = ask_file.to_str().expect("temp path is utf-8").to_string();
+    let arguments = json!({ "path": ask_file_path, "start_line": 1, "end_line": 1 }).to_string();
+
+    let mock = MockServer::start().await;
+    // Cycle 1: emit a file_read tool call -> permission gap -> the server asks.
+    // The turn is cancelled before any grant, so no second cycle ever runs.
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(tool_call_completion_body(
+            "call_cancel_1",
+            "file_read",
+            &arguments,
+        )))
+        .mount(&mock)
+        .await;
+
+    write_ask_config(home.path(), &mock.uri());
+    let cwd = home.path().to_str().expect("temp path is utf-8").to_string();
+    let mut child = spawn_drift(home.path());
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+
+    // initialize
+    send(&mut stdin, 1, "initialize", json!({ "protocolVersion": 1, "clientCapabilities": {} }))
+        .await;
+    read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(1))).then(|| v.get("result").cloned())?
+    })
+    .await;
+
+    // session/new
+    send(&mut stdin, 2, "session/new", json!({ "cwd": cwd, "mcpServers": [] })).await;
+    let session_result: Value = read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(2))).then(|| v.get("result").cloned())?
+    })
+    .await;
+    let session_id = session_result["sessionId"].as_str().expect("sessionId").to_string();
+
+    // session/prompt — cycle 1's file_read hits the gap and parks on the prompt.
+    send(
+        &mut stdin,
+        3,
+        "session/prompt",
+        json!({ "sessionId": session_id, "prompt": [{ "type": "text", "text": "Read it" }] }),
+    )
+    .await;
+
+    // Capture the server-initiated permission request id.
+    let perm_id: Value = read_until(&mut reader, |v, _| {
+        if v.get("method").and_then(|m| m.as_str()) == Some("session/request_permission") {
+            return Some(v.get("id").cloned().expect("request_permission must carry a request id"));
+        }
+        if v.get("id") == Some(&json!(3)) && v.get("result").is_some() {
+            panic!("turn ended without asking for permission: {v}");
+        }
+        None
+    })
+    .await;
+
+    // Cancel the turn while the prompt is still outstanding.
+    let cancel = json!({
+        "jsonrpc": "2.0",
+        "method": "session/cancel",
+        "params": { "sessionId": session_id }
+    });
+    let mut line = serde_json::to_string(&cancel).unwrap();
+    line.push('\n');
+    stdin.write_all(line.as_bytes()).await.expect("write cancel");
+    stdin.flush().await.expect("flush cancel");
+
+    // The turn resolves with stopReason "cancelled".
+    let stop_reason: String = read_until(&mut reader, |v, _| {
+        if v.get("id") == Some(&json!(3)) {
+            assert!(v.get("error").is_none(), "session/prompt errored: {v}");
+            return v.get("result")?.get("stopReason")?.as_str().map(|s| s.to_string());
+        }
+        None
+    })
+    .await;
+    assert_eq!(stop_reason, "cancelled");
+
+    // The user answers the (now-cancelled) prompt late. Pre-fix this hit a
+    // dropped receiver; post-fix the detached task consumes it silently.
+    send_result(
+        &mut stdin,
+        &perm_id,
+        json!({ "outcome": { "outcome": "selected", "optionId": "allow-once" } }),
+    )
+    .await;
+
+    // Follow-up request: stdout is a single ordered stream, so by the time the
+    // id=99 result arrives drift has already processed the late permission
+    // answer. Assert no error response carrying perm_id was emitted in between
+    // (that error is the regression this guards).
+    send(&mut stdin, 99, "session/new", json!({ "cwd": cwd, "mcpServers": [] })).await;
+    read_until(&mut reader, |v, _| {
+        if v.get("id") == Some(&perm_id) && v.get("error").is_some() {
+            panic!("late permission answer produced a spurious error response: {v}");
+        }
+        (v.get("id") == Some(&json!(99)) && v.get("result").is_some()).then_some(())
+    })
+    .await;
+
+    drop(stdin);
+    let _ = child.kill().await;
+}
+
 /// Marker body the mock web server returns for the granted `web_fetch`, proving
 /// the tool executed (its body is fed back into the next LLM request).
 const WEB_FETCH_MARKER: &str = "ASK_E2E_WEB_BODY_5c1d";

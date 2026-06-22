@@ -84,6 +84,33 @@ pub enum TrajectoryEvent {
         is_error: bool,
         tool_call_id: Option<String>,
     },
+    #[serde(rename = "error")]
+    Error { timestamp: String, message: String },
+}
+
+/// A single provider I/O event, written as one JSON line in `io.jsonl`. Captures
+/// what was sent to / received from the LLM provider with a timestamp, so a
+/// session that produced no visible response can be diagnosed after the fact.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "direction")]
+pub enum ProviderIoEvent {
+    #[serde(rename = "request")]
+    Request {
+        timestamp: String,
+        message_count: usize,
+        /// Rendered request messages (caller-supplied JSON for readability).
+        messages: serde_json::Value,
+    },
+    #[serde(rename = "response")]
+    Response {
+        timestamp: String,
+        text: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reasoning: Option<String>,
+        tool_calls: Vec<String>,
+    },
+    #[serde(rename = "error")]
+    Error { timestamp: String, message: String },
 }
 
 /// A single tool call within a persisted assistant turn.
@@ -282,6 +309,7 @@ pub struct SessionStore {
     metadata_path: PathBuf,
     messages_path: PathBuf,
     plan_path: PathBuf,
+    io_log_path: PathBuf,
 }
 
 impl SessionStore {
@@ -292,6 +320,7 @@ impl SessionStore {
         let metadata_path = session_dir.join("metadata.json");
         let messages_path = session_dir.join("messages.json");
         let plan_path = session_dir.join("plan.jsonl");
+        let io_log_path = session_dir.join("io.jsonl");
 
         fs::create_dir_all(&session_dir).map_err(|e| {
             CoreError::MemoryError(format!("Failed to create session dir {:?}: {}", session_dir, e))
@@ -299,7 +328,14 @@ impl SessionStore {
 
         info!("Session directory: {:?}", session_dir);
 
-        Ok(Self { session_dir, trajectory_path, metadata_path, messages_path, plan_path })
+        Ok(Self {
+            session_dir,
+            trajectory_path,
+            metadata_path,
+            messages_path,
+            plan_path,
+            io_log_path,
+        })
     }
 
     /// Initializes the session by writing metadata. Idempotent — overwrites existing.
@@ -340,6 +376,24 @@ impl SessionStore {
         writeln!(file, "{}", line).map_err(|e| {
             CoreError::MemoryError(format!("Failed to write trajectory event: {}", e))
         })?;
+        Ok(())
+    }
+
+    /// Appends a single provider I/O event as a JSON line to `io.jsonl`.
+    pub fn append_io_event(&self, event: &ProviderIoEvent) -> Result<(), CoreError> {
+        let line = serde_json::to_string(event)
+            .map_err(|e| CoreError::MemoryError(format!("Failed to serialize io event: {}", e)))?;
+        let mut file =
+            fs::OpenOptions::new().create(true).append(true).open(&self.io_log_path).map_err(
+                |e| {
+                    CoreError::MemoryError(format!(
+                        "Failed to open io log file {:?}: {}",
+                        self.io_log_path, e
+                    ))
+                },
+            )?;
+        writeln!(file, "{}", line)
+            .map_err(|e| CoreError::MemoryError(format!("Failed to write io event: {}", e)))?;
         Ok(())
     }
 
@@ -544,6 +598,12 @@ impl SessionStore {
                         })?,
                     };
                     output.push_str(&content_str);
+                    output.push_str("\n```\n\n");
+                }
+                TrajectoryEvent::Error { timestamp, message } => {
+                    output.push_str(&format!("### Error ({})\n\n", timestamp));
+                    output.push_str("```\n");
+                    output.push_str(message);
                     output.push_str("\n```\n\n");
                 }
             }
@@ -1029,6 +1089,73 @@ mod tests {
         let md = store.export_trajectory(ExportFormat::Markdown).unwrap();
 
         assert!(md.contains("### Tool Error: file_write (2026-05-24T10:00:04Z)"));
+    }
+
+    #[test]
+    fn test_error_event_roundtrip_and_export() {
+        let dir = tempdir().unwrap();
+        let store = make_store(dir.path());
+        store.init_metadata(&make_metadata()).unwrap();
+
+        store
+            .append_event(&TrajectoryEvent::Error {
+                timestamp: "2026-06-22T15:20:34Z".to_string(),
+                message: "provider call failed: connection reset".to_string(),
+            })
+            .unwrap();
+
+        let events = store.load_trajectory().unwrap();
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            TrajectoryEvent::Error { timestamp, message } => {
+                assert_eq!(timestamp, "2026-06-22T15:20:34Z");
+                assert_eq!(message, "provider call failed: connection reset");
+            }
+            other => panic!("expected Error event, got {:?}", other),
+        }
+
+        let md = store.export_trajectory(ExportFormat::Markdown).unwrap();
+        assert!(md.contains("### Error (2026-06-22T15:20:34Z)"));
+        assert!(md.contains("provider call failed: connection reset"));
+    }
+
+    #[test]
+    fn test_append_io_events() {
+        let dir = tempdir().unwrap();
+        let store = make_store(dir.path());
+
+        store
+            .append_io_event(&ProviderIoEvent::Request {
+                timestamp: "2026-06-22T15:20:34Z".to_string(),
+                message_count: 2,
+                messages: serde_json::json!([{ "role": "user", "content": "hi" }]),
+            })
+            .unwrap();
+        store
+            .append_io_event(&ProviderIoEvent::Error {
+                timestamp: "2026-06-22T15:20:35Z".to_string(),
+                message: "deepseek: empty response".to_string(),
+            })
+            .unwrap();
+
+        let io_path = store.session_dir().join("io.jsonl");
+        assert!(io_path.is_file());
+        let content = fs::read_to_string(&io_path).unwrap();
+        let lines: Vec<&str> = content.lines().collect();
+        assert_eq!(lines.len(), 2);
+
+        let first: ProviderIoEvent = serde_json::from_str(lines[0]).unwrap();
+        assert!(matches!(
+            first,
+            ProviderIoEvent::Request { message_count: 2, .. }
+        ));
+        let second: ProviderIoEvent = serde_json::from_str(lines[1]).unwrap();
+        match second {
+            ProviderIoEvent::Error { message, .. } => {
+                assert_eq!(message, "deepseek: empty response");
+            }
+            other => panic!("expected Error io event, got {:?}", other),
+        }
     }
 
     #[test]

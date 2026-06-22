@@ -11,7 +11,9 @@ use tokio::sync::RwLock;
 use tracing::info;
 
 use crate::memory::MemoryManager;
-use crate::persistence::{SessionMetadata, SessionStatus, SessionStore, TrajectoryEvent};
+use crate::persistence::{
+    ProviderIoEvent, SessionMetadata, SessionStatus, SessionStore, TrajectoryEvent,
+};
 use crate::workflow::WorkflowDefinition;
 use crate::{CoreError, SessionId};
 
@@ -333,6 +335,29 @@ impl SessionManager {
             store.append_event(&event)?;
         }
         Ok(())
+    }
+
+    /// Records a provider I/O event to the session's persistent store.
+    /// Silently succeeds if persistence is not configured for this session.
+    pub async fn record_io_event(
+        &self,
+        id: &SessionId,
+        event: ProviderIoEvent,
+    ) -> Result<(), CoreError> {
+        let sessions = self.sessions.read().await;
+        let session = sessions.get(id).ok_or_else(|| CoreError::SessionNotFound(id.0.clone()))?;
+        if let Some(ref store) = session.store {
+            store.append_io_event(&event)?;
+        }
+        Ok(())
+    }
+
+    /// Returns the path of the session's diagnostic log file (`drift.log` in
+    /// the session directory), or `None` if persistence is not configured.
+    pub async fn session_log_path(&self, id: &SessionId) -> Option<std::path::PathBuf> {
+        let sessions = self.sessions.read().await;
+        let session = sessions.get(id)?;
+        session.store.as_ref().map(|store| store.session_dir().join("drift.log"))
     }
 
     /// Updates session status in persistent metadata.

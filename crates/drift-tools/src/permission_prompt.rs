@@ -17,13 +17,15 @@ pub struct PromptedCall {
     pub input: serde_json::Value,
 }
 
-/// The user's response to a single permission prompt.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The user's response to a single permission prompt. Reject variants carry an
+/// optional free-text reason the user supplied (e.g. via the permission
+/// response `_meta`), so it can be surfaced to the model in the denied result.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PromptDecision {
     AllowOnce,
     AllowAlways,
-    RejectOnce,
-    RejectAlways,
+    RejectOnce(Option<String>),
+    RejectAlways(Option<String>),
     Cancelled,
 }
 
@@ -43,11 +45,12 @@ pub struct SessionPermissionOverlay {
 }
 
 /// Final per-permission resolution after consulting the overlay, the base
-/// policy, and (for gaps) the prompter.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// policy, and (for gaps) the prompter. `Deny` carries the user's optional
+/// reason when one was supplied interactively.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResolvedPermission {
     Allow,
-    Deny,
+    Deny(Option<String>),
 }
 
 /// Resolves a single permission for one tool call.
@@ -67,7 +70,7 @@ pub async fn resolve_permission(
     {
         let guard = overlay.lock().await;
         if guard.denied.contains(&key) {
-            return ResolvedPermission::Deny;
+            return ResolvedPermission::Deny(None);
         }
         if guard.granted.contains(&key) {
             return ResolvedPermission::Allow;
@@ -76,19 +79,19 @@ pub async fn resolve_permission(
 
     match base.classify(perm) {
         Decision::Allow => ResolvedPermission::Allow,
-        Decision::Deny => ResolvedPermission::Deny,
+        Decision::Deny => ResolvedPermission::Deny(None),
         Decision::Ask => match prompter.ask(call, perm).await {
             PromptDecision::AllowOnce => ResolvedPermission::Allow,
             PromptDecision::AllowAlways => {
                 overlay.lock().await.granted.insert(key);
                 ResolvedPermission::Allow
             }
-            PromptDecision::RejectOnce => ResolvedPermission::Deny,
-            PromptDecision::RejectAlways => {
+            PromptDecision::RejectOnce(reason) => ResolvedPermission::Deny(reason),
+            PromptDecision::RejectAlways(reason) => {
                 overlay.lock().await.denied.insert(key);
-                ResolvedPermission::Deny
+                ResolvedPermission::Deny(reason)
             }
-            PromptDecision::Cancelled => ResolvedPermission::Deny,
+            PromptDecision::Cancelled => ResolvedPermission::Deny(None),
         },
     }
 }
@@ -111,7 +114,7 @@ mod tests {
     impl PermissionPrompter for CountingPrompter {
         async fn ask(&self, _call: &PromptedCall, _perm: &Permission) -> PromptDecision {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            self.decision
+            self.decision.clone()
         }
     }
 
@@ -124,7 +127,7 @@ mod tests {
         let mut base = PermissionSet::new();
         base.allow("fs:read:*");
         let overlay = Mutex::new(SessionPermissionOverlay::default());
-        let prompter = CountingPrompter::new(PromptDecision::RejectOnce);
+        let prompter = CountingPrompter::new(PromptDecision::RejectOnce(None));
         let perm = Permission::FsRead("/x".into());
         assert_eq!(
             resolve_permission(&base, &overlay, &prompter, &call(), &perm).await,
@@ -142,7 +145,7 @@ mod tests {
         let perm = Permission::FsRead("/etc/passwd".into());
         assert_eq!(
             resolve_permission(&base, &overlay, &prompter, &call(), &perm).await,
-            ResolvedPermission::Deny
+            ResolvedPermission::Deny(None)
         );
         assert_eq!(prompter.calls.load(Ordering::SeqCst), 0);
     }
@@ -192,16 +195,16 @@ mod tests {
     async fn reject_always_caches_deny_and_cancel_denies() {
         let base = PermissionSet::new();
         let overlay = Mutex::new(SessionPermissionOverlay::default());
-        let reject = CountingPrompter::new(PromptDecision::RejectAlways);
+        let reject = CountingPrompter::new(PromptDecision::RejectAlways(None));
         let perm = Permission::FsRead("/x".into());
         assert_eq!(
             resolve_permission(&base, &overlay, &reject, &call(), &perm).await,
-            ResolvedPermission::Deny
+            ResolvedPermission::Deny(None)
         );
         // Cached deny: not re-asked.
         assert_eq!(
             resolve_permission(&base, &overlay, &reject, &call(), &perm).await,
-            ResolvedPermission::Deny
+            ResolvedPermission::Deny(None)
         );
         assert_eq!(reject.calls.load(Ordering::SeqCst), 1);
 
@@ -210,7 +213,20 @@ mod tests {
         let perm2 = Permission::FsRead("/z".into());
         assert_eq!(
             resolve_permission(&base, &overlay, &cancel, &call(), &perm2).await,
-            ResolvedPermission::Deny
+            ResolvedPermission::Deny(None)
+        );
+    }
+
+    #[tokio::test]
+    async fn reject_reason_flows_through_to_deny() {
+        let base = PermissionSet::new(); // gap -> prompts
+        let overlay = Mutex::new(SessionPermissionOverlay::default());
+        let prompter =
+            CountingPrompter::new(PromptDecision::RejectOnce(Some("use the other file".into())));
+        let perm = Permission::FsRead("/x".into());
+        assert_eq!(
+            resolve_permission(&base, &overlay, &prompter, &call(), &perm).await,
+            ResolvedPermission::Deny(Some("use the other file".into()))
         );
     }
 }
