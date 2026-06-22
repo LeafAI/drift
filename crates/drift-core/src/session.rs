@@ -9,7 +9,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::RwLock;
 use tracing::info;
-use uuid::Uuid;
 
 use crate::memory::MemoryManager;
 use crate::persistence::{SessionMetadata, SessionStatus, SessionStore, TrajectoryEvent};
@@ -27,6 +26,25 @@ pub struct SessionTokenUsage {
     pub cache_creation_tokens: u64,
     pub cache_hit_tokens: u64,
     pub total_tokens: u64,
+}
+
+/// Generates a readable `%Y%m%d%H%M%S` session ID, appending `-N` when more
+/// than one session is created within the same second so IDs stay unique
+/// within the process (collisions would otherwise clobber the session map and
+/// share a persistence directory).
+fn next_session_id(now: &chrono::DateTime<chrono::Local>) -> String {
+    use std::sync::{Mutex, OnceLock};
+    static LAST: OnceLock<Mutex<(String, u32)>> = OnceLock::new();
+
+    let base = now.format("%Y%m%d%H%M%S").to_string();
+    let mut guard = LAST.get_or_init(|| Mutex::new((String::new(), 0))).lock().unwrap();
+    if guard.0 == base {
+        guard.1 += 1;
+        format!("{base}-{}", guard.1)
+    } else {
+        *guard = (base.clone(), 0);
+        base
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -52,11 +70,11 @@ pub struct Session {
 
 impl Session {
     pub fn new(name: String) -> Self {
-        let id = SessionId(Uuid::new_v4().to_string());
-        let created_at = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
+        // Human-readable, sortable session IDs: local-time `%Y%m%d%H%M%S`.
+        // The ID and `created_at` are derived from the same instant.
+        let now = chrono::Local::now();
+        let id = SessionId(next_session_id(&now));
+        let created_at = now.timestamp().max(0) as u64;
 
         Self {
             id,
