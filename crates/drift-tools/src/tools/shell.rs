@@ -73,6 +73,14 @@ impl Tool for ShellExecTool {
         cmd.arg("-c").arg(command).stdout(Stdio::piped()).stderr(Stdio::piped());
         if let Some(cwd) = input["cwd"].as_str() {
             cmd.current_dir(cwd);
+        } else if std::env::current_dir().is_err() {
+            // drift's own working directory was deleted or moved, so the child
+            // `sh` would inherit it and fail at init with a getcwd error. Fall
+            // back to a directory that exists so the command runs cleanly.
+            let fallback = dirs::home_dir()
+                .filter(|p| p.is_dir())
+                .unwrap_or_else(|| std::path::PathBuf::from("/"));
+            cmd.current_dir(fallback);
         }
         // Put the child in its own process group so a timeout can signal the
         // whole group (the command plus any subprocesses it spawned).
