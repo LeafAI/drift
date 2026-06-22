@@ -429,8 +429,8 @@ async fn acp_binary_real_agnes_multi_round_tool_calling() {
     // of the wiremock `acp_binary_drives_multi_cycle_tool_calling_loop` and
     // guards the `last_step()` fix in drift-provider: if tool calls were still
     // read from the whole message history, the re-prompt would keep surfacing
-    // the historical call and the loop would error with "Maximum tool iterations
-    // (10) exceeded" instead of terminating.
+    // the historical call and the loop would spin forever (the tool loop is
+    // uncapped) instead of terminating.
     let agnes = require_agnes_provider();
 
     let home = TempDir::new().unwrap();

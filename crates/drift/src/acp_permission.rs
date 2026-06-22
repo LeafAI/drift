@@ -8,7 +8,7 @@ use crate::acp_server::{acp_tool_call_id, map_tool_kind};
 use crate::config::PermissionMode;
 use agent_client_protocol::schema::{
     PermissionOption, PermissionOptionKind, RequestPermissionOutcome, RequestPermissionRequest,
-    SessionId, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields,
+    RequestPermissionResponse, SessionId, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields,
 };
 use agent_client_protocol::{Client, ConnectionTo};
 use drift_core::permissions::{Permission, PermissionSet};
@@ -34,19 +34,68 @@ pub(crate) fn permission_options() -> Vec<PermissionOption> {
 }
 
 /// Maps an ACP permission outcome to a [`PromptDecision`]. An unrecognized
-/// option id is treated as a single reject (fail safe).
-pub(crate) fn decision_from_outcome(outcome: &RequestPermissionOutcome) -> PromptDecision {
+/// option id is treated as a single reject (fail safe). `reason` is the user's
+/// optional free-text comment (from the response `_meta`); it is attached to
+/// reject decisions so the model can see why it was denied.
+pub(crate) fn decision_from_outcome(
+    outcome: &RequestPermissionOutcome,
+    reason: Option<String>,
+) -> PromptDecision {
     match outcome {
         RequestPermissionOutcome::Cancelled => PromptDecision::Cancelled,
         RequestPermissionOutcome::Selected(sel) => match sel.option_id.0.as_ref() {
             ALLOW_ONCE => PromptDecision::AllowOnce,
             ALLOW_ALWAYS => PromptDecision::AllowAlways,
-            REJECT_ONCE => PromptDecision::RejectOnce,
-            REJECT_ALWAYS => PromptDecision::RejectAlways,
-            _ => PromptDecision::RejectOnce,
+            REJECT_ONCE => PromptDecision::RejectOnce(reason),
+            REJECT_ALWAYS => PromptDecision::RejectAlways(reason),
+            _ => PromptDecision::RejectOnce(reason),
         },
         // Non-exhaustive enum: treat any future variants as a cancel (fail safe).
         _ => PromptDecision::Cancelled,
+    }
+}
+
+/// Extracts the user's free-text reason from a permission response `_meta`.
+/// Clients may attach the typed comment as a `prompt` string; absent, empty, or
+/// non-string values yield `None`.
+fn reason_from_meta(meta: Option<&serde_json::Map<String, serde_json::Value>>) -> Option<String> {
+    let reason = meta?.get("prompt")?.as_str()?.trim();
+    (!reason.is_empty()).then(|| reason.to_string())
+}
+
+/// Runs a `session/request_permission` round-trip on a detached task so the
+/// client's eventual answer is always consumed, even if the caller's future is
+/// dropped (e.g. the turn is cancelled mid-prompt).
+///
+/// Awaiting `send_request(...)` directly ties the ACP response receiver to the
+/// caller's future. When a `session/cancel` tears that future down while a
+/// prompt is open, the receiver drops; the user's later click then arrives with
+/// nowhere to go and the transport reports a spurious `-32603 Internal error`
+/// back to the client. By owning the receiver in a task that outlives the
+/// caller, the late response is delivered and quietly discarded instead.
+///
+/// Returns `None` if the request failed or the connection closed before a
+/// response arrived.
+async fn request_permission_detached(
+    connection: &ConnectionTo<Client>,
+    request: RequestPermissionRequest,
+) -> Option<RequestPermissionResponse> {
+    let connection = connection.clone();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        // Drives the round-trip to completion even if `rx` is dropped, so the
+        // ACP-level receiver stays alive to absorb the client's response.
+        let _ = tx.send(connection.send_request(request).block_task().await);
+    });
+    match rx.await {
+        Ok(Ok(response)) => Some(response),
+        Ok(Err(e)) => {
+            tracing::warn!("request_permission failed: {}", e);
+            None
+        }
+        // Caller's future was dropped (turn cancelled) or the task ended without
+        // a response; nothing left to decide.
+        Err(_) => None,
     }
 }
 
@@ -79,13 +128,14 @@ impl PermissionPrompter for AcpPermissionPrompter {
             permission_options(),
         );
 
-        // Any transport/capability failure denies once (fail safe).
-        match self.connection.send_request(request).block_task().await {
-            Ok(response) => decision_from_outcome(&response.outcome),
-            Err(e) => {
-                tracing::warn!("request_permission failed, denying: {}", e);
-                PromptDecision::RejectOnce
+        // Any transport/capability failure (or connection close) denies once
+        // (fail safe).
+        match request_permission_detached(&self.connection, request).await {
+            Some(response) => {
+                let reason = reason_from_meta(response.meta.as_ref());
+                decision_from_outcome(&response.outcome, reason)
             }
+            None => PromptDecision::RejectOnce(None),
         }
     }
 }
@@ -149,13 +199,8 @@ impl UserPrompter for AcpUserPrompter {
             user_prompt_options(options),
         );
 
-        match self.connection.send_request(request).block_task().await {
-            Ok(response) => label_from_outcome(&response.outcome, options),
-            Err(e) => {
-                tracing::warn!("ask_question request_permission failed: {}", e);
-                None
-            }
-        }
+        let response = request_permission_detached(&self.connection, request).await?;
+        label_from_outcome(&response.outcome, options)
     }
 }
 
@@ -257,18 +302,46 @@ mod tests {
     #[test]
     fn outcome_mapping_is_total() {
         assert_eq!(
-            decision_from_outcome(&RequestPermissionOutcome::Cancelled),
+            decision_from_outcome(&RequestPermissionOutcome::Cancelled, None),
             PromptDecision::Cancelled
         );
         let sel = |id: &str| {
             RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(id.to_string()))
         };
-        assert_eq!(decision_from_outcome(&sel("allow-once")), PromptDecision::AllowOnce);
-        assert_eq!(decision_from_outcome(&sel("allow-always")), PromptDecision::AllowAlways);
-        assert_eq!(decision_from_outcome(&sel("reject-once")), PromptDecision::RejectOnce);
-        assert_eq!(decision_from_outcome(&sel("reject-always")), PromptDecision::RejectAlways);
+        assert_eq!(decision_from_outcome(&sel("allow-once"), None), PromptDecision::AllowOnce);
+        assert_eq!(decision_from_outcome(&sel("allow-always"), None), PromptDecision::AllowAlways);
+        assert_eq!(
+            decision_from_outcome(&sel("reject-once"), None),
+            PromptDecision::RejectOnce(None)
+        );
+        assert_eq!(
+            decision_from_outcome(&sel("reject-always"), None),
+            PromptDecision::RejectAlways(None)
+        );
         // Unknown id -> reject once (fail safe).
-        assert_eq!(decision_from_outcome(&sel("bogus")), PromptDecision::RejectOnce);
+        assert_eq!(decision_from_outcome(&sel("bogus"), None), PromptDecision::RejectOnce(None));
+        // The user's reason rides along to the reject decision.
+        assert_eq!(
+            decision_from_outcome(&sel("reject-once"), Some("use the other file".into())),
+            PromptDecision::RejectOnce(Some("use the other file".into()))
+        );
+    }
+
+    #[test]
+    fn reason_from_meta_reads_prompt_key() {
+        let mut meta = serde_json::Map::new();
+        meta.insert("prompt".into(), serde_json::json!("no, use jvm instead"));
+        assert_eq!(reason_from_meta(Some(&meta)), Some("no, use jvm instead".to_string()));
+
+        // Missing key, empty/whitespace, and non-string values yield None.
+        assert_eq!(reason_from_meta(None), None);
+        assert_eq!(reason_from_meta(Some(&serde_json::Map::new())), None);
+        let mut blank = serde_json::Map::new();
+        blank.insert("prompt".into(), serde_json::json!("   "));
+        assert_eq!(reason_from_meta(Some(&blank)), None);
+        let mut numeric = serde_json::Map::new();
+        numeric.insert("prompt".into(), serde_json::json!(42));
+        assert_eq!(reason_from_meta(Some(&numeric)), None);
     }
 
     #[tokio::test]
