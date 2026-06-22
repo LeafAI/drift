@@ -2,8 +2,8 @@
 //!
 //! Collection of 25+ ACP-compatible built-in tools for the Drift AI Agent framework.
 
-use drift_core::permissions::{PermissionError, PermissionSet};
 pub(crate) use drift_core::permissions::Permission;
+use drift_core::permissions::{PermissionError, PermissionSet};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -131,10 +131,9 @@ pub use mcp_config::{
     McpTransport,
 };
 pub use permission_prompt::{
-    PermissionPrompter, PromptDecision, PromptedCall, ResolvedPermission,
-    SessionPermissionOverlay, resolve_permission,
+    PermissionPrompter, PromptDecision, PromptedCall, ResolvedPermission, SessionPermissionOverlay,
+    resolve_permission,
 };
-pub use user_prompt::UserPrompter;
 pub use tools::directory::{DirectoryCreateTool, DirectoryListTool};
 pub use tools::file::{FileGrepTool, FileInfoTool, FileReadTool, FileSearchTool, FileWriteTool};
 pub use tools::file_ops::{
@@ -144,6 +143,7 @@ pub use tools::file_ops::{
 pub use tools::script::ScriptExecTool;
 pub use tools::shell::ShellExecTool;
 pub use tools::web::{WebDownloadTool, WebFetchTool};
+pub use user_prompt::UserPrompter;
 
 #[derive(Default)]
 pub struct ToolRegistry {
@@ -233,11 +233,7 @@ impl ToolRegistry {
 
     /// Returns the permissions a tool requires for `input`, or an empty vec when
     /// the tool is unknown. Drives ask-mode classification before execution.
-    pub fn required_permissions(
-        &self,
-        name: &str,
-        input: &serde_json::Value,
-    ) -> Vec<Permission> {
+    pub fn required_permissions(&self, name: &str, input: &serde_json::Value) -> Vec<Permission> {
         self.get(name).map(|t| t.required_permissions(input)).unwrap_or_default()
     }
 
@@ -296,11 +292,28 @@ impl ToolRegistry {
 pub const ASK_USER_TOOL_NAME: &str = "ask_user";
 /// Tool name surfaced to the LLM for the ordered-plan tool.
 pub const PLAN_TOOL_NAME: &str = "plan";
+/// Tool name surfaced to the LLM for the self-compaction tool.
+pub const COMPACT_TOOL_NAME: &str = "compact";
 
 /// True for tools that are schema-only and intercepted in the loop rather than
 /// dispatched through the `ToolRegistry`.
 pub fn is_special_tool(name: &str) -> bool {
-    name == ASK_USER_TOOL_NAME || name == PLAN_TOOL_NAME
+    name == ASK_USER_TOOL_NAME || name == PLAN_TOOL_NAME || name == COMPACT_TOOL_NAME
+}
+
+pub fn compact_tool_description() -> &'static str {
+    "Summarize older conversation messages to free up context. Use when the \
+     conversation has grown long and earlier turns are no longer needed \
+     verbatim. Recent messages are preserved; older ones are replaced by a \
+     single summary. Takes no arguments."
+}
+
+pub fn compact_tool_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+    })
 }
 
 pub fn ask_user_tool_description() -> &'static str {
@@ -1050,18 +1063,25 @@ mod tests {
         let mut registry = ToolRegistry::new();
         struct FsReadTool;
         impl Tool for FsReadTool {
-            fn name(&self) -> &str { "fs_read" }
-            fn description(&self) -> &str { "Reads files" }
+            fn name(&self) -> &str {
+                "fs_read"
+            }
+            fn description(&self) -> &str {
+                "Reads files"
+            }
             fn required_permissions(&self, input: &serde_json::Value) -> Vec<Permission> {
                 fs_read_perm(input, "path")
             }
-            fn execute(&self, _input: &serde_json::Value)
-                -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+            fn execute(
+                &self,
+                _input: &serde_json::Value,
+            ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
                 Ok(serde_json::json!("ok"))
             }
         }
         registry.register("fs_read", FsReadTool);
-        let perms = registry.required_permissions("fs_read", &serde_json::json!({"path": "/tmp/a"}));
+        let perms =
+            registry.required_permissions("fs_read", &serde_json::json!({"path": "/tmp/a"}));
         assert_eq!(perms, vec![Permission::FsRead("/tmp/a".to_string())]);
         // Unknown tool -> empty (drives "no perms" authorization upstream).
         assert!(registry.required_permissions("missing", &serde_json::json!({})).is_empty());
@@ -1072,13 +1092,19 @@ mod tests {
         let mut registry = ToolRegistry::new();
         struct FsReadTool;
         impl Tool for FsReadTool {
-            fn name(&self) -> &str { "fs_read" }
-            fn description(&self) -> &str { "Reads files" }
+            fn name(&self) -> &str {
+                "fs_read"
+            }
+            fn description(&self) -> &str {
+                "Reads files"
+            }
             fn required_permissions(&self, _input: &serde_json::Value) -> Vec<Permission> {
                 vec![Permission::FsRead("/project/a.rs".to_string())]
             }
-            fn execute(&self, _input: &serde_json::Value)
-                -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+            fn execute(
+                &self,
+                _input: &serde_json::Value,
+            ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
                 Ok(serde_json::json!("ran"))
             }
         }
@@ -1102,13 +1128,19 @@ mod tests {
         let mut registry = ToolRegistry::new();
         struct FsReadTool;
         impl Tool for FsReadTool {
-            fn name(&self) -> &str { "fs_read" }
-            fn description(&self) -> &str { "Reads files" }
+            fn name(&self) -> &str {
+                "fs_read"
+            }
+            fn description(&self) -> &str {
+                "Reads files"
+            }
             fn required_permissions(&self, _input: &serde_json::Value) -> Vec<Permission> {
                 vec![Permission::FsRead("/tmp/x".to_string())]
             }
-            fn execute(&self, _input: &serde_json::Value)
-                -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+            fn execute(
+                &self,
+                _input: &serde_json::Value,
+            ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
                 Ok(serde_json::json!("ok"))
             }
         }

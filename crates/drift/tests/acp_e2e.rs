@@ -1267,8 +1267,7 @@ async fn acp_binary_ask_mode_requests_permission_and_grants_over_stdio() {
     let ask_file = home.path().join("ask_e2e.txt");
     std::fs::write(&ask_file, format!("{ASK_FILE_MARKER}\n")).unwrap();
     let ask_file_path = ask_file.to_str().expect("temp path is utf-8").to_string();
-    let arguments =
-        json!({ "path": ask_file_path, "start_line": 1, "end_line": 1 }).to_string();
+    let arguments = json!({ "path": ask_file_path, "start_line": 1, "end_line": 1 }).to_string();
 
     let mock = MockServer::start().await;
     // Cycle 2 (higher priority): the fed-back tool result references call_ask_1.
@@ -1334,9 +1333,7 @@ async fn acp_binary_ask_mode_requests_permission_and_grants_over_stdio() {
         // The turn must NOT silently end before asking — a stopReason here means
         // the gap was denied instead of prompted (the original bug).
         if v.get("id") == Some(&json!(3)) && v.get("result").is_some() {
-            panic!(
-                "turn ended without asking for permission (gap was denied, not prompted): {v}"
-            );
+            panic!("turn ended without asking for permission (gap was denied, not prompted): {v}");
         }
         None
     })

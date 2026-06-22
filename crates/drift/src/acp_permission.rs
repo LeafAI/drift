@@ -12,7 +12,9 @@ use agent_client_protocol::schema::{
 };
 use agent_client_protocol::{Client, ConnectionTo};
 use drift_core::permissions::{Permission, PermissionSet};
-use drift_tools::{PermissionPrompter, PromptDecision, PromptedCall, SessionPermissionOverlay, UserPrompter};
+use drift_tools::{
+    PermissionPrompter, PromptDecision, PromptedCall, SessionPermissionOverlay, UserPrompter,
+};
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -149,7 +151,11 @@ pub(crate) fn user_prompt_options(labels: &[String]) -> Vec<PermissionOption> {
         .iter()
         .enumerate()
         .map(|(i, label)| {
-            PermissionOption::new(format!("opt-{i}"), label.clone(), PermissionOptionKind::AllowOnce)
+            PermissionOption::new(
+                format!("opt-{i}"),
+                label.clone(),
+                PermissionOptionKind::AllowOnce,
+            )
         })
         .collect()
 }

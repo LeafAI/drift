@@ -450,8 +450,9 @@ impl SessionStore {
     pub fn save_plan(&self, plan: &[crate::plan::PlanItem]) -> Result<(), CoreError> {
         let mut buf = String::new();
         for item in plan {
-            let line = serde_json::to_string(item)
-                .map_err(|e| CoreError::MemoryError(format!("Failed to serialize plan item: {}", e)))?;
+            let line = serde_json::to_string(item).map_err(|e| {
+                CoreError::MemoryError(format!("Failed to serialize plan item: {}", e))
+            })?;
             buf.push_str(&line);
             buf.push('\n');
         }
@@ -1145,10 +1146,7 @@ mod tests {
         assert_eq!(lines.len(), 2);
 
         let first: ProviderIoEvent = serde_json::from_str(lines[0]).unwrap();
-        assert!(matches!(
-            first,
-            ProviderIoEvent::Request { message_count: 2, .. }
-        ));
+        assert!(matches!(first, ProviderIoEvent::Request { message_count: 2, .. }));
         let second: ProviderIoEvent = serde_json::from_str(lines[1]).unwrap();
         match second {
             ProviderIoEvent::Error { message, .. } => {

@@ -532,14 +532,16 @@ permissions:
         let cfg = DriftConfig::default();
         assert_eq!(cfg.permission_mode(), PermissionMode::Enforce);
 
-        let cfg: DriftConfig = serde_yaml::from_str("permissions:\n  allow:\n    - \"fs:read:*\"\n").unwrap();
+        let cfg: DriftConfig =
+            serde_yaml::from_str("permissions:\n  allow:\n    - \"fs:read:*\"\n").unwrap();
         assert_eq!(cfg.permission_mode(), PermissionMode::Enforce);
     }
 
     #[test]
     fn test_permission_mode_ask_parses() {
         let cfg: DriftConfig =
-            serde_yaml::from_str("permissions:\n  mode: ask\n  allow:\n    - \"fs:read:/p/*\"\n").unwrap();
+            serde_yaml::from_str("permissions:\n  mode: ask\n  allow:\n    - \"fs:read:/p/*\"\n")
+                .unwrap();
         assert_eq!(cfg.permission_mode(), PermissionMode::Ask);
     }
 
@@ -548,7 +550,8 @@ permissions:
         // ask mode with an empty allow list: every permission must be a gap (Ask),
         // not silently allowed.
         let cfg: DriftConfig =
-            serde_yaml::from_str("permissions:\n  mode: ask\n  deny:\n    - \"fs:read:/etc/*\"\n").unwrap();
+            serde_yaml::from_str("permissions:\n  mode: ask\n  deny:\n    - \"fs:read:/etc/*\"\n")
+                .unwrap();
         let set = cfg.classify_permission_set();
         use drift_core::permissions::Decision;
         use drift_core::permissions::Permission;
