@@ -23,9 +23,7 @@ struct Frontmatter {
 /// `name` is missing/empty, or the body is empty.
 pub fn parse_agent(contents: &str) -> Option<Agent> {
     let trimmed = contents.trim_start();
-    let after_open = trimmed
-        .strip_prefix("---\n")
-        .or_else(|| trimmed.strip_prefix("---\r\n"))?;
+    let after_open = trimmed.strip_prefix("---\n").or_else(|| trimmed.strip_prefix("---\r\n"))?;
     // Closing delimiter begins at a line that is exactly "---".
     let close = after_open.find("\n---")?;
     let yaml = &after_open[..close];
@@ -134,7 +132,9 @@ mod tests {
     fn map_with(names: &[&str]) -> HashMap<String, Agent> {
         names
             .iter()
-            .map(|n| (n.to_string(), Agent { name: n.to_string(), system_prompt: format!("p-{n}") }))
+            .map(|n| {
+                (n.to_string(), Agent { name: n.to_string(), system_prompt: format!("p-{n}") })
+            })
             .collect()
     }
 
@@ -196,7 +196,10 @@ mod tests {
     #[test]
     fn resolve_flag_beats_config_default() {
         let m = map_with(&["coding", "general", "reviewer"]);
-        assert_eq!(resolve_active_agent(&m, Some("reviewer"), Some("general")).unwrap().name, "reviewer");
+        assert_eq!(
+            resolve_active_agent(&m, Some("reviewer"), Some("general")).unwrap().name,
+            "reviewer"
+        );
     }
 
     #[test]
@@ -262,6 +265,9 @@ mod tests {
         }
         let coding = builtins.iter().find(|a| a.name == "coding").unwrap();
         assert!(coding.system_prompt.contains("file_edit"), "coding must reference drift tools");
-        assert!(!coding.system_prompt.contains("TodoWrite"), "coding must not reference Claude Code-only tools");
+        assert!(
+            !coding.system_prompt.contains("TodoWrite"),
+            "coding must not reference Claude Code-only tools"
+        );
     }
 }

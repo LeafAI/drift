@@ -553,10 +553,8 @@ async fn run_loops(args: LoopsArgs) -> Result<(), Box<dyn Error>> {
             cfg.permission_mode(),
             cfg.classify_permission_set(),
         );
-        let discovered = crate::agents::discover_agents(
-            &std::env::current_dir()?,
-            dirs::home_dir().as_deref(),
-        );
+        let discovered =
+            crate::agents::discover_agents(&std::env::current_dir()?, dirs::home_dir().as_deref());
         let active_agent =
             crate::agents::resolve_active_agent(&discovered, None, cfg.default_agent.as_deref())?;
         let server = AcpServer::new(

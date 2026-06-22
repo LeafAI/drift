@@ -26,6 +26,7 @@ use agent_client_protocol::{
 use aisdk::core::language_model::LanguageModelResponseContentType;
 use aisdk::core::messages::Message;
 use aisdk::core::tools::{ToolCallInfo, ToolResultInfo as AisdkToolResultInfo};
+use drift_core::permissions::{Decision, PermissionSet};
 use drift_core::{
     ProviderIoEvent, SessionId as DriftSessionId, SessionManager, StepContext, StoredMessage,
     TrajectoryEvent,
@@ -37,7 +38,6 @@ use drift_provider::{
 };
 use drift_script::{BindingProvider, Environment, Interpreter, ScriptParser};
 use drift_script_ai::{AcpBinding, DriftScriptAi};
-use drift_core::permissions::{Decision, PermissionSet};
 use drift_tools::{
     McpClientManager, McpClientProvider, McpServerConfig, McpServersConfig, McpTransport,
     PromptedCall, ResolvedPermission, ToolRegistry, resolve_permission,
@@ -825,10 +825,7 @@ impl AcpServer {
         // Inject the active agent's system prompt for both branches.
         state
             .session_manager
-            .add_message(
-                &session_id,
-                Message::System(state.system_prompt.as_str().into()),
-            )
+            .add_message(&session_id, Message::System(state.system_prompt.as_str().into()))
             .await
             .ok();
     }
@@ -1012,10 +1009,7 @@ impl AcpServer {
                 // Inject the active agent's system prompt for both branches.
                 state
                     .session_manager
-                    .add_message(
-                        &session_id,
-                        Message::System(state.system_prompt.as_str().into()),
-                    )
+                    .add_message(&session_id, Message::System(state.system_prompt.as_str().into()))
                     .await
                     .ok();
             }
@@ -1030,11 +1024,9 @@ impl AcpServer {
         // Constructed early so the new-task carryover hook below can prompt the
         // user before this turn's message is added. Shares raw_id + connection
         // with the permission prompter built later.
-        let user_prompter: Option<Arc<dyn drift_tools::UserPrompter>> =
-            Some(Arc::new(crate::acp_permission::AcpUserPrompter::new(
-                raw_id.clone(),
-                connection.clone(),
-            )));
+        let user_prompter: Option<Arc<dyn drift_tools::UserPrompter>> = Some(Arc::new(
+            crate::acp_permission::AcpUserPrompter::new(raw_id.clone(), connection.clone()),
+        ));
 
         // New-task hook: if a prior turn left unclosed plan items, ask the user
         // once whether to continue or clear before starting this turn. The
@@ -1050,11 +1042,11 @@ impl AcpServer {
                     .iter()
                     .filter(|i| i.status != drift_core::plan::PlanItemStatus::Closed)
                     .count();
-                let question =
-                    format!("You have {n} open plan items. Continue working on them, or clear the plan?");
-                let answer = p
-                    .ask_question(&question, &["Continue".to_string(), "Clear".to_string()])
-                    .await;
+                let question = format!(
+                    "You have {n} open plan items. Continue working on them, or clear the plan?"
+                );
+                let answer =
+                    p.ask_question(&question, &["Continue".to_string(), "Clear".to_string()]).await;
                 if answer.as_deref() == Some("Clear") {
                     if let Err(e) = state.session_manager.clear_plan(&session_id).await {
                         tracing::warn!("Failed to clear plan for session {}: {}", session_id.0, e);
@@ -1166,7 +1158,8 @@ impl AcpServer {
                         Some(drift_provider::StreamDelta::Text(t)) => {
                             // Answer text is starting: flush pending thinking first
                             // so it renders as a complete block before the answer.
-                            if !thinking.is_empty() && !send_thought(std::mem::take(&mut thinking)) {
+                            if !thinking.is_empty() && !send_thought(std::mem::take(&mut thinking))
+                            {
                                 break;
                             }
                             flush_deadline = None;
@@ -1525,11 +1518,8 @@ impl AcpServer {
                 let mut gap_calls: Vec<ToolCall> = Vec::new();
                 let mut gap_indices: Vec<usize> = Vec::new();
                 for (idx, tc) in normal_calls.iter().enumerate() {
-                    if Self::needs_ask_resolution(
-                        &state.tool_registry,
-                        &state.permissions.base,
-                        tc,
-                    ) {
+                    if Self::needs_ask_resolution(&state.tool_registry, &state.permissions.base, tc)
+                    {
                         gap_indices.push(idx);
                         gap_calls.push(tc.clone());
                     }
@@ -1549,9 +1539,10 @@ impl AcpServer {
                     if by_index.contains_key(&idx) {
                         continue;
                     }
-                    let pre = tc.id.as_ref().and_then(|id| {
-                        normal_pre.iter().find(|r| r.id.as_deref() == Some(id))
-                    });
+                    let pre = tc
+                        .id
+                        .as_ref()
+                        .and_then(|id| normal_pre.iter().find(|r| r.id.as_deref() == Some(id)));
                     match pre {
                         Some(result) => {
                             by_index.insert(idx, result.clone());
@@ -1585,7 +1576,8 @@ impl AcpServer {
             // Execute special calls out-of-band and append results.
             for tc in &special_calls {
                 let result =
-                    Self::execute_special_tool(&state, session_id, &user_prompter, tc).await;
+                    Self::execute_special_tool(&state, session_id, &user_prompter, &usage_sink, tc)
+                        .await;
                 tool_results.push(result);
             }
 
@@ -1690,7 +1682,8 @@ impl AcpServer {
                 Some(other) => Err(format!("invalid status '{other}'")),
             }
         };
-        let id = |args: &serde_json::Value| args.get("id").and_then(|v| v.as_u64()).map(|n| n as u32);
+        let id =
+            |args: &serde_json::Value| args.get("id").and_then(|v| v.as_u64()).map(|n| n as u32);
         let order = args.get("order").and_then(|v| v.as_u64()).map(|n| n as u32);
         let content = args.get("content").and_then(|v| v.as_str()).map(|s| s.to_string());
         match op {
@@ -1718,6 +1711,7 @@ impl AcpServer {
         state: &ServerState,
         session_id: &DriftSessionId,
         user_prompter: &Option<Arc<dyn drift_tools::UserPrompter>>,
+        usage_sink: &Option<tokio::sync::mpsc::UnboundedSender<SessionNotification>>,
         tc: &ToolCall,
     ) -> ToolResult {
         let err_result = |msg: String| ToolResult {
@@ -1727,6 +1721,27 @@ impl AcpServer {
             id: tc.id.clone(),
         };
         match tc.name.as_str() {
+            n if n == drift_tools::COMPACT_TOOL_NAME => {
+                let keep = std::cmp::max(2, state.compaction.keep_recent_messages);
+                match Self::compact_once(state, session_id, keep, usage_sink).await {
+                    Ok(0) => ToolResult {
+                        name: tc.name.clone(),
+                        content: serde_json::json!({
+                            "summarized": 0,
+                            "note": "nothing to compact"
+                        }),
+                        is_error: false,
+                        id: tc.id.clone(),
+                    },
+                    Ok(n) => ToolResult {
+                        name: tc.name.clone(),
+                        content: serde_json::json!({ "summarized": n, "kept_recent": keep }),
+                        is_error: false,
+                        id: tc.id.clone(),
+                    },
+                    Err(e) => err_result(e.to_string()),
+                }
+            }
             n if n == drift_tools::PLAN_TOOL_NAME => {
                 let op = match Self::parse_plan_op(&tc.arguments) {
                     Ok(op) => op,
@@ -1743,12 +1758,8 @@ impl AcpServer {
                 }
             }
             n if n == drift_tools::ASK_USER_TOOL_NAME => {
-                let question = tc
-                    .arguments
-                    .get("question")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
+                let question =
+                    tc.arguments.get("question").and_then(|v| v.as_str()).unwrap_or("").to_string();
                 let options: Vec<String> = tc
                     .arguments
                     .get("options")
@@ -2127,6 +2138,15 @@ impl AcpServer {
             plan_schema,
             |_input| Ok(serde_json::json!({ "note": "intercepted" }).to_string()),
         ));
+        let compact_schema: schemars::Schema =
+            serde_json::from_value(drift_tools::compact_tool_schema())
+                .expect("compact schema is valid");
+        tool_list.add_tool(drift_provider::create_aisdk_tool(
+            drift_tools::COMPACT_TOOL_NAME.to_string(),
+            drift_tools::compact_tool_description().to_string(),
+            compact_schema,
+            |_input| Ok(serde_json::json!({ "note": "intercepted" }).to_string()),
+        ));
         tool_list
     }
 
@@ -2160,29 +2180,12 @@ impl AcpServer {
         while round < state.compaction.max_rounds {
             round += 1;
             let keep = std::cmp::max(2, state.compaction.keep_recent_messages >> (round - 1));
-            let plan = drift_core::compaction::plan_compaction(&messages, keep);
-            if plan.summarize.is_empty() {
-                break; // nothing left to compact
+            match Self::compact_once(state, session_id, keep, usage_sink).await {
+                Ok(0) => break,  // nothing left to compact
+                Ok(_) => {}      // summarized; retry below
+                Err(_) => break, // summarization failed -> surface original error
             }
-
-            let summarized_count = plan.summarize.len();
-            let summary_prompt = Self::build_summary_prompt(&plan.summarize);
-            let summary_text = {
-                let mut provider = state.provider.lock().await;
-                match provider.generate_text(summary_prompt).await {
-                    Ok(resp) => resp.text,
-                    Err(_) => break, // summarization failed -> surface original error
-                }
-            };
-
-            let mut new_messages = plan.head;
-            new_messages.extend(Self::make_summary_messages(&summary_text));
-            new_messages.extend(plan.tail);
-
-            state.session_manager.replace_messages(session_id, new_messages.clone()).await?;
-            let _ = state.session_manager.save_messages(session_id).await;
-            Self::emit_compaction_notice(session_id, summarized_count, usage_sink).await;
-            messages = new_messages;
+            messages = state.session_manager.get_messages(session_id).await?;
 
             match Self::call_provider_logged(
                 state,
@@ -2203,6 +2206,46 @@ impl AcpServer {
         }
 
         Err(last_err.into())
+    }
+
+    /// Summarizes older messages once, keeping the most recent `keep` verbatim.
+    /// Replaces the summarized originals with a single detectable summary,
+    /// persists the new history, and emits the client compaction notice.
+    /// Returns the number of messages summarized (0 when there was nothing to
+    /// compact). Used by both reactive overflow recovery and the LLM-invoked
+    /// `compact` tool. Surfaces an error only when summarization or persistence
+    /// fails.
+    async fn compact_once(
+        state: &ServerState,
+        session_id: &DriftSessionId,
+        keep: usize,
+        usage_sink: &Option<tokio::sync::mpsc::UnboundedSender<SessionNotification>>,
+    ) -> AcpServerResult<usize> {
+        let messages = state.session_manager.get_messages(session_id).await?;
+        let plan = drift_core::compaction::plan_compaction(&messages, keep);
+        if plan.summarize.is_empty() {
+            return Ok(0);
+        }
+
+        let summarized_count = plan.summarize.len();
+        let summary_prompt = Self::build_summary_prompt(&plan.summarize);
+        let summary_text = {
+            let mut provider = state.provider.lock().await;
+            provider
+                .generate_text(summary_prompt)
+                .await
+                .map_err(|e| AcpServerError::InvalidRequest(format!("summarization failed: {e}")))?
+                .text
+        };
+
+        let mut new_messages = plan.head;
+        new_messages.extend(Self::make_summary_messages(&summary_text));
+        new_messages.extend(plan.tail);
+
+        state.session_manager.replace_messages(session_id, new_messages).await?;
+        let _ = state.session_manager.save_messages(session_id).await;
+        Self::emit_compaction_notice(session_id, summarized_count, usage_sink).await;
+        Ok(summarized_count)
     }
 
     /// Wraps [`Self::call_provider`] with per-session I/O logging: records the
@@ -3119,7 +3162,8 @@ mod tests {
             system_prompt: String::new(),
         };
 
-        let out = AcpServer::run_tool_calling_loop(state, &sid, None, None, None, None).await.unwrap();
+        let out =
+            AcpServer::run_tool_calling_loop(state, &sid, None, None, None, None).await.unwrap();
         assert_eq!(out, "final answer");
 
         let after = session_manager.get_messages(&sid).await.unwrap();
@@ -4470,10 +4514,8 @@ steps:
             system_prompt: "AGENT-PROMPT-XYZ".to_string(),
         };
         AcpServer::ensure_session(&state, "sess-inject").await;
-        let msgs = session_manager
-            .get_messages(&DriftSessionId("sess-inject".to_string()))
-            .await
-            .unwrap();
+        let msgs =
+            session_manager.get_messages(&DriftSessionId("sess-inject".to_string())).await.unwrap();
         match &msgs[0] {
             Message::System(s) => assert!(format!("{:?}", s.content).contains("AGENT-PROMPT-XYZ")),
             other => panic!("expected first message to be System, got {:?}", other),
@@ -4935,7 +4977,8 @@ steps:
             timeout_seconds: None,
         };
 
-        let result = AcpServer::execute_agent_turn(&state, &session_id, &step, &globals, None).await;
+        let result =
+            AcpServer::execute_agent_turn(&state, &session_id, &step, &globals, None).await;
         assert!(result.is_ok());
 
         let all_tools = state.tool_registry.list();
@@ -5003,7 +5046,8 @@ steps:
         let globals =
             WorkflowGlobals { tools: None, max_tool_iterations: Some(15), timeout_seconds: None };
 
-        let result = AcpServer::execute_agent_turn(&state, &session_id, &step, &globals, None).await;
+        let result =
+            AcpServer::execute_agent_turn(&state, &session_id, &step, &globals, None).await;
         assert!(result.is_ok());
         let output = result.unwrap();
         assert!(output.success);
@@ -5023,7 +5067,8 @@ steps:
         };
 
         let result2 =
-            AcpServer::execute_agent_turn(&state, &session_id, &step_with_override, &globals, None).await;
+            AcpServer::execute_agent_turn(&state, &session_id, &step_with_override, &globals, None)
+                .await;
         assert!(result2.is_ok());
         let output2 = result2.unwrap();
         assert!(output2.success);
@@ -5079,7 +5124,8 @@ steps:
             timeout_seconds: None,
         };
 
-        let result = AcpServer::execute_step(&state, &session_id, &agent_step, &globals, None).await;
+        let result =
+            AcpServer::execute_step(&state, &session_id, &agent_step, &globals, None).await;
         assert!(result.is_ok());
         let output = result.unwrap();
         assert!(output.success);
@@ -5092,7 +5138,8 @@ steps:
             transitions: vec![],
         };
 
-        let result2 = AcpServer::execute_step(&state, &session_id, &init_step, &globals, None).await;
+        let result2 =
+            AcpServer::execute_step(&state, &session_id, &init_step, &globals, None).await;
         assert!(result2.is_ok());
         let output2 = result2.unwrap();
         assert!(output2.success);
@@ -7051,7 +7098,9 @@ steps:
         state.session_manager.add_message(&session_id, Message::User("hi".into())).await.unwrap();
 
         let out =
-            AcpServer::run_tool_calling_loop(state.clone(), &session_id, None, None, None, None).await.unwrap();
+            AcpServer::run_tool_calling_loop(state.clone(), &session_id, None, None, None, None)
+                .await
+                .unwrap();
         assert_eq!(out, "done");
 
         // Only `first` had usage — `final_resp` had none — so totals come
@@ -7182,9 +7231,16 @@ steps:
             .unwrap();
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<SessionNotification>();
-        let out = AcpServer::run_tool_calling_loop(state.clone(), &session_id, None, Some(tx), None, None)
-            .await
-            .unwrap();
+        let out = AcpServer::run_tool_calling_loop(
+            state.clone(),
+            &session_id,
+            None,
+            Some(tx),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
         assert_eq!(out, "done");
 
         let mut started: Option<AcpToolCall> = None;
@@ -7340,13 +7396,22 @@ steps:
     // Minimal permissioned tool: requires fs:read:<path> from the "path" field.
     struct AskFsReadTool;
     impl drift_tools::Tool for AskFsReadTool {
-        fn name(&self) -> &str { "file_read" }
-        fn description(&self) -> &str { "reads a path" }
-        fn required_permissions(&self, input: &serde_json::Value) -> Vec<drift_core::permissions::Permission> {
+        fn name(&self) -> &str {
+            "file_read"
+        }
+        fn description(&self) -> &str {
+            "reads a path"
+        }
+        fn required_permissions(
+            &self,
+            input: &serde_json::Value,
+        ) -> Vec<drift_core::permissions::Permission> {
             drift_tools::fs_read_perm_for_test(input, "path")
         }
-        fn execute(&self, _input: &serde_json::Value)
-            -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+        fn execute(
+            &self,
+            _input: &serde_json::Value,
+        ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
             Ok(serde_json::json!("file-contents"))
         }
     }
@@ -7372,7 +7437,10 @@ steps:
         let registry = ask_registry();
         let base = drift_core::permissions::PermissionSet::new();
         let asks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let prompter = ScriptedPrompter { decision: drift_tools::PromptDecision::AllowOnce, asks: asks.clone() };
+        let prompter = ScriptedPrompter {
+            decision: drift_tools::PromptDecision::AllowOnce,
+            asks: asks.clone(),
+        };
         let overlay = std::sync::Arc::new(tokio::sync::Mutex::new(
             drift_tools::SessionPermissionOverlay::default(),
         ));
@@ -7393,7 +7461,10 @@ steps:
         let registry = ask_registry();
         let base = drift_core::permissions::PermissionSet::new();
         let asks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let prompter = ScriptedPrompter { decision: drift_tools::PromptDecision::AllowAlways, asks: asks.clone() };
+        let prompter = ScriptedPrompter {
+            decision: drift_tools::PromptDecision::AllowAlways,
+            asks: asks.clone(),
+        };
         let overlay = std::sync::Arc::new(tokio::sync::Mutex::new(
             drift_tools::SessionPermissionOverlay::default(),
         ));
@@ -7402,7 +7473,11 @@ steps:
         let calls = vec![read_call()];
         let _ = AcpServer::execute_tool_calls(&registry, &calls, Some(&ask)).await;
         let _ = AcpServer::execute_tool_calls(&registry, &calls, Some(&ask)).await;
-        assert_eq!(asks.load(std::sync::atomic::Ordering::SeqCst), 1, "same exact perm not re-asked");
+        assert_eq!(
+            asks.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "same exact perm not re-asked"
+        );
 
         // A different path is a different gap -> asks again.
         let other = drift_provider::ToolCall {
@@ -7419,7 +7494,10 @@ steps:
         let registry = ask_registry();
         let base = drift_core::permissions::PermissionSet::new();
         let asks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let prompter = ScriptedPrompter { decision: drift_tools::PromptDecision::RejectOnce(None), asks: asks.clone() };
+        let prompter = ScriptedPrompter {
+            decision: drift_tools::PromptDecision::RejectOnce(None),
+            asks: asks.clone(),
+        };
         let overlay = std::sync::Arc::new(tokio::sync::Mutex::new(
             drift_tools::SessionPermissionOverlay::default(),
         ));
@@ -7490,10 +7568,16 @@ steps:
             .await
             .unwrap();
 
-        let out =
-            AcpServer::run_tool_calling_loop(state.clone(), &session_id, None, None, Some(prompter), None)
-                .await
-                .unwrap();
+        let out = AcpServer::run_tool_calling_loop(
+            state.clone(),
+            &session_id,
+            None,
+            None,
+            Some(prompter),
+            None,
+        )
+        .await
+        .unwrap();
         assert_eq!(out, "done");
         assert_eq!(
             asks.load(std::sync::atomic::Ordering::SeqCst),
@@ -7676,14 +7760,10 @@ steps:
       - condition: on_complete
         next: end
 "#;
-        state
-            .session_manager
-            .create_session_with_id("ask-workflow-test", "t".to_string())
-            .await;
+        state.session_manager.create_session_with_id("ask-workflow-test", "t".to_string()).await;
         let wf: WorkflowDefinition = WorkflowDefinition::from_yaml(yaml).unwrap();
 
-        let result =
-            AcpServer::run_workflow(state, "ask-workflow-test", &wf, Some(prompter)).await;
+        let result = AcpServer::run_workflow(state, "ask-workflow-test", &wf, Some(prompter)).await;
 
         assert!(result.is_ok(), "workflow should complete: {:?}", result.err());
         assert_eq!(
@@ -7712,7 +7792,8 @@ steps:
 
     #[test]
     fn parse_plan_op_add_and_close_and_list() {
-        let add = AcpServer::parse_plan_op(&serde_json::json!({"op": "add", "content": "x"})).unwrap();
+        let add =
+            AcpServer::parse_plan_op(&serde_json::json!({"op": "add", "content": "x"})).unwrap();
         assert!(matches!(add, drift_core::plan::PlanOp::Add { .. }));
         let close = AcpServer::parse_plan_op(&serde_json::json!({"op": "close", "id": 3})).unwrap();
         assert!(matches!(close, drift_core::plan::PlanOp::Close { id: 3 }));
@@ -7789,10 +7870,7 @@ steps:
         let session = session_manager.create_session("t".to_string()).await;
         let sid = session.id;
         session_manager
-            .apply_plan_op(
-                &sid,
-                drift_core::plan::PlanOp::Add { content: "y".into(), order: None },
-            )
+            .apply_plan_op(&sid, drift_core::plan::PlanOp::Add { content: "y".into(), order: None })
             .await
             .unwrap();
 
@@ -7904,19 +7982,97 @@ steps:
             system_prompt: String::new(),
         };
 
-        let out = AcpServer::run_tool_calling_loop(
-            state.clone(),
-            &session_id,
-            None,
-            None,
-            None,
-            None,
-        )
-        .await
-        .unwrap();
+        let out =
+            AcpServer::run_tool_calling_loop(state.clone(), &session_id, None, None, None, None)
+                .await
+                .unwrap();
         assert_eq!(out, "done");
         let plan = state.session_manager.get_plan(&session_id).await.unwrap();
         assert_eq!(plan.len(), 1);
         assert_eq!(plan[0].content, "do X");
+    }
+
+    #[tokio::test]
+    async fn compact_tool_call_is_intercepted_and_summarizes() {
+        use aisdk::core::messages::{AssistantMessage, Message, SystemMessage, UserMessage};
+        use drift_core::compaction::COMPACTION_MARKER;
+        use drift_provider::{GenerateResponse, ToolCall, ToolResult};
+
+        // Queue (popped in order across with_tools + generate_text):
+        //   1. turn returns a `compact` tool call (+ aisdk placeholder result),
+        //   2. summarization call inside compact_once,
+        //   3. final turn returns text "done".
+        let mut q = std::collections::VecDeque::new();
+        q.push_back(Ok(GenerateResponse {
+            text: String::new(),
+            tool_calls: vec![ToolCall {
+                name: drift_tools::COMPACT_TOOL_NAME.into(),
+                arguments: serde_json::json!({}),
+                id: Some("c1".into()),
+            }],
+            tool_results: vec![ToolResult {
+                name: drift_tools::COMPACT_TOOL_NAME.into(),
+                content: serde_json::json!({ "note": "intercepted" }),
+                is_error: false,
+                id: Some("c1".into()),
+            }],
+            is_finished: false,
+            reasoning_content: None,
+            usage: None,
+        }));
+        q.push_back(Ok(ok_text("SUMMARY OF EARLIER MESSAGES")));
+        q.push_back(Ok(ok_text("done")));
+        let provider = QueueProvider { results: std::sync::Mutex::new(q) };
+
+        let session_manager = SessionManager::new();
+        let session = session_manager.create_session("t".to_string()).await;
+        let sid = session.id;
+        for m in [
+            Message::System(SystemMessage::new("sys")),
+            Message::User(UserMessage::new("u1")),
+            Message::Assistant(AssistantMessage::from("a1".to_string())),
+            Message::User(UserMessage::new("u2")),
+            Message::Assistant(AssistantMessage::from("a2".to_string())),
+            Message::User(UserMessage::new("u3")),
+        ] {
+            session_manager.add_message(&sid, m).await.unwrap();
+        }
+
+        let state = ServerState {
+            provider: std::sync::Arc::new(tokio::sync::Mutex::new(provider))
+                as std::sync::Arc<tokio::sync::Mutex<dyn TextGenerator>>,
+            tool_registry: std::sync::Arc::new(ToolRegistry::new()),
+            mcp_client_manager: std::sync::Arc::new(McpClientManager::new()),
+            session_manager: session_manager.clone(),
+            acp_binding: AcpBinding::with_shared(std::sync::Arc::new(session_manager.clone())),
+            workflow_definition: None,
+            preload_session_id: None,
+            stream: false,
+            // Compaction config is irrelevant to the tool's availability, but
+            // `keep_recent_messages` bounds how much the tool keeps verbatim.
+            compaction: CompactionConfig { enabled: false, keep_recent_messages: 2, max_rounds: 2 },
+            context_window: 0,
+            cancellations: Default::default(),
+            permissions: Default::default(),
+            system_prompt: String::new(),
+        };
+
+        let out =
+            AcpServer::run_tool_calling_loop(state, &sid, None, None, None, None).await.unwrap();
+        assert_eq!(out, "done");
+
+        let after = session_manager.get_messages(&sid).await.unwrap();
+        // The LLM-invoked compaction persisted a detectable summary...
+        assert!(
+            after
+                .iter()
+                .any(|m| matches!(m, Message::User(u) if u.content.starts_with(COMPACTION_MARKER))),
+            "a detectable summary message must be present after the compact tool ran"
+        );
+        // ...and dropped the summarized originals.
+        let originals_gone = !after
+            .iter()
+            .any(|m| matches!(m, Message::User(u) if u.content == "u1" || u.content == "u2"));
+        assert!(originals_gone, "summarized originals must be dropped from history");
     }
 }

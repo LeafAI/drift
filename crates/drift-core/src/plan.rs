@@ -134,11 +134,9 @@ mod tests {
     #[test]
     fn update_unknown_id_is_err() {
         let mut items = Vec::new();
-        let err = apply(
-            &mut items,
-            PlanOp::Update { id: 42, content: None, order: None, status: None },
-        )
-        .unwrap_err();
+        let err =
+            apply(&mut items, PlanOp::Update { id: 42, content: None, order: None, status: None })
+                .unwrap_err();
         assert!(err.contains("42"));
     }
 
@@ -181,7 +179,12 @@ mod tests {
         apply(&mut items, PlanOp::Add { content: "a".into(), order: None }).unwrap();
         apply(
             &mut items,
-            PlanOp::Update { id: 1, content: None, order: None, status: Some(PlanItemStatus::InProgress) },
+            PlanOp::Update {
+                id: 1,
+                content: None,
+                order: None,
+                status: Some(PlanItemStatus::InProgress),
+            },
         )
         .unwrap();
         assert!(has_open(&items));

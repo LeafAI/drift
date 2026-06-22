@@ -1216,7 +1216,10 @@ steps:
         let id = mgr.create_session("t".to_string()).await.id;
 
         let plan = mgr
-            .apply_plan_op(&id, crate::plan::PlanOp::Add { content: "step one".into(), order: None })
+            .apply_plan_op(
+                &id,
+                crate::plan::PlanOp::Add { content: "step one".into(), order: None },
+            )
             .await
             .unwrap();
         assert_eq!(plan.len(), 1);
