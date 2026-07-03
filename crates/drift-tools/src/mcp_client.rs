@@ -147,7 +147,7 @@ impl McpClientManager {
                 .ok_or_else(|| McpError::ServerNotFound(name.to_string()))?
         };
 
-        running_service.peer_info().cloned().ok_or_else(|| {
+        running_service.peer_info().map(|i| (*i).clone()).ok_or_else(|| {
             McpError::ClientError(format!("Server info not available for '{}'", name))
         })
     }

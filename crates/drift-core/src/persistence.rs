@@ -97,17 +97,28 @@ pub enum ProviderIoEvent {
     #[serde(rename = "request")]
     Request {
         timestamp: String,
+        /// Total messages in this request: `base_count + messages.len()`.
         message_count: usize,
-        /// Rendered request messages (caller-supplied JSON for readability).
+        /// Number of leading messages identical to the previously-logged
+        /// request. Each turn re-sends the whole growing conversation, so only
+        /// the tail past this point is logged. The full request is
+        /// reconstructed as `previous_request[0..base_count] ++ messages`.
+        /// A compaction that rewrites earlier history lowers `base_count` to
+        /// the surviving common prefix, so the rewritten portion is re-logged.
+        #[serde(default)]
+        base_count: usize,
+        /// The request messages from `base_count` onward (the new/changed tail),
+        /// as a JSON array.
         messages: serde_json::Value,
     },
     #[serde(rename = "response")]
     Response {
         timestamp: String,
-        text: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        reasoning: Option<String>,
-        tool_calls: Vec<String>,
+        /// The provider's full response, serialized verbatim: text, tool calls
+        /// with their arguments and ids, tool results, reasoning, and usage.
+        /// Logged first-hand rather than extracted so `io.jsonl` reproduces
+        /// exactly what the provider returned.
+        response: serde_json::Value,
     },
     #[serde(rename = "error")]
     Error { timestamp: String, message: String },
@@ -1129,12 +1140,27 @@ mod tests {
             .append_io_event(&ProviderIoEvent::Request {
                 timestamp: "2026-06-22T15:20:34Z".to_string(),
                 message_count: 2,
+                base_count: 0,
                 messages: serde_json::json!([{ "role": "user", "content": "hi" }]),
+            })
+            .unwrap();
+        let raw_response = serde_json::json!({
+            "text": "hello",
+            "tool_calls": [{ "name": "file_read", "arguments": { "path": "a.rs" }, "id": "call_1" }],
+            "tool_results": [],
+            "is_finished": false,
+            "reasoning_content": "thinking",
+            "usage": { "input_tokens": 8, "output_tokens": 3, "cache_read_tokens": 0, "cache_creation_tokens": 0 }
+        });
+        store
+            .append_io_event(&ProviderIoEvent::Response {
+                timestamp: "2026-06-22T15:20:35Z".to_string(),
+                response: raw_response.clone(),
             })
             .unwrap();
         store
             .append_io_event(&ProviderIoEvent::Error {
-                timestamp: "2026-06-22T15:20:35Z".to_string(),
+                timestamp: "2026-06-22T15:20:36Z".to_string(),
                 message: "deepseek: empty response".to_string(),
             })
             .unwrap();
@@ -1143,12 +1169,19 @@ mod tests {
         assert!(io_path.is_file());
         let content = fs::read_to_string(&io_path).unwrap();
         let lines: Vec<&str> = content.lines().collect();
-        assert_eq!(lines.len(), 2);
+        assert_eq!(lines.len(), 3);
 
         let first: ProviderIoEvent = serde_json::from_str(lines[0]).unwrap();
         assert!(matches!(first, ProviderIoEvent::Request { message_count: 2, .. }));
         let second: ProviderIoEvent = serde_json::from_str(lines[1]).unwrap();
         match second {
+            ProviderIoEvent::Response { response, .. } => {
+                assert_eq!(response, raw_response);
+            }
+            other => panic!("expected Response io event, got {:?}", other),
+        }
+        let third: ProviderIoEvent = serde_json::from_str(lines[2]).unwrap();
+        match third {
             ProviderIoEvent::Error { message, .. } => {
                 assert_eq!(message, "deepseek: empty response");
             }

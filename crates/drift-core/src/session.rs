@@ -68,6 +68,12 @@ pub struct Session {
     pub plan: Vec<crate::plan::PlanItem>,
     #[serde(skip)]
     pub plan_carryover: bool,
+    /// Per-message fingerprints of the most recent request logged to `io.jsonl`,
+    /// used to log only the tail appended since the previous request. Runtime
+    /// only; a resumed process starts empty and re-logs the first request in
+    /// full.
+    #[serde(skip)]
+    io_logged_fingerprints: Vec<u64>,
 }
 
 impl Session {
@@ -89,6 +95,7 @@ impl Session {
             token_usage: SessionTokenUsage::default(),
             plan: Vec::new(),
             plan_carryover: false,
+            io_logged_fingerprints: Vec::new(),
         }
     }
 
@@ -109,6 +116,7 @@ impl Session {
             token_usage: SessionTokenUsage::default(),
             plan: Vec::new(),
             plan_carryover: false,
+            io_logged_fingerprints: Vec::new(),
         }
     }
 
@@ -123,6 +131,17 @@ impl Session {
 pub struct PersistenceConfig {
     pub base_dir: PathBuf,
     pub project_name: String,
+}
+
+/// Stable fingerprint of one serialized request message, used to find the
+/// common prefix between consecutive requests for incremental `io.jsonl`
+/// logging. Hashes the JSON string form since `serde_json::Value` is not
+/// itself `Hash`.
+fn fingerprint_message(v: &serde_json::Value) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    serde_json::to_string(v).unwrap_or_default().hash(&mut hasher);
+    hasher.finish()
 }
 
 pub struct SessionManager {
@@ -352,6 +371,42 @@ impl SessionManager {
         Ok(())
     }
 
+    /// Records a provider *request* to `io.jsonl`, logging only the messages
+    /// appended since the previous request. `rendered` is the full request as
+    /// serialized JSON messages; the longest leading run identical to the
+    /// previously-logged request is elided and reported as `base_count`, so a
+    /// growing conversation is not re-serialized in full on every turn.
+    pub async fn record_io_request(
+        &self,
+        id: &SessionId,
+        rendered: Vec<serde_json::Value>,
+    ) -> Result<(), CoreError> {
+        let mut sessions = self.sessions.write().await;
+        let session =
+            sessions.get_mut(id).ok_or_else(|| CoreError::SessionNotFound(id.0.clone()))?;
+
+        let fingerprints: Vec<u64> = rendered.iter().map(fingerprint_message).collect();
+        let base_count = session
+            .io_logged_fingerprints
+            .iter()
+            .zip(fingerprints.iter())
+            .take_while(|(a, b)| a == b)
+            .count();
+
+        if let Some(ref store) = session.store {
+            let tail = rendered[base_count..].to_vec();
+            let event = ProviderIoEvent::Request {
+                timestamp: chrono::Utc::now().to_rfc3339(),
+                message_count: rendered.len(),
+                base_count,
+                messages: serde_json::Value::Array(tail),
+            };
+            store.append_io_event(&event)?;
+        }
+        session.io_logged_fingerprints = fingerprints;
+        Ok(())
+    }
+
     /// Returns the path of the session's diagnostic log file (`drift.log` in
     /// the session directory), or `None` if persistence is not configured.
     pub async fn session_log_path(&self, id: &SessionId) -> Option<std::path::PathBuf> {
@@ -455,6 +510,7 @@ impl SessionManager {
             token_usage: SessionTokenUsage::default(),
             plan,
             plan_carryover,
+            io_logged_fingerprints: Vec::new(),
         };
 
         info!("Restored session from disk: {} ({})", session.name, id.0);
@@ -887,6 +943,71 @@ steps:
 
         let contents = std::fs::read_to_string(&trajectory_path).unwrap();
         assert!(contents.contains("Hello, drift!"));
+    }
+
+    #[tokio::test]
+    async fn record_io_request_logs_only_appended_tail() {
+        use crate::persistence::ProviderIoEvent;
+        let dir = tempfile::tempdir().unwrap();
+        let manager =
+            SessionManager::with_persistence(dir.path().to_path_buf(), "test-project".to_string());
+        let session = manager.create_session("Io Incremental".to_string()).await;
+
+        let msg = |c: &str| serde_json::json!({ "role": "user", "content": c });
+
+        // First request: 2 messages, all logged (base_count 0).
+        manager
+            .record_io_request(&session.id, vec![msg("a"), msg("b")])
+            .await
+            .unwrap();
+        // Second request: same prefix + 1 new message; only the tail is logged.
+        manager
+            .record_io_request(&session.id, vec![msg("a"), msg("b"), msg("c")])
+            .await
+            .unwrap();
+        // Third request: compaction rewrote the head — prefix diverges at 0.
+        manager
+            .record_io_request(&session.id, vec![msg("summary"), msg("c")])
+            .await
+            .unwrap();
+
+        let io_path = dir
+            .path()
+            .join("sessions")
+            .join("test-project")
+            .join(&session.id.0)
+            .join("io.jsonl");
+        let content = std::fs::read_to_string(&io_path).unwrap();
+        let events: Vec<ProviderIoEvent> =
+            content.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(events.len(), 3);
+
+        match &events[0] {
+            ProviderIoEvent::Request { message_count, base_count, messages, .. } => {
+                assert_eq!(*message_count, 2);
+                assert_eq!(*base_count, 0);
+                assert_eq!(messages.as_array().unwrap().len(), 2);
+            }
+            other => panic!("expected Request, got {other:?}"),
+        }
+        match &events[1] {
+            ProviderIoEvent::Request { message_count, base_count, messages, .. } => {
+                assert_eq!(*message_count, 3);
+                assert_eq!(*base_count, 2);
+                let tail = messages.as_array().unwrap();
+                assert_eq!(tail.len(), 1);
+                assert_eq!(tail[0], msg("c"));
+            }
+            other => panic!("expected Request, got {other:?}"),
+        }
+        match &events[2] {
+            ProviderIoEvent::Request { message_count, base_count, messages, .. } => {
+                assert_eq!(*message_count, 2);
+                assert_eq!(*base_count, 0);
+                assert_eq!(messages.as_array().unwrap().len(), 2);
+            }
+            other => panic!("expected Request, got {other:?}"),
+        }
     }
 
     #[tokio::test]

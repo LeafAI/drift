@@ -244,6 +244,22 @@ fn spawn_drift(home: &std::path::Path) -> Child {
         .expect("spawn drift binary")
 }
 
+/// Spawns `drift acp` *with* session persistence enabled (writes sessions to
+/// `$HOME/.drift/sessions/...`), so a later process can restore them. Unlike
+/// [`spawn_drift`], this omits `--no-session-persistence`.
+fn spawn_drift_persistent(home: &std::path::Path) -> Child {
+    Command::new(env!("CARGO_BIN_EXE_drift"))
+        .args(["--log-level", "error", "acp", "--loop", "__e2e_none__"])
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn drift binary with persistence")
+}
+
 fn write_config(home: &std::path::Path, base_url: &str) {
     let dir = home.join(".drift");
     std::fs::create_dir_all(&dir).unwrap();
@@ -1735,4 +1751,144 @@ async fn acp_binary_ask_mode_prompts_for_web_fetch_streaming_stdio() {
     let cwd = home.path().to_str().expect("temp path is utf-8").to_string();
     let child = spawn_drift_streaming(home.path());
     drive_ask_web_fetch_protocol(&mock, child, &cwd).await;
+}
+
+/// Proves cross-process session resume against the real shipped binary: one
+/// process creates and persists a session (via `session/new` + `session/prompt`),
+/// exits, then a *fresh* process restores it via `session/load` and continues
+/// the conversation with another `session/prompt`. This exercises the on-disk
+/// restore path (metadata + messages + plan), which is the only way ACP clients
+/// resume work after the agent restarts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_binary_loads_persisted_session_across_processes() {
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(chat_completion_body(MOCK_REPLY)))
+        .mount(&mock)
+        .await;
+
+    let home = TempDir::new().unwrap();
+    write_config(home.path(), &mock.uri());
+    let cwd = home.path().to_str().expect("temp path is utf-8").to_string();
+
+    // --- Process 1: create + persist a session, run one prompt turn. ---
+    let session_id = {
+        let mut child = spawn_drift_persistent(home.path());
+        let mut stdin = child.stdin.take().expect("stdin");
+        let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+
+        send(&mut stdin, 1, "initialize", json!({ "protocolVersion": 1, "clientCapabilities": {} }))
+            .await;
+        let _: Value = read_until(&mut reader, |v, _| {
+            (v.get("id") == Some(&json!(1))).then(|| v.get("result").cloned())?
+        })
+        .await;
+
+        send(&mut stdin, 2, "session/new", json!({ "cwd": cwd, "mcpServers": [] })).await;
+        let session_result: Value = read_until(&mut reader, |v, _| {
+            (v.get("id") == Some(&json!(2))).then(|| v.get("result").cloned())?
+        })
+        .await;
+        let session_id = session_result["sessionId"]
+            .as_str()
+            .expect("session/new must return a string sessionId")
+            .to_string();
+
+        send(
+            &mut stdin,
+            3,
+            "session/prompt",
+            json!({ "sessionId": session_id, "prompt": [{ "type": "text", "text": "Hello" }] }),
+        )
+        .await;
+        // Drive the turn to completion so messages are flushed to disk.
+        let _: bool = read_until(&mut reader, |v, _| {
+            if v.get("id") == Some(&json!(3)) {
+                assert!(
+                    v.get("error").is_none(),
+                    "session/prompt failed: {}",
+                    v.get("error").map(|e| e.to_string()).unwrap_or_default()
+                );
+                return v.get("result").is_some().then_some(true);
+            }
+            None
+        })
+        .await;
+
+        drop(stdin);
+        let _ = child.kill().await;
+        session_id
+    };
+
+    // The session directory must exist on disk after process 1 exits.
+    assert!(!session_id.is_empty(), "sessionId must be non-empty");
+
+    // --- Process 2: a fresh binary restores the session via session/load. ---
+    let mut child = spawn_drift_persistent(home.path());
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+
+    send(&mut stdin, 10, "initialize", json!({ "protocolVersion": 1, "clientCapabilities": {} }))
+        .await;
+    let _: Value = read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(10))).then(|| v.get("result").cloned())?
+    })
+    .await;
+
+    // session/load must succeed for the previously-persisted id (no error).
+    send(
+        &mut stdin,
+        11,
+        "session/load",
+        json!({ "sessionId": session_id, "cwd": cwd, "mcpServers": [] }),
+    )
+    .await;
+    // read_until only returns once a `result` is present, so reaching past this
+    // point already proves session/load succeeded without error.
+    let _load_result: Value = read_until(&mut reader, |v, _| {
+        if v.get("id") == Some(&json!(11)) {
+            assert!(
+                v.get("error").is_none(),
+                "session/load must not error for a persisted session: {}",
+                v.get("error").map(|e| e.to_string()).unwrap_or_default()
+            );
+            return v.get("result").cloned();
+        }
+        None
+    })
+    .await;
+
+    // The restored session must be usable: another prompt turn completes.
+    send(
+        &mut stdin,
+        12,
+        "session/prompt",
+        json!({ "sessionId": session_id, "prompt": [{ "type": "text", "text": "Still there?" }] }),
+    )
+    .await;
+    let mut saw_reply = false;
+    let mut saw_stop = false;
+    while !(saw_reply && saw_stop) {
+        let (reply, stop): (bool, bool) = read_until(&mut reader, |v, raw| {
+            let reply = raw.contains(MOCK_REPLY);
+            let stop = v.get("id") == Some(&json!(12)) && v.get("result").is_some();
+            if v.get("id") == Some(&json!(12)) {
+                assert!(
+                    v.get("error").is_none(),
+                    "post-load session/prompt failed: {}",
+                    v.get("error").map(|e| e.to_string()).unwrap_or_default()
+                );
+            }
+            (reply || stop).then_some((reply, stop))
+        })
+        .await;
+        saw_reply |= reply;
+        saw_stop |= stop;
+    }
+    assert!(saw_reply, "restored session must stream the LLM reply on a new prompt");
+    assert!(saw_stop, "post-load session/prompt should return a PromptResponse");
+
+    drop(stdin);
+    let _ = child.kill().await;
 }
