@@ -1028,11 +1028,12 @@ impl AcpServer {
             crate::acp_permission::AcpUserPrompter::new(raw_id.clone(), connection.clone()),
         ));
 
-        // New-task hook: if a prior turn left unclosed plan items, ask the user
-        // once whether to continue or clear before starting this turn. The
-        // carryover flag is derived on restore and set at turn-end; taking it
-        // resets it so this fires only on the first fresh prompt after items
-        // were left dangling, not on every follow-up within an active task.
+        // New-task hook: if a restored session carries unclosed plan items, ask
+        // the user once whether to continue or clear before starting this turn.
+        // The carryover flag is derived on restore (a live turn never ends with
+        // open items — it nudges until the plan is closed); taking it resets it
+        // so this fires only on the first fresh prompt after resuming a session
+        // that was left with dangling items, not on every follow-up.
         if state.session_manager.take_plan_carryover(&session_id).await
             && state.session_manager.has_open_plan_items(&session_id).await
         {
@@ -1334,11 +1335,11 @@ impl AcpServer {
         user_prompter: Option<Arc<dyn drift_tools::UserPrompter>>,
     ) -> AcpServerResult<String> {
         // No iteration cap: as an ACP server, drift drives the tool loop until
-        // the model stops requesting work. `nudged_for_open_plan` bounds the
-        // no-progress nudge to one per stall so a stuck model can't spin the
-        // loop forever.
-        let mut nudged_for_open_plan = false;
-
+        // the model stops requesting work. When a turn makes no tool calls but
+        // the plan still has open items, drift nudges the model and re-queries,
+        // repeating until the plan is emptied of open items — the only way to
+        // end a turn with an unfinished plan is to close the items (including
+        // any the model decides not to do).
         loop {
             let response =
                 Self::generate_with_compaction(&state, session_id, &stream_sink, &usage_sink)
@@ -1387,13 +1388,11 @@ impl AcpServer {
 
             if special_calls.is_empty() && normal_calls.is_empty() {
                 // No-progress nudge: the LLM ended a turn without tool calls but
-                // the plan still has open items. Re-query it once to close/update
-                // them or keep working. Bounded to a single nudge per stall so a
-                // stuck model ends the turn gracefully instead of looping forever.
-                if state.session_manager.has_open_plan_items(session_id).await
-                    && !nudged_for_open_plan
-                {
-                    nudged_for_open_plan = true;
+                // the plan still has open items. Re-query it to keep working,
+                // repeating on every consecutive stall. The turn only ends once
+                // no open items remain, so the model must close each item it
+                // finishes (or decides not to do) with the `plan` tool.
+                if state.session_manager.has_open_plan_items(session_id).await {
                     let open = state.session_manager.get_plan(session_id).await.unwrap_or_default();
                     let lines: Vec<String> = open
                         .iter()
@@ -1401,9 +1400,10 @@ impl AcpServer {
                         .map(|i| format!("{}) {}", i.id, i.content))
                         .collect();
                     let nudge = format!(
-                        "[plan-check] Your plan still has open items: {}. Close or update each \
-                         finished item with the `plan` tool, or continue working. If they are \
-                         intentionally incomplete, say so.",
+                        "[plan-check] Your plan still has open items: {}. Keep working to \
+                         complete them. Close each finished item with the `plan` tool. If an \
+                         item cannot or should not be completed, close it with the `plan` tool \
+                         and note why in its content. Do not stop while items remain open.",
                         lines.join("; ")
                     );
                     state
@@ -1411,13 +1411,6 @@ impl AcpServer {
                         .add_message(session_id, Message::User(nudge.into()))
                         .await?;
                     continue; // re-query the LLM
-                }
-
-                // No open items, or the iteration cap is reached: end the turn.
-                // If open items remain, set carryover so the next fresh prompt
-                // asks to continue/clear (Feature 3).
-                if state.session_manager.has_open_plan_items(session_id).await {
-                    state.session_manager.set_plan_carryover(session_id, true).await;
                 }
 
                 state
@@ -1446,10 +1439,6 @@ impl AcpServer {
 
                 return Ok(response.text);
             }
-
-            // Productive iteration: clear the stall guard so a later genuine
-            // stall can be nudged again.
-            nudged_for_open_plan = false;
 
             // Record tool use events before execution (all calls, including special)
             for tc in &response.tool_calls {
@@ -2258,13 +2247,13 @@ impl AcpServer {
         tool_list: aisdk::core::tools::ToolList,
         stream_sink: &Option<tokio::sync::mpsc::UnboundedSender<drift_provider::StreamDelta>>,
     ) -> drift_provider::DriftProviderResult<drift_provider::GenerateResponse> {
-        let rendered: Vec<StoredMessage> = messages.iter().map(StoredMessage::from).collect();
-        let request = ProviderIoEvent::Request {
-            timestamp: chrono::Utc::now().to_rfc3339(),
-            message_count: messages.len(),
-            messages: serde_json::to_value(&rendered).unwrap_or(serde_json::Value::Null),
-        };
-        if let Err(e) = state.session_manager.record_io_event(session_id, request).await {
+        let rendered: Vec<serde_json::Value> = messages
+            .iter()
+            .map(|m| {
+                serde_json::to_value(StoredMessage::from(m)).unwrap_or(serde_json::Value::Null)
+            })
+            .collect();
+        if let Err(e) = state.session_manager.record_io_request(session_id, rendered).await {
             tracing::warn!("Failed to record io request for session {}: {}", session_id.0, e);
         }
 
@@ -2273,9 +2262,7 @@ impl AcpServer {
         let event = match &result {
             Ok(resp) => ProviderIoEvent::Response {
                 timestamp: chrono::Utc::now().to_rfc3339(),
-                text: resp.text.clone(),
-                reasoning: resp.reasoning_content.clone(),
-                tool_calls: resp.tool_calls.iter().map(|tc| tc.name.clone()).collect(),
+                response: serde_json::to_value(resp).unwrap_or(serde_json::Value::Null),
             },
             Err(e) => ProviderIoEvent::Error {
                 timestamp: chrono::Utc::now().to_rfc3339(),
@@ -7851,19 +7838,38 @@ steps:
     }
 
     #[tokio::test]
-    async fn no_progress_nudges_once_then_sets_carryover() {
+    async fn no_progress_nudges_until_plan_closed() {
         use aisdk::core::messages::Message;
-        // Provider returns a no-tool-call response on every turn. With an open
-        // plan item the loop nudges exactly once: the first no-progress turn
-        // injects a [plan-check], and if the next turn still makes no progress
-        // the loop ends the turn gracefully (with carryover) instead of nudging
-        // forever. The tool loop itself is uncapped, so the one-nudge guard is
-        // what stops a stuck model from spinning. Three queued responses prove
-        // the loop terminates on the guard, not on a drained provider.
+        use drift_provider::{GenerateResponse, ToolCall, ToolResult};
+        // With an open plan item, every no-tool-call turn is nudged — the loop
+        // keeps re-querying and never ends the turn while items remain open.
+        // Here three consecutive no-progress turns each get a [plan-check], the
+        // fourth turn closes the item (progress), and the fifth turn ends the
+        // turn because no open items remain. This proves nudging repeats (not
+        // once) and stops only once the plan is emptied.
+        let close = GenerateResponse {
+            text: String::new(),
+            tool_calls: vec![ToolCall {
+                name: drift_tools::PLAN_TOOL_NAME.into(),
+                arguments: serde_json::json!({"op": "close", "id": 1}),
+                id: Some("p1".into()),
+            }],
+            tool_results: vec![ToolResult {
+                name: drift_tools::PLAN_TOOL_NAME.into(),
+                content: serde_json::json!({ "note": "intercepted" }),
+                is_error: false,
+                id: Some("p1".into()),
+            }],
+            is_finished: false,
+            reasoning_content: None,
+            usage: None,
+        };
         let mut q = std::collections::VecDeque::new();
-        for _ in 0..3 {
-            q.push_back(Ok(ok_text("stop")));
-        }
+        q.push_back(Ok(ok_text("keep")));
+        q.push_back(Ok(ok_text("keep")));
+        q.push_back(Ok(ok_text("keep")));
+        q.push_back(Ok(close));
+        q.push_back(Ok(ok_text("done")));
         let provider = QueueProvider { results: std::sync::Mutex::new(q) };
 
         let session_manager = SessionManager::new();
@@ -7893,19 +7899,19 @@ steps:
 
         let out =
             AcpServer::run_tool_calling_loop(state, &sid, None, None, None, None).await.unwrap();
-        assert_eq!(out, "stop");
+        // The turn ended only after the item was closed — on the "done" turn.
+        assert_eq!(out, "done");
 
-        // The model was nudged exactly once: the first stall injects a
-        // [plan-check]; the next stall ends the turn instead of nudging again.
+        // Three consecutive no-progress turns were each nudged.
         let msgs = session_manager.get_messages(&sid).await.unwrap();
         let nudges = msgs
             .iter()
             .filter(|m| matches!(m, Message::User(u) if u.content.contains("[plan-check]")))
             .count();
-        assert_eq!(nudges, 1, "expected exactly one nudge, got {nudges}");
+        assert_eq!(nudges, 3, "expected a nudge on every stall, got {nudges}");
 
-        // Carryover set because an open item remained at turn end.
-        assert!(session_manager.take_plan_carryover(&sid).await);
+        // No open items remain — closing the item is what let the turn end.
+        assert!(!session_manager.has_open_plan_items(&sid).await);
     }
 
     #[tokio::test]
