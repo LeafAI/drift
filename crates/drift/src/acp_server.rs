@@ -6,9 +6,10 @@
 use crate::acp_permission::PermissionRuntime;
 use crate::config::CompactionConfig;
 use agent_client_protocol::schema::{
-    AgentCapabilities, AuthenticateRequest, AuthenticateResponse, CloseSessionRequest,
-    CloseSessionResponse, ContentBlock, ContentChunk, InitializeRequest, InitializeResponse,
-    ListSessionsRequest, ListSessionsResponse, LoadSessionRequest, LoadSessionResponse, McpServer,
+    AgentCapabilities, AuthenticateRequest, AuthenticateResponse, AvailableCommandsUpdate,
+    CloseSessionRequest, CloseSessionResponse, ContentBlock, ContentChunk, InitializeRequest,
+    InitializeResponse, ListSessionsRequest, ListSessionsResponse, LoadSessionRequest,
+    LoadSessionResponse, McpServer,
     NewSessionRequest, NewSessionResponse, PromptRequest, PromptResponse, ResumeSessionRequest,
     ResumeSessionResponse, SessionCapabilities, SessionCloseCapabilities, SessionId, SessionInfo,
     SessionListCapabilities, SessionNotification, SessionResumeCapabilities, SessionUpdate,
@@ -547,30 +548,35 @@ impl AcpServer {
                 on_receive_request!(),
             )
             .on_receive_request(
-                move |new_session: NewSessionRequest, responder, _connection| {
+                move |new_session: NewSessionRequest, responder, connection: ConnectionTo<Client>| {
                     let state = state_session.clone();
                     async move {
-                        Self::handle_new_session(state, new_session, responder).await;
+                        Self::handle_new_session(state, new_session, responder, connection).await;
                         Ok(())
                     }
                 },
                 on_receive_request!(),
             )
             .on_receive_request(
-                move |load_session: LoadSessionRequest, responder, _connection| {
+                move |load_session: LoadSessionRequest,
+                      responder,
+                      connection: ConnectionTo<Client>| {
                     let state = state_load.clone();
                     async move {
-                        Self::handle_load_session(state, load_session, responder).await;
+                        Self::handle_load_session(state, load_session, responder, connection).await;
                         Ok(())
                     }
                 },
                 on_receive_request!(),
             )
             .on_receive_request(
-                move |resume_session: ResumeSessionRequest, responder, _connection| {
+                move |resume_session: ResumeSessionRequest,
+                      responder,
+                      connection: ConnectionTo<Client>| {
                     let state = state_resume.clone();
                     async move {
-                        Self::handle_resume_session(state, resume_session, responder).await;
+                        Self::handle_resume_session(state, resume_session, responder, connection)
+                            .await;
                         Ok(())
                     }
                 },
@@ -769,11 +775,26 @@ impl AcpServer {
         });
     }
 
+    /// Sends the advertised slash-command list to the client for `session_id`.
+    /// Best-effort: a send failure is logged, never fatal.
+    fn advertise_commands(connection: &ConnectionTo<Client>, session_id: SessionId) {
+        let notification = SessionNotification::new(
+            session_id,
+            SessionUpdate::AvailableCommandsUpdate(AvailableCommandsUpdate::new(
+                crate::slash::command_specs(),
+            )),
+        );
+        if let Err(e) = connection.send_notification(notification) {
+            warn!("Failed to advertise slash commands: {}", e);
+        }
+    }
+
     /// Handles new session request.
     async fn handle_new_session(
         state: ServerState,
         req: NewSessionRequest,
         responder: agent_client_protocol::Responder<NewSessionResponse>,
+        connection: ConnectionTo<Client>,
     ) {
         Self::connect_acp_mcp_servers(&state, &req.mcp_servers).await;
 
@@ -797,7 +818,8 @@ impl AcpServer {
         info!("Creating new session: {}", session.id.0);
 
         let acp_session_id: SessionId = session.id.0.clone().into();
-        let _ = responder.respond(NewSessionResponse::new(acp_session_id));
+        let _ = responder.respond(NewSessionResponse::new(acp_session_id.clone()));
+        Self::advertise_commands(&connection, acp_session_id);
     }
 
     /// Ensures a session exists in memory: restores it from disk if persisted,
@@ -840,6 +862,7 @@ impl AcpServer {
         state: ServerState,
         req: LoadSessionRequest,
         responder: agent_client_protocol::Responder<LoadSessionResponse>,
+        connection: ConnectionTo<Client>,
     ) {
         let raw_id: String = req.session_id.0.to_string();
 
@@ -852,6 +875,7 @@ impl AcpServer {
         }
 
         let _ = responder.respond(LoadSessionResponse::new());
+        Self::advertise_commands(&connection, req.session_id.clone());
     }
 
     /// Returns whether a session with `raw_id` can be loaded: it is already in
@@ -869,11 +893,13 @@ impl AcpServer {
         state: ServerState,
         req: ResumeSessionRequest,
         responder: agent_client_protocol::Responder<ResumeSessionResponse>,
+        connection: ConnectionTo<Client>,
     ) {
         let raw_id: String = req.session_id.0.to_string();
         info!("Resuming session: {}", raw_id);
         Self::ensure_session(&state, &raw_id).await;
         let _ = responder.respond(ResumeSessionResponse::new());
+        Self::advertise_commands(&connection, req.session_id.clone());
     }
 
     /// Handles session close request — persists final state and removes from memory.
@@ -1020,6 +1046,27 @@ impl AcpServer {
         crate::log_writer::set_session_log(
             state.session_manager.session_log_path(&session_id).await,
         );
+
+        // Intercept slash commands before this counts as a real turn: no user
+        // message is added and the LLM loop is skipped. The session already
+        // exists (restore/create above) so /recent works on a resumed session.
+        if let Some(parsed) = crate::slash::parse_slash(&extract_text_from_prompt(&req.prompt)) {
+            let reply = match parsed {
+                Ok(cmd) => crate::slash::dispatch(&state, &session_id, cmd, &None).await,
+                Err(usage) => usage,
+            };
+            let notification = SessionNotification::new(
+                req.session_id.clone(),
+                SessionUpdate::AgentMessageChunk(ContentChunk::new(create_text_content_block(
+                    reply,
+                ))),
+            );
+            if let Err(e) = connection.send_notification(notification) {
+                error!("Failed to send slash command reply: {}", e);
+            }
+            let _ = responder.respond(PromptResponse::new(StopReason::EndTurn));
+            return;
+        }
 
         // Constructed early so the new-task carryover hook below can prompt the
         // user before this turn's message is added. Shares raw_id + connection
@@ -2204,14 +2251,18 @@ impl AcpServer {
     /// compact). Used by both reactive overflow recovery and the LLM-invoked
     /// `compact` tool. Surfaces an error only when summarization or persistence
     /// fails.
-    async fn compact_once(
+    pub(crate) async fn compact_once(
         state: &ServerState,
         session_id: &DriftSessionId,
         keep: usize,
         usage_sink: &Option<tokio::sync::mpsc::UnboundedSender<SessionNotification>>,
     ) -> AcpServerResult<usize> {
         let messages = state.session_manager.get_messages(session_id).await?;
-        let plan = drift_core::compaction::plan_compaction(&messages, keep);
+        let raw_flags = state.session_manager.get_compactable_flags(session_id).await?;
+        // Normalize flags to lockstep length (legacy sessions may lack them).
+        let flags: Vec<bool> =
+            (0..messages.len()).map(|i| raw_flags.get(i).copied().unwrap_or(true)).collect();
+        let plan = drift_core::compaction::plan_compaction(&messages, keep, &flags);
         if plan.summarize.is_empty() {
             return Ok(0);
         }
@@ -2227,12 +2278,48 @@ impl AcpServer {
                 .text
         };
 
+        // Reconstruct history = head ++ [summary] ++ keep_from_middle ++ tail,
+        // computing matching compactable flags: head/tail keep their original
+        // flags, the summary is compactable, and the protected middle messages
+        // stay uncompactable.
+        let head_len = plan.head.len();
+        let tail_len = plan.tail.len();
+        let keep_mid_len = plan.keep_from_middle.len();
+        let summary_msgs = Self::make_summary_messages(&summary_text);
+        let summary_len = summary_msgs.len();
+
         let mut new_messages = plan.head;
-        new_messages.extend(Self::make_summary_messages(&summary_text));
+        new_messages.extend(summary_msgs);
+        new_messages.extend(plan.keep_from_middle);
         new_messages.extend(plan.tail);
 
-        state.session_manager.replace_messages(session_id, new_messages).await?;
+        let mut new_flags = Vec::with_capacity(new_messages.len());
+        new_flags.extend_from_slice(&flags[..head_len]);
+        new_flags.extend(std::iter::repeat(true).take(summary_len));
+        new_flags.extend(std::iter::repeat(false).take(keep_mid_len));
+        new_flags.extend_from_slice(&flags[flags.len() - tail_len..]);
+
+        let now = chrono::Utc::now();
+        let new_times = vec![now; new_messages.len()];
+
+        state
+            .session_manager
+            .replace_messages_with_meta(session_id, new_messages, new_flags, new_times)
+            .await?;
         let _ = state.session_manager.save_messages(session_id).await;
+        if let Err(e) = state
+            .session_manager
+            .record_event(
+                session_id,
+                TrajectoryEvent::Compaction {
+                    timestamp: chrono::Utc::now().to_rfc3339(),
+                    summarized_count,
+                },
+            )
+            .await
+        {
+            tracing::warn!("Failed to record compaction event for session {}: {}", session_id.0, e);
+        }
         Self::emit_compaction_notice(session_id, summarized_count, usage_sink).await;
         Ok(summarized_count)
     }
@@ -3169,6 +3256,73 @@ mod tests {
             )
         });
         assert!(originals_gone, "summarized originals must be dropped from history");
+    }
+
+    #[tokio::test]
+    async fn compact_once_preserves_uncompactable_message() {
+        use aisdk::core::messages::{AssistantMessage, Message, SystemMessage, UserMessage};
+        use drift_core::compaction::COMPACTION_MARKER;
+
+        let mut q = std::collections::VecDeque::new();
+        q.push_back(Ok(ok_text("SUMMARY OF EARLIER MESSAGES")));
+        let provider = QueueProvider { results: std::sync::Mutex::new(q) };
+
+        let session_manager = SessionManager::new();
+        let session = session_manager.create_session("t".to_string()).await;
+        let sid = session.id;
+        for m in [
+            Message::System(SystemMessage::new("sys")),
+            Message::User(UserMessage::new("u1")),
+            Message::Assistant(AssistantMessage::from("a1".to_string())),
+            Message::User(UserMessage::new("u2")),
+            Message::Assistant(AssistantMessage::from("a2".to_string())),
+            Message::User(UserMessage::new("u3")),
+            Message::Assistant(AssistantMessage::from("a3".to_string())),
+        ] {
+            session_manager.add_message(&sid, m).await.unwrap();
+        }
+        // Protect the "a1" assistant message at absolute index 2.
+        session_manager.set_message_compactable(&sid, 2, false).await.unwrap();
+
+        let state = ServerState {
+            provider: std::sync::Arc::new(tokio::sync::Mutex::new(provider))
+                as std::sync::Arc<tokio::sync::Mutex<dyn TextGenerator>>,
+            tool_registry: std::sync::Arc::new(ToolRegistry::new()),
+            mcp_client_manager: std::sync::Arc::new(McpClientManager::new()),
+            session_manager: session_manager.clone(),
+            acp_binding: AcpBinding::with_shared(std::sync::Arc::new(session_manager.clone())),
+            workflow_definition: None,
+            preload_session_id: None,
+            stream: false,
+            compaction: CompactionConfig { enabled: true, keep_recent_messages: 2, max_rounds: 2 },
+            context_window: 0,
+            cancellations: Default::default(),
+            permissions: Default::default(),
+            system_prompt: String::new(),
+        };
+
+        let n = AcpServer::compact_once(&state, &sid, 2, &None).await.unwrap();
+        assert!(n > 0, "expected some messages to be summarized");
+
+        let after = session_manager.get_messages(&sid).await.unwrap();
+        // The protected middle message survives verbatim.
+        assert!(
+            after.iter().any(|m| matches!(m, Message::Assistant(a)
+                if matches!(&a.content, LanguageModelResponseContentType::Text(t) if t == "a1"))),
+            "protected message must survive compaction"
+        );
+        // A detectable summary marker replaces the summarized originals.
+        assert!(
+            after
+                .iter()
+                .any(|m| matches!(m, Message::User(u) if u.content.starts_with(COMPACTION_MARKER))),
+            "a detectable summary message must be present"
+        );
+        // Other summarized middle originals are gone.
+        assert!(
+            !after.iter().any(|m| matches!(m, Message::User(u) if u.content == "u1" || u.content == "u2")),
+            "summarized originals must be dropped"
+        );
     }
 
     #[tokio::test]

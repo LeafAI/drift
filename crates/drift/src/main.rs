@@ -10,6 +10,7 @@ pub mod config;
 pub mod debug_proxy;
 pub mod log_writer;
 pub mod run;
+pub mod slash;
 
 use acp_server::AcpServer;
 use clap::{Parser, Subcommand};

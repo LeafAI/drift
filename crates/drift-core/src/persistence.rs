@@ -86,6 +86,11 @@ pub enum TrajectoryEvent {
     },
     #[serde(rename = "error")]
     Error { timestamp: String, message: String },
+    /// Emitted when reactive context compaction folds older messages into a
+    /// single summary. Lets tooling detect that history was rewritten and how
+    /// many messages were summarized away.
+    #[serde(rename = "compaction")]
+    Compaction { timestamp: String, summarized_count: usize },
 }
 
 /// A single provider I/O event, written as one JSON line in `io.jsonl`. Captures
@@ -175,6 +180,28 @@ pub enum StoredMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
     },
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_now() -> chrono::DateTime<chrono::Utc> {
+    chrono::Utc::now()
+}
+
+/// On-disk wrapper adding per-message metadata (`compactable`, `ts`) alongside
+/// the flattened `StoredMessage` fields. `#[serde(flatten)]` keeps the JSON
+/// shape backward-compatible: a legacy entry (`{"role":..,"content":..}`) still
+/// deserializes, with `compactable` defaulting to `true` and `ts` to load time.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredMessageEnvelope {
+    #[serde(flatten)]
+    message: StoredMessage,
+    #[serde(default = "default_true")]
+    compactable: bool,
+    #[serde(default = "default_now")]
+    ts: chrono::DateTime<chrono::Utc>,
 }
 
 impl From<&Message> for StoredMessage {
@@ -433,8 +460,24 @@ impl SessionStore {
     ///
     /// This file is used for session resume — on reconnect, the
     /// conversation history is restored so the agent can continue.
-    pub fn save_messages(&self, messages: &[Message]) -> Result<(), CoreError> {
-        let stored: Vec<StoredMessage> = messages.iter().map(StoredMessage::from).collect();
+    /// Saves the message history plus per-message `compactable` flags and
+    /// timestamps. The three slices must be the same length (built lockstep on
+    /// `Session`).
+    pub fn save_messages(
+        &self,
+        messages: &[Message],
+        compactable: &[bool],
+        times: &[chrono::DateTime<chrono::Utc>],
+    ) -> Result<(), CoreError> {
+        let stored: Vec<StoredMessageEnvelope> = messages
+            .iter()
+            .enumerate()
+            .map(|(i, m)| StoredMessageEnvelope {
+                message: StoredMessage::from(m),
+                compactable: compactable.get(i).copied().unwrap_or(true),
+                ts: times.get(i).copied().unwrap_or_else(chrono::Utc::now),
+            })
+            .collect();
         let json = serde_json::to_string_pretty(&stored)
             .map_err(|e| CoreError::MemoryError(format!("Failed to serialize messages: {}", e)))?;
         atomic_write(&self.messages_path, json.as_bytes())
@@ -442,19 +485,31 @@ impl SessionStore {
         Ok(())
     }
 
-    /// Loads the full message history from `messages.json`.
+    /// Loads the message history from `messages.json` along with per-message
+    /// `compactable` flags and timestamps (defaulted for legacy files).
     ///
-    /// Returns an empty Vec if the file does not exist.
-    pub fn load_messages(&self) -> Result<Vec<Message>, CoreError> {
+    /// Returns empty vectors if the file does not exist.
+    #[allow(clippy::type_complexity)]
+    pub fn load_messages(
+        &self,
+    ) -> Result<(Vec<Message>, Vec<bool>, Vec<chrono::DateTime<chrono::Utc>>), CoreError> {
         if !self.messages_path.exists() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Vec::new(), Vec::new()));
         }
         let json = fs::read_to_string(&self.messages_path)
             .map_err(|e| CoreError::MemoryError(format!("Failed to read messages: {}", e)))?;
-        let stored: Vec<StoredMessage> = serde_json::from_str(&json).map_err(|e| {
+        let stored: Vec<StoredMessageEnvelope> = serde_json::from_str(&json).map_err(|e| {
             CoreError::MemoryError(format!("Failed to deserialize messages: {}", e))
         })?;
-        Ok(stored.iter().map(|s| s.to_aisdk_message()).collect())
+        let mut messages = Vec::with_capacity(stored.len());
+        let mut compactable = Vec::with_capacity(stored.len());
+        let mut times = Vec::with_capacity(stored.len());
+        for env in &stored {
+            messages.push(env.message.to_aisdk_message());
+            compactable.push(env.compactable);
+            times.push(env.ts);
+        }
+        Ok((messages, compactable, times))
     }
 
     /// Writes the plan as JSON Lines (one `PlanItem` per line) to `plan.jsonl`.
@@ -617,6 +672,13 @@ impl SessionStore {
                     output.push_str("```\n");
                     output.push_str(message);
                     output.push_str("\n```\n\n");
+                }
+                TrajectoryEvent::Compaction { timestamp, summarized_count } => {
+                    output.push_str(&format!("### Compaction ({})\n\n", timestamp));
+                    output.push_str(&format!(
+                        "Summarized {} earlier message(s) into a single summary.\n\n",
+                        summarized_count
+                    ));
                 }
             }
         }
@@ -1258,6 +1320,27 @@ mod tests {
     // ========================================================================
 
     #[test]
+    fn compactable_and_ts_round_trip_and_default_when_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path(), "p", "id").unwrap();
+        let msgs = vec![Message::User(UserMessage::new("a")), Message::User(UserMessage::new("b"))];
+        let t0 = chrono::Utc::now();
+        store.save_messages(&msgs, &[true, false], &[t0, t0]).unwrap();
+        let (restored, flags, times) = store.load_messages().unwrap();
+        assert_eq!(restored.len(), 2);
+        assert_eq!(flags, vec![true, false]);
+        assert_eq!(times.len(), 2);
+
+        // A legacy file without the new fields defaults compactable=true and ts=now.
+        let legacy = r#"[{"role":"user","content":"x"}]"#;
+        std::fs::write(store.session_dir().join("messages.json"), legacy).unwrap();
+        let (restored, flags, times) = store.load_messages().unwrap();
+        assert_eq!(restored.len(), 1);
+        assert_eq!(flags, vec![true]);
+        assert_eq!(times.len(), 1);
+    }
+
+    #[test]
     fn test_stored_message_system_roundtrip() {
         let msg = Message::System(SystemMessage::new("test content"));
         let stored = StoredMessage::from(&msg);
@@ -1419,8 +1502,8 @@ mod tests {
             }),
         ];
 
-        store.save_messages(&messages).unwrap();
-        let loaded = store.load_messages().unwrap();
+        store.save_messages(&messages, &[], &[]).unwrap();
+        let (loaded, _, _) = store.load_messages().unwrap();
         assert_eq!(loaded.len(), 3);
 
         // The reloaded tool result must have a preceding assistant tool_use with
@@ -1510,8 +1593,8 @@ mod tests {
             )),
         ];
 
-        store.save_messages(&messages).unwrap();
-        let loaded = store.load_messages().unwrap();
+        store.save_messages(&messages, &[], &[]).unwrap();
+        let (loaded, _, _) = store.load_messages().unwrap();
         assert_eq!(loaded.len(), 3);
 
         match &loaded[0] {
@@ -1561,7 +1644,7 @@ mod tests {
     fn test_load_messages_empty_when_no_file() {
         let dir = tempdir().unwrap();
         let store = make_store(dir.path());
-        let messages = store.load_messages().unwrap();
+        let (messages, _, _) = store.load_messages().unwrap();
         assert!(messages.is_empty());
     }
 
