@@ -30,6 +30,50 @@ pub struct SessionTokenUsage {
     pub total_tokens: u64,
 }
 
+/// A one-line preview of a single message, returned by
+/// [`SessionManager::recent_previews`]. `index` is the absolute 0-based
+/// position in the session's message vector (the address `/mark`/`/unmark`
+/// consume); `preview` is truncated to 64 characters.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MessagePreview {
+    pub index: usize,
+    pub role: String,
+    pub preview: String,
+    pub compactable: bool,
+    pub timestamp: chrono::DateTime<chrono::Utc>,
+}
+
+/// Returns `(role_label, text)` for a message, used to build previews. Tool
+/// calls and tool results render as short bracketed descriptors since they
+/// carry no user-facing prose.
+pub fn preview_of(msg: &Message) -> (String, String) {
+    use aisdk::core::language_model::LanguageModelResponseContentType as C;
+    match msg {
+        Message::System(s) => ("system".to_string(), s.content.clone()),
+        Message::User(u) => ("user".to_string(), u.content.clone()),
+        Message::Developer(d) => ("developer".to_string(), d.clone()),
+        Message::Tool(t) => ("tool".to_string(), format!("[tool result: {}]", t.tool.name)),
+        Message::Assistant(a) => {
+            let text = match &a.content {
+                C::Text(t) => t.clone(),
+                C::Reasoning { content, .. } => content.clone(),
+                C::ToolCall(tc) => format!("[tool call: {}]", tc.tool.name),
+                C::ReasonedResponse { text, tool_calls, .. } => {
+                    if !text.is_empty() {
+                        text.clone()
+                    } else if let Some(tc) = tool_calls.first() {
+                        format!("[tool call: {}]", tc.tool.name)
+                    } else {
+                        String::new()
+                    }
+                }
+                C::NotSupported(s) => s.clone(),
+            };
+            ("assistant".to_string(), text)
+        }
+    }
+}
+
 /// Generates a readable `%Y%m%d%H%M%S` session ID, appending `-N` when more
 /// than one session is created within the same second so IDs stay unique
 /// within the process (collisions would otherwise clobber the session map and
@@ -59,6 +103,14 @@ pub struct Session {
     pub memory: MemoryManager,
     #[serde(skip)]
     pub messages: Vec<Message>,
+    /// Per-message "may be summarized by `/compact`" flag, lockstep with
+    /// `messages`. `true` by default; `/mark` sets it to `false`.
+    #[serde(skip)]
+    pub compactable: Vec<bool>,
+    /// Per-message creation time (UTC), lockstep with `messages`. Used by
+    /// `/recent` to anchor a view at a historical timestamp.
+    #[serde(skip)]
+    pub message_times: Vec<chrono::DateTime<chrono::Utc>>,
     #[serde(skip)]
     store: Option<Arc<SessionStore>>,
     /// Running token usage totals for the session.
@@ -91,6 +143,8 @@ impl Session {
             workflow: None,
             memory: MemoryManager::new(),
             messages: Vec::new(),
+            compactable: Vec::new(),
+            message_times: Vec::new(),
             store: None,
             token_usage: SessionTokenUsage::default(),
             plan: Vec::new(),
@@ -112,6 +166,8 @@ impl Session {
             workflow: None,
             memory: MemoryManager::new(),
             messages: Vec::new(),
+            compactable: Vec::new(),
+            message_times: Vec::new(),
             store: None,
             token_usage: SessionTokenUsage::default(),
             plan: Vec::new(),
@@ -287,28 +343,130 @@ impl SessionManager {
         sessions.len()
     }
 
-    /// Adds a message to the session's in-memory conversation history.
+    /// Adds a message to the session's in-memory conversation history. The new
+    /// message is compactable by default and stamped with the current UTC time.
     pub async fn add_message(&self, id: &SessionId, message: Message) -> Result<(), CoreError> {
         let mut sessions = self.sessions.write().await;
         let session =
             sessions.get_mut(id).ok_or_else(|| CoreError::SessionNotFound(id.0.clone()))?;
         session.messages.push(message);
+        session.compactable.push(true);
+        session.message_times.push(chrono::Utc::now());
         Ok(())
     }
 
     /// Replaces a session's entire in-memory message history. Used by reactive
     /// context compaction to swap the original messages for a compacted set
     /// (head + summary + recent tail). Errors if the session does not exist.
+    /// All replacement messages become compactable and are stamped `now`;
+    /// callers needing to preserve flags/timestamps use
+    /// [`replace_messages_with_meta`](Self::replace_messages_with_meta).
     pub async fn replace_messages(
         &self,
         id: &SessionId,
         messages: Vec<Message>,
     ) -> Result<(), CoreError> {
+        let now = chrono::Utc::now();
+        let compactable = vec![true; messages.len()];
+        let times = vec![now; messages.len()];
+        self.replace_messages_with_meta(id, messages, compactable, times).await
+    }
+
+    /// Replaces a session's message history along with its per-message
+    /// compactable flags and timestamps. Panics if the three vectors are not
+    /// the same length (a programming error — they are always built lockstep).
+    pub async fn replace_messages_with_meta(
+        &self,
+        id: &SessionId,
+        messages: Vec<Message>,
+        compactable: Vec<bool>,
+        times: Vec<chrono::DateTime<chrono::Utc>>,
+    ) -> Result<(), CoreError> {
+        assert_eq!(messages.len(), compactable.len(), "messages/compactable length mismatch");
+        assert_eq!(messages.len(), times.len(), "messages/times length mismatch");
         let mut sessions = self.sessions.write().await;
         let session =
             sessions.get_mut(id).ok_or_else(|| CoreError::SessionNotFound(id.0.clone()))?;
         session.messages = messages;
+        session.compactable = compactable;
+        session.message_times = times;
         Ok(())
+    }
+
+    /// Number of messages currently in the session's history.
+    pub async fn message_count(&self, id: &SessionId) -> Result<usize, CoreError> {
+        let sessions = self.sessions.read().await;
+        let session = sessions.get(id).ok_or_else(|| CoreError::SessionNotFound(id.0.clone()))?;
+        Ok(session.messages.len())
+    }
+
+    /// Sets the compactable flag for the message at `index`. Errors with
+    /// [`CoreError::MessageIndexOutOfRange`] when `index` is past the end.
+    pub async fn set_message_compactable(
+        &self,
+        id: &SessionId,
+        index: usize,
+        compactable: bool,
+    ) -> Result<(), CoreError> {
+        let mut sessions = self.sessions.write().await;
+        let session =
+            sessions.get_mut(id).ok_or_else(|| CoreError::SessionNotFound(id.0.clone()))?;
+        let slot =
+            session.compactable.get_mut(index).ok_or(CoreError::MessageIndexOutOfRange(index))?;
+        *slot = compactable;
+        Ok(())
+    }
+
+    /// Returns the session's per-message compactable flags, lockstep with the
+    /// message history. Used by `compact_once` to protect marked messages.
+    pub async fn get_compactable_flags(&self, id: &SessionId) -> Result<Vec<bool>, CoreError> {
+        let sessions = self.sessions.read().await;
+        let session = sessions.get(id).ok_or_else(|| CoreError::SessionNotFound(id.0.clone()))?;
+        Ok(session.compactable.clone())
+    }
+
+    /// Returns previews of recent messages. When `before` is `Some(t)`, only
+    /// messages whose timestamp is `<= t` are considered; then the last `n` of
+    /// that (chronological) set are returned, each carrying its absolute index,
+    /// role label, a 64-char preview, its compactable flag, and its timestamp.
+    pub async fn recent_previews(
+        &self,
+        id: &SessionId,
+        n: usize,
+        before: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> Result<Vec<MessagePreview>, CoreError> {
+        let sessions = self.sessions.read().await;
+        let session = sessions.get(id).ok_or_else(|| CoreError::SessionNotFound(id.0.clone()))?;
+
+        let mut selected: Vec<MessagePreview> = session
+            .messages
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| match before {
+                Some(t) => session.message_times.get(*i).map(|ts| *ts <= t).unwrap_or(true),
+                None => true,
+            })
+            .map(|(i, msg)| {
+                let (role, text) = preview_of(msg);
+                let preview: String = text.chars().take(64).collect();
+                MessagePreview {
+                    index: i,
+                    role,
+                    preview,
+                    compactable: session.compactable.get(i).copied().unwrap_or(true),
+                    timestamp: session
+                        .message_times
+                        .get(i)
+                        .copied()
+                        .unwrap_or_else(chrono::Utc::now),
+                }
+            })
+            .collect();
+
+        if selected.len() > n {
+            selected = selected.split_off(selected.len() - n);
+        }
+        Ok(selected)
     }
 
     /// Accumulate one turn's token usage into the session's running totals.
@@ -489,8 +647,10 @@ impl SessionManager {
         // Check if metadata exists on disk
         let metadata = store.load_metadata().ok()?;
 
-        // Load messages from disk
-        let messages = store.load_messages().ok().unwrap_or_default();
+        // Load messages from disk along with per-message compactable flags and
+        // timestamps (legacy files default to compactable/now).
+        let (messages, compactable, message_times) =
+            store.load_messages().ok().unwrap_or_default();
         let plan = store.load_plan().ok().unwrap_or_default();
         let plan_carryover = crate::plan::has_open(&plan);
 
@@ -505,6 +665,8 @@ impl SessionManager {
             workflow: None,
             memory: MemoryManager::new(),
             messages,
+            compactable,
+            message_times,
             store: Some(Arc::new(store)),
             // Token totals are not persisted; a restored session re-accumulates from zero.
             token_usage: SessionTokenUsage::default(),
@@ -525,7 +687,7 @@ impl SessionManager {
         let sessions = self.sessions.read().await;
         let session = sessions.get(id).ok_or_else(|| CoreError::SessionNotFound(id.0.clone()))?;
         if let Some(ref store) = session.store {
-            store.save_messages(&session.messages)?;
+            store.save_messages(&session.messages, &session.compactable, &session.message_times)?;
         }
         Ok(())
     }
@@ -629,7 +791,7 @@ impl SessionManager {
             if let Some(session) = sessions.get(id)
                 && let Some(ref store) = session.store
             {
-                store.save_messages(&session.messages)?;
+                store.save_messages(&session.messages, &session.compactable, &session.message_times)?;
                 if let Ok(metadata) = store.load_metadata() {
                     store.write_metadata(&SessionMetadata {
                         status: SessionStatus::Completed,
@@ -661,6 +823,61 @@ impl Clone for SessionManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn add_message_defaults_compactable_true_and_set_toggles() {
+        let m = SessionManager::new();
+        let s = m.create_session("t".to_string()).await;
+        m.add_message(&s.id, Message::User(UserMessage::new("a"))).await.unwrap();
+        m.add_message(&s.id, Message::User(UserMessage::new("b"))).await.unwrap();
+        assert_eq!(m.message_count(&s.id).await.unwrap(), 2);
+        let prevs = m.recent_previews(&s.id, 10, None).await.unwrap();
+        assert!(prevs.iter().all(|p| p.compactable));
+        assert_eq!(prevs[0].index, 0);
+        m.set_message_compactable(&s.id, 1, false).await.unwrap();
+        let prevs = m.recent_previews(&s.id, 10, None).await.unwrap();
+        assert!(!prevs[1].compactable);
+    }
+
+    #[tokio::test]
+    async fn recent_previews_before_timestamp_filters_and_takes_last_n() {
+        let m = SessionManager::new();
+        let s = m.create_session("t".to_string()).await;
+        m.add_message(&s.id, Message::User(UserMessage::new("old"))).await.unwrap();
+        let cutoff = chrono::Utc::now();
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        m.add_message(&s.id, Message::User(UserMessage::new("new"))).await.unwrap();
+        // With `before = cutoff`, only the first message qualifies.
+        let prevs = m.recent_previews(&s.id, 10, Some(cutoff)).await.unwrap();
+        assert_eq!(prevs.len(), 1);
+        assert_eq!(prevs[0].index, 0);
+    }
+
+    #[tokio::test]
+    async fn set_message_compactable_out_of_range_errors() {
+        let m = SessionManager::new();
+        let s = m.create_session("t".to_string()).await;
+        m.add_message(&s.id, Message::User(UserMessage::new("a"))).await.unwrap();
+        assert!(matches!(
+            m.set_message_compactable(&s.id, 5, false).await,
+            Err(CoreError::MessageIndexOutOfRange(5))
+        ));
+    }
+
+    #[tokio::test]
+    async fn recent_previews_truncates_to_64_chars_and_returns_last_n() {
+        let m = SessionManager::new();
+        let s = m.create_session("t".to_string()).await;
+        for i in 0..5 {
+            m.add_message(&s.id, Message::User(UserMessage::new(format!("msg{i} {}", "x".repeat(100)))))
+                .await
+                .unwrap();
+        }
+        let prevs = m.recent_previews(&s.id, 2, None).await.unwrap();
+        assert_eq!(prevs.len(), 2);
+        assert_eq!(prevs[0].index, 3);
+        assert!(prevs[0].preview.chars().count() <= 64);
+    }
 
     #[tokio::test]
     async fn replace_messages_swaps_history() {
@@ -1205,10 +1422,14 @@ steps:
                 })
                 .unwrap();
             store
-                .save_messages(&[
-                    Message::System(SystemMessage::new("system")),
-                    Message::User(UserMessage::new("hello")),
-                ])
+                .save_messages(
+                    &[
+                        Message::System(SystemMessage::new("system")),
+                        Message::User(UserMessage::new("hello")),
+                    ],
+                    &[],
+                    &[],
+                )
                 .unwrap();
         }
 
@@ -1250,7 +1471,7 @@ steps:
                     config: HashMap::new(),
                 })
                 .unwrap();
-            store.save_messages(&[]).unwrap();
+            store.save_messages(&[], &[], &[]).unwrap();
         }
 
         let manager =

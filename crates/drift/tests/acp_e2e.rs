@@ -1892,3 +1892,497 @@ async fn acp_binary_loads_persisted_session_across_processes() {
     drop(stdin);
     let _ = child.kill().await;
 }
+
+// ---------------------------------------------------------------------------
+// Slash commands (see crates/drift/src/slash.rs). These prove the user-facing
+// `/compact`, `/recent`, `/mark`, `/unmark` commands over the real stdio
+// binary: advertising on new sessions, `/recent` without any LLM call, and
+// `/mark`/`/unmark` steering which messages `/compact` preserves.
+// ---------------------------------------------------------------------------
+
+/// Drives `initialize` (id 1) + `session/new` (id 2), returning the session id.
+/// The `AvailableCommandsUpdate` notification the server emits after
+/// `session/new` is left in the stream for later `read_until` calls to skip.
+async fn init_and_session(
+    stdin: &mut ChildStdin,
+    reader: &mut BufReader<ChildStdout>,
+    cwd: &str,
+) -> String {
+    send(stdin, 1, "initialize", json!({ "protocolVersion": 1, "clientCapabilities": {} })).await;
+    read_until(reader, |v, _| {
+        (v.get("id") == Some(&json!(1))).then(|| v.get("result").cloned())?
+    })
+    .await;
+    send(stdin, 2, "session/new", json!({ "cwd": cwd, "mcpServers": [] })).await;
+    let result: Value = read_until(reader, |v, _| {
+        (v.get("id") == Some(&json!(2))).then(|| v.get("result").cloned())?
+    })
+    .await;
+    result["sessionId"].as_str().expect("session/new must return a sessionId").to_string()
+}
+
+/// Sends a normal `session/prompt` (which drives the mock LLM) and waits for
+/// its `PromptResponse`, so history gains a User+Assistant pair before the next
+/// command. Asserts the turn did not error.
+async fn seed_turn(
+    stdin: &mut ChildStdin,
+    reader: &mut BufReader<ChildStdout>,
+    session_id: &str,
+    id: i64,
+    text: &str,
+) {
+    send(
+        stdin,
+        id,
+        "session/prompt",
+        json!({ "sessionId": session_id, "prompt": [{ "type": "text", "text": text }] }),
+    )
+    .await;
+    read_until(reader, |v, _| {
+        if v.get("id") == Some(&json!(id)) {
+            assert!(v.get("error").is_none(), "seed turn {id} errored: {v}");
+            return v.get("result").is_some().then_some(());
+        }
+        None
+    })
+    .await;
+}
+
+/// Sends a slash-command `session/prompt` and returns the synthetic reply text
+/// (the streamed `AgentMessageChunk`) and the turn's `stopReason`. Accepts the
+/// chunk and the `PromptResponse` in either order.
+async fn slash_turn(
+    stdin: &mut ChildStdin,
+    reader: &mut BufReader<ChildStdout>,
+    session_id: &str,
+    id: i64,
+    command: &str,
+) -> (String, String) {
+    send(
+        stdin,
+        id,
+        "session/prompt",
+        json!({ "sessionId": session_id, "prompt": [{ "type": "text", "text": command }] }),
+    )
+    .await;
+    let mut text: Option<String> = None;
+    let mut stop: Option<String> = None;
+    while text.is_none() || stop.is_none() {
+        let (t, s): (Option<String>, Option<String>) = read_until(reader, |v, _| {
+            if v.get("id") == Some(&json!(id)) && v.get("result").is_some() {
+                assert!(v.get("error").is_none(), "slash turn {id} errored: {v}");
+                return Some((None, v["result"]["stopReason"].as_str().map(|s| s.to_string())));
+            }
+            if v.get("method").and_then(|m| m.as_str()) == Some("session/update")
+                && let Some(t) = extract_chunk_text(v)
+            {
+                return Some((Some(t), None));
+            }
+            None
+        })
+        .await;
+        if let Some(t) = t {
+            text = Some(t);
+        }
+        if let Some(s) = s {
+            stop = Some(s);
+        }
+    }
+    (text.unwrap(), stop.unwrap())
+}
+
+/// Finds the absolute message index whose `/recent` preview line contains
+/// `marker`. `/recent` lines look like `"3: [user] some text"`.
+fn recent_index_of(recent_text: &str, marker: &str) -> usize {
+    for line in recent_text.lines() {
+        if line.contains(marker) {
+            let idx = line.split(':').next().unwrap_or("").trim();
+            return idx.parse::<usize>().unwrap_or_else(|_| {
+                panic!("recent line for {marker:?} did not start with an index: {line:?}")
+            });
+        }
+    }
+    panic!("marker {marker:?} not found in /recent output:\n{recent_text}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_advertises_slash_commands_on_new_session() {
+    // After `session/new`, the server must advertise the four slash commands via
+    // an `AvailableCommandsUpdate` session update (no LLM call involved).
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(chat_completion_body(MOCK_REPLY)))
+        .mount(&mock)
+        .await;
+
+    let home = TempDir::new().unwrap();
+    write_config(home.path(), &mock.uri());
+
+    let mut child = spawn_drift(home.path());
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+
+    send(&mut stdin, 1, "initialize", json!({ "protocolVersion": 1, "clientCapabilities": {} }))
+        .await;
+    read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(1))).then(|| v.get("result").cloned())?
+    })
+    .await;
+
+    let cwd = home.path().to_str().expect("temp path is utf-8");
+    send(&mut stdin, 2, "session/new", json!({ "cwd": cwd, "mcpServers": [] })).await;
+
+    // The `session/new` result (id 2) and the `AvailableCommandsUpdate`
+    // notification may arrive in either order; collect both.
+    let mut session_id: Option<String> = None;
+    let mut names: Option<Vec<String>> = None;
+    while session_id.is_none() || names.is_none() {
+        let (sid, cmds): (Option<String>, Option<Vec<String>>) =
+            read_until(&mut reader, |v, _| {
+                if v.get("id") == Some(&json!(2)) && v.get("result").is_some() {
+                    return Some((
+                        v["result"]["sessionId"].as_str().map(|s| s.to_string()),
+                        None,
+                    ));
+                }
+                if v.get("method").and_then(|m| m.as_str()) == Some("session/update")
+                    && let Some(update) = v.get("params").and_then(|p| p.get("update"))
+                    && update.get("sessionUpdate").and_then(|s| s.as_str())
+                        == Some("available_commands_update")
+                {
+                    let names: Vec<String> = update
+                        .get("availableCommands")
+                        .and_then(|c| c.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|c| {
+                                    c.get("name").and_then(|n| n.as_str()).map(str::to_string)
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    return Some((None, Some(names)));
+                }
+                None
+            })
+            .await;
+        if let Some(s) = sid {
+            session_id = Some(s);
+        }
+        if let Some(c) = cmds {
+            names = Some(c);
+        }
+    }
+
+    assert!(!session_id.unwrap().is_empty(), "sessionId must be non-empty");
+    let names = names.unwrap();
+    for expected in ["compact", "recent", "mark", "unmark"] {
+        assert!(
+            names.iter().any(|n| n == expected),
+            "AvailableCommandsUpdate must advertise {expected:?}; got {names:?}"
+        );
+    }
+
+    drop(stdin);
+    let _ = child.kill().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_recent_command_lists_history_without_calling_llm() {
+    // `/recent` is handled synthetically: it streams a preview list and ends the
+    // turn `end_turn` WITHOUT ever calling the LLM.
+    const RECENT_MARKER: &str = "RECENT_HISTORY_MARKER_5b2c";
+
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(chat_completion_body(MOCK_REPLY)))
+        .mount(&mock)
+        .await;
+
+    let home = TempDir::new().unwrap();
+    write_config(home.path(), &mock.uri());
+
+    let mut child = spawn_drift(home.path());
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+
+    let cwd = home.path().to_str().expect("temp path is utf-8").to_string();
+    let session_id = init_and_session(&mut stdin, &mut reader, &cwd).await;
+
+    // Seed one real turn so history has a user message carrying our marker.
+    seed_turn(&mut stdin, &mut reader, &session_id, 3, &format!("hi {RECENT_MARKER}")).await;
+
+    // The seed turn must have hit the LLM exactly; record the count.
+    let before = mock.received_requests().await.unwrap().len();
+    assert!(before >= 1, "the seed turn must have called the LLM");
+
+    // `/recent 5` — synthetic, no LLM.
+    let (text, stop) = slash_turn(&mut stdin, &mut reader, &session_id, 4, "/recent 5").await;
+    assert_eq!(stop, "end_turn", "/recent must end the turn end_turn");
+    assert!(
+        text.contains(RECENT_MARKER) && text.contains("[user]"),
+        "/recent output must list the seeded user message: {text:?}"
+    );
+    assert!(
+        text.lines().any(|l| l.split(':').next().is_some_and(|p| p.trim().parse::<usize>().is_ok())),
+        "/recent output must have index-prefixed lines: {text:?}"
+    );
+
+    let after = mock.received_requests().await.unwrap().len();
+    assert_eq!(before, after, "/recent must NOT issue any LLM request");
+
+    drop(stdin);
+    let _ = child.kill().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_mark_then_compact_protects_message() {
+    // `/mark` protects a message from `/compact`: after marking, that message
+    // survives verbatim while other older messages are summarized away.
+    const ALPHA: &str = "ALPHA_MARK_a1";
+    const BETA: &str = "BETA_MARK_b2";
+    const GAMMA: &str = "GAMMA_MARK_c3";
+    const DELTA: &str = "DELTA_MARK_d4";
+
+    let mock = MockServer::start().await;
+    // Summarization call (highest priority) — produces the folded summary text.
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .and(body_string_contains("compacting a conversation"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(chat_completion_body("COMPACTED_SUMMARY_TEXT")),
+        )
+        .with_priority(1)
+        .mount(&mock)
+        .await;
+    // Fallback — normal turns get a generic reply.
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(chat_completion_body(MOCK_REPLY)))
+        .with_priority(2)
+        .mount(&mock)
+        .await;
+
+    let home = TempDir::new().unwrap();
+    write_compaction_config(home.path(), &mock.uri());
+
+    let mut child = spawn_drift_persistent(home.path());
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+
+    let cwd = home.path().to_str().expect("temp path is utf-8").to_string();
+    let session_id = init_and_session(&mut stdin, &mut reader, &cwd).await;
+
+    // Build four turns of history: ALPHA, BETA, GAMMA, DELTA.
+    seed_turn(&mut stdin, &mut reader, &session_id, 3, &format!("turn {ALPHA}")).await;
+    seed_turn(&mut stdin, &mut reader, &session_id, 4, &format!("turn {BETA}")).await;
+    seed_turn(&mut stdin, &mut reader, &session_id, 5, &format!("turn {GAMMA}")).await;
+    seed_turn(&mut stdin, &mut reader, &session_id, 6, &format!("turn {DELTA}")).await;
+
+    // Discover BETA's absolute index, then mark it uncompactable.
+    let (recent1, _) = slash_turn(&mut stdin, &mut reader, &session_id, 7, "/recent 30").await;
+    let beta_idx = recent_index_of(&recent1, BETA);
+
+    let (mark_reply, mark_stop) =
+        slash_turn(&mut stdin, &mut reader, &session_id, 8, &format!("/mark {beta_idx}")).await;
+    assert_eq!(mark_stop, "end_turn");
+    assert!(
+        mark_reply.contains("Marked uncompactable"),
+        "/mark should confirm the protection: {mark_reply:?}"
+    );
+
+    // Compact — BETA is protected, ALPHA/GAMMA (middle, unprotected) summarized.
+    let (compact_reply, compact_stop) =
+        slash_turn(&mut stdin, &mut reader, &session_id, 9, "/compact").await;
+    assert_eq!(compact_stop, "end_turn");
+    assert!(compact_reply.contains("Compacted"), "/compact should report progress: {compact_reply:?}");
+
+    // Recent again: BETA survives verbatim; ALPHA is gone; a summary is present.
+    let (recent2, _) = slash_turn(&mut stdin, &mut reader, &session_id, 10, "/recent 30").await;
+    assert!(recent2.contains(BETA), "protected message must survive compaction: {recent2:?}");
+    assert!(
+        !recent2.contains(ALPHA),
+        "unprotected older message must be summarized away: {recent2:?}"
+    );
+    assert!(recent2.contains(COMPACTION_MARKER), "a compaction summary must be present: {recent2:?}");
+
+    // A summarization request must actually have been issued.
+    let bodies: Vec<String> = mock
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+        .collect();
+    assert!(
+        bodies.iter().any(|b| b.contains("compacting a conversation")),
+        "/compact must issue a summarization request"
+    );
+
+    drop(stdin);
+    let _ = child.kill().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_unmark_reexposes_message_to_compaction() {
+    // `/unmark` clears a prior mark: after marking BETA+GAMMA then unmarking
+    // BETA, only GAMMA survives `/compact` — BETA is summarized away again.
+    const ALPHA: &str = "ALPHA_UNMK_a1";
+    const BETA: &str = "BETA_UNMK_b2";
+    const GAMMA: &str = "GAMMA_UNMK_c3";
+    const DELTA: &str = "DELTA_UNMK_d4";
+
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .and(body_string_contains("compacting a conversation"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(chat_completion_body("COMPACTED_SUMMARY_TEXT")),
+        )
+        .with_priority(1)
+        .mount(&mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(chat_completion_body(MOCK_REPLY)))
+        .with_priority(2)
+        .mount(&mock)
+        .await;
+
+    let home = TempDir::new().unwrap();
+    write_compaction_config(home.path(), &mock.uri());
+
+    let mut child = spawn_drift_persistent(home.path());
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+
+    let cwd = home.path().to_str().expect("temp path is utf-8").to_string();
+    let session_id = init_and_session(&mut stdin, &mut reader, &cwd).await;
+
+    seed_turn(&mut stdin, &mut reader, &session_id, 3, &format!("turn {ALPHA}")).await;
+    seed_turn(&mut stdin, &mut reader, &session_id, 4, &format!("turn {BETA}")).await;
+    seed_turn(&mut stdin, &mut reader, &session_id, 5, &format!("turn {GAMMA}")).await;
+    seed_turn(&mut stdin, &mut reader, &session_id, 6, &format!("turn {DELTA}")).await;
+
+    // Discover BETA + GAMMA indices; mark both (batch), then unmark BETA.
+    let (recent1, _) = slash_turn(&mut stdin, &mut reader, &session_id, 7, "/recent 30").await;
+    let beta_idx = recent_index_of(&recent1, BETA);
+    let gamma_idx = recent_index_of(&recent1, GAMMA);
+
+    let (mark_reply, _) = slash_turn(
+        &mut stdin,
+        &mut reader,
+        &session_id,
+        8,
+        &format!("/mark {beta_idx},{gamma_idx}"),
+    )
+    .await;
+    assert!(mark_reply.contains("Marked uncompactable"), "/mark reply: {mark_reply:?}");
+
+    let (unmark_reply, unmark_stop) =
+        slash_turn(&mut stdin, &mut reader, &session_id, 9, &format!("/unmark {beta_idx}")).await;
+    assert_eq!(unmark_stop, "end_turn");
+    assert!(unmark_reply.contains("Marked compactable"), "/unmark reply: {unmark_reply:?}");
+
+    // Compact — only GAMMA remains protected.
+    let (_, compact_stop) = slash_turn(&mut stdin, &mut reader, &session_id, 10, "/compact").await;
+    assert_eq!(compact_stop, "end_turn");
+
+    let (recent2, _) = slash_turn(&mut stdin, &mut reader, &session_id, 11, "/recent 30").await;
+    assert!(recent2.contains(GAMMA), "still-marked message must survive: {recent2:?}");
+    assert!(
+        !recent2.contains(BETA),
+        "unmarked message must be summarized away again: {recent2:?}"
+    );
+
+    drop(stdin);
+    let _ = child.kill().await;
+}
+
+/// Reads the `trajectory.jsonl` for `session_id`. The file lives at
+/// `$HOME/.drift/sessions/<project>/<session_id>/trajectory.jsonl`; the project
+/// segment is derived from the cwd, so we scan projects for the matching id.
+fn read_trajectory(home: &std::path::Path, session_id: &str) -> String {
+    let sessions = home.join(".drift").join("sessions");
+    for proj in std::fs::read_dir(&sessions).expect("sessions dir must exist").flatten() {
+        let candidate = proj.path().join(session_id).join("trajectory.jsonl");
+        if candidate.is_file() {
+            return std::fs::read_to_string(candidate).expect("read trajectory.jsonl");
+        }
+    }
+    panic!("trajectory.jsonl not found for session {session_id} under {sessions:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_compaction_records_trajectory_event() {
+    // Per the compaction design (item 7): a `/compact` that folds messages must
+    // append a `compaction` trajectory event so tooling can detect the rewrite.
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .and(body_string_contains("compacting a conversation"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(chat_completion_body("COMPACTED_SUMMARY_TEXT")),
+        )
+        .with_priority(1)
+        .mount(&mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(chat_completion_body(MOCK_REPLY)))
+        .with_priority(2)
+        .mount(&mock)
+        .await;
+
+    let home = TempDir::new().unwrap();
+    write_compaction_config(home.path(), &mock.uri());
+
+    let mut child = spawn_drift_persistent(home.path());
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+
+    let cwd = home.path().to_str().expect("temp path is utf-8").to_string();
+    let session_id = init_and_session(&mut stdin, &mut reader, &cwd).await;
+
+    // Build enough history that compaction has older messages to fold.
+    seed_turn(&mut stdin, &mut reader, &session_id, 3, "turn one").await;
+    seed_turn(&mut stdin, &mut reader, &session_id, 4, "turn two").await;
+    seed_turn(&mut stdin, &mut reader, &session_id, 5, "turn three").await;
+    seed_turn(&mut stdin, &mut reader, &session_id, 6, "turn four").await;
+
+    let (compact_reply, compact_stop) =
+        slash_turn(&mut stdin, &mut reader, &session_id, 7, "/compact").await;
+    assert_eq!(compact_stop, "end_turn");
+    assert!(
+        compact_reply.contains("Compacted"),
+        "/compact must have folded messages for this test: {compact_reply:?}"
+    );
+
+    // The trajectory must carry exactly one `compaction` event with a positive
+    // summarized_count matching the reply.
+    let trajectory = read_trajectory(home.path(), &session_id);
+    let events: Vec<serde_json::Value> = trajectory
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("each trajectory line is valid JSON"))
+        .collect();
+    let compactions: Vec<&serde_json::Value> =
+        events.iter().filter(|e| e.get("type") == Some(&json!("compaction"))).collect();
+    assert_eq!(
+        compactions.len(),
+        1,
+        "exactly one compaction event must be recorded; trajectory:\n{trajectory}"
+    );
+    let count = compactions[0]["summarized_count"].as_u64().expect("summarized_count is a number");
+    assert!(count >= 1, "summarized_count must be positive: {}", compactions[0]);
+    assert!(
+        compactions[0].get("timestamp").and_then(|t| t.as_str()).is_some(),
+        "compaction event must carry a timestamp: {}",
+        compactions[0]
+    );
+
+    drop(stdin);
+    let _ = child.kill().await;
+}

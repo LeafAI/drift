@@ -22,6 +22,9 @@ pub struct CompactionPlan {
     pub head: Vec<Message>,
     /// Older messages to be folded into a single LLM-generated summary.
     pub summarize: Vec<Message>,
+    /// Middle-region messages flagged uncompactable, kept verbatim (in order)
+    /// between the summary and the tail.
+    pub keep_from_middle: Vec<Message>,
     /// The most recent messages, kept verbatim at the end.
     pub tail: Vec<Message>,
 }
@@ -44,7 +47,16 @@ fn assistant_has_tool_calls(msg: &Message) -> bool {
 /// Plans a compaction over `messages`, keeping `keep_recent` trailing messages
 /// verbatim. Returns a plan whose `summarize` is empty when there is nothing
 /// worth compacting (history too short, or only head + one recent group).
-pub fn plan_compaction(messages: &[Message], keep_recent: usize) -> CompactionPlan {
+///
+/// Middle-region messages whose `compactable[i] == false` are pulled out of
+/// `summarize` into `keep_from_middle` (order preserved) so they survive
+/// compaction verbatim. `compactable` is indexed in lockstep with `messages`;
+/// missing entries (a shorter slice) default to compactable.
+pub fn plan_compaction(
+    messages: &[Message],
+    keep_recent: usize,
+    compactable: &[bool],
+) -> CompactionPlan {
     let n = messages.len();
 
     // 1. Head: leading System/Developer messages.
@@ -68,14 +80,23 @@ pub fn plan_compaction(messages: &[Message], keep_recent: usize) -> CompactionPl
         }
     }
 
-    // 3. Summarize: everything between head and tail. Any prior marker summary
-    //    that sits in this region is naturally re-summarized, keeping exactly
-    //    one marker in history.
+    // 3. Middle region: everything between head and tail. Messages flagged
+    //    uncompactable are pulled into `keep_from_middle` (verbatim); the rest
+    //    go to `summarize`. Any prior marker summary that sits here is naturally
+    //    re-summarized, keeping exactly one marker in history.
     let head = messages[..head_end].to_vec();
-    let summarize = messages[head_end..tail_start].to_vec();
+    let mut summarize = Vec::new();
+    let mut keep_from_middle = Vec::new();
+    for i in head_end..tail_start {
+        if compactable.get(i).copied().unwrap_or(true) {
+            summarize.push(messages[i].clone());
+        } else {
+            keep_from_middle.push(messages[i].clone());
+        }
+    }
     let tail = messages[tail_start..].to_vec();
 
-    CompactionPlan { head, summarize, tail }
+    CompactionPlan { head, summarize, keep_from_middle, tail }
 }
 
 #[cfg(test)]
@@ -107,7 +128,7 @@ mod tests {
     #[test]
     fn short_history_yields_empty_summarize() {
         let msgs = vec![sys("s"), user("hi"), asst("hello")];
-        let plan = plan_compaction(&msgs, 8);
+        let plan = plan_compaction(&msgs, 8, &[]);
         assert!(plan.summarize.is_empty());
     }
 
@@ -115,7 +136,7 @@ mod tests {
     fn system_kept_in_head_recent_in_tail() {
         let msgs =
             vec![sys("s"), user("u1"), asst("a1"), user("u2"), asst("a2"), user("u3"), asst("a3")];
-        let plan = plan_compaction(&msgs, 2);
+        let plan = plan_compaction(&msgs, 2, &[]);
         assert!(matches!(plan.head.first(), Some(Message::System(_))));
         assert_eq!(plan.tail.len(), 2);
         assert!(!plan.summarize.is_empty());
@@ -128,7 +149,7 @@ mod tests {
         // boundary at keep_recent=1 would otherwise put the Tool result in tail
         // and leave the Assistant tool-call in summarize.
         let msgs = vec![sys("s"), user("u1"), asst_toolcall("read_file"), tool_result("read_file")];
-        let plan = plan_compaction(&msgs, 1);
+        let plan = plan_compaction(&msgs, 1, &[]);
         // tail must not begin with a Tool message orphaned from its call
         if let Some(Message::Tool(_)) = plan.tail.first() {
             panic!("tail starts with orphaned tool result");
@@ -146,7 +167,7 @@ mod tests {
             user("u2"),
             asst("a2"),
         ];
-        let plan = plan_compaction(&msgs, 2);
+        let plan = plan_compaction(&msgs, 2, &[]);
         // The marker message must not remain in head/tail; it is folded for re-summarization.
         let in_head = plan
             .head
@@ -168,8 +189,31 @@ mod tests {
     fn smaller_keep_recent_summarizes_more() {
         let msgs =
             vec![sys("s"), user("u1"), asst("a1"), user("u2"), asst("a2"), user("u3"), asst("a3")];
-        let big = plan_compaction(&msgs, 4);
-        let small = plan_compaction(&msgs, 2);
+        let big = plan_compaction(&msgs, 4, &[]);
+        let small = plan_compaction(&msgs, 2, &[]);
         assert!(small.summarize.len() >= big.summarize.len());
+    }
+
+    #[test]
+    fn uncompactable_middle_message_is_kept_not_summarized() {
+        // head=sys, middle=u1,a1,u2,a2 (mark a1 uncompactable), tail=u3,a3
+        let msgs =
+            vec![sys("s"), user("u1"), asst("a1"), user("u2"), asst("a2"), user("u3"), asst("a3")];
+        let mut flags = vec![true; msgs.len()];
+        flags[2] = false; // a1 protected
+        let plan = plan_compaction(&msgs, 2, &flags);
+        assert!(plan.summarize.iter().all(|m| !matches!(m, Message::Assistant(a) if matches!(&a.content, LanguageModelResponseContentType::Text(t) if t=="a1"))));
+        assert!(plan.keep_from_middle.iter().any(|m| matches!(m, Message::Assistant(a) if matches!(&a.content, LanguageModelResponseContentType::Text(t) if t=="a1"))));
+    }
+
+    #[test]
+    fn all_compactable_matches_previous_behavior() {
+        let msgs =
+            vec![sys("s"), user("u1"), asst("a1"), user("u2"), asst("a2"), user("u3"), asst("a3")];
+        let flags = vec![true; msgs.len()];
+        let plan = plan_compaction(&msgs, 2, &flags);
+        assert!(plan.keep_from_middle.is_empty());
+        assert_eq!(plan.tail.len(), 2);
+        assert!(!plan.summarize.is_empty());
     }
 }

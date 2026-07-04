@@ -59,6 +59,9 @@ pub enum CoreError {
 
     #[error("Invalid plan operation: {0}")]
     PlanError(String),
+
+    #[error("message index {0} out of range")]
+    MessageIndexOutOfRange(usize),
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, Hash)]
