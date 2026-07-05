@@ -649,8 +649,7 @@ impl SessionManager {
 
         // Load messages from disk along with per-message compactable flags and
         // timestamps (legacy files default to compactable/now).
-        let (messages, compactable, message_times) =
-            store.load_messages().ok().unwrap_or_default();
+        let (messages, compactable, message_times) = store.load_messages().ok().unwrap_or_default();
         let plan = store.load_plan().ok().unwrap_or_default();
         let plan_carryover = crate::plan::has_open(&plan);
 
@@ -791,7 +790,11 @@ impl SessionManager {
             if let Some(session) = sessions.get(id)
                 && let Some(ref store) = session.store
             {
-                store.save_messages(&session.messages, &session.compactable, &session.message_times)?;
+                store.save_messages(
+                    &session.messages,
+                    &session.compactable,
+                    &session.message_times,
+                )?;
                 if let Ok(metadata) = store.load_metadata() {
                     store.write_metadata(&SessionMetadata {
                         status: SessionStatus::Completed,
@@ -869,9 +872,12 @@ mod tests {
         let m = SessionManager::new();
         let s = m.create_session("t".to_string()).await;
         for i in 0..5 {
-            m.add_message(&s.id, Message::User(UserMessage::new(format!("msg{i} {}", "x".repeat(100)))))
-                .await
-                .unwrap();
+            m.add_message(
+                &s.id,
+                Message::User(UserMessage::new(format!("msg{i} {}", "x".repeat(100)))),
+            )
+            .await
+            .unwrap();
         }
         let prevs = m.recent_previews(&s.id, 2, None).await.unwrap();
         assert_eq!(prevs.len(), 2);
@@ -1173,27 +1179,14 @@ steps:
         let msg = |c: &str| serde_json::json!({ "role": "user", "content": c });
 
         // First request: 2 messages, all logged (base_count 0).
-        manager
-            .record_io_request(&session.id, vec![msg("a"), msg("b")])
-            .await
-            .unwrap();
+        manager.record_io_request(&session.id, vec![msg("a"), msg("b")]).await.unwrap();
         // Second request: same prefix + 1 new message; only the tail is logged.
-        manager
-            .record_io_request(&session.id, vec![msg("a"), msg("b"), msg("c")])
-            .await
-            .unwrap();
+        manager.record_io_request(&session.id, vec![msg("a"), msg("b"), msg("c")]).await.unwrap();
         // Third request: compaction rewrote the head — prefix diverges at 0.
-        manager
-            .record_io_request(&session.id, vec![msg("summary"), msg("c")])
-            .await
-            .unwrap();
+        manager.record_io_request(&session.id, vec![msg("summary"), msg("c")]).await.unwrap();
 
-        let io_path = dir
-            .path()
-            .join("sessions")
-            .join("test-project")
-            .join(&session.id.0)
-            .join("io.jsonl");
+        let io_path =
+            dir.path().join("sessions").join("test-project").join(&session.id.0).join("io.jsonl");
         let content = std::fs::read_to_string(&io_path).unwrap();
         let events: Vec<ProviderIoEvent> =
             content.lines().map(|l| serde_json::from_str(l).unwrap()).collect();

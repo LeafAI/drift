@@ -48,6 +48,15 @@ pub struct DriftConfig {
     /// Stream ACP output incrementally. Default false (CLI `--stream` overrides).
     #[serde(default)]
     pub stream: bool,
+
+    /// Maximum wall-clock seconds a single LLM generation may run before drift
+    /// aborts it as a *timeout* (distinct from a client `session/cancel`). On
+    /// timeout, if the session still has open plan items, drift re-queries the
+    /// model to keep working; otherwise it ends the turn with what it has.
+    /// `None` (default) disables the timeout entirely — generations run
+    /// unbounded, preserving historical behavior.
+    #[serde(default)]
+    pub turn_timeout_seconds: Option<u64>,
 }
 
 /// Permission enforcement mode. `Enforce` (default) preserves historical

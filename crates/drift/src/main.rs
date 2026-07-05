@@ -201,6 +201,12 @@ struct AcpArgs {
     /// in config, else the built-in `coding` agent.
     #[arg(long)]
     agent: Option<String>,
+
+    /// Working directory to resolve the session's project under. When resuming
+    /// a session created in a different directory, pass that directory here so
+    /// drift looks in the right `~/.drift/sessions/<derived-cwd>/` folder.
+    #[arg(long)]
+    cwd: Option<String>,
 }
 
 #[derive(Parser, Debug)]
@@ -285,6 +291,7 @@ async fn run_main() -> Result<(), Box<dyn Error>> {
                 session: None,
                 stream: false,
                 agent: None,
+                cwd: None,
             })
             .await
         }
@@ -363,6 +370,16 @@ pub async fn auto_connect_mcp_servers(mcp_client_manager: &McpClientManager) {
 }
 
 async fn run_acp(args: AcpArgs) -> Result<(), Box<dyn Error>> {
+    // If `--cwd` is provided, switch to it before anything else so that
+    // `derive_project_name()` (used to scope session storage on disk) resolves
+    // to the directory the session was originally created under. This matters
+    // for `--session <id>` resume when that session lives in a different
+    // project folder than the one drift was launched from.
+    if let Some(ref cwd) = args.cwd {
+        std::env::set_current_dir(cwd)
+            .map_err(|e| format!("Failed to change to --cwd '{}': {}", cwd, e))?;
+        tracing::info!("Changed working directory to --cwd: {}", cwd);
+    }
     let cfg = config::DriftConfig::load()?;
     let cwd = std::env::current_dir()?;
     let discovered = crate::agents::discover_agents(&cwd, dirs::home_dir().as_deref());
@@ -430,6 +447,9 @@ async fn run_acp(args: AcpArgs) -> Result<(), Box<dyn Error>> {
     };
 
     let tool_registry = build_tool_registry(&cfg);
+    let mut tool_names = tool_registry.list();
+    tool_names.sort();
+    tracing::info!("Available tools ({}): {}", tool_names.len(), tool_names.join(", "));
 
     let project_name = derive_project_name();
     let session_manager = if args.no_session_persistence {
@@ -450,6 +470,7 @@ async fn run_acp(args: AcpArgs) -> Result<(), Box<dyn Error>> {
         cfg.permission_mode(),
         cfg.classify_permission_set(),
     );
+    let turn_timeout = cfg.turn_timeout_seconds.map(std::time::Duration::from_secs);
     let server = AcpServer::new(
         provider_config,
         tool_registry,
@@ -461,6 +482,7 @@ async fn run_acp(args: AcpArgs) -> Result<(), Box<dyn Error>> {
         compaction,
         permission_runtime,
         active_agent.system_prompt,
+        turn_timeout,
     )
     .map_err(|e| format!("Failed to create ACP server: {}", e))?;
 
@@ -569,6 +591,7 @@ async fn run_loops(args: LoopsArgs) -> Result<(), Box<dyn Error>> {
             compaction,
             permission_runtime,
             active_agent.system_prompt,
+            None,
         )
         .map_err(|e| format!("Failed to create ACP server: {}", e))?;
 
