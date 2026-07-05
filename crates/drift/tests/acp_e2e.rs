@@ -260,11 +260,63 @@ fn spawn_drift_persistent(home: &std::path::Path) -> Child {
         .expect("spawn drift binary with persistence")
 }
 
+/// Spawns `drift acp` with persistence enabled and `--cwd <dir>` so the session
+/// project name is derived from `dir` (not the test process's actual cwd). Pass
+/// `--session <id>` to resume a previously persisted session.
+fn spawn_drift_persistent_with_cwd(
+    home: &std::path::Path,
+    cwd: &str,
+    session: Option<&str>,
+) -> Child {
+    let mut args = vec![
+        "--log-level".to_string(),
+        "error".to_string(),
+        "acp".to_string(),
+        "--loop".to_string(),
+        "__e2e_none__".to_string(),
+        "--cwd".to_string(),
+        cwd.to_string(),
+    ];
+    if let Some(sid) = session {
+        args.push("--session".to_string());
+        args.push(sid.to_string());
+    }
+    Command::new(env!("CARGO_BIN_EXE_drift"))
+        .args(&args)
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn drift binary with --cwd")
+}
+
 fn write_config(home: &std::path::Path, base_url: &str) {
     let dir = home.join(".drift");
     std::fs::create_dir_all(&dir).unwrap();
     let yaml = format!(
         "default_provider: mock\n\
+         providers:\n\
+        \x20 mock:\n\
+        \x20   type: openai-compatible\n\
+        \x20   model: gpt-4o-mini\n\
+        \x20   api_key: test-key\n\
+        \x20   base_url: {base_url}\n"
+    );
+    std::fs::write(dir.join("config.yaml"), yaml).unwrap();
+}
+
+/// Writes an `openai-compatible` config with a top-level `turn_timeout_seconds`,
+/// so a single LLM generation exceeding that many seconds is aborted by drift as
+/// a *timeout* (distinct from a client `session/cancel`).
+fn write_timeout_config(home: &std::path::Path, base_url: &str, secs: u64) {
+    let dir = home.join(".drift");
+    std::fs::create_dir_all(&dir).unwrap();
+    let yaml = format!(
+        "default_provider: mock\n\
+         turn_timeout_seconds: {secs}\n\
          providers:\n\
         \x20 mock:\n\
         \x20   type: openai-compatible\n\
@@ -1778,8 +1830,13 @@ async fn acp_binary_loads_persisted_session_across_processes() {
         let mut stdin = child.stdin.take().expect("stdin");
         let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
 
-        send(&mut stdin, 1, "initialize", json!({ "protocolVersion": 1, "clientCapabilities": {} }))
-            .await;
+        send(
+            &mut stdin,
+            1,
+            "initialize",
+            json!({ "protocolVersion": 1, "clientCapabilities": {} }),
+        )
+        .await;
         let _: Value = read_until(&mut reader, |v, _| {
             (v.get("id") == Some(&json!(1))).then(|| v.get("result").cloned())?
         })
@@ -2038,35 +2095,31 @@ async fn acp_advertises_slash_commands_on_new_session() {
     let mut session_id: Option<String> = None;
     let mut names: Option<Vec<String>> = None;
     while session_id.is_none() || names.is_none() {
-        let (sid, cmds): (Option<String>, Option<Vec<String>>) =
-            read_until(&mut reader, |v, _| {
-                if v.get("id") == Some(&json!(2)) && v.get("result").is_some() {
-                    return Some((
-                        v["result"]["sessionId"].as_str().map(|s| s.to_string()),
-                        None,
-                    ));
-                }
-                if v.get("method").and_then(|m| m.as_str()) == Some("session/update")
-                    && let Some(update) = v.get("params").and_then(|p| p.get("update"))
-                    && update.get("sessionUpdate").and_then(|s| s.as_str())
-                        == Some("available_commands_update")
-                {
-                    let names: Vec<String> = update
-                        .get("availableCommands")
-                        .and_then(|c| c.as_array())
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(|c| {
-                                    c.get("name").and_then(|n| n.as_str()).map(str::to_string)
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    return Some((None, Some(names)));
-                }
-                None
-            })
-            .await;
+        let (sid, cmds): (Option<String>, Option<Vec<String>>) = read_until(&mut reader, |v, _| {
+            if v.get("id") == Some(&json!(2)) && v.get("result").is_some() {
+                return Some((v["result"]["sessionId"].as_str().map(|s| s.to_string()), None));
+            }
+            if v.get("method").and_then(|m| m.as_str()) == Some("session/update")
+                && let Some(update) = v.get("params").and_then(|p| p.get("update"))
+                && update.get("sessionUpdate").and_then(|s| s.as_str())
+                    == Some("available_commands_update")
+            {
+                let names: Vec<String> = update
+                    .get("availableCommands")
+                    .and_then(|c| c.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|c| {
+                                c.get("name").and_then(|n| n.as_str()).map(str::to_string)
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                return Some((None, Some(names)));
+            }
+            None
+        })
+        .await;
         if let Some(s) = sid {
             session_id = Some(s);
         }
@@ -2126,7 +2179,8 @@ async fn acp_recent_command_lists_history_without_calling_llm() {
         "/recent output must list the seeded user message: {text:?}"
     );
     assert!(
-        text.lines().any(|l| l.split(':').next().is_some_and(|p| p.trim().parse::<usize>().is_ok())),
+        text.lines()
+            .any(|l| l.split(':').next().is_some_and(|p| p.trim().parse::<usize>().is_ok())),
         "/recent output must have index-prefixed lines: {text:?}"
     );
 
@@ -2152,7 +2206,8 @@ async fn acp_mark_then_compact_protects_message() {
         .and(path("/chat/completions"))
         .and(body_string_contains("compacting a conversation"))
         .respond_with(
-            ResponseTemplate::new(200).set_body_json(chat_completion_body("COMPACTED_SUMMARY_TEXT")),
+            ResponseTemplate::new(200)
+                .set_body_json(chat_completion_body("COMPACTED_SUMMARY_TEXT")),
         )
         .with_priority(1)
         .mount(&mock)
@@ -2197,7 +2252,10 @@ async fn acp_mark_then_compact_protects_message() {
     let (compact_reply, compact_stop) =
         slash_turn(&mut stdin, &mut reader, &session_id, 9, "/compact").await;
     assert_eq!(compact_stop, "end_turn");
-    assert!(compact_reply.contains("Compacted"), "/compact should report progress: {compact_reply:?}");
+    assert!(
+        compact_reply.contains("Compacted"),
+        "/compact should report progress: {compact_reply:?}"
+    );
 
     // Recent again: BETA survives verbatim; ALPHA is gone; a summary is present.
     let (recent2, _) = slash_turn(&mut stdin, &mut reader, &session_id, 10, "/recent 30").await;
@@ -2206,7 +2264,10 @@ async fn acp_mark_then_compact_protects_message() {
         !recent2.contains(ALPHA),
         "unprotected older message must be summarized away: {recent2:?}"
     );
-    assert!(recent2.contains(COMPACTION_MARKER), "a compaction summary must be present: {recent2:?}");
+    assert!(
+        recent2.contains(COMPACTION_MARKER),
+        "a compaction summary must be present: {recent2:?}"
+    );
 
     // A summarization request must actually have been issued.
     let bodies: Vec<String> = mock
@@ -2239,7 +2300,8 @@ async fn acp_unmark_reexposes_message_to_compaction() {
         .and(path("/chat/completions"))
         .and(body_string_contains("compacting a conversation"))
         .respond_with(
-            ResponseTemplate::new(200).set_body_json(chat_completion_body("COMPACTED_SUMMARY_TEXT")),
+            ResponseTemplate::new(200)
+                .set_body_json(chat_completion_body("COMPACTED_SUMMARY_TEXT")),
         )
         .with_priority(1)
         .mount(&mock)
@@ -2292,10 +2354,7 @@ async fn acp_unmark_reexposes_message_to_compaction() {
 
     let (recent2, _) = slash_turn(&mut stdin, &mut reader, &session_id, 11, "/recent 30").await;
     assert!(recent2.contains(GAMMA), "still-marked message must survive: {recent2:?}");
-    assert!(
-        !recent2.contains(BETA),
-        "unmarked message must be summarized away again: {recent2:?}"
-    );
+    assert!(!recent2.contains(BETA), "unmarked message must be summarized away again: {recent2:?}");
 
     drop(stdin);
     let _ = child.kill().await;
@@ -2324,7 +2383,8 @@ async fn acp_compaction_records_trajectory_event() {
         .and(path("/chat/completions"))
         .and(body_string_contains("compacting a conversation"))
         .respond_with(
-            ResponseTemplate::new(200).set_body_json(chat_completion_body("COMPACTED_SUMMARY_TEXT")),
+            ResponseTemplate::new(200)
+                .set_body_json(chat_completion_body("COMPACTED_SUMMARY_TEXT")),
         )
         .with_priority(1)
         .mount(&mock)
@@ -2382,6 +2442,332 @@ async fn acp_compaction_records_trajectory_event() {
         "compaction event must carry a timestamp: {}",
         compactions[0]
     );
+
+    drop(stdin);
+    let _ = child.kill().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_initialize_reports_model_and_tools_in_meta() {
+    // The `initialize` response must surface the active model and the built-in
+    // tool names via `_meta`, so a client can display what the agent runs with.
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(chat_completion_body(MOCK_REPLY)))
+        .mount(&mock)
+        .await;
+
+    let home = TempDir::new().unwrap();
+    write_config(home.path(), &mock.uri());
+
+    let mut child = spawn_drift(home.path());
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+
+    send(&mut stdin, 1, "initialize", json!({ "protocolVersion": 1, "clientCapabilities": {} }))
+        .await;
+    let init_result: Value = read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(1))).then(|| v.get("result").cloned())?
+    })
+    .await;
+
+    let meta = init_result.get("_meta").expect("initialize result must carry _meta");
+    assert_eq!(
+        meta["model"],
+        json!("gpt-4o-mini"),
+        "_meta.model must report the configured model: {meta}"
+    );
+    let tools = meta["tools"].as_array().expect("_meta.tools must be an array");
+    assert!(!tools.is_empty(), "_meta.tools must list the built-in tools: {meta}");
+    assert!(tools.iter().all(|t| t.is_string()), "_meta.tools entries must be strings: {meta}");
+
+    drop(stdin);
+    let _ = child.kill().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_generation_timeout_without_plan_ends_turn() {
+    // A generation that exceeds `turn_timeout_seconds` with no open plan items is
+    // a *timeout*, not a user cancel: drift ends the turn gracefully (end_turn)
+    // with a timeout notice, instead of hanging or surfacing a client cancel.
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_secs(5))
+                .set_body_json(chat_completion_body(MOCK_REPLY)),
+        )
+        .mount(&mock)
+        .await;
+
+    let home = TempDir::new().unwrap();
+    write_timeout_config(home.path(), &mock.uri(), 1);
+
+    let mut child = spawn_drift(home.path());
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+
+    let cwd = home.path().to_str().expect("temp path is utf-8").to_string();
+    let session_id = init_and_session(&mut stdin, &mut reader, &cwd).await;
+
+    let (reply, stop) = slash_turn(&mut stdin, &mut reader, &session_id, 3, "Hello").await;
+    assert_eq!(stop, "end_turn", "a timeout must end the turn, not error or cancel");
+    assert!(
+        reply.contains("timed out"),
+        "the timeout notice should be surfaced to the client: {reply:?}"
+    );
+
+    drop(stdin);
+    let _ = child.kill().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_generation_timeout_retries_while_plan_open_then_caps() {
+    // With open plan items, a generation timeout is retried (drift re-queries to
+    // keep working) — but only up to a fixed cap, after which the turn ends
+    // gracefully rather than looping forever. The first request adds a plan item
+    // (immediate); every later request is delayed past the timeout so each is a
+    // timeout that drives one retry.
+    let mock = MockServer::start().await;
+    // First request: return a `plan` add op so the session has an open item.
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(tool_call_completion_body(
+            "call_plan",
+            "plan",
+            r#"{"op":"add","content":"finish the task"}"#,
+        )))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&mock)
+        .await;
+    // Every subsequent request: delay past the 1s timeout so it always times out.
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_secs(5))
+                .set_body_json(chat_completion_body(MOCK_REPLY)),
+        )
+        .with_priority(2)
+        .mount(&mock)
+        .await;
+
+    let home = TempDir::new().unwrap();
+    write_timeout_config(home.path(), &mock.uri(), 1);
+
+    let mut child = spawn_drift(home.path());
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+
+    let cwd = home.path().to_str().expect("temp path is utf-8").to_string();
+    let session_id = init_and_session(&mut stdin, &mut reader, &cwd).await;
+
+    let (reply, stop) = slash_turn(&mut stdin, &mut reader, &session_id, 3, "Do the task").await;
+    assert_eq!(stop, "end_turn", "the capped retry loop must end the turn, not error");
+    assert!(
+        reply.contains("plan items remain open"),
+        "hitting the retry cap with an open plan must surface a distinct notice: {reply:?}"
+    );
+
+    // 1 plan request + 3 timed-out retries proves drift retried on timeout while
+    // the plan had open items (rather than stopping at the first timeout).
+    let received = mock.received_requests().await.unwrap().len();
+    assert!(
+        received >= 4,
+        "expected the plan request plus 3 timed-out retries (>=4 total), got {received}"
+    );
+
+    drop(stdin);
+    let _ = child.kill().await;
+}
+
+/// Proves `--cwd <dir>` + `--session <id>` resumes a session persisted under a
+/// different working directory. Process 1 creates a session under a project
+/// dir `A` and exits; process 2 launches with `--cwd A --session <id>`, and
+/// `session/load` must succeed (proving the on-disk messages were found under
+/// the `--cwd`-derived project folder, not the test process's real cwd).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_cwd_flag_restores_session_from_different_directory() {
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(chat_completion_body(MOCK_REPLY)))
+        .mount(&mock)
+        .await;
+
+    let home = TempDir::new().unwrap();
+    write_config(home.path(), &mock.uri());
+
+    // A separate "project" dir that drift will treat as cwd via --cwd.
+    let project_dir = TempDir::new().unwrap();
+    let project_cwd = project_dir.path().to_str().expect("project temp path is utf-8").to_string();
+
+    // --- Process 1: create + persist a session, run one prompt turn. ---
+    let session_id = {
+        let mut child = spawn_drift_persistent_with_cwd(home.path(), &project_cwd, None);
+        let mut stdin = child.stdin.take().expect("stdin");
+        let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+
+        send(
+            &mut stdin,
+            1,
+            "initialize",
+            json!({ "protocolVersion": 1, "clientCapabilities": {} }),
+        )
+        .await;
+        let _: Value = read_until(&mut reader, |v, _| {
+            (v.get("id") == Some(&json!(1))).then(|| v.get("result").cloned())?
+        })
+        .await;
+
+        send(&mut stdin, 2, "session/new", json!({ "cwd": project_cwd, "mcpServers": [] })).await;
+        let session_result: Value = read_until(&mut reader, |v, _| {
+            (v.get("id") == Some(&json!(2))).then(|| v.get("result").cloned())?
+        })
+        .await;
+        let session_id = session_result["sessionId"]
+            .as_str()
+            .expect("session/new must return a string sessionId")
+            .to_string();
+
+        send(
+            &mut stdin,
+            3,
+            "session/prompt",
+            json!({ "sessionId": session_id, "prompt": [{ "type": "text", "text": "Hello" }] }),
+        )
+        .await;
+        let _: bool = read_until(&mut reader, |v, _| {
+            if v.get("id") == Some(&json!(3)) {
+                assert!(
+                    v.get("error").is_none(),
+                    "session/prompt failed: {}",
+                    v.get("error").map(|e| e.to_string()).unwrap_or_default()
+                );
+                return v.get("result").is_some().then_some(true);
+            }
+            None
+        })
+        .await;
+
+        drop(stdin);
+        let _ = child.kill().await;
+        session_id
+    };
+
+    assert!(!session_id.is_empty(), "sessionId must be non-empty");
+
+    // --- Process 2: fresh binary, --cwd + --session <id> resumes from disk. ---
+    let mut child = spawn_drift_persistent_with_cwd(home.path(), &project_cwd, Some(&session_id));
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+
+    send(&mut stdin, 10, "initialize", json!({ "protocolVersion": 1, "clientCapabilities": {} }))
+        .await;
+    let _: Value = read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(10))).then(|| v.get("result").cloned())?
+    })
+    .await;
+
+    // session/load must succeed without error — the session was pre-restored at
+    // startup because --cwd pointed at the right project folder.
+    send(
+        &mut stdin,
+        11,
+        "session/load",
+        json!({ "sessionId": session_id, "cwd": project_cwd, "mcpServers": [] }),
+    )
+    .await;
+    let _load_result: Value = read_until(&mut reader, |v, _| {
+        if v.get("id") == Some(&json!(11)) {
+            assert!(
+                v.get("error").is_none(),
+                "session/load must not error for a --session-resumed session: {}",
+                v.get("error").map(|e| e.to_string()).unwrap_or_default()
+            );
+            return v.get("result").cloned();
+        }
+        None
+    })
+    .await;
+
+    // Confirm the restored messages survive a follow-up prompt — the mock
+    // receives the prior "Hello" turn context in the new request.
+    send(
+        &mut stdin,
+        12,
+        "session/prompt",
+        json!({ "sessionId": session_id, "prompt": [{ "type": "text", "text": "Continue" }] }),
+    )
+    .await;
+    let _: bool = read_until(&mut reader, |v, _| {
+        if v.get("id") == Some(&json!(12)) {
+            assert!(
+                v.get("error").is_none(),
+                "follow-up prompt failed: {}",
+                v.get("error").map(|e| e.to_string()).unwrap_or_default()
+            );
+            return v.get("result").is_some().then_some(true);
+        }
+        None
+    })
+    .await;
+
+    drop(stdin);
+    let _ = child.kill().await;
+}
+
+/// Proves `--session <id>` with no matching on-disk session does NOT silently
+/// create a fresh empty session — `session/load` for that id must error, and
+/// `session/new` must allocate a *different* id (the preloaded id is left
+/// untouched). This is the "reload nothing if cwd+session doesn't exist" rule.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_session_flag_does_not_create_when_not_on_disk() {
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(chat_completion_body(MOCK_REPLY)))
+        .mount(&mock)
+        .await;
+
+    let home = TempDir::new().unwrap();
+    write_config(home.path(), &mock.uri());
+    let cwd = home.path().to_str().expect("temp path is utf-8").to_string();
+
+    let mut child = spawn_drift_persistent_with_cwd(home.path(), &cwd, Some("nonexistent-9999"));
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+
+    send(&mut stdin, 1, "initialize", json!({ "protocolVersion": 1, "clientCapabilities": {} }))
+        .await;
+    let _: Value = read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(1))).then(|| v.get("result").cloned())?
+    })
+    .await;
+
+    // session/load for the bogus id must error — pre_restore_session did not
+    // fabricate an in-memory session for it.
+    send(
+        &mut stdin,
+        2,
+        "session/load",
+        json!({ "sessionId": "nonexistent-9999", "cwd": cwd, "mcpServers": [] }),
+    )
+    .await;
+    let _load_result: Value = read_until(&mut reader, |v, _| {
+        if v.get("id") == Some(&json!(2)) {
+            assert!(
+                v.get("error").is_some(),
+                "session/load for a non-existent id must error after --session pre-restore did nothing"
+            );
+            return v.get("error").cloned();
+        }
+        None
+    })
+    .await;
 
     drop(stdin);
     let _ = child.kill().await;

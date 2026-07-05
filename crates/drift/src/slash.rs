@@ -109,12 +109,10 @@ pub fn command_specs() -> Vec<AvailableCommand> {
         AvailableCommand::new("recent", "List previews of recent messages.").input(
             AvailableCommandInput::Unstructured(UnstructuredCommandInput::new("[n [yymmddhhmm]]")),
         ),
-        AvailableCommand::new("mark", "Protect messages from compaction.").input(
-            AvailableCommandInput::Unstructured(UnstructuredCommandInput::new("n[,n..]")),
-        ),
-        AvailableCommand::new("unmark", "Allow messages to be compacted again.").input(
-            AvailableCommandInput::Unstructured(UnstructuredCommandInput::new("n[,n..]")),
-        ),
+        AvailableCommand::new("mark", "Protect messages from compaction.")
+            .input(AvailableCommandInput::Unstructured(UnstructuredCommandInput::new("n[,n..]"))),
+        AvailableCommand::new("unmark", "Allow messages to be compacted again.")
+            .input(AvailableCommandInput::Unstructured(UnstructuredCommandInput::new("n[,n..]"))),
     ]
 }
 
@@ -217,9 +215,15 @@ mod tests {
             parse_slash("/recent 5 2607031542"),
             Some(Ok(SlashCommand::Recent { n: 5, before: Some(_) }))
         ));
-        assert!(matches!(parse_slash("/mark 4"), Some(Ok(SlashCommand::Mark { indices })) if indices == vec![4]));
-        assert!(matches!(parse_slash("/mark 3,5,7"), Some(Ok(SlashCommand::Mark { indices })) if indices == vec![3,5,7]));
-        assert!(matches!(parse_slash("/unmark 3, 5"), Some(Ok(SlashCommand::Unmark { indices })) if indices == vec![3,5]));
+        assert!(
+            matches!(parse_slash("/mark 4"), Some(Ok(SlashCommand::Mark { indices })) if indices == vec![4])
+        );
+        assert!(
+            matches!(parse_slash("/mark 3,5,7"), Some(Ok(SlashCommand::Mark { indices })) if indices == vec![3,5,7])
+        );
+        assert!(
+            matches!(parse_slash("/unmark 3, 5"), Some(Ok(SlashCommand::Unmark { indices })) if indices == vec![3,5])
+        );
     }
 
     #[test]

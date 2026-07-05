@@ -9,12 +9,12 @@ use agent_client_protocol::schema::{
     AgentCapabilities, AuthenticateRequest, AuthenticateResponse, AvailableCommandsUpdate,
     CloseSessionRequest, CloseSessionResponse, ContentBlock, ContentChunk, InitializeRequest,
     InitializeResponse, ListSessionsRequest, ListSessionsResponse, LoadSessionRequest,
-    LoadSessionResponse, McpServer,
-    NewSessionRequest, NewSessionResponse, PromptRequest, PromptResponse, ResumeSessionRequest,
-    ResumeSessionResponse, SessionCapabilities, SessionCloseCapabilities, SessionId, SessionInfo,
-    SessionListCapabilities, SessionNotification, SessionResumeCapabilities, SessionUpdate,
-    SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, SetSessionModeRequest,
-    SetSessionModeResponse, StopReason, TextContent, UsageUpdate,
+    LoadSessionResponse, McpServer, NewSessionRequest, NewSessionResponse, PromptRequest,
+    PromptResponse, ResumeSessionRequest, ResumeSessionResponse, SessionCapabilities,
+    SessionCloseCapabilities, SessionId, SessionInfo, SessionListCapabilities, SessionNotification,
+    SessionResumeCapabilities, SessionUpdate, SetSessionConfigOptionRequest,
+    SetSessionConfigOptionResponse, SetSessionModeRequest, SetSessionModeResponse, StopReason,
+    TextContent, UsageUpdate,
 };
 use agent_client_protocol::schema::{
     CancelNotification, Content as AcpContent, ToolCall as AcpToolCall, ToolCallContent,
@@ -164,6 +164,14 @@ pub struct ServerState {
     /// System prompt for the active agent, injected as the first message of
     /// every freshly created session (workflow or not).
     pub system_prompt: String,
+    /// Per-generation timeout. When `Some`, a single LLM generation that
+    /// exceeds this duration is aborted as a *timeout* (not a user cancel):
+    /// if the plan still has open items drift re-queries the model, otherwise
+    /// the turn ends. `None` disables the timeout (generations run unbounded).
+    pub turn_timeout: Option<Duration>,
+    /// Model identifier this server generates with, surfaced at startup and in
+    /// the ACP `initialize` response `_meta`.
+    pub model: String,
 }
 
 /// Extracts text content from a list of ContentBlocks.
@@ -452,8 +460,10 @@ impl AcpServer {
         compaction: CompactionConfig,
         permissions: PermissionRuntime,
         system_prompt: String,
+        turn_timeout: Option<Duration>,
     ) -> AcpServerResult<Self> {
         let context_window = provider_config.context_window.unwrap_or(0) as u64;
+        let model = provider_config.model.clone();
         let provider = DriftProvider::new(provider_config)?;
         let acp_binding = AcpBinding::with_shared(Arc::new(session_manager.clone()));
 
@@ -469,6 +479,8 @@ impl AcpServer {
             compaction,
             context_window,
             cancellations: Default::default(),
+            turn_timeout,
+            model,
             permissions,
             system_prompt,
         };
@@ -477,6 +489,12 @@ impl AcpServer {
     }
 
     /// Pre-restore a session from disk if `preload_session_id` is set.
+    ///
+    /// If the session exists on disk, it is loaded into memory. If it does
+    /// **not** exist on disk, drift does **not** create a fresh one here — the
+    /// client must explicitly create one via `session/new`. This keeps the
+    /// `--session <id>` flag strictly a "resume" operation: a typo or wrong
+    /// `--cwd` won't silently start a brand-new session under the requested ID.
     pub async fn pre_restore_session(state: &ServerState) {
         if let Some(ref sid) = state.preload_session_id {
             info!("Pre-restoring session: {}", sid);
@@ -484,31 +502,12 @@ impl AcpServer {
             if !state.session_manager.session_exists(&session_id).await {
                 let restored = state.session_manager.restore_session(&session_id).await;
                 if restored.is_none() {
-                    // Session doesn't exist on disk — create a fresh one with this ID
-                    if let Some(ref workflow) = state.workflow_definition {
-                        state
-                            .session_manager
-                            .create_session_with_id_and_workflow(
-                                sid,
-                                "ACP Session".to_string(),
-                                workflow.clone(),
-                            )
-                            .await;
-                    } else {
-                        state
-                            .session_manager
-                            .create_session_with_id(sid, "ACP Session".to_string())
-                            .await;
-                    }
-                    // Inject the active agent's system prompt for both branches.
-                    state
-                        .session_manager
-                        .add_message(
-                            &session_id,
-                            Message::System(state.system_prompt.as_str().into()),
-                        )
-                        .await
-                        .ok();
+                    tracing::warn!(
+                        "Session {} not found on disk under the current project directory \
+                         (cwd). Re-run with the correct `--cwd` matching the session's \
+                         original working directory, or omit `--session` to start fresh.",
+                        sid
+                    );
                 }
             }
         }
@@ -548,7 +547,9 @@ impl AcpServer {
                 on_receive_request!(),
             )
             .on_receive_request(
-                move |new_session: NewSessionRequest, responder, connection: ConnectionTo<Client>| {
+                move |new_session: NewSessionRequest,
+                      responder,
+                      connection: ConnectionTo<Client>| {
                     let state = state_session.clone();
                     async move {
                         Self::handle_new_session(state, new_session, responder, connection).await;
@@ -693,7 +694,7 @@ impl AcpServer {
 
     /// Handles initialize request.
     async fn handle_initialize(
-        _state: ServerState,
+        state: ServerState,
         req: InitializeRequest,
         responder: agent_client_protocol::Responder<InitializeResponse>,
     ) {
@@ -702,12 +703,29 @@ impl AcpServer {
             .list(SessionListCapabilities::new())
             .resume(SessionResumeCapabilities::new())
             .close(SessionCloseCapabilities::new());
-        let _ = responder.respond(
-            InitializeResponse::new(req.protocol_version).agent_capabilities(
-                AgentCapabilities::new()
-                    .load_session(true)
-                    .session_capabilities(session_capabilities),
+
+        // Surface the active model and available (built-in) tool names to the
+        // client via `_meta`. MCP tools connect per-session, so this reflects
+        // the tools known at startup.
+        let mut tool_names = state.tool_registry.list();
+        tool_names.sort();
+        let mut meta = serde_json::Map::new();
+        meta.insert("model".to_string(), serde_json::Value::String(state.model.clone()));
+        meta.insert(
+            "tools".to_string(),
+            serde_json::Value::Array(
+                tool_names.into_iter().map(serde_json::Value::String).collect(),
             ),
+        );
+
+        let _ = responder.respond(
+            InitializeResponse::new(req.protocol_version)
+                .agent_capabilities(
+                    AgentCapabilities::new()
+                        .load_session(true)
+                        .session_capabilities(session_capabilities),
+                )
+                .meta(meta),
         );
     }
 
@@ -1387,10 +1405,73 @@ impl AcpServer {
         // repeating until the plan is emptied of open items — the only way to
         // end a turn with an unfinished plan is to close the items (including
         // any the model decides not to do).
+        // Consecutive generation timeouts. Reset on any completed generation.
+        // Caps the retry-on-timeout loop so a persistently slow/stuck provider
+        // can't spin forever when the plan still has open items.
+        let mut consecutive_timeouts: u32 = 0;
+        const MAX_CONSECUTIVE_TIMEOUTS: u32 = 3;
         loop {
-            let response =
-                Self::generate_with_compaction(&state, session_id, &stream_sink, &usage_sink)
-                    .await?;
+            // A `session/cancel` is handled by the outer select in
+            // `handle_prompt_request` and aborts the whole turn — that's a user
+            // cancel. Here we handle the *other* kind of interruption: a single
+            // generation exceeding `turn_timeout`. A timeout is recoverable —
+            // if the plan still has open items we re-query to keep working;
+            // only a user cancel stops a turn with work remaining.
+            let response = match state.turn_timeout {
+                Some(dur) => {
+                    match tokio::time::timeout(
+                        dur,
+                        Self::generate_with_compaction(
+                            &state,
+                            session_id,
+                            &stream_sink,
+                            &usage_sink,
+                        ),
+                    )
+                    .await
+                    {
+                        Ok(result) => {
+                            consecutive_timeouts = 0;
+                            result?
+                        }
+                        Err(_) => {
+                            consecutive_timeouts += 1;
+                            let has_open =
+                                state.session_manager.has_open_plan_items(session_id).await;
+                            tracing::warn!(
+                                "LLM generation for session {} timed out after {:?} \
+                                 ({}/{} consecutive); open_plan_items={}",
+                                session_id.0,
+                                dur,
+                                consecutive_timeouts,
+                                MAX_CONSECUTIVE_TIMEOUTS,
+                                has_open
+                            );
+                            if has_open && consecutive_timeouts < MAX_CONSECUTIVE_TIMEOUTS {
+                                // Retry only on timeout, and only while the plan
+                                // has unfinished items: re-query to continue.
+                                continue;
+                            }
+                            // Nothing left to do (empty plan), or we've retried
+                            // too many times: end the turn gracefully rather
+                            // than hanging or looping.
+                            return Ok(if has_open {
+                                format!(
+                                    "(Response generation timed out after {} attempts; \
+                                     some plan items remain open.)",
+                                    MAX_CONSECUTIVE_TIMEOUTS
+                                )
+                            } else {
+                                "(Response generation timed out.)".to_string()
+                            });
+                        }
+                    }
+                }
+                None => {
+                    Self::generate_with_compaction(&state, session_id, &stream_sink, &usage_sink)
+                        .await?
+                }
+            };
 
             // Accumulate per-turn token usage into the session and emit a
             // UsageUpdate notification. No-op when usage is absent.
@@ -3232,6 +3313,8 @@ mod tests {
             compaction: CompactionConfig { enabled: true, keep_recent_messages: 2, max_rounds: 2 },
             context_window: 0,
             cancellations: Default::default(),
+            turn_timeout: None,
+            model: String::new(),
             permissions: Default::default(),
             system_prompt: String::new(),
         };
@@ -3297,6 +3380,8 @@ mod tests {
             compaction: CompactionConfig { enabled: true, keep_recent_messages: 2, max_rounds: 2 },
             context_window: 0,
             cancellations: Default::default(),
+            turn_timeout: None,
+            model: String::new(),
             permissions: Default::default(),
             system_prompt: String::new(),
         };
@@ -3320,7 +3405,9 @@ mod tests {
         );
         // Other summarized middle originals are gone.
         assert!(
-            !after.iter().any(|m| matches!(m, Message::User(u) if u.content == "u1" || u.content == "u2")),
+            !after
+                .iter()
+                .any(|m| matches!(m, Message::User(u) if u.content == "u1" || u.content == "u2")),
             "summarized originals must be dropped"
         );
     }
@@ -3354,6 +3441,8 @@ mod tests {
             compaction: CompactionConfig { enabled: false, keep_recent_messages: 8, max_rounds: 2 },
             context_window: 0,
             cancellations: Default::default(),
+            turn_timeout: None,
+            model: String::new(),
             permissions: Default::default(),
             system_prompt: String::new(),
         };
@@ -3469,6 +3558,7 @@ mod tests {
             CompactionConfig::default(),
             PermissionRuntime::default(),
             String::new(),
+            None,
         )
         .unwrap();
         assert!(server.list_tools().is_empty());
@@ -3493,6 +3583,7 @@ mod tests {
             CompactionConfig::default(),
             PermissionRuntime::default(),
             String::new(),
+            None,
         )
         .unwrap();
         let tools = server.list_tools();
@@ -3518,6 +3609,7 @@ mod tests {
             CompactionConfig::default(),
             PermissionRuntime::default(),
             String::new(),
+            None,
         )
         .unwrap();
         let state = server.state();
@@ -4176,6 +4268,8 @@ mod tests {
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            turn_timeout: None,
+            model: String::new(),
             permissions: Default::default(),
             system_prompt: String::new(),
         };
@@ -4228,6 +4322,8 @@ mod tests {
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            turn_timeout: None,
+            model: String::new(),
             permissions: Default::default(),
             system_prompt: String::new(),
         };
@@ -4280,6 +4376,8 @@ mod tests {
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            turn_timeout: None,
+            model: String::new(),
             permissions: Default::default(),
             system_prompt: String::new(),
         };
@@ -4335,6 +4433,8 @@ mod tests {
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            turn_timeout: None,
+            model: String::new(),
             permissions: Default::default(),
             system_prompt: String::new(),
         };
@@ -4389,6 +4489,8 @@ mod tests {
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            turn_timeout: None,
+            model: String::new(),
             permissions: Default::default(),
             system_prompt: String::new(),
         };
@@ -4473,6 +4575,8 @@ mod tests {
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            turn_timeout: None,
+            model: String::new(),
             permissions: Default::default(),
             system_prompt: String::new(),
         };
@@ -4589,6 +4693,8 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            turn_timeout: None,
+            model: String::new(),
             permissions: Default::default(),
             system_prompt: String::new(),
         };
@@ -4628,6 +4734,8 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            turn_timeout: None,
+            model: String::new(),
             permissions: Default::default(),
             system_prompt: String::new(),
         }
@@ -4651,6 +4759,8 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            turn_timeout: None,
+            model: String::new(),
             permissions: Default::default(),
             system_prompt: "AGENT-PROMPT-XYZ".to_string(),
         };
@@ -4697,6 +4807,8 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            turn_timeout: None,
+            model: String::new(),
             permissions: Default::default(),
             system_prompt: "WORKFLOW-AGENT-PROMPT".to_string(),
         };
@@ -4881,6 +4993,8 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            turn_timeout: None,
+            model: String::new(),
             permissions: Default::default(),
             system_prompt: String::new(),
         };
@@ -4983,6 +5097,8 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            turn_timeout: None,
+            model: String::new(),
             permissions: Default::default(),
             system_prompt: String::new(),
         };
@@ -5093,6 +5209,8 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            turn_timeout: None,
+            model: String::new(),
             permissions: Default::default(),
             system_prompt: String::new(),
         };
@@ -5165,6 +5283,8 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            turn_timeout: None,
+            model: String::new(),
             permissions: Default::default(),
             system_prompt: String::new(),
         };
@@ -5240,6 +5360,8 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            turn_timeout: None,
+            model: String::new(),
             permissions: Default::default(),
             system_prompt: String::new(),
         };
@@ -5310,6 +5432,8 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            turn_timeout: None,
+            model: String::new(),
             permissions: Default::default(),
             system_prompt: String::new(),
         };
@@ -5360,6 +5484,8 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            turn_timeout: None,
+            model: String::new(),
             permissions: Default::default(),
             system_prompt: String::new(),
         };
@@ -6039,6 +6165,8 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            turn_timeout: None,
+            model: String::new(),
             permissions: Default::default(),
             system_prompt: String::new(),
         }
@@ -6142,6 +6270,8 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            turn_timeout: None,
+            model: String::new(),
             permissions: Default::default(),
             system_prompt: String::new(),
         };
@@ -6177,6 +6307,8 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            turn_timeout: None,
+            model: String::new(),
             permissions: Default::default(),
             system_prompt: String::new(),
         };
@@ -6474,6 +6606,8 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            turn_timeout: None,
+            model: String::new(),
             permissions: Default::default(),
             system_prompt: String::new(),
         };
@@ -6520,6 +6654,8 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            turn_timeout: None,
+            model: String::new(),
             permissions: Default::default(),
             system_prompt: String::new(),
         };
@@ -6558,6 +6694,8 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            turn_timeout: None,
+            model: String::new(),
             permissions: Default::default(),
             system_prompt: String::new(),
         };
@@ -6595,6 +6733,8 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            turn_timeout: None,
+            model: String::new(),
             permissions: Default::default(),
             system_prompt: String::new(),
         };
@@ -6635,6 +6775,8 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            turn_timeout: None,
+            model: String::new(),
             permissions: Default::default(),
             system_prompt: String::new(),
         };
@@ -6691,6 +6833,8 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            turn_timeout: None,
+            model: String::new(),
             permissions: Default::default(),
             system_prompt: String::new(),
         };
@@ -6736,6 +6880,8 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            turn_timeout: None,
+            model: String::new(),
             permissions: Default::default(),
             system_prompt: String::new(),
         };
@@ -6782,6 +6928,8 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            turn_timeout: None,
+            model: String::new(),
             permissions: Default::default(),
             system_prompt: String::new(),
         };
@@ -6830,6 +6978,8 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            turn_timeout: None,
+            model: String::new(),
             permissions: Default::default(),
             system_prompt: String::new(),
         };
@@ -6875,6 +7025,8 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            turn_timeout: None,
+            model: String::new(),
             permissions: Default::default(),
             system_prompt: String::new(),
         };
@@ -6902,7 +7054,7 @@ steps:
     // ========================================================================
 
     #[tokio::test]
-    async fn test_pre_restore_session_creates_new_when_not_on_disk() {
+    async fn test_pre_restore_session_no_create_when_not_on_disk() {
         let state = ServerState {
             provider: Arc::new(Mutex::new(MockProvider::new(vec![]))),
             tool_registry: Arc::new(ToolRegistry::new()),
@@ -6915,6 +7067,8 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            turn_timeout: None,
+            model: String::new(),
             permissions: Default::default(),
             system_prompt: "PRELOAD-AGENT-PROMPT".to_string(),
         };
@@ -6925,16 +7079,8 @@ steps:
 
         AcpServer::pre_restore_session(&state).await;
 
-        // Verify session was created
-        assert!(state.session_manager.session_exists(&sid).await);
-
-        // Verify the active agent's system message was injected
-        let messages = state.session_manager.get_messages(&sid).await.unwrap();
-        assert_eq!(messages.len(), 1);
-        match &messages[0] {
-            Message::System(text) => assert!(text.content.contains("PRELOAD-AGENT-PROMPT")),
-            _ => panic!("Expected system message"),
-        }
+        // Session must NOT be created — `--session` is resume-only now.
+        assert!(!state.session_manager.session_exists(&sid).await);
     }
 
     #[tokio::test]
@@ -6951,6 +7097,8 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            turn_timeout: None,
+            model: String::new(),
             permissions: Default::default(),
             system_prompt: String::new(),
         };
@@ -6973,6 +7121,8 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            turn_timeout: None,
+            model: String::new(),
             permissions: Default::default(),
             system_prompt: String::new(),
         };
@@ -7010,6 +7160,8 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            turn_timeout: None,
+            model: String::new(),
             permissions: Default::default(),
             system_prompt: String::new(),
         };
@@ -7038,6 +7190,8 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            turn_timeout: None,
+            model: String::new(),
             permissions: Default::default(),
             system_prompt: String::new(),
         };
@@ -7065,6 +7219,7 @@ steps:
             CompactionConfig::default(),
             PermissionRuntime::default(),
             String::new(),
+            None,
         )
         .unwrap();
         assert_eq!(server.state().preload_session_id, Some("my-session".to_string()));
@@ -7088,6 +7243,7 @@ steps:
             CompactionConfig::default(),
             PermissionRuntime::default(),
             String::new(),
+            None,
         )
         .unwrap();
         assert_eq!(server.state().preload_session_id, None);
@@ -7161,6 +7317,8 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            turn_timeout: None,
+            model: String::new(),
             permissions: Default::default(),
             system_prompt: String::new(),
         };
@@ -7231,6 +7389,8 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            turn_timeout: None,
+            model: String::new(),
             permissions: Default::default(),
             system_prompt: String::new(),
         };
@@ -7301,6 +7461,8 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            turn_timeout: None,
+            model: String::new(),
             permissions: Default::default(),
             system_prompt: String::new(),
         };
@@ -7360,6 +7522,8 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            turn_timeout: None,
+            model: String::new(),
             permissions: Default::default(),
             system_prompt: String::new(),
         };
@@ -7424,6 +7588,8 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 128_000,
             cancellations: Default::default(),
+            turn_timeout: None,
+            model: String::new(),
             permissions: Default::default(),
             system_prompt: String::new(),
         };
@@ -7488,6 +7654,8 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            turn_timeout: None,
+            model: String::new(),
             permissions: Default::default(),
             system_prompt: String::new(),
         };
@@ -7695,6 +7863,8 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            turn_timeout: None,
+            model: String::new(),
             permissions: crate::acp_permission::PermissionRuntime::new(
                 crate::config::PermissionMode::Ask,
                 drift_core::permissions::PermissionSet::new(),
@@ -7782,6 +7952,8 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            turn_timeout: None,
+            model: String::new(),
             permissions: crate::acp_permission::PermissionRuntime::new(
                 crate::config::PermissionMode::Ask,
                 drift_core::permissions::PermissionSet::new(),
@@ -7878,6 +8050,8 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            turn_timeout: None,
+            model: String::new(),
             permissions: crate::acp_permission::PermissionRuntime::new(
                 crate::config::PermissionMode::Ask,
                 drift_core::permissions::PermissionSet::new(),
@@ -8047,6 +8221,8 @@ steps:
             compaction: CompactionConfig { enabled: false, keep_recent_messages: 2, max_rounds: 2 },
             context_window: 0,
             cancellations: Default::default(),
+            turn_timeout: None,
+            model: String::new(),
             permissions: Default::default(),
             system_prompt: String::new(),
         };
@@ -8138,6 +8314,8 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            turn_timeout: None,
+            model: String::new(),
             permissions: Default::default(),
             system_prompt: String::new(),
         };
@@ -8213,6 +8391,8 @@ steps:
             compaction: CompactionConfig { enabled: false, keep_recent_messages: 2, max_rounds: 2 },
             context_window: 0,
             cancellations: Default::default(),
+            turn_timeout: None,
+            model: String::new(),
             permissions: Default::default(),
             system_prompt: String::new(),
         };
