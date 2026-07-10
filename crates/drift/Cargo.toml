@@ -2,10 +2,26 @@
 name = "drift"
 version = "0.1.0"
 edition = "2024"
+description = "A composable AI agent built in pure Rust, speaking ACP (Agent Client Protocol) over stdio."
+license = "MIT"
 
 [[bin]]
 name = "drift"
 path = "src/main.rs"
+
+[package.metadata.deb]
+maintainer = "Drift Contributors <noreply@users.noreply.github.com>"
+copyright = "2026, Drift Contributors"
+extended-description = """\
+Drift is a composable AI agent built in pure Rust. It runs as an ACP \
+(Agent Client Protocol) agent over stdio, and also provides an interactive \
+terminal chat mode for direct human use."""
+section = "utils"
+priority = "optional"
+depends = "$auto"
+assets = [
+    ["target/release/drift", "usr/bin/", "755"],
+]
 
 [dependencies]
 clap = { workspace = true }

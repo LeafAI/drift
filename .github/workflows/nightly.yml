@@ -1,0 +1,88 @@
+name: Nightly
+
+on:
+  schedule:
+    # 18:00 UTC daily
+    - cron: '0 18 * * *'
+  workflow_dispatch: {}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Install build dependencies
+        # dpkg-dev provides dpkg-shlibdeps, which cargo-deb's `depends = "$auto"`
+        # needs to resolve real runtime library dependencies (e.g. libc, libssl)
+        # into the package's control file — without it the .deb builds but
+        # silently declares no dependencies at all.
+        run: sudo apt-get update && sudo apt-get install -y pkg-config libssl-dev dpkg-dev
+
+      # taiki-e/install-action's cargo-deb manifest only ships x86_64-linux
+      # prebuilt binaries (no aarch64), so it can't cover both matrix
+      # entries — install from source instead, which works identically on
+      # both architectures.
+      - name: Install cargo-deb
+        run: cargo install cargo-deb --locked
+
+      - name: Build .deb package
+        run: |
+          cargo deb -p drift --target ${{ matrix.target }} \
+            --deb-version "0.1.0~nightly.$(date -u +%Y%m%d)+${GITHUB_SHA::7}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: drift-deb-${{ matrix.target }}
+          # cargo-deb always writes to target/debian/ regardless of --target
+          # (only the built binary's source path is target-triple-namespaced,
+          # not the .deb output directory) — verified against its source.
+          path: target/debian/*.deb
+          retention-days: 2
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: drift-deb-*
+          merge-multiple: true
+
+      # Nightly is a single rolling release: delete yesterday's release and
+      # tag first so today's build fully replaces it rather than piling up
+      # one release per day.
+      - name: Replace the rolling nightly release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete nightly --yes --cleanup-tag || true
+          gh release create nightly dist/*.deb \
+            --title "Nightly build ($(date -u +%Y-%m-%d))" \
+            --notes "Automated nightly .deb build from commit ${GITHUB_SHA}. This release is replaced daily — only the latest nightly build is kept." \
+            --prerelease \
+            --target "${GITHUB_SHA}"
