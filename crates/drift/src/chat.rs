@@ -137,24 +137,49 @@ pub(crate) async fn run_chat(args: AcpArgs) -> Result<(), Box<dyn Error>> {
             .ok();
     }
 
+    let use_color = crate::chat_color::stdout_supports_color();
+
     let history = state.session_manager.get_messages(&session_id).await.unwrap_or_default();
     let kept_history = render_kept_history(&history);
     println!(
-        "[🌊 {session_id_str} · model: {} · messages: {} — type 'exit' or Ctrl-D to quit.]\n",
-        state.model,
-        kept_history.len()
+        "{}",
+        crate::chat_color::bold(
+            use_color,
+            &format!(
+                "[🌊 {session_id_str} · model: {} · messages: {} — type 'exit' or Ctrl-D to quit.]",
+                state.model,
+                kept_history.len()
+            )
+        )
     );
+    println!();
 
     if !kept_history.is_empty() {
-        println!("── conversation so far ──");
+        println!("{}", crate::chat_color::dim(use_color, "── conversation so far ──"));
         for line in &kept_history {
-            println!("{line}");
+            println!("{}", crate::chat_color::dim(use_color, line));
         }
         println!();
     }
 
     let mut editor = rustyline::DefaultEditor::new()?;
     let ask_mode = state.permissions.mode == crate::config::PermissionMode::Ask;
+
+    // Ctrl-C's only job in chat mode is killing a running `!<command>`
+    // escape: if one is executing, Ctrl-C terminates it outright; otherwise
+    // (nothing running, or extra presses once a kill is already in flight)
+    // it does nothing at all — no turn cancellation, no exiting the process.
+    // Installing a handler for this at all permanently replaces the
+    // process-wide default SIGINT disposition (kill the process) for the
+    // rest of this run — that's fine here since the desired behavior for
+    // "nothing running" is already a no-op. Rustyline's own Ctrl-C handling
+    // at the `> ` prompt is unaffected: it puts the terminal in raw mode for
+    // the duration of `readline()`, which disables the terminal driver's
+    // signal generation entirely, so a Ctrl-C typed there never reaches this
+    // OS-level watcher in the first place — confirmed by driving a real pty
+    // in manual testing.
+    let (sh_pid_tx, sh_pid_rx) = tokio::sync::watch::channel::<Option<u32>>(None);
+    spawn_ctrl_c_watcher(sh_pid_rx, use_color);
 
     loop {
         let line = match editor.readline("> ") {
@@ -173,11 +198,29 @@ pub(crate) async fn run_chat(args: AcpArgs) -> Result<(), Box<dyn Error>> {
         }
 
         if let Some(parsed) = crate::slash::parse_slash(trimmed) {
+            let is_help = parsed == Ok(crate::slash::SlashCommand::Help);
             let reply = match parsed {
                 Ok(cmd) => crate::slash::dispatch(&state, &session_id, cmd, &None).await,
                 Err(usage) => usage,
             };
             println!("{reply}");
+            if is_help {
+                println!();
+                println!("Terminal chat mode only:");
+                println!(
+                    "  !<command>   Run a shell command directly. Ctrl-C terminates it (no effect otherwise)."
+                );
+                println!("  exit, quit, Ctrl-D   End the session.");
+            }
+            continue;
+        }
+
+        if let Some(command) = parse_shell_escape(trimmed) {
+            if command.is_empty() {
+                println!("Usage: !<command>");
+            } else {
+                run_shell_escape(command, use_color, &sh_pid_tx).await;
+            }
             continue;
         }
 
@@ -186,7 +229,13 @@ pub(crate) async fn run_chat(args: AcpArgs) -> Result<(), Box<dyn Error>> {
             .add_message(&session_id, Message::User(trimmed.to_string().into()))
             .await
         {
-            eprintln!("Warning: failed to record message: {e}");
+            eprintln!(
+                "{}",
+                crate::chat_color::red(
+                    crate::chat_color::stderr_supports_color(),
+                    &format!("Warning: failed to record message: {e}")
+                )
+            );
         }
 
         let (usage_tx, mut usage_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -258,7 +307,10 @@ pub(crate) async fn run_chat(args: AcpArgs) -> Result<(), Box<dyn Error>> {
                                 if !thinking.is_empty() {
                                     print_line(
                                         &mut mid_line,
-                                        &format!("💭 thinking: {}", std::mem::take(&mut thinking)),
+                                        &crate::chat_color::dim(
+                                            use_color,
+                                            &format!("💭 thinking: {}", std::mem::take(&mut thinking)),
+                                        ),
                                     );
                                 }
                                 flush_deadline = None;
@@ -270,7 +322,10 @@ pub(crate) async fn run_chat(args: AcpArgs) -> Result<(), Box<dyn Error>> {
                                 if !thinking.is_empty() {
                                     print_line(
                                         &mut mid_line,
-                                        &format!("💭 thinking: {}", std::mem::take(&mut thinking)),
+                                        &crate::chat_color::dim(
+                                            use_color,
+                                            &format!("💭 thinking: {}", std::mem::take(&mut thinking)),
+                                        ),
                                     );
                                 }
                                 stream_open = false;
@@ -280,14 +335,19 @@ pub(crate) async fn run_chat(args: AcpArgs) -> Result<(), Box<dyn Error>> {
                     _ = async { tokio::time::sleep_until(flush_deadline.unwrap()).await }, if flush_deadline.is_some() => {
                         print_line(
                             &mut mid_line,
-                            &format!("💭 thinking: {}", std::mem::take(&mut thinking)),
+                            &crate::chat_color::dim(
+                                use_color,
+                                &format!("💭 thinking: {}", std::mem::take(&mut thinking)),
+                            ),
                         );
                         flush_deadline = None;
                     }
                     notification = usage_rx.recv(), if usage_open => {
                         match notification {
                             Some(n) => {
-                                if let Some(text) = crate::chat_render::render_notification(&n) {
+                                if let Some(text) =
+                                    crate::chat_render::render_notification(&n, use_color)
+                                {
                                     print_line(&mut mid_line, &text);
                                 }
                             }
@@ -297,9 +357,15 @@ pub(crate) async fn run_chat(args: AcpArgs) -> Result<(), Box<dyn Error>> {
                     request = prompt_rx.recv() => {
                         match request {
                             Some(PromptRequest::Permission { header, args_line, reply }) => {
-                                print_line(&mut mid_line, &header);
-                                println!("{args_line}");
-                                println!("[y]es-once / [a]lways / [n]o-once / [N]ever");
+                                print_line(&mut mid_line, &crate::chat_color::yellow(use_color, &header));
+                                println!("{}", crate::chat_color::dim(use_color, &args_line));
+                                println!(
+                                    "{}",
+                                    crate::chat_color::dim(
+                                        use_color,
+                                        "[y]es-once / [a]lways / [n]o-once / [N]ever"
+                                    )
+                                );
                                 print!("> ");
                                 let _ = std::io::stdout().flush();
                                 // A real terminal echoes the typed answer + Enter, but
@@ -315,9 +381,18 @@ pub(crate) async fn run_chat(args: AcpArgs) -> Result<(), Box<dyn Error>> {
                                 let _ = reply.send(map_permission_answer(&answer));
                             }
                             Some(PromptRequest::Question { question, options, reply }) => {
-                                print_line(&mut mid_line, &format!("❓ {question}"));
+                                print_line(
+                                    &mut mid_line,
+                                    &crate::chat_color::yellow(use_color, &format!("❓ {question}")),
+                                );
                                 for (i, opt) in options.iter().enumerate() {
-                                    println!("  [{}] {}", i + 1, opt);
+                                    println!(
+                                        "{}",
+                                        crate::chat_color::dim(
+                                            use_color,
+                                            &format!("  [{}] {}", i + 1, opt)
+                                        )
+                                    );
                                 }
                                 print!("> ");
                                 let _ = std::io::stdout().flush();
@@ -361,8 +436,15 @@ pub(crate) async fn run_chat(args: AcpArgs) -> Result<(), Box<dyn Error>> {
         // Save messages to disk after each turn, mirroring the ACP path
         // (acp_server.rs) — without this, a resumed session's history is
         // empty even though the in-memory conversation happened.
+        let use_stderr_color = crate::chat_color::stderr_supports_color();
         if let Err(e) = state.session_manager.save_messages(&session_id).await {
-            eprintln!("Warning: failed to save session messages: {e}");
+            eprintln!(
+                "{}",
+                crate::chat_color::red(
+                    use_stderr_color,
+                    &format!("Warning: failed to save session messages: {e}")
+                )
+            );
         }
 
         if mid_line {
@@ -372,17 +454,143 @@ pub(crate) async fn run_chat(args: AcpArgs) -> Result<(), Box<dyn Error>> {
             println!();
         }
         match result {
-            None => println!("(cancelled)"),
+            None => println!("{}", crate::chat_color::yellow(use_color, "(cancelled)")),
             Some(Ok(final_text)) => {
                 if !state.stream && !final_text.is_empty() {
                     println!("{final_text}");
                 }
             }
-            Some(Err(e)) => eprintln!("Error: {e}"),
+            Some(Err(e)) => {
+                eprintln!("{}", crate::chat_color::red(use_stderr_color, &format!("Error: {e}")))
+            }
         }
     }
 
     Ok(())
+}
+
+/// Spawns the Ctrl-C watcher described in `run_chat`: runs for the whole
+/// session's lifetime, killing the currently-running `!<command>` child (if
+/// any) on each Ctrl-C and doing nothing at all otherwise.
+fn spawn_ctrl_c_watcher(mut sh_pid_rx: tokio::sync::watch::Receiver<Option<u32>>, use_color: bool) {
+    tokio::spawn(async move {
+        loop {
+            if tokio::signal::ctrl_c().await.is_err() {
+                continue;
+            }
+            let active_pid = *sh_pid_rx.borrow_and_update();
+            if let Some(pid) = active_pid {
+                println!("{}", crate::chat_color::yellow(use_color, "killing command"));
+                kill_shell_child(pid).await;
+            }
+        }
+    });
+}
+
+/// Recognizes a `!<command>` escape line, returning the trimmed command text
+/// (which may be empty, meaning no command was given after `!`). Returns
+/// `None` if the line doesn't start with `!` at all.
+fn parse_shell_escape(trimmed: &str) -> Option<&str> {
+    trimmed.strip_prefix('!').map(str::trim)
+}
+
+/// Kills a `!<command>` child's process group (unix) or the child itself
+/// (elsewhere) outright. One Ctrl-C is a definitive "stop it", not a
+/// negotiation, so this always sends the signal the target can't ignore —
+/// there's no escalation, since a second Ctrl-C while nothing is running
+/// (including right after this one fires) does nothing. Takes a bare pid
+/// rather than `&mut Child` so the caller (the Ctrl-C watcher, a separate
+/// task from the one awaiting `child.wait()`) never needs to share mutable
+/// access to the `Child`.
+async fn kill_shell_child(pid: u32) {
+    #[cfg(unix)]
+    {
+        let _ =
+            tokio::process::Command::new("kill").arg("-KILL").arg(format!("-{pid}")).status().await;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::process::Command::new("taskkill")
+            .arg("/PID")
+            .arg(pid.to_string())
+            .arg("/F")
+            .status()
+            .await;
+    }
+}
+
+/// Runs a `!<command>` escape: spawns the command directly via `sh -c`,
+/// bypassing the LLM/tool loop and its permission prompt entirely, since the
+/// human typed it themselves and is watching it run. Stdio is inherited
+/// (tokio's default) so it behaves like a normal foreground command — it can
+/// print interactively and read from stdin. The child is placed in its own
+/// process group (unix) so a terminal-generated Ctrl-C reaches only drift's
+/// own process, not the child; `spawn_ctrl_c_watcher` forwards it explicitly
+/// via `sh_pid_tx`/`kill_shell_child` instead.
+async fn run_shell_escape(
+    command: &str,
+    use_color: bool,
+    sh_pid_tx: &tokio::sync::watch::Sender<Option<u32>>,
+) {
+    let mut cmd = tokio::process::Command::new("sh");
+    cmd.arg("-c").arg(command);
+    #[cfg(unix)]
+    cmd.process_group(0);
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!(
+                "{}",
+                crate::chat_color::red(
+                    crate::chat_color::stderr_supports_color(),
+                    &format!("Failed to spawn command: {e}")
+                )
+            );
+            return;
+        }
+    };
+
+    let _ = sh_pid_tx.send(child.id());
+    let status = child.wait().await;
+    let _ = sh_pid_tx.send(None);
+
+    match status {
+        Ok(s) if s.success() => {
+            println!("{}", crate::chat_color::green(use_color, "✅ command completed"));
+        }
+        Ok(s) => {
+            println!(
+                "{}",
+                crate::chat_color::red(
+                    use_color,
+                    &format!("❌ command exited: {}", describe_exit(&s))
+                )
+            );
+        }
+        Err(e) => {
+            println!(
+                "{}",
+                crate::chat_color::red(use_color, &format!("❌ failed to wait for command: {e}"))
+            );
+        }
+    }
+}
+
+/// Describes an `ExitStatus` as `code N` or (unix only) `signal N`, for the
+/// `!sh` completion message.
+fn describe_exit(status: &std::process::ExitStatus) -> String {
+    if let Some(code) = status.code() {
+        return format!("code {code}");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(sig) = status.signal() {
+            return format!("signal {sig}");
+        }
+    }
+    "unknown".to_string()
 }
 
 /// Index of the first message after the most recent compaction summary, or
@@ -484,5 +692,33 @@ mod tests {
     fn render_kept_history_returns_empty_for_fresh_session() {
         let messages = vec![system("sys")];
         assert!(render_kept_history(&messages).is_empty());
+    }
+
+    #[test]
+    fn parse_shell_escape_recognizes_bare_and_argumented_forms() {
+        assert_eq!(parse_shell_escape("!"), Some(""));
+        assert_eq!(parse_shell_escape("!echo hi"), Some("echo hi"));
+        assert_eq!(parse_shell_escape("!   echo hi  "), Some("echo hi"));
+        assert_eq!(parse_shell_escape("! "), Some(""));
+    }
+
+    #[test]
+    fn parse_shell_escape_rejects_non_shell_lines() {
+        assert_eq!(parse_shell_escape("hello"), None);
+        assert_eq!(parse_shell_escape("/compact"), None);
+    }
+
+    #[test]
+    fn describes_exit_code() {
+        let status = std::process::Command::new("sh").arg("-c").arg("exit 3").status().unwrap();
+        assert_eq!(describe_exit(&status), "code 3");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn describes_exit_signal() {
+        let status =
+            std::process::Command::new("sh").arg("-c").arg("kill -TERM $$").status().unwrap();
+        assert_eq!(describe_exit(&status), "signal 15");
     }
 }
