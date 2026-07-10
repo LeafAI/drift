@@ -7,6 +7,7 @@ pub mod acp_permission;
 pub mod acp_server;
 pub mod agents;
 pub mod chat;
+pub mod chat_color;
 pub mod chat_prompt;
 pub mod chat_render;
 pub mod config;

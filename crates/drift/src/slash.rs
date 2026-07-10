@@ -23,6 +23,8 @@ pub enum SlashCommand {
     Mark { indices: Vec<usize> },
     /// `/unmark n[,n..]` — allow the given messages to be compacted again.
     Unmark { indices: Vec<usize> },
+    /// `/help` — list the available commands.
+    Help,
 }
 
 fn recent_usage() -> String {
@@ -97,6 +99,7 @@ pub fn parse_slash(text: &str) -> Option<Result<SlashCommand, String>> {
             })),
             _ => Some(Err(mark_usage(name))),
         },
+        "help" => Some(Ok(SlashCommand::Help)),
         other => Some(Err(format!("Unknown command: /{other}"))),
     }
 }
@@ -113,7 +116,25 @@ pub fn command_specs() -> Vec<AvailableCommand> {
             .input(AvailableCommandInput::Unstructured(UnstructuredCommandInput::new("n[,n..]"))),
         AvailableCommand::new("unmark", "Allow messages to be compacted again.")
             .input(AvailableCommandInput::Unstructured(UnstructuredCommandInput::new("n[,n..]"))),
+        AvailableCommand::new("help", "List the available commands."),
     ]
+}
+
+/// Renders the shared help text listing every command in [`command_specs`],
+/// e.g. `/compact — Summarize older messages to free up context.`. Both ACP
+/// and chat mode dispatch this identically; chat mode appends its own
+/// terminal-only extras (`!sh`, `exit`/`quit`) after calling this.
+fn render_help() -> String {
+    let mut out = String::from("Available commands:\n");
+    for spec in command_specs() {
+        let hint = match &spec.input {
+            Some(AvailableCommandInput::Unstructured(u)) => format!(" {}", u.hint),
+            _ => String::new(),
+        };
+        out.push_str(&format!("  /{}{hint} — {}\n", spec.name, spec.description));
+    }
+    out.pop(); // drop the trailing newline; callers println! the whole reply
+    out
 }
 
 fn join_nums(nums: &[usize]) -> String {
@@ -192,6 +213,7 @@ pub async fn dispatch(
             }
             reply
         }
+        SlashCommand::Help => render_help(),
     }
 }
 
@@ -224,6 +246,7 @@ mod tests {
         assert!(
             matches!(parse_slash("/unmark 3, 5"), Some(Ok(SlashCommand::Unmark { indices })) if indices == vec![3,5])
         );
+        assert!(matches!(parse_slash("/help"), Some(Ok(SlashCommand::Help))));
     }
 
     #[test]
@@ -233,5 +256,24 @@ mod tests {
         assert!(matches!(parse_slash("/mark"), Some(Err(_)))); // empty list
         assert!(matches!(parse_slash("/recent 3 99999999"), Some(Err(_)))); // bad timestamp
         assert!(matches!(parse_slash("/bogus"), Some(Err(_))));
+    }
+
+    #[test]
+    fn command_specs_lists_help_alongside_the_rest() {
+        let specs = command_specs();
+        let names: Vec<&str> = specs.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, vec!["compact", "recent", "mark", "unmark", "help"]);
+    }
+
+    #[test]
+    fn render_help_mentions_every_command_by_name() {
+        let text = render_help();
+        for spec in command_specs() {
+            assert!(
+                text.contains(&format!("/{}", spec.name)),
+                "missing /{} in help text",
+                spec.name
+            );
+        }
     }
 }

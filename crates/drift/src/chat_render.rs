@@ -2,6 +2,7 @@
 //! in place of the JSON-RPC serialization the ACP transport performs.
 
 use crate::acp_server::format_token_count;
+use crate::chat_color::{cyan, dim, green, red, yellow};
 use agent_client_protocol::schema::{
     ContentBlock, ContentChunk, SessionNotification, SessionUpdate, TextContent, ToolCall,
     ToolCallStatus, ToolCallUpdate, UsageUpdate,
@@ -18,43 +19,51 @@ fn text_of(chunk: &ContentChunk) -> String {
 /// Returns `None` for variants chat mode doesn't render (command-list
 /// updates are static and known at compile time via
 /// `crate::slash::command_specs()`, so they need no rendering).
-pub fn render_notification(notification: &SessionNotification) -> Option<String> {
+pub fn render_notification(notification: &SessionNotification, use_color: bool) -> Option<String> {
     match &notification.update {
         SessionUpdate::AgentMessageChunk(chunk) => Some(text_of(chunk)),
         SessionUpdate::AgentThoughtChunk(chunk) => {
             let text = text_of(chunk);
-            if text.is_empty() { None } else { Some(format!("💭 thinking: {text}")) }
+            if text.is_empty() {
+                None
+            } else {
+                Some(dim(use_color, &format!("💭 thinking: {text}")))
+            }
         }
-        SessionUpdate::ToolCall(tc) => Some(render_tool_call_start(tc)),
-        SessionUpdate::ToolCallUpdate(update) => Some(render_tool_call_update(update)),
-        SessionUpdate::UsageUpdate(usage) => Some(render_usage_update(usage)),
+        SessionUpdate::ToolCall(tc) => Some(render_tool_call_start(tc, use_color)),
+        SessionUpdate::ToolCallUpdate(update) => Some(render_tool_call_update(update, use_color)),
+        SessionUpdate::UsageUpdate(usage) => Some(render_usage_update(usage, use_color)),
         _ => None,
     }
 }
 
-fn render_usage_update(usage: &UsageUpdate) -> String {
+fn render_usage_update(usage: &UsageUpdate, use_color: bool) -> String {
     if usage.size == 0 {
-        return format!("📊 context: {} tokens used", format_token_count(usage.used));
+        return dim(
+            use_color,
+            &format!("📊 context: {} tokens used", format_token_count(usage.used)),
+        );
     }
     let pct = (usage.used * 100 / usage.size).min(100);
-    format!(
+    let line = format!(
         "📊 context: {} / {} ({pct}%)",
         format_token_count(usage.used),
         format_token_count(usage.size)
-    )
+    );
+    if pct >= 90 { red(use_color, &line) } else { dim(use_color, &line) }
 }
 
-fn render_tool_call_start(tc: &ToolCall) -> String {
+fn render_tool_call_start(tc: &ToolCall, use_color: bool) -> String {
     let args = serde_json::to_string(&tc.raw_input).unwrap_or_default();
-    format!("🔧 running {}({})", tc.title, args)
+    cyan(use_color, &format!("🔧 running {}({})", tc.title, args))
 }
 
-fn render_tool_call_update(update: &ToolCallUpdate) -> String {
+fn render_tool_call_update(update: &ToolCallUpdate, use_color: bool) -> String {
     let name_or_id = update.tool_call_id.0.to_string();
     match update.fields.status {
-        Some(ToolCallStatus::Completed) => format!("✅ {name_or_id}"),
-        Some(ToolCallStatus::Failed) => format!("❌ {name_or_id}"),
-        _ => format!("⏳ {name_or_id} (in progress)"),
+        Some(ToolCallStatus::Completed) => green(use_color, &format!("✅ {name_or_id}")),
+        Some(ToolCallStatus::Failed) => red(use_color, &format!("❌ {name_or_id}")),
+        _ => yellow(use_color, &format!("⏳ {name_or_id} (in progress)")),
     }
 }
 
@@ -74,19 +83,19 @@ mod tests {
     #[test]
     fn renders_agent_message_chunk_as_plain_text() {
         let n = notif(SessionUpdate::AgentMessageChunk(text_chunk("Hello there")));
-        assert_eq!(render_notification(&n), Some("Hello there".to_string()));
+        assert_eq!(render_notification(&n, false), Some("Hello there".to_string()));
     }
 
     #[test]
     fn renders_agent_thought_chunk_with_prefix() {
         let n = notif(SessionUpdate::AgentThoughtChunk(text_chunk("pondering")));
-        assert_eq!(render_notification(&n), Some("💭 thinking: pondering".to_string()));
+        assert_eq!(render_notification(&n, false), Some("💭 thinking: pondering".to_string()));
     }
 
     #[test]
     fn empty_thought_chunk_renders_nothing() {
         let n = notif(SessionUpdate::AgentThoughtChunk(text_chunk("")));
-        assert_eq!(render_notification(&n), None);
+        assert_eq!(render_notification(&n, false), None);
     }
 
     #[test]
@@ -96,7 +105,7 @@ mod tests {
             .status(ToolCallStatus::InProgress)
             .raw_input(serde_json::json!({"path": "/tmp/x"}));
         let n = notif(SessionUpdate::ToolCall(tc));
-        let rendered = render_notification(&n).unwrap();
+        let rendered = render_notification(&n, false).unwrap();
         assert!(rendered.starts_with("🔧 running file_read("));
         assert!(rendered.contains("/tmp/x"));
     }
@@ -106,7 +115,7 @@ mod tests {
         let fields = ToolCallUpdateFields::new().status(ToolCallStatus::Completed);
         let update = ToolCallUpdate::new("call-1", fields);
         let n = notif(SessionUpdate::ToolCallUpdate(update));
-        assert_eq!(render_notification(&n), Some("✅ call-1".to_string()));
+        assert_eq!(render_notification(&n, false), Some("✅ call-1".to_string()));
     }
 
     #[test]
@@ -114,24 +123,53 @@ mod tests {
         let fields = ToolCallUpdateFields::new().status(ToolCallStatus::Failed);
         let update = ToolCallUpdate::new("call-1", fields);
         let n = notif(SessionUpdate::ToolCallUpdate(update));
-        assert_eq!(render_notification(&n), Some("❌ call-1".to_string()));
+        assert_eq!(render_notification(&n, false), Some("❌ call-1".to_string()));
     }
 
     #[test]
     fn renders_usage_update_with_percentage_when_size_known() {
         let n = notif(SessionUpdate::UsageUpdate(UsageUpdate::new(1_200, 128_000)));
-        assert_eq!(render_notification(&n), Some("📊 context: 1.2K / 128K (0%)".to_string()));
+        assert_eq!(
+            render_notification(&n, false),
+            Some("📊 context: 1.2K / 128K (0%)".to_string())
+        );
     }
 
     #[test]
     fn renders_usage_update_without_percentage_when_size_unknown() {
         let n = notif(SessionUpdate::UsageUpdate(UsageUpdate::new(512, 0)));
-        assert_eq!(render_notification(&n), Some("📊 context: 512 tokens used".to_string()));
+        assert_eq!(render_notification(&n, false), Some("📊 context: 512 tokens used".to_string()));
     }
 
     #[test]
     fn renders_usage_update_percentage_clamped_to_100() {
         let n = notif(SessionUpdate::UsageUpdate(UsageUpdate::new(200_000, 128_000)));
-        assert_eq!(render_notification(&n), Some("📊 context: 200K / 128K (100%)".to_string()));
+        assert_eq!(
+            render_notification(&n, false),
+            Some("📊 context: 200K / 128K (100%)".to_string())
+        );
+    }
+
+    #[test]
+    fn renders_usage_update_in_red_when_pct_at_least_90() {
+        let n = notif(SessionUpdate::UsageUpdate(UsageUpdate::new(115_200, 128_000)));
+        let rendered = render_notification(&n, true).unwrap();
+        assert!(rendered.starts_with("\x1b[31m"));
+        assert!(rendered.ends_with("\x1b[0m"));
+    }
+
+    #[test]
+    fn renders_tool_call_start_in_cyan_when_color_enabled() {
+        let tc = ToolCall::new("call-1", "file_read").kind(ToolKind::Read);
+        let n = notif(SessionUpdate::ToolCall(tc));
+        let rendered = render_notification(&n, true).unwrap();
+        assert!(rendered.starts_with("\x1b[36m"));
+        assert!(rendered.ends_with("\x1b[0m"));
+    }
+
+    #[test]
+    fn plain_message_chunk_never_gets_colored() {
+        let n = notif(SessionUpdate::AgentMessageChunk(text_chunk("Hello there")));
+        assert_eq!(render_notification(&n, true), Some("Hello there".to_string()));
     }
 }
