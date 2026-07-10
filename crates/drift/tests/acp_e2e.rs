@@ -3062,3 +3062,102 @@ async fn chat_binary_separates_streamed_reply_from_usage_line() {
         );
     }
 }
+
+/// Regression test: `chat_prompt.rs`'s `TerminalPermissionPrompter` used to
+/// print its own prompt directly from an unrelated `spawn_blocking` closure,
+/// racing with the merged render task that prints thinking/tool-call/usage
+/// lines — observed as `"> 💭 thinking: ..."`, a thinking notification glued
+/// onto the same line as the "> " input indicator. Routing permission
+/// prompts through the same ordered queue as everything else guarantees
+/// mutual exclusion: no two of {thinking, tool-call, permission-prompt,
+/// usage} lines can ever land on the same terminal line, regardless of the
+/// real-time order the underlying events actually resolve in (which the
+/// printer's own reasoning-coalescing debounce can still reorder relative to
+/// a tool call's permission prompt — that reordering is expected and is not
+/// what this test checks; only that it can never produce a glued line).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn chat_binary_never_glues_permission_prompt_to_other_output() {
+    let mock = MockServer::start().await;
+
+    // Cycle 1: thinking, then a shell_exec tool call (a permission gap under
+    // ask mode) — thinking_delta must arrive before the tool_use block, same
+    // as `aggregate_sse_stream_collects_text_reasoning_and_tool_call` proves
+    // the compat parser already forwards them in that order.
+    let tool_call_sse = "event: content_block_delta\n\
+         data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"I should check by running a command.\"}}\n\n\
+         event: content_block_start\n\
+         data: {\"type\":\"content_block_start\",\"content_block\":{\"type\":\"tool_use\",\"id\":\"call_1\",\"name\":\"shell_exec\"}}\n\n\
+         event: content_block_delta\n\
+         data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"command\\\":\\\"echo hi\\\"}\"}}\n\n\
+         event: content_block_stop\n\
+         data: {}\n\n\
+         event: message_delta\n\
+         data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":10}}\n\n\
+         event: message_stop\n\
+         data: {}\n\n";
+    // Cycle 2 (higher priority): once the tool executes, its result is fed
+    // back; reply with a plain-text SSE so the turn ends.
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .and(body_string_contains("Tool result for shell_exec"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(SSE_BODY, "text/event-stream"))
+        .with_priority(1)
+        .mount(&mock)
+        .await;
+    // Cycle 1 (fallback): the tool-call SSE above.
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(tool_call_sse, "text/event-stream"))
+        .mount(&mock)
+        .await;
+
+    let home = TempDir::new().unwrap();
+    write_ask_anthropic_compat_config(home.path(), &format!("{}/v1", mock.uri()));
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_drift"))
+        .args(["--log-level", "error", "chat", "--no-session-persistence", "--stream"])
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn drift chat --stream");
+
+    let mut stdin = child.stdin.take().expect("stdin");
+    // "check something" triggers the tool call; "a" answers the permission
+    // prompt (allow-always); "exit" ends the session on the next turn.
+    stdin.write_all(b"check something\na\nexit\n").await.expect("write stdin");
+    drop(stdin);
+
+    let mut stdout = child.stdout.take().expect("stdout");
+    let mut output = String::new();
+    tokio::io::AsyncReadExt::read_to_string(&mut stdout, &mut output).await.expect("read stdout");
+    let _ = timeout(Duration::from_secs(10), child.wait()).await;
+
+    assert!(output.contains("💭 thinking:"), "expected a thinking line to print, got: {output:?}");
+    assert!(
+        output.contains("requires permission"),
+        "expected a permission prompt to print, got: {output:?}"
+    );
+    assert!(output.contains("✅ call_1"), "expected the tool call to complete, got: {output:?}");
+
+    // The exact bug reported: a thinking notification (or any other line)
+    // landing glued onto the same line as the "> " input indicator.
+    for line in output.lines() {
+        let is_prompt_line = line.trim_start().starts_with('>');
+        assert!(
+            !(is_prompt_line && line.len() > 2),
+            "the '> ' input indicator must never share a line with anything else, got line: {line:?}"
+        );
+        assert!(
+            !(line.contains("💭 thinking:") && line.contains("requires permission")),
+            "thinking must never share a line with the permission prompt, got line: {line:?}"
+        );
+        assert!(
+            !(line.contains("💭 thinking:") && line.contains('✅')),
+            "thinking must never share a line with a tool-call completion, got line: {line:?}"
+        );
+    }
+}

@@ -4,7 +4,10 @@
 
 use crate::acp_permission::PermissionRuntime;
 use crate::acp_server::{AcpServer, CancelToken, ServerState};
-use crate::chat_prompt::{TerminalPermissionPrompter, TerminalUserPrompter};
+use crate::chat_prompt::{
+    PromptRequest, TerminalPermissionPrompter, TerminalUserPrompter, map_permission_answer,
+    map_question_answer, read_line_blocking,
+};
 use crate::config;
 use crate::{AcpArgs, auto_connect_mcp_servers, build_tool_registry, derive_project_name};
 use aisdk::core::messages::Message;
@@ -151,14 +154,7 @@ pub(crate) async fn run_chat(args: AcpArgs) -> Result<(), Box<dyn Error>> {
     }
 
     let mut editor = rustyline::DefaultEditor::new()?;
-    let prompter: Option<Arc<dyn drift_tools::PermissionPrompter>> =
-        if state.permissions.mode == crate::config::PermissionMode::Ask {
-            Some(Arc::new(TerminalPermissionPrompter))
-        } else {
-            None
-        };
-    let user_prompter: Option<Arc<dyn drift_tools::UserPrompter>> =
-        Some(Arc::new(TerminalUserPrompter));
+    let ask_mode = state.permissions.mode == crate::config::PermissionMode::Ask;
 
     loop {
         let line = match editor.readline("> ") {
@@ -194,6 +190,7 @@ pub(crate) async fn run_chat(args: AcpArgs) -> Result<(), Box<dyn Error>> {
         }
 
         let (usage_tx, mut usage_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (prompt_tx, mut prompt_rx) = tokio::sync::mpsc::unbounded_channel::<PromptRequest>();
 
         // Only created when --stream is on; otherwise the turn's return value
         // is printed once at the end and no live deltas ever arrive.
@@ -204,15 +201,31 @@ pub(crate) async fn run_chat(args: AcpArgs) -> Result<(), Box<dyn Error>> {
             (None, None)
         };
 
+        let prompter: Option<Arc<dyn drift_tools::PermissionPrompter>> = if ask_mode {
+            Some(Arc::new(TerminalPermissionPrompter::new(prompt_tx.clone())))
+        } else {
+            None
+        };
+        let user_prompter: Option<Arc<dyn drift_tools::UserPrompter>> =
+            Some(Arc::new(TerminalUserPrompter::new(prompt_tx)));
+
         // Single consumer task for everything printed during the turn: tool
-        // calls, usage updates, and (when --stream is on) live provider
-        // deltas. These used to be two independently scheduled tasks, which
-        // raced on stdout — streamed text is printed via `print!` with no
-        // trailing newline, so a tool/usage line from the other task could
-        // land mid-line with no separator. One task tracking whether the
-        // cursor is mid-line closes that gap: it inserts a newline before
-        // any full line if the last write didn't end in one. Returns that
-        // final mid-line state so the caller knows whether to close the line.
+        // calls, usage updates, (when --stream is on) live provider deltas,
+        // and permission/ask_user prompts. These used to be up to three
+        // independently scheduled printers (two tasks plus chat_prompt.rs's
+        // own spawn_blocking calls), racing on stdout with no ordering
+        // guarantee between them — e.g. a permission prompt could print (and
+        // block for input) before a thinking chunk from the same LLM
+        // response had been printed, even though the model "thought" before
+        // proposing that tool call. Since the tool-calling loop is a single
+        // task that always sends tool-call/usage notifications before later
+        // asking permission for one of those calls, routing all three event
+        // kinds through this one channel-draining task preserves that
+        // ordering: each is just an item in the same strictly-ordered queue,
+        // handled one at a time. A `mid_line` flag additionally guarantees no
+        // full line ever lands mid-way through unterminated streamed text.
+        // Returns the final `mid_line` state so the caller knows whether to
+        // close the line before printing anything else.
         let render_handle = tokio::spawn(async move {
             use std::io::Write;
             let mut sd_rx = sd_rx;
@@ -281,6 +294,42 @@ pub(crate) async fn run_chat(args: AcpArgs) -> Result<(), Box<dyn Error>> {
                             None => usage_open = false,
                         }
                     }
+                    request = prompt_rx.recv() => {
+                        match request {
+                            Some(PromptRequest::Permission { header, args_line, reply }) => {
+                                print_line(&mut mid_line, &header);
+                                println!("{args_line}");
+                                println!("[y]es-once / [a]lways / [n]o-once / [N]ever");
+                                print!("> ");
+                                let _ = std::io::stdout().flush();
+                                // A real terminal echoes the typed answer + Enter, but
+                                // piped/non-tty stdin (scripts, tests) doesn't — so this
+                                // process's own last write is still "> " with no newline
+                                // either way. Mark mid_line true so whatever prints next
+                                // (e.g. this same tool call's completion notification)
+                                // gets its own line instead of landing right after "> ".
+                                mid_line = true;
+                                let answer = tokio::task::spawn_blocking(read_line_blocking)
+                                    .await
+                                    .unwrap_or_default();
+                                let _ = reply.send(map_permission_answer(&answer));
+                            }
+                            Some(PromptRequest::Question { question, options, reply }) => {
+                                print_line(&mut mid_line, &format!("❓ {question}"));
+                                for (i, opt) in options.iter().enumerate() {
+                                    println!("  [{}] {}", i + 1, opt);
+                                }
+                                print!("> ");
+                                let _ = std::io::stdout().flush();
+                                mid_line = true;
+                                let answer = tokio::task::spawn_blocking(read_line_blocking)
+                                    .await
+                                    .unwrap_or_default();
+                                let _ = reply.send(map_question_answer(&answer, &options));
+                            }
+                            None => {}
+                        }
+                    }
                 }
             }
             mid_line
@@ -294,8 +343,8 @@ pub(crate) async fn run_chat(args: AcpArgs) -> Result<(), Box<dyn Error>> {
             &session_id,
             stream_sink,
             Some(usage_tx),
-            prompter.clone(),
-            user_prompter.clone(),
+            prompter,
+            user_prompter,
         );
 
         let result = tokio::select! {
