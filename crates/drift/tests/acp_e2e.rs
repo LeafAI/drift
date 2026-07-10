@@ -2772,3 +2772,293 @@ async fn acp_session_flag_does_not_create_when_not_on_disk() {
     drop(stdin);
     let _ = child.kill().await;
 }
+
+/// Proves `drift chat` (the plain-text interactive front end) runs one turn
+/// end-to-end against a real mock LLM and prints the reply as plain text —
+/// no ACP JSON-RPC envelope, unlike every other test in this file. Piped
+/// stdin here stands in for a human typing at a real terminal; the process
+/// itself doesn't distinguish, since dispatch to chat vs ACP mode already
+/// happened via the explicit `chat` subcommand rather than TTY detection
+/// (TTY detection is exercised by the CLI-parsing unit test in main.rs, not
+/// here — a piped-stdin e2e test can't fake being a real terminal).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn chat_binary_runs_one_turn_and_exits() {
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(chat_completion_body(MOCK_REPLY)))
+        .mount(&mock)
+        .await;
+
+    let home = TempDir::new().unwrap();
+    write_config(home.path(), &mock.uri());
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_drift"))
+        .args(["--log-level", "error", "chat", "--no-session-persistence"])
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn drift chat");
+
+    let mut stdin = child.stdin.take().expect("stdin");
+    stdin.write_all(b"hello\nexit\n").await.expect("write stdin");
+    drop(stdin);
+
+    let mut stdout = child.stdout.take().expect("stdout");
+    let mut output = String::new();
+    tokio::io::AsyncReadExt::read_to_string(&mut stdout, &mut output).await.expect("read stdout");
+
+    let _ = timeout(Duration::from_secs(10), child.wait()).await;
+
+    assert!(
+        output.contains(MOCK_REPLY),
+        "expected chat mode's stdout to contain the mock reply, got: {output:?}"
+    );
+}
+
+/// Regression test: `run_chat` used to never call `save_messages` after a
+/// turn, so `messages.json` was never written to disk — resuming a chat
+/// session with `--session <id>` always reported "messages: 0" and an empty
+/// history, even though the conversation clearly happened. This spawns two
+/// separate `drift chat` processes sharing the same `--cwd`/`--session`, and
+/// confirms the second process's welcome banner reports more than just the
+/// bare system-prompt message and replays the first process's turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn chat_session_persists_and_resume_shows_history() {
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(chat_completion_body(MOCK_REPLY)))
+        .mount(&mock)
+        .await;
+
+    let home = TempDir::new().unwrap();
+    write_config(home.path(), &mock.uri());
+
+    let project_dir = TempDir::new().unwrap();
+    let project_cwd = project_dir.path().to_str().expect("project temp path is utf-8").to_string();
+
+    // --- Process 1: create a persistent session, run one turn. ---
+    let mut child = Command::new(env!("CARGO_BIN_EXE_drift"))
+        .args([
+            "--log-level",
+            "error",
+            "chat",
+            "--cwd",
+            &project_cwd,
+            "--session",
+            "resume-history-test",
+        ])
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn drift chat (process 1)");
+
+    let mut stdin = child.stdin.take().expect("stdin");
+    stdin.write_all(b"hello\nexit\n").await.expect("write stdin");
+    drop(stdin);
+
+    let mut stdout = child.stdout.take().expect("stdout");
+    let mut output = String::new();
+    tokio::io::AsyncReadExt::read_to_string(&mut stdout, &mut output).await.expect("read stdout");
+    let _ = timeout(Duration::from_secs(10), child.wait()).await;
+
+    assert!(
+        output.contains(MOCK_REPLY),
+        "expected process 1's stdout to contain the mock reply, got: {output:?}"
+    );
+
+    // --- Process 2: fresh binary, same --cwd + --session, no new input. ---
+    let mut child = Command::new(env!("CARGO_BIN_EXE_drift"))
+        .args([
+            "--log-level",
+            "error",
+            "chat",
+            "--cwd",
+            &project_cwd,
+            "--session",
+            "resume-history-test",
+        ])
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn drift chat (process 2, resume)");
+
+    let mut stdin = child.stdin.take().expect("stdin");
+    stdin.write_all(b"exit\n").await.expect("write stdin");
+    drop(stdin);
+
+    let mut stdout = child.stdout.take().expect("stdout");
+    let mut output = String::new();
+    tokio::io::AsyncReadExt::read_to_string(&mut stdout, &mut output).await.expect("read stdout");
+    let _ = timeout(Duration::from_secs(10), child.wait()).await;
+
+    assert!(
+        !output.contains("messages: 0") && !output.contains("messages: 1"),
+        "resumed session should report more than the bare system-prompt message count, got: {output:?}"
+    );
+    assert!(
+        output.contains("hello") && output.contains(MOCK_REPLY),
+        "resumed session's welcome banner should replay the kept conversation history, got: {output:?}"
+    );
+}
+
+/// Proves `drift chat --stream` actually forwards provider deltas to the
+/// terminal instead of silently ignoring `--stream` (chat mode used to always
+/// pass `None` for the tool-calling loop's stream sink, so `--stream` had no
+/// visible effect). Reuses the same anthropic-compatible SSE mock as the ACP
+/// streaming test (`acp_binary_streams_multiple_message_chunks`), which
+/// splits the reply into two deltas — "Lorem" then " ipsum" — so a passing
+/// test proves the deltas were forwarded and concatenated, not just that the
+/// final response text was printed once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn chat_binary_streams_deltas_without_buffering_full_reply() {
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(SSE_BODY, "text/event-stream"))
+        .mount(&mock)
+        .await;
+
+    let home = TempDir::new().unwrap();
+    write_anthropic_compat_config(home.path(), &format!("{}/v1", mock.uri()));
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_drift"))
+        .args(["--log-level", "error", "chat", "--no-session-persistence", "--stream"])
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn drift chat --stream");
+
+    let mut stdin = child.stdin.take().expect("stdin");
+    stdin.write_all(b"hello\nexit\n").await.expect("write stdin");
+    drop(stdin);
+
+    let mut stdout = child.stdout.take().expect("stdout");
+    let mut output = String::new();
+    tokio::io::AsyncReadExt::read_to_string(&mut stdout, &mut output).await.expect("read stdout");
+    let _ = timeout(Duration::from_secs(10), child.wait()).await;
+
+    assert!(
+        output.contains("Lorem ipsum"),
+        "expected streamed deltas ('Lorem' + ' ipsum') to concatenate into the full reply, got: {output:?}"
+    );
+    assert!(
+        !output.contains("Lorem ipsum>"),
+        "streamed reply must end with its own newline before the next '> ' prompt, got: {output:?}"
+    );
+}
+
+/// Proves `drift chat` prints a context-usage line after each turn, the same
+/// `UsageUpdate` data ACP mode already sends over JSON-RPC — chat mode's
+/// renderer used to explicitly suppress `UsageUpdate` as "opt-in verbosity"
+/// that was never actually wired to an opt-in flag, so it just never showed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn chat_binary_prints_context_usage_after_turn() {
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(chat_completion_body(MOCK_REPLY)))
+        .mount(&mock)
+        .await;
+
+    let home = TempDir::new().unwrap();
+    write_config(home.path(), &mock.uri());
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_drift"))
+        .args(["--log-level", "error", "chat", "--no-session-persistence"])
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn drift chat");
+
+    let mut stdin = child.stdin.take().expect("stdin");
+    stdin.write_all(b"hello\nexit\n").await.expect("write stdin");
+    drop(stdin);
+
+    let mut stdout = child.stdout.take().expect("stdout");
+    let mut output = String::new();
+    tokio::io::AsyncReadExt::read_to_string(&mut stdout, &mut output).await.expect("read stdout");
+    let _ = timeout(Duration::from_secs(10), child.wait()).await;
+
+    assert!(
+        output.contains("📊 context:"),
+        "expected a context-usage line to print after the turn, got: {output:?}"
+    );
+}
+
+/// Regression test: the streamed-reply printer and the tool/usage-line
+/// printer used to be two independently scheduled tokio tasks writing to the
+/// the same stdout with no synchronization between them — since streamed
+/// text is printed via `print!` with no trailing newline, the context-usage
+/// line from the other task could land glued onto the end of it (observed as
+/// e.g. "...台风吧 🌬📊 context: ..." with no line break). Asserts the usage
+/// line always starts its own line, never appended directly after streamed
+/// reply text.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn chat_binary_separates_streamed_reply_from_usage_line() {
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(SSE_BODY, "text/event-stream"))
+        .mount(&mock)
+        .await;
+
+    let home = TempDir::new().unwrap();
+    write_anthropic_compat_config(home.path(), &format!("{}/v1", mock.uri()));
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_drift"))
+        .args(["--log-level", "error", "chat", "--no-session-persistence", "--stream"])
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn drift chat --stream");
+
+    let mut stdin = child.stdin.take().expect("stdin");
+    stdin.write_all(b"hello\nexit\n").await.expect("write stdin");
+    drop(stdin);
+
+    let mut stdout = child.stdout.take().expect("stdout");
+    let mut output = String::new();
+    tokio::io::AsyncReadExt::read_to_string(&mut stdout, &mut output).await.expect("read stdout");
+    let _ = timeout(Duration::from_secs(10), child.wait()).await;
+
+    assert!(
+        output.contains("Lorem ipsum"),
+        "expected the streamed reply to appear, got: {output:?}"
+    );
+    assert!(
+        output.contains("📊 context:"),
+        "expected a context-usage line to print after the streamed turn, got: {output:?}"
+    );
+    for line in output.lines() {
+        assert!(
+            !(line.contains("Lorem ipsum") && line.contains("📊 context:")),
+            "usage line must not be glued onto the same line as the streamed reply, got line: {line:?}"
+        );
+    }
+}

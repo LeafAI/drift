@@ -20,3 +20,4 @@ lsp-types = { version = "0.95" }
 oxc_parser = { version = "0.26" }
 oxc_ast = { version = "0.26" }
 oxc_span = { version = "0.26" }
+rustyline = { version = "15" }

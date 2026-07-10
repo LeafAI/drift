@@ -325,7 +325,7 @@ fn file_mtime(path: &std::path::Path) -> Option<SystemTime> {
 /// 1,000,000+ to `M`, each with one decimal place (trailing `.0` trimmed).
 /// e.g. `512` → `"512"`, `1_200` → `"1.2K"`, `128_000` → `"128K"`,
 /// `1_500_000` → `"1.5M"`.
-fn format_token_count(n: u64) -> String {
+pub(crate) fn format_token_count(n: u64) -> String {
     fn scale(n: u64, unit: u64, suffix: &str) -> String {
         let whole = n / unit;
         let tenths = (n % unit) * 10 / unit;
@@ -486,6 +486,13 @@ impl AcpServer {
         };
 
         Ok(Self { state })
+    }
+
+    /// Consumes the server, returning its inner state. Lets chat mode reuse
+    /// `AcpServer::new`'s setup (provider/tool-registry construction, error
+    /// handling) without going through ACP's stdio transport.
+    pub(crate) fn into_state(self) -> ServerState {
+        self.state
     }
 
     /// Pre-restore a session from disk if `preload_session_id` is set.
@@ -1391,7 +1398,7 @@ impl AcpServer {
     }
 
     /// Runs the tool calling loop until completion.
-    async fn run_tool_calling_loop(
+    pub(crate) async fn run_tool_calling_loop(
         state: ServerState,
         session_id: &DriftSessionId,
         stream_sink: Option<tokio::sync::mpsc::UnboundedSender<drift_provider::StreamDelta>>,
@@ -2267,7 +2274,7 @@ impl AcpServer {
         tool_list
     }
 
-    async fn generate_with_compaction(
+    pub(crate) async fn generate_with_compaction(
         state: &ServerState,
         session_id: &DriftSessionId,
         stream_sink: &Option<tokio::sync::mpsc::UnboundedSender<drift_provider::StreamDelta>>,

@@ -6,6 +6,9 @@
 pub mod acp_permission;
 pub mod acp_server;
 pub mod agents;
+pub mod chat;
+pub mod chat_prompt;
+pub mod chat_render;
 pub mod config;
 pub mod debug_proxy;
 pub mod log_writer;
@@ -35,12 +38,21 @@ struct Cli {
 
     #[command(subcommand)]
     command: Option<Commands>,
+
+    /// Same options as `drift acp`/`drift chat`, available when no subcommand
+    /// is given so bare `drift -p ... --session ...` works without typing a
+    /// subcommand name.
+    #[command(flatten)]
+    common_args: AcpArgs,
 }
 
 #[derive(Subcommand, Debug)]
 enum Commands {
-    /// Run the ACP agent server (default)
+    /// Run the ACP agent server (default when stdin is not a terminal)
     Acp(AcpArgs),
+
+    /// Run an interactive terminal chat session (default when stdin is a terminal)
+    Chat(AcpArgs),
 
     /// Manage and run agent loops
     Loops(LoopsArgs),
@@ -163,7 +175,7 @@ enum McpCommands {
 }
 
 #[derive(Parser, Debug)]
-struct AcpArgs {
+pub(crate) struct AcpArgs {
     /// Provider type (openai, anthropic, deepseek, llama). Uses config default if omitted.
     #[arg(short = 'p', long)]
     provider: Option<String>,
@@ -271,8 +283,10 @@ async fn run_main() -> Result<(), Box<dyn Error>> {
 
     tracing::subscriber::set_global_default(subscriber)?;
 
+    let common_args = cli.common_args;
     match cli.command {
         Some(Commands::Acp(args)) => run_acp(args).await,
+        Some(Commands::Chat(args)) => run_chat(args).await,
         Some(Commands::Loops(args)) => run_loops(args).await,
         Some(Commands::Mcp(args)) => run_mcp(args).await,
         Some(Commands::Run(args)) => run::run_script(args).await,
@@ -280,22 +294,23 @@ async fn run_main() -> Result<(), Box<dyn Error>> {
         Some(Commands::Keygen) => run_keygen().await,
         Some(Commands::Sign(args)) => run_sign(args).await,
         None => {
-            tracing::info!("Starting Drift AI Agent in acp mode...");
-            run_acp(AcpArgs {
-                provider: None,
-                model: None,
-                api_key: None,
-                base_url: None,
-                r#loop: "default".to_string(),
-                no_session_persistence: false,
-                session: None,
-                stream: false,
-                agent: None,
-                cwd: None,
-            })
-            .await
+            if should_use_chat_mode() {
+                tracing::info!("Starting Drift AI Agent in chat mode (stdin is a terminal)...");
+                run_chat(common_args).await
+            } else {
+                tracing::info!("Starting Drift AI Agent in acp mode...");
+                run_acp(common_args).await
+            }
         }
     }
+}
+
+/// True when stdin is a real terminal (a human is typing), false when it's
+/// piped (an ACP client is speaking JSON-RPC). Isolated in its own function
+/// so the dispatch logic in `run_main` stays a simple boolean branch.
+fn should_use_chat_mode() -> bool {
+    use std::io::IsTerminal;
+    std::io::stdin().is_terminal()
 }
 
 fn derive_project_name() -> String {
@@ -493,6 +508,10 @@ async fn run_acp(args: AcpArgs) -> Result<(), Box<dyn Error>> {
     server.run().await.map_err(|e| format!("Server error: {}", e))?;
 
     Ok(())
+}
+
+async fn run_chat(args: AcpArgs) -> Result<(), Box<dyn Error>> {
+    chat::run_chat(args).await
 }
 
 async fn run_loops(args: LoopsArgs) -> Result<(), Box<dyn Error>> {
@@ -957,6 +976,35 @@ mod tests {
                 assert_eq!(args.model.as_deref(), Some("agnes-2.0-flash"));
             }
             _ => panic!("expected acp subcommand"),
+        }
+    }
+
+    #[test]
+    fn bare_drift_accepts_acp_options_without_subcommand() {
+        let cli = super::Cli::parse_from([
+            "drift",
+            "-p",
+            "agnes",
+            "-m",
+            "agnes-2.0-flash",
+            "--session",
+            "my-session-id",
+        ]);
+        assert!(cli.command.is_none());
+        assert_eq!(cli.common_args.provider.as_deref(), Some("agnes"));
+        assert_eq!(cli.common_args.model.as_deref(), Some("agnes-2.0-flash"));
+        assert_eq!(cli.common_args.session.as_deref(), Some("my-session-id"));
+    }
+
+    #[test]
+    fn parses_chat_subcommand_with_provider_and_model() {
+        let cli = super::Cli::parse_from(["drift", "chat", "-p", "agnes", "-m", "agnes-2.0-flash"]);
+        match cli.command {
+            Some(super::Commands::Chat(args)) => {
+                assert_eq!(args.provider.as_deref(), Some("agnes"));
+                assert_eq!(args.model.as_deref(), Some("agnes-2.0-flash"));
+            }
+            _ => panic!("expected Commands::Chat"),
         }
     }
 
