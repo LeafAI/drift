@@ -13,6 +13,7 @@ use crate::{AcpArgs, auto_connect_mcp_servers, build_tool_registry, derive_proje
 use aisdk::core::messages::Message;
 use drift_core::{SessionId as DriftSessionId, SessionManager};
 use drift_provider::DriftProviderConfig;
+use drift_script_ai::MemoryBinding;
 use drift_tools::McpClientManager;
 use std::error::Error;
 use std::sync::Arc;
@@ -63,7 +64,10 @@ async fn build_chat_state(args: &AcpArgs) -> Result<ServerState, Box<dyn Error>>
         provider_config = provider_config.with_base_url(url);
     }
 
-    let tool_registry = build_tool_registry(&cfg);
+    let memory_binding = MemoryBinding::new(&cwd).unwrap_or_else(MemoryBinding::empty);
+    memory_binding.load().await.ok();
+    let memory_arc = Arc::new(memory_binding.clone());
+    let tool_registry = build_tool_registry(&cfg, Some(Arc::clone(&memory_arc)));
 
     let project_name = derive_project_name();
     let session_manager = if args.no_session_persistence {
@@ -97,6 +101,7 @@ async fn build_chat_state(args: &AcpArgs) -> Result<ServerState, Box<dyn Error>>
         permission_runtime,
         active_agent.system_prompt,
         turn_timeout,
+        memory_binding,
     )
     .map_err(|e| format!("Failed to build chat session state: {}", e))?;
 
@@ -116,6 +121,10 @@ pub(crate) async fn run_chat(args: AcpArgs) -> Result<(), Box<dyn Error>> {
         .unwrap_or_else(|| chrono::Utc::now().format("%y%m%d%H%M%S").to_string());
     let session_id = DriftSessionId(session_id_str.clone());
 
+    // Wire up the session-scope memory path now that the session id is known.
+    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    state.memory.new_session(&cwd, &session_id_str).await;
+
     if !state.session_manager.session_exists(&session_id).await {
         let restored = state.session_manager.restore_session(&session_id).await;
         if restored.is_none() {
@@ -130,9 +139,15 @@ pub(crate) async fn run_chat(args: AcpArgs) -> Result<(), Box<dyn Error>> {
     // before messages were persisted after each turn) — either way it needs
     // its system prompt seeded before the first turn runs.
     if state.session_manager.message_count(&session_id).await.unwrap_or(0) == 0 {
+        let memory_text = state.memory.as_layered_prompt().await;
+        let full_system_prompt = if memory_text.is_empty() {
+            state.system_prompt.clone()
+        } else {
+            format!("{}\n\n{}", state.system_prompt, memory_text)
+        };
         state
             .session_manager
-            .add_message(&session_id, Message::System(state.system_prompt.as_str().into()))
+            .add_message(&session_id, Message::System(full_system_prompt.as_str().into()))
             .await
             .ok();
     }

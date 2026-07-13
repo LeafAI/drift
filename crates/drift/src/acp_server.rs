@@ -38,7 +38,7 @@ use drift_provider::{
     create_filtered_tool_list_from_registry, create_tool_list_from_registry,
 };
 use drift_script::{BindingProvider, Environment, Interpreter, ScriptParser};
-use drift_script_ai::{AcpBinding, DriftScriptAi};
+use drift_script_ai::{AcpBinding, DriftScriptAi, MemoryBinding};
 use drift_tools::{
     McpClientManager, McpClientProvider, McpServerConfig, McpServersConfig, McpTransport,
     PromptedCall, ResolvedPermission, ToolRegistry, resolve_permission,
@@ -172,6 +172,8 @@ pub struct ServerState {
     /// Model identifier this server generates with, surfaced at startup and in
     /// the ACP `initialize` response `_meta`.
     pub model: String,
+    /// 4-scope memory system (global/user/project/session).
+    pub memory: MemoryBinding,
 }
 
 /// Extracts text content from a list of ContentBlocks.
@@ -461,6 +463,7 @@ impl AcpServer {
         permissions: PermissionRuntime,
         system_prompt: String,
         turn_timeout: Option<Duration>,
+        memory: MemoryBinding,
     ) -> AcpServerResult<Self> {
         let context_window = provider_config.context_window.unwrap_or(0) as u64;
         let model = provider_config.model.clone();
@@ -483,6 +486,7 @@ impl AcpServer {
             model,
             permissions,
             system_prompt,
+            memory,
         };
 
         Ok(Self { state })
@@ -831,12 +835,23 @@ impl AcpServer {
         } else {
             state.session_manager.create_session("ACP Session".to_string()).await
         };
-        // Inject the active agent's system prompt (both branches add none today).
+
+        // Wire up the session-scope memory path.
+        let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        state.memory.new_session(&cwd, &session.id.0).await;
+
+        // Inject the active agent's system prompt with layered memory.
+        let memory_text = state.memory.as_layered_prompt().await;
+        let full_system_prompt = if memory_text.is_empty() {
+            state.system_prompt.clone()
+        } else {
+            format!("{}\n\n{}", state.system_prompt, memory_text)
+        };
         state
             .session_manager
             .add_message(
                 &DriftSessionId(session.id.0.clone()),
-                Message::System(state.system_prompt.as_str().into()),
+                Message::System(full_system_prompt.as_str().into()),
             )
             .await
             .ok();
@@ -869,10 +884,21 @@ impl AcpServer {
         } else {
             state.session_manager.create_session_with_id(raw_id, "ACP Session".to_string()).await;
         }
-        // Inject the active agent's system prompt for both branches.
+
+        // Wire up the session-scope memory path.
+        let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        state.memory.new_session(&cwd, raw_id).await;
+
+        // Inject the active agent's system prompt with layered memory.
+        let memory_text = state.memory.as_layered_prompt().await;
+        let full_system_prompt = if memory_text.is_empty() {
+            state.system_prompt.clone()
+        } else {
+            format!("{}\n\n{}", state.system_prompt, memory_text)
+        };
         state
             .session_manager
-            .add_message(&session_id, Message::System(state.system_prompt.as_str().into()))
+            .add_message(&session_id, Message::System(full_system_prompt.as_str().into()))
             .await
             .ok();
     }
@@ -3324,6 +3350,7 @@ mod tests {
             model: String::new(),
             permissions: Default::default(),
             system_prompt: String::new(),
+            memory: MemoryBinding::empty(),
         };
 
         let out =
@@ -3391,6 +3418,7 @@ mod tests {
             model: String::new(),
             permissions: Default::default(),
             system_prompt: String::new(),
+            memory: MemoryBinding::empty(),
         };
 
         let n = AcpServer::compact_once(&state, &sid, 2, &None).await.unwrap();
@@ -3452,6 +3480,7 @@ mod tests {
             model: String::new(),
             permissions: Default::default(),
             system_prompt: String::new(),
+            memory: MemoryBinding::empty(),
         };
 
         let res = AcpServer::run_tool_calling_loop(state, &sid, None, None, None, None).await;
@@ -3566,6 +3595,7 @@ mod tests {
             PermissionRuntime::default(),
             String::new(),
             None,
+            MemoryBinding::empty(),
         )
         .unwrap();
         assert!(server.list_tools().is_empty());
@@ -3591,6 +3621,7 @@ mod tests {
             PermissionRuntime::default(),
             String::new(),
             None,
+            MemoryBinding::empty(),
         )
         .unwrap();
         let tools = server.list_tools();
@@ -3617,6 +3648,7 @@ mod tests {
             PermissionRuntime::default(),
             String::new(),
             None,
+            MemoryBinding::empty(),
         )
         .unwrap();
         let state = server.state();
@@ -4279,6 +4311,7 @@ mod tests {
             model: String::new(),
             permissions: Default::default(),
             system_prompt: String::new(),
+            memory: MemoryBinding::empty(),
         };
 
         let session_id = DriftSessionId("eval-test-session".to_string());
@@ -4333,6 +4366,7 @@ mod tests {
             model: String::new(),
             permissions: Default::default(),
             system_prompt: String::new(),
+            memory: MemoryBinding::empty(),
         };
 
         let session_id = DriftSessionId("eval-test-not-met".to_string());
@@ -4387,6 +4421,7 @@ mod tests {
             model: String::new(),
             permissions: Default::default(),
             system_prompt: String::new(),
+            memory: MemoryBinding::empty(),
         };
 
         let session_id = DriftSessionId("eval-custom-prompt".to_string());
@@ -4444,6 +4479,7 @@ mod tests {
             model: String::new(),
             permissions: Default::default(),
             system_prompt: String::new(),
+            memory: MemoryBinding::empty(),
         };
 
         let session_id = DriftSessionId("eval-no-tool-calls-true".to_string());
@@ -4500,6 +4536,7 @@ mod tests {
             model: String::new(),
             permissions: Default::default(),
             system_prompt: String::new(),
+            memory: MemoryBinding::empty(),
         };
 
         let session_id = DriftSessionId("eval-no-tool-calls-false".to_string());
@@ -4586,6 +4623,7 @@ mod tests {
             model: String::new(),
             permissions: Default::default(),
             system_prompt: String::new(),
+            memory: MemoryBinding::empty(),
         };
 
         let yaml = r#"
@@ -4704,6 +4742,7 @@ steps:
             model: String::new(),
             permissions: Default::default(),
             system_prompt: String::new(),
+            memory: MemoryBinding::empty(),
         };
 
         // Verify the session has the workflow
@@ -4745,6 +4784,7 @@ steps:
             model: String::new(),
             permissions: Default::default(),
             system_prompt: String::new(),
+            memory: MemoryBinding::empty(),
         }
     }
 
@@ -4770,6 +4810,7 @@ steps:
             model: String::new(),
             permissions: Default::default(),
             system_prompt: "AGENT-PROMPT-XYZ".to_string(),
+            memory: MemoryBinding::empty(),
         };
         AcpServer::ensure_session(&state, "sess-inject").await;
         let msgs =
@@ -4818,6 +4859,7 @@ steps:
             model: String::new(),
             permissions: Default::default(),
             system_prompt: "WORKFLOW-AGENT-PROMPT".to_string(),
+            memory: MemoryBinding::empty(),
         };
         AcpServer::ensure_session(&state, "sess-wf-inject").await;
         let msgs = session_manager
@@ -5004,6 +5046,7 @@ steps:
             model: String::new(),
             permissions: Default::default(),
             system_prompt: String::new(),
+            memory: MemoryBinding::empty(),
         };
 
         let yaml = r#"
@@ -5108,6 +5151,7 @@ steps:
             model: String::new(),
             permissions: Default::default(),
             system_prompt: String::new(),
+            memory: MemoryBinding::empty(),
         };
 
         let yaml = r#"
@@ -5220,6 +5264,7 @@ steps:
             model: String::new(),
             permissions: Default::default(),
             system_prompt: String::new(),
+            memory: MemoryBinding::empty(),
         };
 
         let session_id = DriftSessionId("globals-tools-test".to_string());
@@ -5294,6 +5339,7 @@ steps:
             model: String::new(),
             permissions: Default::default(),
             system_prompt: String::new(),
+            memory: MemoryBinding::empty(),
         };
 
         let session_id = DriftSessionId("globals-max-iter-test".to_string());
@@ -5371,6 +5417,7 @@ steps:
             model: String::new(),
             permissions: Default::default(),
             system_prompt: String::new(),
+            memory: MemoryBinding::empty(),
         };
 
         let session_id = DriftSessionId("execute-step-globals-test".to_string());
@@ -5443,6 +5490,7 @@ steps:
             model: String::new(),
             permissions: Default::default(),
             system_prompt: String::new(),
+            memory: MemoryBinding::empty(),
         };
 
         let session_id = DriftSessionId("init-adds-messages".to_string());
@@ -5495,6 +5543,7 @@ steps:
             model: String::new(),
             permissions: Default::default(),
             system_prompt: String::new(),
+            memory: MemoryBinding::empty(),
         };
 
         let session_id = DriftSessionId("init-custom-system-prompt".to_string());
@@ -6176,6 +6225,7 @@ steps:
             model: String::new(),
             permissions: Default::default(),
             system_prompt: String::new(),
+            memory: MemoryBinding::empty(),
         }
     }
 
@@ -6281,6 +6331,7 @@ steps:
             model: String::new(),
             permissions: Default::default(),
             system_prompt: String::new(),
+            memory: MemoryBinding::empty(),
         };
 
         let tool_list = AcpServer::build_llm_tool_list(&state).await;
@@ -6318,6 +6369,7 @@ steps:
             model: String::new(),
             permissions: Default::default(),
             system_prompt: String::new(),
+            memory: MemoryBinding::empty(),
         };
 
         let stdio = McpServer::Stdio(
@@ -6617,6 +6669,7 @@ steps:
             model: String::new(),
             permissions: Default::default(),
             system_prompt: String::new(),
+            memory: MemoryBinding::empty(),
         };
 
         let session_id = DriftSessionId("parent-session".to_string());
@@ -6665,6 +6718,7 @@ steps:
             model: String::new(),
             permissions: Default::default(),
             system_prompt: String::new(),
+            memory: MemoryBinding::empty(),
         };
 
         let session_id = DriftSessionId("parent-cleanup".to_string());
@@ -6705,6 +6759,7 @@ steps:
             model: String::new(),
             permissions: Default::default(),
             system_prompt: String::new(),
+            memory: MemoryBinding::empty(),
         };
 
         let step = drift_core::workflow::Step {
@@ -6744,6 +6799,7 @@ steps:
             model: String::new(),
             permissions: Default::default(),
             system_prompt: String::new(),
+            memory: MemoryBinding::empty(),
         };
 
         let session_id = DriftSessionId("parent-session-error".to_string());
@@ -6786,6 +6842,7 @@ steps:
             model: String::new(),
             permissions: Default::default(),
             system_prompt: String::new(),
+            memory: MemoryBinding::empty(),
         };
 
         let session_id = DriftSessionId("parent-session-timeout".to_string());
@@ -6844,6 +6901,7 @@ steps:
             model: String::new(),
             permissions: Default::default(),
             system_prompt: String::new(),
+            memory: MemoryBinding::empty(),
         };
 
         let session_id = DriftSessionId("parent-session-empty".to_string());
@@ -6891,6 +6949,7 @@ steps:
             model: String::new(),
             permissions: Default::default(),
             system_prompt: String::new(),
+            memory: MemoryBinding::empty(),
         };
 
         let session_id = DriftSessionId("parent-session-sys".to_string());
@@ -6939,6 +6998,7 @@ steps:
             model: String::new(),
             permissions: Default::default(),
             system_prompt: String::new(),
+            memory: MemoryBinding::empty(),
         };
 
         let session_id = DriftSessionId("parent-session-default-timeout".to_string());
@@ -6989,6 +7049,7 @@ steps:
             model: String::new(),
             permissions: Default::default(),
             system_prompt: String::new(),
+            memory: MemoryBinding::empty(),
         };
 
         let session_id = DriftSessionId("parent-session-tools".to_string());
@@ -7036,6 +7097,7 @@ steps:
             model: String::new(),
             permissions: Default::default(),
             system_prompt: String::new(),
+            memory: MemoryBinding::empty(),
         };
 
         let session_id = DriftSessionId("parent-session-whitespace".to_string());
@@ -7078,6 +7140,7 @@ steps:
             model: String::new(),
             permissions: Default::default(),
             system_prompt: "PRELOAD-AGENT-PROMPT".to_string(),
+            memory: MemoryBinding::empty(),
         };
 
         // Verify session does NOT exist before pre-restore
@@ -7108,6 +7171,7 @@ steps:
             model: String::new(),
             permissions: Default::default(),
             system_prompt: String::new(),
+            memory: MemoryBinding::empty(),
         };
 
         // Should not panic or create any sessions
@@ -7132,6 +7196,7 @@ steps:
             model: String::new(),
             permissions: Default::default(),
             system_prompt: String::new(),
+            memory: MemoryBinding::empty(),
         };
 
         // Create session in memory first
@@ -7171,6 +7236,7 @@ steps:
             model: String::new(),
             permissions: Default::default(),
             system_prompt: String::new(),
+            memory: MemoryBinding::empty(),
         };
 
         let sid = DriftSessionId("never-created".to_string());
@@ -7201,6 +7267,7 @@ steps:
             model: String::new(),
             permissions: Default::default(),
             system_prompt: String::new(),
+            memory: MemoryBinding::empty(),
         };
 
         state.session_manager.create_session_with_id("live-session", "Existing".to_string()).await;
@@ -7227,6 +7294,7 @@ steps:
             PermissionRuntime::default(),
             String::new(),
             None,
+            MemoryBinding::empty(),
         )
         .unwrap();
         assert_eq!(server.state().preload_session_id, Some("my-session".to_string()));
@@ -7251,6 +7319,7 @@ steps:
             PermissionRuntime::default(),
             String::new(),
             None,
+            MemoryBinding::empty(),
         )
         .unwrap();
         assert_eq!(server.state().preload_session_id, None);
@@ -7328,6 +7397,7 @@ steps:
             model: String::new(),
             permissions: Default::default(),
             system_prompt: String::new(),
+            memory: MemoryBinding::empty(),
         };
 
         let session_id = DriftSessionId("capture-test".to_string());
@@ -7400,6 +7470,7 @@ steps:
             model: String::new(),
             permissions: Default::default(),
             system_prompt: String::new(),
+            memory: MemoryBinding::empty(),
         };
         let session_id = DriftSessionId("usage-test".to_string());
         state.session_manager.create_session_with_id(&session_id.0, "t".to_string()).await;
@@ -7472,6 +7543,7 @@ steps:
             model: String::new(),
             permissions: Default::default(),
             system_prompt: String::new(),
+            memory: MemoryBinding::empty(),
         };
 
         let token = CancelToken::default();
@@ -7533,6 +7605,7 @@ steps:
             model: String::new(),
             permissions: Default::default(),
             system_prompt: String::new(),
+            memory: MemoryBinding::empty(),
         };
         let session_id = DriftSessionId("toolcall-notif-test".to_string());
         state.session_manager.create_session_with_id(&session_id.0, "t".to_string()).await;
@@ -7599,6 +7672,7 @@ steps:
             model: String::new(),
             permissions: Default::default(),
             system_prompt: String::new(),
+            memory: MemoryBinding::empty(),
         };
         let session_id = DriftSessionId("usage-size-test".to_string());
         state.session_manager.create_session_with_id(&session_id.0, "t".to_string()).await;
@@ -7665,6 +7739,7 @@ steps:
             model: String::new(),
             permissions: Default::default(),
             system_prompt: String::new(),
+            memory: MemoryBinding::empty(),
         };
         let session_id = DriftSessionId("usage-size-unset-test".to_string());
         state.session_manager.create_session_with_id(&session_id.0, "t".to_string()).await;
@@ -7877,6 +7952,7 @@ steps:
                 drift_core::permissions::PermissionSet::new(),
             ),
             system_prompt: String::new(),
+            memory: MemoryBinding::empty(),
         };
         let session_id = DriftSessionId("ask-loop-test".to_string());
         state.session_manager.create_session_with_id(&session_id.0, "t".to_string()).await;
@@ -7966,6 +8042,7 @@ steps:
                 drift_core::permissions::PermissionSet::new(),
             ),
             system_prompt: String::new(),
+            memory: MemoryBinding::empty(),
         };
         let session_id = DriftSessionId("ask-mcp-reuse-test".to_string());
         state.session_manager.create_session_with_id(&session_id.0, "t".to_string()).await;
@@ -8064,6 +8141,7 @@ steps:
                 drift_core::permissions::PermissionSet::new(),
             ),
             system_prompt: String::new(),
+            memory: MemoryBinding::empty(),
         };
 
         let yaml = r#"
@@ -8232,6 +8310,7 @@ steps:
             model: String::new(),
             permissions: Default::default(),
             system_prompt: String::new(),
+            memory: MemoryBinding::empty(),
         };
 
         let out =
@@ -8325,6 +8404,7 @@ steps:
             model: String::new(),
             permissions: Default::default(),
             system_prompt: String::new(),
+            memory: MemoryBinding::empty(),
         };
 
         let out =
@@ -8402,6 +8482,7 @@ steps:
             model: String::new(),
             permissions: Default::default(),
             system_prompt: String::new(),
+            memory: MemoryBinding::empty(),
         };
 
         let out =

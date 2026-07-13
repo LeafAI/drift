@@ -103,6 +103,16 @@ impl MemoryManager {
         &self.memories
     }
 
+    /// Returns true if the number of memories exceeds the given capacity.
+    pub fn capacity_exceeded(&self, capacity: usize) -> bool {
+        self.memories.len() > capacity
+    }
+
+    /// Returns a reference to the memory entry with the oldest timestamp.
+    pub fn oldest_entry(&self) -> Option<&MemoryEntry> {
+        self.memories.iter().min_by_key(|m| m.timestamp)
+    }
+
     pub fn save(&self) -> Result<(), CoreError> {
         let path = self
             .storage_path
@@ -167,10 +177,6 @@ impl MemoryManager {
             prompt.push_str(&format!("{}. {}\n", i + 1, entry.content));
         }
         prompt
-    }
-
-    pub fn get_all(&self) -> &[MemoryEntry] {
-        &self.memories
     }
 
     pub fn len(&self) -> usize {
@@ -297,18 +303,6 @@ mod tests {
     }
 
     #[test]
-    fn test_memory_manager_get_all() {
-        let mut manager = MemoryManager::new();
-        manager.append_content("memory 1".to_string());
-        manager.append_content("memory 2".to_string());
-
-        let all = manager.get_all();
-        assert_eq!(all.len(), 2);
-        assert_eq!(all[0].content, "memory 1");
-        assert_eq!(all[1].content, "memory 2");
-    }
-
-    #[test]
     fn test_memory_manager_clear() {
         let mut manager = MemoryManager::new();
         manager.append_content("memory 1".to_string());
@@ -401,7 +395,7 @@ mod tests {
         let mut manager = MemoryManager::new();
         manager.append_content("test content".to_string());
 
-        let all = manager.get_all();
+        let all = manager.list();
         let id = all[0].id.clone();
 
         let entry = manager.get(&id);
@@ -420,7 +414,7 @@ mod tests {
         let mut manager = MemoryManager::new();
         manager.append_content("original content".to_string());
 
-        let id = manager.get_all()[0].id.clone();
+        let id = manager.list()[0].id.clone();
         assert!(manager.update(&id, "updated content".to_string()));
 
         let entry = manager.get(&id).unwrap();
@@ -438,7 +432,7 @@ mod tests {
         let mut manager = MemoryManager::new();
         manager.append_content("to be deleted".to_string());
 
-        let id = manager.get_all()[0].id.clone();
+        let id = manager.list()[0].id.clone();
         assert!(manager.delete(&id));
         assert!(manager.is_empty());
     }
@@ -467,7 +461,7 @@ mod tests {
         manager.append_content("content A".to_string());
         manager.append_content("content B".to_string());
 
-        let id = manager.get_all()[0].id.clone();
+        let id = manager.list()[0].id.clone();
         manager.update(&id, "content B".to_string());
 
         assert!(manager.contains("content B"));
@@ -507,14 +501,51 @@ mod tests {
 
         let mut manager = MemoryManager::with_storage(path.clone());
         manager.append_content("test".to_string());
-        let original_id = manager.get_all()[0].id.clone();
+        let original_id = manager.list()[0].id.clone();
 
         manager.save().unwrap();
 
         let mut loaded = MemoryManager::with_storage(path);
         loaded.load().unwrap();
 
-        let loaded_id = loaded.get_all()[0].id.clone();
+        let loaded_id = loaded.list()[0].id.clone();
         assert_eq!(original_id, loaded_id);
+    }
+
+    #[test]
+    fn test_capacity_exceeded() {
+        let mut manager = MemoryManager::new();
+        // Empty: 0 < 5, capacity not exceeded
+        assert!(!manager.capacity_exceeded(5));
+        // Exactly at capacity: 5 == 5, not exceeded
+        for i in 0..5 {
+            manager.append_content(format!("memory {i}"));
+        }
+        assert!(!manager.capacity_exceeded(5));
+        // One over: 6 > 5, exceeded
+        manager.append_content("overflow".to_string());
+        assert!(manager.capacity_exceeded(5));
+    }
+
+    #[test]
+    fn test_oldest_entry() {
+        let mut manager = MemoryManager::new();
+        assert!(manager.oldest_entry().is_none());
+
+        // Create entries with manually set timestamps to control ordering
+        let mut entry1 = MemoryEntry::new("oldest".to_string());
+        entry1.timestamp = 100;
+        let mut entry2 = MemoryEntry::new("newest".to_string());
+        entry2.timestamp = 200;
+        let mut entry3 = MemoryEntry::new("middle".to_string());
+        entry3.timestamp = 150;
+
+        manager.append(entry1);
+        manager.append(entry2);
+        manager.append(entry3);
+
+        let oldest = manager.oldest_entry().unwrap();
+        assert_eq!(oldest.content, "oldest");
+        assert_eq!(oldest.timestamp, 100);
     }
 }

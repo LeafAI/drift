@@ -13,6 +13,7 @@ pub mod chat_render;
 pub mod config;
 pub mod debug_proxy;
 pub mod log_writer;
+pub mod memory_tools;
 pub mod run;
 pub mod slash;
 
@@ -22,6 +23,7 @@ use drift_core::{
     ExportFormat, SessionManager, SessionStore, WorkflowLoader, WorkflowSource, validate_workflow,
 };
 use drift_provider::DriftProviderConfig;
+use drift_script_ai::MemoryBinding;
 use drift_script_signing::{KeyError, SignError, generate_keypair, sign_script};
 use drift_tools::{
     DirectoryCreateTool, DirectoryListTool, FileAppendTool, FileCopyTool, FileDeleteTool,
@@ -30,6 +32,7 @@ use drift_tools::{
     ScriptExecTool, ShellExecTool, ToolRegistry, WebDownloadTool, WebFetchTool,
 };
 use std::error::Error;
+use std::sync::Arc;
 
 #[derive(Parser, Debug)]
 #[command(name = "drift", about = "Composable AI Agent Framework")]
@@ -320,7 +323,10 @@ fn derive_project_name() -> String {
         .unwrap_or_else(|_| "unknown-project".to_string())
 }
 
-pub(crate) fn build_tool_registry(cfg: &config::DriftConfig) -> ToolRegistry {
+pub(crate) fn build_tool_registry(
+    cfg: &config::DriftConfig,
+    memory_binding: Option<Arc<MemoryBinding>>,
+) -> ToolRegistry {
     let block_private = cfg.security.block_private_network;
     let mut tool_registry = ToolRegistry::new();
     tool_registry.register("directory_create", DirectoryCreateTool);
@@ -347,6 +353,18 @@ pub(crate) fn build_tool_registry(cfg: &config::DriftConfig) -> ToolRegistry {
     };
     tool_registry.set_permissions(perms);
     tool_registry.set_canonicalize_paths(cfg.security.canonicalize_symlinks);
+    if let Some(ref mem) = memory_binding {
+        tool_registry.register("memory_add", memory_tools::MemoryAddTool::new(Arc::clone(mem)));
+        tool_registry.register("memory_list", memory_tools::MemoryListTool::new(Arc::clone(mem)));
+        tool_registry.register(
+            "memory_delete",
+            memory_tools::MemoryDeleteTool::new(Arc::clone(mem)),
+        );
+        tool_registry.register(
+            "memory_promote",
+            memory_tools::MemoryPromoteTool::new(Arc::clone(mem)),
+        );
+    }
     tool_registry
 }
 
@@ -462,7 +480,11 @@ async fn run_acp(args: AcpArgs) -> Result<(), Box<dyn Error>> {
         }
     };
 
-    let tool_registry = build_tool_registry(&cfg);
+    let cwd = std::env::current_dir()?;
+    let memory_binding = MemoryBinding::new(&cwd).unwrap_or_else(MemoryBinding::empty);
+    memory_binding.load().await.ok();
+    let memory_arc = Arc::new(memory_binding.clone());
+    let tool_registry = build_tool_registry(&cfg, Some(Arc::clone(&memory_arc)));
     let mut tool_names = tool_registry.list();
     tool_names.sort();
     tracing::info!("Available tools ({}): {}", tool_names.len(), tool_names.join(", "));
@@ -499,6 +521,7 @@ async fn run_acp(args: AcpArgs) -> Result<(), Box<dyn Error>> {
         permission_runtime,
         active_agent.system_prompt,
         turn_timeout,
+        memory_binding,
     )
     .map_err(|e| format!("Failed to create ACP server: {}", e))?;
 
@@ -581,7 +604,7 @@ async fn run_loops(args: LoopsArgs) -> Result<(), Box<dyn Error>> {
             provider_config = provider_config.with_api_key(k);
         }
 
-        let tool_registry = build_tool_registry(&cfg);
+        let tool_registry = build_tool_registry(&cfg, None);
         let project_name = derive_project_name();
         let session_manager = SessionManager::with_persistence(
             dirs::home_dir().ok_or("HOME directory not found")?.join(".drift"),
@@ -612,6 +635,7 @@ async fn run_loops(args: LoopsArgs) -> Result<(), Box<dyn Error>> {
             permission_runtime,
             active_agent.system_prompt,
             None,
+            MemoryBinding::empty(),
         )
         .map_err(|e| format!("Failed to create ACP server: {}", e))?;
 
@@ -1011,7 +1035,7 @@ mod tests {
 
     #[test]
     fn test_build_tool_registry_has_all_tools() {
-        let registry = super::build_tool_registry(&super::config::DriftConfig::default());
+        let registry = super::build_tool_registry(&super::config::DriftConfig::default(), None);
         let tools = registry.list();
 
         let expected_tools = vec![
@@ -1050,7 +1074,7 @@ mod tests {
 
     #[test]
     fn test_build_tool_registry_no_duplicates() {
-        let registry = super::build_tool_registry(&super::config::DriftConfig::default());
+        let registry = super::build_tool_registry(&super::config::DriftConfig::default(), None);
         let tools = registry.list();
         let mut sorted_tools = tools.clone();
         sorted_tools.sort();

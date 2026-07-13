@@ -4,6 +4,7 @@
 //! enabling Drift Script to interact with ACP sessions, MCP tools,
 //! LLM providers, and workflow engines.
 
+use std::path::Path;
 use std::sync::Arc;
 
 use drift_core::SessionManager;
@@ -209,8 +210,8 @@ impl DriftScriptAiBuilder {
     }
 
     /// Enables memory bindings with auto-resolved storage paths.
-    pub fn with_memory(mut self) -> Self {
-        self.memory = MemoryBinding::new();
+    pub fn with_memory(mut self, cwd: &Path) -> Self {
+        self.memory = MemoryBinding::new(cwd);
         self
     }
 
@@ -222,7 +223,9 @@ impl DriftScriptAiBuilder {
 
     /// Builds the `DriftScriptAi` instance.
     pub fn build(self) -> DriftScriptAi {
-        let memory = self.memory.or_else(MemoryBinding::new);
+        let memory = self
+            .memory
+            .or_else(|| std::env::current_dir().ok().and_then(|c| MemoryBinding::new(&c)));
 
         let llm = match (self.llm, &self.extensions) {
             (Some(llm_binding), Some(extensions)) => {

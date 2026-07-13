@@ -57,6 +57,10 @@ pub struct DriftConfig {
     /// unbounded, preserving historical behavior.
     #[serde(default)]
     pub turn_timeout_seconds: Option<u64>,
+
+    /// Memory management configuration.
+    #[serde(default)]
+    pub memory: MemoryConfig,
 }
 
 /// Permission enforcement mode. `Enforce` (default) preserves historical
@@ -187,6 +191,44 @@ impl Default for CompactionConfig {
             enabled: default_compaction_enabled(),
             keep_recent_messages: default_keep_recent_messages(),
             max_rounds: default_max_rounds(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct MemoryConfig {
+    /// Soft capacity limit for the global scope (default 50).
+    #[serde(default = "MemoryConfig::default_global_capacity")]
+    pub global_capacity: usize,
+    /// Soft capacity limit for the user scope (default 200).
+    #[serde(default = "MemoryConfig::default_user_capacity")]
+    pub user_capacity: usize,
+    /// Soft capacity limit for the project scope (default 500).
+    #[serde(default = "MemoryConfig::default_project_capacity")]
+    pub project_capacity: usize,
+    /// Soft capacity limit for the session scope (default 100).
+    #[serde(default = "MemoryConfig::default_session_capacity")]
+    pub session_capacity: usize,
+    /// If true, delete the session memories.yml on clean exit.
+    #[serde(default)]
+    pub cleanup_session_on_exit: bool,
+}
+
+impl MemoryConfig {
+    fn default_global_capacity() -> usize { 50 }
+    fn default_user_capacity() -> usize { 200 }
+    fn default_project_capacity() -> usize { 500 }
+    fn default_session_capacity() -> usize { 100 }
+}
+
+impl Default for MemoryConfig {
+    fn default() -> Self {
+        Self {
+            global_capacity: 50,
+            user_capacity: 200,
+            project_capacity: 500,
+            session_capacity: 100,
+            cleanup_session_on_exit: false,
         }
     }
 }
@@ -566,5 +608,15 @@ permissions:
         use drift_core::permissions::Permission;
         assert_eq!(set.classify(&Permission::FsRead("/anything".into())), Decision::Ask);
         assert_eq!(set.classify(&Permission::FsRead("/etc/passwd".into())), Decision::Deny);
+    }
+
+    #[test]
+    fn test_memory_config_defaults() {
+        let cfg: DriftConfig = serde_yaml::from_str("{}").unwrap();
+        assert_eq!(cfg.memory.global_capacity, 50);
+        assert_eq!(cfg.memory.user_capacity, 200);
+        assert_eq!(cfg.memory.project_capacity, 500);
+        assert_eq!(cfg.memory.session_capacity, 100);
+        assert!(!cfg.memory.cleanup_session_on_exit);
     }
 }
