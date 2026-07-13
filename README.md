@@ -1,24 +1,31 @@
-# Drift
+# 🌊 🌊 🌊 Drift About
 
 A composable AI agent framework built in pure Rust. Drift runs as an
 [ACP (Agent Client Protocol)](https://github.com/agentclientprotocol)
 agent over stdio, using [aisdk.rs](https://github.com/jonaskahn/aisdk.rs)
-for multi-provider LLM support (70+ providers).
+for multi-provider LLM support (70+ providers). It also provides an
+interactive terminal chat mode and a purpose-built scripting language
+for rapidly customizing agent behavior.
 
 ## Architecture
 
 ```
 drift/
 ├── crates/
-│   ├── drift/          # Binary entrypoint + CLI (clap)
-│   ├── drift-core/     # Loop engine, session management, persistence, memory
-│   ├── drift-tools/    # 17 ACP-compatible built-in tools + MCP client
-│   └── drift-provider/ # aisdk.rs integration layer + provider factory
-├── Cargo.toml          # Workspace root
+│   ├── drift/                  # Binary entrypoint, CLI, ACP server, chat mode
+│   ├── drift-core/             # Workflow engine, session management, persistence, memory, compaction
+│   ├── drift-tools/            # 18 built-in ACP tools + MCP client
+│   ├── drift-provider/         # aisdk.rs integration layer + provider factory
+│   ├── drift-script/           # Drift Script parser, HIR, VM, and interpreter
+│   ├── drift-script-ai/        # AI bindings: ACP, LLM, MCP, workflow, memory
+│   ├── drift-script-stdlib/    # Standard library: fs, shell, http, json, process, etc.
+│   ├── drift-script-signing/   # Ed25519 script signing and verification
+│   └── drift-lsp/              # Language Server Protocol for Drift Script
+├── Cargo.toml                  # Workspace root
 └── rustfmt.toml
 ```
 
-### Built-in Tools (17)
+### Built-in Tools (18)
 
 **File operations:**
 - `file_read`, `file_write`, `file_append`, `file_delete`, `file_copy`, `file_move`
@@ -28,25 +35,35 @@ drift/
 - `directory_create`, `directory_list`
 
 **Shell & Web:**
-- `shell_exec`, `web_fetch`, `web_download`
+- `shell_exec`, `script_exec`, `web_fetch`, `web_download`
 
-### Loop Engine
+Additional tools are dynamically available from connected **MCP servers**
+(see [MCP Configuration](#mcp-configuration) below).
 
-Loops are the atomic work units in Drift. Each loop is defined in YAML and contains:
+### Workflow Engine
+
+Workflows (loops) are the atomic work units in Drift. Each workflow is
+defined in YAML and contains:
 
 - **Tools** — ACP-compatible tools available during execution
 - **MCP tools** — External MCP server tools
-- **Primary goal** — The objective the loop aims to achieve
+- **Primary goal** — The objective the workflow aims to achieve
 - **Progress prompts** — Checkpoints for measuring progress
 - **Termination detection** — GoalCheck, NoToolCalls, MaxIterations
 - **Termination confirmation** — Human-in-the-loop approval
-- **Memories** — Incremental per-loop memory with deduplication
+- **Memories** — Incremental per-workflow memory with deduplication
+
+Defining agent capabilities as structured workflows — with explicit
+termination conditions, progress checkpoints, and optional human
+confirmation — makes agent behavior more reliable and predictable than
+loose skill-based approaches where completion is left to the model's
+discretion.
 
 ### Provider Bridge
 
 Drift wraps aisdk.rs to support 70+ LLM providers including OpenAI, Anthropic,
-DeepSeek, Ollama, and more. Provider selection is configured via CLI arguments or
-environment variables.
+DeepSeek, Ollama, and more. Provider selection is configured via CLI arguments,
+environment variables, or `~/.drift/config.yaml`.
 
 ## Quick Start
 
@@ -68,51 +85,98 @@ cargo test --workspace
 
 ### Run
 
-Start the ACP server (default mode):
+When stdin is a terminal, drift starts in **interactive chat mode**
+by default:
 
 ```bash
-cargo run -- --log-level info
+./target/release/drift
 ```
 
-With custom provider:
+When stdin is not a terminal (piped), drift starts in **ACP server mode**:
 
 ```bash
-cargo run -- serve --provider anthropic --model claude-sonnet-4-6
+echo '{"jsonrpc":"2.0",...}' | ./target/release/drift
 ```
 
-### Agent Loops
-
-List available loops:
+Or start either mode explicitly:
 
 ```bash
-cargo run -- loops --list
+drift chat                        # Interactive terminal
+drift acp                         # ACP JSON-RPC server over stdio
 ```
 
-Run a loop with a custom goal:
+With a custom provider:
 
 ```bash
-cargo run -- loops --run code_review --goal "Review the src directory"
+drift --provider anthropic --model claude-sonnet-4-6
 ```
 
-## Usage
+## CLI Commands
 
-### Serve Command
+### `drift chat` — Interactive Terminal Chat
 
-Starts the ACP server for agent-client communication over stdio.
+Starts an interactive REPL with line editing (rustyline), colored output,
+and session persistence.
+
+**Features:**
+- Color-coded output (respects `NO_COLOR` / `TERM=dumb`)
+- `/help` — list available commands (shared with ACP mode)
+- `/compact` — summarize older messages to free context
+- `/recent [n]` — list recent messages
+- `/mark n[,n..]` — protect messages from auto-compaction
+- `/unmark n[,n..]` — allow messages to be compacted again
+- `!<command>` — run a shell command directly (process-group isolated; Ctrl-C kills only the running command, does nothing when idle)
+- Session resume via `--session <ID>` and `--cwd <DIR>`
+- Auto-connects to MCP servers configured in `mcp.yaml`
 
 ```
-drift serve [OPTIONS]
+drift chat [OPTIONS]
 
 Options:
-  --provider <TYPE>     Provider type (openai, anthropic, deepseek, llama)
-  --model <NAME>        Model name
-  --api-key <KEY>       API key (or use OPENAI_API_KEY env var)
-  --base-url <URL>      Base URL for the API
+  -p, --provider <PROVIDER>     Provider type
+  -m, --model <MODEL>           Model name
+      --session <SESSION>       Resume an existing session by ID
+      --cwd <CWD>               Working directory for session resolution
+      --agent <AGENT>           Named agent (system prompt) to activate
+      --loop <LOOP>             Workflow loop name
+      --stream                  Stream LLM output incrementally
+      --no-session-persistence  Disable session persistence
 ```
 
-### Loops Command
+### `drift acp` — ACP Agent Server
 
-Manage and run pre-defined agent loops.
+Runs the ACP agent server for JSON-RPC communication over stdio.
+Shares the same options as `drift chat` (minus the terminal-specific features).
+This is the default mode when stdin is not a terminal.
+
+### `drift run` — Drift Script Runner
+
+Executes a `.drift` script file with full AI bindings (ACP, LLM, MCP,
+workflow orchestration, memory management).
+
+```
+drift run [OPTIONS] [SCRIPT] [SCRIPT_ARGS]...
+
+Options:
+      --check                    Parse and validate only, do not execute
+      --list                     List all .drift files in the current directory tree
+      --provider <PROVIDER>      Provider type
+      --model <MODEL>            Model name
+      --env [<KEY=VALUE>...]     Environment variables passed to the script
+      --allow-untrusted          Allow scripts with invalid or missing signatures
+      --trace                    Trace each statement execution (like set -x)
+      --trace-json               Show full JSON for trace results
+      --trace-llm                Debug output for LLM requests
+```
+
+**Example:**
+```bash
+drift run my-agent.drift --provider anthropic --model claude-sonnet-4-6
+```
+
+### `drift loops` — Workflow Management
+
+Manage and run pre-defined workflow loops.
 
 ```
 drift loops [OPTIONS]
@@ -126,9 +190,48 @@ Options:
   --model <NAME>        Model name
 ```
 
-### Loop Definitions
+### `drift mcp` — MCP Server Configuration
 
-Create loop definitions in a `loops/` directory as YAML files:
+Manage MCP server connections used by the agent.
+
+```
+drift mcp <COMMAND> [--global]
+
+Commands:
+  add       Add an MCP server configuration
+  remove    Remove an MCP server configuration
+  list      List all configured MCP servers
+  show      Show details for a specific MCP server
+  enable    Enable an MCP server
+  disable   Disable an MCP server
+  tools     List tools available from a connected MCP server
+```
+
+Use `--global` to manage the global config (`~/.drift/mcp.yaml`) instead
+of the project-level config.
+
+### `drift session` — Session Trajectories
+
+Export session trajectories for external analysis.
+
+```
+drift session export [OPTIONS]
+```
+
+### `drift keygen` / `drift sign` — Script Signing
+
+Generate Ed25519 key pairs and sign `.drift` script files for
+tamper verification.
+
+```bash
+drift keygen                          # Generate key pair
+drift sign <script.drift>            # Sign a script
+drift run --allow-untrusted <script>  # Skip signature verification
+```
+
+## Workflow Definitions
+
+Create workflow definitions in a `loops/` directory as YAML files:
 
 ```yaml
 name: code_review
@@ -147,9 +250,48 @@ termination:
       max: 10
 ```
 
+## Drift Script
+
+Drift Script is a purpose-built scripting language for AI agent workflows.
+It provides a JavaScript-like syntax with native bindings to:
+
+- **ACP sessions** — create, list, send/receive messages
+- **LLM providers** — chat completion, streaming
+- **MCP tools** — call external tool servers
+- **Workflow engine** — define and orchestrate multi-step workflows
+- **Memory management** — add, list, update, delete user/project memories (deduplicated by content hash, persisted to `~/.drift/`)
+- **Standard library** — filesystem, shell, HTTP, JSON, process, console
+
+Scripts can dynamically register custom tools, custom LLM providers, and
+request middleware — enabling rapid agent customization without
+recompiling the drift binary.
+
+```bash
+# Run a script
+drift run agent.drift
+
+# Validate without executing
+drift run --check agent.drift
+
+# Run with tracing
+drift run --trace agent.drift
+```
+
 ## Data Persistence
 
-Session data is stored at `~/.drift/` with project-specific directories.
+Session data is stored at `~/.drift/` with project-specific directories:
+
+- `~/.drift/sessions/` — session state and message history
+- `~/.drift/memories.yaml` — user-level persistent memories
+- `~/.drift/projects/<cwd>/memories.yaml` — project-level memories
+- `~/.drift/config.yaml` — provider configuration
+- `~/.drift/mcp.yaml` — global MCP server configuration
+
+## Distribution
+
+Nightly `.deb` packages for Linux (x86\_64 and aarch64) are built daily
+via GitHub Actions and published as a rolling `nightly` release. Only
+the latest nightly build is kept — previous builds are replaced automatically.
 
 ## License
 
