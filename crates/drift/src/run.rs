@@ -11,6 +11,7 @@ use clap::Parser;
 use drift_provider::{DriftProvider, DriftProviderConfig, TextGenerator};
 use drift_script::{DriftValue, Environment, Interpreter, ScriptParser};
 use drift_script_ai::DriftScriptAi;
+use drift_script_ai::MemoryBinding;
 use drift_script_signing::{VerifyError, verify_script_any};
 use drift_tools::McpClientManager;
 
@@ -405,12 +406,25 @@ pub async fn run_script(args: RunArgs) -> Result<(), Box<dyn std::error::Error>>
     let boxed: Box<dyn TextGenerator> = Box::new(provider);
     let mcp_manager = Arc::new(McpClientManager::new());
     super::auto_connect_mcp_servers(&mcp_manager).await;
-    let tool_registry = Arc::new(tokio::sync::Mutex::new(super::build_tool_registry(&cfg)));
+
+    // Memory: 4-scope hierarchy (global, user, project, session)
+    let cwd = std::env::current_dir()
+        .map_err(|e| format!("Failed to get current directory: {}", e))?;
+    let memory = MemoryBinding::new(&cwd).unwrap_or_else(MemoryBinding::empty);
+    let session_id = chrono::Utc::now().format("%Y%m%d%H%M%S").to_string();
+    memory.new_session(&cwd, &session_id).await;
+    memory.load().await.ok();
+
+    let tool_registry = Arc::new(tokio::sync::Mutex::new(super::build_tool_registry(
+        &cfg,
+        Some(Arc::new(memory.clone())),
+    )));
     let ai = DriftScriptAi::builder()
         .with_acp(Arc::new(drift_core::SessionManager::new()))
         .with_mcp(mcp_manager)
         .with_llm(Arc::new(tokio::sync::Mutex::new(boxed)))
         .with_workflow()
+        .with_memory_binding(memory.clone())
         .with_tool_registry(Arc::clone(&tool_registry))
         .build();
     ai.inject_all(&env);

@@ -9,8 +9,25 @@ use crate::acp_server::{AcpServer, ServerState};
 use agent_client_protocol::schema::{
     AvailableCommand, AvailableCommandInput, SessionNotification, UnstructuredCommandInput,
 };
+use drift_core::MemoryEntry;
 use drift_core::SessionId as DriftSessionId;
+use drift_script_ai::MemoryBinding;
 use tokio::sync::mpsc::UnboundedSender;
+
+/// A parsed user slash command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MemoryCommand {
+    /// `/memory` or `/memory list [scope]`
+    List { scope: Option<String> },
+    /// `/memory add [scope] <content>`
+    Add { scope: String, content: String },
+    /// `/memory delete <scope> <id>`
+    Delete { scope: String, id: String },
+    /// `/memory promote <source> <id> <target>`
+    Promote { source: String, id: String, target: String },
+    /// `/memory search <query>`
+    Search { query: String },
+}
 
 /// A parsed user slash command.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,6 +42,8 @@ pub enum SlashCommand {
     Unmark { indices: Vec<usize> },
     /// `/help` — list the available commands.
     Help,
+    /// `/memory ...` — manage the 4-scope persistent memory system.
+    Memory(MemoryCommand),
 }
 
 fn recent_usage() -> String {
@@ -100,6 +119,70 @@ pub fn parse_slash(text: &str) -> Option<Result<SlashCommand, String>> {
             _ => Some(Err(mark_usage(name))),
         },
         "help" => Some(Ok(SlashCommand::Help)),
+        "memory" => {
+            let mut tokens = args.split_whitespace();
+            let sub = tokens.next().unwrap_or("list");
+            match sub {
+                "list" => {
+                    let scope = tokens.next().map(|s| s.to_string());
+                    Some(Ok(SlashCommand::Memory(MemoryCommand::List { scope })))
+                }
+                "add" => {
+                    let scope = match tokens.next() {
+                        Some(s) => s.to_string(),
+                        None => return Some(Err("Usage: /memory add <scope> <content>".to_string())),
+                    };
+                    let content: String = tokens.collect::<Vec<_>>().join(" ");
+                    if content.is_empty() {
+                        return Some(Err("Usage: /memory add <scope> <content>".to_string()));
+                    }
+                    Some(Ok(SlashCommand::Memory(MemoryCommand::Add { scope, content })))
+                }
+                "delete" => {
+                    let scope = match tokens.next() {
+                        Some(s) => s.to_string(),
+                        None => return Some(Err("Usage: /memory delete <scope> <id>".to_string())),
+                    };
+                    let id = match tokens.next() {
+                        Some(s) => s.to_string(),
+                        None => return Some(Err("Usage: /memory delete <scope> <id>".to_string())),
+                    };
+                    Some(Ok(SlashCommand::Memory(MemoryCommand::Delete { scope, id })))
+                }
+                "promote" => {
+                    let source = match tokens.next() {
+                        Some(s) => s.to_string(),
+                        None =>
+                            return Some(Err(
+                                "Usage: /memory promote <source> <id> <target>".to_string()
+                            )),
+                    };
+                    let id = match tokens.next() {
+                        Some(s) => s.to_string(),
+                        None =>
+                            return Some(Err(
+                                "Usage: /memory promote <source> <id> <target>".to_string()
+                            )),
+                    };
+                    let target = match tokens.next() {
+                        Some(s) => s.to_string(),
+                        None =>
+                            return Some(Err(
+                                "Usage: /memory promote <source> <id> <target>".to_string()
+                            )),
+                    };
+                    Some(Ok(SlashCommand::Memory(MemoryCommand::Promote { source, id, target })))
+                }
+                "search" => {
+                    let query: String = tokens.collect::<Vec<_>>().join(" ");
+                    if query.is_empty() {
+                        return Some(Err("Usage: /memory search <query>".to_string()));
+                    }
+                    Some(Ok(SlashCommand::Memory(MemoryCommand::Search { query })))
+                }
+                other => Some(Err(format!("Unknown memory subcommand: /memory {other}"))),
+            }
+        }
         other => Some(Err(format!("Unknown command: /{other}"))),
     }
 }
@@ -117,6 +200,10 @@ pub fn command_specs() -> Vec<AvailableCommand> {
         AvailableCommand::new("unmark", "Allow messages to be compacted again.")
             .input(AvailableCommandInput::Unstructured(UnstructuredCommandInput::new("n[,n..]"))),
         AvailableCommand::new("help", "List the available commands."),
+        AvailableCommand::new("memory", "Manage persistent memories across scopes.")
+            .input(AvailableCommandInput::Unstructured(UnstructuredCommandInput::new(
+                "[list|add|delete|promote|search] ...",
+            ))),
     ]
 }
 
@@ -214,6 +301,104 @@ pub async fn dispatch(
             reply
         }
         SlashCommand::Help => render_help(),
+        SlashCommand::Memory(cmd) => dispatch_memory(&state.memory, cmd).await,
+    }
+}
+
+async fn dispatch_memory(memory: &MemoryBinding, cmd: MemoryCommand) -> String {
+    match cmd {
+        MemoryCommand::List { scope } => {
+            if let Some(ref s) = scope {
+                match memory.scope_manager(s) {
+                    Ok(mgr) => {
+                        let m = mgr.lock().await;
+                        let entries = m.list();
+                        if entries.is_empty() {
+                            format!("No memories in scope '{s}'.")
+                        } else {
+                            let mut out = format!("Memories in scope '{s}':\n");
+                            for e in entries {
+                                out.push_str(&format!(
+                                    "  [{}] {}\n",
+                                    &e.id[..8.min(e.id.len())],
+                                    e.content
+                                ));
+                            }
+                            out
+                        }
+                    }
+                    Err(e) => e,
+                }
+            } else {
+                memory.as_layered_prompt().await
+            }
+        }
+        MemoryCommand::Add { scope, content } => {
+            match memory.scope_manager(&scope) {
+                Ok(mgr) => {
+                    let mut m = mgr.lock().await;
+                    let entry = MemoryEntry::new(content);
+                    let id = entry.id.clone();
+                    if m.append(entry) {
+                        match m.save() {
+                            Ok(()) => format!("Added memory to '{scope}': [{id}]"),
+                            Err(e) => format!("Added to memory but save failed: {e}"),
+                        }
+                    } else {
+                        "Duplicate content already exists in this scope.".to_string()
+                    }
+                }
+                Err(e) => e,
+            }
+        }
+        MemoryCommand::Delete { scope, id } => {
+            match memory.scope_manager(&scope) {
+                Ok(mgr) => {
+                    let mut m = mgr.lock().await;
+                    if m.delete(&id) {
+                        match m.save() {
+                            Ok(()) => format!("Deleted memory [{id}] from '{scope}'."),
+                            Err(e) => format!("Deleted from memory but save failed: {e}"),
+                        }
+                    } else {
+                        format!("Memory [{id}] not found in scope '{scope}'.")
+                    }
+                }
+                Err(e) => e,
+            }
+        }
+        MemoryCommand::Promote { source, id, target } => {
+            match memory.promote(&source, &id, &target).await {
+                Ok(()) => format!("Promoted memory [{id}] from '{source}' to '{target}'."),
+                Err(e) => format!("Promote failed: {e}"),
+            }
+        }
+        MemoryCommand::Search { query } => {
+            let mut results = Vec::new();
+            for scope in ["global", "user", "project", "session"] {
+                if let Ok(mgr) = memory.scope_manager(scope) {
+                    let m = mgr.lock().await;
+                    for entry in m.list() {
+                        if entry.content.contains(&query) {
+                            results.push((scope.to_string(), entry.id.clone(), entry.content.clone()));
+                        }
+                    }
+                }
+            }
+            if results.is_empty() {
+                format!("No memories matching '{query}'.")
+            } else {
+                let mut out = format!("Memories matching '{query}':\n");
+                for (scope, id, content) in &results {
+                    out.push_str(&format!(
+                        "  [{scope}] [{}] {}\n",
+                        &id[..8.min(id.len())],
+                        content
+                    ));
+                }
+                out
+            }
+        }
     }
 }
 
@@ -262,7 +447,7 @@ mod tests {
     fn command_specs_lists_help_alongside_the_rest() {
         let specs = command_specs();
         let names: Vec<&str> = specs.iter().map(|c| c.name.as_str()).collect();
-        assert_eq!(names, vec!["compact", "recent", "mark", "unmark", "help"]);
+        assert_eq!(names, vec!["compact", "recent", "mark", "unmark", "help", "memory"]);
     }
 
     #[test]
@@ -275,5 +460,98 @@ mod tests {
                 spec.name
             );
         }
+    }
+
+    #[test]
+    fn parses_memory_list() {
+        assert!(matches!(
+            parse_slash("/memory"),
+            Some(Ok(SlashCommand::Memory(MemoryCommand::List { scope: None })))
+        ));
+        assert!(matches!(
+            parse_slash("/memory list"),
+            Some(Ok(SlashCommand::Memory(MemoryCommand::List { scope: None })))
+        ));
+        assert!(matches!(
+            parse_slash("/memory list user"),
+            Some(Ok(SlashCommand::Memory(MemoryCommand::List { scope }))) if scope == Some("user".to_string())
+        ));
+    }
+
+    #[test]
+    fn parses_memory_add() {
+        let cmd = parse_slash("/memory add user remember this");
+        match cmd {
+            Some(Ok(SlashCommand::Memory(MemoryCommand::Add { scope, content }))) => {
+                assert_eq!(scope, "user");
+                assert_eq!(content, "remember this");
+            }
+            _ => panic!("Expected Memory Add, got {:?}", cmd),
+        }
+    }
+
+    #[test]
+    fn parses_memory_add_missing_args() {
+        assert!(matches!(parse_slash("/memory add"), Some(Err(_))));
+        assert!(matches!(parse_slash("/memory add user"), Some(Err(_))));
+    }
+
+    #[test]
+    fn parses_memory_delete() {
+        let cmd = parse_slash("/memory delete user abc123");
+        match cmd {
+            Some(Ok(SlashCommand::Memory(MemoryCommand::Delete { scope, id }))) => {
+                assert_eq!(scope, "user");
+                assert_eq!(id, "abc123");
+            }
+            _ => panic!("Expected Memory Delete, got {:?}", cmd),
+        }
+    }
+
+    #[test]
+    fn parses_memory_delete_missing_args() {
+        assert!(matches!(parse_slash("/memory delete"), Some(Err(_))));
+        assert!(matches!(parse_slash("/memory delete user"), Some(Err(_))));
+    }
+
+    #[test]
+    fn parses_memory_promote() {
+        let cmd = parse_slash("/memory promote session abc123 project");
+        match cmd {
+            Some(Ok(SlashCommand::Memory(MemoryCommand::Promote { source, id, target }))) => {
+                assert_eq!(source, "session");
+                assert_eq!(id, "abc123");
+                assert_eq!(target, "project");
+            }
+            _ => panic!("Expected Memory Promote, got {:?}", cmd),
+        }
+    }
+
+    #[test]
+    fn parses_memory_promote_missing_args() {
+        assert!(matches!(parse_slash("/memory promote"), Some(Err(_))));
+        assert!(matches!(parse_slash("/memory promote session"), Some(Err(_))));
+        assert!(matches!(parse_slash("/memory promote session abc"), Some(Err(_))));
+    }
+
+    #[test]
+    fn parses_memory_search() {
+        let cmd = parse_slash("/memory search my query here");
+        match cmd {
+            Some(Ok(SlashCommand::Memory(MemoryCommand::Search { query }))) => {
+                assert_eq!(query, "my query here");
+            }
+            _ => panic!("Expected Memory Search, got {:?}", cmd),
+        }
+    }
+
+    #[test]
+    fn parses_memory_search_missing_query() {
+        assert!(matches!(parse_slash("/memory search"), Some(Err(_))));
+    }
+
+    #[test]
+    fn parses_memory_unknown_subcommand() {
+        assert!(matches!(parse_slash("/memory bogus"), Some(Err(_))));
     }
 }

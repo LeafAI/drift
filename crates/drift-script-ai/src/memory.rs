@@ -1,11 +1,18 @@
-//! Memory binding for Drift Script — `memory.user` and `memory.project`.
+//! Memory binding for Drift Script — 4-scope memory hierarchy.
 //!
-//! Provides script access to persistent memory storage for user-level
-//! and project-level memories.
+//! | Scope   | Path                                                    | Writable |
+//! |---------|---------------------------------------------------------|----------|
+//! | global  | /etc/drift/memories.yaml                                | read-only |
+//! | user    | ~/.drift/memories.yaml                                  | yes |
+//! | project | ~/.drift/sessions/<project>/memories.yaml               | yes |
+//! | session | ~/.drift/sessions/<project>/<session_id>/memories.yaml  | yes |
+//!
+//! Provides script access via `memory.global`, `memory.user`, `memory.project`,
+//! and `memory.session` objects, each exposing `add`, `list`, `get`, `update`,
+//! `delete`. Global scope is read-only — write operations are rejected.
 
 use std::collections::HashMap;
-#[cfg(test)]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use drift_core::{MemoryEntry, MemoryManager};
@@ -13,110 +20,351 @@ use drift_script::value::{DriftValue, NativeFn};
 use drift_script::{BindingProvider, Environment};
 use tokio::sync::Mutex;
 
-/// Binding provider that exposes `memory.user` and `memory.project`.
+/// 4-scope memory binding provider.
 #[derive(Clone)]
 pub struct MemoryBinding {
+    global_manager: Arc<Mutex<MemoryManager>>,
     user_manager: Arc<Mutex<MemoryManager>>,
     project_manager: Arc<Mutex<MemoryManager>>,
+    session_manager: Arc<Mutex<MemoryManager>>,
 }
 
 impl MemoryBinding {
-    /// Creates a new MemoryBinding with auto-resolved storage paths.
+    /// Creates a new 4-scope MemoryBinding for the given working directory.
     ///
-    /// - User memories: `~/.drift/memories.yaml`
-    /// - Project memories: `~/.drift/projects/-sanitized-cwd/memories.yaml`
-    pub fn new() -> Option<Self> {
+    /// Global scope is read-only and loaded from `/etc/drift/memories.yaml`.
+    /// User scope is loaded from `~/.drift/memories.yaml`.
+    /// Project scope is loaded from `~/.drift/sessions/<project>/memories.yaml`
+    /// (with lazy fallback to the old `~/.drift/projects/<sanitized>/memories.yaml`).
+    /// Session scope is created with an empty path — call [`new_session`] to set it.
+    pub fn new(cwd: &Path) -> Option<Self> {
         let home = dirs::home_dir()?;
+        let global_path = PathBuf::from("/etc/drift/memories.yaml");
         let user_path = home.join(".drift").join("memories.yaml");
-        let user_manager = MemoryManager::with_storage(user_path);
-
-        let cwd = std::env::current_dir().ok()?;
-        let sanitized = sanitize_path(&cwd);
-        let project_path =
-            home.join(".drift").join("projects").join(sanitized).join("memories.yaml");
-        let project_manager = MemoryManager::with_storage(project_path);
+        let project_path = resolve_project_memory_path(cwd, &home);
 
         Some(Self {
-            user_manager: Arc::new(Mutex::new(user_manager)),
-            project_manager: Arc::new(Mutex::new(project_manager)),
+            global_manager: Arc::new(Mutex::new(MemoryManager::with_storage(global_path))),
+            user_manager: Arc::new(Mutex::new(MemoryManager::with_storage(user_path))),
+            project_manager: Arc::new(Mutex::new(MemoryManager::with_storage(project_path))),
+            session_manager: Arc::new(Mutex::new(MemoryManager::new())),
         })
+    }
+
+    /// Returns an empty MemoryBinding with no storage paths (for fallback).
+    pub fn empty() -> Self {
+        Self {
+            global_manager: Arc::new(Mutex::new(MemoryManager::new())),
+            user_manager: Arc::new(Mutex::new(MemoryManager::new())),
+            project_manager: Arc::new(Mutex::new(MemoryManager::new())),
+            session_manager: Arc::new(Mutex::new(MemoryManager::new())),
+        }
     }
 
     /// Creates a MemoryBinding with explicit managers (for testing).
     pub fn with_managers(
-        user_manager: Arc<Mutex<MemoryManager>>,
-        project_manager: Arc<Mutex<MemoryManager>>,
+        global: Arc<Mutex<MemoryManager>>,
+        user: Arc<Mutex<MemoryManager>>,
+        project: Arc<Mutex<MemoryManager>>,
+        session: Arc<Mutex<MemoryManager>>,
     ) -> Self {
-        Self { user_manager, project_manager }
+        Self {
+            global_manager: global,
+            user_manager: user,
+            project_manager: project,
+            session_manager: session,
+        }
     }
 
-    /// Returns the user memory manager for external access.
+    /// Returns the global memory manager.
+    pub fn global_manager(&self) -> Arc<Mutex<MemoryManager>> {
+        Arc::clone(&self.global_manager)
+    }
+
+    /// Returns the user memory manager.
     pub fn user_manager(&self) -> Arc<Mutex<MemoryManager>> {
         Arc::clone(&self.user_manager)
     }
 
-    /// Returns the project memory manager for external access.
+    /// Returns the project memory manager.
     pub fn project_manager(&self) -> Arc<Mutex<MemoryManager>> {
         Arc::clone(&self.project_manager)
     }
 
-    /// Loads both managers from disk.
+    /// Returns the session memory manager.
+    pub fn session_manager(&self) -> Arc<Mutex<MemoryManager>> {
+        Arc::clone(&self.session_manager)
+    }
+
+    /// Resolves a scope name to its manager.
+    pub fn scope_manager(&self, scope: &str) -> Result<Arc<Mutex<MemoryManager>>, String> {
+        match scope {
+            "global" => Ok(Arc::clone(&self.global_manager)),
+            "user" => Ok(Arc::clone(&self.user_manager)),
+            "project" => Ok(Arc::clone(&self.project_manager)),
+            "session" => Ok(Arc::clone(&self.session_manager)),
+            _ => Err(format!("unknown scope: {}", scope)),
+        }
+    }
+
+    /// Sets up session-scoped memory for the given session id.
+    pub async fn new_session(&self, cwd: &Path, session_id: &str) {
+        let home = match dirs::home_dir() {
+            Some(h) => h,
+            None => return,
+        };
+        let project = derive_project_name(cwd);
+        let path = home
+            .join(".drift")
+            .join("sessions")
+            .join(&project)
+            .join(session_id)
+            .join("memories.yaml");
+        let mut mgr = self.session_manager.lock().await;
+        *mgr = MemoryManager::with_storage(path);
+    }
+
+    /// Loads all four managers from disk. Silently succeeds if a file
+    /// doesn't exist (empty scope).
     pub async fn load(&self) -> Result<(), drift_core::CoreError> {
-        let mut user = self.user_manager.lock().await;
-        user.load()?;
-        drop(user);
-
-        let mut project = self.project_manager.lock().await;
-        project.load()?;
+        for mgr in [
+            &self.global_manager,
+            &self.user_manager,
+            &self.project_manager,
+            &self.session_manager,
+        ] {
+            let mut m = mgr.lock().await;
+            m.load()?;
+        }
         Ok(())
     }
 
-    /// Saves both managers to disk.
+    /// Saves all four managers to disk.
     pub async fn save(&self) -> Result<(), drift_core::CoreError> {
-        let user = self.user_manager.lock().await;
-        user.save()?;
-        drop(user);
-
-        let project = self.project_manager.lock().await;
-        project.save()?;
+        for mgr in [
+            &self.global_manager,
+            &self.user_manager,
+            &self.project_manager,
+            &self.session_manager,
+        ] {
+            let m = mgr.lock().await;
+            m.save()?;
+        }
         Ok(())
+    }
+
+    /// Atomically promotes a memory from its source scope to a target scope.
+    ///
+    /// Copies content to the target scope (with dedup), then deletes from the
+    /// source. Both scopes are saved. Returns an error if the source memory is
+    /// not found, the target already has duplicate content, or the scope name
+    /// is invalid.
+    pub async fn promote(
+        &self,
+        source_scope: &str,
+        id: &str,
+        target_scope: &str,
+    ) -> Result<(), String> {
+        let source = self.scope_manager(source_scope)?;
+        let target = self.scope_manager(target_scope)?;
+
+        let content = {
+            let src = source.lock().await;
+            let entry = src.get(id).ok_or_else(|| "memory not found in source scope".to_string())?;
+            entry.content.clone()
+        };
+
+        {
+            let mut tgt = target.lock().await;
+            if !tgt.append_content(content) {
+                return Err("duplicate content in target scope".to_string());
+            }
+            tgt.save().map_err(|e| format!("failed to save target: {}", e))?;
+        }
+
+        {
+            let mut src = source.lock().await;
+            src.delete(id);
+            src.save().map_err(|e| format!("failed to save source: {}", e))?;
+        }
+
+        Ok(())
+    }
+
+    /// Builds a layered system-prompt section from all 4 scopes.
+    ///
+    /// Scopes are traversed from most-specific (session) to least-specific
+    /// (global), with content-hash deduplication across scopes. Empty scopes
+    /// are omitted. Returns an empty string if there are no memories at all.
+    pub async fn as_layered_prompt(&self) -> String {
+        use std::collections::HashSet;
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut parts: Vec<String> = Vec::new();
+
+        for (label, mgr) in [
+            ("Session", &self.session_manager),
+            ("Project", &self.project_manager),
+            ("User", &self.user_manager),
+            ("Global", &self.global_manager),
+        ] {
+            let m = mgr.lock().await;
+            let entries = m.list();
+            let unique: Vec<&MemoryEntry> = entries
+                .iter()
+                .filter(|e| seen.insert(e.content.clone()))
+                .collect();
+            if !unique.is_empty() {
+                let mut section = format!("### {}\n", label);
+                for entry in unique {
+                    section.push_str(&format!("- {}\n", entry.content));
+                }
+                parts.push(section);
+            }
+        }
+
+        if parts.is_empty() {
+            String::new()
+        } else {
+            format!("## Memories\n\n{}", parts.join("\n"))
+        }
     }
 }
 
-/// Sanitizes an absolute path by replacing `/` with `-` for use as a directory name.
-fn sanitize_path(path: &std::path::Path) -> String {
-    let s = path.to_string_lossy();
-    let sanitized = s.strip_prefix('/').unwrap_or(&s);
-    sanitized.replace('/', "-")
+/// Derives the project name from cwd by replacing `/` with `-`, matching
+/// the session storage layout (`~/.drift/sessions/<project>/`).
+fn derive_project_name(cwd: &Path) -> String {
+    cwd.to_string_lossy().replace('/', "-")
 }
 
-fn create_memory_object(manager: Arc<Mutex<MemoryManager>>) -> HashMap<String, DriftValue> {
+/// Resolves the project memory path, with lazy fallback to the old location.
+///
+/// The canonical location is `~/.drift/sessions/<project>/memories.yaml`. If
+/// that path doesn't exist but the old `~/.drift/projects/<sanitized>/memories.yaml`
+/// does, fall back to the old path so existing memories aren't lost. First
+/// write through the new manager will save to the canonical path.
+fn resolve_project_memory_path(cwd: &Path, home: &Path) -> PathBuf {
+    let project = derive_project_name(cwd);
+    let new_path = home
+        .join(".drift")
+        .join("sessions")
+        .join(&project)
+        .join("memories.yaml");
+
+    if new_path.exists() {
+        return new_path;
+    }
+
+    let sanitized = cwd
+        .to_string_lossy()
+        .trim_start_matches('/')
+        .replace('/', "-");
+    let old_path = home
+        .join(".drift")
+        .join("projects")
+        .join(&sanitized)
+        .join("memories.yaml");
+
+    if old_path.exists() {
+        old_path
+    } else {
+        new_path
+    }
+}
+
+fn create_memory_object(
+    manager: Arc<Mutex<MemoryManager>>,
+    is_readonly: bool,
+) -> HashMap<String, DriftValue> {
     let mut obj = HashMap::new();
 
-    let mgr = Arc::clone(&manager);
-    let add_fn: NativeFn = Arc::new(move |args| {
-        let mgr = Arc::clone(&mgr);
-        Box::pin(async move {
-            let content = match args.first() {
-                Some(DriftValue::String(s)) => s.as_ref().clone(),
-                _ => return make_error("memory.add: content string is required"),
-            };
+    // Read-only scopes (global) reject write operations.
+    if is_readonly {
+        let read_only_fn: NativeFn =
+            Arc::new(move |_args| Box::pin(async move { make_error("global memory is read-only") }));
+        obj.insert("add".to_string(), DriftValue::NativeFunction(read_only_fn.clone()));
+        obj.insert("update".to_string(), DriftValue::NativeFunction(read_only_fn.clone()));
+        obj.insert("delete".to_string(), DriftValue::NativeFunction(read_only_fn.clone()));
+    } else {
+        let mgr = Arc::clone(&manager);
+        let add_fn: NativeFn = Arc::new(move |args| {
+            let mgr = Arc::clone(&mgr);
+            Box::pin(async move {
+                let content = match args.first() {
+                    Some(DriftValue::String(s)) => s.as_ref().clone(),
+                    _ => return make_error("memory.add: content string is required"),
+                };
 
-            let mut mgr = mgr.lock().await;
-            let entry = MemoryEntry::new(content);
-            let id = entry.id.clone();
-            mgr.append(entry);
+                let mut mgr = mgr.lock().await;
+                let entry = MemoryEntry::new(content);
+                let id = entry.id.clone();
+                mgr.append(entry);
 
-            if let Err(e) = mgr.save() {
-                return make_error(&format!("Failed to save: {}", e));
-            }
+                if let Err(e) = mgr.save() {
+                    return make_error(&format!("Failed to save: {}", e));
+                }
 
-            let mut result = HashMap::new();
-            result.insert("success".to_string(), DriftValue::Bool(true));
-            result.insert("id".to_string(), DriftValue::String(Arc::new(id)));
-            DriftValue::Object(result)
-        })
-    });
+                let mut result = HashMap::new();
+                result.insert("success".to_string(), DriftValue::Bool(true));
+                result.insert("id".to_string(), DriftValue::String(Arc::new(id)));
+                DriftValue::Object(result)
+            })
+        });
+        obj.insert("add".to_string(), DriftValue::NativeFunction(add_fn));
+
+        let mgr = Arc::clone(&manager);
+        let update_fn: NativeFn = Arc::new(move |args| {
+            let mgr = Arc::clone(&mgr);
+            Box::pin(async move {
+                let id = match args.first() {
+                    Some(DriftValue::String(s)) => s.as_ref().clone(),
+                    _ => return make_error("memory.update: id string is required"),
+                };
+                let content = match args.get(1) {
+                    Some(DriftValue::String(s)) => s.as_ref().clone(),
+                    _ => return make_error("memory.update: content string is required"),
+                };
+
+                let mut mgr = mgr.lock().await;
+                if !mgr.update(&id, content) {
+                    return make_error(&format!("Memory '{}' not found", id));
+                }
+
+                if let Err(e) = mgr.save() {
+                    return make_error(&format!("Failed to save: {}", e));
+                }
+
+                let mut result = HashMap::new();
+                result.insert("success".to_string(), DriftValue::Bool(true));
+                DriftValue::Object(result)
+            })
+        });
+        obj.insert("update".to_string(), DriftValue::NativeFunction(update_fn));
+
+        let mgr = Arc::clone(&manager);
+        let delete_fn: NativeFn = Arc::new(move |args| {
+            let mgr = Arc::clone(&mgr);
+            Box::pin(async move {
+                let id = match args.first() {
+                    Some(DriftValue::String(s)) => s.as_ref().clone(),
+                    _ => return make_error("memory.delete: id string is required"),
+                };
+
+                let mut mgr = mgr.lock().await;
+                if !mgr.delete(&id) {
+                    return make_error(&format!("Memory '{}' not found", id));
+                }
+
+                if let Err(e) = mgr.save() {
+                    return make_error(&format!("Failed to save: {}", e));
+                }
+
+                let mut result = HashMap::new();
+                result.insert("success".to_string(), DriftValue::Bool(true));
+                DriftValue::Object(result)
+            })
+        });
+        obj.insert("delete".to_string(), DriftValue::NativeFunction(delete_fn));
+    }
 
     let mgr = Arc::clone(&manager);
     let list_fn: NativeFn = Arc::new(move |_args| {
@@ -140,6 +388,7 @@ fn create_memory_object(manager: Arc<Mutex<MemoryManager>>) -> HashMap<String, D
             DriftValue::Array(entries)
         })
     });
+    obj.insert("list".to_string(), DriftValue::NativeFunction(list_fn));
 
     let mgr = Arc::clone(&manager);
     let get_fn: NativeFn = Arc::new(move |args| {
@@ -166,64 +415,8 @@ fn create_memory_object(manager: Arc<Mutex<MemoryManager>>) -> HashMap<String, D
             }
         })
     });
-
-    let mgr = Arc::clone(&manager);
-    let update_fn: NativeFn = Arc::new(move |args| {
-        let mgr = Arc::clone(&mgr);
-        Box::pin(async move {
-            let id = match args.first() {
-                Some(DriftValue::String(s)) => s.as_ref().clone(),
-                _ => return make_error("memory.update: id string is required"),
-            };
-            let content = match args.get(1) {
-                Some(DriftValue::String(s)) => s.as_ref().clone(),
-                _ => return make_error("memory.update: content string is required"),
-            };
-
-            let mut mgr = mgr.lock().await;
-            if !mgr.update(&id, content) {
-                return make_error(&format!("Memory '{}' not found", id));
-            }
-
-            if let Err(e) = mgr.save() {
-                return make_error(&format!("Failed to save: {}", e));
-            }
-
-            let mut result = HashMap::new();
-            result.insert("success".to_string(), DriftValue::Bool(true));
-            DriftValue::Object(result)
-        })
-    });
-
-    let mgr = Arc::clone(&manager);
-    let delete_fn: NativeFn = Arc::new(move |args| {
-        let mgr = Arc::clone(&mgr);
-        Box::pin(async move {
-            let id = match args.first() {
-                Some(DriftValue::String(s)) => s.as_ref().clone(),
-                _ => return make_error("memory.delete: id string is required"),
-            };
-
-            let mut mgr = mgr.lock().await;
-            if !mgr.delete(&id) {
-                return make_error(&format!("Memory '{}' not found", id));
-            }
-
-            if let Err(e) = mgr.save() {
-                return make_error(&format!("Failed to save: {}", e));
-            }
-
-            let mut result = HashMap::new();
-            result.insert("success".to_string(), DriftValue::Bool(true));
-            DriftValue::Object(result)
-        })
-    });
-
-    obj.insert("add".to_string(), DriftValue::NativeFunction(add_fn));
-    obj.insert("list".to_string(), DriftValue::NativeFunction(list_fn));
     obj.insert("get".to_string(), DriftValue::NativeFunction(get_fn));
-    obj.insert("update".to_string(), DriftValue::NativeFunction(update_fn));
-    obj.insert("delete".to_string(), DriftValue::NativeFunction(delete_fn));
+
     obj
 }
 
@@ -233,12 +426,16 @@ impl BindingProvider for MemoryBinding {
     }
 
     fn inject(&self, env: &Arc<Environment>) {
-        let user_obj = create_memory_object(Arc::clone(&self.user_manager));
-        let project_obj = create_memory_object(Arc::clone(&self.project_manager));
+        let global_obj = create_memory_object(Arc::clone(&self.global_manager), true);
+        let user_obj = create_memory_object(Arc::clone(&self.user_manager), false);
+        let project_obj = create_memory_object(Arc::clone(&self.project_manager), false);
+        let session_obj = create_memory_object(Arc::clone(&self.session_manager), false);
 
         let mut memory_obj = HashMap::new();
+        memory_obj.insert("global".to_string(), DriftValue::Object(global_obj));
         memory_obj.insert("user".to_string(), DriftValue::Object(user_obj));
         memory_obj.insert("project".to_string(), DriftValue::Object(project_obj));
+        memory_obj.insert("session".to_string(), DriftValue::Object(session_obj));
 
         env.define_const("memory".to_string(), DriftValue::Object(memory_obj));
     }
@@ -256,45 +453,40 @@ mod tests {
     use super::*;
     use tempfile::tempdir;
 
-    fn make_test_binding() -> (MemoryBinding, PathBuf, PathBuf) {
+    fn make_test_binding() -> MemoryBinding {
         let dir = tempdir().unwrap();
+        let global_path = dir.path().join("global-memories.yaml");
         let user_path = dir.path().join("user-memories.yaml");
         let project_path = dir.path().join("project-memories.yaml");
+        let session_path = dir.path().join("session-memories.yaml");
 
-        let user_manager = MemoryManager::with_storage(user_path.clone());
-        let project_manager = MemoryManager::with_storage(project_path.clone());
-
-        let binding = MemoryBinding::with_managers(
-            Arc::new(Mutex::new(user_manager)),
-            Arc::new(Mutex::new(project_manager)),
-        );
-        (binding, user_path, project_path)
+        MemoryBinding::with_managers(
+            Arc::new(Mutex::new(MemoryManager::with_storage(global_path))),
+            Arc::new(Mutex::new(MemoryManager::with_storage(user_path))),
+            Arc::new(Mutex::new(MemoryManager::with_storage(project_path))),
+            Arc::new(Mutex::new(MemoryManager::with_storage(session_path))),
+        )
     }
 
     #[test]
     fn test_memory_binding_name() {
-        let (binding, _u, _p) = make_test_binding();
+        let binding = make_test_binding();
         assert_eq!(binding.name(), "memory");
     }
 
     #[tokio::test]
-    async fn test_memory_binding_inject_creates_structure() {
-        let (binding, _u, _p) = make_test_binding();
+    async fn test_memory_binding_inject_creates_all_four_scopes() {
+        let binding = make_test_binding();
         let env = Arc::new(Environment::new());
         binding.inject(&env);
 
         let memory = env.get("memory").unwrap();
         match memory {
             DriftValue::Object(obj) => {
+                assert!(obj.contains_key("global"));
                 assert!(obj.contains_key("user"));
                 assert!(obj.contains_key("project"));
-                if let DriftValue::Object(user_obj) = obj.get("user").unwrap() {
-                    assert!(user_obj.contains_key("add"));
-                    assert!(user_obj.contains_key("list"));
-                    assert!(user_obj.contains_key("get"));
-                    assert!(user_obj.contains_key("update"));
-                    assert!(user_obj.contains_key("delete"));
-                }
+                assert!(obj.contains_key("session"));
             }
             _ => panic!("Expected Object for memory"),
         }
@@ -302,7 +494,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_memory_user_add() {
-        let (binding, _u, _p) = make_test_binding();
+        let binding = make_test_binding();
         let env = Arc::new(Environment::new());
         binding.inject(&env);
 
@@ -319,18 +511,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_memory_project_add() {
-        let (binding, _u, _p) = make_test_binding();
+    async fn test_memory_global_write_is_rejected() {
+        let binding = make_test_binding();
         let env = Arc::new(Environment::new());
         binding.inject(&env);
 
-        let add_fn = get_memory_fn(&env, "project", "add");
-        let result =
-            add_fn(vec![DriftValue::String(Arc::new("project memory 1".to_string()))]).await;
+        let add_fn = get_memory_fn(&env, "global", "add");
+        let result = add_fn(vec![DriftValue::String(Arc::new("should fail".to_string()))]).await;
 
         match result {
             DriftValue::Object(obj) => {
-                assert!(matches!(obj.get("success").unwrap(), DriftValue::Bool(true)));
+                assert!(matches!(obj.get("success").unwrap(), DriftValue::Bool(false)));
+                if let DriftValue::String(e) = obj.get("error").unwrap() {
+                    assert!(e.contains("read-only"));
+                }
             }
             _ => panic!("Expected Object result"),
         }
@@ -338,7 +532,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_memory_list() {
-        let (binding, _u, _p) = make_test_binding();
+        let binding = make_test_binding();
         let env = Arc::new(Environment::new());
         binding.inject(&env);
 
@@ -358,8 +552,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_memory_session_add() {
+        let binding = make_test_binding();
+        let env = Arc::new(Environment::new());
+        binding.inject(&env);
+
+        let add_fn = get_memory_fn(&env, "session", "add");
+        let result =
+            add_fn(vec![DriftValue::String(Arc::new("session memory".to_string()))]).await;
+
+        match result {
+            DriftValue::Object(obj) => {
+                assert!(matches!(obj.get("success").unwrap(), DriftValue::Bool(true)));
+            }
+            _ => panic!("Expected Object result"),
+        }
+    }
+
+    #[tokio::test]
     async fn test_memory_get() {
-        let (binding, _u, _p) = make_test_binding();
+        let binding = make_test_binding();
         let env = Arc::new(Environment::new());
         binding.inject(&env);
 
@@ -390,7 +602,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_memory_update() {
-        let (binding, _u, _p) = make_test_binding();
+        let binding = make_test_binding();
         let env = Arc::new(Environment::new());
         binding.inject(&env);
 
@@ -422,7 +634,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_memory_delete() {
-        let (binding, _u, _p) = make_test_binding();
+        let binding = make_test_binding();
         let env = Arc::new(Environment::new());
         binding.inject(&env);
 
@@ -457,7 +669,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_memory_add_invalid_args() {
-        let (binding, _u, _p) = make_test_binding();
+        let binding = make_test_binding();
         let env = Arc::new(Environment::new());
         binding.inject(&env);
 
@@ -474,7 +686,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_memory_get_nonexistent() {
-        let (binding, _u, _p) = make_test_binding();
+        let binding = make_test_binding();
         let env = Arc::new(Environment::new());
         binding.inject(&env);
 
@@ -491,7 +703,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_memory_user_and_project_isolated() {
-        let (binding, _u, _p) = make_test_binding();
+        let binding = make_test_binding();
         let env = Arc::new(Environment::new());
         binding.inject(&env);
 
@@ -515,15 +727,110 @@ mod tests {
     }
 
     #[test]
-    fn test_sanitize_path() {
+    fn test_derive_project_name() {
         let path = PathBuf::from("/Users/test/my-project");
-        assert_eq!(sanitize_path(&path), "Users-test-my-project");
+        assert_eq!(derive_project_name(&path), "-Users-test-my-project");
     }
 
     #[test]
-    fn test_sanitize_path_no_leading_slash() {
+    fn test_derive_project_name_relative() {
         let path = PathBuf::from("relative/path");
-        assert_eq!(sanitize_path(&path), "relative-path");
+        assert_eq!(derive_project_name(&path), "relative-path");
+    }
+
+    #[tokio::test]
+    async fn test_layered_prompt_includes_all_scopes() {
+        let binding = make_test_binding();
+        let env = Arc::new(Environment::new());
+        binding.inject(&env);
+
+        let user_add = get_memory_fn(&env, "user", "add");
+        let project_add = get_memory_fn(&env, "project", "add");
+        let session_add = get_memory_fn(&env, "session", "add");
+        user_add(vec![DriftValue::String(Arc::new("user memory".to_string()))]).await;
+        project_add(vec![DriftValue::String(Arc::new("project memory".to_string()))]).await;
+        session_add(vec![DriftValue::String(Arc::new("session memory".to_string()))]).await;
+
+        let prompt = binding.as_layered_prompt().await;
+        assert!(prompt.contains("### Session"));
+        assert!(prompt.contains("session memory"));
+        assert!(prompt.contains("### Project"));
+        assert!(prompt.contains("project memory"));
+        assert!(prompt.contains("### User"));
+        assert!(prompt.contains("user memory"));
+    }
+
+    #[tokio::test]
+    async fn test_layered_prompt_dedup_across_scopes() {
+        let binding = make_test_binding();
+        let env = Arc::new(Environment::new());
+        binding.inject(&env);
+
+        // Same content in user and session — should only appear once (session wins)
+        let user_add = get_memory_fn(&env, "user", "add");
+        let session_add = get_memory_fn(&env, "session", "add");
+        user_add(vec![DriftValue::String(Arc::new("duplicate content".to_string()))]).await;
+        session_add(vec![DriftValue::String(Arc::new("duplicate content".to_string()))]).await;
+
+        let prompt = binding.as_layered_prompt().await;
+        // "duplicate content" should appear exactly once
+        let count = prompt.matches("duplicate content").count();
+        assert_eq!(count, 1, "duplicate content should be deduplicated across scopes");
+    }
+
+    #[tokio::test]
+    async fn test_layered_prompt_empty_when_no_memories() {
+        let binding = make_test_binding();
+        let prompt = binding.as_layered_prompt().await;
+        assert!(prompt.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_promote_moves_between_scopes() {
+        let binding = make_test_binding();
+        let env = Arc::new(Environment::new());
+        binding.inject(&env);
+
+        // Add to session
+        let session_add = get_memory_fn(&env, "session", "add");
+        let result = session_add(vec![DriftValue::String(Arc::new("promote me".to_string()))]).await;
+        let id = match &result {
+            DriftValue::Object(obj) => match obj.get("id").unwrap() {
+                DriftValue::String(s) => s.as_ref().clone(),
+                _ => panic!("Expected String id"),
+            },
+            _ => panic!("Expected Object result"),
+        };
+
+        // Promote to project
+        binding.promote("session", &id, "project").await.unwrap();
+
+        // Session should be empty, project should have 1
+        let session_list = get_memory_fn(&env, "session", "list");
+        let project_list = get_memory_fn(&env, "project", "list");
+        match session_list(vec![]).await {
+            DriftValue::Array(arr) => assert!(arr.is_empty(), "session should be empty after promote"),
+            _ => panic!("Expected Array"),
+        }
+        match project_list(vec![]).await {
+            DriftValue::Array(arr) => assert_eq!(arr.len(), 1, "project should have promoted memory"),
+            _ => panic!("Expected Array"),
+        }
+    }
+
+    #[test]
+    fn test_scope_manager_unknown_scope() {
+        let binding = make_test_binding();
+        assert!(binding.scope_manager("bogus").is_err());
+    }
+
+    #[test]
+    fn test_scope_manager_valid_scopes() {
+        let binding = make_test_binding();
+        assert!(binding.scope_manager("global").is_ok());
+        assert!(binding.scope_manager("user").is_ok());
+        assert!(binding.scope_manager("project").is_ok());
+        assert!(binding.scope_manager("session").is_ok());
     }
 
     fn get_memory_fn(env: &Environment, scope: &str, method: &str) -> NativeFn {

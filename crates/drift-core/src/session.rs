@@ -10,7 +10,6 @@ use std::sync::Arc;
 use tokio::sync::RwLock;
 use tracing::info;
 
-use crate::memory::MemoryManager;
 use crate::persistence::{
     ProviderIoEvent, SessionMetadata, SessionStatus, SessionStore, TrajectoryEvent,
 };
@@ -100,8 +99,6 @@ pub struct Session {
     pub created_at: u64,
     pub workflow: Option<WorkflowDefinition>,
     #[serde(skip)]
-    pub memory: MemoryManager,
-    #[serde(skip)]
     pub messages: Vec<Message>,
     /// Per-message "may be summarized by `/compact`" flag, lockstep with
     /// `messages`. `true` by default; `/mark` sets it to `false`.
@@ -141,7 +138,6 @@ impl Session {
             name,
             created_at,
             workflow: None,
-            memory: MemoryManager::new(),
             messages: Vec::new(),
             compactable: Vec::new(),
             message_times: Vec::new(),
@@ -164,7 +160,6 @@ impl Session {
             name,
             created_at,
             workflow: None,
-            memory: MemoryManager::new(),
             messages: Vec::new(),
             compactable: Vec::new(),
             message_times: Vec::new(),
@@ -319,24 +314,6 @@ impl SessionManager {
         sessions.contains_key(id)
     }
 
-    pub async fn update_session_memory(
-        &self,
-        id: &SessionId,
-        content: String,
-    ) -> Result<bool, CoreError> {
-        let mut sessions = self.sessions.write().await;
-        let session =
-            sessions.get_mut(id).ok_or_else(|| CoreError::SessionNotFound(id.0.clone()))?;
-
-        Ok(session.memory.append_content(content))
-    }
-
-    pub async fn get_session_memory(&self, id: &SessionId) -> Result<String, CoreError> {
-        let sessions = self.sessions.read().await;
-        let session = sessions.get(id).ok_or_else(|| CoreError::SessionNotFound(id.0.clone()))?;
-
-        Ok(session.memory.as_system_prompt())
-    }
 
     pub async fn session_count(&self) -> usize {
         let sessions = self.sessions.read().await;
@@ -662,7 +639,6 @@ impl SessionManager {
             name: metadata.name.clone(),
             created_at,
             workflow: None,
-            memory: MemoryManager::new(),
             messages,
             compactable,
             message_times,
@@ -1024,46 +1000,6 @@ steps:
         assert!(!manager.session_exists(&fake_id).await);
     }
 
-    #[tokio::test]
-    async fn test_update_session_memory() {
-        let manager = SessionManager::new();
-        let session = manager.create_session("Memory Test".to_string()).await;
-
-        let result = manager.update_session_memory(&session.id, "memory content".to_string()).await;
-        assert!(result.unwrap());
-
-        let result = manager.update_session_memory(&session.id, "memory content".to_string()).await;
-        assert!(!result.unwrap());
-    }
-
-    #[tokio::test]
-    async fn test_update_session_memory_not_found() {
-        let manager = SessionManager::new();
-        let fake_id = SessionId("nonexistent".to_string());
-
-        let result = manager.update_session_memory(&fake_id, "content".to_string()).await;
-        assert!(matches!(result, Err(CoreError::SessionNotFound(_))));
-    }
-
-    #[tokio::test]
-    async fn test_get_session_memory() {
-        let manager = SessionManager::new();
-        let session = manager.create_session("Memory Get Test".to_string()).await;
-
-        manager.update_session_memory(&session.id, "First memory".to_string()).await.unwrap();
-
-        let memory = manager.get_session_memory(&session.id).await.unwrap();
-        assert!(memory.contains("First memory"));
-    }
-
-    #[tokio::test]
-    async fn test_get_session_memory_not_found() {
-        let manager = SessionManager::new();
-        let fake_id = SessionId("nonexistent".to_string());
-
-        let result = manager.get_session_memory(&fake_id).await;
-        assert!(matches!(result, Err(CoreError::SessionNotFound(_))));
-    }
 
     #[tokio::test]
     async fn test_session_manager_clone() {
