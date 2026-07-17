@@ -2618,8 +2618,9 @@ impl AcpServer {
     }
 
     /// Wraps [`Self::call_provider`] with per-session I/O logging: records the
-    /// request before the call and the response (or error) after, each to the
-    /// session's `io.jsonl`. Logging failures are warnings, never fatal.
+    /// request before the call, each streaming chunk as it arrives, and the
+    /// response (or error) after, each to the session's `io.jsonl`. Logging
+    /// failures are warnings, never fatal.
     async fn call_provider_logged(
         state: &ServerState,
         session_id: &DriftSessionId,
@@ -2637,7 +2638,71 @@ impl AcpServer {
             tracing::warn!("Failed to record io request for session {}: {}", session_id.0, e);
         }
 
-        let result = Self::call_provider(state, messages, tool_list, stream_sink).await;
+        // When streaming, interpose a forwarding task that logs every chunk to
+        // `io.jsonl` so dropped/missing deltas can be identified by comparing
+        // the stream-chunk records with the final assembled result.
+        let (interposer, interposer_handle) = match stream_sink {
+            Some(original_sink) => {
+                let (interposer_tx, mut interposer_rx) =
+                    tokio::sync::mpsc::unbounded_channel::<drift_provider::StreamDelta>();
+                let mgr = state.session_manager.clone();
+                let sid = session_id.clone();
+                let forward_to = original_sink.clone();
+                let handle = tokio::spawn(async move {
+                    let mut seq: u64 = 0;
+                    while let Some(delta) = interposer_rx.recv().await {
+                        seq += 1;
+                        let (delta_type, content) = match &delta {
+                            drift_provider::StreamDelta::Text(t) => ("text_delta", t.clone()),
+                            drift_provider::StreamDelta::Reasoning(r) => {
+                                ("reasoning_delta", r.clone())
+                            }
+                        };
+                        if let Err(e) = mgr
+                            .record_io_stream_chunk(&sid, seq, delta_type, &content)
+                            .await
+                        {
+                            tracing::warn!(
+                                "Failed to record stream chunk for session {}: {}",
+                                sid.0, e
+                            );
+                        }
+                        // Forward the delta to the original sink — a failure
+                        // here means the client disconnected; we stop logging.
+                        if forward_to.send(delta).is_err() {
+                            break;
+                        }
+                    }
+                });
+                (Some(interposer_tx), Some(handle))
+            }
+            None => (None, None),
+        };
+
+        let result =
+            Self::call_provider(state, messages, tool_list, &interposer).await;
+
+        // Drop the interposer sender so the forwarding task drains and exits.
+        drop(interposer);
+        if let Some(handle) = interposer_handle {
+            let _ = handle.await;
+        }
+
+        // Log the final assembled result so stream chunks can be compared
+        // against it to detect dropped deltas.
+        if let Ok(resp) = &result {
+            let event = ProviderIoEvent::StreamFinal {
+                timestamp: chrono::Utc::now().to_rfc3339(),
+                text: resp.text.clone(),
+                reasoning_content: resp.reasoning_content.clone(),
+            };
+            if let Err(e) = state.session_manager.record_io_event(session_id, event).await {
+                tracing::warn!(
+                    "Failed to record stream final for session {}: {}",
+                    session_id.0, e
+                );
+            }
+        }
 
         let event = match &result {
             Ok(resp) => ProviderIoEvent::Response {

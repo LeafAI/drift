@@ -540,6 +540,30 @@ impl SessionManager {
         Ok(())
     }
 
+    /// Records a single streaming chunk to the session's `io.jsonl`. This is
+    /// called on the hot path — for every text/reasoning/tool-call delta —
+    /// so callers should ensure the session has persistence configured before
+    /// calling.
+    pub async fn record_io_stream_chunk(
+        &self,
+        id: &SessionId,
+        seq: u64,
+        delta_type: &str,
+        content: &str,
+    ) -> Result<(), CoreError> {
+        let sessions = self.sessions.read().await;
+        let session = sessions.get(id).ok_or_else(|| CoreError::SessionNotFound(id.0.clone()))?;
+        if let Some(ref store) = session.store {
+            store.append_io_event(&ProviderIoEvent::StreamChunk {
+                timestamp: chrono::Utc::now().to_rfc3339(),
+                seq,
+                delta_type: delta_type.to_string(),
+                content: content.to_string(),
+            })?;
+        }
+        Ok(())
+    }
+
     /// Records a provider *request* to `io.jsonl`, logging only the messages
     /// appended since the previous request. `rendered` is the full request as
     /// serialized JSON messages; the longest leading run identical to the
@@ -1269,6 +1293,97 @@ steps:
             }
             other => panic!("expected Request, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn record_io_stream_chunk_appends_to_io_jsonl() {
+        use crate::persistence::ProviderIoEvent;
+        let dir = tempfile::tempdir().unwrap();
+        let manager =
+            SessionManager::with_persistence(dir.path().to_path_buf(), "test-project".to_string());
+        let session = manager.create_session("Stream Chunk Test".to_string()).await;
+
+        // Simulate a multi-chunk streaming turn: reasoning → text → final.
+        manager
+            .record_io_stream_chunk(&session.id, 1, "reasoning_delta", "Let me think")
+            .await
+            .unwrap();
+        manager
+            .record_io_stream_chunk(&session.id, 2, "reasoning_delta", " about this...")
+            .await
+            .unwrap();
+        manager
+            .record_io_stream_chunk(&session.id, 3, "text_delta", "The")
+            .await
+            .unwrap();
+        manager
+            .record_io_stream_chunk(&session.id, 4, "text_delta", " answer is 42.")
+            .await
+            .unwrap();
+
+        // Log the final assembled result.
+        manager
+            .record_io_event(
+                &session.id,
+                ProviderIoEvent::StreamFinal {
+                    timestamp: chrono::Utc::now().to_rfc3339(),
+                    text: "The answer is 42.".to_string(),
+                    reasoning_content: Some("Let me think about this...".to_string()),
+                },
+            )
+            .await
+            .unwrap();
+
+        let io_path =
+            dir.path().join("sessions").join("test-project").join(&session.id.0).join("io.jsonl");
+        assert!(io_path.exists());
+        let content = std::fs::read_to_string(&io_path).unwrap();
+        let events: Vec<ProviderIoEvent> =
+            content.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(events.len(), 5);
+
+        // Verify stream chunks are in order with correct seq numbers.
+        let chunks: Vec<&ProviderIoEvent> =
+            events.iter().filter(|e| matches!(e, ProviderIoEvent::StreamChunk { .. })).collect();
+        assert_eq!(chunks.len(), 4);
+
+        let expected: Vec<(u64, &str, &str)> = vec![
+            (1, "reasoning_delta", "Let me think"),
+            (2, "reasoning_delta", " about this..."),
+            (3, "text_delta", "The"),
+            (4, "text_delta", " answer is 42."),
+        ];
+        for (i, (seq, d_type, content)) in expected.iter().enumerate() {
+            match chunks[i] {
+                ProviderIoEvent::StreamChunk { seq: s, delta_type: dt, content: c, .. } => {
+                    assert_eq!(*s, *seq, "chunk {} seq mismatch", i);
+                    assert_eq!(dt.as_str(), *d_type, "chunk {} delta_type mismatch", i);
+                    assert_eq!(c.as_str(), *content, "chunk {} content mismatch", i);
+                }
+                other => panic!("expected StreamChunk at index {i}, got {other:?}"),
+            }
+        }
+
+        // Verify StreamFinal is the last event.
+        match events.last().unwrap() {
+            ProviderIoEvent::StreamFinal { text, reasoning_content, .. } => {
+                assert_eq!(text, "The answer is 42.");
+                assert_eq!(reasoning_content.as_deref(), Some("Let me think about this..."));
+            }
+            other => panic!("expected StreamFinal as last event, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn record_io_stream_chunk_without_persistence_silently_succeeds() {
+        let manager = SessionManager::new();
+        let session = manager.create_session("No Persist Stream".to_string()).await;
+
+        // Should not panic or error when persistence is not configured.
+        let result = manager
+            .record_io_stream_chunk(&session.id, 1, "text_delta", "hello")
+            .await;
+        assert!(result.is_ok());
     }
 
     #[tokio::test]
