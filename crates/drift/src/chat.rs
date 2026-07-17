@@ -437,10 +437,24 @@ pub(crate) async fn run_chat(args: AcpArgs) -> Result<(), Box<dyn Error>> {
             user_prompter,
         );
 
+        // Catch panics at the turn boundary: the turn is awaited inline on
+        // the REPL task, so an uncaught panic would unwind through `run_chat`
+        // into `main` and exit the process. Tool `execute` panics are already
+        // contained by `execute_tool_calls`' spawn_blocking; this guards
+        // everything else in the turn.
+        let turn = {
+            use futures::FutureExt;
+            std::panic::AssertUnwindSafe(turn).catch_unwind()
+        };
         let result = tokio::select! {
             biased;
             _ = cancel_token.cancelled() => None,
-            r = turn => Some(r),
+            r = turn => Some(r.unwrap_or_else(|payload| {
+                Err(crate::acp_server::AcpServerError::Internal(format!(
+                    "turn panicked: {}",
+                    crate::acp_server::panic_message(payload.as_ref())
+                )))
+            })),
         };
         state.cancellations.lock().await.remove(&session_id.0);
         // Both channels close once run_tool_calling_loop returns (usage_tx
@@ -491,6 +505,9 @@ fn spawn_ctrl_c_watcher(mut sh_pid_rx: tokio::sync::watch::Receiver<Option<u32>>
     tokio::spawn(async move {
         loop {
             if tokio::signal::ctrl_c().await.is_err() {
+                // Signal registration failures tend to repeat; back off so a
+                // persistent failure doesn't turn this loop into a busy spin.
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                 continue;
             }
             let active_pid = *sh_pid_rx.borrow_and_update();

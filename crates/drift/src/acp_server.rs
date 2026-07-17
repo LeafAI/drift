@@ -125,6 +125,24 @@ pub enum AcpServerError {
     /// Invalid request.
     #[error("Invalid request: {0}")]
     InvalidRequest(String),
+
+    /// Internal error — a panic caught at the per-turn boundary so one bad
+    /// turn can't take down the whole chat REPL / ACP server.
+    #[error("Internal error: {0}")]
+    Internal(String),
+}
+
+/// Renders a caught panic payload (`catch_unwind`'s `Box<dyn Any>`) as text.
+/// `panic!("...")` payloads are `&str` or `String`; anything else has no
+/// portable representation.
+pub(crate) fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "non-string panic payload".to_string()
+    }
 }
 
 /// Result type for ACP server operations.
@@ -656,7 +674,23 @@ impl AcpServer {
                         // cancellation impossible.
                         let spawn_conn = connection.clone();
                         connection.spawn(async move {
-                            Self::handle_prompt_request(state, prompt, responder, spawn_conn).await;
+                            // Backstop for panics in the pre/post-turn plumbing
+                            // (the turn itself has its own catch_unwind):
+                            // spawned tasks run on the connection's dispatch
+                            // task, so an uncaught panic — or a returned Err —
+                            // shuts down the whole server.
+                            use futures::FutureExt;
+                            let handled = std::panic::AssertUnwindSafe(
+                                Self::handle_prompt_request(state, prompt, responder, spawn_conn),
+                            )
+                            .catch_unwind()
+                            .await;
+                            if let Err(payload) = handled {
+                                error!(
+                                    "prompt handler panicked: {}",
+                                    panic_message(payload.as_ref())
+                                );
+                            }
                             Ok::<(), AcpError>(())
                         })?;
                         Ok(())
@@ -1346,10 +1380,25 @@ impl AcpServer {
             }
         };
 
+        // Catch panics at the turn boundary: handlers run on the connection's
+        // single dispatch task (`connection.spawn` is not `tokio::spawn`), so
+        // an uncaught panic here unwinds through the whole JSON-RPC loop and
+        // exits the process. Tool `execute` panics are already contained by
+        // `execute_tool_calls`' spawn_blocking; this guards everything else in
+        // the turn (provider bridge, session machinery, workflow steps).
+        let turn = {
+            use futures::FutureExt;
+            std::panic::AssertUnwindSafe(turn).catch_unwind()
+        };
         let result = tokio::select! {
             biased;
             _ = cancel_token.cancelled() => None,
-            r = turn => Some(r),
+            r = turn => Some(r.unwrap_or_else(|payload| {
+                Err(AcpServerError::Internal(format!(
+                    "turn panicked: {}",
+                    panic_message(payload.as_ref())
+                )))
+            })),
         };
 
         // Turn settled (or was cancelled) — deregister the token.
@@ -3210,7 +3259,9 @@ impl AcpServer {
 
         let mut interpreter =
             Interpreter::with_env(env).with_source(Some(Arc::new(source.to_string())));
-        drift_script_stdlib::BindingRegistry::new().register_to(&interpreter);
+        // `embedded()` (not `new()`): the workflow script runs inside the ACP
+        // server's own process, so `os.exit` must error instead of exiting.
+        drift_script_stdlib::BindingRegistry::embedded().register_to(&interpreter);
 
         match interpreter.evaluate(&stmts).await {
             Ok(_) => Ok(StepOutput {
