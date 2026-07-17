@@ -11,11 +11,15 @@ use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::pin::Pin;
 
-/// Default `max_tokens` for the compat path. Thinking-heavy models (e.g.
-/// kimi) spend this same budget on reasoning before any visible text, so the
-/// Anthropic-style 4096 default is routinely exhausted by thinking alone.
-/// 16384 leaves headroom for a long thinking phase plus a substantive reply
-/// while still bounding runaway generation; callers can always override.
+/// Default `max_tokens` for the compat path, used only when the caller passes
+/// `None` (i.e. neither an explicit `max_tokens` nor a `context_window` to
+/// derive one from is configured — see
+/// [`DriftProviderConfig::effective_max_tokens`](crate::DriftProviderConfig::effective_max_tokens)).
+/// Thinking-heavy models (e.g. kimi) spend this same budget on reasoning
+/// before any visible text, so the Anthropic-style 4096 default is routinely
+/// exhausted by thinking alone. 16384 leaves headroom for a long thinking
+/// phase plus a substantive reply while still bounding runaway generation;
+/// callers can always override.
 const DEFAULT_MAX_TOKENS: u32 = 16384;
 
 /// Truncates a payload for log output so a dropped SSE event can't flood the

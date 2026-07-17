@@ -136,12 +136,20 @@ pub struct ProviderConfig {
     #[serde(default)]
     pub stream_include_usage: bool,
 
-    /// Total context-window size of the model, in tokens. Reported to ACP
-    /// clients as the usage denominator (`UsageUpdate.size`) so they can show a
-    /// "tokens used / context window" budget. Unset (`None`) means unknown —
-    /// clients then receive `0` and display no budget.
+    /// Total context-window size of the model (input side), in tokens.
+    /// Reported to ACP clients as the usage denominator (`UsageUpdate.size`)
+    /// so they can show a "tokens used / context window" budget, and used to
+    /// derive a default `max_tokens` when that field is unset. Unset (`None`)
+    /// means unknown — clients then receive `0` and display no budget.
     #[serde(default)]
     pub context_window: Option<u32>,
+
+    /// Maximum number of tokens the model may generate per response (output
+    /// side). Unset (`None`) derives a default from `context_window` (1/8 of
+    /// the window, clamped to [4096, 32768]); when neither is set the
+    /// provider's own default applies.
+    #[serde(default)]
+    pub max_tokens: Option<u32>,
 
     /// Reactive context-compaction policy for this provider. Defaults to
     /// enabled: when the provider rejects a turn as too long, drift summarizes
@@ -374,6 +382,39 @@ mod tests {
     fn default_agent_absent_is_none() {
         let cfg: DriftConfig = serde_yaml::from_str("{}").unwrap();
         assert_eq!(cfg.default_agent, None);
+    }
+
+    #[test]
+    fn provider_context_window_and_max_tokens_parse() {
+        let yaml = r#"
+providers:
+  p:
+    model: m
+    context_window: 200000
+    max_tokens: 8192
+"#;
+        let cfg = parse(yaml);
+        let p = cfg.providers.get("p").unwrap();
+        assert_eq!(p.context_window, Some(200_000));
+        assert_eq!(p.max_tokens, Some(8_192));
+    }
+
+    #[test]
+    fn provider_context_fields_default_to_none() {
+        let cfg = parse("providers:\n  p:\n    model: m\n");
+        let p = cfg.providers.get("p").unwrap();
+        assert_eq!(p.context_window, None);
+        assert_eq!(p.max_tokens, None);
+    }
+
+    #[test]
+    fn turn_timeout_defaults_to_disabled() {
+        // No explicit timeout: drift never aborts a generation on its own —
+        // cancelling a turn is the user's explicit action (/cancel, Ctrl-C in
+        // chat mode, or ACP session/cancel).
+        assert_eq!(DriftConfig::default().turn_timeout_seconds, None);
+        assert_eq!(parse("{}").turn_timeout_seconds, None);
+        assert_eq!(parse("turn_timeout_seconds: 120").turn_timeout_seconds, Some(120));
     }
 
     #[test]

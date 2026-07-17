@@ -1454,6 +1454,21 @@ impl AcpServer {
             }
             Some(Err(e)) => {
                 error!("Error handling prompt: {}", e);
+                // Surface the concrete error as an agent message too, not just
+                // in the JSON-RPC error response: clients that render prompt
+                // errors generically (or not at all) would otherwise show the
+                // user a bare "turn failed" with no cause. The turn still ends
+                // with the error response below; the user decides what to do
+                // next.
+                let notification = SessionNotification::new(
+                    req.session_id.clone(),
+                    SessionUpdate::AgentMessageChunk(ContentChunk::new(
+                        create_text_content_block(format!("Error: {e}")),
+                    )),
+                );
+                if let Err(send_err) = connection.send_notification(notification) {
+                    error!("Failed to send error notification: {}", send_err);
+                }
                 if let Err(rec_err) = state
                     .session_manager
                     .record_event(
@@ -3640,6 +3655,55 @@ mod tests {
 
     fn ok_text(s: &str) -> GenerateResponse {
         GenerateResponse { text: s.to_string(), ..Default::default() }
+    }
+
+    /// A provider failure must reach the turn caller with its concrete message
+    /// intact — the chat REPL prints it and the ACP handler forwards it to the
+    /// client, so any rewriting here would hide the actual cause from the user.
+    #[tokio::test]
+    async fn provider_error_propagates_verbatim() {
+        let concrete = "the model exhausted its max_tokens budget before producing any \
+                        visible output (3997 reasoning characters were generated)";
+        let mut q = std::collections::VecDeque::new();
+        q.push_back(Err(DriftProviderError::MaxTokensNoOutput(concrete.to_string())));
+        let provider = QueueProvider { results: std::sync::Mutex::new(q) };
+
+        let session_manager = SessionManager::new();
+        let session = session_manager.create_session("t".to_string()).await;
+        let sid = session.id;
+        session_manager.add_message(&sid, Message::User("hi".into())).await.unwrap();
+        let state = ServerState {
+            provider: std::sync::Arc::new(tokio::sync::Mutex::new(provider))
+                as std::sync::Arc<tokio::sync::Mutex<dyn TextGenerator>>,
+            tool_registry: std::sync::Arc::new(ToolRegistry::new()),
+            mcp_client_manager: std::sync::Arc::new(McpClientManager::new()),
+            session_manager: session_manager.clone(),
+            acp_binding: AcpBinding::with_shared(std::sync::Arc::new(session_manager.clone())),
+            workflow_definition: None,
+            preload_session_id: None,
+            stream: false,
+            compaction: CompactionConfig { enabled: false, keep_recent_messages: 2, max_rounds: 2 },
+            context_window: 0,
+            cancellations: Default::default(),
+            turn_timeout: None,
+            model: String::new(),
+            permissions: Default::default(),
+            system_prompt: String::new(),
+            memory: MemoryBinding::empty(),
+        };
+
+        let err = AcpServer::run_tool_calling_loop(state, &sid, None, None, None, None)
+            .await
+            .expect_err("provider failure must end the turn with an error");
+        let msg = err.to_string();
+        assert!(msg.contains(concrete), "concrete cause must survive, got: {msg}");
+
+        // A failed turn must not leave a half-written assistant message behind.
+        let messages = session_manager.get_messages(&sid).await.unwrap();
+        assert!(
+            !messages.iter().any(|m| matches!(m, Message::Assistant(_))),
+            "no assistant message may be recorded for a failed turn"
+        );
     }
 
     #[tokio::test]
@@ -7892,6 +7956,79 @@ steps:
 
         // Cancelling an unknown session is a harmless no-op.
         AcpServer::handle_cancel(state, CancelNotification::new(SessionId::new("missing"))).await;
+    }
+
+    /// A cancelled turn must end cleanly: the `tokio::select!` both
+    /// `handle_prompt_request` and chat mode race the turn against resolves to
+    /// "cancelled", and no partial assistant message is recorded. Exercises
+    /// the same select pattern with a provider whose response never arrives.
+    #[tokio::test]
+    async fn cancelled_turn_exits_without_partial_assistant_message() {
+        struct NeverProvider;
+
+        #[async_trait]
+        impl TextGenerator for NeverProvider {
+            async fn generate_text(
+                &mut self,
+                _messages: Messages,
+            ) -> DriftProviderResult<GenerateResponse> {
+                std::future::pending().await
+            }
+            async fn generate_text_with_tools(
+                &mut self,
+                _messages: Messages,
+                _tools: Option<ToolList>,
+            ) -> DriftProviderResult<GenerateResponse> {
+                std::future::pending().await
+            }
+        }
+
+        let provider: Arc<tokio::sync::Mutex<dyn TextGenerator>> =
+            Arc::new(tokio::sync::Mutex::new(NeverProvider));
+        let session_manager = make_session_manager();
+        let state = ServerState {
+            provider,
+            tool_registry: Arc::new(ToolRegistry::new()),
+            mcp_client_manager: Arc::new(McpClientManager::new()),
+            session_manager: session_manager.clone(),
+            acp_binding: make_acp_binding(),
+            workflow_definition: None,
+            preload_session_id: None,
+            stream: false,
+            compaction: CompactionConfig::default(),
+            context_window: 0,
+            cancellations: Default::default(),
+            turn_timeout: None,
+            model: String::new(),
+            permissions: Default::default(),
+            system_prompt: String::new(),
+            memory: MemoryBinding::empty(),
+        };
+        let session_id = DriftSessionId("cancel-mid-turn".to_string());
+        session_manager.create_session_with_id(&session_id.0, "t".to_string()).await;
+        session_manager.add_message(&session_id, Message::User("hi".into())).await.unwrap();
+
+        let cancel_token = CancelToken::default();
+        state.cancellations.lock().await.insert(session_id.0.clone(), cancel_token.clone());
+
+        // Cancel from another task once the turn is in flight, as `/cancel`
+        // (via the registry) or a client `session/cancel` would.
+        let canceller = { let t = cancel_token.clone(); tokio::spawn(async move { t.cancel() }) };
+
+        let turn = AcpServer::run_tool_calling_loop(state.clone(), &session_id, None, None, None, None);
+        let result = tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => None,
+            r = turn => Some(r),
+        };
+        canceller.await.unwrap();
+
+        assert!(result.is_none(), "cancellation must win the race against the turn");
+        let messages = session_manager.get_messages(&session_id).await.unwrap();
+        assert!(
+            !messages.iter().any(|m| matches!(m, Message::Assistant(_))),
+            "a cancelled turn must not record a partial assistant message"
+        );
     }
 
     #[tokio::test]
