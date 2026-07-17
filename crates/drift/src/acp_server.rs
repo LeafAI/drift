@@ -1753,6 +1753,18 @@ impl AcpServer {
                     ));
                 }
 
+                // Usage present but every content field empty: not necessarily
+                // an error (a legitimately terse reply is possible), but worth
+                // a breadcrumb for diagnosing silent-empty-turn reports.
+                if response.text.is_empty() && response.reasoning_content.is_none() {
+                    tracing::warn!(
+                        "Provider returned an empty-content response with usage for session {} \
+                         (no text or reasoning; usage: {:?}); recording as-is",
+                        session_id.0,
+                        response.usage
+                    );
+                }
+
                 state
                     .session_manager
                     .add_message(session_id, Message::Assistant(response.text.clone().into()))

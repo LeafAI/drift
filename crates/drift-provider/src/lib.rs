@@ -66,6 +66,13 @@ pub enum DriftProviderError {
     /// Serialization/deserialization error.
     #[error("Serialization error: {0}")]
     SerializationError(#[from] serde_json::Error),
+
+    /// The provider exhausted the max_tokens budget (e.g. during extended
+    /// thinking) without producing any visible output. Distinct from other
+    /// errors so the turn loop can surface it as "no reply" instead of
+    /// silently recording an empty assistant turn.
+    #[error("provider reached max_tokens with no visible output: {0}")]
+    MaxTokensNoOutput(String),
 }
 
 /// Result type for DriftProvider operations.
