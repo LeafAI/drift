@@ -107,10 +107,17 @@ pub enum NudgeCondition {
 /// back to it and the turn continues. Absent (disabled) by default: drift
 /// cannot tell a model that lost track of its plan from one legitimately
 /// waiting on the user (e.g. a confirmation), so re-prompting is opt-in.
+/// The conditions are independent: a session may hold one config per
+/// condition at the same time.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NudgeConfig {
     pub condition: NudgeCondition,
     pub prompt: String,
+    /// `/nudge plan-not-empty:<sec>` only: while the plan has open items, a
+    /// generation that returns nothing within this window is cancelled and
+    /// replaced by a fresh query carrying `prompt`. `None` (no timeout) for
+    /// the suffix-less form and always `None` for [`NudgeCondition::RateLimited`].
+    pub timeout_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -138,9 +145,10 @@ pub struct Session {
     pub plan: Vec<crate::plan::PlanItem>,
     #[serde(skip)]
     pub plan_carryover: bool,
-    /// Auto-nudge setting for this session (runtime-only, `None` = disabled).
+    /// Auto-nudge settings for this session, at most one per condition
+    /// (runtime-only, empty = disabled).
     #[serde(skip)]
-    pub nudge: Option<NudgeConfig>,
+    pub nudges: Vec<NudgeConfig>,
     /// Per-message fingerprints of the most recent request logged to `io.jsonl`,
     /// used to log only the tail appended since the previous request. Runtime
     /// only; a resumed process starts empty and re-logs the first request in
@@ -169,7 +177,7 @@ impl Session {
             token_usage: SessionTokenUsage::default(),
             plan: Vec::new(),
             plan_carryover: false,
-            nudge: None,
+            nudges: Vec::new(),
             io_logged_fingerprints: Vec::new(),
         }
     }
@@ -192,7 +200,7 @@ impl Session {
             token_usage: SessionTokenUsage::default(),
             plan: Vec::new(),
             plan_carryover: false,
-            nudge: None,
+            nudges: Vec::new(),
             io_logged_fingerprints: Vec::new(),
         }
     }
@@ -673,7 +681,7 @@ impl SessionManager {
             token_usage: SessionTokenUsage::default(),
             plan,
             plan_carryover,
-            nudge: None,
+            nudges: Vec::new(),
             io_logged_fingerprints: Vec::new(),
         };
 
@@ -749,20 +757,44 @@ impl SessionManager {
         }
     }
 
-    /// Sets or clears the session's auto-nudge configuration (runtime-only,
+    /// Sets the session's auto-nudge configuration for `config.condition`,
+    /// replacing any previous config for the same condition. Configs for other
+    /// conditions are untouched — the conditions are independent (runtime-only,
     /// not persisted). No-op when the session is unknown.
-    pub async fn set_nudge(&self, id: &SessionId, config: Option<NudgeConfig>) {
+    pub async fn set_nudge(&self, id: &SessionId, config: NudgeConfig) {
         let mut sessions = self.sessions.write().await;
         if let Some(session) = sessions.get_mut(id) {
-            session.nudge = config;
+            session.nudges.retain(|c| c.condition != config.condition);
+            session.nudges.push(config);
         }
     }
 
-    /// Returns the session's auto-nudge configuration. `None` when disabled
-    /// (the default) or when the session is unknown.
-    pub async fn get_nudge(&self, id: &SessionId) -> Option<NudgeConfig> {
+    /// Clears every auto-nudge configuration for the session (`/nudge off`).
+    /// No-op when the session is unknown.
+    pub async fn clear_nudges(&self, id: &SessionId) {
+        let mut sessions = self.sessions.write().await;
+        if let Some(session) = sessions.get_mut(id) {
+            session.nudges.clear();
+        }
+    }
+
+    /// Returns the session's auto-nudge configuration for `condition`. `None`
+    /// when that condition is not configured (the default) or when the session
+    /// is unknown.
+    pub async fn get_nudge(
+        &self,
+        id: &SessionId,
+        condition: NudgeCondition,
+    ) -> Option<NudgeConfig> {
         let sessions = self.sessions.read().await;
-        sessions.get(id).and_then(|s| s.nudge.clone())
+        sessions.get(id).and_then(|s| s.nudges.iter().find(|c| c.condition == condition).cloned())
+    }
+
+    /// Returns every configured auto-nudge for the session, in configuration
+    /// order. Empty when disabled or when the session is unknown.
+    pub async fn get_nudges(&self, id: &SessionId) -> Vec<NudgeConfig> {
+        let sessions = self.sessions.read().await;
+        sessions.get(id).map(|s| s.nudges.clone()).unwrap_or_default()
     }
 
     /// Reads the carryover flag and resets it to false. False when unknown.
@@ -845,6 +877,46 @@ impl Clone for SessionManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn nudges_per_condition_coexist_replace_and_clear() {
+        let m = SessionManager::new();
+        let s = m.create_session("t".to_string()).await;
+        let plan = NudgeConfig {
+            condition: NudgeCondition::PlanNotEmpty,
+            prompt: "keep going".to_string(),
+            timeout_secs: Some(60),
+        };
+        let rate = NudgeConfig {
+            condition: NudgeCondition::RateLimited,
+            prompt: "retry".to_string(),
+            timeout_secs: None,
+        };
+        m.set_nudge(&s.id, plan.clone()).await;
+        m.set_nudge(&s.id, rate.clone()).await;
+
+        // Both conditions hold their own config at the same time.
+        assert_eq!(m.get_nudge(&s.id, NudgeCondition::PlanNotEmpty).await, Some(plan));
+        assert_eq!(m.get_nudge(&s.id, NudgeCondition::RateLimited).await, Some(rate.clone()));
+        assert_eq!(m.get_nudges(&s.id).await.len(), 2);
+
+        // Re-setting one condition replaces only that condition's config.
+        let plan2 = NudgeConfig {
+            condition: NudgeCondition::PlanNotEmpty,
+            prompt: "new prompt".to_string(),
+            timeout_secs: None,
+        };
+        m.set_nudge(&s.id, plan2.clone()).await;
+        assert_eq!(m.get_nudge(&s.id, NudgeCondition::PlanNotEmpty).await, Some(plan2));
+        assert_eq!(m.get_nudge(&s.id, NudgeCondition::RateLimited).await, Some(rate));
+        assert_eq!(m.get_nudges(&s.id).await.len(), 2);
+
+        // `/nudge off` clears every condition at once.
+        m.clear_nudges(&s.id).await;
+        assert_eq!(m.get_nudge(&s.id, NudgeCondition::PlanNotEmpty).await, None);
+        assert_eq!(m.get_nudge(&s.id, NudgeCondition::RateLimited).await, None);
+        assert!(m.get_nudges(&s.id).await.is_empty());
+    }
 
     #[tokio::test]
     async fn add_message_defaults_compactable_true_and_set_toggles() {
