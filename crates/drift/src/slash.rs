@@ -11,6 +11,7 @@ use agent_client_protocol::schema::{
 };
 use drift_core::MemoryEntry;
 use drift_core::SessionId as DriftSessionId;
+use drift_core::{NudgeCondition, NudgeConfig};
 use drift_script_ai::MemoryBinding;
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -29,6 +30,17 @@ pub enum MemoryCommand {
     Search { query: String },
 }
 
+/// A parsed `/nudge` subcommand.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NudgeCommand {
+    /// `/nudge` — show the current nudge setting.
+    Status,
+    /// `/nudge off` — disable the nudge.
+    Off,
+    /// `/nudge {condition} <prompt...>` — enable the nudge.
+    Set { condition: NudgeCondition, prompt: String },
+}
+
 /// A parsed user slash command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SlashCommand {
@@ -44,6 +56,8 @@ pub enum SlashCommand {
     Help,
     /// `/memory ...` — manage the 4-scope persistent memory system.
     Memory(MemoryCommand),
+    /// `/nudge ...` — configure the session's auto-nudge (off by default).
+    Nudge(NudgeCommand),
 }
 
 fn recent_usage() -> String {
@@ -54,6 +68,29 @@ fn recent_usage() -> String {
 
 fn mark_usage(cmd: &str) -> String {
     format!("Usage: /{cmd} n[,n..] — one or more 0-based message indices.")
+}
+
+fn nudge_usage() -> String {
+    "Usage: /nudge — show the current setting; /nudge off — disable; \
+     /nudge {plan-not-empty} <prompt> — when the model stops calling tools \
+     while the plan still has open items, send it <prompt> and continue."
+        .to_string()
+}
+
+/// Parses a `/nudge` condition token. Each variant of [`NudgeCondition`] maps
+/// to one `{...}` token; unknown tokens are a usage error.
+fn parse_nudge_condition(token: &str) -> Option<NudgeCondition> {
+    match token {
+        "{plan-not-empty}" => Some(NudgeCondition::PlanNotEmpty),
+        _ => None,
+    }
+}
+
+/// Renders a nudge condition back to its `/nudge` token form.
+fn nudge_condition_token(condition: NudgeCondition) -> &'static str {
+    match condition {
+        NudgeCondition::PlanNotEmpty => "{plan-not-empty}",
+    }
 }
 
 /// Parses a comma- and/or whitespace-separated list of `usize` indices.
@@ -183,6 +220,24 @@ pub fn parse_slash(text: &str) -> Option<Result<SlashCommand, String>> {
                 other => Some(Err(format!("Unknown memory subcommand: /memory {other}"))),
             }
         }
+        "nudge" => {
+            if args.is_empty() {
+                return Some(Ok(SlashCommand::Nudge(NudgeCommand::Status)));
+            }
+            if args == "off" || args == "disable" {
+                return Some(Ok(SlashCommand::Nudge(NudgeCommand::Off)));
+            }
+            let (cond_token, prompt) = match args.split_once(char::is_whitespace) {
+                Some((c, p)) => (c, p.trim()),
+                None => (args, ""),
+            };
+            match parse_nudge_condition(cond_token) {
+                Some(condition) if !prompt.is_empty() => Some(Ok(SlashCommand::Nudge(
+                    NudgeCommand::Set { condition, prompt: prompt.to_string() },
+                ))),
+                _ => Some(Err(nudge_usage())),
+            }
+        }
         other => Some(Err(format!("Unknown command: /{other}"))),
     }
 }
@@ -204,6 +259,13 @@ pub fn command_specs() -> Vec<AvailableCommand> {
             .input(AvailableCommandInput::Unstructured(UnstructuredCommandInput::new(
                 "[list|add|delete|promote|search] ...",
             ))),
+        AvailableCommand::new(
+            "nudge",
+            "Re-prompt a stalled model while a condition holds (off by default).",
+        )
+        .input(AvailableCommandInput::Unstructured(UnstructuredCommandInput::new(
+            "[off | {plan-not-empty} <prompt>]",
+        ))),
     ]
 }
 
@@ -337,6 +399,28 @@ pub async fn dispatch(
         }
         SlashCommand::Help => render_help(),
         SlashCommand::Memory(cmd) => dispatch_memory(&state.memory, cmd).await,
+        SlashCommand::Nudge(cmd) => match cmd {
+            NudgeCommand::Status => match state.session_manager.get_nudge(session_id).await {
+                Some(cfg) => format!(
+                    "Nudge is on: {} — {}",
+                    nudge_condition_token(cfg.condition),
+                    cfg.prompt
+                ),
+                None => "Nudge is off.".to_string(),
+            },
+            NudgeCommand::Off => {
+                state.session_manager.set_nudge(session_id, None).await;
+                "Nudge disabled.".to_string()
+            }
+            NudgeCommand::Set { condition, prompt } => {
+                let token = nudge_condition_token(condition);
+                state
+                    .session_manager
+                    .set_nudge(session_id, Some(NudgeConfig { condition, prompt }))
+                    .await;
+                format!("Nudge enabled: while {token}, a stalled turn re-prompts the model.")
+            }
+        },
     }
 }
 
@@ -482,7 +566,7 @@ mod tests {
     fn command_specs_lists_help_alongside_the_rest() {
         let specs = command_specs();
         let names: Vec<&str> = specs.iter().map(|c| c.name.as_str()).collect();
-        assert_eq!(names, vec!["compact", "recent", "mark", "unmark", "help", "memory"]);
+        assert_eq!(names, vec!["compact", "recent", "mark", "unmark", "help", "memory", "nudge"]);
     }
 
     #[test]
@@ -608,5 +692,47 @@ mod tests {
     #[test]
     fn parses_memory_unknown_subcommand() {
         assert!(matches!(parse_slash("/memory bogus"), Some(Err(_))));
+    }
+
+    #[test]
+    fn parses_nudge_set() {
+        let cmd = parse_slash("/nudge {plan-not-empty} some prompt text");
+        match cmd {
+            Some(Ok(SlashCommand::Nudge(NudgeCommand::Set { condition, prompt }))) => {
+                assert_eq!(condition, NudgeCondition::PlanNotEmpty);
+                assert_eq!(prompt, "some prompt text");
+            }
+            _ => panic!("Expected Nudge Set, got {:?}", cmd),
+        }
+    }
+
+    #[test]
+    fn parses_nudge_off_and_disable() {
+        assert!(matches!(
+            parse_slash("/nudge off"),
+            Some(Ok(SlashCommand::Nudge(NudgeCommand::Off)))
+        ));
+        assert!(matches!(
+            parse_slash("/nudge disable"),
+            Some(Ok(SlashCommand::Nudge(NudgeCommand::Off)))
+        ));
+    }
+
+    #[test]
+    fn parses_nudge_status() {
+        assert!(matches!(
+            parse_slash("/nudge"),
+            Some(Ok(SlashCommand::Nudge(NudgeCommand::Status)))
+        ));
+    }
+
+    #[test]
+    fn parses_nudge_bad_args() {
+        // Unknown condition token.
+        assert!(matches!(parse_slash("/nudge {bogus} keep going"), Some(Err(_))));
+        // Known condition but no prompt.
+        assert!(matches!(parse_slash("/nudge {plan-not-empty}"), Some(Err(_))));
+        // Bare word that is neither off/disable nor a condition.
+        assert!(matches!(parse_slash("/nudge keep going"), Some(Err(_))));
     }
 }

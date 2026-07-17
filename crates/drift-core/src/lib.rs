@@ -24,7 +24,7 @@ pub use persistence::{
     TrajectoryEvent,
 };
 pub use plan::{PlanItem, PlanItemStatus, PlanOp};
-pub use session::{Session, SessionManager, SessionTokenUsage};
+pub use session::{NudgeCondition, NudgeConfig, Session, SessionManager, SessionTokenUsage};
 pub use workflow::{WorkflowDefinition, WorkflowEngine, WorkflowLoader, WorkflowSource};
 pub use workflow_validation::validate_workflow;
 

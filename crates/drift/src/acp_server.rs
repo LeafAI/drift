@@ -1162,10 +1162,9 @@ impl AcpServer {
 
         // New-task hook: if a restored session carries unclosed plan items, ask
         // the user once whether to continue or clear before starting this turn.
-        // The carryover flag is derived on restore (a live turn never ends with
-        // open items — it nudges until the plan is closed); taking it resets it
-        // so this fires only on the first fresh prompt after resuming a session
-        // that was left with dangling items, not on every follow-up.
+        // The carryover flag is derived on restore; taking it resets it so this
+        // fires only on the first fresh prompt after resuming a session that
+        // was left with dangling items, not on every follow-up.
         if state.session_manager.take_plan_carryover(&session_id).await
             && state.session_manager.has_open_plan_items(&session_id).await
         {
@@ -1482,11 +1481,10 @@ impl AcpServer {
         user_prompter: Option<Arc<dyn drift_tools::UserPrompter>>,
     ) -> AcpServerResult<String> {
         // No iteration cap: as an ACP server, drift drives the tool loop until
-        // the model stops requesting work. When a turn makes no tool calls but
-        // the plan still has open items, drift nudges the model and re-queries,
-        // repeating until the plan is emptied of open items — the only way to
-        // end a turn with an unfinished plan is to close the items (including
-        // any the model decides not to do).
+        // the model stops requesting work. When a turn makes no tool calls,
+        // the turn normally ends — unless the session opted into a `/nudge`,
+        // in which case drift sends the configured prompt and re-queries for
+        // as long as the nudge condition holds (e.g. the plan has open items).
         // Consecutive generation timeouts. Reset on any completed generation.
         // Caps the retry-on-timeout loop so a persistently slow/stuck provider
         // can't spin forever when the plan still has open items.
@@ -1597,30 +1595,27 @@ impl AcpServer {
                 .partition(|tc| drift_tools::is_special_tool(&tc.name));
 
             if special_calls.is_empty() && normal_calls.is_empty() {
-                // No-progress nudge: the LLM ended a turn without tool calls but
-                // the plan still has open items. Re-query it to keep working,
-                // repeating on every consecutive stall. The turn only ends once
-                // no open items remain, so the model must close each item it
-                // finishes (or decides not to do) with the `plan` tool.
-                if state.session_manager.has_open_plan_items(session_id).await {
-                    let open = state.session_manager.get_plan(session_id).await.unwrap_or_default();
-                    let lines: Vec<String> = open
-                        .iter()
-                        .filter(|i| i.status != drift_core::plan::PlanItemStatus::Closed)
-                        .map(|i| format!("{}) {}", i.id, i.content))
-                        .collect();
-                    let nudge = format!(
-                        "[plan-check] Your plan still has open items: {}. Keep working to \
-                         complete them. Close each finished item with the `plan` tool. If an \
-                         item cannot or should not be completed, close it with the `plan` tool \
-                         and note why in its content. Do not stop while items remain open.",
-                        lines.join("; ")
-                    );
-                    state
-                        .session_manager
-                        .add_message(session_id, Message::User(nudge.into()))
-                        .await?;
-                    continue; // re-query the LLM
+                // Opt-in nudge (`/nudge`): the LLM ended a turn without tool
+                // calls — if the session has a nudge configured and its
+                // condition holds, send the configured prompt and re-query,
+                // repeating on every consecutive stall. Off by default: drift
+                // cannot tell a model that lost track of its plan from one
+                // legitimately waiting on the user (e.g. a termination or
+                // permission confirmation), so without a nudge the turn ends
+                // normally even when plan items remain open.
+                if let Some(nudge) = state.session_manager.get_nudge(session_id).await {
+                    let condition_met = match nudge.condition {
+                        drift_core::NudgeCondition::PlanNotEmpty => {
+                            state.session_manager.has_open_plan_items(session_id).await
+                        }
+                    };
+                    if condition_met {
+                        state
+                            .session_manager
+                            .add_message(session_id, Message::User(nudge.prompt.into()))
+                            .await?;
+                        continue; // re-query the LLM
+                    }
                 }
 
                 // A response with no text, no reasoning, no tool calls AND no
@@ -8327,15 +8322,15 @@ steps:
     }
 
     #[tokio::test]
-    async fn no_progress_nudges_until_plan_closed() {
+    async fn nudge_enabled_reprompts_until_plan_closed() {
         use aisdk::core::messages::Message;
         use drift_provider::{GenerateResponse, ToolCall, ToolResult};
-        // With an open plan item, every no-tool-call turn is nudged — the loop
-        // keeps re-querying and never ends the turn while items remain open.
-        // Here three consecutive no-progress turns each get a [plan-check], the
-        // fourth turn closes the item (progress), and the fifth turn ends the
-        // turn because no open items remain. This proves nudging repeats (not
-        // once) and stops only once the plan is emptied.
+        // With `/nudge {plan-not-empty} ...` set, every no-tool-call turn is
+        // nudged with the user's prompt — the loop keeps re-querying while
+        // items remain open. Here three consecutive no-progress turns each get
+        // the nudge, the fourth turn closes the item (progress), and the fifth
+        // turn ends the turn because the condition no longer holds. This
+        // proves nudging repeats (not once) and stops once the plan empties.
         let close = GenerateResponse {
             text: String::new(),
             tool_calls: vec![ToolCall {
@@ -8368,6 +8363,15 @@ steps:
             .apply_plan_op(&sid, drift_core::plan::PlanOp::Add { content: "y".into(), order: None })
             .await
             .unwrap();
+        session_manager
+            .set_nudge(
+                &sid,
+                Some(drift_core::NudgeConfig {
+                    condition: drift_core::NudgeCondition::PlanNotEmpty,
+                    prompt: "[custom-nudge] finish the plan".into(),
+                }),
+            )
+            .await;
 
         let state = ServerState {
             provider: std::sync::Arc::new(tokio::sync::Mutex::new(provider))
@@ -8394,16 +8398,70 @@ steps:
         // The turn ended only after the item was closed — on the "done" turn.
         assert_eq!(out, "done");
 
-        // Three consecutive no-progress turns were each nudged.
+        // Three consecutive no-progress turns each got the configured prompt.
         let msgs = session_manager.get_messages(&sid).await.unwrap();
         let nudges = msgs
             .iter()
-            .filter(|m| matches!(m, Message::User(u) if u.content.contains("[plan-check]")))
+            .filter(|m| matches!(m, Message::User(u) if u.content.contains("[custom-nudge]")))
             .count();
         assert_eq!(nudges, 3, "expected a nudge on every stall, got {nudges}");
 
         // No open items remain — closing the item is what let the turn end.
         assert!(!session_manager.has_open_plan_items(&sid).await);
+    }
+
+    #[tokio::test]
+    async fn no_nudge_by_default_ends_turn_with_open_plan() {
+        use aisdk::core::messages::Message;
+        // Without `/nudge`, a no-tool-call turn ends normally even though the
+        // plan still has open items — the model may legitimately be waiting on
+        // the user (e.g. a confirmation), so drift must not auto-re-prompt.
+        let mut q = std::collections::VecDeque::new();
+        q.push_back(Ok(ok_text("waiting for your confirmation")));
+        let provider = QueueProvider { results: std::sync::Mutex::new(q) };
+
+        let session_manager = SessionManager::new();
+        let session = session_manager.create_session("t".to_string()).await;
+        let sid = session.id;
+        session_manager
+            .apply_plan_op(&sid, drift_core::plan::PlanOp::Add { content: "y".into(), order: None })
+            .await
+            .unwrap();
+
+        let state = ServerState {
+            provider: std::sync::Arc::new(tokio::sync::Mutex::new(provider))
+                as std::sync::Arc<tokio::sync::Mutex<dyn TextGenerator>>,
+            tool_registry: std::sync::Arc::new(ToolRegistry::new()),
+            mcp_client_manager: std::sync::Arc::new(McpClientManager::new()),
+            session_manager: session_manager.clone(),
+            acp_binding: AcpBinding::with_shared(std::sync::Arc::new(session_manager.clone())),
+            workflow_definition: None,
+            preload_session_id: None,
+            stream: false,
+            compaction: CompactionConfig { enabled: false, keep_recent_messages: 2, max_rounds: 2 },
+            context_window: 0,
+            cancellations: Default::default(),
+            turn_timeout: None,
+            model: String::new(),
+            permissions: Default::default(),
+            system_prompt: String::new(),
+            memory: MemoryBinding::empty(),
+        };
+
+        // The single queued response ends the turn; if drift still nudged, the
+        // loop would re-query an empty queue and panic/err instead.
+        let out =
+            AcpServer::run_tool_calling_loop(state, &sid, None, None, None, None).await.unwrap();
+        assert_eq!(out, "waiting for your confirmation");
+
+        // The plan is untouched and still open, and no user message was
+        // injected behind the user's back.
+        assert!(session_manager.has_open_plan_items(&sid).await);
+        let msgs = session_manager.get_messages(&sid).await.unwrap();
+        assert!(
+            !msgs.iter().any(|m| matches!(m, Message::User(_))),
+            "no auto-injected user message expected, got {msgs:?}"
+        );
     }
 
     #[tokio::test]
@@ -8429,8 +8487,7 @@ steps:
             reasoning_content: None,
             usage: None,
         };
-        // Turn 2: close the item (id 1) so no open items remain — otherwise the
-        // no-progress nudge would re-query until the iteration cap. This keeps
+        // Turn 2: close the item (id 1) so no open items remain. This keeps
         // the test focused on interception + persistence.
         let close = GenerateResponse {
             text: String::new(),
