@@ -151,6 +151,14 @@ pub struct ProviderConfig {
     #[serde(default)]
     pub max_tokens: Option<u32>,
 
+    /// Anthropic-compatible providers only: when true, assistant tool calls
+    /// and tool results are flattened into plain-text messages (the legacy
+    /// wire format) instead of native `tool_use` / `tool_result` content
+    /// blocks. Default false (native blocks); enable only for endpoints that
+    /// reject block-structured message content.
+    #[serde(default)]
+    pub flatten_tool_messages: bool,
+
     /// Reactive context-compaction policy for this provider. Defaults to
     /// enabled: when the provider rejects a turn as too long, drift summarizes
     /// older messages and retries (see `CompactionConfig`).

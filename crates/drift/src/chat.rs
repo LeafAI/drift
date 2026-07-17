@@ -53,7 +53,10 @@ async fn build_chat_state(args: &AcpArgs) -> Result<ServerState, Box<dyn Error>>
     let context_window = cfg.providers.get(&provider_name).and_then(|pc| pc.context_window);
 
     let mut provider_config = DriftProviderConfig::new(provider_type, model)
-        .with_stream_include_usage(stream_include_usage);
+        .with_stream_include_usage(stream_include_usage)
+        .with_flatten_tool_messages(
+            cfg.providers.get(&provider_name).map(|pc| pc.flatten_tool_messages).unwrap_or(false),
+        );
     if let Some(cw) = context_window {
         provider_config = provider_config.with_context_window(cw);
     }

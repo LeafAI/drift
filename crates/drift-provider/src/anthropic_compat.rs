@@ -61,17 +61,110 @@ fn format_tool_call(info: &aisdk::core::tools::ToolCallInfo) -> String {
     format!("[Tool call: {} with input {}]", info.tool.name, info.input)
 }
 
+/// Renders an aisdk assistant content variant to native Anthropic request
+/// blocks. Text (and reasoning, kept as text — see below) become `text`
+/// blocks; tool calls become `tool_use` blocks with their original ids.
+///
+/// Reasoning is deliberately NOT emitted as a `thinking` block: Anthropic
+/// requires a cryptographic `signature` to replay thinking, which only the
+/// originating response carries, and compatible endpoints (kimi, MiniMax)
+/// reject or ignore unsigned thinking blocks. Rendering it as plain text
+/// preserves the model's reasoning in context with the broadest endpoint
+/// compatibility — the same choice the flattened wire format makes.
+///
+/// `synth_counter`/`synthesized_ids` handle tool calls that arrive with an
+/// empty id (a degenerate upstream state): a placeholder id is minted and
+/// queued so the following tool_result can reference the same id.
+fn assistant_content_blocks(
+    content: &aisdk::core::language_model::LanguageModelResponseContentType,
+    synth_counter: &mut usize,
+    synthesized_ids: &mut std::collections::VecDeque<String>,
+) -> Vec<AnthropicCompatRequestBlock> {
+    use aisdk::core::language_model::LanguageModelResponseContentType as C;
+
+    let text_block =
+        |text: &str| (!text.is_empty()).then(|| AnthropicCompatRequestBlock::Text {
+            text: text.to_string(),
+        });
+    let tool_use_block = |info: &aisdk::core::tools::ToolCallInfo,
+                          synth_counter: &mut usize,
+                          synthesized_ids: &mut std::collections::VecDeque<String>| {
+        let id = if info.tool.id.is_empty() {
+            *synth_counter += 1;
+            let id = format!("toolu_drift_{synth_counter}");
+            synthesized_ids.push_back(id.clone());
+            id
+        } else {
+            info.tool.id.clone()
+        };
+        AnthropicCompatRequestBlock::ToolUse {
+            id,
+            name: info.tool.name.clone(),
+            input: info.input.clone(),
+        }
+    };
+
+    match content {
+        C::Text(t) => text_block(t).into_iter().collect(),
+        C::ToolCall(info) => vec![tool_use_block(info, synth_counter, synthesized_ids)],
+        C::Reasoning { content, .. } => text_block(content).into_iter().collect(),
+        C::ReasonedResponse { reasoning, text, tool_calls, .. } => {
+            let mut blocks: Vec<AnthropicCompatRequestBlock> =
+                text_block(reasoning).into_iter().chain(text_block(text)).collect();
+            blocks.extend(
+                tool_calls.iter().map(|tc| tool_use_block(tc, synth_counter, synthesized_ids)),
+            );
+            blocks
+        }
+        C::NotSupported(_) => Vec::new(),
+    }
+}
+
+/// Appends `blocks` to the trailing message when it already has the same role
+/// (merging consecutive same-role turns into one multi-block message — the
+/// canonical Anthropic shape for "assistant text + several tool_use calls" and
+/// "one user turn carrying several tool_result blocks"); otherwise pushes a
+/// new message.
+fn push_or_merge_blocks(
+    messages: &mut Vec<AnthropicCompatMessage>,
+    role: &str,
+    blocks: Vec<AnthropicCompatRequestBlock>,
+) {
+    if let Some(last) = messages.last_mut()
+        && last.role == role
+        && let AnthropicCompatMessageContent::Blocks(existing) = &mut last.content
+    {
+        existing.extend(blocks);
+        return;
+    }
+    messages.push(AnthropicCompatMessage {
+        role: role.to_string(),
+        content: AnthropicCompatMessageContent::Blocks(blocks),
+    });
+}
+
 /// Relaxed Anthropic-compatible client.
 #[derive(Debug, Clone)]
 pub(crate) struct AnthropicCompatClient {
     pub base_url: String,
     pub api_key: String,
     pub model: String,
+    /// When true, tool calls / tool results are flattened into plain text (the
+    /// legacy wire format for endpoints that reject native content blocks).
+    /// Default false: assistant tool calls serialize as `tool_use` blocks and
+    /// tool results as `tool_result` blocks, so the model sees a native agent
+    /// trajectory instead of a textual description of one.
+    pub flatten_tool_messages: bool,
 }
 
 impl AnthropicCompatClient {
     pub fn new(base_url: String, api_key: String, model: String) -> Self {
-        Self { base_url, api_key, model }
+        Self { base_url, api_key, model, flatten_tool_messages: false }
+    }
+
+    pub fn with_flatten_tool_messages(mut self, flatten: bool) -> Self {
+        self.flatten_tool_messages = flatten;
+        self
     }
 
     pub fn name(&self) -> String {
@@ -377,6 +470,13 @@ impl AnthropicCompatClient {
     ) -> AnthropicCompatRequest {
         let mut system: Option<String> = None;
         let mut anthropic_messages: Vec<AnthropicCompatMessage> = Vec::new();
+        let flatten = self.flatten_tool_messages;
+        // FIFO of ids synthesized for tool_use blocks that arrived without one,
+        // so the matching tool_result can reuse the same id (Anthropic requires
+        // tool_result.tool_use_id to reference a prior tool_use id).
+        let mut synthesized_ids: std::collections::VecDeque<String> =
+            std::collections::VecDeque::new();
+        let mut synth_counter: usize = 0;
 
         for msg in messages {
             match msg {
@@ -384,38 +484,84 @@ impl AnthropicCompatClient {
                     system = Some(s.content.clone());
                 }
                 aisdk::core::messages::Message::User(u) => {
-                    anthropic_messages.push(AnthropicCompatMessage {
-                        role: "user".to_string(),
-                        content: u.content.clone(),
-                    });
+                    if flatten {
+                        anthropic_messages.push(AnthropicCompatMessage {
+                            role: "user".to_string(),
+                            content: AnthropicCompatMessageContent::Text(u.content.clone()),
+                        });
+                    } else if !u.content.is_empty() {
+                        push_or_merge_blocks(
+                            &mut anthropic_messages,
+                            "user",
+                            vec![AnthropicCompatRequestBlock::Text { text: u.content.clone() }],
+                        );
+                    }
                 }
                 aisdk::core::messages::Message::Assistant(a) => {
-                    // Render every assistant content variant to text. A tool-call
-                    // or reasoning turn must NOT collapse to an empty string: the
-                    // Anthropic-compatible API rejects messages with empty
-                    // `content`, and an empty turn also erases the model's record
-                    // of the tool call it just made (so it can't reason over the
-                    // matching "Tool result for …" user message that follows).
-                    let content = render_assistant_content(&a.content);
-                    if !content.is_empty() {
-                        anthropic_messages.push(AnthropicCompatMessage {
-                            role: "assistant".to_string(),
-                            content,
-                        });
+                    if flatten {
+                        // Render every assistant content variant to text. A tool-call
+                        // or reasoning turn must NOT collapse to an empty string: the
+                        // Anthropic-compatible API rejects messages with empty
+                        // `content`, and an empty turn also erases the model's record
+                        // of the tool call it just made (so it can't reason over the
+                        // matching "Tool result for …" user message that follows).
+                        let content = render_assistant_content(&a.content);
+                        if !content.is_empty() {
+                            anthropic_messages.push(AnthropicCompatMessage {
+                                role: "assistant".to_string(),
+                                content: AnthropicCompatMessageContent::Text(content),
+                            });
+                        }
+                    } else {
+                        // Native blocks: tool calls become tool_use blocks so the
+                        // model sees its own agent trajectory (matching the
+                        // tool_result blocks that follow) instead of a textual
+                        // description of it. A fully-empty turn is still skipped.
+                        let blocks = assistant_content_blocks(
+                            &a.content,
+                            &mut synth_counter,
+                            &mut synthesized_ids,
+                        );
+                        if !blocks.is_empty() {
+                            push_or_merge_blocks(&mut anthropic_messages, "assistant", blocks);
+                        }
                     }
                 }
                 aisdk::core::messages::Message::Tool(t) => {
-                    anthropic_messages.push(AnthropicCompatMessage {
-                        role: "user".to_string(),
-                        content: format!(
-                            "Tool result for {}: {}",
-                            t.tool.name,
-                            match &t.output {
-                                Ok(v) => serde_json::to_string(v).unwrap_or_default(),
-                                Err(e) => format!("Error: {e}"),
-                            }
-                        ),
-                    });
+                    if flatten {
+                        anthropic_messages.push(AnthropicCompatMessage {
+                            role: "user".to_string(),
+                            content: AnthropicCompatMessageContent::Text(format!(
+                                "Tool result for {}: {}",
+                                t.tool.name,
+                                match &t.output {
+                                    Ok(v) => serde_json::to_string(v).unwrap_or_default(),
+                                    Err(e) => format!("Error: {e}"),
+                                }
+                            )),
+                        });
+                    } else {
+                        let tool_use_id = if t.tool.id.is_empty() {
+                            synthesized_ids
+                                .pop_front()
+                                .unwrap_or_else(|| "toolu_unknown".to_string())
+                        } else {
+                            t.tool.id.clone()
+                        };
+                        let (content, is_error) = match &t.output {
+                            Ok(v) => (serde_json::to_string(v).unwrap_or_default(), false),
+                            Err(e) => (format!("Error: {e}"), true),
+                        };
+                        push_or_merge_blocks(
+                            &mut anthropic_messages,
+                            "user",
+                            vec![AnthropicCompatRequestBlock::ToolResult {
+                                tool_use_id,
+                                content,
+                                is_error,
+                            }],
+                        );
+                    }
                 }
                 aisdk::core::messages::Message::Developer(d) => {
                     if system.is_none() {
@@ -759,7 +905,30 @@ struct AnthropicCompatRequest {
 #[derive(Debug, Serialize)]
 struct AnthropicCompatMessage {
     pub role: String,
-    pub content: String,
+    pub content: AnthropicCompatMessageContent,
+}
+
+/// Message content on the wire: either a plain string (flattened format and
+/// system-style turns) or a list of native Anthropic content blocks.
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+enum AnthropicCompatMessageContent {
+    Text(String),
+    Blocks(Vec<AnthropicCompatRequestBlock>),
+}
+
+/// Native Anthropic request content block. Only the variants drift emits are
+/// modeled: `text` and `tool_use` on assistant turns, `tool_result` on user
+/// turns.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(tag = "type")]
+enum AnthropicCompatRequestBlock {
+    #[serde(rename = "text")]
+    Text { text: String },
+    #[serde(rename = "tool_use")]
+    ToolUse { id: String, name: String, input: serde_json::Value },
+    #[serde(rename = "tool_result")]
+    ToolResult { tool_use_id: String, content: String, is_error: bool },
 }
 
 #[derive(Debug, Serialize)]
@@ -1255,11 +1424,12 @@ event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\"
             .iter()
             .find(|m| m.role == "assistant")
             .expect("assistant message must be present");
-        assert!(!assistant.content.is_empty(), "assistant content must not be empty");
+        let json = serde_json::to_value(&assistant.content).expect("content serializes");
+        let blocks = json.as_array().expect("native assistant content is a block array");
+        assert!(!blocks.is_empty(), "assistant content must not be empty");
         assert!(
-            assistant.content.contains("get_weather"),
-            "assistant content should record the tool call name, got: {}",
-            assistant.content
+            blocks.iter().any(|b| b["type"] == "tool_use" && b["name"] == "get_weather"),
+            "assistant content should record the tool call, got: {json}"
         );
     }
 
@@ -1336,5 +1506,326 @@ event: message_stop\ndata: {}\n\n";
         assert_eq!(usage.cache_read_tokens, 5);
         // total = cache_read + cache_creation + output
         assert_eq!(usage.total(), 28);
+    }
+
+    // ========================================================================
+    // Native block serialization tests
+    // ========================================================================
+
+    use aisdk::core::language_model::LanguageModelResponseContentType as C;
+    use aisdk::core::messages::{AssistantMessage, Message, UserMessage};
+    use aisdk::core::tools::{ToolCallInfo, ToolDetails, ToolResultInfo};
+
+    fn native_client() -> AnthropicCompatClient {
+        AnthropicCompatClient::new(
+            "https://api.example.com".to_string(),
+            "test-key".to_string(),
+            "test-model".to_string(),
+        )
+    }
+
+    fn tool_call_info(name: &str, id: &str, input: serde_json::Value) -> ToolCallInfo {
+        let mut info = ToolCallInfo::new(name);
+        info.id(id);
+        info.input(input);
+        info
+    }
+
+    fn content_json(msg: &AnthropicCompatMessage) -> serde_json::Value {
+        serde_json::to_value(&msg.content).expect("content serializes")
+    }
+
+    #[test]
+    fn native_assistant_text_plus_two_tool_calls_merges_into_ordered_blocks() {
+        // drift emits one assistant message per tool call (plus a separate text
+        // message); the native serializer must merge them into ONE assistant
+        // message with [text, tool_use, tool_use] in original order.
+        let client = native_client();
+        let messages: Messages = vec![
+            Message::User(UserMessage::new("check both cities")),
+            Message::Assistant(AssistantMessage::new(C::Text("On it.".to_string()), None)),
+            Message::Assistant(AssistantMessage::new(
+                C::ToolCall(tool_call_info("get_weather", "call-1", serde_json::json!({"city":"SF"}))),
+                None,
+            )),
+            Message::Assistant(AssistantMessage::new(
+                C::ToolCall(tool_call_info("get_weather", "call-2", serde_json::json!({"city":"NYC"}))),
+                None,
+            )),
+        ];
+
+        let request = client.build_request(&messages, None, false, None, None);
+        assert_eq!(request.messages.len(), 2, "user + one merged assistant message");
+
+        let assistant = &request.messages[1];
+        assert_eq!(assistant.role, "assistant");
+        let blocks = content_json(assistant);
+        assert_eq!(
+            blocks,
+            serde_json::json!([
+                {"type": "text", "text": "On it."},
+                {"type": "tool_use", "id": "call-1", "name": "get_weather", "input": {"city": "SF"}},
+                {"type": "tool_use", "id": "call-2", "name": "get_weather", "input": {"city": "NYC"}},
+            ])
+        );
+    }
+
+    #[test]
+    fn native_tool_result_block_matches_tool_use_id_and_error_flag() {
+        let client = native_client();
+        let messages: Messages = vec![
+            Message::Assistant(AssistantMessage::new(
+                C::ToolCall(tool_call_info("read", "call-9", serde_json::json!({"path":"/a"}))),
+                None,
+            )),
+            Message::Tool(ToolResultInfo {
+                tool: ToolDetails { name: "read".into(), id: "call-9".into() },
+                output: Ok(serde_json::json!({"content": "file body"})),
+            }),
+            Message::Tool(ToolResultInfo {
+                tool: ToolDetails { name: "read".into(), id: "call-9".into() },
+                output: Err(aisdk::error::Error::ToolCallError("permission denied".into())),
+            }),
+        ];
+
+        let request = client.build_request(&messages, None, false, None, None);
+        assert_eq!(request.messages.len(), 2);
+        assert_eq!(request.messages[0].role, "assistant");
+
+        let user = &request.messages[1];
+        assert_eq!(user.role, "user");
+        let blocks = content_json(user);
+        // Both tool results merge into the single following user turn.
+        assert_eq!(
+            blocks,
+            serde_json::json!([
+                {
+                    "type": "tool_result",
+                    "tool_use_id": "call-9",
+                    "content": "{\"content\":\"file body\"}",
+                    "is_error": false,
+                },
+                {
+                    "type": "tool_result",
+                    "tool_use_id": "call-9",
+                    "content": "Error: Tool error: permission denied",
+                    "is_error": true,
+                },
+            ])
+        );
+    }
+
+    #[test]
+    fn native_tool_use_only_assistant_has_no_empty_text_block() {
+        let client = native_client();
+        let messages: Messages = vec![Message::Assistant(AssistantMessage::new(
+            C::ToolCall(tool_call_info("search", "call-1", serde_json::json!({"q":"rust"}))),
+            None,
+        ))];
+
+        let request = client.build_request(&messages, None, false, None, None);
+        let blocks = content_json(&request.messages[0]);
+        assert_eq!(
+            blocks,
+            serde_json::json!([
+                {"type": "tool_use", "id": "call-1", "name": "search", "input": {"q": "rust"}}
+            ]),
+            "no placeholder text block may precede the tool_use block"
+        );
+    }
+
+    #[test]
+    fn native_empty_assistant_message_is_skipped() {
+        let client = native_client();
+        let messages: Messages = vec![
+            Message::User(UserMessage::new("hi")),
+            Message::Assistant(AssistantMessage::new(C::Text(String::new()), None)),
+            Message::Assistant(AssistantMessage::new(C::NotSupported("x".into()), None)),
+        ];
+
+        let request = client.build_request(&messages, None, false, None, None);
+        assert_eq!(request.messages.len(), 1, "empty assistant turns are skipped");
+        assert_eq!(request.messages[0].role, "user");
+    }
+
+    #[test]
+    fn native_reasoned_response_emits_reasoning_text_then_tool_uses() {
+        // Reasoning stays a plain text block (no thinking blocks: unsigned
+        // thinking is rejected/ignored by endpoints), followed by the reply
+        // text and the tool_use blocks, in that order.
+        let client = native_client();
+        let messages: Messages = vec![Message::Assistant(AssistantMessage::new(
+            C::ReasonedResponse {
+                reasoning: "let me think".to_string(),
+                text: "answer".to_string(),
+                tool_calls: vec![tool_call_info("search", "call-1", serde_json::json!({}))],
+                extensions: Default::default(),
+            },
+            None,
+        ))];
+
+        let request = client.build_request(&messages, None, false, None, None);
+        let blocks = content_json(&request.messages[0]);
+        assert_eq!(
+            blocks,
+            serde_json::json!([
+                {"type": "text", "text": "let me think"},
+                {"type": "text", "text": "answer"},
+                {"type": "tool_use", "id": "call-1", "name": "search", "input": {}},
+            ])
+        );
+    }
+
+    #[test]
+    fn native_tool_call_with_empty_id_synthesizes_matching_ids() {
+        // Degenerate upstream state: neither the tool_use nor its tool_result
+        // carries an id. The serializer mints a placeholder id and reuses it
+        // for the result so the pair still matches on the wire.
+        let client = native_client();
+        let messages: Messages = vec![
+            Message::Assistant(AssistantMessage::new(
+                C::ToolCall(tool_call_info("search", "", serde_json::json!({}))),
+                None,
+            )),
+            Message::Tool(ToolResultInfo {
+                tool: ToolDetails { name: "search".into(), id: String::new() },
+                output: Ok(serde_json::json!("done")),
+            }),
+        ];
+
+        let request = client.build_request(&messages, None, false, None, None);
+        let assistant_blocks = content_json(&request.messages[0]);
+        let minted = assistant_blocks[0]["id"].as_str().expect("id minted");
+        assert!(minted.starts_with("toolu_drift_"), "placeholder id, got: {minted}");
+        let user_blocks = content_json(&request.messages[1]);
+        assert_eq!(user_blocks[0]["tool_use_id"], minted, "result references the minted id");
+    }
+
+    #[test]
+    fn native_multi_turn_trajectory_serializes_in_canonical_shape() {
+        // user → assistant(text + tool_use) → tool_result → assistant text:
+        // the full agent loop must round-trip as native blocks with matching ids.
+        let client = native_client();
+        let messages: Messages = vec![
+            Message::User(UserMessage::new("what's in /tmp/x?")),
+            Message::Assistant(AssistantMessage::new(C::Text("Let me look.".into()), None)),
+            Message::Assistant(AssistantMessage::new(
+                C::ToolCall(tool_call_info("read", "call-1", serde_json::json!({"path":"/tmp/x"}))),
+                None,
+            )),
+            Message::Tool(ToolResultInfo {
+                tool: ToolDetails { name: "read".into(), id: "call-1".into() },
+                output: Ok(serde_json::json!({"content": "hello"})),
+            }),
+            Message::Assistant(AssistantMessage::new(
+                C::Text("It contains hello.".into()),
+                None,
+            )),
+        ];
+
+        let request = client.build_request(&messages, None, false, None, None);
+        let roles: Vec<&str> = request.messages.iter().map(|m| m.role.as_str()).collect();
+        assert_eq!(roles, vec!["user", "assistant", "user", "assistant"]);
+
+        let json = serde_json::to_value(&request.messages).expect("messages serialize");
+        assert_eq!(json[0]["content"][0], serde_json::json!({"type":"text","text":"what's in /tmp/x?"}));
+        assert_eq!(
+            json[1]["content"],
+            serde_json::json!([
+                {"type":"text","text":"Let me look."},
+                {"type":"tool_use","id":"call-1","name":"read","input":{"path":"/tmp/x"}},
+            ])
+        );
+        assert_eq!(
+            json[2]["content"],
+            serde_json::json!([
+                {"type":"tool_result","tool_use_id":"call-1","content":"{\"content\":\"hello\"}","is_error":false}
+            ])
+        );
+        assert_eq!(json[3]["content"][0], serde_json::json!({"type":"text","text":"It contains hello."}));
+    }
+
+    // ========================================================================
+    // Flattened (legacy) wire format regression tests
+    // ========================================================================
+
+    #[test]
+    fn flatten_tool_messages_keeps_legacy_text_format() {
+        let client = native_client().with_flatten_tool_messages(true);
+        let messages: Messages = vec![
+            Message::User(UserMessage::new("weather?")),
+            Message::Assistant(AssistantMessage::new(
+                C::ToolCall(tool_call_info("get_weather", "call-1", serde_json::json!({"city":"SF"}))),
+                None,
+            )),
+            Message::Tool(ToolResultInfo {
+                tool: ToolDetails { name: "get_weather".into(), id: "call-1".into() },
+                output: Ok(serde_json::json!({"temp": 18})),
+            }),
+        ];
+
+        let request = client.build_request(&messages, None, false, None, None);
+        assert_eq!(request.messages.len(), 3, "flattened format never merges messages");
+
+        let user = content_json(&request.messages[0]);
+        assert_eq!(user, serde_json::json!("weather?"));
+
+        let assistant = content_json(&request.messages[1]);
+        let text = assistant.as_str().expect("flattened content is a plain string");
+        assert!(text.contains("get_weather") && text.contains("SF"), "got: {text}");
+
+        let tool = content_json(&request.messages[2]);
+        let text = tool.as_str().expect("flattened tool result is a plain string");
+        assert!(text.contains("Tool result for get_weather"), "got: {text}");
+        assert!(text.contains("\"temp\":18"), "got: {text}");
+    }
+
+    #[test]
+    fn flatten_tool_messages_empty_assistant_is_still_skipped() {
+        let client = native_client().with_flatten_tool_messages(true);
+        let messages: Messages = vec![
+            Message::User(UserMessage::new("hi")),
+            Message::Assistant(AssistantMessage::new(C::Text(String::new()), None)),
+        ];
+
+        let request = client.build_request(&messages, None, false, None, None);
+        assert_eq!(request.messages.len(), 1);
+        assert_eq!(request.messages[0].role, "user");
+    }
+
+    #[test]
+    fn native_wire_json_matches_anthropic_block_schema() {
+        // End-to-end check of the exact serialized request body shape.
+        let client = native_client();
+        let messages: Messages = vec![
+            Message::Assistant(AssistantMessage::new(
+                C::ToolCall(tool_call_info("search", "toolu_01", serde_json::json!({"q":"rust"}))),
+                None,
+            )),
+            Message::Tool(ToolResultInfo {
+                tool: ToolDetails { name: "search".into(), id: "toolu_01".into() },
+                output: Ok(serde_json::json!("3 hits")),
+            }),
+        ];
+
+        let request = client.build_request(&messages, None, false, None, None);
+        let json = serde_json::to_value(&request).expect("request serializes");
+        assert_eq!(
+            json["messages"],
+            serde_json::json!([
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "tool_use", "id": "toolu_01", "name": "search", "input": {"q": "rust"}}
+                    ]
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "tool_result", "tool_use_id": "toolu_01", "content": "\"3 hits\"", "is_error": false}
+                    ]
+                }
+            ])
+        );
     }
 }

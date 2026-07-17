@@ -550,6 +550,14 @@ pub struct DriftProviderConfig {
     /// context budget.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_window: Option<u32>,
+
+    /// Anthropic-compatible providers only: when true, assistant tool calls
+    /// and tool results are flattened into plain-text messages (the legacy
+    /// wire format) instead of native `tool_use` / `tool_result` content
+    /// blocks. Default false (native blocks); enable only for endpoints that
+    /// reject block-structured message content.
+    #[serde(default)]
+    pub flatten_tool_messages: bool,
 }
 
 impl DriftProviderConfig {
@@ -564,6 +572,7 @@ impl DriftProviderConfig {
             temperature: None,
             stream_include_usage: false,
             context_window: None,
+            flatten_tool_messages: false,
         }
     }
 
@@ -602,6 +611,14 @@ impl DriftProviderConfig {
     /// the usage denominator.
     pub fn with_context_window(mut self, context_window: u32) -> Self {
         self.context_window = Some(context_window);
+        self
+    }
+
+    /// Anthropic-compatible providers only: flattens tool calls / tool results
+    /// into plain-text messages instead of native content blocks (fallback for
+    /// endpoints that reject block-structured content).
+    pub fn with_flatten_tool_messages(mut self, flatten: bool) -> Self {
+        self.flatten_tool_messages = flatten;
         self
     }
 
@@ -806,7 +823,8 @@ impl DriftProvider {
             )
         })?;
 
-        let client = AnthropicCompatClient::new(base_url, api_key, config.model.clone());
+        let client = AnthropicCompatClient::new(base_url, api_key, config.model.clone())
+            .with_flatten_tool_messages(config.flatten_tool_messages);
         Ok(ProviderEnum::AnthropicCompatible(client))
     }
 
