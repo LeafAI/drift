@@ -9,6 +9,7 @@ use crate::acp_server::{AcpServer, ServerState};
 use agent_client_protocol::schema::{
     AvailableCommand, AvailableCommandInput, SessionNotification, UnstructuredCommandInput,
 };
+use aisdk::core::messages::Message;
 use drift_core::MemoryEntry;
 use drift_core::SessionId as DriftSessionId;
 use drift_core::{NudgeCondition, NudgeConfig};
@@ -402,7 +403,13 @@ pub async fn dispatch(
             reply
         }
         SlashCommand::Help => render_help(),
-        SlashCommand::Memory(cmd) => dispatch_memory(&state.memory, cmd).await,
+        SlashCommand::Memory(cmd) => {
+            let (reply, changed) = dispatch_memory(&state.memory, cmd).await;
+            if changed {
+                refresh_memory_snapshot(state, session_id).await;
+            }
+            reply
+        }
         SlashCommand::Nudge(cmd) => match cmd {
             NudgeCommand::Status => match state.session_manager.get_nudge(session_id).await {
                 Some(cfg) => format!(
@@ -436,10 +443,72 @@ pub async fn dispatch(
     }
 }
 
-async fn dispatch_memory(memory: &MemoryBinding, cmd: MemoryCommand) -> String {
+/// First line of the mid-session memory snapshot System message appended by
+/// [`refresh_memory_snapshot`]. A refresh removes any prior message starting
+/// with this marker before appending the new snapshot, so repeated `/memory`
+/// edits keep exactly one snapshot — the latest — instead of accumulating
+/// stale copies.
+pub(crate) const MEMORY_SNAPSHOT_MARKER: &str =
+    "Memory update — the persistent memories changed during this session. \
+     This snapshot supersedes any earlier memory sections.";
+
+/// Appends a fresh layered-memory snapshot as a System message so the current
+/// conversation sees `/memory add/delete/promote` immediately. The initial
+/// system prompt embeds the memories only once, at session creation/restore,
+/// and is never regenerated — without this, edits would only take effect in
+/// the *next* session. Any previous snapshot message is dropped first, and the
+/// updated history is persisted.
+async fn refresh_memory_snapshot(state: &ServerState, session_id: &DriftSessionId) {
+    let memory_text = state.memory.as_layered_prompt().await;
+    // `as_layered_prompt` is empty when the last memory was deleted; still
+    // announce the change so stale memories aren't acted on.
+    let body = if memory_text.is_empty() {
+        "## Memories\n\n(none)".to_string()
+    } else {
+        memory_text
+    };
+    let snapshot = format!("{MEMORY_SNAPSHOT_MARKER}\n\n{body}");
+
+    if let Ok(session) = state.session_manager.get_session(session_id).await {
+        let is_stale = |m: &Message| {
+            matches!(m, Message::System(s) if s.content.starts_with(MEMORY_SNAPSHOT_MARKER))
+        };
+        if session.messages.iter().any(|m| is_stale(m)) {
+            let (mut messages, mut compactable, mut times) = (Vec::new(), Vec::new(), Vec::new());
+            for (i, m) in session.messages.iter().enumerate() {
+                if !is_stale(m) {
+                    messages.push(m.clone());
+                    compactable.push(session.compactable.get(i).copied().unwrap_or(true));
+                    times.push(
+                        session.message_times.get(i).copied().unwrap_or_else(chrono::Utc::now),
+                    );
+                }
+            }
+            let _ = state
+                .session_manager
+                .replace_messages_with_meta(session_id, messages, compactable, times)
+                .await;
+        }
+    }
+
+    let _ = state
+        .session_manager
+        .add_message(session_id, Message::System(snapshot.as_str().into()))
+        .await;
+    let _ = state.session_manager.save_messages(session_id).await;
+}
+
+/// Executes a `/memory` subcommand against the 4-scope memory system.
+///
+/// Returns the reply text and whether the persisted memory content actually
+/// changed — `true` only when an add/delete/promote both mutated a scope and
+/// saved it to disk. The caller uses the flag to refresh the session's
+/// in-conversation memory snapshot; queries and failed mutations must not
+/// trigger a refresh.
+async fn dispatch_memory(memory: &MemoryBinding, cmd: MemoryCommand) -> (String, bool) {
     match cmd {
         MemoryCommand::List { scope } => {
-            if let Some(ref s) = scope {
+            let reply = if let Some(ref s) = scope {
                 match memory.scope_manager(s) {
                     Ok(mgr) => {
                         let m = mgr.lock().await;
@@ -462,7 +531,8 @@ async fn dispatch_memory(memory: &MemoryBinding, cmd: MemoryCommand) -> String {
                 }
             } else {
                 memory.as_layered_prompt().await
-            }
+            };
+            (reply, false)
         }
         MemoryCommand::Add { scope, content } => {
             match memory.scope_manager(&scope) {
@@ -472,14 +542,14 @@ async fn dispatch_memory(memory: &MemoryBinding, cmd: MemoryCommand) -> String {
                     let id = entry.id.clone();
                     if m.append(entry) {
                         match m.save() {
-                            Ok(()) => format!("Added memory to '{scope}': [{id}]"),
-                            Err(e) => format!("Added to memory but save failed: {e}"),
+                            Ok(()) => (format!("Added memory to '{scope}': [{id}]"), true),
+                            Err(e) => (format!("Added to memory but save failed: {e}"), false),
                         }
                     } else {
-                        "Duplicate content already exists in this scope.".to_string()
+                        ("Duplicate content already exists in this scope.".to_string(), false)
                     }
                 }
-                Err(e) => e,
+                Err(e) => (e, false),
             }
         }
         MemoryCommand::Delete { scope, id } => {
@@ -488,20 +558,20 @@ async fn dispatch_memory(memory: &MemoryBinding, cmd: MemoryCommand) -> String {
                     let mut m = mgr.lock().await;
                     if m.delete(&id) {
                         match m.save() {
-                            Ok(()) => format!("Deleted memory [{id}] from '{scope}'."),
-                            Err(e) => format!("Deleted from memory but save failed: {e}"),
+                            Ok(()) => (format!("Deleted memory [{id}] from '{scope}'."), true),
+                            Err(e) => (format!("Deleted from memory but save failed: {e}"), false),
                         }
                     } else {
-                        format!("Memory [{id}] not found in scope '{scope}'.")
+                        (format!("Memory [{id}] not found in scope '{scope}'."), false)
                     }
                 }
-                Err(e) => e,
+                Err(e) => (e, false),
             }
         }
         MemoryCommand::Promote { source, id, target } => {
             match memory.promote(&source, &id, &target).await {
-                Ok(()) => format!("Promoted memory [{id}] from '{source}' to '{target}'."),
-                Err(e) => format!("Promote failed: {e}"),
+                Ok(()) => (format!("Promoted memory [{id}] from '{source}' to '{target}'."), true),
+                Err(e) => (format!("Promote failed: {e}"), false),
             }
         }
         MemoryCommand::Search { query } => {
@@ -516,7 +586,7 @@ async fn dispatch_memory(memory: &MemoryBinding, cmd: MemoryCommand) -> String {
                     }
                 }
             }
-            if results.is_empty() {
+            let reply = if results.is_empty() {
                 format!("No memories matching '{query}'.")
             } else {
                 let mut out = format!("Memories matching '{query}':\n");
@@ -528,7 +598,8 @@ async fn dispatch_memory(memory: &MemoryBinding, cmd: MemoryCommand) -> String {
                     ));
                 }
                 out
-            }
+            };
+            (reply, false)
         }
     }
 }
@@ -776,5 +847,210 @@ mod tests {
         assert!(matches!(parse_slash("/nudge {plan-not-empty}"), Some(Err(_))));
         // Bare word that is neither off/disable nor a condition.
         assert!(matches!(parse_slash("/nudge keep going"), Some(Err(_))));
+    }
+
+    mod memory_refresh {
+        use super::*;
+        use crate::config::CompactionConfig;
+        use aisdk::core::messages::SystemMessage;
+        use drift_core::{MemoryManager, SessionManager};
+        use drift_provider::{MockProvider, TextGenerator};
+        use drift_script_ai::AcpBinding;
+        use drift_tools::{McpClientManager, ToolRegistry};
+        use std::sync::Arc;
+        use tokio::sync::Mutex;
+
+        /// Builds a `ServerState` whose memory scopes persist under `dir`
+        /// (so `save()` succeeds) and a session seeded with the usual initial
+        /// system-prompt message.
+        async fn test_setup(dir: &std::path::Path) -> (ServerState, DriftSessionId) {
+            let scope = |name: &str| {
+                Arc::new(Mutex::new(MemoryManager::with_storage(dir.join(format!("{name}.yaml")))))
+            };
+            let memory = MemoryBinding::with_managers(
+                scope("global"),
+                scope("user"),
+                scope("project"),
+                scope("session"),
+            );
+            let session_manager = SessionManager::new();
+            let session = session_manager.create_session("t".to_string()).await;
+            let sid = session.id.clone();
+            session_manager
+                .add_message(&sid, Message::System(SystemMessage::new("base system prompt")))
+                .await
+                .unwrap();
+            let state = ServerState {
+                provider: Arc::new(Mutex::new(MockProvider::new(vec![])))
+                    as Arc<Mutex<dyn TextGenerator>>,
+                tool_registry: Arc::new(ToolRegistry::new()),
+                mcp_client_manager: Arc::new(McpClientManager::new()),
+                session_manager: session_manager.clone(),
+                acp_binding: AcpBinding::with_shared(Arc::new(session_manager.clone())),
+                workflow_definition: None,
+                preload_session_id: None,
+                stream: false,
+                compaction: CompactionConfig {
+                    enabled: false,
+                    keep_recent_messages: 2,
+                    max_rounds: 2,
+                },
+                context_window: 0,
+                cancellations: Default::default(),
+                turn_timeout: None,
+                model: String::new(),
+                permissions: Default::default(),
+                system_prompt: "base system prompt".to_string(),
+                memory,
+            };
+            (state, sid)
+        }
+
+        /// Parses and dispatches a slash-command line, returning the reply.
+        async fn run(state: &ServerState, sid: &DriftSessionId, line: &str) -> String {
+            let cmd = parse_slash(line).expect("slash").expect("valid command");
+            dispatch(state, sid, cmd, &None).await
+        }
+
+        /// Contents of every snapshot System message currently in the history.
+        async fn snapshots(state: &ServerState, sid: &DriftSessionId) -> Vec<String> {
+            state
+                .session_manager
+                .get_messages(sid)
+                .await
+                .unwrap()
+                .iter()
+                .filter_map(|m| match m {
+                    Message::System(s) if s.content.starts_with(MEMORY_SNAPSHOT_MARKER) => {
+                        Some(s.content.clone())
+                    }
+                    _ => None,
+                })
+                .collect()
+        }
+
+        async fn count(state: &ServerState, sid: &DriftSessionId) -> usize {
+            state.session_manager.message_count(sid).await.unwrap()
+        }
+
+        /// Extracts the entry id from an `Added memory to '<scope>': [<id>]` reply.
+        fn added_id(reply: &str) -> String {
+            reply.rsplit('[').next().unwrap().trim_end_matches(']').to_string()
+        }
+
+        #[tokio::test]
+        async fn add_appends_snapshot_system_message() {
+            let dir = tempfile::tempdir().unwrap();
+            let (state, sid) = test_setup(dir.path()).await;
+            let before = count(&state, &sid).await;
+
+            let reply = run(&state, &sid, "/memory add user remember the plan").await;
+
+            assert!(reply.starts_with("Added memory to 'user'"), "unexpected reply: {reply}");
+            assert_eq!(count(&state, &sid).await, before + 1);
+            let snaps = snapshots(&state, &sid).await;
+            assert_eq!(snaps.len(), 1);
+            assert!(snaps[0].contains("## Memories"));
+            assert!(snaps[0].contains("- remember the plan"));
+        }
+
+        #[tokio::test]
+        async fn add_duplicate_does_not_append() {
+            let dir = tempfile::tempdir().unwrap();
+            let (state, sid) = test_setup(dir.path()).await;
+            run(&state, &sid, "/memory add user remember the plan").await;
+            let before = count(&state, &sid).await;
+
+            let reply = run(&state, &sid, "/memory add user remember the plan").await;
+
+            assert!(reply.contains("Duplicate"), "unexpected reply: {reply}");
+            assert_eq!(count(&state, &sid).await, before);
+            assert_eq!(snapshots(&state, &sid).await.len(), 1);
+        }
+
+        #[tokio::test]
+        async fn delete_refreshes_only_on_success() {
+            let dir = tempfile::tempdir().unwrap();
+            let (state, sid) = test_setup(dir.path()).await;
+            let reply = run(&state, &sid, "/memory add user remember the plan").await;
+            let id = added_id(&reply);
+            let before = count(&state, &sid).await;
+
+            // A missing id must not touch the history.
+            let reply = run(&state, &sid, "/memory delete user no-such-id").await;
+            assert!(reply.contains("not found"), "unexpected reply: {reply}");
+            assert_eq!(count(&state, &sid).await, before);
+
+            // A real delete replaces the snapshot; the last memory going away
+            // is announced as an explicitly empty section.
+            let reply = run(&state, &sid, &format!("/memory delete user {id}")).await;
+            assert!(reply.starts_with("Deleted memory"), "unexpected reply: {reply}");
+            let snaps = snapshots(&state, &sid).await;
+            assert_eq!(snaps.len(), 1);
+            assert!(!snaps[0].contains("remember the plan"));
+            assert!(snaps[0].contains("(none)"));
+        }
+
+        #[tokio::test]
+        async fn promote_refreshes_snapshot() {
+            let dir = tempfile::tempdir().unwrap();
+            let (state, sid) = test_setup(dir.path()).await;
+            let reply = run(&state, &sid, "/memory add session keep it").await;
+            let id = added_id(&reply);
+
+            let reply = run(&state, &sid, &format!("/memory promote session {id} project")).await;
+
+            assert!(reply.starts_with("Promoted memory"), "unexpected reply: {reply}");
+            let snaps = snapshots(&state, &sid).await;
+            assert_eq!(snaps.len(), 1);
+            assert!(snaps[0].contains("### Project"));
+            assert!(snaps[0].contains("- keep it"));
+
+            // A failed promote (id already moved) leaves the history alone.
+            let before = count(&state, &sid).await;
+            let reply = run(&state, &sid, &format!("/memory promote session {id} project")).await;
+            assert!(reply.contains("Promote failed"), "unexpected reply: {reply}");
+            assert_eq!(count(&state, &sid).await, before);
+        }
+
+        #[tokio::test]
+        async fn list_and_search_do_not_append() {
+            let dir = tempfile::tempdir().unwrap();
+            let (state, sid) = test_setup(dir.path()).await;
+            run(&state, &sid, "/memory add user remember the plan").await;
+            let before = count(&state, &sid).await;
+
+            run(&state, &sid, "/memory list").await;
+            run(&state, &sid, "/memory list user").await;
+            run(&state, &sid, "/memory search plan").await;
+
+            assert_eq!(count(&state, &sid).await, before);
+            assert_eq!(snapshots(&state, &sid).await.len(), 1);
+        }
+
+        #[tokio::test]
+        async fn repeated_adds_keep_single_latest_snapshot() {
+            let dir = tempfile::tempdir().unwrap();
+            let (state, sid) = test_setup(dir.path()).await;
+
+            run(&state, &sid, "/memory add user fact one").await;
+            run(&state, &sid, "/memory add user fact two").await;
+            run(&state, &sid, "/memory add project fact three").await;
+
+            // Exactly one snapshot survives: the seed system prompt plus the
+            // latest snapshot, which sits at the end of the history and holds
+            // all three facts.
+            let messages = state.session_manager.get_messages(&sid).await.unwrap();
+            assert_eq!(messages.len(), 2);
+            let snaps = snapshots(&state, &sid).await;
+            assert_eq!(snaps.len(), 1);
+            assert!(matches!(
+                messages.last().unwrap(),
+                Message::System(s) if s.content.starts_with(MEMORY_SNAPSHOT_MARKER)
+            ));
+            for fact in ["fact one", "fact two", "fact three"] {
+                assert!(snaps[0].contains(&format!("- {fact}")), "missing {fact}");
+            }
+        }
     }
 }
