@@ -62,7 +62,9 @@ impl Tool for ScriptExecTool {
             let env = std::sync::Arc::new(drift_script::Environment::new());
             let mut interpreter = drift_script::Interpreter::with_env(env)
                 .with_source(Some(std::sync::Arc::new(source.to_string())));
-            drift_script_stdlib::BindingRegistry::new().register_to(&interpreter);
+            // `embedded()` (not `new()`): the script runs inside the agent's
+            // own process, so `os.exit` must error instead of exiting.
+            drift_script_stdlib::BindingRegistry::embedded().register_to(&interpreter);
 
             interpreter
                 .evaluate(&stmts)
@@ -132,6 +134,18 @@ mod tests {
             Permission::ShellExec(s) => assert_eq!(s, "drift_script_exec"),
             other => panic!("expected ShellExec, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn test_script_exec_os_exit_does_not_kill_process() {
+        // `os.exit` from an LLM-supplied script must not terminate the agent
+        // process: if this regresses, the test binary exits here and the
+        // whole test run dies rather than a single assertion failing.
+        let input = serde_json::json!({
+            "source": "os.exit(0);\nconsole.log(\"still alive\");"
+        });
+        let result = ScriptExecTool.execute(&input).unwrap();
+        assert_eq!(result["executed"], true);
     }
 
     #[test]

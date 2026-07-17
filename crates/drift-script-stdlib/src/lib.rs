@@ -28,13 +28,26 @@ pub struct BindingRegistry {
 
 impl BindingRegistry {
     pub fn new() -> Self {
+        Self::with_os_bindings(os::all_bindings())
+    }
+
+    /// Registry for scripts embedded in a host process (the agent's
+    /// `script_exec` tool, workflow `script` steps): identical to `new()`
+    /// except `os.exit` returns an error object instead of terminating the
+    /// process. Standalone `drift run` keeps `new()`, where exiting with a
+    /// code is the expected CLI behavior.
+    pub fn embedded() -> Self {
+        Self::with_os_bindings(os::embedded_bindings())
+    }
+
+    fn with_os_bindings(os_bindings: Vec<(&'static str, NativeFn)>) -> Self {
         let mut registry = Self { modules: HashMap::new(), globals: HashMap::new() };
         registry.register_fs();
         registry.register_shell();
         registry.register_http();
         registry.register_json();
         registry.register_log();
-        registry.register_os();
+        registry.register_module("os", os_bindings);
         registry.register_process();
         registry.register_object();
         registry.register_string();
@@ -91,11 +104,7 @@ impl BindingRegistry {
         self.register_module("log", log::all_bindings());
     }
 
-    fn register_os(&mut self) {
-        self.register_module("os", os::all_bindings());
-    }
-
-    fn register_process(&mut self) {
+fn register_process(&mut self) {
         self.register_module("process", process::all_bindings());
     }
 

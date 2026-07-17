@@ -12,6 +12,15 @@ pub fn all_bindings() -> Vec<(&'static str, NativeFn)> {
     vec![("sleep", native_os_sleep()), ("exit", native_os_exit())]
 }
 
+/// Bindings for scripts embedded in a host process (the agent's `script_exec`
+/// tool, workflow `script` steps). Identical to `all_bindings()` except
+/// `os.exit` returns an error object instead of calling
+/// `std::process::exit` — an embedded script terminating the whole agent
+/// process would end the user's chat/ACP session without their asking.
+pub fn embedded_bindings() -> Vec<(&'static str, NativeFn)> {
+    vec![("sleep", native_os_sleep()), ("exit", native_os_exit_embedded())]
+}
+
 fn native_os_sleep() -> NativeFn {
     Arc::new(|args| {
         Box::pin(async move {
@@ -56,6 +65,16 @@ fn native_os_exit() -> NativeFn {
                 }
             };
             std::process::exit(code);
+        })
+    })
+}
+
+fn native_os_exit_embedded() -> NativeFn {
+    Arc::new(|_args| {
+        Box::pin(async move {
+            error_object(
+                "os.exit: not available in embedded scripts (it would terminate the host agent process)",
+            )
         })
     })
 }
@@ -120,6 +139,20 @@ mod tests {
     async fn test_os_sleep_overflow_returns_error_not_panic() {
         // A value large enough to overflow `Duration` must error, not abort.
         let result = call_native(&native_os_sleep(), vec![DriftValue::Number(f64::MAX)]).await;
+        if let DriftValue::Object(map) = result {
+            assert!(map.contains_key("error"));
+        } else {
+            panic!("expected error object, got {:?}", result);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_os_exit_embedded_returns_error_instead_of_exiting() {
+        // If this ever regresses to `std::process::exit`, the whole test
+        // process dies here — the assertion below never being reached is the
+        // failure mode being guarded against.
+        let result =
+            call_native(&native_os_exit_embedded(), vec![DriftValue::Number(0.0)]).await;
         if let DriftValue::Object(map) = result {
             assert!(map.contains_key("error"));
         } else {
