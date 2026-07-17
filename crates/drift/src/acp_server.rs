@@ -1623,6 +1623,31 @@ impl AcpServer {
                     continue; // re-query the LLM
                 }
 
+                // A response with no text, no reasoning, no tool calls AND no
+                // usage almost certainly means the provider stream produced
+                // zero parseable events (e.g. an SSE framing mismatch) — a
+                // genuine empty reply still carries usage from the provider.
+                // Surface it as an error instead of silently recording an
+                // empty assistant turn.
+                if response.text.is_empty()
+                    && response.reasoning_content.is_none()
+                    && response.usage.is_none()
+                {
+                    tracing::warn!(
+                        "Provider returned a completely empty response for session {} \
+                         (no text, reasoning, tool calls, or usage); treating as a \
+                         provider/stream parse failure",
+                        session_id.0
+                    );
+                    return Err(AcpServerError::ProviderError(
+                        drift_provider::DriftProviderError::InitializationError(
+                            "provider returned an empty response (no content or usage); \
+                             this usually indicates a streaming/parse failure"
+                                .to_string(),
+                        ),
+                    ));
+                }
+
                 state
                     .session_manager
                     .add_message(session_id, Message::Assistant(response.text.clone().into()))

@@ -209,6 +209,14 @@ impl AnthropicCompatClient {
                             entry.output_tokens = out.output_tokens as u64;
                         }
                     }
+                    // An in-stream error (e.g. overloaded_error) means the
+                    // response is unusable: surface it instead of silently
+                    // aggregating into an empty Ok response.
+                    "error" => {
+                        return Err(DriftProviderError::InitializationError(format!(
+                            "SSE error event from provider: {data}"
+                        )));
+                    }
                     _ => {}
                 }
                 match classify_sse_delta(&event, &data) {
@@ -463,18 +471,26 @@ struct SseOutputUsage {
 
 fn parse_next_sse_event(buffer: &mut Vec<u8>) -> Option<(String, String)> {
     loop {
-        // Locate the next `\n\n` block terminator.
-        let mut sep = None;
+        // Locate the next block terminator: a blank line, i.e. `\n\n` for LF
+        // streams or `\r\n\r\n` for CRLF streams (matched here as `\n\r\n`,
+        // the tail of the first line's `\r\n` followed by the empty line).
+        let mut block_end = None;
         let mut i = 0;
         while i < buffer.len().saturating_sub(1) {
-            if buffer[i] == b'\n' && buffer[i + 1] == b'\n' {
-                sep = Some(i);
-                break;
+            if buffer[i] == b'\n' {
+                if buffer[i + 1] == b'\n' {
+                    block_end = Some(i + 2);
+                    break;
+                }
+                if i + 2 < buffer.len() && buffer[i + 1] == b'\r' && buffer[i + 2] == b'\n' {
+                    block_end = Some(i + 3);
+                    break;
+                }
             }
             i += 1;
         }
         // No complete block yet: need more bytes from the stream.
-        let block_end = sep? + 2;
+        let block_end = block_end?;
 
         let mut event_name = String::new();
         let mut data = String::new();
@@ -483,10 +499,13 @@ fn parse_next_sse_event(buffer: &mut Vec<u8>) -> Option<(String, String)> {
         {
             let event_str = String::from_utf8_lossy(&buffer[..block_end]);
             for line in event_str.split('\n') {
-                if let Some(rest) = line.strip_prefix("event: ") {
+                // Per the SSE spec the space after the field colon is
+                // optional (`event:foo` is as valid as `event: foo`), and
+                // CRLF lines carry a trailing `\r`; trim handles both.
+                if let Some(rest) = line.strip_prefix("event:") {
                     event_name = rest.trim().to_string();
                     event_found = true;
-                } else if let Some(rest) = line.strip_prefix("data: ") {
+                } else if let Some(rest) = line.strip_prefix("data:") {
                     data.push_str(rest.trim());
                     data_found = true;
                 }
@@ -842,6 +861,61 @@ event: content_block_stop\ndata: {}\n\n";
         let (event, data) = result.unwrap();
         assert_eq!(event, "content_block_delta");
         assert!(data.contains("\"text\":\"Hi\""));
+    }
+
+    #[test]
+    fn test_parse_next_sse_event_no_space_after_colon() {
+        // Per the SSE spec the space after `event:`/`data:` is optional. Some
+        // providers (e.g. kimi) emit `event:message_start` with no space —
+        // these frames must parse instead of being silently dropped.
+        let sse = b"event:content_block_delta\ndata:{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"Hi\"}}\n\n";
+        let mut buffer = sse.to_vec();
+
+        let result = parse_next_sse_event(&mut buffer);
+        assert!(result.is_some(), "no-space SSE fields must still parse");
+        let (event, data) = result.unwrap();
+        assert_eq!(event, "content_block_delta");
+        assert!(data.contains("\"text\":\"Hi\""));
+        assert!(buffer.is_empty());
+    }
+
+    #[test]
+    fn test_parse_next_sse_event_crlf_line_endings() {
+        // A CRLF stream terminates blocks with `\r\n\r\n`; both events must
+        // parse and the buffer must drain completely.
+        let sse = b"event: message_start\r\ndata: {\"type\":\"message_start\"}\r\n\r\nevent:content_block_delta\r\ndata:{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"Hi\"}}\r\n\r\n";
+        let mut buffer = sse.to_vec();
+
+        let (event1, data1) = parse_next_sse_event(&mut buffer).expect("first CRLF event");
+        assert_eq!(event1, "message_start");
+        assert!(data1.contains("message_start"));
+
+        let (event2, data2) = parse_next_sse_event(&mut buffer).expect("second CRLF event");
+        assert_eq!(event2, "content_block_delta");
+        assert!(data2.contains("\"text\":\"Hi\""));
+        assert!(buffer.is_empty());
+    }
+
+    #[tokio::test]
+    async fn aggregate_sse_stream_error_event_returns_err() {
+        // An in-stream `event: error` (e.g. kimi's overloaded_error) must
+        // surface as Err, not aggregate into an empty Ok response.
+        let sse = b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{}}\n\n\
+event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n";
+
+        let stream = futures::stream::iter(vec![Ok::<bytes::Bytes, DriftProviderError>(
+            bytes::Bytes::from_static(sse),
+        )]);
+        let (sink, _rx) = tokio::sync::mpsc::unbounded_channel::<crate::StreamDelta>();
+
+        let err = AnthropicCompatClient::aggregate_sse_stream(Box::pin(stream), &sink)
+            .await
+            .expect_err("in-stream error event must yield Err");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("overloaded_error"),
+            "error must carry the original payload for debugging, got: {msg}"
+        );
     }
 
     #[test]
