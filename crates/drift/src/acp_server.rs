@@ -211,6 +211,14 @@ fn create_text_content_block(text: String) -> ContentBlock {
     ContentBlock::Text(TextContent::new(text))
 }
 
+/// Backoff before a `{429}`-nudge retry: 1s, 2s, then 4s for every retry
+/// after that (base 2, capped at 4s). `consecutive` is the number of
+/// consecutive HTTP 429 rejections observed so far, starting at 1.
+pub(crate) fn rate_limit_backoff(consecutive: u32) -> Duration {
+    let secs = 2u64.saturating_pow(consecutive.saturating_sub(1)).min(4);
+    Duration::from_secs(secs)
+}
+
 /// Maps a provider tool name to an ACP [`ToolKind`](AcpToolKind) so clients can
 /// pick an appropriate icon. Falls back to `Other` for unrecognized names.
 pub(crate) fn map_tool_kind(name: &str) -> AcpToolKind {
@@ -1490,6 +1498,9 @@ impl AcpServer {
         // can't spin forever when the plan still has open items.
         let mut consecutive_timeouts: u32 = 0;
         const MAX_CONSECUTIVE_TIMEOUTS: u32 = 3;
+        // Consecutive HTTP 429 rejections, reset by any completed generation.
+        // Drives the exponential backoff of the opt-in `{429}` nudge.
+        let mut consecutive_rate_limits: u32 = 0;
         loop {
             // A `session/cancel` is handled by the outer select in
             // `handle_prompt_request` and aborts the whole turn — that's a user
@@ -1497,7 +1508,7 @@ impl AcpServer {
             // generation exceeding `turn_timeout`. A timeout is recoverable —
             // if the plan still has open items we re-query to keep working;
             // only a user cancel stops a turn with work remaining.
-            let response = match state.turn_timeout {
+            let result = match state.turn_timeout {
                 Some(dur) => {
                     match tokio::time::timeout(
                         dur,
@@ -1512,7 +1523,7 @@ impl AcpServer {
                     {
                         Ok(result) => {
                             consecutive_timeouts = 0;
-                            result?
+                            result
                         }
                         Err(_) => {
                             consecutive_timeouts += 1;
@@ -1549,7 +1560,53 @@ impl AcpServer {
                 }
                 None => {
                     Self::generate_with_compaction(&state, session_id, &stream_sink, &usage_sink)
-                        .await?
+                        .await
+                }
+            };
+
+            // HTTP 429 (rate limited / overloaded) handling. The 429 detail is
+            // always surfaced to the user — nudge or not — because the raw
+            // error would otherwise only show up as a generic turn failure.
+            // Retrying is opt-in via `/nudge {429} <prompt>`: drift backs off
+            // exponentially (1s, 2s, then a 4s cap), re-sends the configured
+            // prompt, and re-queries. Any completed generation resets the
+            // backoff counter.
+            let response = match result {
+                Ok(resp) => {
+                    consecutive_rate_limits = 0;
+                    resp
+                }
+                Err(err) => {
+                    let rate_limited = matches!(
+                        &err,
+                        AcpServerError::ProviderError(pe) if drift_provider::is_rate_limited(pe)
+                    );
+                    if !rate_limited {
+                        return Err(err);
+                    }
+                    consecutive_rate_limits += 1;
+                    tracing::warn!(
+                        "Provider rate-limited session {} (HTTP 429, {} consecutive): {}",
+                        session_id.0,
+                        consecutive_rate_limits,
+                        err
+                    );
+                    Self::emit_rate_limit_notice(session_id, &state.model, &err, &usage_sink)
+                        .await;
+
+                    match state.session_manager.get_nudge(session_id).await {
+                        Some(nudge)
+                            if nudge.condition == drift_core::NudgeCondition::RateLimited =>
+                        {
+                            tokio::time::sleep(rate_limit_backoff(consecutive_rate_limits)).await;
+                            state
+                                .session_manager
+                                .add_message(session_id, Message::User(nudge.prompt.into()))
+                                .await?;
+                            continue; // re-query the LLM
+                        }
+                        _ => return Err(err),
+                    }
                 }
             };
 
@@ -1608,6 +1665,9 @@ impl AcpServer {
                         drift_core::NudgeCondition::PlanNotEmpty => {
                             state.session_manager.has_open_plan_items(session_id).await
                         }
+                        // The `{429}` nudge reacts to provider errors above,
+                        // never to a model that stopped calling tools.
+                        drift_core::NudgeCondition::RateLimited => false,
                     };
                     if condition_met {
                         state
@@ -2635,6 +2695,27 @@ impl AcpServer {
 
     /// Emits a client-visible `AgentThoughtChunk` notice that compaction ran.
     /// Best-effort: a closed channel is ignored.
+    /// Emits the always-on HTTP 429 notice: which model was rate limited and
+    /// the raw provider error. Sent whether or not a `{429}` nudge is
+    /// configured; callers without a sink still get the tracing warning.
+    async fn emit_rate_limit_notice(
+        session_id: &DriftSessionId,
+        model: &str,
+        err: &AcpServerError,
+        sink: &Option<tokio::sync::mpsc::UnboundedSender<SessionNotification>>,
+    ) {
+        let sink = match sink {
+            Some(s) => s,
+            None => return,
+        };
+        let update =
+            SessionUpdate::AgentThoughtChunk(ContentChunk::new(create_text_content_block(
+                format!("[rate limited: HTTP 429 from {model}: {err}]"),
+            )));
+        let notification = SessionNotification::new(SessionId::new(session_id.0.clone()), update);
+        let _ = sink.send(notification);
+    }
+
     async fn emit_compaction_notice(
         session_id: &DriftSessionId,
         summarized_count: usize,
@@ -3373,6 +3454,29 @@ mod tests {
             details: "maximum context length exceeded".to_string(),
             status_code: Some(reqwest::StatusCode::BAD_REQUEST),
         })
+    }
+
+    fn rate_limit_err() -> DriftProviderError {
+        DriftProviderError::AiSdkError(aisdk::error::Error::ApiError {
+            details: "rate limit exceeded, please slow down".to_string(),
+            status_code: Some(reqwest::StatusCode::TOO_MANY_REQUESTS),
+        })
+    }
+
+    /// Drains the notification channel, returning the text of every
+    /// `AgentThoughtChunk` (the shape used by drift's client-visible notices).
+    fn drain_thought_texts(
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<SessionNotification>,
+    ) -> Vec<String> {
+        let mut out = Vec::new();
+        while let Ok(n) = rx.try_recv() {
+            if let SessionUpdate::AgentThoughtChunk(chunk) = n.update {
+                if let ContentBlock::Text(t) = chunk.content {
+                    out.push(t.text);
+                }
+            }
+        }
+        out
     }
 
     fn ok_text(s: &str) -> GenerateResponse {
@@ -8461,6 +8565,260 @@ steps:
         assert!(
             !msgs.iter().any(|m| matches!(m, Message::User(_))),
             "no auto-injected user message expected, got {msgs:?}"
+        );
+    }
+
+    #[test]
+    fn rate_limit_backoff_is_base2_capped_at_4s() {
+        assert_eq!(rate_limit_backoff(1), Duration::from_secs(1));
+        assert_eq!(rate_limit_backoff(2), Duration::from_secs(2));
+        assert_eq!(rate_limit_backoff(3), Duration::from_secs(4));
+        assert_eq!(rate_limit_backoff(4), Duration::from_secs(4));
+        assert_eq!(rate_limit_backoff(100), Duration::from_secs(4));
+    }
+
+    #[tokio::test]
+    async fn http_429_response_maps_to_structured_rate_limit_error() {
+        // A real HTTP 429 from an anthropic-compatible endpoint surfaces as a
+        // structured error carrying the status code — detected by status, not
+        // by parsing the body text.
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/messages"))
+            .respond_with(ResponseTemplate::new(429).set_body_string(
+                r#"{"error":{"type":"rate_limit_error","message":"slow down"}}"#,
+            ))
+            .mount(&mock_server)
+            .await;
+
+        let config = DriftProviderConfig::new("anthropic-compatible", "test-model")
+            .with_api_key("test-key")
+            .with_base_url(mock_server.uri());
+        let mut provider = DriftProvider::new(config).unwrap();
+
+        let err = provider
+            .generate_text_with_tools(
+                vec![aisdk::core::messages::Message::User("hi".into())],
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            drift_provider::http_status(&err),
+            Some(reqwest::StatusCode::TOO_MANY_REQUESTS),
+            "expected structured 429, got: {err}"
+        );
+        assert!(drift_provider::is_rate_limited(&err));
+    }
+
+    #[tokio::test]
+    async fn rate_limit_notice_always_shown_and_no_retry_without_nudge() {
+        use aisdk::core::messages::Message;
+        // An HTTP 429 always emits a client-visible notice with the model and
+        // provider detail — even with no `{429}` nudge configured. Without the
+        // nudge the turn still fails as before: no automatic retry.
+        let mut q = std::collections::VecDeque::new();
+        q.push_back(Err(rate_limit_err()));
+        // A (wrong) auto-retry would consume this sentinel instead of failing.
+        q.push_back(Ok(ok_text("must never be reached")));
+        let provider = QueueProvider { results: std::sync::Mutex::new(q) };
+
+        let session_manager = SessionManager::new();
+        let session = session_manager.create_session("t".to_string()).await;
+        let sid = session.id;
+
+        let state = ServerState {
+            provider: std::sync::Arc::new(tokio::sync::Mutex::new(provider))
+                as std::sync::Arc<tokio::sync::Mutex<dyn TextGenerator>>,
+            tool_registry: std::sync::Arc::new(ToolRegistry::new()),
+            mcp_client_manager: std::sync::Arc::new(McpClientManager::new()),
+            session_manager: session_manager.clone(),
+            acp_binding: AcpBinding::with_shared(std::sync::Arc::new(session_manager.clone())),
+            workflow_definition: None,
+            preload_session_id: None,
+            stream: false,
+            compaction: CompactionConfig { enabled: false, keep_recent_messages: 2, max_rounds: 2 },
+            context_window: 0,
+            cancellations: Default::default(),
+            turn_timeout: None,
+            model: "kimi-k2".to_string(),
+            permissions: Default::default(),
+            system_prompt: String::new(),
+            memory: MemoryBinding::empty(),
+        };
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let res =
+            AcpServer::run_tool_calling_loop(state, &sid, None, Some(tx), None, None).await;
+        let err = res.expect_err("a 429 without a {429} nudge must fail the turn");
+        assert!(err.to_string().contains("429"), "error must carry the 429 detail: {err}");
+
+        // The notice names the model and includes the provider's message.
+        let thoughts = drain_thought_texts(&mut rx);
+        assert!(
+            thoughts.iter().any(|t| t.contains("429")
+                && t.contains("kimi-k2")
+                && t.contains("rate limit exceeded, please slow down")),
+            "expected a 429 notice with model and detail, got {thoughts:?}"
+        );
+
+        // No prompt was auto-injected behind the user's back.
+        let msgs = session_manager.get_messages(&sid).await.unwrap();
+        assert!(
+            !msgs.iter().any(|m| matches!(m, Message::User(_))),
+            "no auto-injected user message expected, got {msgs:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rate_limit_nudge_retries_with_exponential_backoff() {
+        use aisdk::core::messages::Message;
+        // With `/nudge {429} ...` set, four consecutive 429s back off 1s, 2s,
+        // 4s, 4s (base 2, capped at 4s), each retry re-sending the configured
+        // prompt, and the fifth attempt succeeds. Every 429 also emits the
+        // always-on notice.
+        let mut q = std::collections::VecDeque::new();
+        for _ in 0..4 {
+            q.push_back(Err(rate_limit_err()));
+        }
+        q.push_back(Ok(ok_text("done")));
+        let provider = QueueProvider { results: std::sync::Mutex::new(q) };
+
+        let session_manager = SessionManager::new();
+        let session = session_manager.create_session("t".to_string()).await;
+        let sid = session.id;
+        session_manager
+            .set_nudge(
+                &sid,
+                Some(drift_core::NudgeConfig {
+                    condition: drift_core::NudgeCondition::RateLimited,
+                    prompt: "[429-nudge] retry now".into(),
+                }),
+            )
+            .await;
+
+        let state = ServerState {
+            provider: std::sync::Arc::new(tokio::sync::Mutex::new(provider))
+                as std::sync::Arc<tokio::sync::Mutex<dyn TextGenerator>>,
+            tool_registry: std::sync::Arc::new(ToolRegistry::new()),
+            mcp_client_manager: std::sync::Arc::new(McpClientManager::new()),
+            session_manager: session_manager.clone(),
+            acp_binding: AcpBinding::with_shared(std::sync::Arc::new(session_manager.clone())),
+            workflow_definition: None,
+            preload_session_id: None,
+            stream: false,
+            compaction: CompactionConfig { enabled: false, keep_recent_messages: 2, max_rounds: 2 },
+            context_window: 0,
+            cancellations: Default::default(),
+            turn_timeout: None,
+            model: String::new(),
+            permissions: Default::default(),
+            system_prompt: String::new(),
+            memory: MemoryBinding::empty(),
+        };
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let started = tokio::time::Instant::now();
+        let out = AcpServer::run_tool_calling_loop(state, &sid, None, Some(tx), None, None)
+            .await
+            .unwrap();
+        assert_eq!(out, "done");
+
+        // 1 + 2 + 4 + 4 seconds of (virtual, auto-advanced) backoff.
+        let waited = started.elapsed();
+        assert!(
+            waited >= Duration::from_secs(11) && waited < Duration::from_secs(12),
+            "expected ~11s of backoff, waited {waited:?}"
+        );
+
+        // Each retry re-sent the configured prompt and emitted a notice.
+        let msgs = session_manager.get_messages(&sid).await.unwrap();
+        let nudges = msgs
+            .iter()
+            .filter(|m| matches!(m, Message::User(u) if u.content.contains("[429-nudge]")))
+            .count();
+        assert_eq!(nudges, 4, "expected a nudge per 429, got {nudges}");
+        let notices =
+            drain_thought_texts(&mut rx).iter().filter(|t| t.contains("429")).count();
+        assert_eq!(notices, 4, "expected a notice per 429, got {notices}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rate_limit_counter_resets_after_successful_generation() {
+        // A completed generation between two 429s resets the backoff: both
+        // waits are 1s (total 2s), not 1s + 2s. The mid-turn success is a plan
+        // `close` call, which keeps the same turn running.
+        let close = GenerateResponse {
+            text: String::new(),
+            tool_calls: vec![ToolCall {
+                name: drift_tools::PLAN_TOOL_NAME.into(),
+                arguments: serde_json::json!({"op": "close", "id": 1}),
+                id: Some("p1".into()),
+            }],
+            tool_results: vec![ToolResult {
+                name: drift_tools::PLAN_TOOL_NAME.into(),
+                content: serde_json::json!({ "note": "intercepted" }),
+                is_error: false,
+                id: Some("p1".into()),
+            }],
+            is_finished: false,
+            reasoning_content: None,
+            usage: None,
+        };
+        let mut q = std::collections::VecDeque::new();
+        q.push_back(Err(rate_limit_err()));
+        q.push_back(Ok(close));
+        q.push_back(Err(rate_limit_err()));
+        q.push_back(Ok(ok_text("done")));
+        let provider = QueueProvider { results: std::sync::Mutex::new(q) };
+
+        let session_manager = SessionManager::new();
+        let session = session_manager.create_session("t".to_string()).await;
+        let sid = session.id;
+        session_manager
+            .apply_plan_op(&sid, drift_core::plan::PlanOp::Add { content: "y".into(), order: None })
+            .await
+            .unwrap();
+        session_manager
+            .set_nudge(
+                &sid,
+                Some(drift_core::NudgeConfig {
+                    condition: drift_core::NudgeCondition::RateLimited,
+                    prompt: "[429-nudge] retry now".into(),
+                }),
+            )
+            .await;
+
+        let state = ServerState {
+            provider: std::sync::Arc::new(tokio::sync::Mutex::new(provider))
+                as std::sync::Arc<tokio::sync::Mutex<dyn TextGenerator>>,
+            tool_registry: std::sync::Arc::new(ToolRegistry::new()),
+            mcp_client_manager: std::sync::Arc::new(McpClientManager::new()),
+            session_manager: session_manager.clone(),
+            acp_binding: AcpBinding::with_shared(std::sync::Arc::new(session_manager.clone())),
+            workflow_definition: None,
+            preload_session_id: None,
+            stream: false,
+            compaction: CompactionConfig { enabled: false, keep_recent_messages: 2, max_rounds: 2 },
+            context_window: 0,
+            cancellations: Default::default(),
+            turn_timeout: None,
+            model: String::new(),
+            permissions: Default::default(),
+            system_prompt: String::new(),
+            memory: MemoryBinding::empty(),
+        };
+
+        let started = tokio::time::Instant::now();
+        let out =
+            AcpServer::run_tool_calling_loop(state, &sid, None, None, None, None).await.unwrap();
+        assert_eq!(out, "done");
+
+        // Reset counter ⇒ 1s + 1s. Without the reset this would be 1s + 2s.
+        let waited = started.elapsed();
+        assert!(
+            waited >= Duration::from_secs(2) && waited < Duration::from_secs(3),
+            "expected ~2s of backoff (counter reset), waited {waited:?}"
         );
     }
 

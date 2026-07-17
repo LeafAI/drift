@@ -89,9 +89,12 @@ impl AnthropicCompatClient {
         })?;
 
         if !status.is_success() {
-            return Err(DriftProviderError::InitializationError(format!(
-                "API error: {status} - {body}"
-            )));
+            // Structured error so callers can branch on the HTTP status (e.g.
+            // 429 rate limiting) instead of parsing the formatted message.
+            return Err(DriftProviderError::AiSdkError(aisdk::error::Error::ApiError {
+                details: format!("API error: {status} - {body}"),
+                status_code: Some(status),
+            }));
         }
 
         let response: AnthropicCompatResponse = serde_json::from_str(&body).map_err(|e| {
@@ -128,9 +131,10 @@ impl AnthropicCompatClient {
             let body = resp.text().await.map_err(|e| {
                 DriftProviderError::InitializationError(format!("Failed to read response: {e}"))
             })?;
-            return Err(DriftProviderError::InitializationError(format!(
-                "API error: {status} - {body}"
-            )));
+            return Err(DriftProviderError::AiSdkError(aisdk::error::Error::ApiError {
+                details: format!("API error: {status} - {body}"),
+                status_code: Some(status),
+            }));
         }
 
         let byte_stream = resp.bytes_stream();
@@ -288,9 +292,10 @@ impl AnthropicCompatClient {
             let body = resp.text().await.map_err(|e| {
                 DriftProviderError::InitializationError(format!("Failed to read response: {e}"))
             })?;
-            return Err(DriftProviderError::InitializationError(format!(
-                "API error: {status} - {body}"
-            )));
+            return Err(DriftProviderError::AiSdkError(aisdk::error::Error::ApiError {
+                details: format!("API error: {status} - {body}"),
+                status_code: Some(status),
+            }));
         }
 
         let byte_stream = resp.bytes_stream().map(|r| {

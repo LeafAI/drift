@@ -73,7 +73,9 @@ fn mark_usage(cmd: &str) -> String {
 fn nudge_usage() -> String {
     "Usage: /nudge — show the current setting; /nudge off — disable; \
      /nudge {plan-not-empty} <prompt> — when the model stops calling tools \
-     while the plan still has open items, send it <prompt> and continue."
+     while the plan still has open items, send it <prompt> and continue; \
+     /nudge {429} <prompt> — when the provider rejects a request with \
+     HTTP 429, back off exponentially, then send <prompt> and retry."
         .to_string()
 }
 
@@ -82,6 +84,7 @@ fn nudge_usage() -> String {
 fn parse_nudge_condition(token: &str) -> Option<NudgeCondition> {
     match token {
         "{plan-not-empty}" => Some(NudgeCondition::PlanNotEmpty),
+        "{429}" => Some(NudgeCondition::RateLimited),
         _ => None,
     }
 }
@@ -90,6 +93,7 @@ fn parse_nudge_condition(token: &str) -> Option<NudgeCondition> {
 fn nudge_condition_token(condition: NudgeCondition) -> &'static str {
     match condition {
         NudgeCondition::PlanNotEmpty => "{plan-not-empty}",
+        NudgeCondition::RateLimited => "{429}",
     }
 }
 
@@ -264,7 +268,7 @@ pub fn command_specs() -> Vec<AvailableCommand> {
             "Re-prompt a stalled model while a condition holds (off by default).",
         )
         .input(AvailableCommandInput::Unstructured(UnstructuredCommandInput::new(
-            "[off | {plan-not-empty} <prompt>]",
+            "[off | {plan-not-empty}|{429} <prompt>]",
         ))),
     ]
 }
@@ -418,7 +422,15 @@ pub async fn dispatch(
                     .session_manager
                     .set_nudge(session_id, Some(NudgeConfig { condition, prompt }))
                     .await;
-                format!("Nudge enabled: while {token}, a stalled turn re-prompts the model.")
+                match condition {
+                    NudgeCondition::PlanNotEmpty => format!(
+                        "Nudge enabled: while {token}, a stalled turn re-prompts the model."
+                    ),
+                    NudgeCondition::RateLimited => format!(
+                        "Nudge enabled: on {token}, drift backs off (1s/2s/4s cap) and retries \
+                         with your prompt."
+                    ),
+                }
             }
         },
     }
@@ -703,6 +715,36 @@ mod tests {
                 assert_eq!(prompt, "some prompt text");
             }
             _ => panic!("Expected Nudge Set, got {:?}", cmd),
+        }
+    }
+
+    #[test]
+    fn parses_nudge_429_set() {
+        let cmd = parse_slash("/nudge {429} slow down and retry");
+        match cmd {
+            Some(Ok(SlashCommand::Nudge(NudgeCommand::Set { condition, prompt }))) => {
+                assert_eq!(condition, NudgeCondition::RateLimited);
+                assert_eq!(prompt, "slow down and retry");
+            }
+            _ => panic!("Expected Nudge Set, got {:?}", cmd),
+        }
+        // The two condition tokens coexist: each parses to its own variant.
+        assert!(matches!(
+            parse_slash("/nudge {plan-not-empty} keep going"),
+            Some(Ok(SlashCommand::Nudge(NudgeCommand::Set {
+                condition: NudgeCondition::PlanNotEmpty,
+                ..
+            })))
+        ));
+        // A `{429}` token without a prompt is a usage error, like `{plan-not-empty}`.
+        assert!(matches!(parse_slash("/nudge {429}"), Some(Err(_))));
+    }
+
+    #[test]
+    fn nudge_condition_tokens_round_trip() {
+        for condition in [NudgeCondition::PlanNotEmpty, NudgeCondition::RateLimited] {
+            let token = nudge_condition_token(condition);
+            assert_eq!(parse_nudge_condition(token), Some(condition));
         }
     }
 
