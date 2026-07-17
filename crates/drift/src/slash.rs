@@ -38,8 +38,10 @@ pub enum NudgeCommand {
     Status,
     /// `/nudge off` — disable the nudge.
     Off,
-    /// `/nudge {condition} <prompt...>` — enable the nudge.
-    Set { condition: NudgeCondition, prompt: String },
+    /// `/nudge {429|plan-not-empty[:sec]} <prompt...>` — enable the nudge for
+    /// one condition. `timeout_secs` is the optional `:sec` suffix, accepted
+    /// only on `plan-not-empty`.
+    Set { condition: NudgeCondition, prompt: String, timeout_secs: Option<u64> },
 }
 
 /// A parsed user slash command.
@@ -72,29 +74,50 @@ fn mark_usage(cmd: &str) -> String {
 }
 
 fn nudge_usage() -> String {
-    "Usage: /nudge — show the current setting; /nudge off — disable; \
-     /nudge {plan-not-empty} <prompt> — when the model stops calling tools \
-     while the plan still has open items, send it <prompt> and continue; \
-     /nudge {429} <prompt> — when the provider rejects a request with \
-     HTTP 429, back off exponentially, then send <prompt> and retry."
+    "Usage: /nudge — show the current settings; /nudge off — disable; \
+     /nudge plan-not-empty[:sec] <prompt> — when the model stops calling tools \
+     while the plan still has open items, send it <prompt> and continue; with \
+     the :sec suffix, also cancel a generation that returns nothing within sec \
+     seconds (sec > 0) and send <prompt> as a fresh request; \
+     /nudge 429 <prompt> — when the provider rejects a request with \
+     HTTP 429, back off exponentially, then send <prompt> and retry. \
+     The two conditions are independent and may be configured together."
         .to_string()
 }
 
-/// Parses a `/nudge` condition token. Each variant of [`NudgeCondition`] maps
-/// to one `{...}` token; unknown tokens are a usage error.
-fn parse_nudge_condition(token: &str) -> Option<NudgeCondition> {
-    match token {
-        "{plan-not-empty}" => Some(NudgeCondition::PlanNotEmpty),
-        "{429}" => Some(NudgeCondition::RateLimited),
-        _ => None,
+/// Parses a `/nudge` condition token: `429` or `plan-not-empty[:sec]`, where
+/// the optional `:sec` suffix (a positive integer, `plan-not-empty` only)
+/// becomes the timeout. The legacy `{...}`-braced forms are still accepted.
+/// `None` (a usage error) for unknown tokens and malformed suffixes.
+fn parse_nudge_condition(token: &str) -> Option<(NudgeCondition, Option<u64>)> {
+    let bare = token.strip_prefix('{').and_then(|t| t.strip_suffix('}')).unwrap_or(token);
+    match bare {
+        "plan-not-empty" => Some((NudgeCondition::PlanNotEmpty, None)),
+        "429" => Some((NudgeCondition::RateLimited, None)),
+        _ => {
+            let secs: u64 = bare.strip_prefix("plan-not-empty:")?.parse().ok()?;
+            if secs == 0 {
+                return None;
+            }
+            Some((NudgeCondition::PlanNotEmpty, Some(secs)))
+        }
     }
 }
 
 /// Renders a nudge condition back to its `/nudge` token form.
 fn nudge_condition_token(condition: NudgeCondition) -> &'static str {
     match condition {
-        NudgeCondition::PlanNotEmpty => "{plan-not-empty}",
-        NudgeCondition::RateLimited => "{429}",
+        NudgeCondition::PlanNotEmpty => "plan-not-empty",
+        NudgeCondition::RateLimited => "429",
+    }
+}
+
+/// Renders a full nudge config back to its `/nudge` token form, including the
+/// `:sec` timeout suffix when one is set.
+fn nudge_config_token(config: &NudgeConfig) -> String {
+    match config.timeout_secs {
+        Some(secs) => format!("{}:{secs}", nudge_condition_token(config.condition)),
+        None => nudge_condition_token(config.condition).to_string(),
     }
 }
 
@@ -237,9 +260,13 @@ pub fn parse_slash(text: &str) -> Option<Result<SlashCommand, String>> {
                 None => (args, ""),
             };
             match parse_nudge_condition(cond_token) {
-                Some(condition) if !prompt.is_empty() => Some(Ok(SlashCommand::Nudge(
-                    NudgeCommand::Set { condition, prompt: prompt.to_string() },
-                ))),
+                Some((condition, timeout_secs)) if !prompt.is_empty() => {
+                    Some(Ok(SlashCommand::Nudge(NudgeCommand::Set {
+                        condition,
+                        prompt: prompt.to_string(),
+                        timeout_secs,
+                    })))
+                }
                 _ => Some(Err(nudge_usage())),
             }
         }
@@ -269,7 +296,7 @@ pub fn command_specs() -> Vec<AvailableCommand> {
             "Re-prompt a stalled model while a condition holds (off by default).",
         )
         .input(AvailableCommandInput::Unstructured(UnstructuredCommandInput::new(
-            "[off | {plan-not-empty}|{429} <prompt>]",
+            "[off | {429|plan-not-empty[:sec]} <prompt>]",
         ))),
     ]
 }
@@ -411,29 +438,39 @@ pub async fn dispatch(
             reply
         }
         SlashCommand::Nudge(cmd) => match cmd {
-            NudgeCommand::Status => match state.session_manager.get_nudge(session_id).await {
-                Some(cfg) => format!(
-                    "Nudge is on: {} — {}",
-                    nudge_condition_token(cfg.condition),
-                    cfg.prompt
-                ),
-                None => "Nudge is off.".to_string(),
-            },
+            NudgeCommand::Status => {
+                let configs = state.session_manager.get_nudges(session_id).await;
+                if configs.is_empty() {
+                    "Nudge is off.".to_string()
+                } else {
+                    configs
+                        .iter()
+                        .map(|cfg| {
+                            format!("Nudge is on: {} — {}", nudge_config_token(cfg), cfg.prompt)
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                }
+            }
             NudgeCommand::Off => {
-                state.session_manager.set_nudge(session_id, None).await;
+                state.session_manager.clear_nudges(session_id).await;
                 "Nudge disabled.".to_string()
             }
-            NudgeCommand::Set { condition, prompt } => {
+            NudgeCommand::Set { condition, prompt, timeout_secs } => {
                 let token = nudge_condition_token(condition);
                 state
                     .session_manager
-                    .set_nudge(session_id, Some(NudgeConfig { condition, prompt }))
+                    .set_nudge(session_id, NudgeConfig { condition, prompt, timeout_secs })
                     .await;
-                match condition {
-                    NudgeCondition::PlanNotEmpty => format!(
+                match (condition, timeout_secs) {
+                    (NudgeCondition::PlanNotEmpty, Some(secs)) => format!(
+                        "Nudge enabled: while {token}, a stalled turn re-prompts the model, \
+                         and a generation silent for {secs}s is cancelled and re-prompted."
+                    ),
+                    (NudgeCondition::PlanNotEmpty, None) => format!(
                         "Nudge enabled: while {token}, a stalled turn re-prompts the model."
                     ),
-                    NudgeCondition::RateLimited => format!(
+                    (NudgeCondition::RateLimited, _) => format!(
                         "Nudge enabled: on {token}, drift backs off (1s/2s/4s cap) and retries \
                          with your prompt."
                     ),
@@ -779,44 +816,103 @@ mod tests {
 
     #[test]
     fn parses_nudge_set() {
-        let cmd = parse_slash("/nudge {plan-not-empty} some prompt text");
-        match cmd {
-            Some(Ok(SlashCommand::Nudge(NudgeCommand::Set { condition, prompt }))) => {
-                assert_eq!(condition, NudgeCondition::PlanNotEmpty);
+        let cmd = parse_slash("/nudge plan-not-empty some prompt text");
+        match &cmd {
+            Some(Ok(SlashCommand::Nudge(NudgeCommand::Set {
+                condition,
+                prompt,
+                timeout_secs,
+            }))) => {
+                assert_eq!(*condition, NudgeCondition::PlanNotEmpty);
                 assert_eq!(prompt, "some prompt text");
+                assert_eq!(*timeout_secs, None);
             }
             _ => panic!("Expected Nudge Set, got {:?}", cmd),
+        }
+        // The legacy braced token still parses to the same command.
+        assert_eq!(parse_slash("/nudge {plan-not-empty} some prompt text"), cmd);
+    }
+
+    #[test]
+    fn parses_nudge_plan_not_empty_with_timeout_suffix() {
+        let cmd = parse_slash("/nudge plan-not-empty:60 keep going");
+        match &cmd {
+            Some(Ok(SlashCommand::Nudge(NudgeCommand::Set {
+                condition,
+                prompt,
+                timeout_secs,
+            }))) => {
+                assert_eq!(*condition, NudgeCondition::PlanNotEmpty);
+                assert_eq!(prompt, "keep going");
+                assert_eq!(*timeout_secs, Some(60));
+            }
+            _ => panic!("Expected Nudge Set with timeout, got {:?}", cmd),
+        }
+        // The legacy braced token accepts the suffix too.
+        assert_eq!(parse_slash("/nudge {plan-not-empty:60} keep going"), cmd);
+    }
+
+    #[test]
+    fn parses_nudge_rejects_malformed_timeout_suffixes() {
+        // Non-numeric, zero, and negative suffixes are usage errors, as is a
+        // suffix on the `429` condition (only `plan-not-empty` takes one).
+        for line in [
+            "/nudge plan-not-empty:abc keep going",
+            "/nudge plan-not-empty:0 keep going",
+            "/nudge plan-not-empty:-5 keep going",
+            "/nudge plan-not-empty: keep going",
+            "/nudge 429:60 keep going",
+        ] {
+            assert!(matches!(parse_slash(line), Some(Err(_))), "expected usage error for {line}");
         }
     }
 
     #[test]
     fn parses_nudge_429_set() {
-        let cmd = parse_slash("/nudge {429} slow down and retry");
-        match cmd {
-            Some(Ok(SlashCommand::Nudge(NudgeCommand::Set { condition, prompt }))) => {
-                assert_eq!(condition, NudgeCondition::RateLimited);
+        let cmd = parse_slash("/nudge 429 slow down and retry");
+        match &cmd {
+            Some(Ok(SlashCommand::Nudge(NudgeCommand::Set {
+                condition,
+                prompt,
+                timeout_secs,
+            }))) => {
+                assert_eq!(*condition, NudgeCondition::RateLimited);
                 assert_eq!(prompt, "slow down and retry");
+                assert_eq!(*timeout_secs, None);
             }
             _ => panic!("Expected Nudge Set, got {:?}", cmd),
         }
+        // The legacy braced token still parses to the same command.
+        assert_eq!(parse_slash("/nudge {429} slow down and retry"), cmd);
         // The two condition tokens coexist: each parses to its own variant.
         assert!(matches!(
-            parse_slash("/nudge {plan-not-empty} keep going"),
+            parse_slash("/nudge plan-not-empty keep going"),
             Some(Ok(SlashCommand::Nudge(NudgeCommand::Set {
                 condition: NudgeCondition::PlanNotEmpty,
                 ..
             })))
         ));
-        // A `{429}` token without a prompt is a usage error, like `{plan-not-empty}`.
-        assert!(matches!(parse_slash("/nudge {429}"), Some(Err(_))));
+        // A `429` token without a prompt is a usage error, like `plan-not-empty`.
+        assert!(matches!(parse_slash("/nudge 429"), Some(Err(_))));
     }
 
     #[test]
     fn nudge_condition_tokens_round_trip() {
         for condition in [NudgeCondition::PlanNotEmpty, NudgeCondition::RateLimited] {
             let token = nudge_condition_token(condition);
-            assert_eq!(parse_nudge_condition(token), Some(condition));
+            assert_eq!(parse_nudge_condition(token), Some((condition, None)));
         }
+        // The config token round-trips the timeout suffix as well.
+        let config = NudgeConfig {
+            condition: NudgeCondition::PlanNotEmpty,
+            prompt: String::new(),
+            timeout_secs: Some(60),
+        };
+        assert_eq!(nudge_config_token(&config), "plan-not-empty:60");
+        assert_eq!(
+            parse_nudge_condition(&nudge_config_token(&config)),
+            Some((NudgeCondition::PlanNotEmpty, Some(60)))
+        );
     }
 
     #[test]

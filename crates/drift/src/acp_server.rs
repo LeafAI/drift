@@ -1502,65 +1502,116 @@ impl AcpServer {
         // Drives the exponential backoff of the opt-in `{429}` nudge.
         let mut consecutive_rate_limits: u32 = 0;
         loop {
+            // Opt-in per-request window (`/nudge plan-not-empty:<sec>`): while
+            // the plan has open items, a generation that returns nothing within
+            // the window is cancelled (dropping the timed-out future aborts the
+            // in-flight request) and the configured prompt is sent as a fresh
+            // query instead. The window re-arms on every iteration with no
+            // retry cap, matching the other nudge conditions, and while armed
+            // it takes precedence over `turn_timeout` for the wrapped call.
+            let nudge_window = match state
+                .session_manager
+                .get_nudge(session_id, drift_core::NudgeCondition::PlanNotEmpty)
+                .await
+            {
+                Some(drift_core::NudgeConfig { timeout_secs: Some(secs), prompt, .. })
+                    if state.session_manager.has_open_plan_items(session_id).await =>
+                {
+                    Some((Duration::from_secs(secs), prompt))
+                }
+                _ => None,
+            };
             // A `session/cancel` is handled by the outer select in
             // `handle_prompt_request` and aborts the whole turn — that's a user
             // cancel. Here we handle the *other* kind of interruption: a single
             // generation exceeding `turn_timeout`. A timeout is recoverable —
             // if the plan still has open items we re-query to keep working;
             // only a user cancel stops a turn with work remaining.
-            let result = match state.turn_timeout {
-                Some(dur) => {
-                    match tokio::time::timeout(
-                        dur,
+            let result = if let Some((window, prompt)) = nudge_window {
+                match tokio::time::timeout(
+                    window,
+                    Self::generate_with_compaction(&state, session_id, &stream_sink, &usage_sink),
+                )
+                .await
+                {
+                    Ok(result) => {
+                        consecutive_timeouts = 0;
+                        result
+                    }
+                    Err(_) => {
+                        tracing::warn!(
+                            "LLM generation for session {} produced no response within {:?}; \
+                             cancelling it and re-prompting with the plan-not-empty nudge",
+                            session_id.0,
+                            window
+                        );
+                        state
+                            .session_manager
+                            .add_message(session_id, Message::User(prompt.into()))
+                            .await?;
+                        continue; // re-query the LLM with the nudge prompt
+                    }
+                }
+            } else {
+                match state.turn_timeout {
+                    Some(dur) => {
+                        match tokio::time::timeout(
+                            dur,
+                            Self::generate_with_compaction(
+                                &state,
+                                session_id,
+                                &stream_sink,
+                                &usage_sink,
+                            ),
+                        )
+                        .await
+                        {
+                            Ok(result) => {
+                                consecutive_timeouts = 0;
+                                result
+                            }
+                            Err(_) => {
+                                consecutive_timeouts += 1;
+                                let has_open =
+                                    state.session_manager.has_open_plan_items(session_id).await;
+                                tracing::warn!(
+                                    "LLM generation for session {} timed out after {:?} \
+                                 ({}/{} consecutive); open_plan_items={}",
+                                    session_id.0,
+                                    dur,
+                                    consecutive_timeouts,
+                                    MAX_CONSECUTIVE_TIMEOUTS,
+                                    has_open
+                                );
+                                if has_open && consecutive_timeouts < MAX_CONSECUTIVE_TIMEOUTS {
+                                    // Retry only on timeout, and only while the plan
+                                    // has unfinished items: re-query to continue.
+                                    continue;
+                                }
+                                // Nothing left to do (empty plan), or we've retried
+                                // too many times: end the turn gracefully rather
+                                // than hanging or looping.
+                                return Ok(if has_open {
+                                    format!(
+                                        "(Response generation timed out after {} attempts; \
+                                     some plan items remain open.)",
+                                        MAX_CONSECUTIVE_TIMEOUTS
+                                    )
+                                } else {
+                                    "(Response generation timed out.)".to_string()
+                                });
+                            }
+                        }
+                    }
+                    None => {
                         Self::generate_with_compaction(
                             &state,
                             session_id,
                             &stream_sink,
                             &usage_sink,
-                        ),
-                    )
-                    .await
-                    {
-                        Ok(result) => {
-                            consecutive_timeouts = 0;
-                            result
-                        }
-                        Err(_) => {
-                            consecutive_timeouts += 1;
-                            let has_open =
-                                state.session_manager.has_open_plan_items(session_id).await;
-                            tracing::warn!(
-                                "LLM generation for session {} timed out after {:?} \
-                                 ({}/{} consecutive); open_plan_items={}",
-                                session_id.0,
-                                dur,
-                                consecutive_timeouts,
-                                MAX_CONSECUTIVE_TIMEOUTS,
-                                has_open
-                            );
-                            if has_open && consecutive_timeouts < MAX_CONSECUTIVE_TIMEOUTS {
-                                // Retry only on timeout, and only while the plan
-                                // has unfinished items: re-query to continue.
-                                continue;
-                            }
-                            // Nothing left to do (empty plan), or we've retried
-                            // too many times: end the turn gracefully rather
-                            // than hanging or looping.
-                            return Ok(if has_open {
-                                format!(
-                                    "(Response generation timed out after {} attempts; \
-                                     some plan items remain open.)",
-                                    MAX_CONSECUTIVE_TIMEOUTS
-                                )
-                            } else {
-                                "(Response generation timed out.)".to_string()
-                            });
-                        }
-                    }
-                }
-                None => {
-                    Self::generate_with_compaction(&state, session_id, &stream_sink, &usage_sink)
+                        )
                         .await
+                    }
                 }
             };
 
@@ -1591,13 +1642,14 @@ impl AcpServer {
                         consecutive_rate_limits,
                         err
                     );
-                    Self::emit_rate_limit_notice(session_id, &state.model, &err, &usage_sink)
-                        .await;
+                    Self::emit_rate_limit_notice(session_id, &state.model, &err, &usage_sink).await;
 
-                    match state.session_manager.get_nudge(session_id).await {
-                        Some(nudge)
-                            if nudge.condition == drift_core::NudgeCondition::RateLimited =>
-                        {
+                    match state
+                        .session_manager
+                        .get_nudge(session_id, drift_core::NudgeCondition::RateLimited)
+                        .await
+                    {
+                        Some(nudge) => {
                             tokio::time::sleep(rate_limit_backoff(consecutive_rate_limits)).await;
                             state
                                 .session_manager
@@ -1605,7 +1657,7 @@ impl AcpServer {
                                 .await?;
                             continue; // re-query the LLM
                         }
-                        _ => return Err(err),
+                        None => return Err(err),
                     }
                 }
             };
@@ -1653,23 +1705,21 @@ impl AcpServer {
 
             if special_calls.is_empty() && normal_calls.is_empty() {
                 // Opt-in nudge (`/nudge`): the LLM ended a turn without tool
-                // calls — if the session has a nudge configured and its
-                // condition holds, send the configured prompt and re-query,
-                // repeating on every consecutive stall. Off by default: drift
+                // calls — if the session has a plan-not-empty nudge configured
+                // and the plan still has open items, send the configured prompt
+                // and re-query, repeating on every consecutive stall. (The
+                // `429` nudge reacts to provider errors above, never to a
+                // model that stopped calling tools.) Off by default: drift
                 // cannot tell a model that lost track of its plan from one
                 // legitimately waiting on the user (e.g. a termination or
                 // permission confirmation), so without a nudge the turn ends
                 // normally even when plan items remain open.
-                if let Some(nudge) = state.session_manager.get_nudge(session_id).await {
-                    let condition_met = match nudge.condition {
-                        drift_core::NudgeCondition::PlanNotEmpty => {
-                            state.session_manager.has_open_plan_items(session_id).await
-                        }
-                        // The `{429}` nudge reacts to provider errors above,
-                        // never to a model that stopped calling tools.
-                        drift_core::NudgeCondition::RateLimited => false,
-                    };
-                    if condition_met {
+                if let Some(nudge) = state
+                    .session_manager
+                    .get_nudge(session_id, drift_core::NudgeCondition::PlanNotEmpty)
+                    .await
+                {
+                    if state.session_manager.has_open_plan_items(session_id).await {
                         state
                             .session_manager
                             .add_message(session_id, Message::User(nudge.prompt.into()))
@@ -3446,6 +3496,38 @@ mod tests {
             _tools: Option<ToolList>,
         ) -> DriftProviderResult<GenerateResponse> {
             self.results.lock().unwrap().pop_front().expect("queue empty (with_tools)")
+        }
+    }
+
+    /// Provider mock whose queued results each wait a (virtual-time) delay
+    /// before resolving, simulating a request that hangs in flight. The item
+    /// is popped before the wait, so a cancelled call still consumes it.
+    struct DelayedQueueProvider {
+        results: std::sync::Mutex<
+            std::collections::VecDeque<(Duration, DriftProviderResult<GenerateResponse>)>,
+        >,
+    }
+
+    #[async_trait]
+    impl TextGenerator for DelayedQueueProvider {
+        async fn generate_text(
+            &mut self,
+            _messages: Messages,
+        ) -> DriftProviderResult<GenerateResponse> {
+            let (delay, result) =
+                self.results.lock().unwrap().pop_front().expect("queue empty (generate_text)");
+            tokio::time::sleep(delay).await;
+            result
+        }
+        async fn generate_text_with_tools(
+            &mut self,
+            _messages: Messages,
+            _tools: Option<ToolList>,
+        ) -> DriftProviderResult<GenerateResponse> {
+            let (delay, result) =
+                self.results.lock().unwrap().pop_front().expect("queue empty (with_tools)");
+            tokio::time::sleep(delay).await;
+            result
         }
     }
 
@@ -8470,10 +8552,11 @@ steps:
         session_manager
             .set_nudge(
                 &sid,
-                Some(drift_core::NudgeConfig {
+                drift_core::NudgeConfig {
                     condition: drift_core::NudgeCondition::PlanNotEmpty,
                     prompt: "[custom-nudge] finish the plan".into(),
-                }),
+                    timeout_secs: None,
+                },
             )
             .await;
 
@@ -8690,10 +8773,11 @@ steps:
         session_manager
             .set_nudge(
                 &sid,
-                Some(drift_core::NudgeConfig {
+                drift_core::NudgeConfig {
                     condition: drift_core::NudgeCondition::RateLimited,
                     prompt: "[429-nudge] retry now".into(),
-                }),
+                    timeout_secs: None,
+                },
             )
             .await;
 
@@ -8782,10 +8866,11 @@ steps:
         session_manager
             .set_nudge(
                 &sid,
-                Some(drift_core::NudgeConfig {
+                drift_core::NudgeConfig {
                     condition: drift_core::NudgeCondition::RateLimited,
                     prompt: "[429-nudge] retry now".into(),
-                }),
+                    timeout_secs: None,
+                },
             )
             .await;
 
@@ -8820,6 +8905,233 @@ steps:
             waited >= Duration::from_secs(2) && waited < Duration::from_secs(3),
             "expected ~2s of backoff (counter reset), waited {waited:?}"
         );
+    }
+
+    /// A `plan` close call plus its pre-executed placeholder result, closing
+    /// item 1 so the plan-not-empty condition stops holding.
+    fn plan_close_response() -> GenerateResponse {
+        GenerateResponse {
+            text: String::new(),
+            tool_calls: vec![ToolCall {
+                name: drift_tools::PLAN_TOOL_NAME.into(),
+                arguments: serde_json::json!({"op": "close", "id": 1}),
+                id: Some("p1".into()),
+            }],
+            tool_results: vec![ToolResult {
+                name: drift_tools::PLAN_TOOL_NAME.into(),
+                content: serde_json::json!({ "note": "intercepted" }),
+                is_error: false,
+                id: Some("p1".into()),
+            }],
+            is_finished: false,
+            reasoning_content: None,
+            usage: None,
+        }
+    }
+
+    /// ServerState wired to the given provider, no turn timeout, compaction off.
+    fn nudge_test_state(
+        provider: std::sync::Arc<tokio::sync::Mutex<dyn TextGenerator>>,
+        session_manager: &SessionManager,
+    ) -> ServerState {
+        ServerState {
+            provider,
+            tool_registry: std::sync::Arc::new(ToolRegistry::new()),
+            mcp_client_manager: std::sync::Arc::new(McpClientManager::new()),
+            session_manager: session_manager.clone(),
+            acp_binding: AcpBinding::with_shared(std::sync::Arc::new(session_manager.clone())),
+            workflow_definition: None,
+            preload_session_id: None,
+            stream: false,
+            compaction: CompactionConfig { enabled: false, keep_recent_messages: 2, max_rounds: 2 },
+            context_window: 0,
+            cancellations: Default::default(),
+            turn_timeout: None,
+            model: String::new(),
+            permissions: Default::default(),
+            system_prompt: String::new(),
+            memory: MemoryBinding::empty(),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn plan_nudge_timeout_cancels_silent_generation_and_reprompts() {
+        use aisdk::core::messages::Message;
+        // With `/nudge plan-not-empty:60 ...` set and the plan open, a
+        // generation that stays silent past 60s (virtual time) is cancelled and
+        // the configured prompt is sent as a fresh request — the loop never
+        // waits out the hung call. The re-query then closes the plan and ends.
+        let mut q = std::collections::VecDeque::new();
+        q.push_back((Duration::from_secs(3600), Ok(ok_text("hung — must be cancelled"))));
+        q.push_back((Duration::ZERO, Ok(plan_close_response())));
+        q.push_back((Duration::ZERO, Ok(ok_text("done"))));
+        let provider = DelayedQueueProvider { results: std::sync::Mutex::new(q) };
+
+        let session_manager = SessionManager::new();
+        let session = session_manager.create_session("t".to_string()).await;
+        let sid = session.id;
+        session_manager
+            .apply_plan_op(&sid, drift_core::plan::PlanOp::Add { content: "y".into(), order: None })
+            .await
+            .unwrap();
+        session_manager
+            .set_nudge(
+                &sid,
+                drift_core::NudgeConfig {
+                    condition: drift_core::NudgeCondition::PlanNotEmpty,
+                    prompt: "[timeout-nudge] still working?".into(),
+                    timeout_secs: Some(60),
+                },
+            )
+            .await;
+
+        let state = nudge_test_state(
+            std::sync::Arc::new(tokio::sync::Mutex::new(provider)),
+            &session_manager,
+        );
+
+        let started = tokio::time::Instant::now();
+        let out =
+            AcpServer::run_tool_calling_loop(state, &sid, None, None, None, None).await.unwrap();
+        assert_eq!(out, "done");
+
+        // The hung call was cut at the 60s window, not awaited for 3600s.
+        let waited = started.elapsed();
+        assert!(
+            waited >= Duration::from_secs(60) && waited < Duration::from_secs(120),
+            "expected the 60s window to cut the hung call, waited {waited:?}"
+        );
+
+        // Exactly one cancellation happened, injecting the configured prompt.
+        let msgs = session_manager.get_messages(&sid).await.unwrap();
+        let nudges = msgs
+            .iter()
+            .filter(|m| matches!(m, Message::User(u) if u.content.contains("[timeout-nudge]")))
+            .count();
+        assert_eq!(nudges, 1, "expected one timeout nudge, got {nudges}");
+        assert!(!session_manager.has_open_plan_items(&sid).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn plan_nudge_without_timeout_does_not_cancel_slow_generation() {
+        use aisdk::core::messages::Message;
+        // The suffix-less `/nudge plan-not-empty ...` keeps its original
+        // semantics: no per-request window, so even a very slow generation is
+        // awaited to completion rather than cancelled.
+        let mut q = std::collections::VecDeque::new();
+        q.push_back((Duration::from_secs(7200), Ok(plan_close_response())));
+        q.push_back((Duration::ZERO, Ok(ok_text("done"))));
+        let provider = DelayedQueueProvider { results: std::sync::Mutex::new(q) };
+
+        let session_manager = SessionManager::new();
+        let session = session_manager.create_session("t".to_string()).await;
+        let sid = session.id;
+        session_manager
+            .apply_plan_op(&sid, drift_core::plan::PlanOp::Add { content: "y".into(), order: None })
+            .await
+            .unwrap();
+        session_manager
+            .set_nudge(
+                &sid,
+                drift_core::NudgeConfig {
+                    condition: drift_core::NudgeCondition::PlanNotEmpty,
+                    prompt: "[stall-nudge] keep going".into(),
+                    timeout_secs: None,
+                },
+            )
+            .await;
+
+        let state = nudge_test_state(
+            std::sync::Arc::new(tokio::sync::Mutex::new(provider)),
+            &session_manager,
+        );
+
+        let started = tokio::time::Instant::now();
+        let out =
+            AcpServer::run_tool_calling_loop(state, &sid, None, None, None, None).await.unwrap();
+        assert_eq!(out, "done");
+
+        // The slow call ran to completion — nothing cut it short.
+        let waited = started.elapsed();
+        assert!(
+            waited >= Duration::from_secs(7200),
+            "expected the slow call to be awaited in full, waited {waited:?}"
+        );
+
+        // And no prompt was injected: the turn never stalled or timed out.
+        let msgs = session_manager.get_messages(&sid).await.unwrap();
+        assert!(
+            !msgs.iter().any(|m| matches!(m, Message::User(_))),
+            "no auto-injected user message expected, got {msgs:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn plan_and_rate_limit_nudges_coexist_independently() {
+        use aisdk::core::messages::Message;
+        // One session holds both nudges at once: a 429 triggers the rate-limit
+        // nudge (backoff + its prompt), and a later no-tool-call stall with the
+        // plan still open triggers the plan-not-empty nudge — each firing with
+        // its own prompt, neither clobbering the other.
+        let mut q = std::collections::VecDeque::new();
+        q.push_back(Err(rate_limit_err()));
+        q.push_back(Ok(ok_text("stalling with the plan open")));
+        q.push_back(Ok(plan_close_response()));
+        q.push_back(Ok(ok_text("done")));
+        let provider = QueueProvider { results: std::sync::Mutex::new(q) };
+
+        let session_manager = SessionManager::new();
+        let session = session_manager.create_session("t".to_string()).await;
+        let sid = session.id;
+        session_manager
+            .apply_plan_op(&sid, drift_core::plan::PlanOp::Add { content: "y".into(), order: None })
+            .await
+            .unwrap();
+        session_manager
+            .set_nudge(
+                &sid,
+                drift_core::NudgeConfig {
+                    condition: drift_core::NudgeCondition::PlanNotEmpty,
+                    prompt: "[plan-nudge] finish the plan".into(),
+                    timeout_secs: None,
+                },
+            )
+            .await;
+        session_manager
+            .set_nudge(
+                &sid,
+                drift_core::NudgeConfig {
+                    condition: drift_core::NudgeCondition::RateLimited,
+                    prompt: "[429-nudge] retry now".into(),
+                    timeout_secs: None,
+                },
+            )
+            .await;
+
+        let state = nudge_test_state(
+            std::sync::Arc::new(tokio::sync::Mutex::new(provider)),
+            &session_manager,
+        );
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let out = AcpServer::run_tool_calling_loop(state, &sid, None, Some(tx), None, None)
+            .await
+            .unwrap();
+        assert_eq!(out, "done");
+
+        // Each condition fired exactly once, with its own prompt.
+        let msgs = session_manager.get_messages(&sid).await.unwrap();
+        let count = |needle: &str| {
+            msgs.iter()
+                .filter(|m| matches!(m, Message::User(u) if u.content.contains(needle)))
+                .count()
+        };
+        assert_eq!(count("[429-nudge]"), 1, "expected one 429 nudge");
+        assert_eq!(count("[plan-nudge]"), 1, "expected one plan nudge");
+
+        // The 429 notice was still emitted alongside the coexisting configs.
+        let notices = drain_thought_texts(&mut rx).iter().filter(|t| t.contains("429")).count();
+        assert_eq!(notices, 1, "expected one 429 notice, got {notices}");
     }
 
     #[tokio::test]
