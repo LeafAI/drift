@@ -98,6 +98,8 @@ fn next_session_id(now: &chrono::DateTime<chrono::Local>) -> String {
 pub enum NudgeCondition {
     /// The plan still has open (non-closed) items.
     PlanNotEmpty,
+    /// The provider rejected the last request with HTTP 429 (rate limited).
+    RateLimited,
 }
 
 /// Per-session auto-nudge setting, configured via `/nudge`. When the model

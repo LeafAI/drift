@@ -55,3 +55,6 @@ rustyline = { workspace = true }
 wiremock = "0.6"
 tempfile = "3"
 serde_yaml = { workspace = true }
+# `start_paused` tests (virtual-time backoff) need tokio's test-util feature
+# even when this crate is built alone (`cargo test -p drift`).
+tokio = { workspace = true, features = ["test-util"] }

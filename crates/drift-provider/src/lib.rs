@@ -89,6 +89,24 @@ const CONTEXT_OVERFLOW_PHRASES: &[&str] = &[
 /// `ApiError` shape and the anthropic-compatible client's formatted string,
 /// requiring both a 400/413-class status signal and a context-length phrase
 /// so unrelated 4xx errors are not misclassified.
+/// Extracts the HTTP status code carried by a provider error. `Some` only for
+/// failures backed by an actual HTTP response (aisdk `ApiError` and the
+/// anthropic-compatible client's structured rejection); transport, config,
+/// and in-stream event errors have no status and yield `None`.
+pub fn http_status(err: &DriftProviderError) -> Option<reqwest::StatusCode> {
+    match err {
+        DriftProviderError::AiSdkError(AiSdkError::ApiError { status_code, .. }) => *status_code,
+        _ => None,
+    }
+}
+
+/// Returns true when `err` is an HTTP 429 (rate limited / overloaded)
+/// rejection, judged strictly by the response status code — never by the
+/// error-body text.
+pub fn is_rate_limited(err: &DriftProviderError) -> bool {
+    http_status(err) == Some(reqwest::StatusCode::TOO_MANY_REQUESTS)
+}
+
 pub fn is_context_overflow(err: &DriftProviderError) -> bool {
     let text = err.to_string().to_lowercase();
     let has_status = text.contains("400")
@@ -1388,6 +1406,50 @@ mod tests {
     fn context_overflow_false_for_unrelated_errors() {
         assert!(!is_context_overflow(&DriftProviderError::ProviderNotFound("x".into())));
         assert!(!is_context_overflow(&DriftProviderError::MissingConfigField("api_key".into())));
+    }
+
+    // ========================================================================
+    // http_status / is_rate_limited Tests
+    // ========================================================================
+
+    #[test]
+    fn http_status_extracts_code_from_api_error() {
+        let err = DriftProviderError::AiSdkError(aisdk::error::Error::ApiError {
+            details: "rate limit exceeded".to_string(),
+            status_code: Some(reqwest::StatusCode::TOO_MANY_REQUESTS),
+        });
+        assert_eq!(http_status(&err), Some(reqwest::StatusCode::TOO_MANY_REQUESTS));
+    }
+
+    #[test]
+    fn http_status_none_for_non_http_errors() {
+        assert_eq!(http_status(&DriftProviderError::InitializationError("boom".into())), None);
+        assert_eq!(http_status(&DriftProviderError::ProviderNotFound("x".into())), None);
+        let no_status = DriftProviderError::AiSdkError(aisdk::error::Error::ApiError {
+            details: "connection reset".to_string(),
+            status_code: None,
+        });
+        assert_eq!(http_status(&no_status), None);
+    }
+
+    #[test]
+    fn rate_limited_only_for_http_429() {
+        let too_many = DriftProviderError::AiSdkError(aisdk::error::Error::ApiError {
+            details: "overloaded".to_string(),
+            status_code: Some(reqwest::StatusCode::TOO_MANY_REQUESTS),
+        });
+        assert!(is_rate_limited(&too_many));
+
+        // Same wording under a different status is NOT rate limiting: the
+        // judgment is by status code, never by the body text.
+        let server_err = DriftProviderError::AiSdkError(aisdk::error::Error::ApiError {
+            details: "rate limit exceeded".to_string(),
+            status_code: Some(reqwest::StatusCode::INTERNAL_SERVER_ERROR),
+        });
+        assert!(!is_rate_limited(&server_err));
+        assert!(!is_rate_limited(&DriftProviderError::InitializationError(
+            "429 too many requests".into()
+        )));
     }
 
     // ========================================================================
