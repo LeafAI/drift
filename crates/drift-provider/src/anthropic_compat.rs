@@ -11,6 +11,19 @@ use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::pin::Pin;
 
+/// Default `max_tokens` for the compat path. Thinking-heavy models (e.g.
+/// kimi) spend this same budget on reasoning before any visible text, so the
+/// Anthropic-style 4096 default is routinely exhausted by thinking alone.
+/// 16384 leaves headroom for a long thinking phase plus a substantive reply
+/// while still bounding runaway generation; callers can always override.
+const DEFAULT_MAX_TOKENS: u32 = 16384;
+
+/// Truncates a payload for log output so a dropped SSE event can't flood the
+/// logs with a multi-KB data line.
+fn truncate_for_log(data: &str, max: usize) -> &str {
+    if data.len() <= max { data } else { &data[..data.floor_char_boundary(max)] }
+}
+
 /// Renders an aisdk assistant content variant to a non-empty text string for
 /// the relaxed (text-only) compat wire format. Tool calls and reasoning are
 /// serialized into text so the assistant turn is never empty and the model
@@ -187,6 +200,11 @@ impl AnthropicCompatClient {
         // Currently-open tool_use block: (id, name, accumulated partial JSON).
         let mut open_tool: Option<(String, String, String)> = None;
         let mut usage: Option<crate::TokenUsage> = None;
+        // Stop reason from the final message_delta (e.g. "end_turn",
+        // "max_tokens"). Drives the empty-output check after the loop.
+        let mut stop_reason: Option<String> = None;
+
+        tracing::debug!("aggregate_sse_stream: stream started");
 
         while let Some(bytes) = byte_stream.next().await {
             let bytes = bytes?;
@@ -194,6 +212,10 @@ impl AnthropicCompatClient {
             while let Some((event, data)) = parse_next_sse_event(&mut state.buffer) {
                 match event.as_str() {
                     "message_start" => {
+                        tracing::debug!(
+                            data = truncate_for_log(&data, 200),
+                            "aggregate_sse_stream: message_start received"
+                        );
                         if let Ok(ms) = serde_json::from_str::<SseMessageStart>(&data)
                             && let Some(u) = ms.message.usage
                         {
@@ -206,12 +228,22 @@ impl AnthropicCompatClient {
                         }
                     }
                     "message_delta" => {
-                        if let Ok(md) = serde_json::from_str::<SseMessageDelta>(&data)
-                            && let Some(out) = md.usage
-                        {
-                            let entry = usage.get_or_insert_with(Default::default);
-                            entry.output_tokens = out.output_tokens as u64;
+                        if let Ok(md) = serde_json::from_str::<SseMessageDelta>(&data) {
+                            if let Some(reason) = md.delta.stop_reason {
+                                tracing::debug!(
+                                    stop_reason = reason.as_str(),
+                                    "aggregate_sse_stream: stop_reason received"
+                                );
+                                stop_reason = Some(reason);
+                            }
+                            if let Some(out) = md.usage {
+                                let entry = usage.get_or_insert_with(Default::default);
+                                entry.output_tokens = out.output_tokens as u64;
+                            }
                         }
+                    }
+                    "message_stop" => {
+                        tracing::debug!("aggregate_sse_stream: message_stop received");
                     }
                     // An in-stream error (e.g. overloaded_error) means the
                     // response is unusable: surface it instead of silently
@@ -250,6 +282,33 @@ impl AnthropicCompatClient {
                     None => {}
                 }
             }
+        }
+
+        // Thinking-heavy models (e.g. kimi) spend the max_tokens budget on
+        // reasoning first; when it runs out mid-thinking the stream ends with
+        // stop_reason=max_tokens and zero text deltas. Returning Ok with empty
+        // text would surface to the user as a silent stop, so report it as an
+        // error instead. Truncation WITH visible text (or tool calls) is
+        // legitimate: keep the partial output and just warn.
+        if stop_reason.as_deref() == Some("max_tokens") {
+            if text.trim().is_empty() && tool_calls.is_empty() {
+                tracing::warn!(
+                    output_tokens = usage.as_ref().map(|u| u.output_tokens).unwrap_or(0),
+                    reasoning_chars = reasoning.len(),
+                    "provider exhausted max_tokens during thinking with no visible output"
+                );
+                return Err(DriftProviderError::MaxTokensNoOutput(format!(
+                    "the model exhausted its max_tokens budget before producing any visible \
+                     output ({} reasoning characters were generated). Increase max_tokens or \
+                     retry with a narrower prompt.",
+                    reasoning.len()
+                )));
+            }
+            tracing::warn!(
+                text_chars = text.len(),
+                tool_calls = tool_calls.len(),
+                "response truncated at max_tokens; keeping partial output"
+            );
         }
 
         Ok(GenerateResponse {
@@ -376,7 +435,7 @@ impl AnthropicCompatClient {
 
         AnthropicCompatRequest {
             model: self.model.clone(),
-            max_tokens: max_tokens.unwrap_or(4096),
+            max_tokens: max_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
             messages: anthropic_messages,
             system,
             stream: Some(stream),
@@ -467,6 +526,13 @@ struct SseMessageStartInner {
 struct SseMessageDelta {
     #[serde(default)]
     usage: Option<SseOutputUsage>,
+    #[serde(default)]
+    delta: SseMessageDeltaInner,
+}
+#[derive(Debug, Default, Deserialize)]
+struct SseMessageDeltaInner {
+    #[serde(default)]
+    stop_reason: Option<String>,
 }
 #[derive(Debug, Default, Deserialize)]
 struct SseOutputUsage {
@@ -570,31 +636,76 @@ struct SseContentBlockStart {
 
 /// Classifies one Anthropic streaming SSE event into a typed delta. Returns
 /// `None` for events we ignore (message_start/stop, ping, empty deltas).
+/// Dropped events are logged at debug level (data truncated) so silent
+/// discard paths are observable without flooding the logs.
 pub(crate) fn classify_sse_delta(event: &str, data: &str) -> Option<SseDelta> {
     match event {
         "content_block_start" => {
-            let env: SseDeltaEnvelope = serde_json::from_str(data).ok()?;
+            let env: SseDeltaEnvelope = match serde_json::from_str(data) {
+                Ok(env) => env,
+                Err(e) => {
+                    tracing::debug!(
+                        event,
+                        error = %e,
+                        data = truncate_for_log(data, 200),
+                        "dropping SSE event: failed to parse content_block_start"
+                    );
+                    return None;
+                }
+            };
             if env.content_block.kind == "tool_use" {
                 return Some(SseDelta::ToolUseStart {
                     id: env.content_block.id,
                     name: env.content_block.name,
                 });
             }
+            tracing::debug!(
+                event,
+                kind = env.content_block.kind.as_str(),
+                "dropping content_block_start: not a tool_use block"
+            );
             None
         }
         "content_block_delta" => {
-            let env: SseDeltaEnvelope = serde_json::from_str(data).ok()?;
+            let env: SseDeltaEnvelope = match serde_json::from_str(data) {
+                Ok(env) => env,
+                Err(e) => {
+                    tracing::debug!(
+                        event,
+                        error = %e,
+                        data = truncate_for_log(data, 200),
+                        "dropping SSE event: failed to parse content_block_delta"
+                    );
+                    return None;
+                }
+            };
             match env.delta.kind.as_str() {
                 "text_delta" if !env.delta.text.is_empty() => Some(SseDelta::Text(env.delta.text)),
                 "thinking_delta" if !env.delta.thinking.is_empty() => {
                     Some(SseDelta::Reasoning(env.delta.thinking))
                 }
                 "input_json_delta" => Some(SseDelta::ToolInputJson(env.delta.partial_json)),
-                _ => None,
+                other => {
+                    // Includes signature_delta and any future delta kinds.
+                    tracing::debug!(
+                        event,
+                        kind = other,
+                        data = truncate_for_log(data, 200),
+                        "dropping SSE event: unhandled delta kind"
+                    );
+                    None
+                }
             }
         }
         "content_block_stop" => Some(SseDelta::BlockStop),
-        _ => None,
+        other => {
+            tracing::debug!(
+                event = other,
+                data = truncate_for_log(data, 200),
+                "dropping SSE event: unhandled event type"
+            );
+            None
+        }
     }
 }
 
@@ -899,6 +1010,92 @@ event: content_block_stop\ndata: {}\n\n";
         assert_eq!(event2, "content_block_delta");
         assert!(data2.contains("\"text\":\"Hi\""));
         assert!(buffer.is_empty());
+    }
+
+    #[tokio::test]
+    async fn aggregate_sse_stream_max_tokens_with_no_text_returns_err() {
+        // Thinking-heavy models can exhaust the max_tokens budget during the
+        // thinking phase: the stream then ends with stop_reason=max_tokens and
+        // zero text deltas. This must surface as Err, not Ok(empty text) —
+        // the user would otherwise see the turn silently end with no output.
+        let sse = b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":100,\"output_tokens\":1}}}\n\n\
+event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"let me think\"}}\n\n\
+event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":4096}}\n\n\
+event: message_stop\ndata: {}\n\n";
+
+        let stream = futures::stream::iter(vec![Ok::<bytes::Bytes, DriftProviderError>(
+            bytes::Bytes::from_static(sse),
+        )]);
+        let (sink, _rx) = tokio::sync::mpsc::unbounded_channel::<crate::StreamDelta>();
+
+        let err = AnthropicCompatClient::aggregate_sse_stream(Box::pin(stream), &sink)
+            .await
+            .expect_err("max_tokens with no visible output must yield Err");
+        let msg = err.to_string();
+        assert!(
+            matches!(err, DriftProviderError::MaxTokensNoOutput(_)),
+            "expected MaxTokensNoOutput, got: {msg}"
+        );
+        assert!(msg.contains("max_tokens"), "error must name the cause, got: {msg}");
+    }
+
+    #[tokio::test]
+    async fn aggregate_sse_stream_max_tokens_with_partial_text_keeps_output() {
+        // stop_reason=max_tokens WITH visible text is a legitimate truncation
+        // (thinking finished, the reply was cut off): keep the partial text
+        // and return Ok.
+        let sse = b"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"partial answer\"}}\n\n\
+event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":4096}}\n\n\
+event: message_stop\ndata: {}\n\n";
+
+        let stream = futures::stream::iter(vec![Ok::<bytes::Bytes, DriftProviderError>(
+            bytes::Bytes::from_static(sse),
+        )]);
+        let (sink, _rx) = tokio::sync::mpsc::unbounded_channel::<crate::StreamDelta>();
+
+        let out = AnthropicCompatClient::aggregate_sse_stream(Box::pin(stream), &sink)
+            .await
+            .expect("truncated response with text must stay Ok");
+        assert_eq!(out.text, "partial answer");
+    }
+
+    #[tokio::test]
+    async fn aggregate_sse_stream_end_turn_stop_reason_is_ok() {
+        // A normal end_turn stop reason must not trip the max_tokens guard
+        // even when the text happens to be empty.
+        let sse = b"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"done\"}}\n\n\
+event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":5}}\n\n\
+event: message_stop\ndata: {}\n\n";
+
+        let stream = futures::stream::iter(vec![Ok::<bytes::Bytes, DriftProviderError>(
+            bytes::Bytes::from_static(sse),
+        )]);
+        let (sink, _rx) = tokio::sync::mpsc::unbounded_channel::<crate::StreamDelta>();
+
+        let out = AnthropicCompatClient::aggregate_sse_stream(Box::pin(stream), &sink)
+            .await
+            .expect("end_turn must remain Ok");
+        assert_eq!(out.text, "done");
+    }
+
+    #[test]
+    fn build_request_uses_raised_default_max_tokens() {
+        let client = AnthropicCompatClient::new(
+            "https://api.example.com".to_string(),
+            "test-key".to_string(),
+            "test-model".to_string(),
+        );
+        let messages = Messages::new();
+
+        // No explicit max_tokens: the raised default must be serialized.
+        let request = client.build_request(&messages, None, false, None, None);
+        assert_eq!(request.max_tokens, DEFAULT_MAX_TOKENS);
+        let json = serde_json::to_value(&request).expect("request serializes");
+        assert_eq!(json["max_tokens"], serde_json::json!(DEFAULT_MAX_TOKENS));
+
+        // An explicit max_tokens always wins over the default.
+        let request = client.build_request(&messages, None, false, Some(8192), None);
+        assert_eq!(request.max_tokens, 8192);
     }
 
     #[tokio::test]
