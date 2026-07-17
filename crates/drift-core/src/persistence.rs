@@ -127,6 +127,35 @@ pub enum ProviderIoEvent {
     },
     #[serde(rename = "error")]
     Error { timestamp: String, message: String },
+    /// An individual chunk received during a streaming provider response.
+    /// Logged in real-time as the provider emits deltas, so missing or dropped
+    /// chunks can be identified by comparing these records with the final
+    /// assembled result.
+    #[serde(rename = "stream_chunk")]
+    StreamChunk {
+        timestamp: String,
+        /// Monotonically increasing per-turn chunk index, starting from 1.
+        seq: u64,
+        /// One of: `"text_delta"`, `"reasoning_delta"`, `"tool_call_available"`,
+        /// `"tool_call_end"`, `"failed"`.
+        delta_type: String,
+        /// The chunk content. For text/reasoning deltas this is the raw token
+        /// text; for tool call chunks this is a JSON string with the tool name
+        /// and arguments/result; for failed chunks this is the error message.
+        content: String,
+    },
+    /// Emitted at turn-end with the final assembled text and reasoning. Placed
+    /// after the last `stream_chunk` so a reader can compare the stream chunks
+    /// with what the provider actually assembled.
+    #[serde(rename = "stream_final")]
+    StreamFinal {
+        timestamp: String,
+        /// Final assembled text from all text deltas in the stream.
+        text: String,
+        /// Final assembled reasoning from all reasoning deltas in the stream.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reasoning_content: Option<String>,
+    },
 }
 
 /// A single tool call within a persisted assistant turn.
@@ -1248,6 +1277,188 @@ mod tests {
                 assert_eq!(message, "deepseek: empty response");
             }
             other => panic!("expected Error io event, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_append_io_stream_chunks_and_final() {
+        let dir = tempdir().unwrap();
+        let store = make_store(dir.path());
+
+        // Simulate a multi-chunk streaming response: reasoning first, then text.
+        store
+            .append_io_event(&ProviderIoEvent::StreamChunk {
+                timestamp: "2026-07-17T10:00:00Z".to_string(),
+                seq: 1,
+                delta_type: "reasoning_delta".to_string(),
+                content: "Let me think".to_string(),
+            })
+            .unwrap();
+        store
+            .append_io_event(&ProviderIoEvent::StreamChunk {
+                timestamp: "2026-07-17T10:00:00Z".to_string(),
+                seq: 2,
+                delta_type: "reasoning_delta".to_string(),
+                content: " about this...".to_string(),
+            })
+            .unwrap();
+        store
+            .append_io_event(&ProviderIoEvent::StreamChunk {
+                timestamp: "2026-07-17T10:00:01Z".to_string(),
+                seq: 3,
+                delta_type: "text_delta".to_string(),
+                content: "The".to_string(),
+            })
+            .unwrap();
+        store
+            .append_io_event(&ProviderIoEvent::StreamChunk {
+                timestamp: "2026-07-17T10:00:01Z".to_string(),
+                seq: 4,
+                delta_type: "text_delta".to_string(),
+                content: " answer is 42.".to_string(),
+            })
+            .unwrap();
+        store
+            .append_io_event(&ProviderIoEvent::StreamFinal {
+                timestamp: "2026-07-17T10:00:02Z".to_string(),
+                text: "The answer is 42.".to_string(),
+                reasoning_content: Some("Let me think about this...".to_string()),
+            })
+            .unwrap();
+
+        let io_path = store.session_dir().join("io.jsonl");
+        assert!(io_path.is_file());
+        let content = fs::read_to_string(&io_path).unwrap();
+        let lines: Vec<&str> = content.lines().collect();
+        assert_eq!(lines.len(), 5);
+
+        // Deserialize and verify each line.
+        let events: Vec<ProviderIoEvent> = lines
+            .iter()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+
+        // Chunk 1: reasoning_delta
+        match &events[0] {
+            ProviderIoEvent::StreamChunk { seq, delta_type, content, .. } => {
+                assert_eq!(*seq, 1);
+                assert_eq!(delta_type, "reasoning_delta");
+                assert_eq!(content, "Let me think");
+            }
+            other => panic!("expected StreamChunk at index 0, got {:?}", other),
+        }
+        // Chunk 2: reasoning_delta
+        match &events[1] {
+            ProviderIoEvent::StreamChunk { seq, delta_type, content, .. } => {
+                assert_eq!(*seq, 2);
+                assert_eq!(delta_type, "reasoning_delta");
+                assert_eq!(content, " about this...");
+            }
+            other => panic!("expected StreamChunk at index 1, got {:?}", other),
+        }
+        // Chunk 3: text_delta
+        match &events[2] {
+            ProviderIoEvent::StreamChunk { seq, delta_type, content, .. } => {
+                assert_eq!(*seq, 3);
+                assert_eq!(delta_type, "text_delta");
+                assert_eq!(content, "The");
+            }
+            other => panic!("expected StreamChunk at index 2, got {:?}", other),
+        }
+        // Chunk 4: text_delta
+        match &events[3] {
+            ProviderIoEvent::StreamChunk { seq, delta_type, content, .. } => {
+                assert_eq!(*seq, 4);
+                assert_eq!(delta_type, "text_delta");
+                assert_eq!(content, " answer is 42.");
+            }
+            other => panic!("expected StreamChunk at index 3, got {:?}", other),
+        }
+        // StreamFinal
+        match &events[4] {
+            ProviderIoEvent::StreamFinal { text, reasoning_content, .. } => {
+                assert_eq!(text, "The answer is 42.");
+                assert_eq!(reasoning_content.as_deref(), Some("Let me think about this..."));
+            }
+            other => panic!("expected StreamFinal at index 4, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_stream_chunk_serialization_format() {
+        let chunk = ProviderIoEvent::StreamChunk {
+            timestamp: "2026-07-17T10:00:00Z".to_string(),
+            seq: 1,
+            delta_type: "text_delta".to_string(),
+            content: "hello".to_string(),
+        };
+        let json = serde_json::to_string(&chunk).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed["direction"], "stream_chunk");
+        assert_eq!(parsed["seq"], 1);
+        assert_eq!(parsed["delta_type"], "text_delta");
+        assert_eq!(parsed["content"], "hello");
+
+        // Round-trip through ProviderIoEvent enum.
+        let roundtripped: ProviderIoEvent = serde_json::from_str(&json).unwrap();
+        match roundtripped {
+            ProviderIoEvent::StreamChunk { seq, delta_type, content, .. } => {
+                assert_eq!(seq, 1);
+                assert_eq!(delta_type, "text_delta");
+                assert_eq!(content, "hello");
+            }
+            other => panic!("expected StreamChunk, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_stream_final_serialization_format() {
+        // With reasoning.
+        let final_event = ProviderIoEvent::StreamFinal {
+            timestamp: "2026-07-17T10:00:02Z".to_string(),
+            text: "answer".to_string(),
+            reasoning_content: Some("thinking".to_string()),
+        };
+        let json = serde_json::to_string(&final_event).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed["direction"], "stream_final");
+        assert_eq!(parsed["text"], "answer");
+        assert_eq!(parsed["reasoning_content"], "thinking");
+
+        // Without reasoning.
+        let no_reasoning = ProviderIoEvent::StreamFinal {
+            timestamp: "2026-07-17T10:00:03Z".to_string(),
+            text: "plain".to_string(),
+            reasoning_content: None,
+        };
+        let json2 = serde_json::to_string(&no_reasoning).unwrap();
+        let parsed2: serde_json::Value = serde_json::from_str(&json2).unwrap();
+        assert_eq!(parsed2["text"], "plain");
+        assert!(parsed2.get("reasoning_content").is_none());
+    }
+
+    #[test]
+    fn test_io_events_backward_compatible_with_new_variants() {
+        // Existing request/response/error variants must still deserialize
+        // correctly alongside the new stream_chunk/stream_final variants.
+        let json = serde_json::json!([
+            {"direction": "request", "timestamp": "t", "message_count": 1, "base_count": 0, "messages": []},
+            {"direction": "stream_chunk", "timestamp": "t", "seq": 1, "delta_type": "text_delta", "content": "hi"},
+            {"direction": "stream_final", "timestamp": "t", "text": "hi", "reasoning_content": null},
+            {"direction": "response", "timestamp": "t", "response": {"text": "hi"}},
+            {"direction": "error", "timestamp": "t", "message": "fail"},
+        ]);
+
+        for line in json.as_array().unwrap() {
+            let s = serde_json::to_string(line).unwrap();
+            let event: ProviderIoEvent = serde_json::from_str(&s).unwrap();
+            match event {
+                ProviderIoEvent::Request { .. }
+                | ProviderIoEvent::StreamChunk { .. }
+                | ProviderIoEvent::StreamFinal { .. }
+                | ProviderIoEvent::Response { .. }
+                | ProviderIoEvent::Error { .. } => {} // all variants parse ok
+            }
         }
     }
 
