@@ -92,6 +92,25 @@ fn next_session_id(now: &chrono::DateTime<chrono::Local>) -> String {
     }
 }
 
+/// Condition guarding a session's auto-nudge. New variants extend the set of
+/// recognized `/nudge` conditions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NudgeCondition {
+    /// The plan still has open (non-closed) items.
+    PlanNotEmpty,
+}
+
+/// Per-session auto-nudge setting, configured via `/nudge`. When the model
+/// ends a turn without tool calls and `condition` holds, `prompt` is sent
+/// back to it and the turn continues. Absent (disabled) by default: drift
+/// cannot tell a model that lost track of its plan from one legitimately
+/// waiting on the user (e.g. a confirmation), so re-prompting is opt-in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NudgeConfig {
+    pub condition: NudgeCondition,
+    pub prompt: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Session {
     pub id: SessionId,
@@ -117,6 +136,9 @@ pub struct Session {
     pub plan: Vec<crate::plan::PlanItem>,
     #[serde(skip)]
     pub plan_carryover: bool,
+    /// Auto-nudge setting for this session (runtime-only, `None` = disabled).
+    #[serde(skip)]
+    pub nudge: Option<NudgeConfig>,
     /// Per-message fingerprints of the most recent request logged to `io.jsonl`,
     /// used to log only the tail appended since the previous request. Runtime
     /// only; a resumed process starts empty and re-logs the first request in
@@ -145,6 +167,7 @@ impl Session {
             token_usage: SessionTokenUsage::default(),
             plan: Vec::new(),
             plan_carryover: false,
+            nudge: None,
             io_logged_fingerprints: Vec::new(),
         }
     }
@@ -167,6 +190,7 @@ impl Session {
             token_usage: SessionTokenUsage::default(),
             plan: Vec::new(),
             plan_carryover: false,
+            nudge: None,
             io_logged_fingerprints: Vec::new(),
         }
     }
@@ -647,6 +671,7 @@ impl SessionManager {
             token_usage: SessionTokenUsage::default(),
             plan,
             plan_carryover,
+            nudge: None,
             io_logged_fingerprints: Vec::new(),
         };
 
@@ -720,6 +745,22 @@ impl SessionManager {
         if let Some(session) = sessions.get_mut(id) {
             session.plan_carryover = value;
         }
+    }
+
+    /// Sets or clears the session's auto-nudge configuration (runtime-only,
+    /// not persisted). No-op when the session is unknown.
+    pub async fn set_nudge(&self, id: &SessionId, config: Option<NudgeConfig>) {
+        let mut sessions = self.sessions.write().await;
+        if let Some(session) = sessions.get_mut(id) {
+            session.nudge = config;
+        }
+    }
+
+    /// Returns the session's auto-nudge configuration. `None` when disabled
+    /// (the default) or when the session is unknown.
+    pub async fn get_nudge(&self, id: &SessionId) -> Option<NudgeConfig> {
+        let sessions = self.sessions.read().await;
+        sessions.get(id).and_then(|s| s.nudge.clone())
     }
 
     /// Reads the carryover flag and resets it to false. False when unknown.
