@@ -221,11 +221,12 @@ pub(crate) async fn run_chat(args: AcpArgs) -> Result<(), Box<dyn Error>> {
             println!("{reply}");
             if is_help {
                 println!();
-                println!("Terminal chat mode only:");
+                println!("### Terminal Chat Mode Only");
+                println!();
                 println!(
-                    "  !<command>   Run a shell command directly. Ctrl-C terminates it (no effect otherwise)."
+                    "- `!<command>` — Run a shell command directly. Ctrl-C terminates it (no effect otherwise)."
                 );
-                println!("  exit, quit, Ctrl-D   End the session.");
+                println!("- `exit`, `quit`, Ctrl-D — End the session.");
             }
             continue;
         }

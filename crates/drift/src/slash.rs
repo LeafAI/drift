@@ -207,18 +207,53 @@ pub fn command_specs() -> Vec<AvailableCommand> {
     ]
 }
 
-/// Renders the shared help text listing every command in [`command_specs`],
-/// e.g. `/compact — Summarize older messages to free up context.`. Both ACP
-/// and chat mode dispatch this identically; chat mode appends its own
-/// terminal-only extras (`!sh`, `exit`/`quit`) after calling this.
+/// Semantic groups for the `/help` listing. Commands absent from every group
+/// fall back to "General" so newly added commands are never silently dropped.
+const HELP_GROUPS: &[(&str, &[&str])] = &[
+    ("Message Compaction", &["compact", "recent", "mark", "unmark"]),
+    ("Memory Management", &["memory"]),
+    ("Workflow Control", &["nudge"]),
+    ("General", &["help"]),
+];
+
+/// Renders one command as a Markdown list item, backtick-quoting the command
+/// name and its argument hint so renderers don't mangle them.
+fn render_help_item(spec: &AvailableCommand) -> String {
+    let hint = match &spec.input {
+        Some(AvailableCommandInput::Unstructured(u)) => format!(" `{}`", u.hint),
+        _ => String::new(),
+    };
+    format!("- `/{}`{hint} — {}\n", spec.name, spec.description)
+}
+
+/// Renders the shared help text listing every command in [`command_specs`]
+/// as Markdown: `###` headings per semantic group, one list item per command
+/// with the name and argument hint in backticks. Both ACP and chat mode
+/// dispatch this identically; chat mode appends its own terminal-only extras
+/// (`!sh`, `exit`/`quit`) after calling this.
 fn render_help() -> String {
-    let mut out = String::from("Available commands:\n");
-    for spec in command_specs() {
-        let hint = match &spec.input {
-            Some(AvailableCommandInput::Unstructured(u)) => format!(" {}", u.hint),
-            _ => String::new(),
-        };
-        out.push_str(&format!("  /{}{hint} — {}\n", spec.name, spec.description));
+    let specs = command_specs();
+    let mut out = String::from("## Available Commands\n");
+    let mut listed: Vec<&str> = Vec::new();
+    for (title, names) in HELP_GROUPS {
+        let group: Vec<&AvailableCommand> =
+            names.iter().filter_map(|n| specs.iter().find(|s| s.name == *n)).collect();
+        if group.is_empty() {
+            continue;
+        }
+        out.push_str(&format!("\n### {title}\n\n"));
+        for spec in group {
+            out.push_str(&render_help_item(spec));
+            listed.push(spec.name.as_str());
+        }
+    }
+    let ungrouped: Vec<&AvailableCommand> =
+        specs.iter().filter(|s| !listed.contains(&s.name.as_str())).collect();
+    if !ungrouped.is_empty() {
+        out.push_str("\n### Other\n\n");
+        for spec in ungrouped {
+            out.push_str(&render_help_item(spec));
+        }
     }
     out.pop(); // drop the trailing newline; callers println! the whole reply
     out
@@ -455,11 +490,31 @@ mod tests {
         let text = render_help();
         for spec in command_specs() {
             assert!(
-                text.contains(&format!("/{}", spec.name)),
-                "missing /{} in help text",
+                text.contains(&format!("`/{}`", spec.name)),
+                "missing `/{}` in help text",
                 spec.name
             );
         }
+    }
+
+    #[test]
+    fn render_help_is_grouped_markdown() {
+        let text = render_help();
+        assert!(text.starts_with("## Available Commands"));
+        // Every group with at least one advertised command gets its heading.
+        let specs = command_specs();
+        for (title, names) in HELP_GROUPS {
+            let expected = names.iter().any(|n| specs.iter().any(|s| s.name == *n));
+            assert_eq!(
+                text.contains(&format!("### {title}")),
+                expected,
+                "heading presence mismatch for {title}"
+            );
+        }
+        // Argument hints are backtick-quoted separately from the command name.
+        assert!(text.contains("- `/mark` `n[,n..]` — Protect messages from compaction."));
+        // No command falls through to the "Other" fallback group today.
+        assert!(!text.contains("### Other"));
     }
 
     #[test]
