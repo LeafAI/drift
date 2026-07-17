@@ -57,6 +57,9 @@ async fn build_chat_state(args: &AcpArgs) -> Result<ServerState, Box<dyn Error>>
     if let Some(cw) = context_window {
         provider_config = provider_config.with_context_window(cw);
     }
+    if let Some(mt) = cfg.providers.get(&provider_name).and_then(|pc| pc.max_tokens) {
+        provider_config = provider_config.with_max_tokens(mt);
+    }
     if let Some(k) = api_key {
         provider_config = provider_config.with_api_key(k);
     }
@@ -180,21 +183,23 @@ pub(crate) async fn run_chat(args: AcpArgs) -> Result<(), Box<dyn Error>> {
     let mut editor = rustyline::DefaultEditor::new()?;
     let ask_mode = state.permissions.mode == crate::config::PermissionMode::Ask;
 
-    // Ctrl-C's only job in chat mode is killing a running `!<command>`
-    // escape: if one is executing, Ctrl-C terminates it outright; otherwise
-    // (nothing running, or extra presses once a kill is already in flight)
-    // it does nothing at all — no turn cancellation, no exiting the process.
-    // Installing a handler for this at all permanently replaces the
-    // process-wide default SIGINT disposition (kill the process) for the
-    // rest of this run — that's fine here since the desired behavior for
-    // "nothing running" is already a no-op. Rustyline's own Ctrl-C handling
-    // at the `> ` prompt is unaffected: it puts the terminal in raw mode for
-    // the duration of `readline()`, which disables the terminal driver's
-    // signal generation entirely, so a Ctrl-C typed there never reaches this
-    // OS-level watcher in the first place — confirmed by driving a real pty
-    // in manual testing.
+    // Ctrl-C's job in chat mode, in priority order: if a `!<command>` escape
+    // is executing, Ctrl-C terminates it outright; otherwise, if a turn is in
+    // flight, Ctrl-C cancels the turn (the same CancelToken path as `/cancel`
+    // and ACP `session/cancel`); otherwise (nothing running, or extra presses
+    // once a kill/cancel is already in flight) it does nothing at all — it
+    // never exits the process. Installing a handler for this at all
+    // permanently replaces the process-wide default SIGINT disposition (kill
+    // the process) for the rest of this run — that's fine here since the
+    // desired behavior for "nothing running" is already a no-op. Rustyline's
+    // own Ctrl-C handling at the `> ` prompt is unaffected: it puts the
+    // terminal in raw mode for the duration of `readline()`, which disables
+    // the terminal driver's signal generation entirely, so a Ctrl-C typed
+    // there never reaches this OS-level watcher in the first place — confirmed
+    // by driving a real pty in manual testing.
     let (sh_pid_tx, sh_pid_rx) = tokio::sync::watch::channel::<Option<u32>>(None);
-    spawn_ctrl_c_watcher(sh_pid_rx, use_color);
+    let (turn_token_tx, turn_token_rx) = tokio::sync::watch::channel::<Option<CancelToken>>(None);
+    spawn_ctrl_c_watcher(sh_pid_rx, turn_token_rx, use_color);
 
     loop {
         let line = match editor.readline("> ") {
@@ -224,8 +229,9 @@ pub(crate) async fn run_chat(args: AcpArgs) -> Result<(), Box<dyn Error>> {
                 println!("### Terminal Chat Mode Only");
                 println!();
                 println!(
-                    "- `!<command>` — Run a shell command directly. Ctrl-C terminates it (no effect otherwise)."
+                    "- `!<command>` — Run a shell command directly. Ctrl-C terminates it."
                 );
+                println!("- Ctrl-C during a turn — Cancel the turn (same as `/cancel`).");
                 println!("- `exit`, `quit`, Ctrl-D — End the session.");
             }
             continue;
@@ -428,6 +434,8 @@ pub(crate) async fn run_chat(args: AcpArgs) -> Result<(), Box<dyn Error>> {
 
         let cancel_token = CancelToken::default();
         state.cancellations.lock().await.insert(session_id.0.clone(), cancel_token.clone());
+        // Expose the token to the Ctrl-C watcher for the duration of the turn.
+        let _ = turn_token_tx.send(Some(cancel_token.clone()));
 
         let turn = AcpServer::run_tool_calling_loop(
             state.clone(),
@@ -458,6 +466,7 @@ pub(crate) async fn run_chat(args: AcpArgs) -> Result<(), Box<dyn Error>> {
             })),
         };
         state.cancellations.lock().await.remove(&session_id.0);
+        let _ = turn_token_tx.send(None);
         // Both channels close once run_tool_calling_loop returns (usage_tx
         // and stream_sink were moved into it); await so all buffered output
         // finishes printing before the turn's final text prints below.
@@ -500,9 +509,14 @@ pub(crate) async fn run_chat(args: AcpArgs) -> Result<(), Box<dyn Error>> {
 }
 
 /// Spawns the Ctrl-C watcher described in `run_chat`: runs for the whole
-/// session's lifetime, killing the currently-running `!<command>` child (if
-/// any) on each Ctrl-C and doing nothing at all otherwise.
-fn spawn_ctrl_c_watcher(mut sh_pid_rx: tokio::sync::watch::Receiver<Option<u32>>, use_color: bool) {
+/// session's lifetime, acting on each Ctrl-C by priority — kill the
+/// currently-running `!<command>` child if there is one, else cancel the
+/// in-flight turn if there is one, else do nothing.
+fn spawn_ctrl_c_watcher(
+    mut sh_pid_rx: tokio::sync::watch::Receiver<Option<u32>>,
+    mut turn_token_rx: tokio::sync::watch::Receiver<Option<CancelToken>>,
+    use_color: bool,
+) {
     tokio::spawn(async move {
         loop {
             if tokio::signal::ctrl_c().await.is_err() {
@@ -515,6 +529,14 @@ fn spawn_ctrl_c_watcher(mut sh_pid_rx: tokio::sync::watch::Receiver<Option<u32>>
             if let Some(pid) = active_pid {
                 println!("{}", crate::chat_color::yellow(use_color, "killing command"));
                 kill_shell_child(pid).await;
+                continue;
+            }
+            let turn_token = turn_token_rx.borrow_and_update().clone();
+            if let Some(token) = turn_token {
+                if !token.is_cancelled() {
+                    println!("{}", crate::chat_color::yellow(use_color, "cancelling turn"));
+                    token.cancel();
+                }
             }
         }
     });

@@ -446,6 +446,9 @@ async fn run_acp(args: AcpArgs) -> Result<(), Box<dyn Error>> {
     if let Some(cw) = context_window {
         provider_config = provider_config.with_context_window(cw);
     }
+    if let Some(mt) = cfg.providers.get(&provider_name).and_then(|pc| pc.max_tokens) {
+        provider_config = provider_config.with_max_tokens(mt);
+    }
 
     if let Some(k) = api_key {
         provider_config = provider_config.with_api_key(k);
@@ -598,6 +601,9 @@ async fn run_loops(args: LoopsArgs) -> Result<(), Box<dyn Error>> {
             .with_stream_include_usage(stream_include_usage);
         if let Some(cw) = context_window {
             provider_config = provider_config.with_context_window(cw);
+        }
+        if let Some(mt) = cfg.providers.get(&provider_name).and_then(|pc| pc.max_tokens) {
+            provider_config = provider_config.with_max_tokens(mt);
         }
 
         if let Some(k) = api_key {

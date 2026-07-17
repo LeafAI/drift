@@ -416,7 +416,7 @@ impl TextGenerator for DriftProvider {
                     .generate_text_with_tools_streaming(
                         &messages,
                         tools.as_ref(),
-                        self.config.max_tokens,
+                        self.config.effective_max_tokens(),
                         self.config.temperature,
                         sink,
                     )
@@ -496,6 +496,19 @@ impl TextGenerator for Arc<Mutex<MockProvider>> {
 // Section: Configuration Types
 // ============================================================================
 
+/// Divisor applied to `context_window` when deriving a default output budget:
+/// the model may spend up to 1/8 of the total window on a single reply,
+/// leaving the remaining 7/8 for input (history, tool results, system
+/// prompt).
+const MAX_TOKENS_WINDOW_DIVISOR: u32 = 8;
+
+/// Bounds for the derived output budget. The floor keeps replies substantive
+/// on small windows; the ceiling stays under the hard output caps many
+/// providers enforce (8K–64K depending on model), so a derived default never
+/// itself triggers an API-side rejection.
+const MIN_DERIVED_MAX_TOKENS: u32 = 4096;
+const MAX_DERIVED_MAX_TOKENS: u32 = 32768;
+
 /// Configuration for creating a DriftProvider instance.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DriftProviderConfig {
@@ -513,7 +526,9 @@ pub struct DriftProviderConfig {
     /// The model name to use (e.g., "gpt-4o", "claude-3-opus").
     pub model: String,
 
-    /// Optional maximum number of tokens to generate.
+    /// Optional maximum number of tokens to generate (output side). When
+    /// unset, the effective budget is derived from `context_window` — see
+    /// [`effective_max_tokens`](DriftProviderConfig::effective_max_tokens).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<u32>,
 
@@ -528,9 +543,11 @@ pub struct DriftProviderConfig {
     #[serde(default)]
     pub stream_include_usage: bool,
 
-    /// Total context-window size of the model, in tokens. Reported to ACP
-    /// clients as the usage denominator (`UsageUpdate.size`). `None` when
-    /// unknown, in which case clients receive `0` and show no context budget.
+    /// Total context-window size of the model (input side), in tokens.
+    /// Reported to ACP clients as the usage denominator (`UsageUpdate.size`)
+    /// and used to derive a default `max_tokens` when that field is unset.
+    /// `None` when unknown, in which case clients receive `0` and show no
+    /// context budget.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_window: Option<u32>,
 }
@@ -586,6 +603,25 @@ impl DriftProviderConfig {
     pub fn with_context_window(mut self, context_window: u32) -> Self {
         self.context_window = Some(context_window);
         self
+    }
+
+    /// The output-token budget to send with a request. An explicit
+    /// `max_tokens` always wins. When it is unset but `context_window` is
+    /// known, the budget is derived as 1/8 of the window, clamped to
+    /// [4096, 32768]: 1/8 reserves 7/8 of the window for input, the floor
+    /// keeps replies substantive on small windows, and the ceiling stays
+    /// under the hard per-response output caps many providers enforce. When
+    /// neither field is set this returns `None` — the anthropic-compat path
+    /// then falls back to its own compile-time default (the Anthropic-style
+    /// API requires the field), while aisdk providers omit it and use the
+    /// provider's server-side default.
+    pub fn effective_max_tokens(&self) -> Option<u32> {
+        self.max_tokens.or_else(|| {
+            self.context_window.map(|cw| {
+                (cw / MAX_TOKENS_WINDOW_DIVISOR)
+                    .clamp(MIN_DERIVED_MAX_TOKENS, MAX_DERIVED_MAX_TOKENS)
+            })
+        })
     }
 
     /// Gets the API key from config or environment variable.
@@ -821,7 +857,12 @@ impl DriftProvider {
             }
             ProviderEnum::AnthropicCompatible(client) => {
                 return client
-                    .generate_text(&messages, None, self.config.max_tokens, self.config.temperature)
+                    .generate_text(
+                        &messages,
+                        None,
+                        self.config.effective_max_tokens(),
+                        self.config.temperature,
+                    )
                     .await;
             }
         };
@@ -913,7 +954,7 @@ impl DriftProvider {
                     .generate_text(
                         &messages,
                         tools.as_ref(),
-                        self.config.max_tokens,
+                        self.config.effective_max_tokens(),
                         self.config.temperature,
                     )
                     .await
@@ -1005,7 +1046,7 @@ impl DriftProvider {
                     .generate_text(
                         &messages,
                         tools.as_ref(),
-                        self.config.max_tokens,
+                        self.config.effective_max_tokens(),
                         self.config.temperature,
                     )
                     .await;
@@ -1101,7 +1142,7 @@ impl DriftProvider {
 
         let mut builder = LanguageModelRequest::builder().model(model).messages(messages);
 
-        if let Some(max_tokens) = config.max_tokens {
+        if let Some(max_tokens) = config.effective_max_tokens() {
             builder.max_output_tokens = Some(max_tokens);
         }
 
@@ -1212,7 +1253,12 @@ impl DriftProvider {
             }
             ProviderEnum::AnthropicCompatible(client) => {
                 return client
-                    .stream_text(&messages, None, self.config.max_tokens, self.config.temperature)
+                    .stream_text(
+                        &messages,
+                        None,
+                        self.config.effective_max_tokens(),
+                        self.config.temperature,
+                    )
                     .await;
             }
         };
@@ -1514,6 +1560,40 @@ mod tests {
         assert!(!json.contains("base_url"));
         assert!(!json.contains("max_tokens"));
         assert!(!json.contains("temperature"));
+    }
+
+    #[test]
+    fn test_effective_max_tokens_explicit_wins() {
+        let config = DriftProviderConfig::new("anthropic", "claude-3-opus")
+            .with_max_tokens(1000)
+            .with_context_window(200_000);
+        assert_eq!(config.effective_max_tokens(), Some(1000));
+    }
+
+    #[test]
+    fn test_effective_max_tokens_derived_from_context_window() {
+        // 1/8 of the window: 200_000 / 8 = 25_000.
+        let config =
+            DriftProviderConfig::new("anthropic", "claude-3-opus").with_context_window(200_000);
+        assert_eq!(config.effective_max_tokens(), Some(25_000));
+    }
+
+    #[test]
+    fn test_effective_max_tokens_derivation_is_clamped() {
+        // Small window: 16_000 / 8 = 2_000, floored to 4_096.
+        let config =
+            DriftProviderConfig::new("openai", "gpt-4o-mini").with_context_window(16_000);
+        assert_eq!(config.effective_max_tokens(), Some(4096));
+
+        // Huge window: 1_000_000 / 8 = 125_000, capped at 32_768.
+        let config = DriftProviderConfig::new("openai", "gpt-4o").with_context_window(1_000_000);
+        assert_eq!(config.effective_max_tokens(), Some(32_768));
+    }
+
+    #[test]
+    fn test_effective_max_tokens_none_when_nothing_configured() {
+        let config = DriftProviderConfig::new("openai", "gpt-4o");
+        assert_eq!(config.effective_max_tokens(), None);
     }
 
     #[test]

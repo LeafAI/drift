@@ -61,6 +61,8 @@ pub enum SlashCommand {
     Memory(MemoryCommand),
     /// `/nudge ...` — configure the session's auto-nudge (off by default).
     Nudge(NudgeCommand),
+    /// `/cancel` — cancel the turn currently in flight, if any.
+    Cancel,
 }
 
 fn recent_usage() -> String {
@@ -184,6 +186,7 @@ pub fn parse_slash(text: &str) -> Option<Result<SlashCommand, String>> {
             _ => Some(Err(mark_usage(name))),
         },
         "help" => Some(Ok(SlashCommand::Help)),
+        "cancel" => Some(Ok(SlashCommand::Cancel)),
         "memory" => {
             let mut tokens = args.split_whitespace();
             let sub = tokens.next().unwrap_or("list");
@@ -298,6 +301,10 @@ pub fn command_specs() -> Vec<AvailableCommand> {
         .input(AvailableCommandInput::Unstructured(UnstructuredCommandInput::new(
             "[off | {429|plan-not-empty[:sec]} <prompt>]",
         ))),
+        AvailableCommand::new(
+            "cancel",
+            "Cancel the turn currently in flight (generation and queued tool calls).",
+        ),
     ]
 }
 
@@ -306,7 +313,7 @@ pub fn command_specs() -> Vec<AvailableCommand> {
 const HELP_GROUPS: &[(&str, &[&str])] = &[
     ("Message Compaction", &["compact", "recent", "mark", "unmark"]),
     ("Memory Management", &["memory"]),
-    ("Workflow Control", &["nudge"]),
+    ("Workflow Control", &["nudge", "cancel"]),
     ("General", &["help"]),
 ];
 
@@ -430,6 +437,20 @@ pub async fn dispatch(
             reply
         }
         SlashCommand::Help => render_help(),
+        SlashCommand::Cancel => {
+            // Same cancellation path as an ACP `session/cancel` notification:
+            // signal the token registered for the in-flight turn, which the
+            // turn's `tokio::select!` is awaiting. Dropping the turn future
+            // aborts the provider call and any queued tool execution.
+            let token = state.cancellations.lock().await.get(&session_id.0).cloned();
+            match token {
+                Some(token) => {
+                    token.cancel();
+                    "Turn cancelled.".to_string()
+                }
+                None => "No turn in progress.".to_string(),
+            }
+        }
         SlashCommand::Memory(cmd) => {
             let (reply, changed) = dispatch_memory(&state.memory, cmd).await;
             if changed {
@@ -671,6 +692,8 @@ mod tests {
             matches!(parse_slash("/unmark 3, 5"), Some(Ok(SlashCommand::Unmark { indices })) if indices == vec![3,5])
         );
         assert!(matches!(parse_slash("/help"), Some(Ok(SlashCommand::Help))));
+        assert!(matches!(parse_slash("/cancel"), Some(Ok(SlashCommand::Cancel))));
+        assert!(matches!(parse_slash("/cancel now"), Some(Ok(SlashCommand::Cancel))));
     }
 
     #[test]
@@ -686,7 +709,10 @@ mod tests {
     fn command_specs_lists_help_alongside_the_rest() {
         let specs = command_specs();
         let names: Vec<&str> = specs.iter().map(|c| c.name.as_str()).collect();
-        assert_eq!(names, vec!["compact", "recent", "mark", "unmark", "help", "memory", "nudge"]);
+        assert_eq!(
+            names,
+            vec!["compact", "recent", "mark", "unmark", "help", "memory", "nudge", "cancel"]
+        );
     }
 
     #[test]
@@ -943,6 +969,61 @@ mod tests {
         assert!(matches!(parse_slash("/nudge {plan-not-empty}"), Some(Err(_))));
         // Bare word that is neither off/disable nor a condition.
         assert!(matches!(parse_slash("/nudge keep going"), Some(Err(_))));
+    }
+
+    mod cancel {
+        use super::*;
+        use crate::acp_server::CancelToken;
+        use crate::config::CompactionConfig;
+        use drift_core::SessionManager;
+        use drift_provider::{MockProvider, TextGenerator};
+        use drift_script_ai::AcpBinding;
+        use drift_tools::{McpClientManager, ToolRegistry};
+        use std::sync::Arc;
+        use tokio::sync::Mutex;
+
+        fn test_state() -> (ServerState, DriftSessionId) {
+            let session_manager = SessionManager::new();
+            let state = ServerState {
+                provider: Arc::new(Mutex::new(MockProvider::new(vec![])))
+                    as Arc<Mutex<dyn TextGenerator>>,
+                tool_registry: Arc::new(ToolRegistry::new()),
+                mcp_client_manager: Arc::new(McpClientManager::new()),
+                session_manager: session_manager.clone(),
+                acp_binding: AcpBinding::with_shared(Arc::new(session_manager)),
+                workflow_definition: None,
+                preload_session_id: None,
+                stream: false,
+                compaction: CompactionConfig::default(),
+                context_window: 0,
+                cancellations: Default::default(),
+                turn_timeout: None,
+                model: String::new(),
+                permissions: Default::default(),
+                system_prompt: String::new(),
+                memory: MemoryBinding::empty(),
+            };
+            (state, DriftSessionId("cancel-test".to_string()))
+        }
+
+        #[tokio::test]
+        async fn cancel_without_turn_reports_no_turn_in_progress() {
+            let (state, sid) = test_state();
+            let reply = dispatch(&state, &sid, SlashCommand::Cancel, &None).await;
+            assert_eq!(reply, "No turn in progress.");
+        }
+
+        #[tokio::test]
+        async fn cancel_signals_the_registered_turn_token() {
+            let (state, sid) = test_state();
+            let token = CancelToken::default();
+            state.cancellations.lock().await.insert(sid.0.clone(), token.clone());
+
+            let reply = dispatch(&state, &sid, SlashCommand::Cancel, &None).await;
+
+            assert_eq!(reply, "Turn cancelled.");
+            assert!(token.is_cancelled(), "the in-flight turn's token must be signalled");
+        }
     }
 
     mod memory_refresh {
