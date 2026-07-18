@@ -528,6 +528,7 @@ async fn run_acp(args: AcpArgs) -> Result<(), Box<dyn Error>> {
         active_agent.system_prompt,
         turn_timeout,
         memory_binding,
+        cfg.resolved_tool_result_max_inline_bytes(),
     )
     .map_err(|e| format!("Failed to create ACP server: {}", e))?;
 
@@ -651,6 +652,7 @@ async fn run_loops(args: LoopsArgs) -> Result<(), Box<dyn Error>> {
             active_agent.system_prompt,
             None,
             MemoryBinding::empty(),
+            cfg.resolved_tool_result_max_inline_bytes(),
         )
         .map_err(|e| format!("Failed to create ACP server: {}", e))?;
 

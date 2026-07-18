@@ -1002,6 +1002,7 @@ mod tests {
                 permissions: Default::default(),
                 system_prompt: String::new(),
                 memory: MemoryBinding::empty(),
+                tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             };
             (state, DriftSessionId("cancel-test".to_string()))
         }
@@ -1079,6 +1080,7 @@ mod tests {
                 permissions: Default::default(),
                 system_prompt: "base system prompt".to_string(),
                 memory,
+                tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             };
             (state, sid)
         }

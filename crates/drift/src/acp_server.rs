@@ -192,6 +192,10 @@ pub struct ServerState {
     pub model: String,
     /// 4-scope memory system (global/user/project/session).
     pub memory: MemoryBinding,
+    /// Serialized byte budget for a tool result kept inline in the
+    /// conversation; larger results are spilled to disk and replaced by a
+    /// metadata pointer. See [`ToolResultSpill`].
+    pub tool_result_max_inline_bytes: usize,
 }
 
 /// Extracts text content from a list of ContentBlocks.
@@ -474,6 +478,106 @@ pub(crate) struct AskResolution<'a> {
     pub overlay: crate::acp_permission::SessionOverlay,
 }
 
+/// Policy for spilling oversized tool results to disk: a result whose
+/// serialized content exceeds `max_inline_bytes` is written to a file under
+/// `outputs_dir` and replaced in the conversation by a plain-text metadata
+/// pointer (byte count + path + how to read it back with `file_read`/
+/// `file_grep`), so one huge output can't blow up the context window.
+#[derive(Debug, Clone)]
+pub(crate) struct ToolResultSpill {
+    /// Directory receiving spilled outputs; created on demand.
+    outputs_dir: std::path::PathBuf,
+    /// Serialized-content byte threshold above which a result spills.
+    max_inline_bytes: usize,
+}
+
+/// Global sequence for spilled outputs of id-less tool calls, keeping file
+/// names unique when several parallel calls lack provider-assigned ids.
+static SPILL_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+impl ToolResultSpill {
+    /// Builds the spill policy for a session: `<session_dir>/outputs/` when
+    /// persistence is enabled. With `--no-session-persistence` there is no
+    /// on-disk session directory, so outputs spill to a per-session directory
+    /// under the system temp dir instead of disabling the feature — an
+    /// oversized result would otherwise still blow up the context window.
+    async fn for_session(state: &ServerState, session_id: &DriftSessionId) -> Self {
+        let outputs_dir = state
+            .session_manager
+            .session_outputs_dir(session_id)
+            .await
+            .unwrap_or_else(|| {
+                std::env::temp_dir().join("drift").join("outputs").join(&session_id.0)
+            });
+        Self { outputs_dir, max_inline_bytes: state.tool_result_max_inline_bytes }
+    }
+
+    /// Spills `result`'s content to disk when it exceeds the byte budget,
+    /// returning the (possibly rewritten) result. Write failures degrade to
+    /// keeping the original content inline: losing the output is worse than
+    /// an oversized message.
+    fn apply(&self, result: ToolResult) -> ToolResult {
+        let serialized = match serde_json::to_string(&result.content) {
+            Ok(s) => s,
+            Err(_) => return result,
+        };
+        let byte_count = serialized.len();
+        if byte_count <= self.max_inline_bytes {
+            return result;
+        }
+        let file_name = match &result.id {
+            Some(id) => format!("call_{}.log", sanitize_file_component(id)),
+            None => format!(
+                "call_seq_{}.log",
+                SPILL_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ),
+        };
+        let path = self.outputs_dir.join(file_name);
+        let body = match &result.content {
+            serde_json::Value::String(s) => s.clone(),
+            other => serde_json::to_string_pretty(other).unwrap_or(serialized),
+        };
+        if let Err(e) = std::fs::create_dir_all(&self.outputs_dir)
+            .and_then(|()| std::fs::write(&path, &body))
+        {
+            tracing::warn!(
+                "failed to spill oversized tool result ({} bytes) to {:?}: {}; keeping it inline",
+                byte_count,
+                path,
+                e
+            );
+            return result;
+        }
+        let pointer = format!(
+            "[Tool output too large: {} bytes — saved to {}]\n\
+             Use file_read with offset/limit or file_grep to inspect specific parts of this file.",
+            format_with_thousands_separators(byte_count),
+            path.display()
+        );
+        ToolResult { content: serde_json::Value::String(pointer), ..result }
+    }
+}
+
+/// Makes a tool-call id safe to use as a file-name component.
+fn sanitize_file_component(id: &str) -> String {
+    id.chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '_' })
+        .collect()
+}
+
+/// Renders a byte count with `,` thousands separators (e.g. `421,337`).
+fn format_with_thousands_separators(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
 impl AcpServer {
     /// Creates a new AcpServer with the given configuration.
     #[allow(clippy::too_many_arguments)]
@@ -490,6 +594,7 @@ impl AcpServer {
         system_prompt: String,
         turn_timeout: Option<Duration>,
         memory: MemoryBinding,
+        tool_result_max_inline_bytes: usize,
     ) -> AcpServerResult<Self> {
         let context_window = provider_config.context_window.unwrap_or(0) as u64;
         let model = provider_config.model.clone();
@@ -513,6 +618,7 @@ impl AcpServer {
             permissions,
             system_prompt,
             memory,
+            tool_result_max_inline_bytes,
         };
 
         Ok(Self { state })
@@ -1533,6 +1639,9 @@ impl AcpServer {
         // Consecutive HTTP 429 rejections, reset by any completed generation.
         // Drives the exponential backoff of the opt-in `{429}` nudge.
         let mut consecutive_rate_limits: u32 = 0;
+        // Spill policy for oversized tool results: computed once per turn, the
+        // session's outputs dir is stable for the turn's lifetime.
+        let spill = ToolResultSpill::for_session(&state, session_id).await;
         loop {
             // Opt-in per-request window (`/nudge plan-not-empty:<sec>`): while
             // the plan has open items, a generation that returns nothing within
@@ -1905,6 +2014,7 @@ impl AcpServer {
                         &state.mcp_client_manager,
                         &gap_calls,
                         Some(&ask),
+                        Some(&spill),
                     )
                     .await
                 };
@@ -1940,6 +2050,7 @@ impl AcpServer {
                         &state.mcp_client_manager,
                         &fallback_calls,
                         None,
+                        Some(&spill),
                     )
                     .await;
                     for (idx, result) in fallback_indices.into_iter().zip(fallback) {
@@ -1959,6 +2070,7 @@ impl AcpServer {
                     &state.mcp_client_manager,
                     &normal_calls,
                     None,
+                    Some(&spill),
                 )
                 .await
             };
@@ -1992,7 +2104,13 @@ impl AcpServer {
                     }
                 })
                 .collect();
-            let tool_results = ordered_results;
+            // Results that bypassed `execute_tool_calls_inner` — aisdk's
+            // pre-executed inline results (reused by id) and special-tool
+            // results appended out-of-band — still need the size check.
+            // Already-spilled results carry a tiny pointer text, so
+            // re-applying here is a no-op for them.
+            let tool_results: Vec<ToolResult> =
+                ordered_results.into_iter().map(|r| spill.apply(r)).collect();
 
             // Record tool result events
             for result in &tool_results {
@@ -2206,7 +2324,7 @@ impl AcpServer {
         tool_calls: &[ToolCall],
         ask: Option<&AskResolution<'_>>,
     ) -> Vec<ToolResult> {
-        Self::execute_tool_calls_inner(registry, None, tool_calls, ask).await
+        Self::execute_tool_calls_inner(registry, None, tool_calls, ask, None).await
     }
 
     /// Like [`Self::execute_tool_calls`], but calls whose names are absent
@@ -2219,8 +2337,9 @@ impl AcpServer {
         mcp: &Arc<dyn McpClientProvider + Send + Sync>,
         tool_calls: &[ToolCall],
         ask: Option<&AskResolution<'_>>,
+        spill: Option<&ToolResultSpill>,
     ) -> Vec<ToolResult> {
-        Self::execute_tool_calls_inner(registry, Some(mcp), tool_calls, ask).await
+        Self::execute_tool_calls_inner(registry, Some(mcp), tool_calls, ask, spill).await
     }
 
     async fn execute_tool_calls_inner(
@@ -2228,6 +2347,7 @@ impl AcpServer {
         mcp: Option<&Arc<dyn McpClientProvider + Send + Sync>>,
         tool_calls: &[ToolCall],
         ask: Option<&AskResolution<'_>>,
+        spill: Option<&ToolResultSpill>,
     ) -> Vec<ToolResult> {
         #[cfg(not(test))]
         const DEFAULT_TOOL_TIMEOUT_SECS: u64 = 30;
@@ -2412,7 +2532,13 @@ impl AcpServer {
             indexed.push((idx, result));
         }
         indexed.sort_by_key(|(idx, _)| *idx);
-        indexed.into_iter().map(|(_, r)| r).collect()
+        indexed
+            .into_iter()
+            .map(|(_, r)| match spill {
+                Some(spill) => spill.apply(r),
+                None => r,
+            })
+            .collect()
     }
 
     /// Builds the assistant-turn messages for a response that requested tools.
@@ -3210,6 +3336,7 @@ impl AcpServer {
 
         let mut tool_iter = 0;
         let mut last_text = String::new();
+        let spill = ToolResultSpill::for_session(state, session_id).await;
 
         while tool_iter < max_tool_iters {
             tool_iter += 1;
@@ -3272,6 +3399,7 @@ impl AcpServer {
                 &state.mcp_client_manager,
                 &response.tool_calls,
                 ask.as_ref(),
+                Some(&spill),
             )
             .await;
 
@@ -3804,6 +3932,7 @@ mod tests {
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
+            tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
         };
 
         let err = AcpServer::run_tool_calling_loop(state, &sid, None, None, None, None)
@@ -3863,6 +3992,7 @@ mod tests {
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
+            tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
         };
 
         let out =
@@ -3931,6 +4061,7 @@ mod tests {
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
+            tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
         };
 
         let n = AcpServer::compact_once(&state, &sid, 2, &None).await.unwrap();
@@ -3993,6 +4124,7 @@ mod tests {
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
+            tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
         };
 
         let res = AcpServer::run_tool_calling_loop(state, &sid, None, None, None, None).await;
@@ -4108,6 +4240,7 @@ mod tests {
             String::new(),
             None,
             MemoryBinding::empty(),
+            crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
         )
         .unwrap();
         assert!(server.list_tools().is_empty());
@@ -4134,6 +4267,7 @@ mod tests {
             String::new(),
             None,
             MemoryBinding::empty(),
+            crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
         )
         .unwrap();
         let tools = server.list_tools();
@@ -4161,6 +4295,7 @@ mod tests {
             String::new(),
             None,
             MemoryBinding::empty(),
+            crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
         )
         .unwrap();
         let state = server.state();
@@ -4824,6 +4959,7 @@ mod tests {
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
+            tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
         };
 
         let session_id = DriftSessionId("eval-test-session".to_string());
@@ -4879,6 +5015,7 @@ mod tests {
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
+            tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
         };
 
         let session_id = DriftSessionId("eval-test-not-met".to_string());
@@ -4934,6 +5071,7 @@ mod tests {
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
+            tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
         };
 
         let session_id = DriftSessionId("eval-custom-prompt".to_string());
@@ -4992,6 +5130,7 @@ mod tests {
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
+            tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
         };
 
         let session_id = DriftSessionId("eval-no-tool-calls-true".to_string());
@@ -5049,6 +5188,7 @@ mod tests {
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
+            tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
         };
 
         let session_id = DriftSessionId("eval-no-tool-calls-false".to_string());
@@ -5136,6 +5276,7 @@ mod tests {
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
+            tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
         };
 
         let yaml = r#"
@@ -5255,6 +5396,7 @@ steps:
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
+            tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
         };
 
         // Verify the session has the workflow
@@ -5297,6 +5439,7 @@ steps:
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
+            tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
         }
     }
 
@@ -5323,6 +5466,7 @@ steps:
             permissions: Default::default(),
             system_prompt: "AGENT-PROMPT-XYZ".to_string(),
             memory: MemoryBinding::empty(),
+            tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
         };
         AcpServer::ensure_session(&state, "sess-inject").await;
         let msgs =
@@ -5372,6 +5516,7 @@ steps:
             permissions: Default::default(),
             system_prompt: "WORKFLOW-AGENT-PROMPT".to_string(),
             memory: MemoryBinding::empty(),
+            tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
         };
         AcpServer::ensure_session(&state, "sess-wf-inject").await;
         let msgs = session_manager
@@ -5559,6 +5704,7 @@ steps:
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
+            tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
         };
 
         let yaml = r#"
@@ -5664,6 +5810,7 @@ steps:
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
+            tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
         };
 
         let yaml = r#"
@@ -5777,6 +5924,7 @@ steps:
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
+            tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
         };
 
         let session_id = DriftSessionId("globals-tools-test".to_string());
@@ -5852,6 +6000,7 @@ steps:
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
+            tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
         };
 
         let session_id = DriftSessionId("globals-max-iter-test".to_string());
@@ -5930,6 +6079,7 @@ steps:
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
+            tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
         };
 
         let session_id = DriftSessionId("execute-step-globals-test".to_string());
@@ -6003,6 +6153,7 @@ steps:
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
+            tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
         };
 
         let session_id = DriftSessionId("init-adds-messages".to_string());
@@ -6056,6 +6207,7 @@ steps:
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
+            tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
         };
 
         let session_id = DriftSessionId("init-custom-system-prompt".to_string());
@@ -6738,6 +6890,7 @@ steps:
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
+            tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
         }
     }
 
@@ -6844,6 +6997,7 @@ steps:
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
+            tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
         };
 
         let tool_list = AcpServer::build_llm_tool_list(&state, None).await;
@@ -6891,6 +7045,7 @@ steps:
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
+            tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
         }
     }
 
@@ -7364,7 +7519,7 @@ steps:
             id: Some("c1".to_string()),
         }];
         let r =
-            AcpServer::execute_tool_calls_with_mcp(&registry, &mcp, &calls, Some(&ask)).await;
+            AcpServer::execute_tool_calls_with_mcp(&registry, &mcp, &calls, Some(&ask), None).await;
         assert!(!r[0].is_error, "MCP call must succeed: {:?}", r[0].content);
         assert_eq!(r[0].content, json!({"ok": true}));
         assert_eq!(executed.lock().unwrap().len(), 1);
@@ -7373,6 +7528,207 @@ steps:
             0,
             "no permission prompt for MCP tools"
         );
+    }
+
+    // ========================================================================
+    // Tool result spill tests
+    // ========================================================================
+
+    struct BigOutputTool;
+
+    impl DriftTool for BigOutputTool {
+        fn name(&self) -> &str {
+            "big_output"
+        }
+        fn description(&self) -> &str {
+            "returns a large payload"
+        }
+        fn execute(&self, _input: &Value) -> Result<Value, Box<dyn Error + Send + Sync>> {
+            Ok(Value::String("x".repeat(20_000)))
+        }
+    }
+
+    fn big_output_registry() -> Arc<ToolRegistry> {
+        let mut registry = ToolRegistry::new();
+        registry.register("big_output", BigOutputTool);
+        Arc::new(registry)
+    }
+
+    fn spill_policy(dir: &std::path::Path, max_inline_bytes: usize) -> ToolResultSpill {
+        ToolResultSpill { outputs_dir: dir.to_path_buf(), max_inline_bytes }
+    }
+
+    fn big_call(id: Option<&str>) -> drift_provider::ToolCall {
+        drift_provider::ToolCall {
+            name: "big_output".to_string(),
+            arguments: json!({}),
+            id: id.map(String::from),
+        }
+    }
+
+    #[tokio::test]
+    async fn spill_truncates_oversized_tool_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let outputs = dir.path().join("outputs");
+        let spill = spill_policy(&outputs, 16 * 1024);
+        let results = AcpServer::execute_tool_calls_inner(
+            &big_output_registry(),
+            None,
+            &[big_call(Some("call-1"))],
+            None,
+            Some(&spill),
+        )
+        .await;
+
+        assert_eq!(results.len(), 1);
+        let r = &results[0];
+        assert!(!r.is_error);
+        assert_eq!(r.name, "big_output");
+        assert_eq!(r.id, Some("call-1".to_string()));
+        // `"` + 20,000 x's + `"` = 20,002 serialized bytes.
+        let text = r.content.as_str().expect("spilled content is pointer text");
+        assert!(text.contains("Tool output too large: 20,002 bytes"), "got: {text}");
+        let saved = outputs.join("call_call-1.log");
+        assert!(text.contains(&saved.display().to_string()), "got: {text}");
+        assert!(text.contains("file_read"), "pointer tells the agent how to read it back");
+        assert_eq!(std::fs::read_to_string(&saved).unwrap(), "x".repeat(20_000));
+    }
+
+    #[tokio::test]
+    async fn spill_passes_through_small_tool_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let outputs = dir.path().join("outputs");
+        let mut registry = ToolRegistry::new();
+        registry.register("mock_tool", MockTool);
+        let registry = Arc::new(registry);
+        let calls = vec![drift_provider::ToolCall {
+            name: "mock_tool".to_string(),
+            arguments: json!({ "test": "value" }),
+            id: Some("c".to_string()),
+        }];
+        let spill = spill_policy(&outputs, 16 * 1024);
+        let results =
+            AcpServer::execute_tool_calls_inner(&registry, None, &calls, None, Some(&spill)).await;
+
+        assert_eq!(
+            results[0].content,
+            json!({ "result": "success", "input": { "test": "value" } })
+        );
+        assert!(!outputs.exists(), "nothing spilled for an under-budget result");
+    }
+
+    #[tokio::test]
+    async fn spill_respects_custom_threshold() {
+        let dir = tempfile::tempdir().unwrap();
+        let outputs = dir.path().join("outputs");
+        let mut registry = ToolRegistry::new();
+        registry.register("mock_tool", MockTool);
+        let registry = Arc::new(registry);
+        let calls = vec![drift_provider::ToolCall {
+            name: "mock_tool".to_string(),
+            arguments: json!({}),
+            id: Some("c".to_string()),
+        }];
+        let spill = spill_policy(&outputs, 10);
+        let results =
+            AcpServer::execute_tool_calls_inner(&registry, None, &calls, None, Some(&spill)).await;
+
+        let text = results[0].content.as_str().expect("spilled at the 10-byte budget");
+        assert!(text.contains("Tool output too large"), "got: {text}");
+        // Object content spills as pretty JSON.
+        let saved = std::fs::read_to_string(outputs.join("call_c.log")).unwrap();
+        assert_eq!(
+            saved,
+            serde_json::to_string_pretty(&json!({ "result": "success", "input": {} })).unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn spill_keeps_original_content_when_write_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let outputs = dir.path().join("outputs");
+        std::fs::create_dir_all(&outputs).unwrap();
+        // Read-only directory: the spill write fails and the original content
+        // must survive inline rather than being lost.
+        let mut perms = std::fs::metadata(&outputs).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&outputs, perms).unwrap();
+
+        let spill = spill_policy(&outputs, 16 * 1024);
+        let results = AcpServer::execute_tool_calls_inner(
+            &big_output_registry(),
+            None,
+            &[big_call(Some("call-1"))],
+            None,
+            Some(&spill),
+        )
+        .await;
+
+        // Restore writability before asserting so tempdir cleanup can't fail.
+        let mut perms = std::fs::metadata(&outputs).unwrap().permissions();
+        perms.set_readonly(false);
+        std::fs::set_permissions(&outputs, perms).unwrap();
+
+        assert_eq!(results[0].content, Value::String("x".repeat(20_000)));
+    }
+
+    #[tokio::test]
+    async fn spill_truncates_mcp_tool_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let outputs = dir.path().join("outputs");
+        let (mcp, _executed) =
+            ExecutingMcpClient::new(vec![mcp_tool_info("srv__big")], Value::String("y".repeat(20_000)));
+        let mcp: Arc<dyn McpClientProvider + Send + Sync> = Arc::new(mcp);
+        let registry = Arc::new(ToolRegistry::new());
+        let calls = vec![ToolCall {
+            name: "srv__big".to_string(),
+            arguments: json!({}),
+            id: Some("m1".to_string()),
+        }];
+        let spill = spill_policy(&outputs, 16 * 1024);
+        let r =
+            AcpServer::execute_tool_calls_with_mcp(&registry, &mcp, &calls, None, Some(&spill)).await;
+
+        let text = r[0].content.as_str().expect("MCP result spilled");
+        assert!(text.contains("Tool output too large: 20,002 bytes"), "got: {text}");
+        assert_eq!(
+            std::fs::read_to_string(outputs.join("call_m1.log")).unwrap(),
+            "y".repeat(20_000)
+        );
+    }
+
+    #[tokio::test]
+    async fn spill_idless_calls_produce_unique_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let outputs = dir.path().join("outputs");
+        let spill = spill_policy(&outputs, 16 * 1024);
+        let results = AcpServer::execute_tool_calls_inner(
+            &big_output_registry(),
+            None,
+            &[big_call(None), big_call(None)],
+            None,
+            Some(&spill),
+        )
+        .await;
+
+        assert_eq!(results.len(), 2);
+        for r in &results {
+            assert!(r.content.as_str().unwrap().contains("Tool output too large"));
+        }
+        let mut files: Vec<_> = std::fs::read_dir(&outputs)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        files.sort();
+        assert_eq!(files.len(), 2, "each id-less call spilled to its own file");
+        assert_ne!(files[0], files[1]);
+        for f in &files {
+            assert!(f.starts_with("call_seq_"), "unexpected spill file name: {f}");
+            assert_eq!(
+                std::fs::read_to_string(outputs.join(f)).unwrap(),
+                "x".repeat(20_000)
+            );
+        }
     }
 
     #[tokio::test]
@@ -7453,6 +7809,7 @@ steps:
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
+            tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
         };
 
         let stdio = McpServer::Stdio(
@@ -7753,6 +8110,7 @@ steps:
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
+            tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
         };
 
         let session_id = DriftSessionId("parent-session".to_string());
@@ -7802,6 +8160,7 @@ steps:
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
+            tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
         };
 
         let session_id = DriftSessionId("parent-cleanup".to_string());
@@ -7843,6 +8202,7 @@ steps:
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
+            tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
         };
 
         let step = drift_core::workflow::Step {
@@ -7883,6 +8243,7 @@ steps:
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
+            tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
         };
 
         let session_id = DriftSessionId("parent-session-error".to_string());
@@ -7926,6 +8287,7 @@ steps:
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
+            tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
         };
 
         let session_id = DriftSessionId("parent-session-timeout".to_string());
@@ -7985,6 +8347,7 @@ steps:
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
+            tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
         };
 
         let session_id = DriftSessionId("parent-session-empty".to_string());
@@ -8033,6 +8396,7 @@ steps:
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
+            tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
         };
 
         let session_id = DriftSessionId("parent-session-sys".to_string());
@@ -8082,6 +8446,7 @@ steps:
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
+            tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
         };
 
         let session_id = DriftSessionId("parent-session-default-timeout".to_string());
@@ -8133,6 +8498,7 @@ steps:
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
+            tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
         };
 
         let session_id = DriftSessionId("parent-session-tools".to_string());
@@ -8181,6 +8547,7 @@ steps:
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
+            tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
         };
 
         let session_id = DriftSessionId("parent-session-whitespace".to_string());
@@ -8224,6 +8591,7 @@ steps:
             permissions: Default::default(),
             system_prompt: "PRELOAD-AGENT-PROMPT".to_string(),
             memory: MemoryBinding::empty(),
+            tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
         };
 
         // Verify session does NOT exist before pre-restore
@@ -8255,6 +8623,7 @@ steps:
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
+            tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
         };
 
         // Should not panic or create any sessions
@@ -8280,6 +8649,7 @@ steps:
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
+            tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
         };
 
         // Create session in memory first
@@ -8320,6 +8690,7 @@ steps:
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
+            tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
         };
 
         let sid = DriftSessionId("never-created".to_string());
@@ -8351,6 +8722,7 @@ steps:
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
+            tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
         };
 
         state.session_manager.create_session_with_id("live-session", "Existing".to_string()).await;
@@ -8378,6 +8750,7 @@ steps:
             String::new(),
             None,
             MemoryBinding::empty(),
+            crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
         )
         .unwrap();
         assert_eq!(server.state().preload_session_id, Some("my-session".to_string()));
@@ -8403,6 +8776,7 @@ steps:
             String::new(),
             None,
             MemoryBinding::empty(),
+            crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
         )
         .unwrap();
         assert_eq!(server.state().preload_session_id, None);
@@ -8481,6 +8855,7 @@ steps:
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
+            tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
         };
 
         let session_id = DriftSessionId("capture-test".to_string());
@@ -8554,6 +8929,7 @@ steps:
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
+            tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
         };
         let session_id = DriftSessionId("usage-test".to_string());
         state.session_manager.create_session_with_id(&session_id.0, "t".to_string()).await;
@@ -8627,6 +9003,7 @@ steps:
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
+            tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
         };
 
         let token = CancelToken::default();
@@ -8688,6 +9065,7 @@ steps:
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
+            tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
         };
         let session_id = DriftSessionId("cancel-mid-turn".to_string());
         session_manager.create_session_with_id(&session_id.0, "t".to_string()).await;
@@ -8762,6 +9140,7 @@ steps:
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
+            tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
         };
         let session_id = DriftSessionId("toolcall-notif-test".to_string());
         state.session_manager.create_session_with_id(&session_id.0, "t".to_string()).await;
@@ -8829,6 +9208,7 @@ steps:
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
+            tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
         };
         let session_id = DriftSessionId("usage-size-test".to_string());
         state.session_manager.create_session_with_id(&session_id.0, "t".to_string()).await;
@@ -8896,6 +9276,7 @@ steps:
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
+            tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
         };
         let session_id = DriftSessionId("usage-size-unset-test".to_string());
         state.session_manager.create_session_with_id(&session_id.0, "t".to_string()).await;
@@ -9109,6 +9490,7 @@ steps:
             ),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
+            tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
         };
         let session_id = DriftSessionId("ask-loop-test".to_string());
         state.session_manager.create_session_with_id(&session_id.0, "t".to_string()).await;
@@ -9199,6 +9581,7 @@ steps:
             ),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
+            tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
         };
         let session_id = DriftSessionId("ask-mcp-reuse-test".to_string());
         state.session_manager.create_session_with_id(&session_id.0, "t".to_string()).await;
@@ -9298,6 +9681,7 @@ steps:
             ),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
+            tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
         };
 
         let yaml = r#"
@@ -9477,6 +9861,7 @@ steps:
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
+            tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
         };
 
         let out =
@@ -9532,6 +9917,7 @@ steps:
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
+            tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
         };
 
         // The single queued response ends the turn; if drift still nudged, the
@@ -9627,6 +10013,7 @@ steps:
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
+            tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
         };
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -9698,6 +10085,7 @@ steps:
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
+            tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
         };
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -9791,6 +10179,7 @@ steps:
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
+            tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
         };
 
         let started = tokio::time::Instant::now();
@@ -9850,6 +10239,7 @@ steps:
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
+            tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
         }
     }
 
@@ -10107,6 +10497,7 @@ steps:
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
+            tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
         };
 
         let out =
@@ -10185,6 +10576,7 @@ steps:
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
+            tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
         };
 
         let out =
