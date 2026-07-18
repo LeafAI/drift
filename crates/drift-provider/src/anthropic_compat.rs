@@ -155,16 +155,50 @@ pub(crate) struct AnthropicCompatClient {
     /// tool results as `tool_result` blocks, so the model sees a native agent
     /// trajectory instead of a textual description of one.
     pub flatten_tool_messages: bool,
+    /// Optional HTTP proxy URL for reqwest.
+    pub http_proxy: Option<String>,
+    /// Optional HTTPS proxy URL for reqwest.
+    pub https_proxy: Option<String>,
 }
 
 impl AnthropicCompatClient {
     pub fn new(base_url: String, api_key: String, model: String) -> Self {
-        Self { base_url, api_key, model, flatten_tool_messages: false }
+        Self { base_url, api_key, model, flatten_tool_messages: false, http_proxy: None, https_proxy: None }
     }
 
     pub fn with_flatten_tool_messages(mut self, flatten: bool) -> Self {
         self.flatten_tool_messages = flatten;
         self
+    }
+
+    pub fn with_http_proxy(mut self, url: String) -> Self {
+        self.http_proxy = Some(url);
+        self
+    }
+
+    pub fn with_https_proxy(mut self, url: String) -> Self {
+        self.https_proxy = Some(url);
+        self
+    }
+
+    /// Builds a reqwest::Client with proxy configuration from profile fields.
+    fn build_http_client(&self) -> DriftProviderResult<reqwest::Client> {
+        let mut builder = reqwest::Client::builder();
+        if let Some(ref url) = self.http_proxy {
+            let proxy = reqwest::Proxy::http(url).map_err(|e| {
+                DriftProviderError::InitializationError(format!("bad http_proxy URL: {e}"))
+            })?;
+            builder = builder.proxy(proxy);
+        }
+        if let Some(ref url) = self.https_proxy {
+            let proxy = reqwest::Proxy::https(url).map_err(|e| {
+                DriftProviderError::InitializationError(format!("bad https_proxy URL: {e}"))
+            })?;
+            builder = builder.proxy(proxy);
+        }
+        builder.build().map_err(|e| {
+            DriftProviderError::InitializationError(format!("failed to build HTTP client: {e}"))
+        })
     }
 
     pub fn name(&self) -> String {
@@ -182,7 +216,7 @@ impl AnthropicCompatClient {
         let request = self.build_request(messages, tools, false, max_tokens, temperature);
         let url = format!("{}/messages", self.base_url.trim_end_matches('/'));
 
-        let client = reqwest::Client::new();
+        let client = self.build_http_client()?;
         let resp = client
             .post(&url)
             .header("x-api-key", &self.api_key)
@@ -225,7 +259,7 @@ impl AnthropicCompatClient {
         let request = self.build_request(messages, tools, true, max_tokens, temperature);
         let url = format!("{}/messages", self.base_url.trim_end_matches('/'));
 
-        let client = reqwest::Client::new();
+        let client = self.build_http_client()?;
         let resp = client
             .post(&url)
             .header("x-api-key", &self.api_key)
@@ -432,7 +466,7 @@ impl AnthropicCompatClient {
         let request = self.build_request(messages, tools, true, max_tokens, temperature);
         let url = format!("{}/messages", self.base_url.trim_end_matches('/'));
 
-        let client = reqwest::Client::new();
+        let client = self.build_http_client()?;
         let resp = client
             .post(&url)
             .header("x-api-key", &self.api_key)
@@ -1827,5 +1861,46 @@ event: message_stop\ndata: {}\n\n";
                 }
             ])
         );
+    }
+
+    // ========================================================================
+    // build_http_client tests
+    // ========================================================================
+
+    #[test]
+    fn test_build_http_client_no_proxy() {
+        let client = AnthropicCompatClient::new(
+            "https://api.example.com".into(),
+            "sk-test".into(),
+            "model".into(),
+        );
+        let result = client.build_http_client();
+        assert!(result.is_ok(), "client without proxy should build: {:?}", result.err());
+    }
+
+    #[test]
+    fn test_build_http_client_with_http_proxy() {
+        let client = AnthropicCompatClient::new(
+            "https://api.example.com".into(),
+            "sk-test".into(),
+            "model".into(),
+        )
+        .with_http_proxy("http://127.0.0.1:7890".into());
+        let result = client.build_http_client();
+        assert!(result.is_ok(), "client with proxy should build: {:?}", result.err());
+    }
+
+    #[test]
+    fn test_build_http_client_with_invalid_proxy_url() {
+        let client = AnthropicCompatClient::new(
+            "https://api.example.com".into(),
+            "sk-test".into(),
+            "model".into(),
+        )
+        .with_http_proxy("".into());
+        let err = client.build_http_client().expect_err("should fail on bad URL");
+        let msg = format!("{err}");
+        assert!(msg.contains("bad http_proxy") || msg.contains("builder error"),
+            "expected proxy error, got: {msg}");
     }
 }
