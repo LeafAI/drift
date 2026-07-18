@@ -608,6 +608,15 @@ impl SessionManager {
         session.store.as_ref().map(|store| store.session_dir().join("drift.log"))
     }
 
+    /// Returns the directory receiving spilled oversized tool outputs
+    /// (`outputs/` under the session directory), or `None` when the session
+    /// has no persistent store (e.g. `--no-session-persistence`).
+    pub async fn session_outputs_dir(&self, id: &SessionId) -> Option<std::path::PathBuf> {
+        let sessions = self.sessions.read().await;
+        let session = sessions.get(id)?;
+        session.store.as_ref().map(|store| store.session_dir().join("outputs"))
+    }
+
     /// Updates session status in persistent metadata.
     pub async fn update_session_status(
         &self,
@@ -1214,6 +1223,23 @@ steps:
         let session_dir = dir.path().join("sessions").join("test-project").join(&session.id.0);
         assert!(session_dir.exists());
         assert!(session_dir.join("metadata.json").exists());
+    }
+
+    #[tokio::test]
+    async fn test_session_outputs_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager =
+            SessionManager::with_persistence(dir.path().to_path_buf(), "test-project".to_string());
+        let session = manager.create_session("Outputs".to_string()).await;
+        let outputs = manager.session_outputs_dir(&session.id).await.expect("persisted session");
+        assert_eq!(
+            outputs,
+            dir.path().join("sessions").join("test-project").join(&session.id.0).join("outputs")
+        );
+
+        let ephemeral = SessionManager::new();
+        let session = ephemeral.create_session("Ephemeral".to_string()).await;
+        assert!(ephemeral.session_outputs_dir(&session.id).await.is_none());
     }
 
     #[tokio::test]

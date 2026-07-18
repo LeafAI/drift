@@ -108,6 +108,7 @@ async fn build_chat_state(args: &AcpArgs) -> Result<ServerState, Box<dyn Error>>
         active_agent.system_prompt,
         turn_timeout,
         memory_binding,
+        cfg.resolved_tool_result_max_inline_bytes(),
     )
     .map_err(|e| format!("Failed to build chat session state: {}", e))?;
 

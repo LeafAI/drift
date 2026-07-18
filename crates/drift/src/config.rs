@@ -8,6 +8,11 @@ use std::path::PathBuf;
 const CONFIG_DIR: &str = ".drift";
 const CONFIG_FILE: &str = "config.yaml";
 
+/// Default byte budget for a tool result kept inline in the conversation.
+/// Results whose serialized content exceeds this are spilled to a file under
+/// the session's `outputs/` directory and replaced by a metadata pointer.
+pub const DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES: usize = 16 * 1024;
+
 /// Error loading the global config. A malformed config is fatal (fail-closed)
 /// so a broken policy never silently degrades to allow-all.
 #[derive(Debug, thiserror::Error)]
@@ -61,6 +66,16 @@ pub struct DriftConfig {
     /// Memory management configuration.
     #[serde(default)]
     pub memory: MemoryConfig,
+
+    /// Serialized byte budget for a tool result kept inline in the
+    /// conversation. Results larger than this are written to a file under the
+    /// session's `outputs/` directory and replaced by a metadata pointer
+    /// naming the byte count and path, so a single huge output can't blow up
+    /// the context window (the agent reads the file on demand with
+    /// `file_read`/`file_grep`). `None` (default) uses
+    /// [`DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES`].
+    #[serde(default)]
+    pub tool_result_max_inline_bytes: Option<usize>,
 }
 
 /// Permission enforcement mode. `Enforce` (default) preserves historical
@@ -309,6 +324,12 @@ impl DriftConfig {
         self.permissions.as_ref().map(|p| p.mode).unwrap_or_default()
     }
 
+    /// The effective inline byte budget for tool results, applying
+    /// [`DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES`] when unconfigured.
+    pub fn resolved_tool_result_max_inline_bytes(&self) -> usize {
+        self.tool_result_max_inline_bytes.unwrap_or(DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES)
+    }
+
     /// Builds the strict policy used in `ask` mode for both registry
     /// enforcement and gap classification: allow/deny patterns are taken
     /// verbatim with **no** `*` injection, so a permission matching neither
@@ -423,6 +444,20 @@ providers:
         assert_eq!(DriftConfig::default().turn_timeout_seconds, None);
         assert_eq!(parse("{}").turn_timeout_seconds, None);
         assert_eq!(parse("turn_timeout_seconds: 120").turn_timeout_seconds, Some(120));
+    }
+
+    #[test]
+    fn tool_result_max_inline_bytes_defaults_to_16kib() {
+        assert_eq!(DriftConfig::default().tool_result_max_inline_bytes, None);
+        assert_eq!(
+            DriftConfig::default().resolved_tool_result_max_inline_bytes(),
+            DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES
+        );
+        assert_eq!(parse("{}").resolved_tool_result_max_inline_bytes(), 16 * 1024);
+        assert_eq!(
+            parse("tool_result_max_inline_bytes: 100").resolved_tool_result_max_inline_bytes(),
+            100
+        );
     }
 
     #[test]
