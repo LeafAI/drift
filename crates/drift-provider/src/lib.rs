@@ -558,6 +558,16 @@ pub struct DriftProviderConfig {
     /// reject block-structured message content.
     #[serde(default)]
     pub flatten_tool_messages: bool,
+
+    /// Optional HTTP proxy URL. When set, reqwest clients are configured with
+    /// `Proxy::http(url)`. Applied from the active profile at startup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_proxy: Option<String>,
+
+    /// Optional HTTPS proxy URL. When set, reqwest clients are configured with
+    /// `Proxy::https(url)`. Applied from the active profile at startup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub https_proxy: Option<String>,
 }
 
 impl DriftProviderConfig {
@@ -573,6 +583,8 @@ impl DriftProviderConfig {
             stream_include_usage: false,
             context_window: None,
             flatten_tool_messages: false,
+            http_proxy: None,
+            https_proxy: None,
         }
     }
 
@@ -619,6 +631,18 @@ impl DriftProviderConfig {
     /// endpoints that reject block-structured content).
     pub fn with_flatten_tool_messages(mut self, flatten: bool) -> Self {
         self.flatten_tool_messages = flatten;
+        self
+    }
+
+    /// Sets an HTTP proxy URL for the reqwest client (from profile).
+    pub fn with_http_proxy(mut self, url: impl Into<String>) -> Self {
+        self.http_proxy = Some(url.into());
+        self
+    }
+
+    /// Sets an HTTPS proxy URL for the reqwest client (from profile).
+    pub fn with_https_proxy(mut self, url: impl Into<String>) -> Self {
+        self.https_proxy = Some(url.into());
         self
     }
 
@@ -823,8 +847,14 @@ impl DriftProvider {
             )
         })?;
 
-        let client = AnthropicCompatClient::new(base_url, api_key, config.model.clone())
+        let mut client = AnthropicCompatClient::new(base_url, api_key, config.model.clone())
             .with_flatten_tool_messages(config.flatten_tool_messages);
+        if let Some(ref url) = config.http_proxy {
+            client = client.with_http_proxy(url.clone());
+        }
+        if let Some(ref url) = config.https_proxy {
+            client = client.with_https_proxy(url.clone());
+        }
         Ok(ProviderEnum::AnthropicCompatible(client))
     }
 
