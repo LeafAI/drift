@@ -88,6 +88,12 @@ pub struct RunArgs {
     #[arg(long = "env", num_args = 0..)]
     pub env_vars: Vec<String>,
 
+    /// Comma-separated profile names from config (~/.drift/config.yaml) to
+    /// activate. Profiles supply environment-level configuration (HTTP proxy,
+    /// env vars) that complements — but never overrides — the provider config.
+    #[arg(long = "profiles", short = 'P', value_delimiter = ',')]
+    pub profiles: Vec<String>,
+
     /// Allow execution of scripts with invalid or missing signatures
     #[arg(long)]
     pub allow_untrusted: bool,
@@ -343,6 +349,16 @@ pub async fn run_script(args: RunArgs) -> Result<(), Box<dyn std::error::Error>>
 
     // B2: AI primitive bindings (acp, mcp, llm, workflow)
     let cfg = crate::config::DriftConfig::load()?;
+
+    // Apply profiles before building the provider client (env vars must be set
+    // before reqwest::ClientBuilder reads them).
+    let (profile_http_proxy, profile_https_proxy, profile_env) =
+        cfg.resolve_profiles(&args.profiles)?;
+    for (k, v) in &profile_env {
+        // SAFETY: called early in startup before any threads read these vars.
+        unsafe { std::env::set_var(k, v) };
+    }
+
     let provider_name = cfg.resolve_provider(args.provider.as_deref());
     let provider_config = cfg.providers.get(&provider_name);
     let provider_type = provider_config
@@ -360,6 +376,13 @@ pub async fn run_script(args: RunArgs) -> Result<(), Box<dyn std::error::Error>>
     }
     if let Some(base_url) = cfg.resolve_base_url(&provider_name, None) {
         provider_builder = provider_builder.with_base_url(base_url);
+    }
+
+    if let Some(ref url) = profile_http_proxy {
+        provider_builder = provider_builder.with_http_proxy(url);
+    }
+    if let Some(ref url) = profile_https_proxy {
+        provider_builder = provider_builder.with_https_proxy(url);
     }
 
     // --trace-llm: route through local HTTP proxy to inspect raw request bodies
@@ -534,6 +557,7 @@ export const config = {
             trace: false,
             trace_json: false,
             trace_llm: false,
+            profiles: vec![],
             script_args: vec![],
         };
         run_script(args).await.unwrap();
@@ -562,6 +586,7 @@ export const config = {
             trace: false,
             trace_json: false,
             trace_llm: false,
+            profiles: vec![],
             script_args: vec![],
         };
         // Should panic due to process::exit(1) — test via direct existence check
@@ -583,6 +608,7 @@ export const config = {
             trace: false,
             trace_json: false,
             trace_llm: false,
+            profiles: vec![],
             script_args: vec![],
         };
         assert_eq!(args.provider.as_deref(), Some("openai"));
@@ -713,6 +739,7 @@ function main(ctx) {
             trace: false,
             trace_json: false,
             trace_llm: false,
+            profiles: vec![],
             script_args: vec![],
         };
         assert!(!args.allow_untrusted);
@@ -733,6 +760,7 @@ function main(ctx) {
             trace: false,
             trace_json: false,
             trace_llm: false,
+            profiles: vec![],
             script_args: vec![],
         };
         assert!(args.allow_untrusted);
