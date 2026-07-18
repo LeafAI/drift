@@ -3099,7 +3099,7 @@ async fn chat_binary_never_glues_permission_prompt_to_other_output() {
     // back; reply with a plain-text SSE so the turn ends.
     Mock::given(method("POST"))
         .and(path("/v1/messages"))
-        .and(body_string_contains("Tool result for shell_exec"))
+        .and(body_string_contains("\"tool_use_id\":\"call_1\""))
         .respond_with(ResponseTemplate::new(200).set_body_raw(SSE_BODY, "text/event-stream"))
         .with_priority(1)
         .mount(&mock)
