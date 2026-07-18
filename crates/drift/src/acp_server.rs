@@ -35,7 +35,7 @@ use drift_core::{
 };
 use drift_provider::{
     DriftProvider, DriftProviderConfig, TextGenerator, ToolCall, ToolResult,
-    create_filtered_tool_list_from_registry, create_tool_list_from_registry,
+    create_filtered_tool_list_from_registry,
 };
 use drift_script::{BindingProvider, Environment, Interpreter, ScriptParser};
 use drift_script_ai::{AcpBinding, DriftScriptAi, MemoryBinding};
@@ -757,11 +757,11 @@ impl AcpServer {
             .resume(SessionResumeCapabilities::new())
             .close(SessionCloseCapabilities::new());
 
-        // Surface the active model and available (built-in) tool names to the
-        // client via `_meta`. MCP tools connect per-session, so this reflects
-        // the tools known at startup.
-        let mut tool_names = state.tool_registry.list();
-        tool_names.sort();
+        // Surface the active model and available tool names to the client via
+        // `_meta`. MCP tools connect per-session, so this reflects the tools
+        // known at startup (built-in registry tools plus whatever MCP servers
+        // are already connected).
+        let tool_names = Self::initialize_meta_tool_names(&state).await;
         let mut meta = serde_json::Map::new();
         meta.insert("model".to_string(), serde_json::Value::String(state.model.clone()));
         meta.insert(
@@ -780,6 +780,23 @@ impl AcpServer {
                 )
                 .meta(meta),
         );
+    }
+
+    /// Sorted tool names for the initialize `_meta.tools` list: built-in
+    /// registry tools plus the `server__tool` names of currently-connected
+    /// MCP servers. MCP listing failures are logged and skipped.
+    async fn initialize_meta_tool_names(state: &ServerState) -> Vec<String> {
+        let mut tool_names = state.tool_registry.list();
+        match state.mcp_client_manager.list_tools_with_schema().await {
+            Ok(mcp_tools) => {
+                tool_names.extend(mcp_tools.into_iter().map(|info| info.name));
+            }
+            Err(e) => {
+                tracing::warn!("Failed to list MCP tools for initialize _meta: {}", e);
+            }
+        }
+        tool_names.sort();
+        tool_names
     }
 
     /// Connects the MCP servers supplied in an ACP `session/new` request into
@@ -2170,6 +2187,29 @@ impl AcpServer {
         tool_calls: &[ToolCall],
         ask: Option<&AskResolution<'_>>,
     ) -> Vec<ToolResult> {
+        Self::execute_tool_calls_inner(registry, None, tool_calls, ask).await
+    }
+
+    /// Like [`Self::execute_tool_calls`], but calls whose names are absent
+    /// from the registry and carry the MCP `server__tool` namespace are
+    /// executed through the MCP client manager instead of failing with
+    /// "Tool not found". Used by the workflow agent-turn loop, which exposes
+    /// MCP tools to the model via [`Self::build_llm_tool_list`].
+    async fn execute_tool_calls_with_mcp(
+        registry: &Arc<ToolRegistry>,
+        mcp: &Arc<dyn McpClientProvider + Send + Sync>,
+        tool_calls: &[ToolCall],
+        ask: Option<&AskResolution<'_>>,
+    ) -> Vec<ToolResult> {
+        Self::execute_tool_calls_inner(registry, Some(mcp), tool_calls, ask).await
+    }
+
+    async fn execute_tool_calls_inner(
+        registry: &Arc<ToolRegistry>,
+        mcp: Option<&Arc<dyn McpClientProvider + Send + Sync>>,
+        tool_calls: &[ToolCall],
+        ask: Option<&AskResolution<'_>>,
+    ) -> Vec<ToolResult> {
         #[cfg(not(test))]
         const DEFAULT_TOOL_TIMEOUT_SECS: u64 = 30;
         #[cfg(test)]
@@ -2248,6 +2288,7 @@ impl AcpServer {
                 Plan::Run(eff) => eff,
             };
             let registry_arc = Arc::clone(registry);
+            let mcp_opt = mcp.cloned();
             let tool_name = tool_call.name.clone();
             let tool_args = tool_call.arguments.clone();
             let tool_id = tool_call.id.clone();
@@ -2255,6 +2296,41 @@ impl AcpServer {
             let handle = tokio::spawn(async move {
                 let tool_name_inner = tool_name.clone();
                 let tool_id_inner = tool_id.clone();
+
+                // MCP tools (`server__tool`) live outside the registry: when an
+                // MCP client manager is available, route them there instead of
+                // failing with "Tool not found".
+                if let Some(mcp) = mcp_opt.filter(|_| {
+                    registry_arc.get(&tool_name_inner).is_none()
+                        && tool_name_inner.contains("__")
+                }) {
+                    let mcp_result = tokio::time::timeout(
+                        tokio::time::Duration::from_secs(DEFAULT_TOOL_TIMEOUT_SECS),
+                        mcp.execute_tool(&tool_name_inner, tool_args),
+                    )
+                    .await;
+                    return match mcp_result {
+                        Ok(Ok(content)) => ToolResult {
+                            name: tool_name_inner,
+                            content,
+                            is_error: false,
+                            id: tool_id_inner,
+                        },
+                        Ok(Err(e)) => ToolResult {
+                            name: tool_name_inner.clone(),
+                            content: serde_json::json!({ "error": e.to_string() }),
+                            is_error: true,
+                            id: tool_id_inner,
+                        },
+                        Err(_timeout) => ToolResult {
+                            name: tool_name_inner.clone(),
+                            content: serde_json::json!({ "error": format!("Tool execution timed out after {} seconds", DEFAULT_TOOL_TIMEOUT_SECS) }),
+                            is_error: true,
+                            id: tool_id_inner,
+                        },
+                    };
+                }
+
                 let result = tokio::time::timeout(
                     tokio::time::Duration::from_secs(DEFAULT_TOOL_TIMEOUT_SECS),
                     tokio::task::spawn_blocking(move || {
@@ -2453,16 +2529,25 @@ impl AcpServer {
     /// summary in place of them, and retries — bounded by `max_rounds`,
     /// shrinking the kept window each round. Surfaces the original error if
     /// recovery is impossible or summarization itself fails.
-    /// Builds the LLM tool list for the prompt path: built-in registry tools
-    /// plus any tools exposed by currently-connected MCP servers (config- and
+    /// Builds the LLM tool list: built-in registry tools plus any tools
+    /// exposed by currently-connected MCP servers (config- and
     /// session-connected alike, resolved live so newly-connected servers are
-    /// visible). MCP listing failures are logged and skipped rather than
-    /// aborting the turn.
-    async fn build_llm_tool_list(state: &ServerState) -> aisdk::core::tools::ToolList {
-        let mut tool_list = create_tool_list_from_registry(&state.tool_registry);
+    /// visible), plus the schema-only special tools. When `filter` is `Some`,
+    /// only tools whose names appear in it are included — this applies to
+    /// registry tools, MCP tools (namespaced `server__tool`), and the special
+    /// tools alike, so a filter matching nothing yields an empty list. MCP
+    /// listing failures are logged and skipped rather than aborting the turn.
+    async fn build_llm_tool_list(
+        state: &ServerState,
+        filter: Option<&[String]>,
+    ) -> aisdk::core::tools::ToolList {
+        let mut tool_list = create_filtered_tool_list_from_registry(&state.tool_registry, filter);
         match state.mcp_client_manager.list_tools_with_schema().await {
             Ok(mcp_tools) => {
                 for info in mcp_tools {
+                    if filter.is_some_and(|names| !names.contains(&info.name)) {
+                        continue;
+                    }
                     tool_list.add_tool(drift_provider::create_mcp_aisdk_tool(
                         info,
                         Arc::clone(&state.mcp_client_manager),
@@ -2477,32 +2562,39 @@ impl AcpServer {
         // loop. Their placeholder execute is never used — pre-executed results
         // are filtered out and re-run out-of-band where async + SessionManager
         // + prompter are in scope.
-        let ask_user_schema: schemars::Schema =
-            serde_json::from_value(drift_tools::ask_user_tool_schema())
-                .expect("ask_user schema is valid");
-        tool_list.add_tool(drift_provider::create_aisdk_tool(
-            drift_tools::ASK_USER_TOOL_NAME.to_string(),
-            drift_tools::ask_user_tool_description().to_string(),
-            ask_user_schema,
-            |_input| Ok(serde_json::json!({ "note": "intercepted" }).to_string()),
-        ));
-        let plan_schema: schemars::Schema =
-            serde_json::from_value(drift_tools::plan_tool_schema()).expect("plan schema is valid");
-        tool_list.add_tool(drift_provider::create_aisdk_tool(
-            drift_tools::PLAN_TOOL_NAME.to_string(),
-            drift_tools::plan_tool_description().to_string(),
-            plan_schema,
-            |_input| Ok(serde_json::json!({ "note": "intercepted" }).to_string()),
-        ));
-        let compact_schema: schemars::Schema =
-            serde_json::from_value(drift_tools::compact_tool_schema())
-                .expect("compact schema is valid");
-        tool_list.add_tool(drift_provider::create_aisdk_tool(
-            drift_tools::COMPACT_TOOL_NAME.to_string(),
-            drift_tools::compact_tool_description().to_string(),
-            compact_schema,
-            |_input| Ok(serde_json::json!({ "note": "intercepted" }).to_string()),
-        ));
+        if filter.is_none_or(|names| names.iter().any(|n| n == drift_tools::ASK_USER_TOOL_NAME)) {
+            let ask_user_schema: schemars::Schema =
+                serde_json::from_value(drift_tools::ask_user_tool_schema())
+                    .expect("ask_user schema is valid");
+            tool_list.add_tool(drift_provider::create_aisdk_tool(
+                drift_tools::ASK_USER_TOOL_NAME.to_string(),
+                drift_tools::ask_user_tool_description().to_string(),
+                ask_user_schema,
+                |_input| Ok(serde_json::json!({ "note": "intercepted" }).to_string()),
+            ));
+        }
+        if filter.is_none_or(|names| names.iter().any(|n| n == drift_tools::PLAN_TOOL_NAME)) {
+            let plan_schema: schemars::Schema =
+                serde_json::from_value(drift_tools::plan_tool_schema())
+                    .expect("plan schema is valid");
+            tool_list.add_tool(drift_provider::create_aisdk_tool(
+                drift_tools::PLAN_TOOL_NAME.to_string(),
+                drift_tools::plan_tool_description().to_string(),
+                plan_schema,
+                |_input| Ok(serde_json::json!({ "note": "intercepted" }).to_string()),
+            ));
+        }
+        if filter.is_none_or(|names| names.iter().any(|n| n == drift_tools::COMPACT_TOOL_NAME)) {
+            let compact_schema: schemars::Schema =
+                serde_json::from_value(drift_tools::compact_tool_schema())
+                    .expect("compact schema is valid");
+            tool_list.add_tool(drift_provider::create_aisdk_tool(
+                drift_tools::COMPACT_TOOL_NAME.to_string(),
+                drift_tools::compact_tool_description().to_string(),
+                compact_schema,
+                |_input| Ok(serde_json::json!({ "note": "intercepted" }).to_string()),
+            ));
+        }
         tool_list
     }
 
@@ -2512,7 +2604,7 @@ impl AcpServer {
         stream_sink: &Option<tokio::sync::mpsc::UnboundedSender<drift_provider::StreamDelta>>,
         usage_sink: &Option<tokio::sync::mpsc::UnboundedSender<SessionNotification>>,
     ) -> AcpServerResult<drift_provider::GenerateResponse> {
-        let tool_list = Self::build_llm_tool_list(state).await;
+        let tool_list = Self::build_llm_tool_list(state, None).await;
         let mut messages = state.session_manager.get_messages(session_id).await?;
 
         let mut last_err = match Self::call_provider_logged(
@@ -3104,14 +3196,10 @@ impl AcpServer {
             tool_iter += 1;
             let messages = state.session_manager.get_messages(session_id).await?;
 
-            let tool_list = if let Some(ref filter) = step_tools {
-                create_filtered_tool_list_from_registry(
-                    &state.tool_registry,
-                    Some(filter.as_slice()),
-                )
-            } else {
-                create_tool_list_from_registry(&state.tool_registry)
-            };
+            // Registry + MCP tools, narrowed by the step's `tools` filter when
+            // present. A filter matching nothing yields an empty list, which
+            // becomes `None` below so the provider gets no tools at all.
+            let tool_list = Self::build_llm_tool_list(state, step_tools.as_deref()).await;
 
             let tools_option =
                 if tool_list.tools.lock().unwrap().is_empty() { None } else { Some(tool_list) };
@@ -3160,9 +3248,13 @@ impl AcpServer {
                 prompter: p.as_ref(),
                 overlay: overlay.clone(),
             });
-            let tool_results =
-                Self::execute_tool_calls(&state.tool_registry, &response.tool_calls, ask.as_ref())
-                    .await;
+            let tool_results = Self::execute_tool_calls_with_mcp(
+                &state.tool_registry,
+                &state.mcp_client_manager,
+                &response.tool_calls,
+                ask.as_ref(),
+            )
+            .await;
 
             for result in &tool_results {
                 state
@@ -3401,7 +3493,7 @@ impl AcpServer {
             }
         };
 
-        let tool_list = create_tool_list_from_registry(&state.tool_registry);
+        let tool_list = Self::build_llm_tool_list(state, None).await;
         let tools_option =
             if tool_list.tools.lock().unwrap().is_empty() { None } else { Some(tool_list) };
 
@@ -3530,7 +3622,10 @@ mod tests {
     use aisdk::core::messages::Messages;
     use aisdk::core::tools::ToolList;
     use async_trait::async_trait;
-    use drift_provider::{DriftProviderError, DriftProviderResult, GenerateResponse, MockProvider};
+    use drift_provider::{
+        DriftProviderError, DriftProviderResult, GenerateResponse, MockProvider,
+        create_tool_list_from_registry,
+    };
     use drift_tools::Tool as DriftTool;
     use serde_json::Value;
     use serde_json::json;
@@ -6732,7 +6827,7 @@ steps:
             memory: MemoryBinding::empty(),
         };
 
-        let tool_list = AcpServer::build_llm_tool_list(&state).await;
+        let tool_list = AcpServer::build_llm_tool_list(&state, None).await;
         let names: Vec<String> =
             tool_list.tools.lock().unwrap().iter().map(|t| t.name.clone()).collect();
         assert!(
@@ -6741,6 +6836,447 @@ steps:
             names
         );
         assert!(names.contains(&"files__read".to_string()), "mcp tool present: {:?}", names);
+    }
+
+    // ========================================================================
+    // Unified LLM tool-list tests (registry + MCP, with optional name filter)
+    // ========================================================================
+
+    fn mcp_tool_info(name: &str) -> drift_tools::McpToolInfo {
+        drift_tools::McpToolInfo {
+            name: name.to_string(),
+            description: Some(format!("{} tool", name)),
+            input_schema: json!({"type": "object"}),
+        }
+    }
+
+    fn make_state_with_parts(
+        provider: Arc<Mutex<dyn TextGenerator>>,
+        tool_registry: Arc<ToolRegistry>,
+        mcp_client_manager: Arc<dyn McpClientProvider + Send + Sync>,
+    ) -> ServerState {
+        ServerState {
+            provider,
+            tool_registry,
+            mcp_client_manager,
+            session_manager: make_session_manager(),
+            acp_binding: make_acp_binding(),
+            workflow_definition: None,
+            preload_session_id: None,
+            stream: false,
+            compaction: CompactionConfig::default(),
+            context_window: 0,
+            cancellations: Default::default(),
+            turn_timeout: None,
+            model: String::new(),
+            permissions: Default::default(),
+            system_prompt: String::new(),
+            memory: MemoryBinding::empty(),
+        }
+    }
+
+    fn empty_mock_provider() -> Arc<Mutex<dyn TextGenerator>> {
+        Arc::new(Mutex::new(MockProvider::new(vec![])))
+    }
+
+    /// Provider mock that records the tool names passed to
+    /// `generate_text_with_tools` (`None` when no tools were given) and
+    /// replays preset responses in order.
+    struct ToolCapturingProvider {
+        captured: Arc<std::sync::Mutex<Vec<Option<Vec<String>>>>>,
+        responses: std::sync::Mutex<Vec<GenerateResponse>>,
+    }
+
+    impl ToolCapturingProvider {
+        fn new(
+            responses: Vec<GenerateResponse>,
+        ) -> (Self, Arc<std::sync::Mutex<Vec<Option<Vec<String>>>>>) {
+            let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+            (
+                Self {
+                    captured: Arc::clone(&captured),
+                    responses: std::sync::Mutex::new(responses),
+                },
+                captured,
+            )
+        }
+
+        fn next_response(&self) -> DriftProviderResult<GenerateResponse> {
+            let mut responses = self.responses.lock().unwrap();
+            if responses.is_empty() {
+                return Err(DriftProviderError::InitializationError(
+                    "no more mock responses".into(),
+                ));
+            }
+            Ok(responses.remove(0))
+        }
+    }
+
+    #[async_trait]
+    impl TextGenerator for ToolCapturingProvider {
+        async fn generate_text(
+            &mut self,
+            _messages: Messages,
+        ) -> DriftProviderResult<GenerateResponse> {
+            self.next_response()
+        }
+
+        async fn generate_text_with_tools(
+            &mut self,
+            _messages: Messages,
+            tools: Option<ToolList>,
+        ) -> DriftProviderResult<GenerateResponse> {
+            let names = tools.map(|list| {
+                list.tools.lock().unwrap().iter().map(|t| t.name.clone()).collect::<Vec<_>>()
+            });
+            self.captured.lock().unwrap().push(names);
+            self.next_response()
+        }
+    }
+
+    /// MCP mock that lists preset tools and records `execute_tool` calls,
+    /// returning a preset result.
+    struct ExecutingMcpClient {
+        tools: Vec<drift_tools::McpToolInfo>,
+        result: Value,
+        executed: Arc<std::sync::Mutex<Vec<(String, Value)>>>,
+    }
+
+    impl ExecutingMcpClient {
+        fn new(
+            tools: Vec<drift_tools::McpToolInfo>,
+            result: Value,
+        ) -> (Self, Arc<std::sync::Mutex<Vec<(String, Value)>>>) {
+            let executed = Arc::new(std::sync::Mutex::new(Vec::new()));
+            (Self { tools, result, executed: Arc::clone(&executed) }, executed)
+        }
+    }
+
+    impl McpClientProvider for ExecutingMcpClient {
+        fn execute_tool<'a>(
+            &'a self,
+            tool_name: &'a str,
+            arguments: Value,
+        ) -> Pin<Box<dyn Future<Output = Result<Value, drift_tools::McpError>> + Send + 'a>>
+        {
+            self.executed.lock().unwrap().push((tool_name.to_string(), arguments));
+            let result = self.result.clone();
+            Box::pin(async move { Ok(result) })
+        }
+
+        fn list_tools_with_schema<'a>(
+            &'a self,
+        ) -> Pin<
+            Box<
+                dyn Future<Output = Result<Vec<drift_tools::McpToolInfo>, drift_tools::McpError>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            let tools = self.tools.clone();
+            Box::pin(async move { Ok(tools) })
+        }
+
+        fn connect_stdio<'a>(
+            &'a self,
+            _name: String,
+            _command: String,
+            _args: Vec<String>,
+        ) -> Pin<Box<dyn Future<Output = Result<(), drift_tools::McpError>> + Send + 'a>> {
+            Box::pin(async move { Ok(()) })
+        }
+
+        fn connect_http<'a>(
+            &'a self,
+            _name: String,
+            _url: String,
+            _auth_header: Option<String>,
+        ) -> Pin<Box<dyn Future<Output = Result<(), drift_tools::McpError>> + Send + 'a>> {
+            Box::pin(async move { Ok(()) })
+        }
+
+        fn disconnect<'a>(
+            &'a self,
+            _name: String,
+        ) -> Pin<Box<dyn Future<Output = Result<(), drift_tools::McpError>> + Send + 'a>> {
+            Box::pin(async move { Ok(()) })
+        }
+    }
+
+    fn agent_turn_step(config: serde_json::Value) -> drift_core::workflow::Step {
+        drift_core::workflow::Step {
+            id: "agent_step".to_string(),
+            step_type: StepType::AgentTurn,
+            config,
+            transitions: vec![],
+        }
+    }
+
+    fn no_globals() -> WorkflowGlobals {
+        WorkflowGlobals { tools: None, max_tool_iterations: None, timeout_seconds: None }
+    }
+
+    async fn session_with_user_message(state: &ServerState, id: &str) -> DriftSessionId {
+        let session_id = DriftSessionId(id.to_string());
+        state.session_manager.create_session_with_id(&session_id.0, "test".to_string()).await;
+        state
+            .session_manager
+            .add_message(&session_id, Message::User("Test message".into()))
+            .await
+            .unwrap();
+        session_id
+    }
+
+    fn text_only_response(text: &str) -> GenerateResponse {
+        GenerateResponse {
+            text: text.to_string(),
+            tool_calls: vec![],
+            is_finished: true,
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn build_llm_tool_list_filter_applies_to_mcp_registry_and_special_tools() {
+        let mcp = RecordingMcpClient::new(vec![
+            mcp_tool_info("contexts__status"),
+            mcp_tool_info("files__read"),
+        ]);
+        let mut registry = ToolRegistry::new();
+        registry.register("directory_create", drift_tools::DirectoryCreateTool);
+        registry.register("mock_tool", MockTool);
+        let state =
+            make_state_with_parts(empty_mock_provider(), Arc::new(registry), Arc::new(mcp));
+
+        let filter = vec!["contexts__status".to_string(), "mock_tool".to_string()];
+        let tool_list = AcpServer::build_llm_tool_list(&state, Some(&filter)).await;
+        let names: Vec<String> =
+            tool_list.tools.lock().unwrap().iter().map(|t| t.name.clone()).collect();
+
+        assert!(
+            names.contains(&"contexts__status".to_string()),
+            "named MCP tool included: {:?}",
+            names
+        );
+        assert!(
+            names.contains(&"mock_tool".to_string()),
+            "named registry tool included: {:?}",
+            names
+        );
+        assert!(
+            !names.contains(&"files__read".to_string()),
+            "unnamed MCP tool excluded: {:?}",
+            names
+        );
+        assert!(
+            !names.contains(&"directory_create".to_string()),
+            "unnamed registry tool excluded: {:?}",
+            names
+        );
+        assert!(
+            !names.contains(&drift_tools::ASK_USER_TOOL_NAME.to_string()),
+            "special tools excluded by filter: {:?}",
+            names
+        );
+        assert_eq!(names.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn build_llm_tool_list_filter_matching_nothing_yields_empty_list() {
+        let mcp = RecordingMcpClient::new(vec![mcp_tool_info("contexts__status")]);
+        let mut registry = ToolRegistry::new();
+        registry.register("mock_tool", MockTool);
+        let state =
+            make_state_with_parts(empty_mock_provider(), Arc::new(registry), Arc::new(mcp));
+
+        let filter = vec!["nonexistent_tool".to_string()];
+        let tool_list = AcpServer::build_llm_tool_list(&state, Some(&filter)).await;
+        assert!(tool_list.tools.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn agent_turn_exposes_mcp_tools_to_provider() {
+        let (capturing, captured) = ToolCapturingProvider::new(vec![text_only_response("done")]);
+        let provider: Arc<Mutex<dyn TextGenerator>> = Arc::new(Mutex::new(capturing));
+        let mcp = RecordingMcpClient::new(vec![mcp_tool_info("contexts__status")]);
+        let state = make_state_with_parts(
+            provider,
+            Arc::new(ToolRegistry::new()),
+            Arc::new(mcp),
+        );
+        let session_id = session_with_user_message(&state, "agent-turn-mcp-tools").await;
+
+        let result = AcpServer::execute_agent_turn(
+            &state,
+            &session_id,
+            &agent_turn_step(json!({})),
+            &no_globals(),
+            None,
+        )
+        .await;
+        assert!(result.is_ok());
+
+        let calls = captured.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        let names = calls[0].as_ref().expect("tools passed to provider");
+        assert!(
+            names.contains(&"contexts__status".to_string()),
+            "mcp tool exposed in workflow step: {:?}",
+            names
+        );
+    }
+
+    #[tokio::test]
+    async fn agent_turn_step_tools_filter_covers_mcp_tools() {
+        let (capturing, captured) = ToolCapturingProvider::new(vec![text_only_response("done")]);
+        let provider: Arc<Mutex<dyn TextGenerator>> = Arc::new(Mutex::new(capturing));
+        let mcp = RecordingMcpClient::new(vec![
+            mcp_tool_info("contexts__status"),
+            mcp_tool_info("files__read"),
+        ]);
+        let state = make_state_with_parts(
+            provider,
+            Arc::new(ToolRegistry::new()),
+            Arc::new(mcp),
+        );
+        let session_id = session_with_user_message(&state, "agent-turn-mcp-filter").await;
+
+        let step = agent_turn_step(json!({ "tools": ["contexts__status"] }));
+        let result =
+            AcpServer::execute_agent_turn(&state, &session_id, &step, &no_globals(), None).await;
+        assert!(result.is_ok());
+
+        let calls = captured.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        let names = calls[0].as_ref().expect("tools passed to provider");
+        assert!(
+            names.contains(&"contexts__status".to_string()),
+            "filtered-in MCP tool present: {:?}",
+            names
+        );
+        assert!(
+            !names.contains(&"files__read".to_string()),
+            "filtered-out MCP tool absent: {:?}",
+            names
+        );
+    }
+
+    #[tokio::test]
+    async fn agent_turn_filter_matching_nothing_passes_no_tools() {
+        let (capturing, captured) = ToolCapturingProvider::new(vec![text_only_response("done")]);
+        let provider: Arc<Mutex<dyn TextGenerator>> = Arc::new(Mutex::new(capturing));
+        let mcp = RecordingMcpClient::new(vec![mcp_tool_info("contexts__status")]);
+        let mut registry = ToolRegistry::new();
+        registry.register("mock_tool", MockTool);
+        let state = make_state_with_parts(provider, Arc::new(registry), Arc::new(mcp));
+        let session_id = session_with_user_message(&state, "agent-turn-empty-filter").await;
+
+        let step = agent_turn_step(json!({ "tools": ["nonexistent_tool"] }));
+        let result =
+            AcpServer::execute_agent_turn(&state, &session_id, &step, &no_globals(), None).await;
+        assert!(result.is_ok());
+
+        let calls = captured.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].is_none(), "empty filtered list must become None: {:?}", calls[0]);
+    }
+
+    #[tokio::test]
+    async fn agent_turn_executes_mcp_tool_calls_via_manager() {
+        let tool_call = ToolCall {
+            name: "contexts__status".to_string(),
+            arguments: json!({}),
+            id: Some("call-1".to_string()),
+        };
+        let responses = vec![
+            GenerateResponse {
+                text: String::new(),
+                tool_calls: vec![tool_call],
+                is_finished: false,
+                ..Default::default()
+            },
+            text_only_response("final"),
+        ];
+        let (capturing, _captured) = ToolCapturingProvider::new(responses);
+        let provider: Arc<Mutex<dyn TextGenerator>> = Arc::new(Mutex::new(capturing));
+        let (mcp, executed) =
+            ExecutingMcpClient::new(vec![mcp_tool_info("contexts__status")], json!({"ok": true}));
+        let state = make_state_with_parts(
+            provider,
+            Arc::new(ToolRegistry::new()),
+            Arc::new(mcp),
+        );
+        let session_id = session_with_user_message(&state, "agent-turn-mcp-exec").await;
+
+        let result = AcpServer::execute_agent_turn(
+            &state,
+            &session_id,
+            &agent_turn_step(json!({})),
+            &no_globals(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(result.success);
+        assert_eq!(result.text, "final");
+
+        let executed = executed.lock().unwrap();
+        assert_eq!(executed.len(), 1, "MCP tool routed to the client manager");
+        assert_eq!(executed[0].0, "contexts__status");
+        assert_eq!(executed[0].1, json!({}));
+    }
+
+    #[tokio::test]
+    async fn execute_acp_session_exposes_mcp_tools_to_provider() {
+        let (capturing, captured) = ToolCapturingProvider::new(vec![text_only_response("done")]);
+        let provider: Arc<Mutex<dyn TextGenerator>> = Arc::new(Mutex::new(capturing));
+        let mcp = RecordingMcpClient::new(vec![mcp_tool_info("contexts__status")]);
+        let state = make_state_with_parts(
+            provider,
+            Arc::new(ToolRegistry::new()),
+            Arc::new(mcp),
+        );
+        let session_id = DriftSessionId("parent-mcp-tools".to_string());
+
+        let step = drift_core::workflow::Step {
+            id: "acp_step".to_string(),
+            step_type: StepType::AcpSession,
+            config: json!({ "prompt": "Hello" }),
+            transitions: vec![],
+        };
+
+        let result = AcpServer::execute_acp_session(&state, &session_id, &step).await;
+        assert!(result.is_ok());
+        assert!(result.unwrap().success);
+
+        let calls = captured.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        let names = calls[0].as_ref().expect("tools passed to provider");
+        assert!(
+            names.contains(&"contexts__status".to_string()),
+            "mcp tool exposed in sub-session step: {:?}",
+            names
+        );
+    }
+
+    #[tokio::test]
+    async fn initialize_meta_tool_names_includes_connected_mcp_tools() {
+        let mcp = RecordingMcpClient::new(vec![mcp_tool_info("contexts__status")]);
+        let mut registry = ToolRegistry::new();
+        registry.register("mock_tool", MockTool);
+        let state =
+            make_state_with_parts(empty_mock_provider(), Arc::new(registry), Arc::new(mcp));
+
+        let names = AcpServer::initialize_meta_tool_names(&state).await;
+        assert!(names.contains(&"mock_tool".to_string()), "registry tool: {:?}", names);
+        assert!(
+            names.contains(&"contexts__status".to_string()),
+            "mcp tool in initialize _meta: {:?}",
+            names
+        );
+        let mut sorted = names.clone();
+        sorted.sort();
+        assert_eq!(names, sorted, "names sorted");
     }
 
     #[tokio::test]
