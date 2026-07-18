@@ -21,9 +21,10 @@ use agent_client_protocol::schema::{
     ToolCallId, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind as AcpToolKind,
 };
 use agent_client_protocol::{
-    Agent, Client, ConnectionTo, Dispatch, Error as AcpError, Stdio, on_receive_notification,
+    Agent, ByteStreams, Client, ConnectionTo, Dispatch, Error as AcpError, on_receive_notification,
     on_receive_request,
 };
+use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 use aisdk::core::language_model::LanguageModelResponseContentType;
 use aisdk::core::messages::Message;
 use aisdk::core::tools::{ToolCallInfo, ToolResultInfo as AisdkToolResultInfo};
@@ -787,7 +788,7 @@ impl AcpServer {
                         // return, so awaiting the prompt here would make
                         // cancellation impossible.
                         let spawn_conn = connection.clone();
-                        connection.spawn(async move {
+                        if let Err(e) = connection.spawn(async move {
                             // Backstop for panics in the pre/post-turn plumbing
                             // (the turn itself has its own catch_unwind):
                             // spawned tasks run on the connection's dispatch
@@ -806,7 +807,17 @@ impl AcpServer {
                                 );
                             }
                             Ok::<(), AcpError>(())
-                        })?;
+                        }) {
+                            // The connection is already broken (transport write
+                            // failure, e.g. EAGAIN from a full stdout pipe). Log
+                            // and return Ok so the dispatch loop stays alive: a
+                            // returned Err from a request handler would also shut
+                            // down the server.
+                            error!(
+                                "Failed to spawn prompt handler: connection broken ({e}); \
+                                 dropping request"
+                            );
+                        }
                         Ok(())
                     }
                 },
@@ -843,7 +854,18 @@ impl AcpServer {
                 },
                 agent_client_protocol::on_receive_dispatch!(),
             )
-            .connect_to(Stdio::new())
+            // Use tokio's blocking stdout/stdin rather than ACP's Stdio (which
+            // wraps stdout in `blocking::Unblock` → O_NONBLOCK). When the pipe
+            // buffer fills because the peer isn't reading fast enough, a
+            // non-blocking write fails with EAGAIN (os error 35), which
+            // propagates through the transport task and kills the JSON-RPC
+            // server.  tokio's stdout handles backpressure by blocking in
+            // `spawn_blocking` instead — the process stays alive and recovers
+            // once the peer catches up.
+            .connect_to(ByteStreams::new(
+                tokio::io::stdout().compat_write(),
+                tokio::io::stdin().compat(),
+            ))
             .await
             .map_err(AcpServerError::ProtocolError)?;
 
