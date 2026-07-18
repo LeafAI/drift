@@ -223,6 +223,13 @@ pub(crate) struct AcpArgs {
     /// drift looks in the right `~/.drift/sessions/<derived-cwd>/` folder.
     #[arg(long)]
     cwd: Option<String>,
+
+    /// Comma-separated profile names from config (~/.drift/config.yaml) to
+    /// activate. Profiles supply environment-level configuration (HTTP proxy,
+    /// env vars) that complements — but never overrides — the provider config.
+    /// Merged left-to-right; later profiles win on field collisions.
+    #[arg(long = "profiles", short = 'P', value_delimiter = ',')]
+    profiles: Vec<String>,
 }
 
 #[derive(Parser, Debug)]
@@ -424,6 +431,16 @@ async fn run_acp(args: AcpArgs) -> Result<(), Box<dyn Error>> {
     )?;
     tracing::info!("Active agent: {}", active_agent.name);
     let stream = args.stream || cfg.stream;
+
+    // Apply profiles before building the provider client (env vars must be set
+    // before reqwest::ClientBuilder reads them).
+    let (profile_http_proxy, profile_https_proxy, profile_env) =
+        cfg.resolve_profiles(&args.profiles)?;
+    for (k, v) in &profile_env {
+        // SAFETY: called early in startup before any threads read these vars.
+        unsafe { std::env::set_var(k, v) };
+    }
+
     let provider_name = cfg.resolve_provider(args.provider.as_deref());
     let provider_type = cfg
         .providers
@@ -459,6 +476,13 @@ async fn run_acp(args: AcpArgs) -> Result<(), Box<dyn Error>> {
 
     if let Some(url) = base_url {
         provider_config = provider_config.with_base_url(url);
+    }
+
+    if let Some(ref url) = profile_http_proxy {
+        provider_config = provider_config.with_http_proxy(url);
+    }
+    if let Some(ref url) = profile_https_proxy {
+        provider_config = provider_config.with_https_proxy(url);
     }
 
     let workflow_definition = match WorkflowLoader::new().load(&args.r#loop) {

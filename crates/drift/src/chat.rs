@@ -39,6 +39,16 @@ async fn build_chat_state(args: &AcpArgs) -> Result<ServerState, Box<dyn Error>>
     )?;
 
     let stream = args.stream || cfg.stream;
+
+    // Apply profiles before building the provider client (env vars must be set
+    // before reqwest::ClientBuilder reads them).
+    let (profile_http_proxy, profile_https_proxy, profile_env) =
+        cfg.resolve_profiles(&args.profiles)?;
+    for (k, v) in &profile_env {
+        // SAFETY: called early in startup before any threads read these vars.
+        unsafe { std::env::set_var(k, v) };
+    }
+
     let provider_name = cfg.resolve_provider(args.provider.as_deref());
     let provider_type = cfg
         .providers
@@ -68,6 +78,13 @@ async fn build_chat_state(args: &AcpArgs) -> Result<ServerState, Box<dyn Error>>
     }
     if let Some(url) = base_url {
         provider_config = provider_config.with_base_url(url);
+    }
+
+    if let Some(ref url) = profile_http_proxy {
+        provider_config = provider_config.with_http_proxy(url);
+    }
+    if let Some(ref url) = profile_https_proxy {
+        provider_config = provider_config.with_https_proxy(url);
     }
 
     let memory_binding = MemoryBinding::new(&cwd).unwrap_or_else(MemoryBinding::empty);
