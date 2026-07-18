@@ -158,6 +158,12 @@ pub(crate) async fn run_chat(args: AcpArgs) -> Result<(), Box<dyn Error>> {
                 .await;
         }
     }
+
+    // Route tracing output to the session's drift.log (same as ACP mode).
+    crate::log_writer::set_session_log(
+        state.session_manager.session_log_path(&session_id).await,
+    );
+
     // Covers both a brand-new session and a restored session whose disk
     // state has metadata.json but no messages.json (e.g. a session from
     // before messages were persisted after each turn) — either way it needs
