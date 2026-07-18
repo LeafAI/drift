@@ -26,6 +26,7 @@ assets = [
 [dependencies]
 clap = { workspace = true }
 tokio = { workspace = true }
+tokio-util = { workspace = true }
 futures = "0.3"
 drift-core = { path = "../drift-core" }
 drift-provider = { path = "../drift-provider" }
