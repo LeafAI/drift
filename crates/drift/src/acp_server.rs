@@ -1900,7 +1900,13 @@ impl AcpServer {
                 let gap_results = if gap_calls.is_empty() {
                     Vec::new()
                 } else {
-                    Self::execute_tool_calls(&state.tool_registry, &gap_calls, Some(&ask)).await
+                    Self::execute_tool_calls_with_mcp(
+                        &state.tool_registry,
+                        &state.mcp_client_manager,
+                        &gap_calls,
+                        Some(&ask),
+                    )
+                    .await
                 };
 
                 // Reassemble in original tool-call order.
@@ -1929,8 +1935,13 @@ impl AcpServer {
                     }
                 }
                 if !fallback_calls.is_empty() {
-                    let fallback =
-                        Self::execute_tool_calls(&state.tool_registry, &fallback_calls, None).await;
+                    let fallback = Self::execute_tool_calls_with_mcp(
+                        &state.tool_registry,
+                        &state.mcp_client_manager,
+                        &fallback_calls,
+                        None,
+                    )
+                    .await;
                     for (idx, result) in fallback_indices.into_iter().zip(fallback) {
                         by_index.insert(idx, result);
                     }
@@ -1943,7 +1954,13 @@ impl AcpServer {
             } else if !normal_pre.is_empty() {
                 normal_pre
             } else {
-                Self::execute_tool_calls(&state.tool_registry, &normal_calls, None).await
+                Self::execute_tool_calls_with_mcp(
+                    &state.tool_registry,
+                    &state.mcp_client_manager,
+                    &normal_calls,
+                    None,
+                )
+                .await
             };
 
             // Execute special calls out-of-band and append results.
@@ -2181,7 +2198,9 @@ impl AcpServer {
     /// run via `execute_checked_with` with an effective set that allows exactly
     /// the resolved permissions, and denied calls become permission-error
     /// results without executing. When `ask` is `None`, behavior is identical
-    /// to the historical path (`execute_checked`).
+    /// to the historical path (`execute_checked`). Only used by tests — all
+    /// production call sites route through [`Self::execute_tool_calls_with_mcp`].
+    #[cfg(test)]
     async fn execute_tool_calls(
         registry: &Arc<ToolRegistry>,
         tool_calls: &[ToolCall],
@@ -7224,6 +7243,136 @@ steps:
         assert_eq!(executed.len(), 1, "MCP tool routed to the client manager");
         assert_eq!(executed[0].0, "contexts__status");
         assert_eq!(executed[0].1, json!({}));
+    }
+
+    /// Main turn loop: when the provider returns an MCP tool call with no
+    /// pre-executed inline result, the loop must route execution through the
+    /// MCP client manager instead of failing with "Tool not found".
+    #[tokio::test]
+    async fn main_loop_executes_mcp_tool_calls_via_manager() {
+        let tool_call = ToolCall {
+            name: "contexts__status".to_string(),
+            arguments: json!({}),
+            id: Some("call-1".to_string()),
+        };
+        let mut q = std::collections::VecDeque::new();
+        q.push_back(Ok(GenerateResponse {
+            text: String::new(),
+            tool_calls: vec![tool_call],
+            is_finished: false,
+            ..Default::default()
+        }));
+        q.push_back(Ok(text_only_response("final")));
+        let provider = QueueProvider { results: std::sync::Mutex::new(q) };
+        let (mcp, executed) =
+            ExecutingMcpClient::new(vec![mcp_tool_info("contexts__status")], json!({"ok": true}));
+        let state = make_state_with_parts(
+            Arc::new(Mutex::new(provider)),
+            Arc::new(ToolRegistry::new()),
+            Arc::new(mcp),
+        );
+        let session_id = session_with_user_message(&state, "main-loop-mcp-exec").await;
+
+        let out = AcpServer::run_tool_calling_loop(state, &session_id, None, None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(out, "final");
+
+        let executed = executed.lock().unwrap();
+        assert_eq!(executed.len(), 1, "MCP tool routed to the client manager");
+        assert_eq!(executed[0].0, "contexts__status");
+        assert_eq!(executed[0].1, json!({}));
+    }
+
+    /// Ask mode: MCP tools carry no registry permissions, so they must not
+    /// trigger a permission prompt — they execute via the client manager.
+    #[tokio::test]
+    async fn main_loop_ask_mode_executes_mcp_tool_without_prompting() {
+        let tool_call = ToolCall {
+            name: "contexts__status".to_string(),
+            arguments: json!({}),
+            id: Some("call-1".to_string()),
+        };
+        let mut q = std::collections::VecDeque::new();
+        q.push_back(Ok(GenerateResponse {
+            text: String::new(),
+            tool_calls: vec![tool_call],
+            is_finished: false,
+            ..Default::default()
+        }));
+        q.push_back(Ok(text_only_response("final")));
+        let provider = QueueProvider { results: std::sync::Mutex::new(q) };
+        let (mcp, executed) =
+            ExecutingMcpClient::new(vec![mcp_tool_info("contexts__status")], json!({"ok": true}));
+        let mut state = make_state_with_parts(
+            Arc::new(Mutex::new(provider)),
+            Arc::new(ToolRegistry::new()),
+            Arc::new(mcp),
+        );
+        state.permissions.mode = crate::config::PermissionMode::Ask;
+        let session_id = session_with_user_message(&state, "main-loop-mcp-ask").await;
+
+        let asks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let prompter = ScriptedPrompter {
+            decision: drift_tools::PromptDecision::AllowOnce,
+            asks: asks.clone(),
+        };
+        let out = AcpServer::run_tool_calling_loop(
+            state,
+            &session_id,
+            None,
+            None,
+            Some(std::sync::Arc::new(prompter)),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out, "final");
+
+        let executed = executed.lock().unwrap();
+        assert_eq!(executed.len(), 1, "MCP tool executed via the client manager");
+        assert_eq!(executed[0].0, "contexts__status");
+        assert_eq!(
+            asks.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "MCP tools have no registry permissions and must not prompt"
+        );
+    }
+
+    /// Ask-aware execution path: an MCP tool passed with `Some(&ask)` resolves
+    /// zero required permissions, prompts nothing, and runs via the manager.
+    #[tokio::test]
+    async fn ask_execution_path_runs_mcp_tool_via_manager_without_prompting() {
+        let registry: std::sync::Arc<ToolRegistry> = std::sync::Arc::new(ToolRegistry::new());
+        let base = drift_core::permissions::PermissionSet::new();
+        let asks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let prompter = ScriptedPrompter {
+            decision: drift_tools::PromptDecision::AllowOnce,
+            asks: asks.clone(),
+        };
+        let overlay = std::sync::Arc::new(tokio::sync::Mutex::new(
+            drift_tools::SessionPermissionOverlay::default(),
+        ));
+        let ask = AskResolution { base: &base, prompter: &prompter, overlay };
+
+        let (mcp, executed) =
+            ExecutingMcpClient::new(vec![mcp_tool_info("contexts__status")], json!({"ok": true}));
+        let mcp: std::sync::Arc<dyn McpClientProvider + Send + Sync> = std::sync::Arc::new(mcp);
+        let calls = vec![ToolCall {
+            name: "contexts__status".to_string(),
+            arguments: json!({}),
+            id: Some("c1".to_string()),
+        }];
+        let r =
+            AcpServer::execute_tool_calls_with_mcp(&registry, &mcp, &calls, Some(&ask)).await;
+        assert!(!r[0].is_error, "MCP call must succeed: {:?}", r[0].content);
+        assert_eq!(r[0].content, json!({"ok": true}));
+        assert_eq!(executed.lock().unwrap().len(), 1);
+        assert_eq!(
+            asks.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "no permission prompt for MCP tools"
+        );
     }
 
     #[tokio::test]
