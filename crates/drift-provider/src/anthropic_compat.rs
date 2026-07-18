@@ -185,12 +185,14 @@ impl AnthropicCompatClient {
     fn build_http_client(&self) -> DriftProviderResult<reqwest::Client> {
         let mut builder = reqwest::Client::builder();
         if let Some(ref url) = self.http_proxy {
+            tracing::info!("Using HTTP proxy: {url}");
             let proxy = reqwest::Proxy::http(url).map_err(|e| {
                 DriftProviderError::InitializationError(format!("bad http_proxy URL: {e}"))
             })?;
             builder = builder.proxy(proxy);
         }
         if let Some(ref url) = self.https_proxy {
+            tracing::info!("Using HTTPS proxy: {url}");
             let proxy = reqwest::Proxy::https(url).map_err(|e| {
                 DriftProviderError::InitializationError(format!("bad https_proxy URL: {e}"))
             })?;
