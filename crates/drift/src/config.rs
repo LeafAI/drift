@@ -42,6 +42,11 @@ pub struct DriftConfig {
     #[serde(default)]
     pub providers: HashMap<String, ProviderConfig>,
 
+    /// Named profiles for environment-level configuration (proxy, env vars).
+    /// Applied via --profiles CLI flag; merged left-to-right.
+    #[serde(default)]
+    pub profiles: HashMap<String, ProfileConfig>,
+
     /// Tool permission policy. Absent → allow everything (backward compatible).
     #[serde(default)]
     pub permissions: Option<PermissionsConfig>,
@@ -186,6 +191,22 @@ impl ProviderConfig {
     pub fn effective_type(&self, key_name: &str) -> String {
         self.r#type.clone().unwrap_or_else(|| key_name.to_string())
     }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ProfileConfig {
+    /// HTTP proxy URL passed to reqwest::Proxy::http() at client-creation time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_proxy: Option<String>,
+
+    /// HTTPS proxy URL passed to reqwest::Proxy::https() at client-creation time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub https_proxy: Option<String>,
+
+    /// Arbitrary environment variables set before the provider client is
+    /// created. Subprocesses (shell_exec) inherit these naturally.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub env: HashMap<String, String>,
 }
 
 /// Reactive context-compaction policy. On by default: enabling only changes
@@ -377,6 +398,32 @@ impl DriftConfig {
         cli_url
             .map(String::from)
             .or_else(|| self.providers.get(provider).and_then(|p| p.base_url.clone()))
+    }
+
+    /// Resolve --profiles p1,p2,... into merged proxy URLs and env vars.
+    /// Returns (http_proxy, https_proxy, merged_env).
+    /// Profiles merge left-to-right: later wins on field collision.
+    pub fn resolve_profiles(
+        &self,
+        names: &[String],
+    ) -> Result<(Option<String>, Option<String>, HashMap<String, String>), String> {
+        let mut http_proxy: Option<String> = None;
+        let mut https_proxy: Option<String> = None;
+        let mut merged_env = HashMap::new();
+        for name in names {
+            let p = self
+                .profiles
+                .get(name)
+                .ok_or_else(|| format!("profile {name:?} not found in config"))?;
+            if p.http_proxy.is_some() {
+                http_proxy = p.http_proxy.clone();
+            }
+            if p.https_proxy.is_some() {
+                https_proxy = p.https_proxy.clone();
+            }
+            merged_env.extend(p.env.clone());
+        }
+        Ok((http_proxy, https_proxy, merged_env))
     }
 }
 
@@ -702,5 +749,111 @@ permissions:
         assert_eq!(cfg.memory.project_capacity, 500);
         assert_eq!(cfg.memory.session_capacity, 100);
         assert!(!cfg.memory.cleanup_session_on_exit);
+    }
+
+    #[test]
+    fn test_profile_config_parse_full() {
+        let yaml = r#"
+profiles:
+  cn:
+    http_proxy: "http://127.0.0.1:7890"
+    https_proxy: "http://127.0.0.1:7890"
+    env:
+      NO_PROXY: "localhost"
+"#;
+        let cfg: DriftConfig = serde_yaml::from_str(yaml).unwrap();
+        let p = cfg.profiles.get("cn").unwrap();
+        assert_eq!(p.http_proxy.as_deref(), Some("http://127.0.0.1:7890"));
+        assert_eq!(p.https_proxy.as_deref(), Some("http://127.0.0.1:7890"));
+        assert_eq!(p.env.get("NO_PROXY").map(|s| s.as_str()), Some("localhost"));
+    }
+
+    #[test]
+    fn test_profile_config_parse_empty() {
+        let yaml = "profiles:\n  cn: {}\n";
+        let cfg: DriftConfig = serde_yaml::from_str(yaml).unwrap();
+        let p = cfg.profiles.get("cn").unwrap();
+        assert!(p.http_proxy.is_none());
+        assert!(p.https_proxy.is_none());
+        assert!(p.env.is_empty());
+    }
+
+    #[test]
+    fn test_profile_config_parse_partial() {
+        let yaml = r#"
+profiles:
+  cn:
+    http_proxy: "http://127.0.0.1:8080"
+"#;
+        let cfg: DriftConfig = serde_yaml::from_str(yaml).unwrap();
+        let p = cfg.profiles.get("cn").unwrap();
+        assert_eq!(p.http_proxy.as_deref(), Some("http://127.0.0.1:8080"));
+        assert!(p.https_proxy.is_none());
+    }
+
+    #[test]
+    fn test_resolve_profiles_single() {
+        let yaml = r#"
+profiles:
+  cn:
+    http_proxy: "http://127.0.0.1:7890"
+    env:
+      FOO: "bar"
+"#;
+        let cfg: DriftConfig = serde_yaml::from_str(yaml).unwrap();
+        let (hp, hsp, env) = cfg
+            .resolve_profiles(&["cn".into()])
+            .expect("should resolve");
+        assert_eq!(hp.as_deref(), Some("http://127.0.0.1:7890"));
+        assert!(hsp.is_none());
+        assert_eq!(env.get("FOO").map(|s| s.as_str()), Some("bar"));
+    }
+
+    #[test]
+    fn test_resolve_profiles_merge_override() {
+        let yaml = r#"
+profiles:
+  a:
+    http_proxy: "http://a:1111"
+    env:
+      KEY: "from-a"
+  b:
+    http_proxy: "http://b:2222"
+    env:
+      KEY: "from-b"
+      EXTRA: "from-b-too"
+"#;
+        let cfg: DriftConfig = serde_yaml::from_str(yaml).unwrap();
+        let (hp, _hsp, env) = cfg
+            .resolve_profiles(&["a".into(), "b".into()])
+            .expect("should resolve");
+        // b wins (later in list)
+        assert_eq!(hp.as_deref(), Some("http://b:2222"));
+        assert_eq!(env.get("KEY").map(|s| s.as_str()), Some("from-b"));
+        assert_eq!(env.get("EXTRA").map(|s| s.as_str()), Some("from-b-too"));
+    }
+
+    #[test]
+    fn test_resolve_profiles_unknown_error() {
+        let cfg = DriftConfig::default();
+        let err = cfg
+            .resolve_profiles(&["nonexistent".into()])
+            .expect_err("should fail");
+        assert!(err.contains("nonexistent"), "got: {err}");
+    }
+
+    #[test]
+    fn test_resolve_profiles_empty_input() {
+        let cfg = DriftConfig::default();
+        let (hp, hsp, env) = cfg.resolve_profiles(&[]).expect("empty ok");
+        assert!(hp.is_none());
+        assert!(hsp.is_none());
+        assert!(env.is_empty());
+    }
+
+    #[test]
+    fn test_no_profiles_section_defaults_to_empty_map() {
+        let cfg = DriftConfig::default();
+        assert!(cfg.profiles.is_empty());
     }
 }
