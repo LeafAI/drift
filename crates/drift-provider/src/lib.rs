@@ -568,6 +568,11 @@ pub struct DriftProviderConfig {
     /// `Proxy::https(url)`. Applied from the active profile at startup.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub https_proxy: Option<String>,
+
+    /// Authentication type: "api-key" (default) sends `x-api-key` header,
+    /// "bearer" sends `Authorization: Bearer <token>` (for OAuth tokens).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_type: Option<String>,
 }
 
 impl DriftProviderConfig {
@@ -585,6 +590,7 @@ impl DriftProviderConfig {
             flatten_tool_messages: false,
             http_proxy: None,
             https_proxy: None,
+            auth_type: None,
         }
     }
 
@@ -643,6 +649,12 @@ impl DriftProviderConfig {
     /// Sets an HTTPS proxy URL for the reqwest client (from profile).
     pub fn with_https_proxy(mut self, url: impl Into<String>) -> Self {
         self.https_proxy = Some(url.into());
+        self
+    }
+
+    /// Sets the authentication type ("api-key" or "bearer").
+    pub fn with_auth_type(mut self, auth_type: impl Into<String>) -> Self {
+        self.auth_type = Some(auth_type.into());
         self
     }
 
@@ -854,6 +866,9 @@ impl DriftProvider {
         }
         if let Some(ref url) = config.https_proxy {
             client = client.with_https_proxy(url.clone());
+        }
+        if let Some(ref auth_type) = config.auth_type {
+            client = client.with_auth_type(auth_type.clone());
         }
         Ok(ProviderEnum::AnthropicCompatible(client))
     }

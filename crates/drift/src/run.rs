@@ -378,6 +378,10 @@ pub async fn run_script(args: RunArgs) -> Result<(), Box<dyn std::error::Error>>
         provider_builder = provider_builder.with_base_url(base_url);
     }
 
+    if let Some(auth_type) = cfg.providers.get(&provider_name).and_then(|p| p.auth_type.clone()) {
+        provider_builder = provider_builder.with_auth_type(auth_type);
+    }
+
     if let Some(ref url) = profile_http_proxy {
         provider_builder = provider_builder.with_http_proxy(url);
     }
