@@ -145,6 +145,12 @@ pub struct ProviderConfig {
     #[serde(default)]
     pub api_key: Option<String>,
 
+    /// Authentication type for this provider.
+    /// - "api-key" (default): sends `x-api-key` header
+    /// - "bearer": sends `Authorization: Bearer <token>` header (OAuth tokens)
+    #[serde(default)]
+    pub auth_type: Option<String>,
+
     /// Custom base URL
     #[serde(default)]
     pub base_url: Option<String>,

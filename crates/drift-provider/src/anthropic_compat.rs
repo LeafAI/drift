@@ -159,11 +159,14 @@ pub(crate) struct AnthropicCompatClient {
     pub http_proxy: Option<String>,
     /// Optional HTTPS proxy URL for reqwest.
     pub https_proxy: Option<String>,
+    /// Authentication type: "api-key" (default) sends `x-api-key` header,
+    /// "bearer" sends `Authorization: Bearer <token>` (for OAuth tokens).
+    pub auth_type: Option<String>,
 }
 
 impl AnthropicCompatClient {
     pub fn new(base_url: String, api_key: String, model: String) -> Self {
-        Self { base_url, api_key, model, flatten_tool_messages: false, http_proxy: None, https_proxy: None }
+        Self { base_url, api_key, model, flatten_tool_messages: false, http_proxy: None, https_proxy: None, auth_type: None }
     }
 
     pub fn with_flatten_tool_messages(mut self, flatten: bool) -> Self {
@@ -179,6 +182,21 @@ impl AnthropicCompatClient {
     pub fn with_https_proxy(mut self, url: String) -> Self {
         self.https_proxy = Some(url);
         self
+    }
+
+    pub fn with_auth_type(mut self, auth_type: String) -> Self {
+        self.auth_type = Some(auth_type);
+        self
+    }
+
+    /// Applies the appropriate auth headers based on `auth_type`:
+    /// "bearer" → `Authorization: Bearer <token>`, else → `x-api-key`.
+    fn add_auth_headers(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        match self.auth_type.as_deref() {
+            Some("bearer") => req.header("Authorization", format!("Bearer {}", self.api_key)),
+            _ => req.header("x-api-key", &self.api_key),
+        }
+        .header("anthropic-version", "2023-06-01")
     }
 
     /// Builds a reqwest::Client with proxy configuration from profile fields.
@@ -219,12 +237,12 @@ impl AnthropicCompatClient {
         let url = format!("{}/messages", self.base_url.trim_end_matches('/'));
 
         let client = self.build_http_client()?;
-        let resp = client
+        let req = client
             .post(&url)
-            .header("x-api-key", &self.api_key)
-            .header("anthropic-version", "2023-06-01")
             .header("content-type", "application/json")
-            .json(&request)
+            .json(&request);
+        let resp = self
+            .add_auth_headers(req)
             .send()
             .await
             .map_err(|e| DriftProviderError::InitializationError(format!("HTTP error: {e}")))?;
@@ -262,12 +280,12 @@ impl AnthropicCompatClient {
         let url = format!("{}/messages", self.base_url.trim_end_matches('/'));
 
         let client = self.build_http_client()?;
-        let resp = client
+        let req = client
             .post(&url)
-            .header("x-api-key", &self.api_key)
-            .header("anthropic-version", "2023-06-01")
             .header("content-type", "application/json")
-            .json(&request)
+            .json(&request);
+        let resp = self
+            .add_auth_headers(req)
             .send()
             .await
             .map_err(|e| DriftProviderError::InitializationError(format!("HTTP error: {e}")))?;
@@ -469,12 +487,12 @@ impl AnthropicCompatClient {
         let url = format!("{}/messages", self.base_url.trim_end_matches('/'));
 
         let client = self.build_http_client()?;
-        let resp = client
+        let req = client
             .post(&url)
-            .header("x-api-key", &self.api_key)
-            .header("anthropic-version", "2023-06-01")
             .header("content-type", "application/json")
-            .json(&request)
+            .json(&request);
+        let resp = self
+            .add_auth_headers(req)
             .send()
             .await
             .map_err(|e| DriftProviderError::InitializationError(format!("HTTP error: {e}")))?;

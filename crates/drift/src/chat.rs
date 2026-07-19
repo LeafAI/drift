@@ -80,6 +80,10 @@ async fn build_chat_state(args: &AcpArgs) -> Result<ServerState, Box<dyn Error>>
         provider_config = provider_config.with_base_url(url);
     }
 
+    if let Some(auth_type) = cfg.providers.get(&provider_name).and_then(|p| p.auth_type.clone()) {
+        provider_config = provider_config.with_auth_type(auth_type);
+    }
+
     if let Some(ref url) = profile_http_proxy {
         provider_config = provider_config.with_http_proxy(url);
     }

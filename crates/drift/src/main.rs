@@ -478,6 +478,10 @@ async fn run_acp(args: AcpArgs) -> Result<(), Box<dyn Error>> {
         provider_config = provider_config.with_base_url(url);
     }
 
+    if let Some(auth_type) = cfg.providers.get(&provider_name).and_then(|p| p.auth_type.clone()) {
+        provider_config = provider_config.with_auth_type(auth_type);
+    }
+
     if let Some(ref url) = profile_http_proxy {
         provider_config = provider_config.with_http_proxy(url);
     }
@@ -642,6 +646,10 @@ async fn run_loops(args: LoopsArgs) -> Result<(), Box<dyn Error>> {
 
         if let Some(k) = api_key {
             provider_config = provider_config.with_api_key(k);
+        }
+
+        if let Some(auth_type) = cfg.providers.get(&provider_name).and_then(|p| p.auth_type.clone()) {
+            provider_config = provider_config.with_auth_type(auth_type);
         }
 
         let tool_registry = build_tool_registry(&cfg, None);
