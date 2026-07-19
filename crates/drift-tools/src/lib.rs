@@ -28,6 +28,17 @@ pub(crate) fn normalize_path_lexically(input: &str) -> String {
     out.to_string_lossy().into_owned()
 }
 
+/// Expands `~` at the beginning of a path to the user's home directory.
+pub(crate) fn expand_tilde(path: &str) -> String {
+    if path.starts_with("~/") || path == "~" {
+        if let Some(home) = dirs::home_dir() {
+            let home_str = home.to_string_lossy();
+            return format!("{}{}", home_str, &path[1..]);
+        }
+    }
+    path.to_string()
+}
+
 /// Builds an `FsRead` permission from a string `field` in `input`.
 /// Returns an empty vec when the field is absent so that malformed input
 /// still reaches `execute` (which produces the canonical input error).

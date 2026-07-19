@@ -1,6 +1,6 @@
 //! Shell execution tool for the Drift AI agent.
 
-use crate::{Tool, ToolError};
+use crate::{Tool, ToolError, expand_tilde};
 use drift_core::permissions::Permission;
 use std::io::Read;
 use std::process::{Child, Command, Stdio};
@@ -72,6 +72,7 @@ impl Tool for ShellExecTool {
         let mut cmd = Command::new("sh");
         cmd.arg("-c").arg(command).stdout(Stdio::piped()).stderr(Stdio::piped());
         if let Some(cwd) = input["cwd"].as_str() {
+            let cwd = expand_tilde(cwd);
             cmd.current_dir(cwd);
         } else if std::env::current_dir().is_err() {
             // drift's own working directory was deleted or moved, so the child

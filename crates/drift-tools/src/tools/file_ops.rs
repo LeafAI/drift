@@ -1,6 +1,6 @@
 //! File operation tools for the Drift AI agent.
 
-use crate::{Tool, ToolError, fs_read_perm, fs_write_perm, normalize_path_lexically};
+use crate::{Tool, ToolError, expand_tilde, fs_read_perm, fs_write_perm, normalize_path_lexically};
 use drift_core::permissions::{Permission, PermissionSet};
 use glob::glob;
 use std::path::Path;
@@ -30,12 +30,13 @@ impl Tool for FileGlobTool {
 
     fn required_permissions(&self, input: &serde_json::Value) -> Vec<Permission> {
         let dir = input.get("working_dir").and_then(|v| v.as_str()).unwrap_or(".");
+        let dir = expand_tilde(dir);
         let pattern = input.get("pattern").and_then(|v| v.as_str()).unwrap_or("");
         // `execute` globs `working_dir.join(pattern)`. An absolute or `..`-bearing
         // pattern escapes working_dir (Path::join drops the base for absolute
         // patterns), so the permission must reflect the real path the glob
         // traverses — not just working_dir — or the check could be bypassed.
-        let target = Path::new(dir).join(pattern);
+        let target = Path::new(&dir).join(pattern);
         vec![Permission::FsRead(normalize_path_lexically(&target.to_string_lossy()))]
     }
 
@@ -76,7 +77,8 @@ impl Tool for FileGlobTool {
         let working_dir = input["working_dir"].as_str();
 
         let base_path = if let Some(wd) = working_dir {
-            let wd_path = Path::new(wd);
+            let wd = expand_tilde(wd);
+            let wd_path = Path::new(&wd);
             if !wd_path.exists() {
                 return Err(Box::new(ToolError::ExecutionError(format!(
                     "working directory not found: {}",
@@ -177,7 +179,8 @@ impl Tool for FileDeleteTool {
             .as_str()
             .ok_or_else(|| ToolError::InvalidInput("missing 'path' field".into()))?;
 
-        let path = Path::new(path);
+        let path = expand_tilde(path);
+        let path = Path::new(&path);
         if !path.exists() {
             return Err(Box::new(ToolError::ExecutionError(format!(
                 "file not found: {}",
@@ -249,7 +252,8 @@ impl Tool for FileAppendTool {
             .as_str()
             .ok_or_else(|| ToolError::InvalidInput("missing 'content' field".into()))?;
 
-        let path = Path::new(path);
+        let path = expand_tilde(path);
+        let path = Path::new(&path);
 
         if path.is_dir() {
             return Err(Box::new(ToolError::ExecutionError(format!(
@@ -334,7 +338,8 @@ impl Tool for FileCopyTool {
             .as_str()
             .ok_or_else(|| ToolError::InvalidInput("missing 'destination' field".into()))?;
 
-        let source_path = Path::new(source);
+        let source = expand_tilde(source);
+        let source_path = Path::new(&source);
         if !source_path.exists() {
             return Err(Box::new(ToolError::ExecutionError(format!(
                 "source file not found: {}",
@@ -348,7 +353,8 @@ impl Tool for FileCopyTool {
             ))));
         }
 
-        let dest_path = Path::new(destination);
+        let destination = expand_tilde(destination);
+        let dest_path = Path::new(&destination);
         if dest_path.is_dir() {
             return Err(Box::new(ToolError::ExecutionError(format!(
                 "destination path is a directory: {}",
@@ -435,7 +441,8 @@ impl Tool for FileMoveTool {
             .as_str()
             .ok_or_else(|| ToolError::InvalidInput("missing 'destination' field".into()))?;
 
-        let source_path = Path::new(source);
+        let source = expand_tilde(source);
+        let source_path = Path::new(&source);
         if !source_path.exists() {
             return Err(Box::new(ToolError::ExecutionError(format!(
                 "source file not found: {}",
@@ -449,7 +456,8 @@ impl Tool for FileMoveTool {
             ))));
         }
 
-        let dest_path = Path::new(destination);
+        let destination = expand_tilde(destination);
+        let dest_path = Path::new(&destination);
         if dest_path.is_dir() {
             return Err(Box::new(ToolError::ExecutionError(format!(
                 "destination path is a directory: {}",
@@ -539,7 +547,8 @@ impl Tool for FileExistsTool {
             return Err(Box::new(ToolError::InvalidInput("path cannot be an empty string".into())));
         }
 
-        let path = Path::new(path);
+        let path = expand_tilde(path);
+        let path = Path::new(&path);
         let exists = path.exists();
         let is_file = path.is_file();
         let is_dir = path.is_dir();
@@ -617,7 +626,8 @@ impl Tool for FileEditTool {
             .as_str()
             .ok_or_else(|| ToolError::InvalidInput("missing 'content' field".into()))?;
 
-        let path = Path::new(path);
+        let path = expand_tilde(path);
+        let path = Path::new(&path);
 
         if !path.exists() {
             return Err(Box::new(ToolError::ExecutionError(format!(
