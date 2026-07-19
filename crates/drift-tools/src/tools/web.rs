@@ -1,6 +1,6 @@
 //! Web tools for the Drift AI agent.
 
-use crate::{Tool, ToolError, fs_write_perm};
+use crate::{Tool, ToolError, expand_tilde, fs_write_perm};
 use drift_core::permissions::Permission;
 use std::io::Read;
 use std::net::{IpAddr, ToSocketAddrs};
@@ -278,7 +278,8 @@ impl Tool for WebDownloadTool {
             return Err(Box::new(ToolError::InvalidInput("destination must not be empty".into())));
         }
 
-        let dest_path = Path::new(destination);
+        let destination = expand_tilde(destination);
+        let dest_path = Path::new(&destination);
         if dest_path.is_dir() {
             return Err(Box::new(ToolError::ExecutionError(format!(
                 "destination path is a directory: {}",

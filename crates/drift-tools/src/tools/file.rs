@@ -1,6 +1,6 @@
 //! File system tools for the Drift AI agent.
 
-use crate::{Tool, ToolError, fs_read_perm, fs_write_perm, normalize_path_lexically};
+use crate::{Tool, ToolError, expand_tilde, fs_read_perm, fs_write_perm, normalize_path_lexically};
 use drift_core::permissions::{Permission, PermissionSet};
 use grep_regex::RegexMatcher;
 use grep_searcher::Searcher;
@@ -83,7 +83,8 @@ impl Tool for FileReadTool {
             return Err(Box::new(ToolError::InvalidInput("start_line must be <= end_line".into())));
         }
 
-        let path = Path::new(path);
+        let path = expand_tilde(path);
+        let path = Path::new(&path);
         if !path.exists() {
             return Err(Box::new(ToolError::ExecutionError(format!(
                 "file not found: {}",
@@ -164,7 +165,8 @@ impl Tool for FileWriteTool {
             .as_str()
             .ok_or_else(|| ToolError::InvalidInput("missing 'content' field".into()))?;
 
-        let path = Path::new(path);
+        let path = expand_tilde(path);
+        let path = Path::new(&path);
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| {
                 ToolError::ExecutionError(format!(
@@ -235,7 +237,8 @@ impl Tool for FileSearchTool {
             .as_str()
             .ok_or_else(|| ToolError::InvalidInput("missing 'pattern' field".into()))?;
 
-        let path = Path::new(path);
+        let path = expand_tilde(path);
+        let path = Path::new(&path);
         if !path.exists() {
             return Err(Box::new(ToolError::ExecutionError(format!(
                 "file not found: {}",
@@ -333,7 +336,8 @@ impl Tool for FileInfoTool {
             .as_str()
             .ok_or_else(|| ToolError::InvalidInput("missing 'path' field".into()))?;
 
-        let path = Path::new(path);
+        let path = expand_tilde(path);
+        let path = Path::new(&path);
         if !path.exists() {
             return Err(Box::new(ToolError::ExecutionError(format!(
                 "file not found: {}",
@@ -421,7 +425,8 @@ impl Tool for FileGrepTool {
             .as_str()
             .ok_or_else(|| ToolError::InvalidInput("missing 'pattern' field".into()))?;
 
-        let path = Path::new(path);
+        let path = expand_tilde(path);
+        let path = Path::new(&path);
         if !path.exists() {
             return Err(Box::new(ToolError::ExecutionError(format!(
                 "path not found: {}",
@@ -891,6 +896,18 @@ mod tests {
         let input = serde_json::json!({"path": dir.path().to_str().unwrap()});
         let result = FileGrepTool.execute(&input);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_expand_tilde() {
+        let home = dirs::home_dir().unwrap();
+        let home_str = home.to_string_lossy().to_string();
+
+        assert_eq!(expand_tilde("~/foo/bar.txt"), format!("{}/foo/bar.txt", home_str));
+        assert_eq!(expand_tilde("~"), home_str);
+        assert_eq!(expand_tilde("/absolute/path"), "/absolute/path");
+        assert_eq!(expand_tilde("relative/path"), "relative/path");
+        assert_eq!(expand_tilde("~otheruser/file"), "~otheruser/file"); // only expand plain ~
     }
 
     #[test]

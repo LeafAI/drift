@@ -1,6 +1,6 @@
 //! Directory tools for the Drift AI agent.
 
-use crate::{Tool, ToolError, fs_read_perm, fs_write_perm};
+use crate::{Tool, ToolError, expand_tilde, fs_read_perm, fs_write_perm};
 use drift_core::permissions::Permission;
 use std::path::Path;
 
@@ -43,7 +43,8 @@ impl Tool for DirectoryCreateTool {
             .as_str()
             .ok_or_else(|| ToolError::InvalidInput("missing 'path' field".into()))?;
 
-        let path = Path::new(path);
+        let path = expand_tilde(path);
+        let path = Path::new(&path);
 
         if path.exists() {
             if path.is_dir() {
@@ -117,7 +118,8 @@ impl Tool for DirectoryListTool {
             .as_str()
             .ok_or_else(|| ToolError::InvalidInput("missing 'path' field".into()))?;
 
-        let path = Path::new(path);
+        let path = expand_tilde(path);
+        let path = Path::new(&path);
         if !path.exists() {
             return Err(Box::new(ToolError::ExecutionError(format!(
                 "directory not found: {}",
