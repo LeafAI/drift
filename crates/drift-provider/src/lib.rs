@@ -398,8 +398,7 @@ impl TextGenerator for DriftProvider {
                     input_tokens: u.input_tokens.unwrap_or(0) as u64,
                     output_tokens: u.output_tokens.unwrap_or(0) as u64,
                     cache_read_tokens: u.cached_tokens.unwrap_or(0) as u64,
-                    // aisdk does not expose cache-creation tokens.
-                    cache_creation_tokens: 0,
+                    cache_creation_tokens: u.cache_miss_tokens.unwrap_or(0) as u64,
                 });
                 Ok(generated)
             }};
