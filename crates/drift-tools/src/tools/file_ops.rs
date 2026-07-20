@@ -571,7 +571,7 @@ impl Tool for FileEditTool {
     }
 
     fn description(&self) -> &str {
-        "Edits a file by replacing a range of lines (1-based) with new content."
+        "Edits a file by pattern matching (preferred) or line range. PRIMARY: provide old_string + new_string — old_string must be unique unless replace_all is true. FALLBACK: provide start_line/end_line/content for line-based edits."
     }
 
     fn required_permissions(&self, input: &serde_json::Value) -> Vec<Permission> {
@@ -588,18 +588,30 @@ impl Tool for FileEditTool {
                 },
                 "start_line": {
                     "type": "integer",
-                    "description": "Start line number (1-based, inclusive)"
+                    "description": "Start line number (1-based, inclusive). Use with end_line/content for line-based edits."
                 },
                 "end_line": {
                     "type": "integer",
-                    "description": "End line number (1-based, inclusive)"
+                    "description": "End line number (1-based, inclusive). Use with start_line/content for line-based edits."
                 },
                 "content": {
                     "type": "string",
-                    "description": "New content to replace the line range with"
+                    "description": "New content for line-based mode."
+                },
+                "old_string": {
+                    "type": "string",
+                    "description": "Exact text to find and replace. Must match uniquely unless replace_all is true."
+                },
+                "new_string": {
+                    "type": "string",
+                    "description": "Replacement text (use empty string to delete)."
+                },
+                "replace_all": {
+                    "type": "boolean",
+                    "description": "Replace all occurrences of old_string. Default false."
                 }
             },
-            "required": ["path", "start_line", "end_line", "content"],
+            "required": ["path"],
             "additionalProperties": false
         }))
         .unwrap()
@@ -613,8 +625,78 @@ impl Tool for FileEditTool {
             .as_str()
             .ok_or_else(|| ToolError::InvalidInput("missing 'path' field".into()))?;
 
+        let path = expand_tilde(path);
+        let path = Path::new(&path);
+
+        // ── Pattern-based mode ──────────────────────────────────────
+        let old_string = input["old_string"].as_str();
+
+        if let Some(old) = old_string {
+            let new = input["new_string"].as_str().unwrap_or("");
+            let replace_all = input["replace_all"].as_bool().unwrap_or(false);
+
+            if !path.exists() {
+                return Err(Box::new(ToolError::ExecutionError(format!(
+                    "file not found: {}",
+                    path.display()
+                ))));
+            }
+            if path.is_dir() {
+                return Err(Box::new(ToolError::ExecutionError(format!(
+                    "path is a directory: {}",
+                    path.display()
+                ))));
+            }
+
+            let file_content = std::fs::read_to_string(path).map_err(|e| {
+                ToolError::ExecutionError(format!("failed to read {}: {}", path.display(), e))
+            })?;
+
+            let occurrences: Vec<usize> =
+                file_content.match_indices(old).map(|(i, _)| i).collect();
+
+            if occurrences.is_empty() {
+                return Err(Box::new(ToolError::ExecutionError(format!(
+                    "old_string not found in {}: {old:?}",
+                    path.display()
+                ))));
+            }
+
+            if occurrences.len() > 1 && !replace_all {
+                // Compute line numbers for each occurrence
+                let byte_positions: Vec<usize> = occurrences
+                    .iter()
+                    .map(|&pos| file_content[..pos].lines().count() + 1)
+                    .collect();
+                return Err(Box::new(ToolError::ExecutionError(format!(
+                    "old_string matches {} times at lines {:?}. Use replace_all: true or provide a more specific string.\nFirst match: {old:?}",
+                    occurrences.len(),
+                    byte_positions,
+                ))));
+            }
+
+            let new_content = if replace_all {
+                file_content.replace(old, new)
+            } else {
+                file_content.replacen(old, new, 1)
+            };
+
+            std::fs::write(path, &new_content).map_err(|e| {
+                ToolError::ExecutionError(format!("failed to write {}: {}", path.display(), e))
+            })?;
+
+            return Ok(serde_json::json!({
+                "path": path.display().to_string(),
+                "mode": "pattern",
+                "replacements": if replace_all { occurrences.len() } else { 1 }
+            }));
+        }
+
+        // ── Line-based mode (existing logic) ───────────────────────
         let start_line = input["start_line"].as_u64().ok_or_else(|| {
-            ToolError::InvalidInput("missing or invalid 'start_line' field".into())
+            ToolError::InvalidInput(
+                "either old_string + new_string (preferred) or (start_line, end_line, content) is required".into(),
+            )
         })? as usize;
 
         let end_line = input["end_line"]
@@ -625,9 +707,6 @@ impl Tool for FileEditTool {
         let content = input["content"]
             .as_str()
             .ok_or_else(|| ToolError::InvalidInput("missing 'content' field".into()))?;
-
-        let path = expand_tilde(path);
-        let path = Path::new(&path);
 
         if !path.exists() {
             return Err(Box::new(ToolError::ExecutionError(format!(
@@ -1010,6 +1089,74 @@ mod tests {
         });
         let result = FileEditTool.execute(&input);
         assert!(result.is_err());
+    }
+
+    // ── Pattern-based edit tests ──────────────────────────────────
+
+    #[test]
+    fn test_file_edit_pattern_basic() {
+        let tmp =
+            std::env::temp_dir().join(format!("drift-edit-pat-{}", std::process::id()));
+        std::fs::write(&tmp, "hello world\nfoo bar\n").unwrap();
+        let input = serde_json::json!({
+            "path": tmp.to_str().unwrap(),
+            "old_string": "hello world",
+            "new_string": "hi there"
+        });
+        let result = FileEditTool.execute(&input).unwrap();
+        assert_eq!(result["replacements"].as_u64().unwrap(), 1);
+        let content = std::fs::read_to_string(&tmp).unwrap();
+        assert!(content.contains("hi there"));
+        assert!(!content.contains("hello world"));
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn test_file_edit_pattern_not_found() {
+        let tmp =
+            std::env::temp_dir().join(format!("drift-edit-nf-{}", std::process::id()));
+        std::fs::write(&tmp, "line1\nline2\n").unwrap();
+        let input = serde_json::json!({
+            "path": tmp.to_str().unwrap(),
+            "old_string": "nonexistent",
+            "new_string": "x"
+        });
+        let err = FileEditTool.execute(&input).unwrap_err().to_string();
+        assert!(err.contains("not found"));
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn test_file_edit_pattern_multiple_matches() {
+        let tmp =
+            std::env::temp_dir().join(format!("drift-edit-multi-{}", std::process::id()));
+        std::fs::write(&tmp, "dup\nother\ndup\n").unwrap();
+        let input = serde_json::json!({
+            "path": tmp.to_str().unwrap(),
+            "old_string": "dup",
+            "new_string": "x"
+        });
+        let err = FileEditTool.execute(&input).unwrap_err().to_string();
+        assert!(err.contains("matches 2 times"));
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn test_file_edit_pattern_replace_all() {
+        let tmp =
+            std::env::temp_dir().join(format!("drift-edit-all-{}", std::process::id()));
+        std::fs::write(&tmp, "dup\nother\ndup\n").unwrap();
+        let input = serde_json::json!({
+            "path": tmp.to_str().unwrap(),
+            "old_string": "dup",
+            "new_string": "x",
+            "replace_all": true
+        });
+        let result = FileEditTool.execute(&input).unwrap();
+        assert_eq!(result["replacements"].as_u64().unwrap(), 2);
+        let content = std::fs::read_to_string(&tmp).unwrap();
+        assert_eq!(content, "x\nother\nx\n");
+        let _ = std::fs::remove_file(&tmp);
     }
 
     #[test]
