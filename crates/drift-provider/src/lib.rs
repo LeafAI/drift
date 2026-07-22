@@ -16,6 +16,7 @@ use aisdk::providers::llama::Llama;
 use aisdk::providers::openai::OpenAI;
 use aisdk::providers::openai_compatible::OpenAICompatible;
 use anthropic_compat::AnthropicCompatClient;
+use anthropic_native::AnthropicNativeClient;
 use futures::Stream;
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -411,6 +412,17 @@ impl TextGenerator for DriftProvider {
             ProviderEnum::Deepseek(p) => stream_arm!(p),
             ProviderEnum::Llama(p) => stream_arm!(p),
             ProviderEnum::OpenAICompatible(p) => stream_arm!(p),
+            ProviderEnum::AnthropicNative(client) => {
+                client
+                    .generate_text_with_tools_streaming(
+                        &messages,
+                        tools.as_ref(),
+                        self.config.effective_max_tokens(),
+                        self.config.temperature,
+                        sink,
+                    )
+                    .await
+            }
             ProviderEnum::AnthropicCompatible(client) => {
                 client
                     .generate_text_with_tools_streaming(
@@ -720,6 +732,7 @@ enum ProviderEnum {
     Llama(Llama<DynamicModel>),
     OpenAICompatible(OpenAICompatible<DynamicModel>),
     AnthropicCompatible(AnthropicCompatClient),
+    AnthropicNative(AnthropicNativeClient),
 }
 
 impl ProviderEnum {
@@ -732,6 +745,7 @@ impl ProviderEnum {
             ProviderEnum::Llama(p) => p.name(),
             ProviderEnum::OpenAICompatible(p) => p.name(),
             ProviderEnum::AnthropicCompatible(c) => c.name(),
+            ProviderEnum::AnthropicNative(c) => c.name(),
         }
     }
 }
@@ -775,7 +789,13 @@ impl DriftProvider {
         let provider_type = config.provider_type.to_lowercase();
         let provider = match provider_type.as_str() {
             "openai" => Self::create_openai_provider(&config)?,
-            "anthropic" => Self::create_anthropic_provider(&config)?,
+            "anthropic" => {
+                if config.auth_type.as_deref() == Some("bearer") {
+                    Self::create_anthropic_native_provider(&config)?
+                } else {
+                    Self::create_anthropic_provider(&config)?
+                }
+            }
             "deepseek" => Self::create_deepseek_provider(&config)?,
             "llama" | "ollama" => Self::create_llama_provider(&config)?,
             "openai-compatible" => Self::create_openaicompatible_provider(&config)?,
@@ -816,6 +836,34 @@ impl DriftProvider {
 
         let inner = builder.build()?;
         Ok(ProviderEnum::Anthropic(inner))
+    }
+
+    /// Creates an Anthropic native (bearer auth) provider.
+    fn create_anthropic_native_provider(
+        config: &DriftProviderConfig,
+    ) -> DriftProviderResult<ProviderEnum> {
+        let api_key = config.api_key.clone().ok_or_else(|| {
+            DriftProviderError::MissingConfigField(
+                "api_key for Anthropic native (bearer) provider".into(),
+            )
+        })?;
+        let base_url = config
+            .base_url
+            .clone()
+            .unwrap_or_else(|| "https://api.anthropic.com/v1".to_string());
+
+        let mut client =
+            anthropic_native::AnthropicNativeClient::new(base_url, api_key, config.model.clone());
+        if let Some(ref url) = config.http_proxy {
+            client = client.with_http_proxy(url.clone());
+        }
+        if let Some(ref url) = config.https_proxy {
+            client = client.with_https_proxy(url.clone());
+        }
+        if let Some(ref beta) = config.anthropic_beta {
+            client = client.with_anthropic_beta(beta.clone());
+        }
+        Ok(ProviderEnum::AnthropicNative(client))
     }
 
     /// Creates a Deepseek provider.
@@ -938,6 +986,16 @@ impl DriftProvider {
                 let mut req = builder.build();
                 req.generate_text().await?
             }
+            ProviderEnum::AnthropicNative(client) => {
+                return client
+                    .generate_text(
+                        &messages,
+                        None,
+                        self.config.effective_max_tokens(),
+                        self.config.temperature,
+                    )
+                    .await;
+            }
             ProviderEnum::AnthropicCompatible(client) => {
                 return client
                     .generate_text(
@@ -1032,6 +1090,17 @@ impl DriftProvider {
                 let mut req = builder.build();
                 req.generate_text().await?
             }
+            ProviderEnum::AnthropicNative(client) => {
+                return client
+                    .generate_text(
+                        &messages,
+                        tools.as_ref(),
+                        self.config.effective_max_tokens(),
+                        self.config.temperature,
+                    )
+                    .await
+                    .map(|r| r.text);
+            }
             ProviderEnum::AnthropicCompatible(client) => {
                 return client
                     .generate_text(
@@ -1123,6 +1192,16 @@ impl DriftProvider {
                 builder = builder.stop_when(|_| true);
                 let mut req = builder.build();
                 req.generate_text().await?
+            }
+            ProviderEnum::AnthropicNative(client) => {
+                return client
+                    .generate_text(
+                        &messages,
+                        tools.as_ref(),
+                        self.config.effective_max_tokens(),
+                        self.config.temperature,
+                    )
+                    .await;
             }
             ProviderEnum::AnthropicCompatible(client) => {
                 return client
@@ -1333,6 +1412,16 @@ impl DriftProvider {
                 let builder = Self::build_request_builder(p.clone(), messages, &self.config);
                 let mut req = builder.build();
                 req.stream_text().await?
+            }
+            ProviderEnum::AnthropicNative(client) => {
+                return client
+                    .stream_text(
+                        &messages,
+                        None,
+                        self.config.effective_max_tokens(),
+                        self.config.temperature,
+                    )
+                    .await;
             }
             ProviderEnum::AnthropicCompatible(client) => {
                 return client
