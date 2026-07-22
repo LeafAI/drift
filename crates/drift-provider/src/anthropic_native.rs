@@ -49,17 +49,18 @@ pub(crate) struct AnthropicNativeClient {
     pub anthropic_beta: String,
     session_id: String,
     /// Optional warm-up model used to build context before the primary model.
-    /// When set, `effective_model()` probes the primary periodically; on 429
-    /// it falls back to this model and retries with exponential backoff.
-    /// Once the primary succeeds, it's locked in permanently.
+    /// When set, the client starts with this model and probes the primary
+    /// whenever the context grows by `PROBE_INTERVAL` tokens (2K). On 429,
+    /// it records the current size and waits for another 2K growth. Once the
+    /// primary succeeds, it's locked in permanently.
     pub warmup_model: Option<String>,
-    /// Request counter, incremented each turn.
-    turn_count: Arc<AtomicUsize>,
-    /// Turn number for the next primary-model probe. Starts at 0 (try primary
-    /// immediately). On 429, set to turn + backoff (2, 4, 8, ... max 32).
-    next_probe: Arc<AtomicUsize>,
     /// Set to true after the primary model responds successfully once.
     warmed: Arc<AtomicBool>,
+    /// The context_total at which we last probed the primary model.
+    /// We probe again when context grows by another PROBE_INTERVAL tokens.
+    last_probe_size: Arc<AtomicUsize>,
+    /// Whether the NEXT request should probe the primary model.
+    probe_next: Arc<AtomicBool>,
 }
 
 impl AnthropicNativeClient {
@@ -80,9 +81,9 @@ impl AnthropicNativeClient {
             anthropic_beta: ANTHROPIC_BETA_DEFAULT.to_string(),
             session_id: uuid::Uuid::new_v4().to_string(),
             warmup_model: None,
-            turn_count: Arc::new(AtomicUsize::new(0)),
-            next_probe: Arc::new(AtomicUsize::new(0)),
             warmed: Arc::new(AtomicBool::new(false)),
+            last_probe_size: Arc::new(AtomicUsize::new(0)),
+            probe_next: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -246,51 +247,119 @@ impl AnthropicNativeClient {
         }
     }
 
+    /// Like `build_request` but with an explicit model override (used for
+    /// 429 warmup fallback).
+    fn build_request_with_model(
+        &self,
+        messages: &Messages,
+        tools: Option<&ToolList>,
+        stream: bool,
+        max_tokens: Option<u32>,
+        temperature: Option<f32>,
+        model: &str,
+    ) -> NativeRequest {
+        let mut req = self.build_request(messages, tools, stream, max_tokens, temperature);
+        req.model = model.to_string();
+        req
+    }
+
+    /// Token increment between primary-model probes. After each probe
+    /// failure (429), we wait for context to grow by another 2K tokens
+    /// before trying again.
+    const PROBE_INTERVAL: u64 = 2_000;
+
     /// Returns the effective model for this request. When a warmup model is
-    /// configured, probes the primary model periodically; if the primary
-    /// returns 429, falls back to warmup with exponential backoff (2, 4, 8,
-    /// … max 32 turns). Once the primary succeeds, it's locked in permanently.
+    /// configured, starts with it and probes the primary whenever the
+    /// `probe_next` flag is set (after context grows by `PROBE_INTERVAL`).
+    /// Once the primary succeeds, it's locked in permanently.
     fn effective_model(&self) -> String {
         if self.warmed.load(Ordering::SeqCst) {
             return self.model.clone();
         }
-        self.turn_count.fetch_add(1, Ordering::SeqCst);
-        let turn = self.turn_count.load(Ordering::SeqCst);
         if let Some(ref warmup) = self.warmup_model {
-            if turn > self.next_probe.load(Ordering::SeqCst) {
-                tracing::debug!(turn, "using warm-up model");
-                return warmup.clone();
+            if self.probe_next.swap(false, Ordering::SeqCst) {
+                tracing::debug!("probing primary model");
+                return self.model.clone();
             }
-            tracing::debug!(turn, "probing primary model");
+            return warmup.clone();
         }
         self.model.clone()
     }
 
-    /// Call after every API response so the gate detector can track
-    /// success/failure of the primary model and adjust the probe schedule.
-    fn record_response(&self, model_used: &str, status: reqwest::StatusCode) {
-        if model_used != self.model {
+    /// Call after every API response to track gate state. On warmup-model
+    /// success, checks if context has grown enough to probe the primary. On
+    /// primary-model 429, records the current size so we wait for +2K more.
+    fn record_response(&self, model_used: &str, status: reqwest::StatusCode, context_size: u64) {
+        if self.warmed.load(Ordering::SeqCst) {
             return;
         }
-        if status.is_success() {
-            if !self.warmed.swap(true, Ordering::SeqCst) {
+        if model_used == self.model {
+            if status.is_success() {
+                self.warmed.store(true, Ordering::SeqCst);
                 tracing::info!("primary model gate passed — locking to {}", self.model);
+                return;
             }
-        } else if status == reqwest::StatusCode::TOO_MANY_REQUESTS
-            && self.warmup_model.is_some()
-            && !self.warmed.load(Ordering::SeqCst)
-        {
-            let turn = self.turn_count.load(Ordering::SeqCst);
-            let current = self.next_probe.load(Ordering::SeqCst);
-            let delay = (current.max(1) * 2).min(32);
-            self.next_probe.store(turn + delay, Ordering::SeqCst);
-            tracing::info!(turn, delay, "primary model 429 — next probe at turn {}", turn + delay);
+            if status == reqwest::StatusCode::TOO_MANY_REQUESTS && self.warmup_model.is_some() {
+                self.last_probe_size.store(context_size as usize, Ordering::SeqCst);
+                tracing::info!(
+                    size = context_size,
+                    "primary model 429 — need +{} more tokens",
+                    Self::PROBE_INTERVAL
+                );
+                return;
+            }
+            return;
+        }
+        // Warmup model succeeded — check if context grew enough to probe.
+        if self.warmup_model.is_some() && model_used != self.model {
+            let last = self.last_probe_size.load(Ordering::SeqCst) as u64;
+            if context_size >= last + Self::PROBE_INTERVAL {
+                self.probe_next.store(true, Ordering::SeqCst);
+                tracing::debug!(
+                    size = context_size, last, interval = Self::PROBE_INTERVAL,
+                    "context grew — will probe primary next turn"
+                );
+            }
         }
     }
 
     // ------------------------------------------------------------------
     // Generation
     // ------------------------------------------------------------------
+
+    /// Like generate_text but with an explicit model override (used for 429
+    /// warmup fallback).
+    async fn generate_text_with_model(
+        &self,
+        model: &str,
+        messages: &Messages,
+        tools: Option<&ToolList>,
+        max_tokens: Option<u32>,
+        temperature: Option<f32>,
+    ) -> DriftProviderResult<GenerateResponse> {
+        let request = self.build_request_with_model(messages, tools, false, max_tokens, temperature, model);
+        let url = self.messages_url();
+        let client = self.build_http_client()?;
+        let req = client.post(&url).header("content-type", "application/json").json(&request);
+        let resp = self.add_headers(req).send().await
+            .map_err(|e| DriftProviderError::InitializationError(format!("HTTP error: {e}")))?;
+        let status = resp.status();
+        let body = resp.text().await.map_err(|e| {
+            DriftProviderError::InitializationError(format!("Failed to read response: {e}"))
+        })?;
+        if !status.is_success() {
+            return Err(DriftProviderError::AiSdkError(aisdk::error::Error::ApiError {
+                details: format!("API error: {status} - {body}"),
+                status_code: Some(status),
+            }));
+        }
+        let response: NativeResponse = serde_json::from_str(&body).map_err(|e| {
+            DriftProviderError::InitializationError(format!("Failed to parse response: {e}"))
+        })?;
+        let mut out = self.response_to_generate_response(&response);
+        out.model_used = Some(model.to_string());
+        Ok(out)
+    }
 
     /// Non-streaming generate_text. Returns a GenerateResponse directly.
     pub async fn generate_text(
@@ -312,12 +381,23 @@ impl AnthropicNativeClient {
             .map_err(|e| DriftProviderError::InitializationError(format!("HTTP error: {e}")))?;
 
         let status = resp.status();
-        self.record_response(&request.model, status);
+        let model_used = request.model.clone();
         let body = resp.text().await.map_err(|e| {
             DriftProviderError::InitializationError(format!("Failed to read response: {e}"))
         })?;
 
         if !status.is_success() {
+            // 429 on primary model with warmup available → retry with warmup.
+            if status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                && model_used == self.model
+                && let Some(ref warmup) = self.warmup_model
+            {
+                tracing::info!("primary model 429 — retrying with warmup model");
+                self.record_response(&model_used, status, 0);
+                return self.generate_text_with_model(
+                    warmup, messages, tools, max_tokens, temperature
+                ).await;
+            }
             let mut details = format!("API error: {status} - {body}");
             if status == reqwest::StatusCode::BAD_REQUEST
                 || status == reqwest::StatusCode::TOO_MANY_REQUESTS
@@ -325,6 +405,7 @@ impl AnthropicNativeClient {
                 details.push_str("\n\n");
                 details.push_str(Self::BETA_UPDATE_HINT);
             }
+            self.record_response(&model_used, status, 0);
             return Err(DriftProviderError::AiSdkError(aisdk::error::Error::ApiError {
                 details,
                 status_code: Some(status),
@@ -335,8 +416,12 @@ impl AnthropicNativeClient {
             DriftProviderError::InitializationError(format!("Failed to parse response: {e}"))
         })?;
 
+        let context_size =
+            response.usage.input_tokens as u64 + response.usage.cache_read_input_tokens as u64 + response.usage.output_tokens as u64;
+        self.record_response(&model_used, status, context_size);
+
         let mut out = self.response_to_generate_response(&response);
-        out.model_used = Some(request.model.clone());
+        out.model_used = Some(model_used);
         Ok(out)
     }
 
@@ -427,6 +512,7 @@ impl AnthropicNativeClient {
                 details.push_str("\n\n");
                 details.push_str(Self::BETA_UPDATE_HINT);
             }
+            self.record_response(&request.model, status, 0);
             return Err(DriftProviderError::AiSdkError(aisdk::error::Error::ApiError {
                 details,
                 status_code: Some(status),
@@ -484,10 +570,38 @@ impl AnthropicNativeClient {
             .map_err(|e| DriftProviderError::InitializationError(format!("HTTP error: {e}")))?;
 
         let status = resp.status();
+        let model_used = request.model.clone();
         if !status.is_success() {
             let body = resp.text().await.map_err(|e| {
                 DriftProviderError::InitializationError(format!("Failed to read response: {e}"))
             })?;
+            // 429 on primary with warmup → retry with warmup.
+            if status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                && model_used == self.model
+                && let Some(ref warmup) = self.warmup_model
+            {
+                tracing::info!("primary model 429 (streaming) — retrying with warmup");
+                self.record_response(&model_used, status, 0);
+                let req = self.build_request_with_model(messages, tools, true, max_tokens, temperature, warmup);
+                let client = self.build_http_client()?;
+                let r = client.post(&url).header("content-type", "application/json").json(&req);
+                let resp2 = self.add_headers(r).send().await
+                    .map_err(|e| DriftProviderError::InitializationError(format!("HTTP error: {e}")))?;
+                let s2 = resp2.status();
+                if !s2.is_success() {
+                    let b2 = resp2.text().await.map_err(|e|
+                        DriftProviderError::InitializationError(format!("Failed to read response: {e}")))?;
+                    return Err(DriftProviderError::AiSdkError(aisdk::error::Error::ApiError {
+                        details: format!("API error: {s2} - {b2}"),
+                        status_code: Some(s2),
+                    }));
+                }
+                let bs = resp2.bytes_stream().map(|r| r.map_err(|e|
+                    DriftProviderError::InitializationError(format!("Stream error: {e}"))));
+                let mut out = Self::aggregate_sse_stream(Box::pin(bs), &sink).await?;
+                out.model_used = Some(warmup.to_string());
+                return Ok(out);
+            }
             let mut details = format!("API error: {status} - {body}");
             if status == reqwest::StatusCode::BAD_REQUEST
                 || status == reqwest::StatusCode::TOO_MANY_REQUESTS
@@ -495,6 +609,7 @@ impl AnthropicNativeClient {
                 details.push_str("\n\n");
                 details.push_str(Self::BETA_UPDATE_HINT);
             }
+            self.record_response(&model_used, status, 0);
             return Err(DriftProviderError::AiSdkError(aisdk::error::Error::ApiError {
                 details,
                 status_code: Some(status),
@@ -505,7 +620,11 @@ impl AnthropicNativeClient {
             r.map_err(|e| DriftProviderError::InitializationError(format!("Stream error: {e}")))
         });
         let mut out = Self::aggregate_sse_stream(Box::pin(byte_stream), &sink).await?;
-        out.model_used = Some(request.model.clone());
+        out.model_used = Some(model_used);
+        let context_size = out.usage.as_ref()
+            .map(|u| u.input_tokens + u.cache_read_tokens + u.output_tokens)
+            .unwrap_or(0);
+        self.record_response(&request.model, reqwest::StatusCode::OK, context_size);
         Ok(out)
     }
 
