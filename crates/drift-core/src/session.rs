@@ -348,7 +348,6 @@ impl SessionManager {
         sessions.contains_key(id)
     }
 
-
     pub async fn session_count(&self) -> usize {
         let sessions = self.sessions.read().await;
         sessions.len()
@@ -1148,7 +1147,6 @@ steps:
         assert!(!manager.session_exists(&fake_id).await);
     }
 
-
     #[tokio::test]
     async fn test_session_manager_clone() {
         let manager = SessionManager::new();
@@ -1338,10 +1336,7 @@ steps:
             .record_io_stream_chunk(&session.id, 2, "reasoning_delta", " about this...")
             .await
             .unwrap();
-        manager
-            .record_io_stream_chunk(&session.id, 3, "text_delta", "The")
-            .await
-            .unwrap();
+        manager.record_io_stream_chunk(&session.id, 3, "text_delta", "The").await.unwrap();
         manager
             .record_io_stream_chunk(&session.id, 4, "text_delta", " answer is 42.")
             .await
@@ -1406,9 +1401,7 @@ steps:
         let session = manager.create_session("No Persist Stream".to_string()).await;
 
         // Should not panic or error when persistence is not configured.
-        let result = manager
-            .record_io_stream_chunk(&session.id, 1, "text_delta", "hello")
-            .await;
+        let result = manager.record_io_stream_chunk(&session.id, 1, "text_delta", "hello").await;
         assert!(result.is_ok());
     }
 

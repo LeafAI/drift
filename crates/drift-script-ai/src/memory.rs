@@ -127,12 +127,9 @@ impl MemoryBinding {
     /// Loads all four managers from disk. Silently succeeds if a file
     /// doesn't exist (empty scope).
     pub async fn load(&self) -> Result<(), drift_core::CoreError> {
-        for mgr in [
-            &self.global_manager,
-            &self.user_manager,
-            &self.project_manager,
-            &self.session_manager,
-        ] {
+        for mgr in
+            [&self.global_manager, &self.user_manager, &self.project_manager, &self.session_manager]
+        {
             let mut m = mgr.lock().await;
             m.load()?;
         }
@@ -141,12 +138,9 @@ impl MemoryBinding {
 
     /// Saves all four managers to disk.
     pub async fn save(&self) -> Result<(), drift_core::CoreError> {
-        for mgr in [
-            &self.global_manager,
-            &self.user_manager,
-            &self.project_manager,
-            &self.session_manager,
-        ] {
+        for mgr in
+            [&self.global_manager, &self.user_manager, &self.project_manager, &self.session_manager]
+        {
             let m = mgr.lock().await;
             m.save()?;
         }
@@ -170,7 +164,8 @@ impl MemoryBinding {
 
         let content = {
             let src = source.lock().await;
-            let entry = src.get(id).ok_or_else(|| "memory not found in source scope".to_string())?;
+            let entry =
+                src.get(id).ok_or_else(|| "memory not found in source scope".to_string())?;
             entry.content.clone()
         };
 
@@ -209,10 +204,8 @@ impl MemoryBinding {
         ] {
             let m = mgr.lock().await;
             let entries = m.list();
-            let unique: Vec<&MemoryEntry> = entries
-                .iter()
-                .filter(|e| seen.insert(e.content.clone()))
-                .collect();
+            let unique: Vec<&MemoryEntry> =
+                entries.iter().filter(|e| seen.insert(e.content.clone())).collect();
             if !unique.is_empty() {
                 let mut section = format!("### {}\n", label);
                 for entry in unique {
@@ -244,31 +237,16 @@ fn derive_project_name(cwd: &Path) -> String {
 /// write through the new manager will save to the canonical path.
 fn resolve_project_memory_path(cwd: &Path, home: &Path) -> PathBuf {
     let project = derive_project_name(cwd);
-    let new_path = home
-        .join(".drift")
-        .join("sessions")
-        .join(&project)
-        .join("memories.yaml");
+    let new_path = home.join(".drift").join("sessions").join(&project).join("memories.yaml");
 
     if new_path.exists() {
         return new_path;
     }
 
-    let sanitized = cwd
-        .to_string_lossy()
-        .trim_start_matches('/')
-        .replace('/', "-");
-    let old_path = home
-        .join(".drift")
-        .join("projects")
-        .join(&sanitized)
-        .join("memories.yaml");
+    let sanitized = cwd.to_string_lossy().trim_start_matches('/').replace('/', "-");
+    let old_path = home.join(".drift").join("projects").join(&sanitized).join("memories.yaml");
 
-    if old_path.exists() {
-        old_path
-    } else {
-        new_path
-    }
+    if old_path.exists() { old_path } else { new_path }
 }
 
 fn create_memory_object(
@@ -279,8 +257,9 @@ fn create_memory_object(
 
     // Read-only scopes (global) reject write operations.
     if is_readonly {
-        let read_only_fn: NativeFn =
-            Arc::new(move |_args| Box::pin(async move { make_error("global memory is read-only") }));
+        let read_only_fn: NativeFn = Arc::new(move |_args| {
+            Box::pin(async move { make_error("global memory is read-only") })
+        });
         obj.insert("add".to_string(), DriftValue::NativeFunction(read_only_fn.clone()));
         obj.insert("update".to_string(), DriftValue::NativeFunction(read_only_fn.clone()));
         obj.insert("delete".to_string(), DriftValue::NativeFunction(read_only_fn.clone()));
@@ -558,8 +537,7 @@ mod tests {
         binding.inject(&env);
 
         let add_fn = get_memory_fn(&env, "session", "add");
-        let result =
-            add_fn(vec![DriftValue::String(Arc::new("session memory".to_string()))]).await;
+        let result = add_fn(vec![DriftValue::String(Arc::new("session memory".to_string()))]).await;
 
         match result {
             DriftValue::Object(obj) => {
@@ -793,7 +771,8 @@ mod tests {
 
         // Add to session
         let session_add = get_memory_fn(&env, "session", "add");
-        let result = session_add(vec![DriftValue::String(Arc::new("promote me".to_string()))]).await;
+        let result =
+            session_add(vec![DriftValue::String(Arc::new("promote me".to_string()))]).await;
         let id = match &result {
             DriftValue::Object(obj) => match obj.get("id").unwrap() {
                 DriftValue::String(s) => s.as_ref().clone(),
@@ -809,11 +788,15 @@ mod tests {
         let session_list = get_memory_fn(&env, "session", "list");
         let project_list = get_memory_fn(&env, "project", "list");
         match session_list(vec![]).await {
-            DriftValue::Array(arr) => assert!(arr.is_empty(), "session should be empty after promote"),
+            DriftValue::Array(arr) => {
+                assert!(arr.is_empty(), "session should be empty after promote")
+            }
             _ => panic!("Expected Array"),
         }
         match project_list(vec![]).await {
-            DriftValue::Array(arr) => assert_eq!(arr.len(), 1, "project should have promoted memory"),
+            DriftValue::Array(arr) => {
+                assert_eq!(arr.len(), 1, "project should have promoted memory")
+            }
             _ => panic!("Expected Array"),
         }
     }

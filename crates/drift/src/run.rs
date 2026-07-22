@@ -441,8 +441,8 @@ pub async fn run_script(args: RunArgs) -> Result<(), Box<dyn std::error::Error>>
     super::auto_connect_mcp_servers(&mcp_manager).await;
 
     // Memory: 4-scope hierarchy (global, user, project, session)
-    let cwd = std::env::current_dir()
-        .map_err(|e| format!("Failed to get current directory: {}", e))?;
+    let cwd =
+        std::env::current_dir().map_err(|e| format!("Failed to get current directory: {}", e))?;
     let memory = MemoryBinding::new(&cwd).unwrap_or_else(MemoryBinding::empty);
     let session_id = chrono::Utc::now().format("%Y%m%d%H%M%S").to_string();
     memory.new_session(&cwd, &session_id).await;

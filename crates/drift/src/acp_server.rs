@@ -24,7 +24,6 @@ use agent_client_protocol::{
     Agent, ByteStreams, Client, ConnectionTo, Dispatch, Error as AcpError, on_receive_notification,
     on_receive_request,
 };
-use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 use aisdk::core::language_model::LanguageModelResponseContentType;
 use aisdk::core::messages::Message;
 use aisdk::core::tools::{ToolCallInfo, ToolResultInfo as AisdkToolResultInfo};
@@ -50,6 +49,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 use thiserror::Error;
 use tokio::sync::{Mutex, Notify};
+use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 use tracing::{debug, error, info, warn};
 
 /// A lightweight, clonable cancellation signal for an in-flight prompt turn.
@@ -503,11 +503,8 @@ impl ToolResultSpill {
     /// under the system temp dir instead of disabling the feature — an
     /// oversized result would otherwise still blow up the context window.
     async fn for_session(state: &ServerState, session_id: &DriftSessionId) -> Self {
-        let outputs_dir = state
-            .session_manager
-            .session_outputs_dir(session_id)
-            .await
-            .unwrap_or_else(|| {
+        let outputs_dir =
+            state.session_manager.session_outputs_dir(session_id).await.unwrap_or_else(|| {
                 std::env::temp_dir().join("drift").join("outputs").join(&session_id.0)
             });
         Self { outputs_dir, max_inline_bytes: state.tool_result_max_inline_bytes }
@@ -538,8 +535,8 @@ impl ToolResultSpill {
             serde_json::Value::String(s) => s.clone(),
             other => serde_json::to_string_pretty(other).unwrap_or(serialized),
         };
-        if let Err(e) = std::fs::create_dir_all(&self.outputs_dir)
-            .and_then(|()| std::fs::write(&path, &body))
+        if let Err(e) =
+            std::fs::create_dir_all(&self.outputs_dir).and_then(|()| std::fs::write(&path, &body))
         {
             tracing::warn!(
                 "failed to spill oversized tool result ({} bytes) to {:?}: {}; keeping it inline",
@@ -1607,9 +1604,9 @@ impl AcpServer {
                 // next.
                 let notification = SessionNotification::new(
                     req.session_id.clone(),
-                    SessionUpdate::AgentMessageChunk(ContentChunk::new(
-                        create_text_content_block(format!("Error: {e}")),
-                    )),
+                    SessionUpdate::AgentMessageChunk(ContentChunk::new(create_text_content_block(
+                        format!("Error: {e}"),
+                    ))),
                 );
                 if let Err(send_err) = connection.send_notification(notification) {
                     error!("Failed to send error notification: {}", send_err);
@@ -1851,8 +1848,13 @@ impl AcpServer {
                 );
 
                 Self::send_usage_update(
-                    &state, session_id, usage, response.model_used.as_deref(), &usage_sink,
-                ).await;
+                    &state,
+                    session_id,
+                    usage,
+                    response.model_used.as_deref(),
+                    &usage_sink,
+                )
+                .await;
             }
 
             // Partition schema-only special tools from normal tool calls. The
@@ -2464,8 +2466,7 @@ impl AcpServer {
                 // MCP client manager is available, route them there instead of
                 // failing with "Tool not found".
                 if let Some(mcp) = mcp_opt.filter(|_| {
-                    registry_arc.get(&tool_name_inner).is_none()
-                        && tool_name_inner.contains("__")
+                    registry_arc.get(&tool_name_inner).is_none() && tool_name_inner.contains("__")
                 }) {
                     let mcp_result = tokio::time::timeout(
                         tokio::time::Duration::from_secs(DEFAULT_TOOL_TIMEOUT_SECS),
@@ -2689,7 +2690,7 @@ impl AcpServer {
         );
 
         let update = SessionUpdate::UsageUpdate(
-            UsageUpdate::new(usage.total(), state.context_window).meta(meta),
+            UsageUpdate::new(usage.context_total(), state.context_window).meta(meta),
         );
         let notification = SessionNotification::new(SessionId::new(session_id.0.clone()), update);
         let _ = sink.send(notification);
@@ -2950,13 +2951,13 @@ impl AcpServer {
                                 ("reasoning_delta", r.clone())
                             }
                         };
-                        if let Err(e) = mgr
-                            .record_io_stream_chunk(&sid, seq, delta_type, &content)
-                            .await
+                        if let Err(e) =
+                            mgr.record_io_stream_chunk(&sid, seq, delta_type, &content).await
                         {
                             tracing::warn!(
                                 "Failed to record stream chunk for session {}: {}",
-                                sid.0, e
+                                sid.0,
+                                e
                             );
                         }
                         // Forward the delta to the original sink — a failure
@@ -2971,8 +2972,7 @@ impl AcpServer {
             None => (None, None),
         };
 
-        let result =
-            Self::call_provider(state, messages, tool_list, &interposer).await;
+        let result = Self::call_provider(state, messages, tool_list, &interposer).await;
 
         // Drop the interposer sender so the forwarding task drains and exits.
         drop(interposer);
@@ -2989,10 +2989,7 @@ impl AcpServer {
                 reasoning_content: resp.reasoning_content.clone(),
             };
             if let Err(e) = state.session_manager.record_io_event(session_id, event).await {
-                tracing::warn!(
-                    "Failed to record stream final for session {}: {}",
-                    session_id.0, e
-                );
+                tracing::warn!("Failed to record stream final for session {}: {}", session_id.0, e);
             }
         }
 
@@ -3115,10 +3112,9 @@ impl AcpServer {
             Some(s) => s,
             None => return,
         };
-        let update =
-            SessionUpdate::AgentThoughtChunk(ContentChunk::new(create_text_content_block(
-                format!("[rate limited: HTTP 429 from {model}: {err}]"),
-            )));
+        let update = SessionUpdate::AgentThoughtChunk(ContentChunk::new(
+            create_text_content_block(format!("[rate limited: HTTP 429 from {model}: {err}]")),
+        ));
         let notification = SessionNotification::new(SessionId::new(session_id.0.clone()), update);
         let _ = sink.send(notification);
     }
@@ -7247,8 +7243,7 @@ steps:
         let mut registry = ToolRegistry::new();
         registry.register("directory_create", drift_tools::DirectoryCreateTool);
         registry.register("mock_tool", MockTool);
-        let state =
-            make_state_with_parts(empty_mock_provider(), Arc::new(registry), Arc::new(mcp));
+        let state = make_state_with_parts(empty_mock_provider(), Arc::new(registry), Arc::new(mcp));
 
         let filter = vec!["contexts__status".to_string(), "mock_tool".to_string()];
         let tool_list = AcpServer::build_llm_tool_list(&state, Some(&filter)).await;
@@ -7288,8 +7283,7 @@ steps:
         let mcp = RecordingMcpClient::new(vec![mcp_tool_info("contexts__status")]);
         let mut registry = ToolRegistry::new();
         registry.register("mock_tool", MockTool);
-        let state =
-            make_state_with_parts(empty_mock_provider(), Arc::new(registry), Arc::new(mcp));
+        let state = make_state_with_parts(empty_mock_provider(), Arc::new(registry), Arc::new(mcp));
 
         let filter = vec!["nonexistent_tool".to_string()];
         let tool_list = AcpServer::build_llm_tool_list(&state, Some(&filter)).await;
@@ -7301,11 +7295,7 @@ steps:
         let (capturing, captured) = ToolCapturingProvider::new(vec![text_only_response("done")]);
         let provider: Arc<Mutex<dyn TextGenerator>> = Arc::new(Mutex::new(capturing));
         let mcp = RecordingMcpClient::new(vec![mcp_tool_info("contexts__status")]);
-        let state = make_state_with_parts(
-            provider,
-            Arc::new(ToolRegistry::new()),
-            Arc::new(mcp),
-        );
+        let state = make_state_with_parts(provider, Arc::new(ToolRegistry::new()), Arc::new(mcp));
         let session_id = session_with_user_message(&state, "agent-turn-mcp-tools").await;
 
         let result = AcpServer::execute_agent_turn(
@@ -7336,11 +7326,7 @@ steps:
             mcp_tool_info("contexts__status"),
             mcp_tool_info("files__read"),
         ]);
-        let state = make_state_with_parts(
-            provider,
-            Arc::new(ToolRegistry::new()),
-            Arc::new(mcp),
-        );
+        let state = make_state_with_parts(provider, Arc::new(ToolRegistry::new()), Arc::new(mcp));
         let session_id = session_with_user_message(&state, "agent-turn-mcp-filter").await;
 
         let step = agent_turn_step(json!({ "tools": ["contexts__status"] }));
@@ -7403,11 +7389,7 @@ steps:
         let provider: Arc<Mutex<dyn TextGenerator>> = Arc::new(Mutex::new(capturing));
         let (mcp, executed) =
             ExecutingMcpClient::new(vec![mcp_tool_info("contexts__status")], json!({"ok": true}));
-        let state = make_state_with_parts(
-            provider,
-            Arc::new(ToolRegistry::new()),
-            Arc::new(mcp),
-        );
+        let state = make_state_with_parts(provider, Arc::new(ToolRegistry::new()), Arc::new(mcp));
         let session_id = session_with_user_message(&state, "agent-turn-mcp-exec").await;
 
         let result = AcpServer::execute_agent_turn(
@@ -7704,8 +7686,10 @@ steps:
     async fn spill_truncates_mcp_tool_result() {
         let dir = tempfile::tempdir().unwrap();
         let outputs = dir.path().join("outputs");
-        let (mcp, _executed) =
-            ExecutingMcpClient::new(vec![mcp_tool_info("srv__big")], Value::String("y".repeat(20_000)));
+        let (mcp, _executed) = ExecutingMcpClient::new(
+            vec![mcp_tool_info("srv__big")],
+            Value::String("y".repeat(20_000)),
+        );
         let mcp: Arc<dyn McpClientProvider + Send + Sync> = Arc::new(mcp);
         let registry = Arc::new(ToolRegistry::new());
         let calls = vec![ToolCall {
@@ -7714,8 +7698,8 @@ steps:
             id: Some("m1".to_string()),
         }];
         let spill = spill_policy(&outputs, 16 * 1024);
-        let r =
-            AcpServer::execute_tool_calls_with_mcp(&registry, &mcp, &calls, None, Some(&spill)).await;
+        let r = AcpServer::execute_tool_calls_with_mcp(&registry, &mcp, &calls, None, Some(&spill))
+            .await;
 
         let text = r[0].content.as_str().expect("MCP result spilled");
         assert!(text.contains("Tool output too large: 20,002 bytes"), "got: {text}");
@@ -7752,10 +7736,7 @@ steps:
         assert_ne!(files[0], files[1]);
         for f in &files {
             assert!(f.starts_with("call_seq_"), "unexpected spill file name: {f}");
-            assert_eq!(
-                std::fs::read_to_string(outputs.join(f)).unwrap(),
-                "x".repeat(20_000)
-            );
+            assert_eq!(std::fs::read_to_string(outputs.join(f)).unwrap(), "x".repeat(20_000));
         }
     }
 
@@ -7764,11 +7745,7 @@ steps:
         let (capturing, captured) = ToolCapturingProvider::new(vec![text_only_response("done")]);
         let provider: Arc<Mutex<dyn TextGenerator>> = Arc::new(Mutex::new(capturing));
         let mcp = RecordingMcpClient::new(vec![mcp_tool_info("contexts__status")]);
-        let state = make_state_with_parts(
-            provider,
-            Arc::new(ToolRegistry::new()),
-            Arc::new(mcp),
-        );
+        let state = make_state_with_parts(provider, Arc::new(ToolRegistry::new()), Arc::new(mcp));
         let session_id = DriftSessionId("parent-mcp-tools".to_string());
 
         let step = drift_core::workflow::Step {
@@ -7797,8 +7774,7 @@ steps:
         let mcp = RecordingMcpClient::new(vec![mcp_tool_info("contexts__status")]);
         let mut registry = ToolRegistry::new();
         registry.register("mock_tool", MockTool);
-        let state =
-            make_state_with_parts(empty_mock_provider(), Arc::new(registry), Arc::new(mcp));
+        let state = make_state_with_parts(empty_mock_provider(), Arc::new(registry), Arc::new(mcp));
 
         let names = AcpServer::initialize_meta_tool_names(&state).await;
         assert!(names.contains(&"mock_tool".to_string()), "registry tool: {:?}", names);
@@ -9106,9 +9082,13 @@ steps:
 
         // Cancel from another task once the turn is in flight, as `/cancel`
         // (via the registry) or a client `session/cancel` would.
-        let canceller = { let t = cancel_token.clone(); tokio::spawn(async move { t.cancel() }) };
+        let canceller = {
+            let t = cancel_token.clone();
+            tokio::spawn(async move { t.cancel() })
+        };
 
-        let turn = AcpServer::run_tool_calling_loop(state.clone(), &session_id, None, None, None, None);
+        let turn =
+            AcpServer::run_tool_calling_loop(state.clone(), &session_id, None, None, None, None);
         let result = tokio::select! {
             biased;
             _ = cancel_token.cancelled() => None,
@@ -9258,10 +9238,17 @@ steps:
         match notification.update {
             SessionUpdate::UsageUpdate(u) => {
                 assert_eq!(u.size, 128_000, "size must equal the configured context window");
-                assert_eq!(u.used, usage.total(), "used must equal the turn total");
+                assert_eq!(
+                    u.used,
+                    usage.context_total(),
+                    "used must equal context total (input + cache_read)"
+                );
                 let meta = u.meta.expect("meta must be attached");
                 assert_eq!(meta["sizeHuman"], "128K", "sizeHuman is the formatted window");
-                assert_eq!(meta["usedHuman"], "20", "usedHuman is the formatted turn total");
+                assert_eq!(
+                    meta["usedHuman"], "120",
+                    "usedHuman = input(100) + cache_read(0) + output(20)"
+                );
                 assert_eq!(meta["inputHuman"], "100", "inputHuman is the formatted input");
                 assert_eq!(meta["outputHuman"], "20", "outputHuman is the formatted output");
                 assert_eq!(meta["turnTotalHuman"], "20", "turnTotalHuman matches the total");
@@ -9988,9 +9975,11 @@ steps:
         let mock_server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/messages"))
-            .respond_with(ResponseTemplate::new(429).set_body_string(
-                r#"{"error":{"type":"rate_limit_error","message":"slow down"}}"#,
-            ))
+            .respond_with(
+                ResponseTemplate::new(429).set_body_string(
+                    r#"{"error":{"type":"rate_limit_error","message":"slow down"}}"#,
+                ),
+            )
             .mount(&mock_server)
             .await;
 
@@ -10000,10 +9989,7 @@ steps:
         let mut provider = DriftProvider::new(config).unwrap();
 
         let err = provider
-            .generate_text_with_tools(
-                vec![aisdk::core::messages::Message::User("hi".into())],
-                None,
-            )
+            .generate_text_with_tools(vec![aisdk::core::messages::Message::User("hi".into())], None)
             .await
             .unwrap_err();
         assert_eq!(
@@ -10052,8 +10038,7 @@ steps:
         };
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let res =
-            AcpServer::run_tool_calling_loop(state, &sid, None, Some(tx), None, None).await;
+        let res = AcpServer::run_tool_calling_loop(state, &sid, None, Some(tx), None, None).await;
         let err = res.expect_err("a 429 without a {429} nudge must fail the turn");
         assert!(err.to_string().contains("429"), "error must carry the 429 detail: {err}");
 
@@ -10144,8 +10129,7 @@ steps:
             .filter(|m| matches!(m, Message::User(u) if u.content.contains("[429-nudge]")))
             .count();
         assert_eq!(nudges, 4, "expected a nudge per 429, got {nudges}");
-        let notices =
-            drain_thought_texts(&mut rx).iter().filter(|t| t.contains("429")).count();
+        let notices = drain_thought_texts(&mut rx).iter().filter(|t| t.contains("429")).count();
         assert_eq!(notices, 4, "expected a notice per 429, got {notices}");
     }
 

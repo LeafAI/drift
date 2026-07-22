@@ -5,7 +5,9 @@
 //! headers, system prompts as content-block arrays with `cache_control`, the
 //! `?beta=true` query parameter, and per-request / per-session UUID headers.
 
-use crate::{DriftProviderError, DriftProviderResult, GenerateResponse, ToolCall, ANTHROPIC_BETA_DEFAULT};
+use crate::{
+    ANTHROPIC_BETA_DEFAULT, DriftProviderError, DriftProviderResult, GenerateResponse, ToolCall,
+};
 use aisdk::core::messages::Messages;
 use aisdk::core::tools::ToolList;
 use futures::Stream;
@@ -63,8 +65,7 @@ pub(crate) struct AnthropicNativeClient {
 impl AnthropicNativeClient {
     pub const DEFAULT_MAX_TOKENS: u32 = 16384;
 
-    pub const BETA_UPDATE_HINT: &str =
-        "If you are using OAuth (auth_type: bearer), your beta headers may be outdated. \
+    pub const BETA_UPDATE_HINT: &str = "If you are using OAuth (auth_type: bearer), your beta headers may be outdated. \
          To get the latest headers: capture the `anthropic-beta` value from Claude Code \
          traffic using the transparent proxy, then add `anthropic_beta` to this \
          provider's config in ~/.drift/config.yaml.";
@@ -114,10 +115,7 @@ impl AnthropicNativeClient {
     // ------------------------------------------------------------------
 
     fn messages_url(&self) -> String {
-        format!(
-            "{}/messages?beta=true",
-            self.base_url.trim_end_matches('/')
-        )
+        format!("{}/messages?beta=true", self.base_url.trim_end_matches('/'))
     }
 
     fn build_http_client(&self) -> DriftProviderResult<reqwest::Client> {
@@ -197,9 +195,7 @@ impl AnthropicNativeClient {
                 }
                 aisdk::core::messages::Message::Tool(t) => {
                     let tool_use_id = if t.tool.id.is_empty() {
-                        synthesized_ids
-                            .pop_front()
-                            .unwrap_or_else(|| "toolu_unknown".to_string())
+                        synthesized_ids.pop_front().unwrap_or_else(|| "toolu_unknown".to_string())
                     } else {
                         t.tool.id.clone()
                     };
@@ -210,11 +206,7 @@ impl AnthropicNativeClient {
                     push_or_merge_native_blocks(
                         &mut native_messages,
                         "user",
-                        vec![NativeRequestBlock::ToolResult {
-                            tool_use_id,
-                            content,
-                            is_error,
-                        }],
+                        vec![NativeRequestBlock::ToolResult { tool_use_id, content, is_error }],
                     );
                 }
                 aisdk::core::messages::Message::Developer(d) => {
@@ -277,7 +269,9 @@ impl AnthropicNativeClient {
     /// Call after every API response so the gate detector can track
     /// success/failure of the primary model and adjust the probe schedule.
     fn record_response(&self, model_used: &str, status: reqwest::StatusCode) {
-        if model_used != self.model { return; }
+        if model_used != self.model {
+            return;
+        }
         if status.is_success() {
             if !self.warmed.swap(true, Ordering::SeqCst) {
                 tracing::info!("primary model gate passed — locking to {}", self.model);
@@ -290,11 +284,7 @@ impl AnthropicNativeClient {
             let current = self.next_probe.load(Ordering::SeqCst);
             let delay = (current.max(1) * 2).min(32);
             self.next_probe.store(turn + delay, Ordering::SeqCst);
-            tracing::info!(
-                turn, delay,
-                "primary model 429 — next probe at turn {}",
-                turn + delay
-            );
+            tracing::info!(turn, delay, "primary model 429 — next probe at turn {}", turn + delay);
         }
     }
 
@@ -314,10 +304,7 @@ impl AnthropicNativeClient {
         let url = self.messages_url();
 
         let client = self.build_http_client()?;
-        let req = client
-            .post(&url)
-            .header("content-type", "application/json")
-            .json(&request);
+        let req = client.post(&url).header("content-type", "application/json").json(&request);
         let resp = self
             .add_headers(req)
             .send()
@@ -421,10 +408,7 @@ impl AnthropicNativeClient {
         let url = self.messages_url();
 
         let client = self.build_http_client()?;
-        let req = client
-            .post(&url)
-            .header("content-type", "application/json")
-            .json(&request);
+        let req = client.post(&url).header("content-type", "application/json").json(&request);
         let resp = self
             .add_headers(req)
             .send()
@@ -492,10 +476,7 @@ impl AnthropicNativeClient {
         let url = self.messages_url();
 
         let client = self.build_http_client()?;
-        let req = client
-            .post(&url)
-            .header("content-type", "application/json")
-            .json(&request);
+        let req = client.post(&url).header("content-type", "application/json").json(&request);
         let resp = self
             .add_headers(req)
             .send()
@@ -669,27 +650,27 @@ fn native_assistant_content_blocks(
 ) -> Vec<NativeRequestBlock> {
     use aisdk::core::language_model::LanguageModelResponseContentType as C;
 
-    let text_block =
-        |text: &str| (!text.is_empty()).then(|| NativeRequestBlock::Text {
-            text: text.to_string(),
-        });
-    let tool_use_block = |info: &aisdk::core::tools::ToolCallInfo,
-                          synth_counter: &mut usize,
-                          synthesized_ids: &mut std::collections::VecDeque<String>| {
-        let id = if info.tool.id.is_empty() {
-            *synth_counter += 1;
-            let id = format!("toolu_drift_native_{synth_counter}");
-            synthesized_ids.push_back(id.clone());
-            id
-        } else {
-            info.tool.id.clone()
-        };
-        NativeRequestBlock::ToolUse {
-            id,
-            name: info.tool.name.clone(),
-            input: info.input.clone(),
-        }
+    let text_block = |text: &str| {
+        (!text.is_empty()).then(|| NativeRequestBlock::Text { text: text.to_string() })
     };
+    let tool_use_block =
+        |info: &aisdk::core::tools::ToolCallInfo,
+         synth_counter: &mut usize,
+         synthesized_ids: &mut std::collections::VecDeque<String>| {
+            let id = if info.tool.id.is_empty() {
+                *synth_counter += 1;
+                let id = format!("toolu_drift_native_{synth_counter}");
+                synthesized_ids.push_back(id.clone());
+                id
+            } else {
+                info.tool.id.clone()
+            };
+            NativeRequestBlock::ToolUse {
+                id,
+                name: info.tool.name.clone(),
+                input: info.input.clone(),
+            }
+        };
 
     match content {
         C::Text(t) => text_block(t).into_iter().collect(),
@@ -1257,8 +1238,7 @@ mod tests {
             "usage": {"input_tokens": 100, "output_tokens": 50}
         });
 
-        let resp: NativeResponse =
-            serde_json::from_value(json).expect("response deserializes");
+        let resp: NativeResponse = serde_json::from_value(json).expect("response deserializes");
         assert_eq!(resp.id, "msg_01");
         assert_eq!(resp.content.len(), 4);
 
@@ -1296,8 +1276,7 @@ mod tests {
             "usage": {}
         });
 
-        let resp: NativeResponse =
-            serde_json::from_value(json).expect("null content deserializes");
+        let resp: NativeResponse = serde_json::from_value(json).expect("null content deserializes");
         assert!(resp.content.is_empty());
     }
 
@@ -1503,9 +1482,7 @@ mod tests {
             name: "search".into(),
             description: "Search the web".into(),
             input_schema,
-            execute: aisdk::core::tools::ToolExecute::from_sync(|_, _| {
-                Ok("ok".to_string())
-            }),
+            execute: aisdk::core::tools::ToolExecute::from_sync(|_, _| Ok("ok".to_string())),
         }]);
 
         let request = client.build_request(&messages, Some(&tool_list), false, None, None);
@@ -1610,16 +1587,10 @@ mod tests {
         let assistant_blocks =
             serde_json::to_value(&request.messages[0].content).expect("serializes");
         let minted = assistant_blocks[0]["id"].as_str().expect("id minted");
-        assert!(
-            minted.starts_with("toolu_drift_native_"),
-            "placeholder id, got: {minted}"
-        );
+        assert!(minted.starts_with("toolu_drift_native_"), "placeholder id, got: {minted}");
 
         let user_blocks = serde_json::to_value(&request.messages[1].content).expect("serializes");
-        assert_eq!(
-            user_blocks[0]["tool_use_id"], minted,
-            "result references the minted id"
-        );
+        assert_eq!(user_blocks[0]["tool_use_id"], minted, "result references the minted id");
     }
 
     // ========================================================================
@@ -1670,10 +1641,7 @@ mod tests {
         };
 
         let result = client.response_to_generate_response(&response);
-        assert_eq!(
-            result.reasoning_content.as_deref(),
-            Some("Let me think about this...")
-        );
+        assert_eq!(result.reasoning_content.as_deref(), Some("Let me think about this..."));
         assert!(result.text.contains("Here is the answer."));
     }
 

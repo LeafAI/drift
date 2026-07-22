@@ -652,8 +652,7 @@ impl Tool for FileEditTool {
                 ToolError::ExecutionError(format!("failed to read {}: {}", path.display(), e))
             })?;
 
-            let occurrences: Vec<usize> =
-                file_content.match_indices(old).map(|(i, _)| i).collect();
+            let occurrences: Vec<usize> = file_content.match_indices(old).map(|(i, _)| i).collect();
 
             if occurrences.is_empty() {
                 return Err(Box::new(ToolError::ExecutionError(format!(
@@ -1095,8 +1094,7 @@ mod tests {
 
     #[test]
     fn test_file_edit_pattern_basic() {
-        let tmp =
-            std::env::temp_dir().join(format!("drift-edit-pat-{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("drift-edit-pat-{}", std::process::id()));
         std::fs::write(&tmp, "hello world\nfoo bar\n").unwrap();
         let input = serde_json::json!({
             "path": tmp.to_str().unwrap(),
@@ -1113,8 +1111,7 @@ mod tests {
 
     #[test]
     fn test_file_edit_pattern_not_found() {
-        let tmp =
-            std::env::temp_dir().join(format!("drift-edit-nf-{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("drift-edit-nf-{}", std::process::id()));
         std::fs::write(&tmp, "line1\nline2\n").unwrap();
         let input = serde_json::json!({
             "path": tmp.to_str().unwrap(),
@@ -1128,8 +1125,7 @@ mod tests {
 
     #[test]
     fn test_file_edit_pattern_multiple_matches() {
-        let tmp =
-            std::env::temp_dir().join(format!("drift-edit-multi-{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("drift-edit-multi-{}", std::process::id()));
         std::fs::write(&tmp, "dup\nother\ndup\n").unwrap();
         let input = serde_json::json!({
             "path": tmp.to_str().unwrap(),
@@ -1143,8 +1139,7 @@ mod tests {
 
     #[test]
     fn test_file_edit_pattern_replace_all() {
-        let tmp =
-            std::env::temp_dir().join(format!("drift-edit-all-{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("drift-edit-all-{}", std::process::id()));
         std::fs::write(&tmp, "dup\nother\ndup\n").unwrap();
         let input = serde_json::json!({
             "path": tmp.to_str().unwrap(),

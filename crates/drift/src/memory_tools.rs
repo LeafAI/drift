@@ -59,17 +59,11 @@ impl Tool for MemoryAddTool {
         &self,
         input: &serde_json::Value,
     ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
-        let scope = input["scope"]
-            .as_str()
-            .ok_or_else(|| "missing 'scope' field".to_string())?;
-        let content = input["content"]
-            .as_str()
-            .ok_or_else(|| "missing 'content' field".to_string())?;
+        let scope = input["scope"].as_str().ok_or_else(|| "missing 'scope' field".to_string())?;
+        let content =
+            input["content"].as_str().ok_or_else(|| "missing 'content' field".to_string())?;
 
-        let mgr = self
-            .binding
-            .scope_manager(scope)
-            .map_err(|e| format!("invalid scope: {e}"))?;
+        let mgr = self.binding.scope_manager(scope).map_err(|e| format!("invalid scope: {e}"))?;
 
         block_on(async {
             let mut m = mgr.lock().await;
@@ -141,10 +135,8 @@ impl Tool for MemoryListTool {
 
         block_on(async {
             if let Some(s) = scope {
-                let mgr = self
-                    .binding
-                    .scope_manager(s)
-                    .map_err(|e| format!("invalid scope: {e}"))?;
+                let mgr =
+                    self.binding.scope_manager(s).map_err(|e| format!("invalid scope: {e}"))?;
                 let m = mgr.lock().await;
                 let entries: Vec<serde_json::Value> = m
                     .list()
@@ -210,17 +202,10 @@ impl Tool for MemoryDeleteTool {
         &self,
         input: &serde_json::Value,
     ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
-        let scope = input["scope"]
-            .as_str()
-            .ok_or_else(|| "missing 'scope' field".to_string())?;
-        let id = input["id"]
-            .as_str()
-            .ok_or_else(|| "missing 'id' field".to_string())?;
+        let scope = input["scope"].as_str().ok_or_else(|| "missing 'scope' field".to_string())?;
+        let id = input["id"].as_str().ok_or_else(|| "missing 'id' field".to_string())?;
 
-        let mgr = self
-            .binding
-            .scope_manager(scope)
-            .map_err(|e| format!("invalid scope: {e}"))?;
+        let mgr = self.binding.scope_manager(scope).map_err(|e| format!("invalid scope: {e}"))?;
 
         block_on(async {
             let mut m = mgr.lock().await;
@@ -294,9 +279,7 @@ impl Tool for MemoryPromoteTool {
         let source = input["source_scope"]
             .as_str()
             .ok_or_else(|| "missing 'source_scope' field".to_string())?;
-        let id = input["id"]
-            .as_str()
-            .ok_or_else(|| "missing 'id' field".to_string())?;
+        let id = input["id"].as_str().ok_or_else(|| "missing 'id' field".to_string())?;
         let target = input["target_scope"]
             .as_str()
             .ok_or_else(|| "missing 'target_scope' field".to_string())?;
