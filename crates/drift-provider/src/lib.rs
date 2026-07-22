@@ -519,6 +519,8 @@ const MAX_TOKENS_WINDOW_DIVISOR: u32 = 8;
 /// providers enforce (8K–64K depending on model), so a derived default never
 /// itself triggers an API-side rejection.
 const MIN_DERIVED_MAX_TOKENS: u32 = 4096;
+
+fn default_warmup_turns() -> usize { 3 }
 const MAX_DERIVED_MAX_TOKENS: u32 = 32768;
 
 /// Default Anthropic-Beta header value, sourced from Claude Code's current
@@ -593,6 +595,19 @@ pub struct DriftProviderConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_type: Option<String>,
 
+    /// Warm-up model for OAuth bearer authentication. When set, the first
+    /// `warmup_turns` requests use this cheaper/faster model to build up
+    /// cached context before switching to the primary `model`. This mirrors
+    /// Claude Code's Haiku→Sonnet warm-up strategy required by the
+    /// `context-management` beta.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warmup_model: Option<String>,
+
+    /// Number of turns to use `warmup_model` before switching to the primary
+    /// model. Default 3. Only meaningful when `warmup_model` is set.
+    #[serde(default = "default_warmup_turns")]
+    pub warmup_turns: usize,
+
     /// Anthropic-Beta header value. Defaults to the Claude Code beta feature
     /// set. Set explicitly to update without recompiling. Only meaningful for
     /// `provider_type: "anthropic"` with `auth_type: "bearer"`.
@@ -617,6 +632,8 @@ impl DriftProviderConfig {
             https_proxy: None,
             auth_type: None,
             anthropic_beta: None,
+            warmup_model: None,
+            warmup_turns: default_warmup_turns(),
         }
     }
 
@@ -687,6 +704,20 @@ impl DriftProviderConfig {
     /// Sets the Anthropic-Beta header value (Anthropic OAuth provider only).
     pub fn with_anthropic_beta(mut self, beta: impl Into<String>) -> Self {
         self.anthropic_beta = Some(beta.into());
+        self
+    }
+
+    /// Sets the warm-up model (Anthropic OAuth provider only). The first
+    /// `warmup_turns` requests use this model to build cached context before
+    /// switching to the primary model.
+    pub fn with_warmup_model(mut self, model: impl Into<String>) -> Self {
+        self.warmup_model = Some(model.into());
+        self
+    }
+
+    /// Sets the number of warm-up turns before switching to the primary model.
+    pub fn with_warmup_turns(mut self, turns: usize) -> Self {
+        self.warmup_turns = turns;
         self
     }
 
@@ -863,6 +894,10 @@ impl DriftProvider {
         if let Some(ref beta) = config.anthropic_beta {
             client = client.with_anthropic_beta(beta.clone());
         }
+        if let Some(ref warmup) = config.warmup_model {
+            client = client.with_warmup_model(warmup.clone());
+        }
+        client = client.with_warmup_turns(config.warmup_turns);
         Ok(ProviderEnum::AnthropicNative(client))
     }
 

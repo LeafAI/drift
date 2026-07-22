@@ -12,6 +12,8 @@ use futures::Stream;
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -44,6 +46,15 @@ pub(crate) struct AnthropicNativeClient {
     pub https_proxy: Option<String>,
     pub anthropic_beta: String,
     session_id: String,
+    /// Optional warm-up model used for the first `warmup_turns` requests to
+    /// build cached context before switching to the primary `model`. Mirrors
+    /// Claude Code's Haiku→Sonnet warm-up strategy.
+    pub warmup_model: Option<String>,
+    /// Number of turns to use `warmup_model` before switching.
+    warmup_turns: usize,
+    /// Track how many requests have been made so we know when warm-up ends.
+    /// Shared via Arc so Clone still works (Arc<AtomicUsize> is Clone).
+    turn_count: Arc<AtomicUsize>,
 }
 
 impl AnthropicNativeClient {
@@ -64,6 +75,9 @@ impl AnthropicNativeClient {
             https_proxy: None,
             anthropic_beta: ANTHROPIC_BETA_DEFAULT.to_string(),
             session_id: uuid::Uuid::new_v4().to_string(),
+            warmup_model: None,
+            warmup_turns: 3,
+            turn_count: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -79,6 +93,16 @@ impl AnthropicNativeClient {
 
     pub fn with_anthropic_beta(mut self, beta: String) -> Self {
         self.anthropic_beta = beta;
+        self
+    }
+
+    pub fn with_warmup_model(mut self, model: String) -> Self {
+        self.warmup_model = Some(model);
+        self
+    }
+
+    pub fn with_warmup_turns(mut self, turns: usize) -> Self {
+        self.warmup_turns = turns;
         self
     }
 
@@ -219,7 +243,7 @@ impl AnthropicNativeClient {
         });
 
         NativeRequest {
-            model: self.model.clone(),
+            model: self.effective_model(),
             max_tokens: max_tokens.unwrap_or(Self::DEFAULT_MAX_TOKENS),
             messages: native_messages,
             system,
@@ -228,6 +252,27 @@ impl AnthropicNativeClient {
             temperature,
             top_p: None,
             top_k: None,
+        }
+    }
+
+    /// Returns the effective model for this request, honoring the warm-up
+    /// phase. During the first `warmup_turns` requests, uses `warmup_model`
+    /// (typically Haiku) to build cached context. After that, switches to the
+    /// primary model (typically Sonnet). If the primary model returns 429
+    /// (context still too small), the caller sees the error with the beta
+    /// update hint — increase `warmup_turns` or add more context.
+    fn effective_model(&self) -> String {
+        match &self.warmup_model {
+            Some(warmup) if self.turn_count.load(Ordering::SeqCst) < self.warmup_turns => {
+                self.turn_count.fetch_add(1, Ordering::SeqCst);
+                tracing::debug!(
+                    turn = self.turn_count.load(Ordering::SeqCst),
+                    warmup = warmup.as_str(),
+                    "using warm-up model"
+                );
+                warmup.clone()
+            }
+            _ => self.model.clone(),
         }
     }
 

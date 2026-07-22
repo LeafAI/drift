@@ -185,12 +185,29 @@ pub struct ProviderConfig {
     #[serde(default)]
     pub flatten_tool_messages: bool,
 
+    /// Anthropic native (bearer) only: custom Anthropic-Beta header value.
+    /// When unset, the built-in default (current Claude Code beta flags) is used.
+    #[serde(default)]
+    pub anthropic_beta: Option<String>,
+
+    /// Anthropic native (bearer) only: warm-up model for building cached
+    /// context before switching to the primary model. Defaults to None
+    /// (no warm-up). Mirrors Claude Code's Haiku→Sonnet strategy.
+    #[serde(default)]
+    pub warmup_model: Option<String>,
+
+    /// Number of turns to use `warmup_model` before switching. Default 3.
+    #[serde(default = "default_warmup_turns")]
+    pub warmup_turns: usize,
+
     /// Reactive context-compaction policy for this provider. Defaults to
     /// enabled: when the provider rejects a turn as too long, drift summarizes
     /// older messages and retries (see `CompactionConfig`).
     #[serde(default)]
     pub compaction: CompactionConfig,
 }
+
+fn default_warmup_turns() -> usize { 3 }
 
 impl ProviderConfig {
     /// Returns the effective provider type: explicit `type` field, or the key name.
