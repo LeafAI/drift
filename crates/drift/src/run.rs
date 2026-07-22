@@ -381,6 +381,15 @@ pub async fn run_script(args: RunArgs) -> Result<(), Box<dyn std::error::Error>>
     if let Some(auth_type) = cfg.providers.get(&provider_name).and_then(|p| p.auth_type.clone()) {
         provider_builder = provider_builder.with_auth_type(auth_type);
     }
+    if let Some(beta) = cfg.providers.get(&provider_name).and_then(|p| p.anthropic_beta.clone()) {
+        provider_builder = provider_builder.with_anthropic_beta(beta);
+    }
+    if let Some(warmup) = cfg.providers.get(&provider_name).and_then(|p| p.warmup_model.clone()) {
+        provider_builder = provider_builder.with_warmup_model(warmup);
+    }
+    if let Some(turns) = cfg.providers.get(&provider_name).map(|p| p.warmup_turns) {
+        provider_builder = provider_builder.with_warmup_turns(turns);
+    }
 
     if let Some(ref url) = profile_http_proxy {
         provider_builder = provider_builder.with_http_proxy(url);
