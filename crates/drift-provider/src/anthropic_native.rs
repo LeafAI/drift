@@ -957,14 +957,15 @@ pub(crate) struct NativeMessage {
 
 #[derive(Debug, Serialize)]
 #[serde(untagged)]
-enum NativeMessageContent {
+pub(crate) enum NativeMessageContent {
+    #[allow(dead_code)]
     Text(String),
     Blocks(Vec<NativeRequestBlock>),
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(tag = "type")]
-enum NativeRequestBlock {
+pub(crate) enum NativeRequestBlock {
     #[serde(rename = "text")]
     Text { text: String },
     #[serde(rename = "tool_use")]
@@ -982,7 +983,7 @@ pub(crate) struct SystemBlock {
 }
 
 #[derive(Debug, Serialize)]
-struct CacheControl {
+pub(crate) struct CacheControl {
     #[serde(rename = "type")]
     cc_type: String,
 }
@@ -1017,7 +1018,7 @@ pub(crate) struct NativeResponse {
 
 #[allow(dead_code)]
 #[derive(Debug, Default, Deserialize)]
-struct NativeUsage {
+pub(crate) struct NativeUsage {
     #[serde(default)]
     pub input_tokens: usize,
     #[serde(default)]
@@ -1031,7 +1032,7 @@ struct NativeUsage {
 #[allow(dead_code)]
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type")]
-enum NativeContentBlock {
+pub(crate) enum NativeContentBlock {
     #[serde(rename = "text")]
     Text { text: String },
     #[serde(rename = "thinking")]
