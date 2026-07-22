@@ -86,10 +86,6 @@ async fn build_chat_state(args: &AcpArgs) -> Result<ServerState, Box<dyn Error>>
     if let Some(beta) = cfg.providers.get(&provider_name).and_then(|p| p.anthropic_beta.clone()) {
         provider_config = provider_config.with_anthropic_beta(beta);
     }
-    if let Some(warmup) = cfg.providers.get(&provider_name).and_then(|p| p.warmup_model.clone()) {
-        provider_config = provider_config.with_warmup_model(warmup);
-    }
-
     if let Some(ref url) = profile_http_proxy {
         provider_config = provider_config.with_http_proxy(url);
     }

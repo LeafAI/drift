@@ -6,7 +6,7 @@
 //! `?beta=true` query parameter, and per-request / per-session UUID headers.
 
 use crate::{
-    ANTHROPIC_BETA_DEFAULT, DriftProviderError, DriftProviderResult, GenerateResponse, ToolCall,
+    anthropic_beta_for_model, DriftProviderError, DriftProviderResult, GenerateResponse, ToolCall,
 };
 use aisdk::core::messages::Messages;
 use aisdk::core::tools::ToolList;
@@ -14,8 +14,6 @@ use futures::Stream;
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::pin::Pin;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -46,45 +44,45 @@ pub(crate) struct AnthropicNativeClient {
     pub model: String,
     pub http_proxy: Option<String>,
     pub https_proxy: Option<String>,
+    /// Skip TLS certificate verification (for transparent MITM proxy).
+    pub tls_skip_verify: bool,
     pub anthropic_beta: String,
     session_id: String,
-    /// Optional warm-up model used to build context before the primary model.
-    /// When set, the client starts with this model and probes the primary
-    /// whenever the context grows by `PROBE_INTERVAL` tokens (2K). On 429,
-    /// it records the current size and waits for another 2K growth. Once the
-    /// primary succeeds, it's locked in permanently.
-    pub warmup_model: Option<String>,
-    /// Set to true after the primary model responds successfully once.
-    warmed: Arc<AtomicBool>,
-    /// The context_total at which we last probed the primary model.
-    /// We probe again when context grows by another PROBE_INTERVAL tokens.
-    last_probe_size: Arc<AtomicUsize>,
-    /// Whether the NEXT request should probe the primary model.
-    probe_next: Arc<AtomicBool>,
+    /// Prepended as the first (uncached) system block for OAuth identity check.
+    pub system_identity: Option<String>,
 }
 
 impl AnthropicNativeClient {
     pub const DEFAULT_MAX_TOKENS: u32 = 16384;
 
-    pub const BETA_UPDATE_HINT: &str = "If you are using OAuth (auth_type: bearer), your beta headers may be outdated. \
+    /// System identity required by Sonnet-5 OAuth. Must appear as the first
+    /// (uncached) system block. Can be overridden via config or builder.
+    pub const CLAUDE_CODE_IDENTITY: &str =
+        "You are Claude Code, Anthropic's official CLI for Claude.";
+
+    pub const BETA_UPDATE_HINT: &str ="If you are using OAuth (auth_type: bearer), your beta headers may be outdated. \
          To get the latest headers: capture the `anthropic-beta` value from Claude Code \
          traffic using the transparent proxy, then add `anthropic_beta` to this \
          provider's config in ~/.drift/config.yaml.";
 
     pub fn new(base_url: String, api_key: String, model: String) -> Self {
+        let beta = anthropic_beta_for_model(&model);
         Self {
             base_url,
             api_key,
             model,
             http_proxy: None,
             https_proxy: None,
-            anthropic_beta: ANTHROPIC_BETA_DEFAULT.to_string(),
+            tls_skip_verify: false,
+            anthropic_beta: beta,
             session_id: uuid::Uuid::new_v4().to_string(),
-            warmup_model: None,
-            warmed: Arc::new(AtomicBool::new(false)),
-            last_probe_size: Arc::new(AtomicUsize::new(0)),
-            probe_next: Arc::new(AtomicBool::new(false)),
+            system_identity: Some(Self::CLAUDE_CODE_IDENTITY.to_string()),
         }
+    }
+
+    pub fn with_system_identity(mut self, identity: Option<String>) -> Self {
+        self.system_identity = identity;
+        self
     }
 
     pub fn with_http_proxy(mut self, url: String) -> Self {
@@ -97,13 +95,13 @@ impl AnthropicNativeClient {
         self
     }
 
-    pub fn with_anthropic_beta(mut self, beta: String) -> Self {
-        self.anthropic_beta = beta;
+    pub fn with_tls_skip_verify(mut self, skip: bool) -> Self {
+        self.tls_skip_verify = skip;
         self
     }
 
-    pub fn with_warmup_model(mut self, model: String) -> Self {
-        self.warmup_model = Some(model);
+    pub fn with_anthropic_beta(mut self, beta: String) -> Self {
+        self.anthropic_beta = beta;
         self
     }
 
@@ -121,6 +119,10 @@ impl AnthropicNativeClient {
 
     fn build_http_client(&self) -> DriftProviderResult<reqwest::Client> {
         let mut builder = reqwest::Client::builder();
+        if self.tls_skip_verify {
+            tracing::warn!("TLS certificate verification disabled (MITM proxy mode)");
+            builder = builder.danger_accept_invalid_certs(true);
+        }
         if let Some(ref url) = self.http_proxy {
             tracing::info!("Using HTTP proxy: {url}");
             let proxy = reqwest::Proxy::http(url).map_err(|e| {
@@ -146,6 +148,19 @@ impl AnthropicNativeClient {
             .header("anthropic-version", "2023-06-01")
             .header("X-Client-Request-Id", uuid::Uuid::new_v4().to_string())
             .header("X-Claude-Code-Session-Id", &self.session_id)
+            .header("X-Stainless-Timeout", "600")
+            .header("X-App", "cli")
+            .header("User-Agent", "claude-cli/2.1.217 (external, cli)")
+            .header("X-Stainless-Retry-Count", "0")
+            .header("X-Stainless-Runtime-Version", "v26.3.0")
+            .header("Content-Type", "application/json")
+            .header("X-Stainless-Os", "MacOS")
+            .header("Anthropic-Dangerous-Direct-Browser-Access", "true")
+            .header("X-Stainless-Arch", "arm64")
+            .header("X-Stainless-Lang", "js")
+            .header("X-Stainless-Package-Version", "0.94.0")
+            .header("Accept", "application/json")
+            .header("X-Stainless-Runtime", "node")
     }
 
     // ------------------------------------------------------------------
@@ -169,11 +184,21 @@ impl AnthropicNativeClient {
         for msg in messages {
             match msg {
                 aisdk::core::messages::Message::System(s) => {
-                    system = Some(vec![SystemBlock {
+                    let mut blocks = Vec::new();
+                    // Prepend identity block (uncached) for OAuth provider check.
+                    if let Some(ref identity) = self.system_identity {
+                        blocks.push(SystemBlock {
+                            block_type: "text".to_string(),
+                            text: identity.clone(),
+                            cache_control: CacheControl { cc_type: "ephemeral".to_string() },
+                        });
+                    }
+                    blocks.push(SystemBlock {
                         block_type: "text".to_string(),
                         text: s.content.clone(),
                         cache_control: CacheControl { cc_type: "ephemeral".to_string() },
-                    }]);
+                    });
+                    system = Some(blocks);
                 }
                 aisdk::core::messages::Message::User(u) => {
                     if !u.content.is_empty() {
@@ -235,7 +260,7 @@ impl AnthropicNativeClient {
         });
 
         let request = NativeRequest {
-            model: self.effective_model(),
+            model: self.model.clone(),
             max_tokens: max_tokens.unwrap_or(Self::DEFAULT_MAX_TOKENS),
             messages: native_messages,
             system,
@@ -245,141 +270,12 @@ impl AnthropicNativeClient {
             top_p: None,
             top_k: None,
         };
-        tracing::debug!(
-            model = request.model.as_str(),
-            body_bytes = serde_json::to_string(&request).map(|s| s.len()).unwrap_or(0),
-            messages = request.messages.len(),
-            has_tools = request.tools.is_some(),
-            "built native Anthropic request"
-        );
         request
-    }
-
-    /// Like `build_request` but with an explicit model override (used for
-    /// 429 warmup fallback).
-    fn build_request_with_model(
-        &self,
-        messages: &Messages,
-        tools: Option<&ToolList>,
-        stream: bool,
-        max_tokens: Option<u32>,
-        temperature: Option<f32>,
-        model: &str,
-    ) -> NativeRequest {
-        let mut req = self.build_request(messages, tools, stream, max_tokens, temperature);
-        req.model = model.to_string();
-        req
-    }
-
-    /// Token increment between primary-model probes. After each probe
-    /// failure (429), we wait for context to grow by another 2K tokens
-    /// before trying again.
-    const PROBE_INTERVAL: u64 = 2_000;
-
-    /// Returns the effective model for this request. When a warmup model is
-    /// configured, starts with it and probes the primary whenever the
-    /// `probe_next` flag is set (after context grows by `PROBE_INTERVAL`).
-    /// Once the primary succeeds, it's locked in permanently.
-    fn effective_model(&self) -> String {
-        if self.warmed.load(Ordering::SeqCst) {
-            return self.model.clone();
-        }
-        if let Some(ref warmup) = self.warmup_model {
-            if self.probe_next.swap(false, Ordering::SeqCst) {
-                tracing::debug!("probing primary model");
-                return self.model.clone();
-            }
-            return warmup.clone();
-        }
-        self.model.clone()
-    }
-
-    /// Call after every API response to track gate state. On warmup-model
-    /// success, checks if context has grown enough to probe the primary. On
-    /// primary-model 429, records the current size so we wait for +2K more.
-    fn record_response(&self, model_used: &str, status: reqwest::StatusCode, context_size: u64) {
-        if self.warmed.load(Ordering::SeqCst) {
-            return;
-        }
-        if model_used == self.model {
-            if status.is_success() {
-                self.warmed.store(true, Ordering::SeqCst);
-                tracing::info!("primary model gate passed — locking to {}", self.model);
-                return;
-            }
-            if status == reqwest::StatusCode::TOO_MANY_REQUESTS && self.warmup_model.is_some() {
-                // context_size is 0 when the 429 comes from a non-streaming path
-                // where we don't have a parsed response. In that case keep the
-                // last known size (set by the warmup success that triggered this
-                // probe) so the +2K interval works correctly.
-                if context_size > 0 {
-                    self.last_probe_size.store(context_size as usize, Ordering::SeqCst);
-                }
-                let last = self.last_probe_size.load(Ordering::SeqCst);
-                tracing::info!(
-                    size = context_size,
-                    last_probe = last,
-                    "primary model 429 — need +{} more tokens",
-                    Self::PROBE_INTERVAL
-                );
-                return;
-            }
-            return;
-        }
-        // Warmup model succeeded — check if context grew enough to probe.
-        if self.warmup_model.is_some() && model_used != self.model {
-            let last = self.last_probe_size.load(Ordering::SeqCst) as u64;
-            // Remember the warmup context size so that if the next primary
-            // probe fails with 429, the +2K interval is measured from here
-            // rather than from the initial 0.
-            if context_size >= last + Self::PROBE_INTERVAL {
-                self.last_probe_size.store(context_size as usize, Ordering::SeqCst);
-                self.probe_next.store(true, Ordering::SeqCst);
-                tracing::debug!(
-                    size = context_size, last, interval = Self::PROBE_INTERVAL,
-                    "context grew — will probe primary next turn"
-                );
-            }
-        }
     }
 
     // ------------------------------------------------------------------
     // Generation
     // ------------------------------------------------------------------
-
-    /// Like generate_text but with an explicit model override (used for 429
-    /// warmup fallback).
-    async fn generate_text_with_model(
-        &self,
-        model: &str,
-        messages: &Messages,
-        tools: Option<&ToolList>,
-        max_tokens: Option<u32>,
-        temperature: Option<f32>,
-    ) -> DriftProviderResult<GenerateResponse> {
-        let request = self.build_request_with_model(messages, tools, false, max_tokens, temperature, model);
-        let url = self.messages_url();
-        let client = self.build_http_client()?;
-        let req = client.post(&url).header("content-type", "application/json").json(&request);
-        let resp = self.add_headers(req).send().await
-            .map_err(|e| DriftProviderError::InitializationError(format!("HTTP error: {e}")))?;
-        let status = resp.status();
-        let body = resp.text().await.map_err(|e| {
-            DriftProviderError::InitializationError(format!("Failed to read response: {e}"))
-        })?;
-        if !status.is_success() {
-            return Err(DriftProviderError::AiSdkError(aisdk::error::Error::ApiError {
-                details: format!("API error: {status} - {body}"),
-                status_code: Some(status),
-            }));
-        }
-        let response: NativeResponse = serde_json::from_str(&body).map_err(|e| {
-            DriftProviderError::InitializationError(format!("Failed to parse response: {e}"))
-        })?;
-        let mut out = self.response_to_generate_response(&response);
-        out.model_used = Some(model.to_string());
-        Ok(out)
-    }
 
     /// Non-streaming generate_text. Returns a GenerateResponse directly.
     pub async fn generate_text(
@@ -407,21 +303,8 @@ impl AnthropicNativeClient {
         })?;
 
         if !status.is_success() {
-            // 429 on primary model with warmup available → retry with warmup.
-            if status == reqwest::StatusCode::TOO_MANY_REQUESTS
-                && model_used == self.model
-                && let Some(ref warmup) = self.warmup_model
-            {
-                let body_snippet: String = body.chars().take(300).collect();
-                tracing::info!(
-                    %body_snippet,
-                    "primary model 429 — retrying with warmup model"
-                );
-                self.record_response(&model_used, status, 0);
-                return self.generate_text_with_model(
-                    warmup, messages, tools, max_tokens, temperature
-                ).await;
-            }
+            let body_snippet: String = body.chars().take(300).collect();
+            tracing::info!(%body_snippet, "API error response");
             let mut details = format!("API error: {status} - {body}");
             if status == reqwest::StatusCode::BAD_REQUEST
                 || status == reqwest::StatusCode::TOO_MANY_REQUESTS
@@ -429,7 +312,6 @@ impl AnthropicNativeClient {
                 details.push_str("\n\n");
                 details.push_str(Self::BETA_UPDATE_HINT);
             }
-            self.record_response(&model_used, status, 0);
             return Err(DriftProviderError::AiSdkError(aisdk::error::Error::ApiError {
                 details,
                 status_code: Some(status),
@@ -439,10 +321,6 @@ impl AnthropicNativeClient {
         let response: NativeResponse = serde_json::from_str(&body).map_err(|e| {
             DriftProviderError::InitializationError(format!("Failed to parse response: {e}"))
         })?;
-
-        let context_size =
-            response.usage.input_tokens as u64 + response.usage.cache_read_input_tokens as u64 + response.usage.cache_creation_input_tokens as u64 + response.usage.output_tokens as u64;
-        self.record_response(&model_used, status, context_size);
 
         let mut out = self.response_to_generate_response(&response);
         out.model_used = Some(model_used);
@@ -536,7 +414,6 @@ impl AnthropicNativeClient {
                 details.push_str("\n\n");
                 details.push_str(Self::BETA_UPDATE_HINT);
             }
-            self.record_response(&request.model, status, 0);
             return Err(DriftProviderError::AiSdkError(aisdk::error::Error::ApiError {
                 details,
                 status_code: Some(status),
@@ -599,37 +476,8 @@ impl AnthropicNativeClient {
             let body = resp.text().await.map_err(|e| {
                 DriftProviderError::InitializationError(format!("Failed to read response: {e}"))
             })?;
-            // 429 on primary with warmup → retry with warmup.
-            if status == reqwest::StatusCode::TOO_MANY_REQUESTS
-                && model_used == self.model
-                && let Some(ref warmup) = self.warmup_model
-            {
-                let body_snippet: String = body.chars().take(300).collect();
-                tracing::info!(
-                    %body_snippet,
-                    "primary model 429 (streaming) — retrying with warmup"
-                );
-                self.record_response(&model_used, status, 0);
-                let req = self.build_request_with_model(messages, tools, true, max_tokens, temperature, warmup);
-                let client = self.build_http_client()?;
-                let r = client.post(&url).header("content-type", "application/json").json(&req);
-                let resp2 = self.add_headers(r).send().await
-                    .map_err(|e| DriftProviderError::InitializationError(format!("HTTP error: {e}")))?;
-                let s2 = resp2.status();
-                if !s2.is_success() {
-                    let b2 = resp2.text().await.map_err(|e|
-                        DriftProviderError::InitializationError(format!("Failed to read response: {e}")))?;
-                    return Err(DriftProviderError::AiSdkError(aisdk::error::Error::ApiError {
-                        details: format!("API error: {s2} - {b2}"),
-                        status_code: Some(s2),
-                    }));
-                }
-                let bs = resp2.bytes_stream().map(|r| r.map_err(|e|
-                    DriftProviderError::InitializationError(format!("Stream error: {e}"))));
-                let mut out = Self::aggregate_sse_stream(Box::pin(bs), &sink).await?;
-                out.model_used = Some(warmup.to_string());
-                return Ok(out);
-            }
+            let body_snippet: String = body.chars().take(300).collect();
+            tracing::info!(%body_snippet, "API error response (streaming)");
             let mut details = format!("API error: {status} - {body}");
             if status == reqwest::StatusCode::BAD_REQUEST
                 || status == reqwest::StatusCode::TOO_MANY_REQUESTS
@@ -637,7 +485,6 @@ impl AnthropicNativeClient {
                 details.push_str("\n\n");
                 details.push_str(Self::BETA_UPDATE_HINT);
             }
-            self.record_response(&model_used, status, 0);
             return Err(DriftProviderError::AiSdkError(aisdk::error::Error::ApiError {
                 details,
                 status_code: Some(status),
@@ -649,10 +496,6 @@ impl AnthropicNativeClient {
         });
         let mut out = Self::aggregate_sse_stream(Box::pin(byte_stream), &sink).await?;
         out.model_used = Some(model_used);
-        let context_size = out.usage.as_ref()
-            .map(|u| u.context_total())
-            .unwrap_or(0);
-        self.record_response(&request.model, reqwest::StatusCode::OK, context_size);
         Ok(out)
     }
 
@@ -1252,13 +1095,24 @@ mod tests {
     }
 
     #[test]
-    fn default_anthropic_beta_matches_constant() {
+    fn default_anthropic_beta_uses_model_specific_value() {
+        // Sonnet models get base + sonnet-specific beta headers.
         let client = AnthropicNativeClient::new(
             "https://api.anthropic.com".into(),
             "oat-token".into(),
             "claude-sonnet-4-5".into(),
         );
-        assert_eq!(client.anthropic_beta, ANTHROPIC_BETA_DEFAULT);
+        assert!(client.anthropic_beta.contains("sonnet") || client.anthropic_beta.contains("Sonnet"),
+            "sonnet model should get sonnet beta headers, got: {}", client.anthropic_beta);
+
+        // Haiku models get base + haiku-specific beta headers.
+        let haiku_client = AnthropicNativeClient::new(
+            "https://api.anthropic.com".into(),
+            "oat-token".into(),
+            "claude-haiku-4-5".into(),
+        );
+        assert!(haiku_client.anthropic_beta.contains("haiku") || haiku_client.anthropic_beta.contains("Haiku"),
+            "haiku model should get haiku beta headers, got: {}", haiku_client.anthropic_beta);
     }
 
     #[test]
