@@ -6,11 +6,11 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use drift_core::SessionContext;
 use drift_script::value::{DriftValue, NativeFn};
 use drift_script::{BindingProvider, Environment};
 #[cfg(test)]
 use drift_tools::Tool;
-use drift_core::SessionContext;
 use drift_tools::ToolRegistry;
 use tokio::sync::Mutex;
 
@@ -186,8 +186,8 @@ mod tests {
         fn execute(
             &self,
             input: &serde_json::Value,
-        _ctx: &SessionContext,
-    ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+            _ctx: &SessionContext,
+        ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
             Ok(input.clone())
         }
     }
@@ -206,8 +206,8 @@ mod tests {
         fn execute(
             &self,
             _input: &serde_json::Value,
-        _ctx: &SessionContext,
-    ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+            _ctx: &SessionContext,
+        ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
             Ok(serde_json::json!(42))
         }
     }

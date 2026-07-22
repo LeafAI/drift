@@ -6,7 +6,7 @@
 //! `?beta=true` query parameter, and per-request / per-session UUID headers.
 
 use crate::{
-    anthropic_beta_for_model, DriftProviderError, DriftProviderResult, GenerateResponse, ToolCall,
+    DriftProviderError, DriftProviderResult, GenerateResponse, ToolCall, anthropic_beta_for_model,
 };
 use aisdk::core::messages::Messages;
 use aisdk::core::tools::ToolList;
@@ -60,7 +60,7 @@ impl AnthropicNativeClient {
     pub const CLAUDE_CODE_IDENTITY: &str =
         "You are Claude Code, Anthropic's official CLI for Claude.";
 
-    pub const BETA_UPDATE_HINT: &str ="If you are using OAuth (auth_type: bearer), your beta headers may be outdated. \
+    pub const BETA_UPDATE_HINT: &str = "If you are using OAuth (auth_type: bearer), your beta headers may be outdated. \
          To get the latest headers: capture the `anthropic-beta` value from Claude Code \
          traffic using the transparent proxy, then add `anthropic_beta` to this \
          provider's config in ~/.drift/config.yaml.";
@@ -1102,8 +1102,11 @@ mod tests {
             "oat-token".into(),
             "claude-sonnet-4-5".into(),
         );
-        assert!(client.anthropic_beta.contains("sonnet") || client.anthropic_beta.contains("Sonnet"),
-            "sonnet model should get sonnet beta headers, got: {}", client.anthropic_beta);
+        assert!(
+            client.anthropic_beta.contains("sonnet") || client.anthropic_beta.contains("Sonnet"),
+            "sonnet model should get sonnet beta headers, got: {}",
+            client.anthropic_beta
+        );
 
         // Haiku models get base + haiku-specific beta headers.
         let haiku_client = AnthropicNativeClient::new(
@@ -1111,8 +1114,12 @@ mod tests {
             "oat-token".into(),
             "claude-haiku-4-5".into(),
         );
-        assert!(haiku_client.anthropic_beta.contains("haiku") || haiku_client.anthropic_beta.contains("Haiku"),
-            "haiku model should get haiku beta headers, got: {}", haiku_client.anthropic_beta);
+        assert!(
+            haiku_client.anthropic_beta.contains("haiku")
+                || haiku_client.anthropic_beta.contains("Haiku"),
+            "haiku model should get haiku beta headers, got: {}",
+            haiku_client.anthropic_beta
+        );
     }
 
     #[test]

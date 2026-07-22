@@ -1,7 +1,7 @@
 //! Tests for the Conversation stateful LLM interaction module.
 
-use std::collections::HashMap;
 use drift_core::SessionContext;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use drift_provider::{GenerateResponse, MockProvider, TextGenerator};

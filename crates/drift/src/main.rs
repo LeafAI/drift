@@ -29,8 +29,8 @@ use drift_tools::{
     DirectoryCreateTool, DirectoryListTool, FileAppendTool, FileCopyTool, FileDeleteTool,
     FileEditTool, FileExistsTool, FileGlobTool, FileGrepTool, FileInfoTool, FileMoveTool,
     FileReadTool, FileSearchTool, FileWriteTool, McpClientManager, McpServersConfig,
-    ReportFindingsTool, ScheduleWakeupTool, ScriptExecTool, ShellExecTool, SkillTool,
-    ToolRegistry, WebDownloadTool, WebFetchTool,
+    ReportFindingsTool, ScheduleWakeupTool, ScriptExecTool, ShellExecTool, SkillTool, ToolRegistry,
+    WebDownloadTool, WebFetchTool,
 };
 use std::error::Error;
 use std::sync::Arc;
@@ -197,9 +197,9 @@ pub(crate) struct AcpArgs {
     #[arg(long)]
     base_url: Option<String>,
 
-    /// Workflow loop name to use (default: "default")
-    #[arg(long, default_value = "default")]
-    r#loop: String,
+    /// Workflow loop name to use.
+    #[arg(long)]
+    r#loop: Option<String>,
 
     /// Disable session persistence (no sessions saved to disk).
     #[arg(long)]
@@ -456,7 +456,7 @@ async fn run_acp(args: AcpArgs) -> Result<(), Box<dyn Error>> {
 
     tracing::info!("Starting Drift ACP server...");
     tracing::info!("Provider: {}, Model: {}", provider_name, model);
-    tracing::info!("Loop: {}", args.r#loop);
+    tracing::info!("Loop: {:?}", args.r#loop);
 
     let mut provider_config = DriftProviderConfig::new(provider_type, model)
         .with_stream_include_usage(stream_include_usage)
@@ -491,29 +491,32 @@ async fn run_acp(args: AcpArgs) -> Result<(), Box<dyn Error>> {
         provider_config = provider_config.with_https_proxy(url);
     }
 
-    let workflow_definition = match WorkflowLoader::new().load(&args.r#loop) {
-        Ok(wf) => {
-            if let Err(errors) = validate_workflow(&wf) {
-                let messages: Vec<String> = errors.iter().map(|e| e.to_string()).collect();
+    let workflow_definition = match args.r#loop.as_deref() {
+        Some(loop_name) => match WorkflowLoader::new().load(loop_name) {
+            Ok(wf) => {
+                if let Err(errors) = validate_workflow(&wf) {
+                    let messages: Vec<String> = errors.iter().map(|e| e.to_string()).collect();
+                    tracing::warn!(
+                        "Workflow '{}' failed validation: {}. Falling back to default mode.",
+                        loop_name,
+                        messages.join("; ")
+                    );
+                    None
+                } else {
+                    tracing::info!("Loaded workflow: {}", wf.name);
+                    Some(wf)
+                }
+            }
+            Err(e) => {
                 tracing::warn!(
-                    "Workflow '{}' failed validation: {}. Falling back to default mode.",
-                    args.r#loop,
-                    messages.join("; ")
+                    "Failed to load workflow '{}': {}. Falling back to default mode.",
+                    loop_name,
+                    e
                 );
                 None
-            } else {
-                tracing::info!("Loaded workflow: {}", wf.name);
-                Some(wf)
             }
-        }
-        Err(e) => {
-            tracing::warn!(
-                "Failed to load workflow '{}': {}. Falling back to default mode.",
-                args.r#loop,
-                e
-            );
-            None
-        }
+        },
+        None => None,
     };
 
     let cwd = std::env::current_dir()?;
@@ -1152,11 +1155,13 @@ mod tests {
             .list()
             .iter()
             .filter_map(|name| registry.get(name))
-            .map(|tool| serde_json::json!({
-                "name": tool.name(),
-                "description": tool.description(),
-                "input_schema": tool.parameters_schema(),
-            }))
+            .map(|tool| {
+                serde_json::json!({
+                    "name": tool.name(),
+                    "description": tool.description(),
+                    "input_schema": tool.parameters_schema(),
+                })
+            })
             .collect();
         let tool_schemas_json = serde_json::to_string(&tool_schemas).unwrap();
 
@@ -1228,22 +1233,50 @@ mod tests {
             }
         }
         println!("  ─────────────────────────  ──────");
-        println!("  TOTAL ({tool_count} tools)                {:>6}B  ({:.1}KB)", total_schema, total_schema as f64 / 1024.0);
+        println!(
+            "  TOTAL ({tool_count} tools)                {:>6}B  ({:.1}KB)",
+            total_schema,
+            total_schema as f64 / 1024.0
+        );
 
         println!("╠══════════════════════════════════════════════════════════╣");
         println!("║ Component Sizes                                         ║");
         println!("╠══════════════════════════════════════════════════════════╣");
-        println!("  System text (plain):       {:>7}B  ({:.1}KB)", system_text.len(), system_text.len() as f64 / 1024.0);
-        println!("  System text + tool docs:   {:>7}B  ({:.1}KB)", system_with_docs.len(), system_with_docs.len() as f64 / 1024.0);
+        println!(
+            "  System text (plain):       {:>7}B  ({:.1}KB)",
+            system_text.len(),
+            system_text.len() as f64 / 1024.0
+        );
+        println!(
+            "  System text + tool docs:   {:>7}B  ({:.1}KB)",
+            system_with_docs.len(),
+            system_with_docs.len() as f64 / 1024.0
+        );
         println!("  System JSON block:         {:>7}B", system_json.len());
-        println!("  System JSON + docs:        {:>7}B  ({:.1}KB)", system_with_docs_json.len(), system_with_docs_json.len() as f64 / 1024.0);
-        println!("  Tool schemas (JSON):       {:>7}B  ({:.1}KB)", tool_schemas_json.len(), tool_schemas_json.len() as f64 / 1024.0);
+        println!(
+            "  System JSON + docs:        {:>7}B  ({:.1}KB)",
+            system_with_docs_json.len(),
+            system_with_docs_json.len() as f64 / 1024.0
+        );
+        println!(
+            "  Tool schemas (JSON):       {:>7}B  ({:.1}KB)",
+            tool_schemas_json.len(),
+            tool_schemas_json.len() as f64 / 1024.0
+        );
 
         println!("╠══════════════════════════════════════════════════════════╣");
         println!("║ Full Request Body                                       ║");
         println!("╠══════════════════════════════════════════════════════════╣");
-        println!("  Body (system only):        {:>7}B  ({:.1}KB)", body_json.len(), body_json.len() as f64 / 1024.0);
-        println!("  Body (system + tool docs): {:>7}B  ({:.1}KB)", body_with_docs_json.len(), body_with_docs_json.len() as f64 / 1024.0);
+        println!(
+            "  Body (system only):        {:>7}B  ({:.1}KB)",
+            body_json.len(),
+            body_json.len() as f64 / 1024.0
+        );
+        println!(
+            "  Body (system + tool docs): {:>7}B  ({:.1}KB)",
+            body_with_docs_json.len(),
+            body_with_docs_json.len() as f64 / 1024.0
+        );
 
         let gate_kb: f64 = 71.0;
         let gap_kb = gate_kb - body_with_docs_json.len() as f64 / 1024.0;
@@ -1251,9 +1284,16 @@ mod tests {
         println!("║ Gate Analysis                                           ║");
         println!("╠══════════════════════════════════════════════════════════╣");
         println!("  Sonnet-5 gate estimate:    {:>7.0}KB", gate_kb);
-        println!("  Current max body:          {:>7.1}KB", body_with_docs_json.len() as f64 / 1024.0);
+        println!(
+            "  Current max body:          {:>7.1}KB",
+            body_with_docs_json.len() as f64 / 1024.0
+        );
         if gap_kb > 0.0 {
-            println!("  Gap to gate:               {:>7.1}KB (need {}B more)", gap_kb, (gap_kb * 1024.0) as usize);
+            println!(
+                "  Gap to gate:               {:>7.1}KB (need {}B more)",
+                gap_kb,
+                (gap_kb * 1024.0) as usize
+            );
         } else {
             println!("  ✅ Above gate threshold (by {:.1}KB)", -gap_kb);
         }
@@ -1272,7 +1312,7 @@ mod tests {
                 assert_eq!(args.provider, None);
                 assert_eq!(args.model, None);
                 assert_eq!(args.api_key, None);
-                assert_eq!(args.r#loop, "default");
+                assert_eq!(args.r#loop, None);
             }
             _ => panic!("Expected Acp command"),
         }
@@ -1298,7 +1338,7 @@ mod tests {
                 assert_eq!(args.provider.as_deref(), Some("anthropic"));
                 assert_eq!(args.model.as_deref(), Some("claude-sonnet-4-6"));
                 assert_eq!(args.api_key, Some("sk-test".to_string()));
-                assert_eq!(args.r#loop, "coding");
+                assert_eq!(args.r#loop.as_deref(), Some("coding"));
             }
             _ => panic!("Expected Acp command"),
         }
@@ -1310,7 +1350,7 @@ mod tests {
 
         match cli.command {
             Some(super::Commands::Acp(args)) => {
-                assert_eq!(args.r#loop, "default");
+                assert_eq!(args.r#loop, None);
             }
             _ => panic!("Expected Acp command"),
         }
@@ -1318,7 +1358,7 @@ mod tests {
         let cli_with_loop = super::Cli::parse_from(["drift", "acp", "--loop", "research"]);
         match cli_with_loop.command {
             Some(super::Commands::Acp(args)) => {
-                assert_eq!(args.r#loop, "research");
+                assert_eq!(args.r#loop.as_deref(), Some("research"));
             }
             _ => panic!("Expected Acp command"),
         }
@@ -1374,7 +1414,7 @@ mod tests {
                 assert_eq!(args.model.as_deref(), Some("claude-sonnet-4-6"));
                 assert_eq!(args.api_key, Some("sk-test".to_string()));
                 assert_eq!(args.base_url, Some("https://api.example.com".to_string()));
-                assert_eq!(args.r#loop, "research");
+                assert_eq!(args.r#loop.as_deref(), Some("research"));
                 assert_eq!(args.session.as_deref(), Some("resume-me"));
                 assert!(args.no_session_persistence);
             }

@@ -1,8 +1,8 @@
 //! File system tools for the Drift AI agent.
 
 use crate::{Tool, ToolError, expand_tilde, fs_read_perm, fs_write_perm, normalize_path_lexically};
-use drift_core::permissions::{Permission, PermissionSet};
 use drift_core::SessionContext;
+use drift_core::permissions::{Permission, PermissionSet};
 use grep_regex::RegexMatcher;
 use grep_searcher::Searcher;
 use grep_searcher::sinks::UTF8;
@@ -835,14 +835,17 @@ mod tests {
             "fs:read:{}*",
             normalize_path_lexically(&dir.path().to_string_lossy())
         )]);
-        let allow_only_result =
-            FileGrepTool.execute_with_permissions(&input, Some(&allow_only), &SessionContext::test()).unwrap();
+        let allow_only_result = FileGrepTool
+            .execute_with_permissions(&input, Some(&allow_only), &SessionContext::test())
+            .unwrap();
         assert_eq!(allow_only_result["total_files"].as_u64().unwrap(), 2);
 
         // Explicit sub-path deny: the secret/ file is subtracted from results.
         let mut denied = allow_only.clone();
         denied.deny(format!("fs:read:{}*", normalize_path_lexically(&subdir.to_string_lossy())));
-        let denied_result = FileGrepTool.execute_with_permissions(&input, Some(&denied), &SessionContext::test()).unwrap();
+        let denied_result = FileGrepTool
+            .execute_with_permissions(&input, Some(&denied), &SessionContext::test())
+            .unwrap();
         assert_eq!(denied_result["total_files"].as_u64().unwrap(), 1);
         let only_file = denied_result["files"][0]["file"].as_str().unwrap();
         assert!(only_file.contains("file1.txt"));

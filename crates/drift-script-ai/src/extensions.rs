@@ -6,10 +6,10 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use drift_core::SessionContext;
 use drift_provider::{DriftProviderConfig, ProviderRegistry};
 use drift_script::value::{DriftValue, NativeFn};
 use drift_script::{BindingProvider, Environment};
-use drift_core::SessionContext;
 use drift_tools::{Tool, ToolRegistry};
 use tokio::sync::Mutex;
 

@@ -86,8 +86,7 @@ fn render_tool_call_start(tc: &ToolCall, use_color: bool) -> String {
 }
 
 fn render_tool_call_update(update: &ToolCallUpdate, use_color: bool) -> String {
-    let label = update.fields.title.as_deref()
-        .unwrap_or(update.tool_call_id.0.as_ref());
+    let label = update.fields.title.as_deref().unwrap_or(update.tool_call_id.0.as_ref());
     match update.fields.status {
         Some(ToolCallStatus::Completed) => green(use_color, &format!("✅ {label}")),
         Some(ToolCallStatus::Failed) => red(use_color, &format!("❌ {label}")),

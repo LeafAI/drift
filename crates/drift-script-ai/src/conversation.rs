@@ -8,9 +8,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use aisdk::core::language_model::LanguageModelResponseContentType;
 use aisdk::core::messages::{Message, Messages};
 use aisdk::core::tools::{ToolCallInfo, ToolDetails, ToolList, ToolResultInfo};
+use drift_core::SessionContext;
 use drift_provider::{TextGenerator, ToolCall, create_aisdk_tool};
 use drift_script::value::{DriftValue, NativeFn};
-use drift_core::SessionContext;
 use drift_tools::ToolRegistry;
 use tokio::sync::Mutex;
 use uuid::Uuid;
@@ -696,7 +696,8 @@ impl Conversation {
             }
         };
         let guard = registry.lock().await;
-        match guard.execute_checked(&tool_call.name, &tool_call.arguments, &SessionContext::test()) {
+        match guard.execute_checked(&tool_call.name, &tool_call.arguments, &SessionContext::test())
+        {
             Ok(v) => format!("Tool {} returned: {}", tool_call.name, json_content_string(&v)),
             Err(e) => format!("Tool {} failed: {}", tool_call.name, e),
         }

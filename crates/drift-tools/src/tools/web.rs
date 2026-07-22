@@ -1,8 +1,8 @@
 //! Web tools for the Drift AI agent.
 
 use crate::{Tool, ToolError, expand_tilde, fs_write_perm};
-use drift_core::permissions::Permission;
 use drift_core::SessionContext;
+use drift_core::permissions::Permission;
 use std::io::Read;
 use std::net::{IpAddr, ToSocketAddrs};
 use std::path::Path;

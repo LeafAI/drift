@@ -4,8 +4,8 @@
 //! with access to the full B1 stdlib (fs, shell, http, log, console).
 
 use crate::{Tool, ToolError};
-use drift_core::permissions::Permission;
 use drift_core::SessionContext;
+use drift_core::permissions::Permission;
 
 /// Executes an inline Drift Script and returns the result.
 pub struct ScriptExecTool;

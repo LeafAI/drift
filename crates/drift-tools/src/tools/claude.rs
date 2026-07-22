@@ -18,7 +18,9 @@ use schemars::Schema;
 pub struct ScheduleWakeupTool;
 
 impl Tool for ScheduleWakeupTool {
-    fn name(&self) -> &str { "schedule_wakeup" }
+    fn name(&self) -> &str {
+        "schedule_wakeup"
+    }
 
     fn description(&self) -> &str {
         "Schedule when to resume work in dynamic mode — the user invoked \
@@ -84,18 +86,18 @@ impl Tool for ScheduleWakeupTool {
         })).unwrap()
     }
 
-    fn execute(&self, input: &serde_json::Value, ctx: &SessionContext) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+    fn execute(
+        &self,
+        input: &serde_json::Value,
+        ctx: &SessionContext,
+    ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
         // Validate delay_seconds (required, number, 60–3600)
         let delay = input
             .get("delay_seconds")
             .and_then(|v| v.as_f64())
             .ok_or("delay_seconds is required and must be a number")?;
         if delay < 60.0 || delay > 3600.0 {
-            return Err(format!(
-                "delay_seconds must be between 60 and 3600, got {}",
-                delay
-            )
-            .into());
+            return Err(format!("delay_seconds must be between 60 and 3600, got {}", delay).into());
         }
 
         // Validate reason (required, non-empty string)
@@ -113,10 +115,7 @@ impl Tool for ScheduleWakeupTool {
             .ok_or("prompt is required and must be a non-empty string")?;
 
         // Optional recurring flag
-        let recurring = input
-            .get("recurring")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
+        let recurring = input.get("recurring").and_then(|v| v.as_bool()).unwrap_or(false);
 
         // Build the scheduled task entry
         let task = serde_json::json!({
@@ -162,7 +161,9 @@ impl Tool for ScheduleWakeupTool {
 pub struct ReportFindingsTool;
 
 impl Tool for ReportFindingsTool {
-    fn name(&self) -> &str { "report_findings" }
+    fn name(&self) -> &str {
+        "report_findings"
+    }
 
     fn description(&self) -> &str {
         "Report code-review findings as a typed list so the host UI can \
@@ -240,7 +241,11 @@ impl Tool for ReportFindingsTool {
         })).unwrap()
     }
 
-    fn execute(&self, input: &serde_json::Value, ctx: &SessionContext) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+    fn execute(
+        &self,
+        input: &serde_json::Value,
+        ctx: &SessionContext,
+    ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
         // 1. Validate findings array
         let findings = input
             .get("findings")
@@ -250,22 +255,18 @@ impl Tool for ReportFindingsTool {
 
         // 2. Validate max 32 items
         if findings.len() > 32 {
-            return Err(format!(
-                "Too many findings: {} (max 32)",
-                findings.len()
-            ).into());
+            return Err(format!("Too many findings: {} (max 32)", findings.len()).into());
         }
 
         // 3. Validate each finding has required fields
         for (i, finding) in findings.iter().enumerate() {
-            let obj = finding.as_object()
-                .ok_or_else(|| format!("findings[{}]: must be an object", i))?;
+            let obj =
+                finding.as_object().ok_or_else(|| format!("findings[{}]: must be an object", i))?;
             for field in &["file", "summary", "failure_scenario"] {
                 if !obj.contains_key(*field) {
-                    return Err(format!(
-                        "findings[{}]: missing required field '{}'",
-                        i, field
-                    ).into());
+                    return Err(
+                        format!("findings[{}]: missing required field '{}'", i, field).into()
+                    );
                 }
             }
         }
@@ -277,7 +278,8 @@ impl Tool for ReportFindingsTool {
                 return Err(format!(
                     "Invalid level '{}': must be one of {:?}",
                     level, VALID_LEVELS
-                ).into());
+                )
+                .into());
             }
         }
 
@@ -318,7 +320,9 @@ impl Tool for ReportFindingsTool {
 pub struct SkillTool;
 
 impl Tool for SkillTool {
-    fn name(&self) -> &str { "skill" }
+    fn name(&self) -> &str {
+        "skill"
+    }
 
     fn description(&self) -> &str {
         "Execute a skill within the main conversation.\n\n\
@@ -370,19 +374,21 @@ impl Tool for SkillTool {
         })).unwrap()
     }
 
-    fn execute(&self, input: &serde_json::Value, ctx: &SessionContext) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
-        let name = input
-            .get("skill")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| Box::<dyn std::error::Error + Send + Sync>::from(
-                "skill name is required".to_string(),
-            ))?;
+    fn execute(
+        &self,
+        input: &serde_json::Value,
+        ctx: &SessionContext,
+    ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+        let name =
+            input.get("skill").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).ok_or_else(
+                || {
+                    Box::<dyn std::error::Error + Send + Sync>::from(
+                        "skill name is required".to_string(),
+                    )
+                },
+            )?;
 
-        let args = input
-            .get("args")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
+        let args = input.get("args").and_then(|v| v.as_str()).map(|s| s.to_string());
 
         let home = dirs::home_dir();
         let cwd = &ctx.cwd;
@@ -425,11 +431,7 @@ impl Tool for SkillTool {
         Err(Box::<dyn std::error::Error + Send + Sync>::from(format!(
             "skill '{}' not found — searched:\n{}",
             name,
-            searched
-                .iter()
-                .map(|p| format!("  - {}", p))
-                .collect::<Vec<_>>()
-                .join("\n"),
+            searched.iter().map(|p| format!("  - {}", p)).collect::<Vec<_>>().join("\n"),
         )))
     }
 }
@@ -458,11 +460,14 @@ mod tests {
         let tool = ScheduleWakeupTool;
 
         // Too low
-        let result = tool.execute(&serde_json::json!({
-            "delay_seconds": 30.0,
-            "reason": "test",
-            "prompt": "test"
-        }), &SessionContext::test());
+        let result = tool.execute(
+            &serde_json::json!({
+                "delay_seconds": 30.0,
+                "reason": "test",
+                "prompt": "test"
+            }),
+            &SessionContext::test(),
+        );
         assert!(result.is_err(), "delay < 60 should fail");
         assert!(
             result.unwrap_err().to_string().contains("between 60 and 3600"),
@@ -470,11 +475,14 @@ mod tests {
         );
 
         // Too high
-        let result = tool.execute(&serde_json::json!({
-            "delay_seconds": 5000.0,
-            "reason": "test",
-            "prompt": "test"
-        }), &SessionContext::test());
+        let result = tool.execute(
+            &serde_json::json!({
+                "delay_seconds": 5000.0,
+                "reason": "test",
+                "prompt": "test"
+            }),
+            &SessionContext::test(),
+        );
         assert!(result.is_err(), "delay > 3600 should fail");
         assert!(
             result.unwrap_err().to_string().contains("between 60 and 3600"),
@@ -485,32 +493,36 @@ mod tests {
     #[test]
     fn schedule_wakeup_requires_prompt() {
         let tool = ScheduleWakeupTool;
-        let result = tool.execute(&serde_json::json!({
-            "delay_seconds": 300.0,
-            "reason": "test",
-        }), &SessionContext::test());
+        let result = tool.execute(
+            &serde_json::json!({
+                "delay_seconds": 300.0,
+                "reason": "test",
+            }),
+            &SessionContext::test(),
+        );
         assert!(result.is_err(), "missing prompt should fail");
         let err = result.unwrap_err().to_string();
-        assert!(
-            err.to_lowercase().contains("prompt"),
-            "error should mention prompt: {}",
-            err
-        );
+        assert!(err.to_lowercase().contains("prompt"), "error should mention prompt: {}", err);
     }
 
     #[test]
     fn schedule_wakeup_writes_to_file() {
         // Use a tempdir as the session directory to avoid polluting ~/.drift/
         let tempdir = tempfile::tempdir().unwrap();
-        unsafe { std::env::set_var("DRIFT_SESSION_DIR", tempdir.path().to_string_lossy().as_ref()); }
+        unsafe {
+            std::env::set_var("DRIFT_SESSION_DIR", tempdir.path().to_string_lossy().as_ref());
+        }
 
         let tool = ScheduleWakeupTool;
         let result = tool
-            .execute(&serde_json::json!({
-                "delay_seconds": 300.0,
-                "reason": "test wakeup",
-                "prompt": "do something"
-            }), &SessionContext::test())
+            .execute(
+                &serde_json::json!({
+                    "delay_seconds": 300.0,
+                    "reason": "test wakeup",
+                    "prompt": "do something"
+                }),
+                &SessionContext::test(),
+            )
             .unwrap();
 
         assert_eq!(result["scheduled"], true);
@@ -521,7 +533,10 @@ mod tests {
         // Verify file was written with valid JSON, using the path the tool
         // actually wrote to.
         let tasks_path = std::path::PathBuf::from(result["path"].as_str().unwrap());
-        assert!(tasks_path.starts_with(tempdir.path()), "should write to session dir, not ~/.drift/");
+        assert!(
+            tasks_path.starts_with(tempdir.path()),
+            "should write to session dir, not ~/.drift/"
+        );
         let content = std::fs::read_to_string(&tasks_path).unwrap();
         let tasks: Vec<serde_json::Value> = serde_json::from_str(&content).unwrap();
         assert!(!tasks.is_empty(), "should have at least one task");
@@ -531,7 +546,9 @@ mod tests {
         assert_eq!(last["delay_seconds"], 300.0);
 
         // Clean up env var; tempdir auto-cleans on drop
-        unsafe { std::env::remove_var("DRIFT_SESSION_DIR"); }
+        unsafe {
+            std::env::remove_var("DRIFT_SESSION_DIR");
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -550,10 +567,7 @@ mod tests {
             ]
         });
         let result = tool.execute(&input, &SessionContext::test());
-        assert!(
-            result.is_err(),
-            "should error on missing failure_scenario"
-        );
+        assert!(result.is_err(), "should error on missing failure_scenario");
         let err = result.unwrap_err().to_string();
         assert!(
             err.contains("failure_scenario"),
@@ -572,11 +586,7 @@ mod tests {
         let result = tool.execute(&input, &SessionContext::test());
         assert!(result.is_err(), "should reject invalid level 'extreme'");
         let err = result.unwrap_err().to_string();
-        assert!(
-            err.contains("Invalid level"),
-            "error should mention 'Invalid level': {}",
-            err
-        );
+        assert!(err.contains("Invalid level"), "error should mention 'Invalid level': {}", err);
     }
 
     #[test]
@@ -608,7 +618,9 @@ mod tests {
         // Use DRIFT_SESSION_DIR to control output location
         let tmp = tempfile::tempdir().expect("tempdir");
         let saved = std::env::var("DRIFT_SESSION_DIR").ok();
-        unsafe { std::env::set_var("DRIFT_SESSION_DIR", tmp.path()); }
+        unsafe {
+            std::env::set_var("DRIFT_SESSION_DIR", tmp.path());
+        }
 
         let input = serde_json::json!({
             "level": "high",
@@ -636,11 +648,7 @@ mod tests {
 
         let path_str = result["path"].as_str().expect("path should be a string");
         let path = std::path::Path::new(path_str);
-        assert!(
-            path.exists(),
-            "report file should exist at {}",
-            path_str
-        );
+        assert!(path.exists(), "report file should exist at {}", path_str);
 
         let content = std::fs::read_to_string(path).expect("should read file");
         let parsed: serde_json::Value =
@@ -691,14 +699,13 @@ mod tests {
     #[test]
     fn skill_not_found_returns_error() {
         let tool = SkillTool;
-        let result = tool.execute(&serde_json::json!({"skill": "nonexistent-skill-xyz"}), &SessionContext::test());
+        let result = tool.execute(
+            &serde_json::json!({"skill": "nonexistent-skill-xyz"}),
+            &SessionContext::test(),
+        );
         assert!(result.is_err(), "nonexistent skill should fail");
         let err = result.unwrap_err().to_string();
-        assert!(
-            err.contains("not found"),
-            "error should mention 'not found': {}",
-            err
-        );
+        assert!(err.contains("not found"), "error should mention 'not found': {}", err);
     }
 
     #[test]
@@ -711,16 +718,23 @@ mod tests {
 
         // Temporarily override HOME so ~/.claude/skills points to our temp dir
         let saved_home = std::env::var("HOME").ok();
-        unsafe { std::env::set_var("HOME", tmp.path()); }
+        unsafe {
+            std::env::set_var("HOME", tmp.path());
+        }
 
         let tool = SkillTool;
-        let result = tool.execute(&serde_json::json!({"skill": "test-skill"}), &SessionContext::test());
+        let result =
+            tool.execute(&serde_json::json!({"skill": "test-skill"}), &SessionContext::test());
 
         // Restore HOME
         if let Some(h) = saved_home {
-            unsafe { std::env::set_var("HOME", h); }
+            unsafe {
+                std::env::set_var("HOME", h);
+            }
         } else {
-            unsafe { std::env::remove_var("HOME"); }
+            unsafe {
+                std::env::remove_var("HOME");
+            }
         }
 
         assert!(result.is_ok(), "skill should load: {:?}", result.err());
