@@ -469,6 +469,7 @@ impl AnthropicCompatClient {
             is_finished: true,
             reasoning_content: (!reasoning.is_empty()).then_some(reasoning),
             usage,
+            model_used: None,
         })
     }
 

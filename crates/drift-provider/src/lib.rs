@@ -174,6 +174,10 @@ pub struct GenerateResponse {
     /// providers/paths that expose no usage (e.g. the aisdk streaming path).
     #[serde(default)]
     pub usage: Option<TokenUsage>,
+    /// The model that actually generated this response. Set by the native
+    /// Anthropic client to distinguish warmup (Haiku) from primary (Sonnet).
+    #[serde(default)]
+    pub model_used: Option<String>,
 }
 
 /// Per-turn token usage. `total()` is defined as cache_read + cache_creation +
@@ -1322,6 +1326,7 @@ impl DriftProvider {
             is_finished,
             reasoning_content,
             usage,
+            model_used: None,
         })
     }
 
@@ -1412,6 +1417,7 @@ impl DriftProvider {
             is_finished: true,
             reasoning_content: (!reasoning.is_empty()).then_some(reasoning),
             usage: None,
+            model_used: None,
         })
     }
 

@@ -348,7 +348,9 @@ impl AnthropicNativeClient {
             DriftProviderError::InitializationError(format!("Failed to parse response: {e}"))
         })?;
 
-        Ok(self.response_to_generate_response(&response))
+        let mut out = self.response_to_generate_response(&response);
+        out.model_used = Some(request.model.clone());
+        Ok(out)
     }
 
     pub fn response_to_generate_response(&self, response: &NativeResponse) -> GenerateResponse {
@@ -399,6 +401,7 @@ impl AnthropicNativeClient {
             is_finished,
             reasoning_content: (!reasoning.is_empty()).then_some(reasoning),
             usage,
+            model_used: None, // set by caller (generate_text / generate_text_with_tools_streaming)
         }
     }
 
@@ -520,7 +523,9 @@ impl AnthropicNativeClient {
         let byte_stream = resp.bytes_stream().map(|r| {
             r.map_err(|e| DriftProviderError::InitializationError(format!("Stream error: {e}")))
         });
-        Self::aggregate_sse_stream(Box::pin(byte_stream), &sink).await
+        let mut out = Self::aggregate_sse_stream(Box::pin(byte_stream), &sink).await?;
+        out.model_used = Some(request.model.clone());
+        Ok(out)
     }
 
     /// Aggregates an Anthropic SSE byte stream into a GenerateResponse while
@@ -645,6 +650,7 @@ impl AnthropicNativeClient {
             is_finished: true,
             reasoning_content: (!reasoning.is_empty()).then_some(reasoning),
             usage,
+            model_used: None, // set by caller
         })
     }
 }
