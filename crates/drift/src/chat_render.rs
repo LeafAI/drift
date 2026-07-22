@@ -38,18 +38,38 @@ pub fn render_notification(notification: &SessionNotification, use_color: bool) 
 }
 
 fn render_usage_update(usage: &UsageUpdate, use_color: bool) -> String {
-    if usage.size == 0 {
-        return dim(
-            use_color,
-            &format!("📊 context: {} tokens used", format_token_count(usage.used)),
+    let used = format_token_count(usage.used);
+
+    // Enhanced format with per-turn breakdown when meta is available.
+    if let Some(ref meta) = usage.meta {
+        let input = meta.get("inputHuman").and_then(|v| v.as_str()).unwrap_or("?");
+        let output = meta.get("outputHuman").and_then(|v| v.as_str()).unwrap_or("?");
+        let cache_new = meta.get("cacheNew").and_then(|v| v.as_u64())
+            .map(format_token_count).unwrap_or_else(|| "?".to_string());
+        let cache_read = meta.get("cacheRead").and_then(|v| v.as_u64())
+            .map(format_token_count).unwrap_or_else(|| "?".to_string());
+
+        let ctx_part = if usage.size == 0 {
+            format!("{used} ctx")
+        } else {
+            let pct = (usage.used * 100 / usage.size).min(100);
+            format!("{used} / {} ({pct}%)", format_token_count(usage.size))
+        };
+
+        let line = format!(
+            "📊 Tokens: {input} in · {output} out | cache +{cache_new} new · {cache_read} hit | {ctx_part}"
         );
+
+        let at_limit = usage.size > 0 && (usage.used * 100 / usage.size) >= 90;
+        return if at_limit { red(use_color, &line) } else { dim(use_color, &line) };
+    }
+
+    // Legacy format (no meta available).
+    if usage.size == 0 {
+        return dim(use_color, &format!("📊 context: {used} tokens used"));
     }
     let pct = (usage.used * 100 / usage.size).min(100);
-    let line = format!(
-        "📊 context: {} / {} ({pct}%)",
-        format_token_count(usage.used),
-        format_token_count(usage.size)
-    );
+    let line = format!("📊 context: {used} / {} ({pct}%)", format_token_count(usage.size));
     if pct >= 90 { red(use_color, &line) } else { dim(use_color, &line) }
 }
 
