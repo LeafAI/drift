@@ -4,6 +4,7 @@
 
 pub(crate) use drift_core::permissions::Permission;
 use drift_core::permissions::{PermissionError, PermissionSet};
+use drift_core::SessionContext;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -82,6 +83,7 @@ pub trait Tool: Sync + Send {
     fn execute(
         &self,
         input: &serde_json::Value,
+        ctx: &SessionContext,
     ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>>;
 
     /// Executes the tool with access to the active [`PermissionSet`], if any.
@@ -95,8 +97,9 @@ pub trait Tool: Sync + Send {
         &self,
         input: &serde_json::Value,
         _permissions: Option<&PermissionSet>,
+        ctx: &SessionContext,
     ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
-        self.execute(input)
+        self.execute(input, ctx)
     }
 }
 
@@ -153,6 +156,7 @@ pub use tools::file_ops::{
 };
 pub use tools::script::ScriptExecTool;
 pub use tools::shell::ShellExecTool;
+pub use tools::claude::{ReportFindingsTool, ScheduleWakeupTool, SkillTool};
 pub use tools::web::{WebDownloadTool, WebFetchTool};
 pub use user_prompt::UserPrompter;
 
@@ -210,8 +214,9 @@ impl ToolRegistry {
         &self,
         name: &str,
         input: &serde_json::Value,
+        ctx: &SessionContext,
     ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
-        self.execute_checked_with(name, input, None)
+        self.execute_checked_with(name, input, None, ctx)
     }
 
     /// Like [`execute_checked`](Self::execute_checked) but the authorization
@@ -232,6 +237,7 @@ impl ToolRegistry {
         name: &str,
         input: &serde_json::Value,
         check_set: Option<&PermissionSet>,
+        ctx: &SessionContext,
     ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
         let tool = self.get(name).ok_or_else(|| {
             Box::new(ToolError::ToolNotFound(name.to_string()))
@@ -239,13 +245,59 @@ impl ToolRegistry {
         })?;
         self.check_tool_permissions_with(name, input, check_set)
             .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
-        tool.execute_with_permissions(input, self.permissions.as_ref())
+        tool.execute_with_permissions(input, self.permissions.as_ref(), ctx)
     }
 
     /// Returns the permissions a tool requires for `input`, or an empty vec when
     /// the tool is unknown. Drives ask-mode classification before execution.
     pub fn required_permissions(&self, name: &str, input: &serde_json::Value) -> Vec<Permission> {
         self.get(name).map(|t| t.required_permissions(input)).unwrap_or_default()
+    }
+
+    /// Generates a markdown-formatted documentation string describing all
+    /// registered tools with their parameters. Injected into the system prompt
+    /// so the LLM sees detailed tool usage docs (adds body size for gate).
+    pub fn generate_tool_documentation(&self) -> String {
+        let mut doc = String::from("## Available Tools\n\n");
+        doc.push_str("The following tools are available. Prefer dedicated tools over shell equivalents: use `file_read` instead of `cat`, `file_grep` instead of `grep`, `file_glob` instead of `find`.\n\n");
+        let mut names: Vec<String> = self.list();
+        names.sort();
+        for name in &names {
+            if let Some(tool) = self.get(name) {
+                doc.push_str(&format!("### {}\n", tool.name()));
+                doc.push_str(&format!("{}\n\n", tool.description()));
+                let schema = tool.parameters_schema();
+                if let Some(props) = schema
+                    .as_object()
+                    .and_then(|s| s.get("properties"))
+                    .and_then(|p| p.as_object())
+                {
+                    doc.push_str("Parameters:\n");
+                    let required: Vec<&str> = schema
+                        .as_object()
+                        .and_then(|s| s.get("required"))
+                        .and_then(|r| r.as_array())
+                        .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
+                        .unwrap_or_default();
+                    for (pname, pdef) in props {
+                        let ptype = pdef
+                            .as_object()
+                            .and_then(|p| p.get("type"))
+                            .and_then(|t| t.as_str())
+                            .unwrap_or("string");
+                        let pdesc = pdef
+                            .as_object()
+                            .and_then(|p| p.get("description"))
+                            .and_then(|d| d.as_str())
+                            .unwrap_or("");
+                        let req_mark = if required.contains(&pname.as_str()) { " *(required)*" } else { "" };
+                        doc.push_str(&format!("- `{pname}`: {ptype}{req_mark} — {pdesc}\n"));
+                    }
+                    doc.push('\n');
+                }
+            }
+        }
+        doc
     }
 
     /// Backward-compatible public check entry point: checks `name`/`input`
@@ -430,7 +482,8 @@ mod tests {
             fn execute(
                 &self,
                 _input: &serde_json::Value,
-            ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+        _ctx: &SessionContext,
+    ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
                 Ok(serde_json::json!("result"))
             }
         }
@@ -460,7 +513,8 @@ mod tests {
             fn execute(
                 &self,
                 _input: &serde_json::Value,
-            ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+        _ctx: &SessionContext,
+    ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
                 Ok(serde_json::json!("result"))
             }
         }
@@ -476,7 +530,8 @@ mod tests {
             fn execute(
                 &self,
                 _input: &serde_json::Value,
-            ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+        _ctx: &SessionContext,
+    ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
                 Ok(serde_json::json!("result"))
             }
         }
@@ -511,7 +566,8 @@ mod tests {
             fn execute(
                 &self,
                 _input: &serde_json::Value,
-            ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+        _ctx: &SessionContext,
+    ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
                 Ok(serde_json::json!("result"))
             }
         }
@@ -519,7 +575,7 @@ mod tests {
         registry.register("mock_tool", MockTool);
         let tool = registry.get("mock_tool").expect("Tool should exist");
         assert_eq!(tool.name(), "mock");
-        let result = tool.execute(&serde_json::json!({})).unwrap();
+        let result = tool.execute(&serde_json::json!({}), &SessionContext::test()).unwrap();
         assert_eq!(result, serde_json::json!("result"));
     }
 
@@ -552,7 +608,8 @@ mod tests {
             fn execute(
                 &self,
                 _input: &serde_json::Value,
-            ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+        _ctx: &SessionContext,
+    ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
                 Ok(serde_json::json!("ok"))
             }
         }
@@ -582,7 +639,8 @@ mod tests {
             fn execute(
                 &self,
                 _input: &serde_json::Value,
-            ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+        _ctx: &SessionContext,
+    ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
                 Ok(serde_json::json!("ok"))
             }
         }
@@ -610,7 +668,8 @@ mod tests {
             fn execute(
                 &self,
                 _input: &serde_json::Value,
-            ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+        _ctx: &SessionContext,
+    ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
                 Ok(serde_json::json!("ok"))
             }
         }
@@ -663,7 +722,8 @@ mod tests {
             fn execute(
                 &self,
                 _input: &serde_json::Value,
-            ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+        _ctx: &SessionContext,
+    ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
                 Ok(serde_json::json!("ok"))
             }
         }
@@ -719,7 +779,8 @@ mod tests {
             fn execute(
                 &self,
                 _input: &serde_json::Value,
-            ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+        _ctx: &SessionContext,
+    ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
                 Ok(serde_json::json!("ok"))
             }
         }
@@ -755,7 +816,8 @@ mod tests {
             fn execute(
                 &self,
                 _input: &serde_json::Value,
-            ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+        _ctx: &SessionContext,
+    ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
                 Ok(serde_json::json!("ok"))
             }
         }
@@ -791,7 +853,8 @@ mod tests {
             fn execute(
                 &self,
                 _input: &serde_json::Value,
-            ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+        _ctx: &SessionContext,
+    ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
                 Ok(serde_json::json!("ok"))
             }
         }
@@ -824,7 +887,8 @@ mod tests {
             fn execute(
                 &self,
                 _input: &serde_json::Value,
-            ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+        _ctx: &SessionContext,
+    ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
                 Ok(serde_json::json!("ok"))
             }
         }
@@ -856,7 +920,8 @@ mod tests {
             fn execute(
                 &self,
                 _input: &serde_json::Value,
-            ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+        _ctx: &SessionContext,
+    ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
                 Ok(serde_json::json!("ok"))
             }
         }
@@ -894,7 +959,8 @@ mod tests {
             fn execute(
                 &self,
                 _input: &serde_json::Value,
-            ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+        _ctx: &SessionContext,
+    ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
                 Ok(serde_json::json!("ok"))
             }
         }
@@ -926,7 +992,8 @@ mod tests {
             fn execute(
                 &self,
                 _input: &serde_json::Value,
-            ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+        _ctx: &SessionContext,
+    ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
                 Ok(serde_json::json!("ok"))
             }
         }
@@ -958,7 +1025,8 @@ mod tests {
             fn execute(
                 &self,
                 _input: &serde_json::Value,
-            ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+        _ctx: &SessionContext,
+    ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
                 Ok(serde_json::json!("ok"))
             }
         }
@@ -990,7 +1058,8 @@ mod tests {
             fn execute(
                 &self,
                 _input: &serde_json::Value,
-            ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+        _ctx: &SessionContext,
+    ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
                 Ok(serde_json::json!("ok"))
             }
         }
@@ -1000,7 +1069,7 @@ mod tests {
         registry.set_permissions(perms);
         registry.register("fs_read", FsReadTool);
 
-        let result = registry.execute_checked("fs_read", &serde_json::json!({}));
+        let result = registry.execute_checked("fs_read", &serde_json::json!({}), &SessionContext::test());
         assert_eq!(result.unwrap(), serde_json::json!("ok"));
     }
 
@@ -1022,7 +1091,8 @@ mod tests {
             fn execute(
                 &self,
                 _input: &serde_json::Value,
-            ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+        _ctx: &SessionContext,
+    ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
                 panic!("execute must not be reached when permission is denied");
             }
         }
@@ -1033,7 +1103,7 @@ mod tests {
         registry.set_permissions(perms);
         registry.register("fs_read", FsReadTool);
 
-        let result = registry.execute_checked("fs_read", &serde_json::json!({}));
+        let result = registry.execute_checked("fs_read", &serde_json::json!({}), &SessionContext::test());
         assert!(result.is_err());
     }
 
@@ -1052,20 +1122,21 @@ mod tests {
             fn execute(
                 &self,
                 _input: &serde_json::Value,
-            ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+        _ctx: &SessionContext,
+    ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
                 Ok(serde_json::json!("ran"))
             }
         }
 
         registry.register("no_perm", NoPermTool);
-        let result = registry.execute_checked("no_perm", &serde_json::json!({}));
+        let result = registry.execute_checked("no_perm", &serde_json::json!({}), &SessionContext::test());
         assert_eq!(result.unwrap(), serde_json::json!("ran"));
     }
 
     #[test]
     fn test_execute_checked_tool_not_found() {
         let registry = ToolRegistry::new();
-        let result = registry.execute_checked("missing", &serde_json::json!({}));
+        let result = registry.execute_checked("missing", &serde_json::json!({}), &SessionContext::test());
         assert!(result.unwrap_err().to_string().contains("not found"));
     }
 
@@ -1086,7 +1157,8 @@ mod tests {
             fn execute(
                 &self,
                 _input: &serde_json::Value,
-            ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+        _ctx: &SessionContext,
+    ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
                 Ok(serde_json::json!("ok"))
             }
         }
@@ -1115,7 +1187,8 @@ mod tests {
             fn execute(
                 &self,
                 _input: &serde_json::Value,
-            ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+        _ctx: &SessionContext,
+    ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
                 Ok(serde_json::json!("ran"))
             }
         }
@@ -1124,12 +1197,12 @@ mod tests {
         registry.register("fs_read", FsReadTool);
 
         // No supplied set -> uses registry policy -> denied.
-        assert!(registry.execute_checked_with("fs_read", &serde_json::json!({}), None).is_err());
+        assert!(registry.execute_checked_with("fs_read", &serde_json::json!({}), None, &SessionContext::test()).is_err());
 
         // Supplied set that allows the exact perm -> runs.
         let mut eff = PermissionSet::new();
         eff.allow("fs:read:/project/a.rs");
-        let out = registry.execute_checked_with("fs_read", &serde_json::json!({}), Some(&eff));
+        let out = registry.execute_checked_with("fs_read", &serde_json::json!({}), Some(&eff), &SessionContext::test());
         assert_eq!(out.unwrap(), serde_json::json!("ran"));
     }
 
@@ -1151,13 +1224,14 @@ mod tests {
             fn execute(
                 &self,
                 _input: &serde_json::Value,
-            ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+        _ctx: &SessionContext,
+    ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
                 Ok(serde_json::json!("ok"))
             }
         }
         registry.register("fs_read", FsReadTool);
         assert_eq!(
-            registry.execute_checked("fs_read", &serde_json::json!({})).unwrap(),
+            registry.execute_checked("fs_read", &serde_json::json!({}), &SessionContext::test()).unwrap(),
             serde_json::json!("ok")
         );
     }
@@ -1180,7 +1254,8 @@ mod tests {
             fn execute(
                 &self,
                 _input: &serde_json::Value,
-            ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+        _ctx: &SessionContext,
+    ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
                 Ok(serde_json::json!("ok"))
             }
         }

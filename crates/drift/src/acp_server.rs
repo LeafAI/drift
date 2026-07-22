@@ -29,8 +29,8 @@ use aisdk::core::messages::Message;
 use aisdk::core::tools::{ToolCallInfo, ToolResultInfo as AisdkToolResultInfo};
 use drift_core::permissions::{Decision, PermissionSet};
 use drift_core::{
-    ProviderIoEvent, SessionId as DriftSessionId, SessionManager, StepContext, StoredMessage,
-    TrajectoryEvent,
+    ProviderIoEvent, SessionContext, SessionId as DriftSessionId, SessionManager, StepContext,
+    StoredMessage, TrajectoryEvent,
     workflow::{StepOutput, StepType, WorkflowDefinition, WorkflowEngine, WorkflowGlobals},
 };
 use drift_provider::{
@@ -1027,11 +1027,12 @@ impl AcpServer {
 
         // Inject the active agent's system prompt with layered memory.
         let memory_text = state.memory.as_layered_prompt().await;
-        let full_system_prompt = if memory_text.is_empty() {
-            state.system_prompt.clone()
-        } else {
-            format!("{}\n\n{}", state.system_prompt, memory_text)
-        };
+        let tool_docs = state.tool_registry.generate_tool_documentation();
+        let full_system_prompt = format!(
+            "{}\n\n{tool_docs}{}",
+            state.system_prompt,
+            if memory_text.is_empty() { String::new() } else { format!("\n\n{memory_text}") },
+        );
         state
             .session_manager
             .add_message(
@@ -1076,11 +1077,12 @@ impl AcpServer {
 
         // Inject the active agent's system prompt with layered memory.
         let memory_text = state.memory.as_layered_prompt().await;
-        let full_system_prompt = if memory_text.is_empty() {
-            state.system_prompt.clone()
-        } else {
-            format!("{}\n\n{}", state.system_prompt, memory_text)
-        };
+        let tool_docs = state.tool_registry.generate_tool_documentation();
+        let full_system_prompt = format!(
+            "{}\n\n{tool_docs}{}",
+            state.system_prompt,
+            if memory_text.is_empty() { String::new() } else { format!("\n\n{memory_text}") },
+        );
         state
             .session_manager
             .add_message(&session_id, Message::System(full_system_prompt.as_str().into()))
@@ -1269,9 +1271,11 @@ impl AcpServer {
                         .await;
                 }
                 // Inject the active agent's system prompt for both branches.
+                let tool_docs = state.tool_registry.generate_tool_documentation();
+                let full = format!("{}\n\n{tool_docs}", state.system_prompt);
                 state
                     .session_manager
-                    .add_message(&session_id, Message::System(state.system_prompt.as_str().into()))
+                    .add_message(&session_id, Message::System(full.as_str().into()))
                     .await
                     .ok();
             }
@@ -1997,6 +2001,9 @@ impl AcpServer {
                 .cloned()
                 .collect();
 
+            let ctx =
+                Self::make_session_context(&state, session_id).await;
+
             let ask_owned = match (&prompter, state.permissions.mode) {
                 (Some(p), crate::config::PermissionMode::Ask) => {
                     let overlay = state.permissions.overlay_for(&session_id.0).await;
@@ -2042,6 +2049,7 @@ impl AcpServer {
                         &gap_calls,
                         Some(&ask),
                         Some(&spill),
+                        ctx.clone(),
                     )
                     .await
                 };
@@ -2078,6 +2086,7 @@ impl AcpServer {
                         &fallback_calls,
                         None,
                         Some(&spill),
+                        ctx.clone(),
                     )
                     .await;
                     for (idx, result) in fallback_indices.into_iter().zip(fallback) {
@@ -2098,6 +2107,7 @@ impl AcpServer {
                     &normal_calls,
                     None,
                     Some(&spill),
+                    ctx.clone(),
                 )
                 .await
             };
@@ -2350,8 +2360,29 @@ impl AcpServer {
         registry: &Arc<ToolRegistry>,
         tool_calls: &[ToolCall],
         ask: Option<&AskResolution<'_>>,
+        session_context: SessionContext,
     ) -> Vec<ToolResult> {
-        Self::execute_tool_calls_inner(registry, None, tool_calls, ask, None).await
+        Self::execute_tool_calls_inner(registry, None, tool_calls, ask, None, session_context)
+            .await
+    }
+
+    /// Builds a [`SessionContext`] from server state and a session id.
+    async fn make_session_context(
+        state: &ServerState,
+        session_id: &DriftSessionId,
+    ) -> SessionContext {
+        let session_dir = state
+            .session_manager
+            .session_log_path(session_id)
+            .await
+            .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
+            .unwrap_or_else(|| std::path::PathBuf::from("."));
+        let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        SessionContext {
+            session_id: session_id.clone(),
+            session_dir,
+            cwd,
+        }
     }
 
     /// Like [`Self::execute_tool_calls`], but calls whose names are absent
@@ -2365,8 +2396,10 @@ impl AcpServer {
         tool_calls: &[ToolCall],
         ask: Option<&AskResolution<'_>>,
         spill: Option<&ToolResultSpill>,
+        session_context: SessionContext,
     ) -> Vec<ToolResult> {
-        Self::execute_tool_calls_inner(registry, Some(mcp), tool_calls, ask, spill).await
+        Self::execute_tool_calls_inner(registry, Some(mcp), tool_calls, ask, spill, session_context)
+            .await
     }
 
     async fn execute_tool_calls_inner(
@@ -2375,6 +2408,7 @@ impl AcpServer {
         tool_calls: &[ToolCall],
         ask: Option<&AskResolution<'_>>,
         spill: Option<&ToolResultSpill>,
+        session_context: SessionContext,
     ) -> Vec<ToolResult> {
         #[cfg(not(test))]
         const DEFAULT_TOOL_TIMEOUT_SECS: u64 = 30;
@@ -2458,6 +2492,7 @@ impl AcpServer {
             let tool_name = tool_call.name.clone();
             let tool_args = tool_call.arguments.clone();
             let tool_id = tool_call.id.clone();
+            let session_ctx = session_context.clone();
 
             let handle = tokio::spawn(async move {
                 let tool_name_inner = tool_name.clone();
@@ -2507,7 +2542,7 @@ impl AcpServer {
                                 id: tool_id_inner.clone(),
                             };
                         }
-                        match registry_arc.execute_checked_with(&tool_name_inner, &tool_args, eff.as_ref()) {
+                        match registry_arc.execute_checked_with(&tool_name_inner, &tool_args, eff.as_ref(), &session_ctx) {
                             Ok(content) => ToolResult {
                                 name: tool_name_inner.clone(),
                                 content,
@@ -2715,8 +2750,10 @@ impl AcpServer {
     async fn build_llm_tool_list(
         state: &ServerState,
         filter: Option<&[String]>,
+        session_context: SessionContext,
     ) -> aisdk::core::tools::ToolList {
-        let mut tool_list = create_filtered_tool_list_from_registry(&state.tool_registry, filter);
+        let mut tool_list =
+            create_filtered_tool_list_from_registry(&state.tool_registry, filter, session_context);
         match state.mcp_client_manager.list_tools_with_schema().await {
             Ok(mcp_tools) => {
                 for info in mcp_tools {
@@ -2779,7 +2816,8 @@ impl AcpServer {
         stream_sink: &Option<tokio::sync::mpsc::UnboundedSender<drift_provider::StreamDelta>>,
         usage_sink: &Option<tokio::sync::mpsc::UnboundedSender<SessionNotification>>,
     ) -> AcpServerResult<drift_provider::GenerateResponse> {
-        let tool_list = Self::build_llm_tool_list(state, None).await;
+        let ctx = Self::make_session_context(state, session_id).await;
+        let tool_list = Self::build_llm_tool_list(state, None, ctx).await;
         let mut messages = state.session_manager.get_messages(session_id).await?;
 
         let mut last_err = match Self::call_provider_logged(
@@ -3362,6 +3400,7 @@ impl AcpServer {
         let mut tool_iter = 0;
         let mut last_text = String::new();
         let spill = ToolResultSpill::for_session(state, session_id).await;
+        let ctx = Self::make_session_context(state, session_id).await;
 
         while tool_iter < max_tool_iters {
             tool_iter += 1;
@@ -3370,7 +3409,8 @@ impl AcpServer {
             // Registry + MCP tools, narrowed by the step's `tools` filter when
             // present. A filter matching nothing yields an empty list, which
             // becomes `None` below so the provider gets no tools at all.
-            let tool_list = Self::build_llm_tool_list(state, step_tools.as_deref()).await;
+            let tool_list =
+                Self::build_llm_tool_list(state, step_tools.as_deref(), ctx.clone()).await;
 
             let tools_option =
                 if tool_list.tools.lock().unwrap().is_empty() { None } else { Some(tool_list) };
@@ -3425,6 +3465,7 @@ impl AcpServer {
                 &response.tool_calls,
                 ask.as_ref(),
                 Some(&spill),
+                ctx.clone(),
             )
             .await;
 
@@ -3665,7 +3706,8 @@ impl AcpServer {
             }
         };
 
-        let tool_list = Self::build_llm_tool_list(state, None).await;
+        let ctx = Self::make_session_context(state, &sub_id).await;
+        let tool_list = Self::build_llm_tool_list(state, None, ctx).await;
         let tools_option =
             if tool_list.tools.lock().unwrap().is_empty() { None } else { Some(tool_list) };
 
@@ -3818,7 +3860,7 @@ mod tests {
             "A mock tool for testing"
         }
 
-        fn execute(&self, input: &Value) -> Result<Value, Box<dyn Error + Send + Sync>> {
+        fn execute(&self, input: &Value, _ctx: &SessionContext) -> Result<Value, Box<dyn Error + Send + Sync>> {
             Ok(serde_json::json!({
                 "result": "success",
                 "input": input
@@ -4402,7 +4444,7 @@ mod tests {
         let registry = Arc::new(ToolRegistry::new());
         let tool_calls: Vec<drift_provider::ToolCall> = Vec::new();
 
-        let results = AcpServer::execute_tool_calls(&registry, &tool_calls, None).await;
+        let results = AcpServer::execute_tool_calls(&registry, &tool_calls, None, SessionContext::test()).await;
         assert!(results.is_empty());
     }
 
@@ -4418,7 +4460,7 @@ mod tests {
             id: Some("call-1".to_string()),
         }];
 
-        let results = AcpServer::execute_tool_calls(&registry, &tool_calls, None).await;
+        let results = AcpServer::execute_tool_calls(&registry, &tool_calls, None, SessionContext::test()).await;
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].name, "mock_tool");
         assert!(!results[0].is_error);
@@ -4435,7 +4477,7 @@ mod tests {
             id: None,
         }];
 
-        let results = AcpServer::execute_tool_calls(&registry, &tool_calls, None).await;
+        let results = AcpServer::execute_tool_calls(&registry, &tool_calls, None, SessionContext::test()).await;
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].name, "nonexistent_tool");
         assert!(results[0].is_error);
@@ -4452,7 +4494,7 @@ mod tests {
             fn description(&self) -> &str {
                 "Echoes input"
             }
-            fn execute(&self, input: &Value) -> Result<Value, Box<dyn Error + Send + Sync>> {
+            fn execute(&self, input: &Value, _ctx: &SessionContext) -> Result<Value, Box<dyn Error + Send + Sync>> {
                 Ok(input.clone())
             }
         }
@@ -4475,7 +4517,7 @@ mod tests {
             },
         ];
 
-        let results = AcpServer::execute_tool_calls(&registry, &tool_calls, None).await;
+        let results = AcpServer::execute_tool_calls(&registry, &tool_calls, None, SessionContext::test()).await;
         assert_eq!(results.len(), 2);
         assert_eq!(results[0].name, "mock_tool");
         assert_eq!(results[1].name, "echo_tool");
@@ -4573,7 +4615,7 @@ mod tests {
                 "A slow tool for testing parallel execution"
             }
 
-            fn execute(&self, input: &Value) -> Result<Value, Box<dyn Error + Send + Sync>> {
+            fn execute(&self, input: &Value, _ctx: &SessionContext) -> Result<Value, Box<dyn Error + Send + Sync>> {
                 self.counter.fetch_add(1, Ordering::SeqCst);
                 std::thread::sleep(Duration::from_millis(self.sleep_ms));
                 Ok(serde_json::json!({
@@ -4607,7 +4649,7 @@ mod tests {
         ];
 
         let start = std::time::Instant::now();
-        let results = AcpServer::execute_tool_calls(&registry, &tool_calls, None).await;
+        let results = AcpServer::execute_tool_calls(&registry, &tool_calls, None, SessionContext::test()).await;
         let elapsed = start.elapsed();
 
         assert_eq!(results.len(), 3);
@@ -4633,7 +4675,7 @@ mod tests {
                 "Returns the index from arguments"
             }
 
-            fn execute(&self, input: &Value) -> Result<Value, Box<dyn Error + Send + Sync>> {
+            fn execute(&self, input: &Value, _ctx: &SessionContext) -> Result<Value, Box<dyn Error + Send + Sync>> {
                 let index = input["index"].as_i64().unwrap_or(0);
                 let sleep_ms = (3 - index) * 50;
                 std::thread::sleep(std::time::Duration::from_millis(sleep_ms as u64));
@@ -4663,7 +4705,7 @@ mod tests {
             },
         ];
 
-        let results = AcpServer::execute_tool_calls(&registry, &tool_calls, None).await;
+        let results = AcpServer::execute_tool_calls(&registry, &tool_calls, None, SessionContext::test()).await;
 
         assert_eq!(results.len(), 3);
         for (i, result) in results.iter().enumerate() {
@@ -4688,7 +4730,7 @@ mod tests {
                 "May fail depending on configuration"
             }
 
-            fn execute(&self, input: &Value) -> Result<Value, Box<dyn Error + Send + Sync>> {
+            fn execute(&self, input: &Value, _ctx: &SessionContext) -> Result<Value, Box<dyn Error + Send + Sync>> {
                 if self.should_fail {
                     Err("Intentional failure".into())
                 } else {
@@ -4725,7 +4767,7 @@ mod tests {
             },
         ];
 
-        let results = AcpServer::execute_tool_calls(&registry, &tool_calls, None).await;
+        let results = AcpServer::execute_tool_calls(&registry, &tool_calls, None, SessionContext::test()).await;
 
         assert_eq!(results.len(), 4);
 
@@ -4759,7 +4801,7 @@ mod tests {
                 "Panics when executed"
             }
 
-            fn execute(&self, _input: &Value) -> Result<Value, Box<dyn Error + Send + Sync>> {
+            fn execute(&self, _input: &Value, _ctx: &SessionContext) -> Result<Value, Box<dyn Error + Send + Sync>> {
                 panic!("Intentional panic for testing");
             }
         }
@@ -4787,7 +4829,7 @@ mod tests {
             },
         ];
 
-        let results = AcpServer::execute_tool_calls(&registry, &tool_calls, None).await;
+        let results = AcpServer::execute_tool_calls(&registry, &tool_calls, None, SessionContext::test()).await;
 
         assert_eq!(results.len(), 3);
 
@@ -4824,7 +4866,7 @@ mod tests {
             },
         ];
 
-        let results = AcpServer::execute_tool_calls(&registry, &tool_calls, None).await;
+        let results = AcpServer::execute_tool_calls(&registry, &tool_calls, None, SessionContext::test()).await;
 
         assert_eq!(results.len(), 2);
         for (i, result) in results.iter().enumerate() {
@@ -4851,7 +4893,7 @@ mod tests {
                 "Hangs to test timeout scenarios"
             }
 
-            fn execute(&self, _input: &Value) -> Result<Value, Box<dyn Error + Send + Sync>> {
+            fn execute(&self, _input: &Value, _ctx: &SessionContext) -> Result<Value, Box<dyn Error + Send + Sync>> {
                 self.started.store(true, Ordering::SeqCst);
                 std::thread::sleep(std::time::Duration::from_secs(5));
                 Ok(serde_json::json!({ "done": true }))
@@ -4869,7 +4911,7 @@ mod tests {
             id: Some("call-timeout-1".to_string()),
         }];
 
-        let results = AcpServer::execute_tool_calls(&registry, &tool_calls, None).await;
+        let results = AcpServer::execute_tool_calls(&registry, &tool_calls, None, SessionContext::test()).await;
 
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].name, "hanging_tool");
@@ -4892,7 +4934,7 @@ mod tests {
             fn description(&self) -> &str {
                 "First filtered tool"
             }
-            fn execute(&self, input: &Value) -> Result<Value, Box<dyn Error + Send + Sync>> {
+            fn execute(&self, input: &Value, _ctx: &SessionContext) -> Result<Value, Box<dyn Error + Send + Sync>> {
                 Ok(serde_json::json!({ "tool": "tool1", "input": input }))
             }
         }
@@ -4905,7 +4947,7 @@ mod tests {
             fn description(&self) -> &str {
                 "Second filtered tool"
             }
-            fn execute(&self, input: &Value) -> Result<Value, Box<dyn Error + Send + Sync>> {
+            fn execute(&self, input: &Value, _ctx: &SessionContext) -> Result<Value, Box<dyn Error + Send + Sync>> {
                 Ok(serde_json::json!({ "tool": "tool2", "input": input }))
             }
         }
@@ -4918,7 +4960,7 @@ mod tests {
             fn description(&self) -> &str {
                 "Excluded tool"
             }
-            fn execute(&self, input: &Value) -> Result<Value, Box<dyn Error + Send + Sync>> {
+            fn execute(&self, input: &Value, _ctx: &SessionContext) -> Result<Value, Box<dyn Error + Send + Sync>> {
                 Ok(serde_json::json!({ "tool": "excluded", "input": input }))
             }
         }
@@ -4930,7 +4972,7 @@ mod tests {
         let registry = Arc::new(registry);
 
         let filter: Vec<String> = vec!["filtered_tool1".to_string(), "filtered_tool2".to_string()];
-        let tool_list = create_filtered_tool_list_from_registry(&registry, Some(filter.as_slice()));
+        let tool_list = create_filtered_tool_list_from_registry(&registry, Some(filter.as_slice()), SessionContext::test());
         let tools = tool_list.tools.lock().unwrap();
 
         assert_eq!(tools.len(), 2);
@@ -4946,7 +4988,7 @@ mod tests {
         registry.register("tool_a", MockTool);
         let registry = Arc::new(registry);
 
-        let tool_list = create_tool_list_from_registry(&registry);
+        let tool_list = create_tool_list_from_registry(&registry, SessionContext::test());
         let tools = tool_list.tools.lock().unwrap();
         assert_eq!(tools.len(), 1);
     }
@@ -5900,7 +5942,7 @@ steps:
             fn description(&self) -> &str {
                 "Allowed tool"
             }
-            fn execute(&self, input: &Value) -> Result<Value, Box<dyn Error + Send + Sync>> {
+            fn execute(&self, input: &Value, _ctx: &SessionContext) -> Result<Value, Box<dyn Error + Send + Sync>> {
                 Ok(serde_json::json!({ "allowed": true, "input": input }))
             }
         }
@@ -5913,7 +5955,7 @@ steps:
             fn description(&self) -> &str {
                 "Forbidden tool"
             }
-            fn execute(&self, _input: &Value) -> Result<Value, Box<dyn Error + Send + Sync>> {
+            fn execute(&self, _input: &Value, _ctx: &SessionContext) -> Result<Value, Box<dyn Error + Send + Sync>> {
                 Ok(serde_json::json!({ "forbidden": true }))
             }
         }
@@ -7025,7 +7067,8 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
         };
 
-        let tool_list = AcpServer::build_llm_tool_list(&state, None).await;
+        let tool_list =
+            AcpServer::build_llm_tool_list(&state, None, SessionContext::test()).await;
         let names: Vec<String> =
             tool_list.tools.lock().unwrap().iter().map(|t| t.name.clone()).collect();
         assert!(
@@ -7247,7 +7290,8 @@ steps:
         let state = make_state_with_parts(empty_mock_provider(), Arc::new(registry), Arc::new(mcp));
 
         let filter = vec!["contexts__status".to_string(), "mock_tool".to_string()];
-        let tool_list = AcpServer::build_llm_tool_list(&state, Some(&filter)).await;
+        let tool_list =
+            AcpServer::build_llm_tool_list(&state, Some(&filter), SessionContext::test()).await;
         let names: Vec<String> =
             tool_list.tools.lock().unwrap().iter().map(|t| t.name.clone()).collect();
 
@@ -7287,7 +7331,8 @@ steps:
         let state = make_state_with_parts(empty_mock_provider(), Arc::new(registry), Arc::new(mcp));
 
         let filter = vec!["nonexistent_tool".to_string()];
-        let tool_list = AcpServer::build_llm_tool_list(&state, Some(&filter)).await;
+        let tool_list =
+            AcpServer::build_llm_tool_list(&state, Some(&filter), SessionContext::test()).await;
         assert!(tool_list.tools.lock().unwrap().is_empty());
     }
 
@@ -7530,7 +7575,7 @@ steps:
             id: Some("c1".to_string()),
         }];
         let r =
-            AcpServer::execute_tool_calls_with_mcp(&registry, &mcp, &calls, Some(&ask), None).await;
+            AcpServer::execute_tool_calls_with_mcp(&registry, &mcp, &calls, Some(&ask), None, SessionContext::test()).await;
         assert!(!r[0].is_error, "MCP call must succeed: {:?}", r[0].content);
         assert_eq!(r[0].content, json!({"ok": true}));
         assert_eq!(executed.lock().unwrap().len(), 1);
@@ -7554,7 +7599,7 @@ steps:
         fn description(&self) -> &str {
             "returns a large payload"
         }
-        fn execute(&self, _input: &Value) -> Result<Value, Box<dyn Error + Send + Sync>> {
+        fn execute(&self, _input: &Value, _ctx: &SessionContext) -> Result<Value, Box<dyn Error + Send + Sync>> {
             Ok(Value::String("x".repeat(20_000)))
         }
     }
@@ -7588,6 +7633,7 @@ steps:
             &[big_call(Some("call-1"))],
             None,
             Some(&spill),
+            SessionContext::test(),
         )
         .await;
 
@@ -7619,7 +7665,7 @@ steps:
         }];
         let spill = spill_policy(&outputs, 16 * 1024);
         let results =
-            AcpServer::execute_tool_calls_inner(&registry, None, &calls, None, Some(&spill)).await;
+            AcpServer::execute_tool_calls_inner(&registry, None, &calls, None, Some(&spill), SessionContext::test()).await;
 
         assert_eq!(
             results[0].content,
@@ -7642,7 +7688,7 @@ steps:
         }];
         let spill = spill_policy(&outputs, 10);
         let results =
-            AcpServer::execute_tool_calls_inner(&registry, None, &calls, None, Some(&spill)).await;
+            AcpServer::execute_tool_calls_inner(&registry, None, &calls, None, Some(&spill), SessionContext::test()).await;
 
         let text = results[0].content.as_str().expect("spilled at the 10-byte budget");
         assert!(text.contains("Tool output too large"), "got: {text}");
@@ -7672,6 +7718,7 @@ steps:
             &[big_call(Some("call-1"))],
             None,
             Some(&spill),
+            SessionContext::test(),
         )
         .await;
 
@@ -7699,8 +7746,15 @@ steps:
             id: Some("m1".to_string()),
         }];
         let spill = spill_policy(&outputs, 16 * 1024);
-        let r = AcpServer::execute_tool_calls_with_mcp(&registry, &mcp, &calls, None, Some(&spill))
-            .await;
+        let r = AcpServer::execute_tool_calls_with_mcp(
+            &registry,
+            &mcp,
+            &calls,
+            None,
+            Some(&spill),
+            SessionContext::test(),
+        )
+        .await;
 
         let text = r[0].content.as_str().expect("MCP result spilled");
         assert!(text.contains("Tool output too large: 20,002 bytes"), "got: {text}");
@@ -7721,6 +7775,7 @@ steps:
             &[big_call(None), big_call(None)],
             None,
             Some(&spill),
+            SessionContext::test(),
         )
         .await;
 
@@ -8810,6 +8865,7 @@ steps:
             fn execute(
                 &self,
                 _input: &Value,
+                _ctx: &SessionContext,
             ) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
                 self.counter.fetch_add(1, Ordering::SeqCst);
                 Ok(serde_json::json!({ "ok": true }))
@@ -9358,6 +9414,7 @@ steps:
         fn execute(
             &self,
             _input: &serde_json::Value,
+            _ctx: &SessionContext,
         ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
             Ok(serde_json::json!("file-contents"))
         }
@@ -9394,11 +9451,11 @@ steps:
         let ask = AskResolution { base: &base, prompter: &prompter, overlay: overlay.clone() };
 
         let calls = vec![read_call()];
-        let r1 = AcpServer::execute_tool_calls(&registry, &calls, Some(&ask)).await;
+        let r1 = AcpServer::execute_tool_calls(&registry, &calls, Some(&ask), SessionContext::test()).await;
         assert!(!r1[0].is_error);
         assert_eq!(r1[0].content, serde_json::json!("file-contents"));
         // Allow-once is not cached: a second turn asks again.
-        let r2 = AcpServer::execute_tool_calls(&registry, &calls, Some(&ask)).await;
+        let r2 = AcpServer::execute_tool_calls(&registry, &calls, Some(&ask), SessionContext::test()).await;
         assert!(!r2[0].is_error);
         assert_eq!(asks.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
@@ -9418,8 +9475,8 @@ steps:
         let ask = AskResolution { base: &base, prompter: &prompter, overlay: overlay.clone() };
 
         let calls = vec![read_call()];
-        let _ = AcpServer::execute_tool_calls(&registry, &calls, Some(&ask)).await;
-        let _ = AcpServer::execute_tool_calls(&registry, &calls, Some(&ask)).await;
+        let _ = AcpServer::execute_tool_calls(&registry, &calls, Some(&ask), SessionContext::test()).await;
+        let _ = AcpServer::execute_tool_calls(&registry, &calls, Some(&ask), SessionContext::test()).await;
         assert_eq!(
             asks.load(std::sync::atomic::Ordering::SeqCst),
             1,
@@ -9432,7 +9489,7 @@ steps:
             name: "file_read".into(),
             arguments: serde_json::json!({ "path": "/p/b.rs" }),
         };
-        let _ = AcpServer::execute_tool_calls(&registry, &[other], Some(&ask)).await;
+        let _ = AcpServer::execute_tool_calls(&registry, &[other], Some(&ask), SessionContext::test()).await;
         assert_eq!(asks.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
@@ -9451,7 +9508,7 @@ steps:
         let ask = AskResolution { base: &base, prompter: &prompter, overlay };
 
         let calls = vec![read_call()];
-        let r = AcpServer::execute_tool_calls(&registry, &calls, Some(&ask)).await;
+        let r = AcpServer::execute_tool_calls(&registry, &calls, Some(&ask), SessionContext::test()).await;
         assert!(r[0].is_error);
         assert!(r[0].content.to_string().contains("permission"));
         assert_eq!(asks.load(std::sync::atomic::Ordering::SeqCst), 1);
@@ -9747,7 +9804,7 @@ steps:
         let registry = std::sync::Arc::new(registry);
 
         let calls = vec![read_call()];
-        let r = AcpServer::execute_tool_calls(&registry, &calls, None).await;
+        let r = AcpServer::execute_tool_calls(&registry, &calls, None, SessionContext::test()).await;
         assert!(!r[0].is_error);
         assert_eq!(r[0].content, serde_json::json!("file-contents"));
     }

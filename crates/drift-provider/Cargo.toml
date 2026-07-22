@@ -15,6 +15,7 @@ async-trait = "0.1"
 reqwest = { version = "0.12", features = ["json", "stream"] }
 bytes = "1"
 tracing = { workspace = true }
+drift-core = { path = "../drift-core" }
 drift-tools = { path = "../drift-tools" }
 uuid = { version = "1", features = ["v4"] }
 

@@ -2,6 +2,7 @@
 
 use crate::{Tool, ToolError, expand_tilde, fs_write_perm};
 use drift_core::permissions::Permission;
+use drift_core::SessionContext;
 use std::io::Read;
 use std::net::{IpAddr, ToSocketAddrs};
 use std::path::Path;
@@ -162,6 +163,7 @@ impl Tool for WebFetchTool {
     fn execute(
         &self,
         input: &serde_json::Value,
+        _ctx: &SessionContext,
     ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
         let url = input["url"]
             .as_str()
@@ -261,6 +263,7 @@ impl Tool for WebDownloadTool {
     fn execute(
         &self,
         input: &serde_json::Value,
+        _ctx: &SessionContext,
     ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
         let url = input["url"]
             .as_str()
@@ -403,7 +406,7 @@ mod tests {
     fn test_web_fetch_blocks_private_when_enabled() {
         let tool = WebFetchTool::new(true);
         let input = serde_json::json!({"url": "http://127.0.0.1/secret"});
-        let result = tool.execute(&input);
+        let result = tool.execute(&input, &SessionContext::test());
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("private/internal address"));
     }
@@ -440,28 +443,28 @@ mod tests {
     #[test]
     fn test_web_fetch_missing_url() {
         let input = serde_json::json!({});
-        let result = WebFetchTool::default().execute(&input);
+        let result = WebFetchTool::default().execute(&input, &SessionContext::test());
         assert!(result.is_err());
     }
 
     #[test]
     fn test_web_fetch_empty_url() {
         let input = serde_json::json!({"url": ""});
-        let result = WebFetchTool::default().execute(&input);
+        let result = WebFetchTool::default().execute(&input, &SessionContext::test());
         assert!(result.is_err());
     }
 
     #[test]
     fn test_web_fetch_invalid_url() {
         let input = serde_json::json!({"url": "not-a-valid-url"});
-        let result = WebFetchTool::default().execute(&input);
+        let result = WebFetchTool::default().execute(&input, &SessionContext::test());
         assert!(result.is_err());
     }
 
     #[test]
     fn test_web_fetch_https_url() {
         let input = serde_json::json!({"url": "https://httpbin.org/get"});
-        let result = WebFetchTool::default().execute(&input);
+        let result = WebFetchTool::default().execute(&input, &SessionContext::test());
 
         match result {
             Ok(val) => {
@@ -482,28 +485,28 @@ mod tests {
     #[test]
     fn test_web_download_missing_url() {
         let input = serde_json::json!({"destination": "/tmp/test.txt"});
-        let result = WebDownloadTool::default().execute(&input);
+        let result = WebDownloadTool::default().execute(&input, &SessionContext::test());
         assert!(result.is_err());
     }
 
     #[test]
     fn test_web_download_missing_destination() {
         let input = serde_json::json!({"url": "https://example.com"});
-        let result = WebDownloadTool::default().execute(&input);
+        let result = WebDownloadTool::default().execute(&input, &SessionContext::test());
         assert!(result.is_err());
     }
 
     #[test]
     fn test_web_download_empty_url() {
         let input = serde_json::json!({"url": "", "destination": "/tmp/test.txt"});
-        let result = WebDownloadTool::default().execute(&input);
+        let result = WebDownloadTool::default().execute(&input, &SessionContext::test());
         assert!(result.is_err());
     }
 
     #[test]
     fn test_web_download_empty_destination() {
         let input = serde_json::json!({"url": "https://example.com", "destination": ""});
-        let result = WebDownloadTool::default().execute(&input);
+        let result = WebDownloadTool::default().execute(&input, &SessionContext::test());
         assert!(result.is_err());
     }
 
@@ -513,7 +516,7 @@ mod tests {
             "url": "not-a-valid-url",
             "destination": "/tmp/test.txt"
         });
-        let result = WebDownloadTool::default().execute(&input);
+        let result = WebDownloadTool::default().execute(&input, &SessionContext::test());
         assert!(result.is_err());
     }
 
@@ -524,7 +527,7 @@ mod tests {
             "url": "https://example.com",
             "destination": dest_dir.path().to_str().unwrap()
         });
-        let result = WebDownloadTool::default().execute(&input);
+        let result = WebDownloadTool::default().execute(&input, &SessionContext::test());
         assert!(result.is_err());
     }
 
@@ -537,7 +540,7 @@ mod tests {
             "url": "https://httpbin.org/get",
             "destination": dest_path.to_str().unwrap()
         });
-        let result = WebDownloadTool::default().execute(&input);
+        let result = WebDownloadTool::default().execute(&input, &SessionContext::test());
 
         match result {
             Ok(val) => {
@@ -559,7 +562,7 @@ mod tests {
             "url": "https://httpbin.org/get",
             "destination": dest_path.to_str().unwrap()
         });
-        let result = WebDownloadTool::default().execute(&input);
+        let result = WebDownloadTool::default().execute(&input, &SessionContext::test());
 
         match result {
             Ok(val) => {

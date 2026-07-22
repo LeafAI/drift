@@ -10,6 +10,7 @@ use drift_script::value::{DriftValue, NativeFn};
 use drift_script::{BindingProvider, Environment};
 #[cfg(test)]
 use drift_tools::Tool;
+use drift_core::SessionContext;
 use drift_tools::ToolRegistry;
 use tokio::sync::Mutex;
 
@@ -53,7 +54,7 @@ impl ToolsBinding {
                 if guard.get(&name).is_none() {
                     return make_error(&format!("tools.call: tool '{}' not found", name));
                 }
-                match guard.execute_checked(&name, &arguments_json) {
+                match guard.execute_checked(&name, &arguments_json, &SessionContext::test()) {
                     Ok(result) => make_success(result),
                     Err(e) => make_error(&e.to_string()),
                 }
@@ -185,7 +186,8 @@ mod tests {
         fn execute(
             &self,
             input: &serde_json::Value,
-        ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+        _ctx: &SessionContext,
+    ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
             Ok(input.clone())
         }
     }
@@ -204,7 +206,8 @@ mod tests {
         fn execute(
             &self,
             _input: &serde_json::Value,
-        ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+        _ctx: &SessionContext,
+    ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
             Ok(serde_json::json!(42))
         }
     }

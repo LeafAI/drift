@@ -2,6 +2,7 @@
 
 use crate::{Tool, ToolError, expand_tilde, fs_read_perm, fs_write_perm};
 use drift_core::permissions::Permission;
+use drift_core::SessionContext;
 use std::path::Path;
 
 /// Creates a directory (and parent directories if needed) at the given path.
@@ -38,6 +39,7 @@ impl Tool for DirectoryCreateTool {
     fn execute(
         &self,
         input: &serde_json::Value,
+        _ctx: &SessionContext,
     ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
         let path = input["path"]
             .as_str()
@@ -113,6 +115,7 @@ impl Tool for DirectoryListTool {
     fn execute(
         &self,
         input: &serde_json::Value,
+        _ctx: &SessionContext,
     ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
         let path = input["path"]
             .as_str()
@@ -191,7 +194,7 @@ mod tests {
         let new_dir_path = dir.path().join("new_directory");
 
         let input = serde_json::json!({"path": new_dir_path.to_str().unwrap()});
-        let result = DirectoryCreateTool.execute(&input).unwrap();
+        let result = DirectoryCreateTool.execute(&input, &SessionContext::test()).unwrap();
 
         assert!(result["created"].as_bool().unwrap());
         assert!(!result["already_exists"].as_bool().unwrap());
@@ -206,7 +209,7 @@ mod tests {
         let nested_dir_path = dir.path().join("level1/level2/level3");
 
         let input = serde_json::json!({"path": nested_dir_path.to_str().unwrap()});
-        let result = DirectoryCreateTool.execute(&input).unwrap();
+        let result = DirectoryCreateTool.execute(&input, &SessionContext::test()).unwrap();
 
         assert!(result["created"].as_bool().unwrap());
         assert!(nested_dir_path.exists());
@@ -218,7 +221,7 @@ mod tests {
         let dir = tempdir().unwrap();
 
         let input = serde_json::json!({"path": dir.path().to_str().unwrap()});
-        let result = DirectoryCreateTool.execute(&input).unwrap();
+        let result = DirectoryCreateTool.execute(&input, &SessionContext::test()).unwrap();
 
         assert!(!result["created"].as_bool().unwrap());
         assert!(result["already_exists"].as_bool().unwrap());
@@ -230,14 +233,14 @@ mod tests {
         let tmp = NamedTempFile::new().unwrap();
 
         let input = serde_json::json!({"path": tmp.path().to_str().unwrap()});
-        let result = DirectoryCreateTool.execute(&input);
+        let result = DirectoryCreateTool.execute(&input, &SessionContext::test());
         assert!(result.is_err());
     }
 
     #[test]
     fn test_directory_create_missing_path() {
         let input = serde_json::json!({});
-        let result = DirectoryCreateTool.execute(&input);
+        let result = DirectoryCreateTool.execute(&input, &SessionContext::test());
         assert!(result.is_err());
     }
 
@@ -257,7 +260,7 @@ mod tests {
         fs::write(dir_path.join("subdir").join("nested.txt"), "nested").unwrap();
 
         let input = serde_json::json!({"path": dir_path.to_str().unwrap()});
-        let result = DirectoryListTool.execute(&input).unwrap();
+        let result = DirectoryListTool.execute(&input, &SessionContext::test()).unwrap();
 
         assert_eq!(result["path"].as_str().unwrap(), dir_path.to_str().unwrap());
         assert_eq!(result["files"].as_array().unwrap().len(), 2);
@@ -272,7 +275,7 @@ mod tests {
         let dir = tempdir().unwrap();
 
         let input = serde_json::json!({"path": dir.path().to_str().unwrap()});
-        let result = DirectoryListTool.execute(&input).unwrap();
+        let result = DirectoryListTool.execute(&input, &SessionContext::test()).unwrap();
 
         assert_eq!(result["files"].as_array().unwrap().len(), 0);
         assert_eq!(result["directories"].as_array().unwrap().len(), 0);
@@ -281,14 +284,14 @@ mod tests {
     #[test]
     fn test_directory_list_missing_path() {
         let input = serde_json::json!({});
-        let result = DirectoryListTool.execute(&input);
+        let result = DirectoryListTool.execute(&input, &SessionContext::test());
         assert!(result.is_err());
     }
 
     #[test]
     fn test_directory_list_not_found() {
         let input = serde_json::json!({"path": "/nonexistent/directory/path"});
-        let result = DirectoryListTool.execute(&input);
+        let result = DirectoryListTool.execute(&input, &SessionContext::test());
         assert!(result.is_err());
     }
 
@@ -296,7 +299,7 @@ mod tests {
     fn test_directory_list_not_a_directory() {
         let tmp = tempfile::NamedTempFile::new().unwrap();
         let input = serde_json::json!({"path": tmp.path().to_str().unwrap()});
-        let result = DirectoryListTool.execute(&input);
+        let result = DirectoryListTool.execute(&input, &SessionContext::test());
         assert!(result.is_err());
     }
 }

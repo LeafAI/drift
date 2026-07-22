@@ -67,6 +67,24 @@ pub enum CoreError {
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, Hash)]
 pub struct SessionId(pub String);
 
+#[derive(Debug, Clone)]
+pub struct SessionContext {
+    pub session_id: SessionId,
+    pub session_dir: std::path::PathBuf,
+    pub cwd: std::path::PathBuf,
+}
+
+impl SessionContext {
+    /// Creates a dummy context for tests.
+    pub fn test() -> Self {
+        Self {
+            session_id: SessionId("test-session".to_string()),
+            session_dir: std::path::PathBuf::from("."),
+            cwd: std::path::PathBuf::from("."),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

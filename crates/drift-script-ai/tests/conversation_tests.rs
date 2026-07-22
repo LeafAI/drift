@@ -1,6 +1,7 @@
 //! Tests for the Conversation stateful LLM interaction module.
 
 use std::collections::HashMap;
+use drift_core::SessionContext;
 use std::sync::Arc;
 
 use drift_provider::{GenerateResponse, MockProvider, TextGenerator};
@@ -745,6 +746,7 @@ impl Tool for WeatherTool {
     fn execute(
         &self,
         input: &serde_json::Value,
+        _ctx: &SessionContext,
     ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
         let city = input.get("city").and_then(|v| v.as_str()).unwrap_or("unknown");
         Ok(serde_json::json!({ "city": city, "temperature": "72F", "condition": "sunny" }))
@@ -765,6 +767,7 @@ impl Tool for CalculatorTool {
     fn execute(
         &self,
         input: &serde_json::Value,
+        _ctx: &SessionContext,
     ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
         let a = input.get("a").and_then(|v| v.as_f64()).unwrap_or(0.0);
         let b = input.get("b").and_then(|v| v.as_f64()).unwrap_or(0.0);

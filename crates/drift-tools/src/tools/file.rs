@@ -2,6 +2,7 @@
 
 use crate::{Tool, ToolError, expand_tilde, fs_read_perm, fs_write_perm, normalize_path_lexically};
 use drift_core::permissions::{Permission, PermissionSet};
+use drift_core::SessionContext;
 use grep_regex::RegexMatcher;
 use grep_searcher::Searcher;
 use grep_searcher::sinks::UTF8;
@@ -61,6 +62,7 @@ impl Tool for FileReadTool {
     fn execute(
         &self,
         input: &serde_json::Value,
+        _ctx: &SessionContext,
     ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
         let path = input["path"]
             .as_str()
@@ -156,6 +158,7 @@ impl Tool for FileWriteTool {
     fn execute(
         &self,
         input: &serde_json::Value,
+        _ctx: &SessionContext,
     ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
         let path = input["path"]
             .as_str()
@@ -228,6 +231,7 @@ impl Tool for FileSearchTool {
     fn execute(
         &self,
         input: &serde_json::Value,
+        _ctx: &SessionContext,
     ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
         let path = input["path"]
             .as_str()
@@ -331,6 +335,7 @@ impl Tool for FileInfoTool {
     fn execute(
         &self,
         input: &serde_json::Value,
+        _ctx: &SessionContext,
     ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
         let path = input["path"]
             .as_str()
@@ -408,14 +413,16 @@ impl Tool for FileGrepTool {
     fn execute(
         &self,
         input: &serde_json::Value,
+        _ctx: &SessionContext,
     ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
-        self.execute_with_permissions(input, None)
+        self.execute_with_permissions(input, None, _ctx)
     }
 
     fn execute_with_permissions(
         &self,
         input: &serde_json::Value,
         permissions: Option<&PermissionSet>,
+        _ctx: &SessionContext,
     ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
         let path = input["path"]
             .as_str()
@@ -525,7 +532,7 @@ mod tests {
             "start_line": 1,
             "end_line": 1
         });
-        let result = FileReadTool.execute(&input).unwrap();
+        let result = FileReadTool.execute(&input, &SessionContext::test()).unwrap();
 
         assert_eq!(result["content"].as_str().unwrap(), "hello world");
         assert_eq!(result["total_lines"].as_u64().unwrap(), 1);
@@ -545,7 +552,7 @@ mod tests {
             "start_line": 2,
             "end_line": 4
         });
-        let result = FileReadTool.execute(&input).unwrap();
+        let result = FileReadTool.execute(&input, &SessionContext::test()).unwrap();
 
         assert_eq!(result["content"].as_str().unwrap(), "line2\nline3\nline4");
         assert_eq!(result["total_lines"].as_u64().unwrap(), 5);
@@ -560,7 +567,7 @@ mod tests {
             "path": tmp.path().to_str().unwrap(),
             "end_line": 1
         });
-        let result = FileReadTool.execute(&input);
+        let result = FileReadTool.execute(&input, &SessionContext::test());
         assert!(result.is_err());
     }
 
@@ -571,7 +578,7 @@ mod tests {
             "path": tmp.path().to_str().unwrap(),
             "start_line": 1
         });
-        let result = FileReadTool.execute(&input);
+        let result = FileReadTool.execute(&input, &SessionContext::test());
         assert!(result.is_err());
     }
 
@@ -583,7 +590,7 @@ mod tests {
             "start_line": 0,
             "end_line": 1
         });
-        let result = FileReadTool.execute(&input);
+        let result = FileReadTool.execute(&input, &SessionContext::test());
         assert!(result.is_err());
     }
 
@@ -595,28 +602,28 @@ mod tests {
             "start_line": 5,
             "end_line": 3
         });
-        let result = FileReadTool.execute(&input);
+        let result = FileReadTool.execute(&input, &SessionContext::test());
         assert!(result.is_err());
     }
 
     #[test]
     fn test_file_read_missing_path() {
         let input = serde_json::json!({});
-        let result = FileReadTool.execute(&input);
+        let result = FileReadTool.execute(&input, &SessionContext::test());
         assert!(result.is_err());
     }
 
     #[test]
     fn test_file_read_not_found() {
         let input = serde_json::json!({"path": "/nonexistent/file/path.txt"});
-        let result = FileReadTool.execute(&input);
+        let result = FileReadTool.execute(&input, &SessionContext::test());
         assert!(result.is_err());
     }
 
     #[test]
     fn test_file_read_not_a_file() {
         let input = serde_json::json!({"path": std::env::temp_dir().to_str().unwrap()});
-        let result = FileReadTool.execute(&input);
+        let result = FileReadTool.execute(&input, &SessionContext::test());
         assert!(result.is_err());
     }
 
@@ -627,7 +634,7 @@ mod tests {
         let path_str = file_path.to_str().unwrap();
 
         let input = serde_json::json!({"path": path_str, "content": "test content"});
-        let result = FileWriteTool.execute(&input).unwrap();
+        let result = FileWriteTool.execute(&input, &SessionContext::test()).unwrap();
 
         assert!(result["bytes_written"].as_u64().unwrap() > 0);
         assert_eq!(std::fs::read_to_string(&file_path).unwrap(), "test content");
@@ -640,7 +647,7 @@ mod tests {
         let path_str = file_path.to_str().unwrap();
 
         let input = serde_json::json!({"path": path_str, "content": "nested"});
-        let _result = FileWriteTool.execute(&input).unwrap();
+        let _result = FileWriteTool.execute(&input, &SessionContext::test()).unwrap();
 
         assert!(file_path.exists());
         assert_eq!(std::fs::read_to_string(&file_path).unwrap(), "nested");
@@ -649,7 +656,7 @@ mod tests {
     #[test]
     fn test_file_write_missing_content() {
         let input = serde_json::json!({"path": "/tmp/test.txt"});
-        let result = FileWriteTool.execute(&input);
+        let result = FileWriteTool.execute(&input, &SessionContext::test());
         assert!(result.is_err());
     }
 
@@ -667,7 +674,7 @@ mod tests {
         writeln!(tmp, "fourth line hello world").unwrap();
 
         let input = serde_json::json!({"path": tmp.path().to_str().unwrap(), "pattern": "hello"});
-        let result = FileSearchTool.execute(&input).unwrap();
+        let result = FileSearchTool.execute(&input, &SessionContext::test()).unwrap();
 
         assert_eq!(result["count"].as_u64().unwrap(), 2);
         assert_eq!(result["matches"].as_array().unwrap().len(), 2);
@@ -683,7 +690,7 @@ mod tests {
 
         let input =
             serde_json::json!({"path": tmp.path().to_str().unwrap(), "pattern": "notfound"});
-        let result = FileSearchTool.execute(&input).unwrap();
+        let result = FileSearchTool.execute(&input, &SessionContext::test()).unwrap();
 
         assert_eq!(result["count"].as_u64().unwrap(), 0);
         assert_eq!(result["matches"].as_array().unwrap().len(), 0);
@@ -692,21 +699,21 @@ mod tests {
     #[test]
     fn test_file_search_missing_path() {
         let input = serde_json::json!({"pattern": "test"});
-        let result = FileSearchTool.execute(&input);
+        let result = FileSearchTool.execute(&input, &SessionContext::test());
         assert!(result.is_err());
     }
 
     #[test]
     fn test_file_search_missing_pattern() {
         let input = serde_json::json!({"path": "/tmp/test.txt"});
-        let result = FileSearchTool.execute(&input);
+        let result = FileSearchTool.execute(&input, &SessionContext::test());
         assert!(result.is_err());
     }
 
     #[test]
     fn test_file_search_not_found() {
         let input = serde_json::json!({"path": "/nonexistent/file.txt", "pattern": "test"});
-        let result = FileSearchTool.execute(&input);
+        let result = FileSearchTool.execute(&input, &SessionContext::test());
         assert!(result.is_err());
     }
 
@@ -715,7 +722,7 @@ mod tests {
         let tmp = NamedTempFile::new().unwrap();
         let input =
             serde_json::json!({"path": tmp.path().to_str().unwrap(), "pattern": "[invalid-regex"});
-        let result = FileSearchTool.execute(&input);
+        let result = FileSearchTool.execute(&input, &SessionContext::test());
         assert!(result.is_err());
     }
 
@@ -730,7 +737,7 @@ mod tests {
         write!(tmp, "hello world").unwrap();
 
         let input = serde_json::json!({"path": tmp.path().to_str().unwrap()});
-        let result = FileInfoTool.execute(&input).unwrap();
+        let result = FileInfoTool.execute(&input, &SessionContext::test()).unwrap();
 
         assert_eq!(result["size"].as_u64().unwrap(), 11);
         assert!(result["is_file"].as_bool().unwrap());
@@ -744,7 +751,7 @@ mod tests {
         let dir = tempdir().unwrap();
 
         let input = serde_json::json!({"path": dir.path().to_str().unwrap()});
-        let result = FileInfoTool.execute(&input).unwrap();
+        let result = FileInfoTool.execute(&input, &SessionContext::test()).unwrap();
 
         assert!(!result["is_file"].as_bool().unwrap());
         assert!(result["is_directory"].as_bool().unwrap());
@@ -754,14 +761,14 @@ mod tests {
     #[test]
     fn test_file_info_missing_path() {
         let input = serde_json::json!({});
-        let result = FileInfoTool.execute(&input);
+        let result = FileInfoTool.execute(&input, &SessionContext::test());
         assert!(result.is_err());
     }
 
     #[test]
     fn test_file_info_not_found() {
         let input = serde_json::json!({"path": "/nonexistent/file/or/dir"});
-        let result = FileInfoTool.execute(&input);
+        let result = FileInfoTool.execute(&input, &SessionContext::test());
         assert!(result.is_err());
     }
 
@@ -779,7 +786,7 @@ mod tests {
         writeln!(tmp, "fourth line hello world").unwrap();
 
         let input = serde_json::json!({"path": tmp.path().to_str().unwrap(), "pattern": "hello"});
-        let result = FileGrepTool.execute(&input).unwrap();
+        let result = FileGrepTool.execute(&input, &SessionContext::test()).unwrap();
 
         assert_eq!(result["total_matches"].as_u64().unwrap(), 2);
         assert_eq!(result["total_files"].as_u64().unwrap(), 1);
@@ -800,7 +807,7 @@ mod tests {
         std::fs::write(&file3, "hello again\nhello twice\n").unwrap();
 
         let input = serde_json::json!({"path": dir.path().to_str().unwrap(), "pattern": "hello"});
-        let result = FileGrepTool.execute(&input).unwrap();
+        let result = FileGrepTool.execute(&input, &SessionContext::test()).unwrap();
 
         assert_eq!(result["total_matches"].as_u64().unwrap(), 3);
         assert_eq!(result["total_files"].as_u64().unwrap(), 2);
@@ -820,7 +827,7 @@ mod tests {
         let input = serde_json::json!({"path": dir.path().to_str().unwrap(), "pattern": "hello"});
 
         // No policy: both files match (backward-compatible baseline).
-        let baseline = FileGrepTool.execute(&input).unwrap();
+        let baseline = FileGrepTool.execute(&input, &SessionContext::test()).unwrap();
         assert_eq!(baseline["total_files"].as_u64().unwrap(), 2);
 
         // Allow-only policy: never denies, so the walk is unchanged.
@@ -829,13 +836,13 @@ mod tests {
             normalize_path_lexically(&dir.path().to_string_lossy())
         )]);
         let allow_only_result =
-            FileGrepTool.execute_with_permissions(&input, Some(&allow_only)).unwrap();
+            FileGrepTool.execute_with_permissions(&input, Some(&allow_only), &SessionContext::test()).unwrap();
         assert_eq!(allow_only_result["total_files"].as_u64().unwrap(), 2);
 
         // Explicit sub-path deny: the secret/ file is subtracted from results.
         let mut denied = allow_only.clone();
         denied.deny(format!("fs:read:{}*", normalize_path_lexically(&subdir.to_string_lossy())));
-        let denied_result = FileGrepTool.execute_with_permissions(&input, Some(&denied)).unwrap();
+        let denied_result = FileGrepTool.execute_with_permissions(&input, Some(&denied), &SessionContext::test()).unwrap();
         assert_eq!(denied_result["total_files"].as_u64().unwrap(), 1);
         let only_file = denied_result["files"][0]["file"].as_str().unwrap();
         assert!(only_file.contains("file1.txt"));
@@ -850,7 +857,7 @@ mod tests {
 
         let input =
             serde_json::json!({"path": dir.path().to_str().unwrap(), "pattern": "notfound"});
-        let result = FileGrepTool.execute(&input).unwrap();
+        let result = FileGrepTool.execute(&input, &SessionContext::test()).unwrap();
 
         assert_eq!(result["total_matches"].as_u64().unwrap(), 0);
         assert_eq!(result["total_files"].as_u64().unwrap(), 0);
@@ -861,14 +868,14 @@ mod tests {
         let dir = tempdir().unwrap();
         let input =
             serde_json::json!({"path": dir.path().to_str().unwrap(), "pattern": "[invalid-regex"});
-        let result = FileGrepTool.execute(&input);
+        let result = FileGrepTool.execute(&input, &SessionContext::test());
         assert!(result.is_err());
     }
 
     #[test]
     fn test_file_grep_path_not_found() {
         let input = serde_json::json!({"path": "/nonexistent/path", "pattern": "test"});
-        let result = FileGrepTool.execute(&input);
+        let result = FileGrepTool.execute(&input, &SessionContext::test());
         assert!(result.is_err());
     }
 
@@ -877,7 +884,7 @@ mod tests {
         let dir = tempdir().unwrap();
 
         let input = serde_json::json!({"path": dir.path().to_str().unwrap(), "pattern": "test"});
-        let result = FileGrepTool.execute(&input).unwrap();
+        let result = FileGrepTool.execute(&input, &SessionContext::test()).unwrap();
 
         assert_eq!(result["total_matches"].as_u64().unwrap(), 0);
         assert_eq!(result["total_files"].as_u64().unwrap(), 0);
@@ -886,7 +893,7 @@ mod tests {
     #[test]
     fn test_file_grep_missing_path() {
         let input = serde_json::json!({"pattern": "test"});
-        let result = FileGrepTool.execute(&input);
+        let result = FileGrepTool.execute(&input, &SessionContext::test());
         assert!(result.is_err());
     }
 
@@ -894,7 +901,7 @@ mod tests {
     fn test_file_grep_missing_pattern() {
         let dir = tempdir().unwrap();
         let input = serde_json::json!({"path": dir.path().to_str().unwrap()});
-        let result = FileGrepTool.execute(&input);
+        let result = FileGrepTool.execute(&input, &SessionContext::test());
         assert!(result.is_err());
     }
 
@@ -925,7 +932,7 @@ mod tests {
         std::fs::write(&ignored, "hello from ignored\n").unwrap();
 
         let input = serde_json::json!({"path": dir.path().to_str().unwrap(), "pattern": "hello"});
-        let result = FileGrepTool.execute(&input).unwrap();
+        let result = FileGrepTool.execute(&input, &SessionContext::test()).unwrap();
 
         assert_eq!(result["total_files"].as_u64().unwrap(), 1);
         assert_eq!(result["total_matches"].as_u64().unwrap(), 1);
