@@ -538,17 +538,35 @@ const MAX_TOKENS_WINDOW_DIVISOR: u32 = 8;
 /// itself triggers an API-side rejection.
 const MIN_DERIVED_MAX_TOKENS: u32 = 4096;
 
-fn default_warmup_turns() -> usize {
-    3
-}
 const MAX_DERIVED_MAX_TOKENS: u32 = 32768;
 
 /// Default Anthropic-Beta header value, sourced from Claude Code's current
 /// beta feature set. Required for OAuth bearer tokens to access Sonnet-class
-/// models. When this falls out of date (Anthropic returns 400/429), capture
-/// the latest header from Claude Code traffic via the transparent proxy and
-/// set `anthropic_beta` in the provider config.
-pub(crate) const ANTHROPIC_BETA_DEFAULT: &str = "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,redact-thinking-2026-02-12,thinking-token-count-2026-05-13,context-management-2025-06-27,prompt-caching-scope-2026-01-05,mid-conversation-system-2026-04-07,advisor-tool-2026-03-01,advanced-tool-use-2025-11-20,effort-2025-11-24,extended-cache-ttl-2025-04-11,cache-diagnosis-2026-04-07";
+/// Beta features shared by all models.
+pub(crate) const ANTHROPIC_BETA_BASE: &str = "oauth-2025-04-20,interleaved-thinking-2025-05-14,\
+    redact-thinking-2026-02-12,thinking-token-count-2026-05-13,\
+    context-management-2025-06-27,prompt-caching-scope-2026-01-05,\
+    advisor-tool-2026-03-01,cache-diagnosis-2026-04-07";
+
+/// Base + Sonnet-5 specific features.
+pub(crate) const ANTHROPIC_BETA_SONNET5: &str = "claude-code-20250219,\
+    mid-conversation-system-2026-04-07,advanced-tool-use-2025-11-20,\
+    effort-2025-11-24,extended-cache-ttl-2025-04-11";
+
+/// Base + Haiku-4-5 specific features.
+pub(crate) const ANTHROPIC_BETA_HAIKU45: &str = "structured-outputs-2025-12-15";
+
+/// Selects the beta header value based on the model name.
+pub(crate) fn anthropic_beta_for_model(model: &str) -> String {
+    let model_lower = model.to_lowercase();
+    if model_lower.contains("sonnet") {
+        format!("{},{}", ANTHROPIC_BETA_BASE, ANTHROPIC_BETA_SONNET5)
+    } else if model_lower.contains("haiku") {
+        format!("{},{}", ANTHROPIC_BETA_BASE, ANTHROPIC_BETA_HAIKU45)
+    } else {
+        ANTHROPIC_BETA_BASE.to_string()
+    }
+}
 
 /// Configuration for creating a DriftProvider instance.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -610,23 +628,14 @@ pub struct DriftProviderConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub https_proxy: Option<String>,
 
+    /// Skip TLS certificate verification (for transparent MITM proxy).
+    #[serde(default)]
+    pub tls_skip_verify: bool,
+
     /// Authentication type: "api-key" (default) sends `x-api-key` header,
     /// "bearer" sends `Authorization: Bearer <token>` (for OAuth tokens).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_type: Option<String>,
-
-    /// Warm-up model for OAuth bearer authentication. When set, the first
-    /// `warmup_turns` requests use this cheaper/faster model to build up
-    /// cached context before switching to the primary `model`. This mirrors
-    /// Claude Code's Haiku→Sonnet warm-up strategy required by the
-    /// `context-management` beta.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub warmup_model: Option<String>,
-
-    /// Number of turns to use `warmup_model` before switching to the primary
-    /// model. Default 3. Only meaningful when `warmup_model` is set.
-    #[serde(default = "default_warmup_turns")]
-    pub warmup_turns: usize,
 
     /// Anthropic-Beta header value. Defaults to the Claude Code beta feature
     /// set. Set explicitly to update without recompiling. Only meaningful for
@@ -650,10 +659,9 @@ impl DriftProviderConfig {
             flatten_tool_messages: false,
             http_proxy: None,
             https_proxy: None,
+            tls_skip_verify: false,
             auth_type: None,
             anthropic_beta: None,
-            warmup_model: None,
-            warmup_turns: default_warmup_turns(),
         }
     }
 
@@ -724,20 +732,6 @@ impl DriftProviderConfig {
     /// Sets the Anthropic-Beta header value (Anthropic OAuth provider only).
     pub fn with_anthropic_beta(mut self, beta: impl Into<String>) -> Self {
         self.anthropic_beta = Some(beta.into());
-        self
-    }
-
-    /// Sets the warm-up model (Anthropic OAuth provider only). The first
-    /// `warmup_turns` requests use this model to build cached context before
-    /// switching to the primary model.
-    pub fn with_warmup_model(mut self, model: impl Into<String>) -> Self {
-        self.warmup_model = Some(model.into());
-        self
-    }
-
-    /// Sets the number of warm-up turns before switching to the primary model.
-    pub fn with_warmup_turns(mut self, turns: usize) -> Self {
-        self.warmup_turns = turns;
         self
     }
 
@@ -912,8 +906,8 @@ impl DriftProvider {
         if let Some(ref beta) = config.anthropic_beta {
             client = client.with_anthropic_beta(beta.clone());
         }
-        if let Some(ref warmup) = config.warmup_model {
-            client = client.with_warmup_model(warmup.clone());
+        if config.tls_skip_verify {
+            client = client.with_tls_skip_verify(true);
         }
         Ok(ProviderEnum::AnthropicNative(client))
     }

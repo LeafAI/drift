@@ -190,14 +190,6 @@ pub struct ProviderConfig {
     #[serde(default)]
     pub anthropic_beta: Option<String>,
 
-    /// Anthropic native (bearer) only: warm-up model for building cached
-    /// context before switching to the primary model. Defaults to None
-    /// (no warm-up). Mirrors Claude Code's Haiku→Sonnet strategy.
-    #[serde(default)]
-    pub warmup_model: Option<String>,
-
-    /// Number of turns to use `warmup_model` before switching. Default 3.
-
     /// Reactive context-compaction policy for this provider. Defaults to
     /// enabled: when the provider rejects a turn as too long, drift summarizes
     /// older messages and retries (see `CompactionConfig`).
