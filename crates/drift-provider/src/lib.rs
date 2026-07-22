@@ -198,11 +198,14 @@ impl TokenUsage {
         self.cache_read_tokens + self.cache_creation_tokens + self.output_tokens
     }
 
-    /// Total tokens occupying the context window: input + cache_read + output.
-    /// input includes both new and cached tokens; cache_read is the subset
-    /// already cached (counted in input too, but shown separately for billing).
+    /// Total tokens occupying the context window:
+    /// input + cache_read + cache_creation + output.
+    /// `input_tokens` covers non-cached input (user/assistant messages);
+    /// `cache_read` covers tokens served from cache; `cache_creation` covers
+    /// content newly written to cache (system prompt, tool docs) — all three
+    /// consume context window space.
     pub fn context_total(&self) -> u64 {
-        self.input_tokens + self.cache_read_tokens + self.output_tokens
+        self.input_tokens + self.cache_read_tokens + self.cache_creation_tokens + self.output_tokens
     }
 }
 
@@ -237,21 +240,23 @@ pub fn create_aisdk_tool(
 /// Converts a drift-tools Tool to an aisdk Tool.
 pub fn drift_tool_to_aisdk_tool<T: drift_tools::Tool + 'static>(
     drift_tool: T,
+    ctx: drift_core::SessionContext,
 ) -> aisdk::core::tools::Tool {
     let name = drift_tool.name().to_string();
     let description = drift_tool.description().to_string();
     let input_schema = drift_tool.parameters_schema();
 
     create_aisdk_tool(name, description, input_schema, move |input| {
-        drift_tool.execute(&input).map(|v| v.to_string()).map_err(|e| e.to_string())
+        drift_tool.execute(&input, &ctx).map(|v| v.to_string()).map_err(|e| e.to_string())
     })
 }
 
 /// Creates a ToolList from drift-tools ToolRegistry.
 pub fn create_tool_list_from_registry(
     registry: &std::sync::Arc<drift_tools::ToolRegistry>,
+    ctx: drift_core::SessionContext,
 ) -> ToolList {
-    create_filtered_tool_list_from_registry(registry, None)
+    create_filtered_tool_list_from_registry(registry, None, ctx)
 }
 
 /// Creates a ToolList from drift-tools ToolRegistry with optional name filtering.
@@ -259,6 +264,7 @@ pub fn create_tool_list_from_registry(
 pub fn create_filtered_tool_list_from_registry(
     registry: &std::sync::Arc<drift_tools::ToolRegistry>,
     filter: Option<&[String]>,
+    ctx: drift_core::SessionContext,
 ) -> ToolList {
     let mut tools = Vec::new();
     for tool_name in registry.list() {
@@ -272,13 +278,14 @@ pub fn create_filtered_tool_list_from_registry(
 
             let tool_name_clone = tool_name.clone();
             let registry_arc = std::sync::Arc::clone(registry);
+            let ctx_clone = ctx.clone();
 
             let aisdk_tool = create_aisdk_tool(name, description, input_schema, move |input| {
                 if registry_arc.get(&tool_name_clone).is_none() {
                     return Err(format!("Tool not found: {}", tool_name_clone));
                 }
                 registry_arc
-                    .execute_checked(&tool_name_clone, &input)
+                    .execute_checked(&tool_name_clone, &input, &ctx_clone)
                     .map(|v| v.to_string())
                     .map_err(|e| e.to_string())
             });
@@ -1634,6 +1641,7 @@ impl ProviderClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use drift_core::SessionContext;
 
     // ========================================================================
     // is_context_overflow Tests
@@ -2122,7 +2130,7 @@ mod tests {
         use std::sync::Arc;
 
         let registry = Arc::new(ToolRegistry::new());
-        let tool_list = create_tool_list_from_registry(&registry);
+        let tool_list = create_tool_list_from_registry(&registry, SessionContext::test());
 
         let tools = tool_list.tools.lock().unwrap();
         assert!(tools.is_empty());
@@ -2144,6 +2152,7 @@ mod tests {
             fn execute(
                 &self,
                 _input: &serde_json::Value,
+                _ctx: &SessionContext,
             ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
                 Ok(serde_json::json!({ "result": "tool1" }))
             }
@@ -2160,6 +2169,7 @@ mod tests {
             fn execute(
                 &self,
                 _input: &serde_json::Value,
+                _ctx: &SessionContext,
             ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
                 Ok(serde_json::json!({ "result": "tool2" }))
             }
@@ -2170,7 +2180,7 @@ mod tests {
         registry.register("tool2", TestTool2);
         let registry = Arc::new(registry);
 
-        let tool_list = create_tool_list_from_registry(&registry);
+        let tool_list = create_tool_list_from_registry(&registry, SessionContext::test());
         let tools = tool_list.tools.lock().unwrap();
 
         assert_eq!(tools.len(), 2);
@@ -2192,12 +2202,13 @@ mod tests {
             fn execute(
                 &self,
                 _input: &serde_json::Value,
+                _ctx: &SessionContext,
             ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
                 Ok(serde_json::json!({ "result": "success" }))
             }
         }
 
-        let aisdk_tool = drift_tool_to_aisdk_tool(TestTool);
+        let aisdk_tool = drift_tool_to_aisdk_tool(TestTool, SessionContext::test());
         assert_eq!(aisdk_tool.name, "test_tool");
         assert_eq!(aisdk_tool.description, "A test tool");
     }
@@ -2218,6 +2229,7 @@ mod tests {
             fn execute(
                 &self,
                 _input: &serde_json::Value,
+                _ctx: &SessionContext,
             ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
                 Ok(serde_json::json!({ "result": "tool1" }))
             }
@@ -2234,6 +2246,7 @@ mod tests {
             fn execute(
                 &self,
                 _input: &serde_json::Value,
+                _ctx: &SessionContext,
             ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
                 Ok(serde_json::json!({ "result": "tool2" }))
             }
@@ -2244,7 +2257,7 @@ mod tests {
         registry.register("tool2", TestTool2);
         let registry = Arc::new(registry);
 
-        let tool_list = create_filtered_tool_list_from_registry(&registry, None);
+        let tool_list = create_filtered_tool_list_from_registry(&registry, None, SessionContext::test());
         let tools = tool_list.tools.lock().unwrap();
 
         assert_eq!(tools.len(), 2);
@@ -2266,6 +2279,7 @@ mod tests {
             fn execute(
                 &self,
                 _input: &serde_json::Value,
+                _ctx: &SessionContext,
             ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
                 Ok(serde_json::json!({ "result": "tool1" }))
             }
@@ -2282,6 +2296,7 @@ mod tests {
             fn execute(
                 &self,
                 _input: &serde_json::Value,
+                _ctx: &SessionContext,
             ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
                 Ok(serde_json::json!({ "result": "tool2" }))
             }
@@ -2298,6 +2313,7 @@ mod tests {
             fn execute(
                 &self,
                 _input: &serde_json::Value,
+                _ctx: &SessionContext,
             ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
                 Ok(serde_json::json!({ "result": "tool3" }))
             }
@@ -2310,7 +2326,7 @@ mod tests {
         let registry = Arc::new(registry);
 
         let filter = vec!["tool1".to_string(), "tool3".to_string()];
-        let tool_list = create_filtered_tool_list_from_registry(&registry, Some(&filter));
+        let tool_list = create_filtered_tool_list_from_registry(&registry, Some(&filter), SessionContext::test());
         let tools = tool_list.tools.lock().unwrap();
 
         assert_eq!(tools.len(), 2);
@@ -2336,6 +2352,7 @@ mod tests {
             fn execute(
                 &self,
                 _input: &serde_json::Value,
+                _ctx: &SessionContext,
             ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
                 Ok(serde_json::json!({ "result": "tool1" }))
             }
@@ -2346,7 +2363,7 @@ mod tests {
         let registry = Arc::new(registry);
 
         let filter = Vec::new();
-        let tool_list = create_filtered_tool_list_from_registry(&registry, Some(&filter));
+        let tool_list = create_filtered_tool_list_from_registry(&registry, Some(&filter), SessionContext::test());
         let tools = tool_list.tools.lock().unwrap();
 
         assert!(tools.is_empty());
@@ -2368,6 +2385,7 @@ mod tests {
             fn execute(
                 &self,
                 _input: &serde_json::Value,
+                _ctx: &SessionContext,
             ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
                 Ok(serde_json::json!({ "result": "tool1" }))
             }
@@ -2378,7 +2396,7 @@ mod tests {
         let registry = Arc::new(registry);
 
         let filter = vec!["nonexistent".to_string()];
-        let tool_list = create_filtered_tool_list_from_registry(&registry, Some(&filter));
+        let tool_list = create_filtered_tool_list_from_registry(&registry, Some(&filter), SessionContext::test());
         let tools = tool_list.tools.lock().unwrap();
 
         assert!(tools.is_empty());
@@ -2406,12 +2424,13 @@ mod tests {
             fn execute(
                 &self,
                 _input: &serde_json::Value,
+                _ctx: &SessionContext,
             ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
                 Ok(serde_json::json!({}))
             }
         }
 
-        let aisdk_tool = drift_tool_to_aisdk_tool(SchemaTool);
+        let aisdk_tool = drift_tool_to_aisdk_tool(SchemaTool, SessionContext::test());
         assert_eq!(aisdk_tool.name, "schema-tool");
         let schema_json = serde_json::to_value(&aisdk_tool.input_schema).unwrap();
         assert_eq!(schema_json["type"], "object");

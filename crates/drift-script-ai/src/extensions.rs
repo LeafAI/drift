@@ -9,6 +9,7 @@ use std::sync::Arc;
 use drift_provider::{DriftProviderConfig, ProviderRegistry};
 use drift_script::value::{DriftValue, NativeFn};
 use drift_script::{BindingProvider, Environment};
+use drift_core::SessionContext;
 use drift_tools::{Tool, ToolRegistry};
 use tokio::sync::Mutex;
 
@@ -173,6 +174,7 @@ impl ExtensionsBinding {
                     fn execute(
                         &self,
                         input: &serde_json::Value,
+                        _ctx: &SessionContext,
                     ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>>
                     {
                         let args = vec![json_to_drift_value(input)];

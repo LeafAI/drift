@@ -8,6 +8,7 @@
 //! canonicalization, and private-network blocking) behave end-to-end.
 
 use drift_core::permissions::PermissionSet;
+use drift_core::SessionContext;
 use drift_tools::{FileGrepTool, FileReadTool, ToolRegistry, WebFetchTool};
 use serde_json::json;
 use tempfile::tempdir;
@@ -32,11 +33,11 @@ fn file_read_allow_deny_enforced_through_registry() {
 
     let allowed_input =
         json!({ "path": allowed.to_string_lossy(), "start_line": 1, "end_line": 1 });
-    let ok = registry.execute_checked("file_read", &allowed_input).unwrap();
+    let ok = registry.execute_checked("file_read", &allowed_input, &SessionContext::test()).unwrap();
     assert_eq!(ok["content"].as_str().unwrap(), "visible line");
 
     let denied_input = json!({ "path": secret.to_string_lossy(), "start_line": 1, "end_line": 1 });
-    let err = registry.execute_checked("file_read", &denied_input);
+    let err = registry.execute_checked("file_read", &denied_input, &SessionContext::test());
     assert!(err.is_err(), "explicitly denied path must be rejected before execution");
 }
 
@@ -63,7 +64,7 @@ fn file_grep_skips_denied_subpath_through_registry() {
         "fs:read:{}*",
         base.to_string_lossy()
     )]));
-    let baseline = allow_only.execute_checked("file_grep", &input).unwrap();
+    let baseline = allow_only.execute_checked("file_grep", &input, &SessionContext::test()).unwrap();
     assert_eq!(baseline["total_files"].as_u64().unwrap(), 2);
 
     // Explicit deny on the secret/ subtree: only the public file survives.
@@ -74,7 +75,7 @@ fn file_grep_skips_denied_subpath_through_registry() {
     perms.deny(format!("fs:read:{}*", secret_dir.to_string_lossy()));
     denied_registry.set_permissions(perms);
 
-    let result = denied_registry.execute_checked("file_grep", &input).unwrap();
+    let result = denied_registry.execute_checked("file_grep", &input, &SessionContext::test()).unwrap();
     assert_eq!(result["total_files"].as_u64().unwrap(), 1);
     let only = result["files"][0]["file"].as_str().unwrap();
     assert!(only.contains("public.txt"));
@@ -113,13 +114,13 @@ fn canonicalize_blocks_symlink_escape_through_registry() {
 
     // Lexical default: the symlink's declared path is under the allowed prefix.
     assert!(
-        make(false).execute_checked("file_read", &input).is_ok(),
+        make(false).execute_checked("file_read", &input, &SessionContext::test()).is_ok(),
         "lexical default must stay backward compatible"
     );
 
     // Canonicalize mode: the resolved target escapes the allowed tree → blocked.
     assert!(
-        make(true).execute_checked("file_read", &input).is_err(),
+        make(true).execute_checked("file_read", &input, &SessionContext::test()).is_err(),
         "canonicalize mode must reject a symlink resolving outside the allowed set"
     );
 }
@@ -135,7 +136,7 @@ fn web_fetch_blocks_loopback_when_private_network_blocked() {
 
     let input = json!({ "url": "http://127.0.0.1:1/" });
     let err = registry
-        .execute_checked("web_fetch", &input)
+        .execute_checked("web_fetch", &input, &SessionContext::test())
         .expect_err("loopback fetch must be blocked when private-network blocking is on");
     let msg = err.to_string();
     assert!(
@@ -149,7 +150,7 @@ fn web_fetch_blocks_loopback_when_private_network_blocked() {
     let mut permissive = ToolRegistry::new();
     permissive.register("web_fetch", WebFetchTool::new(false));
     permissive.set_permissions(PermissionSet::from_allowed_patterns(["http:fetch:*"]));
-    let permissive_err = permissive.execute_checked("web_fetch", &input);
+    let permissive_err = permissive.execute_checked("web_fetch", &input, &SessionContext::test());
     assert!(
         permissive_err.is_err(),
         "connection to 127.0.0.1:1 should still fail, but not due to the SSRF guard"

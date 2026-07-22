@@ -234,7 +234,7 @@ impl AnthropicNativeClient {
                 .collect()
         });
 
-        NativeRequest {
+        let request = NativeRequest {
             model: self.effective_model(),
             max_tokens: max_tokens.unwrap_or(Self::DEFAULT_MAX_TOKENS),
             messages: native_messages,
@@ -244,7 +244,15 @@ impl AnthropicNativeClient {
             temperature,
             top_p: None,
             top_k: None,
-        }
+        };
+        tracing::debug!(
+            model = request.model.as_str(),
+            body_bytes = serde_json::to_string(&request).map(|s| s.len()).unwrap_or(0),
+            messages = request.messages.len(),
+            has_tools = request.tools.is_some(),
+            "built native Anthropic request"
+        );
+        request
     }
 
     /// Like `build_request` but with an explicit model override (used for
@@ -300,9 +308,17 @@ impl AnthropicNativeClient {
                 return;
             }
             if status == reqwest::StatusCode::TOO_MANY_REQUESTS && self.warmup_model.is_some() {
-                self.last_probe_size.store(context_size as usize, Ordering::SeqCst);
+                // context_size is 0 when the 429 comes from a non-streaming path
+                // where we don't have a parsed response. In that case keep the
+                // last known size (set by the warmup success that triggered this
+                // probe) so the +2K interval works correctly.
+                if context_size > 0 {
+                    self.last_probe_size.store(context_size as usize, Ordering::SeqCst);
+                }
+                let last = self.last_probe_size.load(Ordering::SeqCst);
                 tracing::info!(
                     size = context_size,
+                    last_probe = last,
                     "primary model 429 — need +{} more tokens",
                     Self::PROBE_INTERVAL
                 );
@@ -313,7 +329,11 @@ impl AnthropicNativeClient {
         // Warmup model succeeded — check if context grew enough to probe.
         if self.warmup_model.is_some() && model_used != self.model {
             let last = self.last_probe_size.load(Ordering::SeqCst) as u64;
+            // Remember the warmup context size so that if the next primary
+            // probe fails with 429, the +2K interval is measured from here
+            // rather than from the initial 0.
             if context_size >= last + Self::PROBE_INTERVAL {
+                self.last_probe_size.store(context_size as usize, Ordering::SeqCst);
                 self.probe_next.store(true, Ordering::SeqCst);
                 tracing::debug!(
                     size = context_size, last, interval = Self::PROBE_INTERVAL,
@@ -392,7 +412,11 @@ impl AnthropicNativeClient {
                 && model_used == self.model
                 && let Some(ref warmup) = self.warmup_model
             {
-                tracing::info!("primary model 429 — retrying with warmup model");
+                let body_snippet: String = body.chars().take(300).collect();
+                tracing::info!(
+                    %body_snippet,
+                    "primary model 429 — retrying with warmup model"
+                );
                 self.record_response(&model_used, status, 0);
                 return self.generate_text_with_model(
                     warmup, messages, tools, max_tokens, temperature
@@ -417,7 +441,7 @@ impl AnthropicNativeClient {
         })?;
 
         let context_size =
-            response.usage.input_tokens as u64 + response.usage.cache_read_input_tokens as u64 + response.usage.output_tokens as u64;
+            response.usage.input_tokens as u64 + response.usage.cache_read_input_tokens as u64 + response.usage.cache_creation_input_tokens as u64 + response.usage.output_tokens as u64;
         self.record_response(&model_used, status, context_size);
 
         let mut out = self.response_to_generate_response(&response);
@@ -580,7 +604,11 @@ impl AnthropicNativeClient {
                 && model_used == self.model
                 && let Some(ref warmup) = self.warmup_model
             {
-                tracing::info!("primary model 429 (streaming) — retrying with warmup");
+                let body_snippet: String = body.chars().take(300).collect();
+                tracing::info!(
+                    %body_snippet,
+                    "primary model 429 (streaming) — retrying with warmup"
+                );
                 self.record_response(&model_used, status, 0);
                 let req = self.build_request_with_model(messages, tools, true, max_tokens, temperature, warmup);
                 let client = self.build_http_client()?;
@@ -622,7 +650,7 @@ impl AnthropicNativeClient {
         let mut out = Self::aggregate_sse_stream(Box::pin(byte_stream), &sink).await?;
         out.model_used = Some(model_used);
         let context_size = out.usage.as_ref()
-            .map(|u| u.input_tokens + u.cache_read_tokens + u.output_tokens)
+            .map(|u| u.context_total())
             .unwrap_or(0);
         self.record_response(&request.model, reqwest::StatusCode::OK, context_size);
         Ok(out)

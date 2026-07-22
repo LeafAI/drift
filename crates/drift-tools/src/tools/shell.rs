@@ -2,6 +2,7 @@
 
 use crate::{Tool, ToolError, expand_tilde};
 use drift_core::permissions::Permission;
+use drift_core::SessionContext;
 use std::io::Read;
 use std::process::{Child, Command, Stdio};
 use std::thread;
@@ -56,6 +57,7 @@ impl Tool for ShellExecTool {
     fn execute(
         &self,
         input: &serde_json::Value,
+        _ctx: &SessionContext,
     ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
         let command = input["command"]
             .as_str()
@@ -183,7 +185,7 @@ mod tests {
     #[test]
     fn test_shell_exec_echo() {
         let input = serde_json::json!({"command": "echo hello"});
-        let result = ShellExecTool.execute(&input).unwrap();
+        let result = ShellExecTool.execute(&input, &SessionContext::test()).unwrap();
 
         assert_eq!(result["exit_code"].as_i64().unwrap(), 0);
         assert!(result["stdout"].as_str().unwrap().contains("hello"));
@@ -192,21 +194,21 @@ mod tests {
     #[test]
     fn test_shell_exec_missing_command() {
         let input = serde_json::json!({});
-        let result = ShellExecTool.execute(&input);
+        let result = ShellExecTool.execute(&input, &SessionContext::test());
         assert!(result.is_err());
     }
 
     #[test]
     fn test_shell_exec_empty_command() {
         let input = serde_json::json!({"command": "   "});
-        let result = ShellExecTool.execute(&input);
+        let result = ShellExecTool.execute(&input, &SessionContext::test());
         assert!(result.is_err());
     }
 
     #[test]
     fn test_shell_exec_failing_command() {
         let input = serde_json::json!({"command": "exit 1"});
-        let result = ShellExecTool.execute(&input).unwrap();
+        let result = ShellExecTool.execute(&input, &SessionContext::test()).unwrap();
 
         assert_eq!(result["exit_code"].as_i64().unwrap(), 1);
     }
@@ -214,7 +216,7 @@ mod tests {
     #[test]
     fn test_shell_exec_stderr() {
         let input = serde_json::json!({"command": "echo error >&2"});
-        let result = ShellExecTool.execute(&input).unwrap();
+        let result = ShellExecTool.execute(&input, &SessionContext::test()).unwrap();
 
         assert!(result["stderr"].as_str().unwrap().contains("error"));
     }
@@ -223,7 +225,7 @@ mod tests {
     fn test_shell_exec_times_out() {
         let input = serde_json::json!({"command": "sleep 10", "timeout_secs": 1});
         let start = std::time::Instant::now();
-        let result = ShellExecTool.execute(&input);
+        let result = ShellExecTool.execute(&input, &SessionContext::test());
 
         assert!(result.is_err(), "expected timeout error");
         assert!(result.unwrap_err().to_string().contains("timed out"));
@@ -233,7 +235,7 @@ mod tests {
     #[test]
     fn test_shell_exec_completes_within_timeout() {
         let input = serde_json::json!({"command": "echo ok", "timeout_secs": 30});
-        let result = ShellExecTool.execute(&input).unwrap();
+        let result = ShellExecTool.execute(&input, &SessionContext::test()).unwrap();
 
         assert_eq!(result["exit_code"].as_i64().unwrap(), 0);
         assert!(result["stdout"].as_str().unwrap().contains("ok"));
@@ -245,7 +247,7 @@ mod tests {
             "command": "pwd",
             "cwd": "/tmp"
         });
-        let result = ShellExecTool.execute(&input).unwrap();
+        let result = ShellExecTool.execute(&input, &SessionContext::test()).unwrap();
 
         assert_eq!(result["exit_code"].as_i64().unwrap(), 0);
         assert!(result["stdout"].as_str().unwrap().trim().ends_with("tmp"));

@@ -5,6 +5,7 @@
 
 use crate::{Tool, ToolError};
 use drift_core::permissions::Permission;
+use drift_core::SessionContext;
 
 /// Executes an inline Drift Script and returns the result.
 pub struct ScriptExecTool;
@@ -42,6 +43,7 @@ impl Tool for ScriptExecTool {
     fn execute(
         &self,
         input: &serde_json::Value,
+        _ctx: &SessionContext,
     ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
         let source = input["source"]
             .as_str()
@@ -90,7 +92,7 @@ mod tests {
         let input = serde_json::json!({
             "source": "console.log(\"hello from script\");"
         });
-        let result = ScriptExecTool.execute(&input).unwrap();
+        let result = ScriptExecTool.execute(&input, &SessionContext::test()).unwrap();
         assert_eq!(result["executed"], true);
     }
 
@@ -99,21 +101,21 @@ mod tests {
         let input = serde_json::json!({
             "source": "let x = 1 + 2;\nconsole.log(x);"
         });
-        let result = ScriptExecTool.execute(&input).unwrap();
+        let result = ScriptExecTool.execute(&input, &SessionContext::test()).unwrap();
         assert_eq!(result["executed"], true);
     }
 
     #[test]
     fn test_script_exec_missing_source() {
         let input = serde_json::json!({});
-        let result = ScriptExecTool.execute(&input);
+        let result = ScriptExecTool.execute(&input, &SessionContext::test());
         assert!(result.is_err());
     }
 
     #[test]
     fn test_script_exec_empty_source() {
         let input = serde_json::json!({"source": "   "});
-        let result = ScriptExecTool.execute(&input);
+        let result = ScriptExecTool.execute(&input, &SessionContext::test());
         assert!(result.is_err());
     }
 
@@ -122,7 +124,7 @@ mod tests {
         let input = serde_json::json!({
             "source": "let x = ;"
         });
-        let result = ScriptExecTool.execute(&input);
+        let result = ScriptExecTool.execute(&input, &SessionContext::test());
         assert!(result.is_err());
     }
 
@@ -144,7 +146,7 @@ mod tests {
         let input = serde_json::json!({
             "source": "os.exit(0);\nconsole.log(\"still alive\");"
         });
-        let result = ScriptExecTool.execute(&input).unwrap();
+        let result = ScriptExecTool.execute(&input, &SessionContext::test()).unwrap();
         assert_eq!(result["executed"], true);
     }
 
@@ -153,7 +155,7 @@ mod tests {
         let input = serde_json::json!({
             "source": r#"console.log(fs.read("Cargo.toml"));"#
         });
-        let result = ScriptExecTool.execute(&input).unwrap();
+        let result = ScriptExecTool.execute(&input, &SessionContext::test()).unwrap();
         assert_eq!(result["executed"], true);
     }
 }

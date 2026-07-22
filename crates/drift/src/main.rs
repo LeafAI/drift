@@ -29,7 +29,8 @@ use drift_tools::{
     DirectoryCreateTool, DirectoryListTool, FileAppendTool, FileCopyTool, FileDeleteTool,
     FileEditTool, FileExistsTool, FileGlobTool, FileGrepTool, FileInfoTool, FileMoveTool,
     FileReadTool, FileSearchTool, FileWriteTool, McpClientManager, McpServersConfig,
-    ScriptExecTool, ShellExecTool, ToolRegistry, WebDownloadTool, WebFetchTool,
+    ReportFindingsTool, ScheduleWakeupTool, ScriptExecTool, ShellExecTool, SkillTool,
+    ToolRegistry, WebDownloadTool, WebFetchTool,
 };
 use std::error::Error;
 use std::sync::Arc;
@@ -354,6 +355,9 @@ pub(crate) fn build_tool_registry(
     tool_registry.register("shell_exec", ShellExecTool);
     tool_registry.register("web_download", WebDownloadTool::new(block_private));
     tool_registry.register("web_fetch", WebFetchTool::new(block_private));
+    tool_registry.register("schedule_wakeup", ScheduleWakeupTool);
+    tool_registry.register("report_findings", ReportFindingsTool);
+    tool_registry.register("skill", SkillTool);
     let perms = match cfg.permission_mode() {
         config::PermissionMode::Ask => cfg.classify_permission_set(),
         config::PermissionMode::Enforce => cfg.permission_set(),
@@ -1105,8 +1109,11 @@ mod tests {
             "file_read",
             "file_search",
             "file_write",
+            "report_findings",
+            "schedule_wakeup",
             "script_exec",
             "shell_exec",
+            "skill",
             "web_download",
             "web_fetch",
         ];
@@ -1132,6 +1139,132 @@ mod tests {
         sorted_tools.sort();
         sorted_tools.dedup();
         assert_eq!(tools.len(), sorted_tools.len(), "Found duplicate tool registrations");
+    }
+
+    /// Measures system prompt + tool body sizes for Sonnet-5 gate analysis.
+    /// Run: `cargo test -p drift -- measure_body_sizes --nocapture`
+    #[test]
+    fn measure_body_sizes() {
+        let registry = super::build_tool_registry(&super::config::DriftConfig::default(), None);
+        let tool_count = registry.list().len();
+
+        // 1. Tool documentation (markdown injected into system prompt)
+        let tool_docs = registry.generate_tool_documentation();
+
+        // 2. Raw tool schemas (Anthropic JSON format)
+        let tool_schemas: Vec<serde_json::Value> = registry
+            .list()
+            .iter()
+            .filter_map(|name| registry.get(name))
+            .map(|tool| serde_json::json!({
+                "name": tool.name(),
+                "description": tool.description(),
+                "input_schema": tool.parameters_schema(),
+            }))
+            .collect();
+        let tool_schemas_json = serde_json::to_string(&tool_schemas).unwrap();
+
+        // 3. System prompt — the actual coding agent built into the binary
+        let coding_agent = crate::agents::builtin_agents()
+            .into_iter()
+            .find(|a| a.name == "coding")
+            .expect("coding agent must exist");
+        let system_text = coding_agent.system_prompt;
+
+        let system_block = serde_json::json!([{
+            "type": "text",
+            "text": system_text,
+            "cache_control": {"type": "ephemeral"}
+        }]);
+        let system_json = serde_json::to_string(&system_block).unwrap();
+
+        // 4. With tool docs injected
+        let system_with_docs = format!("{system_text}\n\n{tool_docs}");
+        let system_block_with_docs = serde_json::json!([{
+            "type": "text",
+            "text": &system_with_docs,
+            "cache_control": {"type": "ephemeral"}
+        }]);
+        let system_with_docs_json = serde_json::to_string(&system_block_with_docs).unwrap();
+
+        // 5. Full request bodies
+        let body = serde_json::json!({
+            "model": "claude-sonnet-5",
+            "max_tokens": 256,
+            "messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}],
+            "system": system_block,
+            "tools": tool_schemas,
+        });
+        let body_json = serde_json::to_string(&body).unwrap();
+
+        let body_with_docs = serde_json::json!({
+            "model": "claude-sonnet-5",
+            "max_tokens": 256,
+            "messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}],
+            "system": system_block_with_docs,
+            "tools": tool_schemas,
+        });
+        let body_with_docs_json = serde_json::to_string(&body_with_docs).unwrap();
+
+        // --- Output ---
+        println!();
+        println!("╔══════════════════════════════════════════════════════════╗");
+        println!("║       DRIFT BODY SIZE ANALYSIS (Sonnet-5 Gate)         ║");
+        println!("╠══════════════════════════════════════════════════════════╣");
+
+        // Per-tool breakdown
+        println!("║ Per-Tool Schema Sizes                                   ║");
+        println!("╠══════════════════════════════════════════════════════════╣");
+        let mut names = registry.list();
+        names.sort();
+        let mut total_schema: usize = 0;
+        for name in &names {
+            if let Some(tool) = registry.get(name) {
+                let schema = serde_json::json!({
+                    "name": tool.name(),
+                    "description": tool.description(),
+                    "input_schema": tool.parameters_schema(),
+                });
+                let schema_len = serde_json::to_string(&schema).unwrap().len();
+                let desc_len = tool.description().len();
+                total_schema += schema_len;
+                println!("  {:<25} {:>6}B  (desc {:>5}B)", name, schema_len, desc_len);
+            }
+        }
+        println!("  ─────────────────────────  ──────");
+        println!("  TOTAL ({tool_count} tools)                {:>6}B  ({:.1}KB)", total_schema, total_schema as f64 / 1024.0);
+
+        println!("╠══════════════════════════════════════════════════════════╣");
+        println!("║ Component Sizes                                         ║");
+        println!("╠══════════════════════════════════════════════════════════╣");
+        println!("  System text (plain):       {:>7}B  ({:.1}KB)", system_text.len(), system_text.len() as f64 / 1024.0);
+        println!("  System text + tool docs:   {:>7}B  ({:.1}KB)", system_with_docs.len(), system_with_docs.len() as f64 / 1024.0);
+        println!("  System JSON block:         {:>7}B", system_json.len());
+        println!("  System JSON + docs:        {:>7}B  ({:.1}KB)", system_with_docs_json.len(), system_with_docs_json.len() as f64 / 1024.0);
+        println!("  Tool schemas (JSON):       {:>7}B  ({:.1}KB)", tool_schemas_json.len(), tool_schemas_json.len() as f64 / 1024.0);
+
+        println!("╠══════════════════════════════════════════════════════════╣");
+        println!("║ Full Request Body                                       ║");
+        println!("╠══════════════════════════════════════════════════════════╣");
+        println!("  Body (system only):        {:>7}B  ({:.1}KB)", body_json.len(), body_json.len() as f64 / 1024.0);
+        println!("  Body (system + tool docs): {:>7}B  ({:.1}KB)", body_with_docs_json.len(), body_with_docs_json.len() as f64 / 1024.0);
+
+        let gate_kb: f64 = 71.0;
+        let gap_kb = gate_kb - body_with_docs_json.len() as f64 / 1024.0;
+        println!("╠══════════════════════════════════════════════════════════╣");
+        println!("║ Gate Analysis                                           ║");
+        println!("╠══════════════════════════════════════════════════════════╣");
+        println!("  Sonnet-5 gate estimate:    {:>7.0}KB", gate_kb);
+        println!("  Current max body:          {:>7.1}KB", body_with_docs_json.len() as f64 / 1024.0);
+        if gap_kb > 0.0 {
+            println!("  Gap to gate:               {:>7.1}KB (need {}B more)", gap_kb, (gap_kb * 1024.0) as usize);
+        } else {
+            println!("  ✅ Above gate threshold (by {:.1}KB)", -gap_kb);
+        }
+        println!("╚══════════════════════════════════════════════════════════╝");
+        println!();
+        println!("Note: actual body varies with conversation length.");
+        println!("This measures the minimal first-request body size.");
     }
 
     #[test]

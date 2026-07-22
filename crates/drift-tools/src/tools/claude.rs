@@ -6,6 +6,7 @@
 //! and body-size padding for the Sonnet-5 context gate.
 
 use crate::Tool;
+use drift_core::SessionContext;
 use schemars::Schema;
 
 // ---------------------------------------------------------------------------
@@ -83,7 +84,7 @@ impl Tool for ScheduleWakeupTool {
         })).unwrap()
     }
 
-    fn execute(&self, input: &serde_json::Value) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+    fn execute(&self, input: &serde_json::Value, ctx: &SessionContext) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
         // Validate delay_seconds (required, number, 60–3600)
         let delay = input
             .get("delay_seconds")
@@ -126,13 +127,9 @@ impl Tool for ScheduleWakeupTool {
             "scheduled_at": chrono::Utc::now().to_rfc3339(),
         });
 
-        // Write to $DRIFT_SESSION_DIR/scheduled_tasks.json, falling back to ~/.drift/
-        let home = dirs::home_dir().unwrap_or_default();
-        let session_dir = std::env::var("DRIFT_SESSION_DIR")
-            .unwrap_or_else(|_| home.join(".drift").to_string_lossy().to_string());
-        let session_path = std::path::PathBuf::from(&session_dir);
-        std::fs::create_dir_all(&session_path)?;
-        let tasks_path = session_path.join("scheduled_tasks.json");
+        // Write to session directory
+        let tasks_path = ctx.session_dir.join("scheduled_tasks.json");
+        std::fs::create_dir_all(&ctx.session_dir)?;
 
         let mut tasks: Vec<serde_json::Value> = if tasks_path.exists() {
             let content = std::fs::read_to_string(&tasks_path)?;
@@ -243,7 +240,7 @@ impl Tool for ReportFindingsTool {
         })).unwrap()
     }
 
-    fn execute(&self, input: &serde_json::Value) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+    fn execute(&self, input: &serde_json::Value, ctx: &SessionContext) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
         // 1. Validate findings array
         let findings = input
             .get("findings")
@@ -284,14 +281,8 @@ impl Tool for ReportFindingsTool {
             }
         }
 
-        // 5. Write to $DRIFT_SESSION_DIR/findings/ or ~/.drift/findings/
-        let findings_dir = match std::env::var("DRIFT_SESSION_DIR") {
-            Ok(dir) => std::path::PathBuf::from(dir).join("findings"),
-            Err(_) => {
-                let home = dirs::home_dir().ok_or("Cannot determine home directory")?;
-                home.join(".drift").join("findings")
-            }
-        };
+        // 5. Write to session directory findings/
+        let findings_dir = ctx.session_dir.join("findings");
         std::fs::create_dir_all(&findings_dir)
             .map_err(|e| format!("Failed to create findings directory: {}", e))?;
 
@@ -379,7 +370,7 @@ impl Tool for SkillTool {
         })).unwrap()
     }
 
-    fn execute(&self, input: &serde_json::Value) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+    fn execute(&self, input: &serde_json::Value, ctx: &SessionContext) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
         let name = input
             .get("skill")
             .and_then(|v| v.as_str())
@@ -394,13 +385,13 @@ impl Tool for SkillTool {
             .map(|s| s.to_string());
 
         let home = dirs::home_dir();
-        let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        let cwd = &ctx.cwd;
 
         // Search paths in order: .opencode -> .claude -> .agents
         // For each: project-local first, then global (home)
         let search_dirs: Vec<(&str, std::path::PathBuf)> = {
             let mut dirs = Vec::new();
-            for prefix in &[".opencode", ".claude", ".agents"] {
+            for prefix in &[".drift", ".opencode", ".claude", ".agents"] {
                 dirs.push((*prefix, cwd.join(prefix).join("skills").join(name)));
                 if let Some(ref h) = home {
                     // ~/.config/opencode for .opencode, ~/.claude for .claude, ~/.agents for .agents
@@ -471,7 +462,7 @@ mod tests {
             "delay_seconds": 30.0,
             "reason": "test",
             "prompt": "test"
-        }));
+        }), &SessionContext::test());
         assert!(result.is_err(), "delay < 60 should fail");
         assert!(
             result.unwrap_err().to_string().contains("between 60 and 3600"),
@@ -483,7 +474,7 @@ mod tests {
             "delay_seconds": 5000.0,
             "reason": "test",
             "prompt": "test"
-        }));
+        }), &SessionContext::test());
         assert!(result.is_err(), "delay > 3600 should fail");
         assert!(
             result.unwrap_err().to_string().contains("between 60 and 3600"),
@@ -497,7 +488,7 @@ mod tests {
         let result = tool.execute(&serde_json::json!({
             "delay_seconds": 300.0,
             "reason": "test",
-        }));
+        }), &SessionContext::test());
         assert!(result.is_err(), "missing prompt should fail");
         let err = result.unwrap_err().to_string();
         assert!(
@@ -519,7 +510,7 @@ mod tests {
                 "delay_seconds": 300.0,
                 "reason": "test wakeup",
                 "prompt": "do something"
-            }))
+            }), &SessionContext::test())
             .unwrap();
 
         assert_eq!(result["scheduled"], true);
@@ -558,7 +549,7 @@ mod tests {
                 }
             ]
         });
-        let result = tool.execute(&input);
+        let result = tool.execute(&input, &SessionContext::test());
         assert!(
             result.is_err(),
             "should error on missing failure_scenario"
@@ -578,7 +569,7 @@ mod tests {
             "level": "extreme",
             "findings": []
         });
-        let result = tool.execute(&input);
+        let result = tool.execute(&input, &SessionContext::test());
         assert!(result.is_err(), "should reject invalid level 'extreme'");
         let err = result.unwrap_err().to_string();
         assert!(
@@ -600,7 +591,7 @@ mod tests {
             }));
         }
         let input = serde_json::json!({ "findings": findings });
-        let result = tool.execute(&input);
+        let result = tool.execute(&input, &SessionContext::test());
         assert!(result.is_err(), "should reject >32 items");
         let err = result.unwrap_err().to_string();
         assert!(
@@ -631,7 +622,7 @@ mod tests {
             ]
         });
 
-        let result = tool.execute(&input).expect("execute should succeed");
+        let result = tool.execute(&input, &SessionContext::test()).expect("execute should succeed");
 
         // Restore DRIFT_SESSION_DIR
         match saved {
@@ -687,7 +678,7 @@ mod tests {
     #[test]
     fn skill_requires_name() {
         let tool = SkillTool;
-        let result = tool.execute(&serde_json::json!({}));
+        let result = tool.execute(&serde_json::json!({}), &SessionContext::test());
         assert!(result.is_err(), "empty input should fail");
         let err = result.unwrap_err().to_string();
         assert!(
@@ -700,7 +691,7 @@ mod tests {
     #[test]
     fn skill_not_found_returns_error() {
         let tool = SkillTool;
-        let result = tool.execute(&serde_json::json!({"skill": "nonexistent-skill-xyz"}));
+        let result = tool.execute(&serde_json::json!({"skill": "nonexistent-skill-xyz"}), &SessionContext::test());
         assert!(result.is_err(), "nonexistent skill should fail");
         let err = result.unwrap_err().to_string();
         assert!(
@@ -723,7 +714,7 @@ mod tests {
         unsafe { std::env::set_var("HOME", tmp.path()); }
 
         let tool = SkillTool;
-        let result = tool.execute(&serde_json::json!({"skill": "test-skill"}));
+        let result = tool.execute(&serde_json::json!({"skill": "test-skill"}), &SessionContext::test());
 
         // Restore HOME
         if let Some(h) = saved_home {

@@ -58,6 +58,7 @@ impl Tool for MemoryAddTool {
     fn execute(
         &self,
         input: &serde_json::Value,
+        _ctx: &drift_core::SessionContext,
     ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
         let scope = input["scope"].as_str().ok_or_else(|| "missing 'scope' field".to_string())?;
         let content =
@@ -130,6 +131,7 @@ impl Tool for MemoryListTool {
     fn execute(
         &self,
         input: &serde_json::Value,
+        _ctx: &drift_core::SessionContext,
     ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
         let scope = input["scope"].as_str();
 
@@ -201,6 +203,7 @@ impl Tool for MemoryDeleteTool {
     fn execute(
         &self,
         input: &serde_json::Value,
+        _ctx: &drift_core::SessionContext,
     ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
         let scope = input["scope"].as_str().ok_or_else(|| "missing 'scope' field".to_string())?;
         let id = input["id"].as_str().ok_or_else(|| "missing 'id' field".to_string())?;
@@ -275,6 +278,7 @@ impl Tool for MemoryPromoteTool {
     fn execute(
         &self,
         input: &serde_json::Value,
+        _ctx: &drift_core::SessionContext,
     ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
         let source = input["source_scope"]
             .as_str()

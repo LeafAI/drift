@@ -2,6 +2,7 @@
 
 use crate::{Tool, ToolError, expand_tilde, fs_read_perm, fs_write_perm, normalize_path_lexically};
 use drift_core::permissions::{Permission, PermissionSet};
+use drift_core::SessionContext;
 use glob::glob;
 use std::path::Path;
 
@@ -61,14 +62,16 @@ impl Tool for FileGlobTool {
     fn execute(
         &self,
         input: &serde_json::Value,
+        _ctx: &SessionContext,
     ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
-        self.execute_with_permissions(input, None)
+        self.execute_with_permissions(input, None, _ctx)
     }
 
     fn execute_with_permissions(
         &self,
         input: &serde_json::Value,
         permissions: Option<&PermissionSet>,
+        _ctx: &SessionContext,
     ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
         let pattern = input["pattern"]
             .as_str()
@@ -174,6 +177,7 @@ impl Tool for FileDeleteTool {
     fn execute(
         &self,
         input: &serde_json::Value,
+        _ctx: &SessionContext,
     ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
         let path = input["path"]
             .as_str()
@@ -243,6 +247,7 @@ impl Tool for FileAppendTool {
     fn execute(
         &self,
         input: &serde_json::Value,
+        _ctx: &SessionContext,
     ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
         let path = input["path"]
             .as_str()
@@ -329,6 +334,7 @@ impl Tool for FileCopyTool {
     fn execute(
         &self,
         input: &serde_json::Value,
+        _ctx: &SessionContext,
     ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
         let source = input["source"]
             .as_str()
@@ -432,6 +438,7 @@ impl Tool for FileMoveTool {
     fn execute(
         &self,
         input: &serde_json::Value,
+        _ctx: &SessionContext,
     ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
         let source = input["source"]
             .as_str()
@@ -538,6 +545,7 @@ impl Tool for FileExistsTool {
     fn execute(
         &self,
         input: &serde_json::Value,
+        _ctx: &SessionContext,
     ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
         let path = input["path"]
             .as_str()
@@ -620,6 +628,7 @@ impl Tool for FileEditTool {
     fn execute(
         &self,
         input: &serde_json::Value,
+        _ctx: &SessionContext,
     ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
         let path = input["path"]
             .as_str()
@@ -811,7 +820,7 @@ mod tests {
             "pattern": "*.txt",
             "working_dir": dir.path().to_str().unwrap()
         });
-        let result = FileGlobTool.execute(&input).unwrap();
+        let result = FileGlobTool.execute(&input, &SessionContext::test()).unwrap();
 
         assert_eq!(result["count"].as_u64().unwrap(), 2);
         assert_eq!(result["matches"].as_array().unwrap().len(), 2);
@@ -831,7 +840,7 @@ mod tests {
             "pattern": "**/*.txt",
             "working_dir": dir.path().to_str().unwrap()
         });
-        let result = FileGlobTool.execute(&input).unwrap();
+        let result = FileGlobTool.execute(&input, &SessionContext::test()).unwrap();
 
         assert_eq!(result["count"].as_u64().unwrap(), 2);
     }
@@ -850,7 +859,7 @@ mod tests {
         });
 
         // No policy: both files match (backward-compatible baseline).
-        let baseline = FileGlobTool.execute(&input).unwrap();
+        let baseline = FileGlobTool.execute(&input, &SessionContext::test()).unwrap();
         assert_eq!(baseline["count"].as_u64().unwrap(), 2);
 
         // Allow-only policy never denies, so the result is unchanged.
@@ -859,13 +868,13 @@ mod tests {
             normalize_path_lexically(&dir.path().to_string_lossy())
         )]);
         let allow_only_result =
-            FileGlobTool.execute_with_permissions(&input, Some(&allow_only)).unwrap();
+            FileGlobTool.execute_with_permissions(&input, Some(&allow_only), &SessionContext::test()).unwrap();
         assert_eq!(allow_only_result["count"].as_u64().unwrap(), 2);
 
         // Explicit sub-path deny subtracts the secret/ match.
         let mut denied = allow_only.clone();
         denied.deny(format!("fs:read:{}*", normalize_path_lexically(&subdir.to_string_lossy())));
-        let denied_result = FileGlobTool.execute_with_permissions(&input, Some(&denied)).unwrap();
+        let denied_result = FileGlobTool.execute_with_permissions(&input, Some(&denied), &SessionContext::test()).unwrap();
         assert_eq!(denied_result["count"].as_u64().unwrap(), 1);
         let matches = denied_result["matches"].as_array().unwrap();
         assert!(matches.iter().any(|m| m.as_str().unwrap().contains("root.txt")));
@@ -881,7 +890,7 @@ mod tests {
             "pattern": "*.rs",
             "working_dir": dir.path().to_str().unwrap()
         });
-        let result = FileGlobTool.execute(&input).unwrap();
+        let result = FileGlobTool.execute(&input, &SessionContext::test()).unwrap();
 
         assert_eq!(result["count"].as_u64().unwrap(), 0);
         assert_eq!(result["matches"].as_array().unwrap().len(), 0);
@@ -895,14 +904,14 @@ mod tests {
             "pattern": "***.txt",
             "working_dir": dir.path().to_str().unwrap()
         });
-        let result = FileGlobTool.execute(&input);
+        let result = FileGlobTool.execute(&input, &SessionContext::test());
         assert!(result.is_err());
     }
 
     #[test]
     fn test_file_glob_missing_pattern() {
         let input = serde_json::json!({});
-        let result = FileGlobTool.execute(&input);
+        let result = FileGlobTool.execute(&input, &SessionContext::test());
         assert!(result.is_err());
     }
 
@@ -912,7 +921,7 @@ mod tests {
             "pattern": "*.txt",
             "working_dir": "/nonexistent/directory"
         });
-        let result = FileGlobTool.execute(&input);
+        let result = FileGlobTool.execute(&input, &SessionContext::test());
         assert!(result.is_err());
     }
 
@@ -924,7 +933,7 @@ mod tests {
             "pattern": "*.txt",
             "working_dir": tmp.path().to_str().unwrap()
         });
-        let result = FileGlobTool.execute(&input);
+        let result = FileGlobTool.execute(&input, &SessionContext::test());
         assert!(result.is_err());
     }
 
@@ -946,7 +955,7 @@ mod tests {
             "end_line": 2,
             "content": "modified"
         });
-        let result = FileEditTool.execute(&input).unwrap();
+        let result = FileEditTool.execute(&input, &SessionContext::test()).unwrap();
 
         assert!(result["edited"].as_bool().unwrap());
         assert_eq!(result["total_lines_before"].as_u64().unwrap(), 3);
@@ -971,7 +980,7 @@ mod tests {
             "end_line": 3,
             "content": "new\nlines"
         });
-        let result = FileEditTool.execute(&input).unwrap();
+        let result = FileEditTool.execute(&input, &SessionContext::test()).unwrap();
 
         assert!(result["edited"].as_bool().unwrap());
         assert_eq!(result["total_lines_before"].as_u64().unwrap(), 4);
@@ -994,7 +1003,7 @@ mod tests {
             "end_line": 100,
             "content": "end"
         });
-        let result = FileEditTool.execute(&input).unwrap();
+        let result = FileEditTool.execute(&input, &SessionContext::test()).unwrap();
 
         assert!(result["edited"].as_bool().unwrap());
         assert_eq!(result["actual_end_line"].as_u64().unwrap(), 2);
@@ -1016,7 +1025,7 @@ mod tests {
             "end_line": 20,
             "content": "appended"
         });
-        let result = FileEditTool.execute(&input).unwrap();
+        let result = FileEditTool.execute(&input, &SessionContext::test()).unwrap();
 
         assert!(result["edited"].as_bool().unwrap());
 
@@ -1035,7 +1044,7 @@ mod tests {
             "end_line": 1,
             "content": "test"
         });
-        let result = FileEditTool.execute(&input);
+        let result = FileEditTool.execute(&input, &SessionContext::test());
         assert!(result.is_err());
     }
 
@@ -1049,7 +1058,7 @@ mod tests {
             "end_line": 1,
             "content": "test"
         });
-        let result = FileEditTool.execute(&input);
+        let result = FileEditTool.execute(&input, &SessionContext::test());
         assert!(result.is_err());
     }
 
@@ -1061,7 +1070,7 @@ mod tests {
             "end_line": 1,
             "content": "test"
         });
-        let result = FileEditTool.execute(&input);
+        let result = FileEditTool.execute(&input, &SessionContext::test());
         assert!(result.is_err());
     }
 
@@ -1075,7 +1084,7 @@ mod tests {
             "end_line": 1,
             "content": "test"
         });
-        let result = FileEditTool.execute(&input);
+        let result = FileEditTool.execute(&input, &SessionContext::test());
         assert!(result.is_err());
     }
 
@@ -1086,7 +1095,7 @@ mod tests {
             "end_line": 1,
             "content": "test"
         });
-        let result = FileEditTool.execute(&input);
+        let result = FileEditTool.execute(&input, &SessionContext::test());
         assert!(result.is_err());
     }
 
@@ -1101,7 +1110,7 @@ mod tests {
             "old_string": "hello world",
             "new_string": "hi there"
         });
-        let result = FileEditTool.execute(&input).unwrap();
+        let result = FileEditTool.execute(&input, &SessionContext::test()).unwrap();
         assert_eq!(result["replacements"].as_u64().unwrap(), 1);
         let content = std::fs::read_to_string(&tmp).unwrap();
         assert!(content.contains("hi there"));
@@ -1118,7 +1127,7 @@ mod tests {
             "old_string": "nonexistent",
             "new_string": "x"
         });
-        let err = FileEditTool.execute(&input).unwrap_err().to_string();
+        let err = FileEditTool.execute(&input, &SessionContext::test()).unwrap_err().to_string();
         assert!(err.contains("not found"));
         let _ = std::fs::remove_file(&tmp);
     }
@@ -1132,7 +1141,7 @@ mod tests {
             "old_string": "dup",
             "new_string": "x"
         });
-        let err = FileEditTool.execute(&input).unwrap_err().to_string();
+        let err = FileEditTool.execute(&input, &SessionContext::test()).unwrap_err().to_string();
         assert!(err.contains("matches 2 times"));
         let _ = std::fs::remove_file(&tmp);
     }
@@ -1147,7 +1156,7 @@ mod tests {
             "new_string": "x",
             "replace_all": true
         });
-        let result = FileEditTool.execute(&input).unwrap();
+        let result = FileEditTool.execute(&input, &SessionContext::test()).unwrap();
         assert_eq!(result["replacements"].as_u64().unwrap(), 2);
         let content = std::fs::read_to_string(&tmp).unwrap();
         assert_eq!(content, "x\nother\nx\n");
@@ -1165,7 +1174,7 @@ mod tests {
         let path_str = tmp.path().to_str().unwrap();
 
         let input = serde_json::json!({"path": path_str});
-        let result = FileDeleteTool.execute(&input).unwrap();
+        let result = FileDeleteTool.execute(&input, &SessionContext::test()).unwrap();
 
         assert!(result["deleted"].as_bool().unwrap());
         assert!(!tmp.path().exists());
@@ -1174,14 +1183,14 @@ mod tests {
     #[test]
     fn test_file_delete_missing_path() {
         let input = serde_json::json!({});
-        let result = FileDeleteTool.execute(&input);
+        let result = FileDeleteTool.execute(&input, &SessionContext::test());
         assert!(result.is_err());
     }
 
     #[test]
     fn test_file_delete_not_found() {
         let input = serde_json::json!({"path": "/nonexistent/file/path.txt"});
-        let result = FileDeleteTool.execute(&input);
+        let result = FileDeleteTool.execute(&input, &SessionContext::test());
         assert!(result.is_err());
     }
 
@@ -1189,7 +1198,7 @@ mod tests {
     fn test_file_delete_is_directory() {
         let dir = tempdir().unwrap();
         let input = serde_json::json!({"path": dir.path().to_str().unwrap()});
-        let result = FileDeleteTool.execute(&input);
+        let result = FileDeleteTool.execute(&input, &SessionContext::test());
         assert!(result.is_err());
     }
 
@@ -1207,7 +1216,7 @@ mod tests {
             "path": tmp.path().to_str().unwrap(),
             "content": "appended content"
         });
-        let result = FileAppendTool.execute(&input).unwrap();
+        let result = FileAppendTool.execute(&input, &SessionContext::test()).unwrap();
 
         assert_eq!(result["bytes_appended"].as_u64().unwrap(), 16);
 
@@ -1224,7 +1233,7 @@ mod tests {
             "path": file_path.to_str().unwrap(),
             "content": "new content"
         });
-        let _result = FileAppendTool.execute(&input).unwrap();
+        let _result = FileAppendTool.execute(&input, &SessionContext::test()).unwrap();
 
         assert!(file_path.exists());
         assert_eq!(std::fs::read_to_string(&file_path).unwrap(), "new content");
@@ -1233,14 +1242,14 @@ mod tests {
     #[test]
     fn test_file_append_missing_path() {
         let input = serde_json::json!({"content": "test"});
-        let result = FileAppendTool.execute(&input);
+        let result = FileAppendTool.execute(&input, &SessionContext::test());
         assert!(result.is_err());
     }
 
     #[test]
     fn test_file_append_missing_content() {
         let input = serde_json::json!({"path": "/tmp/test.txt"});
-        let result = FileAppendTool.execute(&input);
+        let result = FileAppendTool.execute(&input, &SessionContext::test());
         assert!(result.is_err());
     }
 
@@ -1251,7 +1260,7 @@ mod tests {
             "path": dir.path().to_str().unwrap(),
             "content": "test"
         });
-        let result = FileAppendTool.execute(&input);
+        let result = FileAppendTool.execute(&input, &SessionContext::test());
         assert!(result.is_err());
     }
 
@@ -1265,7 +1274,7 @@ mod tests {
         let tmp = NamedTempFile::new().unwrap();
 
         let input = serde_json::json!({"path": tmp.path().to_str().unwrap()});
-        let result = FileExistsTool.execute(&input).unwrap();
+        let result = FileExistsTool.execute(&input, &SessionContext::test()).unwrap();
 
         assert!(result["exists"].as_bool().unwrap());
         assert!(result["is_file"].as_bool().unwrap());
@@ -1277,7 +1286,7 @@ mod tests {
         let dir = tempdir().unwrap();
 
         let input = serde_json::json!({"path": dir.path().to_str().unwrap()});
-        let result = FileExistsTool.execute(&input).unwrap();
+        let result = FileExistsTool.execute(&input, &SessionContext::test()).unwrap();
 
         assert!(result["exists"].as_bool().unwrap());
         assert!(!result["is_file"].as_bool().unwrap());
@@ -1287,7 +1296,7 @@ mod tests {
     #[test]
     fn test_file_exists_not_found() {
         let input = serde_json::json!({"path": "/nonexistent/path"});
-        let result = FileExistsTool.execute(&input).unwrap();
+        let result = FileExistsTool.execute(&input, &SessionContext::test()).unwrap();
 
         assert!(!result["exists"].as_bool().unwrap());
         assert!(!result["is_file"].as_bool().unwrap());
@@ -1297,14 +1306,14 @@ mod tests {
     #[test]
     fn test_file_exists_missing_path() {
         let input = serde_json::json!({});
-        let result = FileExistsTool.execute(&input);
+        let result = FileExistsTool.execute(&input, &SessionContext::test());
         assert!(result.is_err());
     }
 
     #[test]
     fn test_file_exists_empty_path() {
         let input = serde_json::json!({"path": ""});
-        let result = FileExistsTool.execute(&input);
+        let result = FileExistsTool.execute(&input, &SessionContext::test());
         assert!(result.is_err());
     }
 
@@ -1325,7 +1334,7 @@ mod tests {
             "source": src.path().to_str().unwrap(),
             "destination": dest_path.to_str().unwrap()
         });
-        let result = FileCopyTool.execute(&input).unwrap();
+        let result = FileCopyTool.execute(&input, &SessionContext::test()).unwrap();
 
         assert!(result["copied"].as_bool().unwrap());
         assert_eq!(result["bytes_copied"].as_u64().unwrap(), 15);
@@ -1346,7 +1355,7 @@ mod tests {
             "source": src.path().to_str().unwrap(),
             "destination": dest.path().to_str().unwrap()
         });
-        let result = FileCopyTool.execute(&input).unwrap();
+        let result = FileCopyTool.execute(&input, &SessionContext::test()).unwrap();
 
         assert!(result["copied"].as_bool().unwrap());
         assert_eq!(std::fs::read_to_string(dest.path()).unwrap(), "new content");
@@ -1355,14 +1364,14 @@ mod tests {
     #[test]
     fn test_file_copy_missing_source() {
         let input = serde_json::json!({"destination": "/tmp/dest.txt"});
-        let result = FileCopyTool.execute(&input);
+        let result = FileCopyTool.execute(&input, &SessionContext::test());
         assert!(result.is_err());
     }
 
     #[test]
     fn test_file_copy_missing_destination() {
         let input = serde_json::json!({"source": "/tmp/src.txt"});
-        let result = FileCopyTool.execute(&input);
+        let result = FileCopyTool.execute(&input, &SessionContext::test());
         assert!(result.is_err());
     }
 
@@ -1372,7 +1381,7 @@ mod tests {
             "source": "/nonexistent/source.txt",
             "destination": "/tmp/dest.txt"
         });
-        let result = FileCopyTool.execute(&input);
+        let result = FileCopyTool.execute(&input, &SessionContext::test());
         assert!(result.is_err());
     }
 
@@ -1383,7 +1392,7 @@ mod tests {
             "source": dir.path().to_str().unwrap(),
             "destination": "/tmp/dest.txt"
         });
-        let result = FileCopyTool.execute(&input);
+        let result = FileCopyTool.execute(&input, &SessionContext::test());
         assert!(result.is_err());
     }
 
@@ -1396,7 +1405,7 @@ mod tests {
             "source": src.path().to_str().unwrap(),
             "destination": dest_dir.path().to_str().unwrap()
         });
-        let result = FileCopyTool.execute(&input);
+        let result = FileCopyTool.execute(&input, &SessionContext::test());
         assert!(result.is_err());
     }
 
@@ -1412,7 +1421,7 @@ mod tests {
             "source": src.path().to_str().unwrap(),
             "destination": dest_path.to_str().unwrap()
         });
-        let result = FileCopyTool.execute(&input).unwrap();
+        let result = FileCopyTool.execute(&input, &SessionContext::test()).unwrap();
 
         assert!(result["copied"].as_bool().unwrap());
         assert!(dest_path.exists());
@@ -1434,7 +1443,7 @@ mod tests {
             "source": src_path.to_str().unwrap(),
             "destination": dest_path.to_str().unwrap()
         });
-        let result = FileMoveTool.execute(&input).unwrap();
+        let result = FileMoveTool.execute(&input, &SessionContext::test()).unwrap();
 
         assert!(result["moved"].as_bool().unwrap());
         assert!(dest_path.exists());
@@ -1454,7 +1463,7 @@ mod tests {
             "source": src_path.to_str().unwrap(),
             "destination": dest_path.to_str().unwrap()
         });
-        let result = FileMoveTool.execute(&input).unwrap();
+        let result = FileMoveTool.execute(&input, &SessionContext::test()).unwrap();
 
         assert!(result["moved"].as_bool().unwrap());
         assert_eq!(std::fs::read_to_string(&dest_path).unwrap(), "new content");
@@ -1464,14 +1473,14 @@ mod tests {
     #[test]
     fn test_file_move_missing_source() {
         let input = serde_json::json!({"destination": "/tmp/dest.txt"});
-        let result = FileMoveTool.execute(&input);
+        let result = FileMoveTool.execute(&input, &SessionContext::test());
         assert!(result.is_err());
     }
 
     #[test]
     fn test_file_move_missing_destination() {
         let input = serde_json::json!({"source": "/tmp/src.txt"});
-        let result = FileMoveTool.execute(&input);
+        let result = FileMoveTool.execute(&input, &SessionContext::test());
         assert!(result.is_err());
     }
 
@@ -1481,7 +1490,7 @@ mod tests {
             "source": "/nonexistent/source.txt",
             "destination": "/tmp/dest.txt"
         });
-        let result = FileMoveTool.execute(&input);
+        let result = FileMoveTool.execute(&input, &SessionContext::test());
         assert!(result.is_err());
     }
 
@@ -1492,7 +1501,7 @@ mod tests {
             "source": dir.path().to_str().unwrap(),
             "destination": "/tmp/dest.txt"
         });
-        let result = FileMoveTool.execute(&input);
+        let result = FileMoveTool.execute(&input, &SessionContext::test());
         assert!(result.is_err());
     }
 
@@ -1505,7 +1514,7 @@ mod tests {
             "source": src.path().to_str().unwrap(),
             "destination": dest_dir.path().to_str().unwrap()
         });
-        let result = FileMoveTool.execute(&input);
+        let result = FileMoveTool.execute(&input, &SessionContext::test());
         assert!(result.is_err());
     }
 
@@ -1520,7 +1529,7 @@ mod tests {
             "source": src_path.to_str().unwrap(),
             "destination": dest_path.to_str().unwrap()
         });
-        let result = FileMoveTool.execute(&input).unwrap();
+        let result = FileMoveTool.execute(&input, &SessionContext::test()).unwrap();
 
         assert!(result["moved"].as_bool().unwrap());
         assert!(dest_path.exists());
