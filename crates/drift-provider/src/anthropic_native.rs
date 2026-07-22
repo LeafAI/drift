@@ -1,0 +1,1994 @@
+//! Full native Anthropic Messages API client for OAuth bearer authentication.
+//!
+//! Unlike [`super::anthropic_compat::AnthropicCompatClient`], this targets the
+//! real Anthropic API with the complete OAuth protocol: bearer tokens, beta
+//! headers, system prompts as content-block arrays with `cache_control`, the
+//! `?beta=true` query parameter, and per-request / per-session UUID headers.
+
+use crate::{DriftProviderError, DriftProviderResult, GenerateResponse, ToolCall, ANTHROPIC_BETA_DEFAULT};
+use aisdk::core::messages::Messages;
+use aisdk::core::tools::ToolList;
+use futures::Stream;
+use futures::StreamExt;
+use serde::{Deserialize, Serialize};
+use std::pin::Pin;
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+/// Truncates a payload for log output so a dropped SSE event can't flood the
+/// logs with a multi-KB data line.
+fn truncate_for_log(data: &str, max: usize) -> &str {
+    if data.len() <= max { data } else { &data[..data.floor_char_boundary(max)] }
+}
+
+fn null_as_default<'de, D, T: Default + Deserialize<'de>>(d: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<T>::deserialize(d).map(|o| o.unwrap_or_default())
+}
+
+// ---------------------------------------------------------------------------
+// Client
+// ---------------------------------------------------------------------------
+
+/// Full native Anthropic Messages API client.
+#[derive(Debug, Clone)]
+pub(crate) struct AnthropicNativeClient {
+    pub base_url: String,
+    pub api_key: String,
+    pub model: String,
+    pub http_proxy: Option<String>,
+    pub https_proxy: Option<String>,
+    pub anthropic_beta: String,
+    session_id: String,
+}
+
+impl AnthropicNativeClient {
+    pub const DEFAULT_MAX_TOKENS: u32 = 16384;
+
+    pub const BETA_UPDATE_HINT: &str =
+        "If you are using OAuth (auth_type: bearer), your beta headers may be outdated. \
+         To get the latest headers: capture the `anthropic-beta` value from Claude Code \
+         traffic using the transparent proxy, then add `anthropic_beta` to this \
+         provider's config in ~/.drift/config.yaml.";
+
+    pub fn new(base_url: String, api_key: String, model: String) -> Self {
+        Self {
+            base_url,
+            api_key,
+            model,
+            http_proxy: None,
+            https_proxy: None,
+            anthropic_beta: ANTHROPIC_BETA_DEFAULT.to_string(),
+            session_id: uuid::Uuid::new_v4().to_string(),
+        }
+    }
+
+    pub fn with_http_proxy(mut self, url: String) -> Self {
+        self.http_proxy = Some(url);
+        self
+    }
+
+    pub fn with_https_proxy(mut self, url: String) -> Self {
+        self.https_proxy = Some(url);
+        self
+    }
+
+    pub fn with_anthropic_beta(mut self, beta: String) -> Self {
+        self.anthropic_beta = beta;
+        self
+    }
+
+    pub fn name(&self) -> String {
+        format!("anthropic_native/{}", self.model)
+    }
+
+    // ------------------------------------------------------------------
+    // HTTP helpers
+    // ------------------------------------------------------------------
+
+    fn messages_url(&self) -> String {
+        format!(
+            "{}/messages?beta=true",
+            self.base_url.trim_end_matches('/')
+        )
+    }
+
+    fn build_http_client(&self) -> DriftProviderResult<reqwest::Client> {
+        let mut builder = reqwest::Client::builder();
+        if let Some(ref url) = self.http_proxy {
+            tracing::info!("Using HTTP proxy: {url}");
+            let proxy = reqwest::Proxy::http(url).map_err(|e| {
+                DriftProviderError::InitializationError(format!("bad http_proxy URL: {e}"))
+            })?;
+            builder = builder.proxy(proxy);
+        }
+        if let Some(ref url) = self.https_proxy {
+            tracing::info!("Using HTTPS proxy: {url}");
+            let proxy = reqwest::Proxy::https(url).map_err(|e| {
+                DriftProviderError::InitializationError(format!("bad https_proxy URL: {e}"))
+            })?;
+            builder = builder.proxy(proxy);
+        }
+        builder.build().map_err(|e| {
+            DriftProviderError::InitializationError(format!("failed to build HTTP client: {e}"))
+        })
+    }
+
+    fn add_headers(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        req.header("Authorization", format!("Bearer {}", self.api_key))
+            .header("Anthropic-Beta", &self.anthropic_beta)
+            .header("anthropic-version", "2023-06-01")
+            .header("X-Client-Request-Id", uuid::Uuid::new_v4().to_string())
+            .header("X-Claude-Code-Session-Id", &self.session_id)
+    }
+
+    // ------------------------------------------------------------------
+    // Request building
+    // ------------------------------------------------------------------
+
+    pub fn build_request(
+        &self,
+        messages: &Messages,
+        tools: Option<&ToolList>,
+        stream: bool,
+        max_tokens: Option<u32>,
+        temperature: Option<f32>,
+    ) -> NativeRequest {
+        let mut system: Option<Vec<SystemBlock>> = None;
+        let mut native_messages: Vec<NativeMessage> = Vec::new();
+        let mut synthesized_ids: std::collections::VecDeque<String> =
+            std::collections::VecDeque::new();
+        let mut synth_counter: usize = 0;
+
+        for msg in messages {
+            match msg {
+                aisdk::core::messages::Message::System(s) => {
+                    system = Some(vec![SystemBlock {
+                        block_type: "text".to_string(),
+                        text: s.content.clone(),
+                        cache_control: CacheControl { cc_type: "ephemeral".to_string() },
+                    }]);
+                }
+                aisdk::core::messages::Message::User(u) => {
+                    if !u.content.is_empty() {
+                        push_or_merge_native_blocks(
+                            &mut native_messages,
+                            "user",
+                            vec![NativeRequestBlock::Text { text: u.content.clone() }],
+                        );
+                    }
+                }
+                aisdk::core::messages::Message::Assistant(a) => {
+                    let blocks = native_assistant_content_blocks(
+                        &a.content,
+                        &mut synth_counter,
+                        &mut synthesized_ids,
+                    );
+                    if !blocks.is_empty() {
+                        push_or_merge_native_blocks(&mut native_messages, "assistant", blocks);
+                    }
+                }
+                aisdk::core::messages::Message::Tool(t) => {
+                    let tool_use_id = if t.tool.id.is_empty() {
+                        synthesized_ids
+                            .pop_front()
+                            .unwrap_or_else(|| "toolu_unknown".to_string())
+                    } else {
+                        t.tool.id.clone()
+                    };
+                    let (content, is_error) = match &t.output {
+                        Ok(v) => (serde_json::to_string(v).unwrap_or_default(), false),
+                        Err(e) => (format!("Error: {e}"), true),
+                    };
+                    push_or_merge_native_blocks(
+                        &mut native_messages,
+                        "user",
+                        vec![NativeRequestBlock::ToolResult {
+                            tool_use_id,
+                            content,
+                            is_error,
+                        }],
+                    );
+                }
+                aisdk::core::messages::Message::Developer(d) => {
+                    if system.is_none() {
+                        system = Some(vec![SystemBlock {
+                            block_type: "text".to_string(),
+                            text: d.clone(),
+                            cache_control: CacheControl { cc_type: "ephemeral".to_string() },
+                        }]);
+                    }
+                }
+            }
+        }
+
+        let native_tools: Option<Vec<NativeTool>> = tools.map(|tool_list| {
+            let guard = tool_list.tools.lock().unwrap_or_else(|p| p.into_inner());
+            guard
+                .iter()
+                .map(|t| NativeTool {
+                    name: t.name.clone(),
+                    description: t.description.clone(),
+                    input_schema: t.input_schema.clone(),
+                })
+                .collect()
+        });
+
+        NativeRequest {
+            model: self.model.clone(),
+            max_tokens: max_tokens.unwrap_or(Self::DEFAULT_MAX_TOKENS),
+            messages: native_messages,
+            system,
+            stream: Some(stream),
+            tools: native_tools,
+            temperature,
+            top_p: None,
+            top_k: None,
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Generation
+    // ------------------------------------------------------------------
+
+    /// Non-streaming generate_text. Returns a GenerateResponse directly.
+    pub async fn generate_text(
+        &self,
+        messages: &Messages,
+        tools: Option<&ToolList>,
+        max_tokens: Option<u32>,
+        temperature: Option<f32>,
+    ) -> DriftProviderResult<GenerateResponse> {
+        let request = self.build_request(messages, tools, false, max_tokens, temperature);
+        let url = self.messages_url();
+
+        let client = self.build_http_client()?;
+        let req = client
+            .post(&url)
+            .header("content-type", "application/json")
+            .json(&request);
+        let resp = self
+            .add_headers(req)
+            .send()
+            .await
+            .map_err(|e| DriftProviderError::InitializationError(format!("HTTP error: {e}")))?;
+
+        let status = resp.status();
+        let body = resp.text().await.map_err(|e| {
+            DriftProviderError::InitializationError(format!("Failed to read response: {e}"))
+        })?;
+
+        if !status.is_success() {
+            let mut details = format!("API error: {status} - {body}");
+            if status == reqwest::StatusCode::BAD_REQUEST
+                || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+            {
+                details.push_str("\n\n");
+                details.push_str(Self::BETA_UPDATE_HINT);
+            }
+            return Err(DriftProviderError::AiSdkError(aisdk::error::Error::ApiError {
+                details,
+                status_code: Some(status),
+            }));
+        }
+
+        let response: NativeResponse = serde_json::from_str(&body).map_err(|e| {
+            DriftProviderError::InitializationError(format!("Failed to parse response: {e}"))
+        })?;
+
+        Ok(self.response_to_generate_response(&response))
+    }
+
+    pub fn response_to_generate_response(&self, response: &NativeResponse) -> GenerateResponse {
+        let mut text = String::new();
+        let mut tool_calls: Vec<ToolCall> = Vec::new();
+        let mut reasoning = String::new();
+
+        for block in &response.content {
+            match block {
+                NativeContentBlock::Text { text: t } => {
+                    if !text.is_empty() {
+                        text.push('\n');
+                    }
+                    text.push_str(t);
+                }
+                NativeContentBlock::Thinking { thinking, .. } => {
+                    if reasoning.is_empty() && !thinking.is_empty() {
+                        reasoning = thinking.clone();
+                    }
+                }
+                NativeContentBlock::RedactedThinking { .. } => {}
+                NativeContentBlock::ToolUse { id, name, input } => {
+                    tool_calls.push(ToolCall {
+                        name: name.clone(),
+                        arguments: input.clone(),
+                        id: Some(id.clone()),
+                    });
+                }
+            }
+        }
+
+        let usage = Some(crate::TokenUsage {
+            input_tokens: response.usage.input_tokens as u64,
+            output_tokens: response.usage.output_tokens as u64,
+            cache_read_tokens: response.usage.cache_read_input_tokens as u64,
+            cache_creation_tokens: response.usage.cache_creation_input_tokens as u64,
+        });
+
+        let is_finished = response
+            .stop_reason
+            .as_deref()
+            .is_some_and(|r| r == "end_turn" || r == "stop_sequence");
+
+        GenerateResponse {
+            text,
+            tool_calls,
+            tool_results: Vec::new(),
+            is_finished,
+            reasoning_content: (!reasoning.is_empty()).then_some(reasoning),
+            usage,
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Streaming
+    // ------------------------------------------------------------------
+
+    pub async fn stream_text(
+        &self,
+        messages: &Messages,
+        tools: Option<&ToolList>,
+        max_tokens: Option<u32>,
+        temperature: Option<f32>,
+    ) -> DriftProviderResult<Pin<Box<dyn Stream<Item = Result<String, DriftProviderError>> + Send>>>
+    {
+        let request = self.build_request(messages, tools, true, max_tokens, temperature);
+        let url = self.messages_url();
+
+        let client = self.build_http_client()?;
+        let req = client
+            .post(&url)
+            .header("content-type", "application/json")
+            .json(&request);
+        let resp = self
+            .add_headers(req)
+            .send()
+            .await
+            .map_err(|e| DriftProviderError::InitializationError(format!("HTTP error: {e}")))?;
+
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.map_err(|e| {
+                DriftProviderError::InitializationError(format!("Failed to read response: {e}"))
+            })?;
+            let mut details = format!("API error: {status} - {body}");
+            if status == reqwest::StatusCode::BAD_REQUEST
+                || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+            {
+                details.push_str("\n\n");
+                details.push_str(Self::BETA_UPDATE_HINT);
+            }
+            return Err(DriftProviderError::AiSdkError(aisdk::error::Error::ApiError {
+                details,
+                status_code: Some(status),
+            }));
+        }
+
+        let byte_stream = resp.bytes_stream();
+        let mapped_stream = byte_stream
+            .map(|bytes_result| {
+                bytes_result.map_err(|e| {
+                    DriftProviderError::InitializationError(format!("Stream error: {e}"))
+                })
+            })
+            .scan(SseParserState::default(), |state, bytes| {
+                let bytes = match bytes {
+                    Ok(b) => b,
+                    Err(e) => return futures::future::ready(Some(vec![Err(e)])),
+                };
+
+                state.buffer.extend_from_slice(&bytes);
+
+                let mut results = Vec::new();
+                while let Some((event, data)) = parse_next_sse_event(&mut state.buffer) {
+                    if let Some(text) = handle_sse_event(&event, &data) {
+                        results.push(Ok(text));
+                    }
+                }
+
+                futures::future::ready(Some(results))
+            })
+            .flat_map(futures::stream::iter);
+
+        Ok(Box::pin(mapped_stream))
+    }
+
+    /// Streaming counterpart of `generate_text`. Forwards text + thinking
+    /// deltas to `sink` and returns the aggregated response.
+    pub(crate) async fn generate_text_with_tools_streaming(
+        &self,
+        messages: &Messages,
+        tools: Option<&ToolList>,
+        max_tokens: Option<u32>,
+        temperature: Option<f32>,
+        sink: tokio::sync::mpsc::UnboundedSender<crate::StreamDelta>,
+    ) -> DriftProviderResult<GenerateResponse> {
+        let request = self.build_request(messages, tools, true, max_tokens, temperature);
+        let url = self.messages_url();
+
+        let client = self.build_http_client()?;
+        let req = client
+            .post(&url)
+            .header("content-type", "application/json")
+            .json(&request);
+        let resp = self
+            .add_headers(req)
+            .send()
+            .await
+            .map_err(|e| DriftProviderError::InitializationError(format!("HTTP error: {e}")))?;
+
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.map_err(|e| {
+                DriftProviderError::InitializationError(format!("Failed to read response: {e}"))
+            })?;
+            let mut details = format!("API error: {status} - {body}");
+            if status == reqwest::StatusCode::BAD_REQUEST
+                || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+            {
+                details.push_str("\n\n");
+                details.push_str(Self::BETA_UPDATE_HINT);
+            }
+            return Err(DriftProviderError::AiSdkError(aisdk::error::Error::ApiError {
+                details,
+                status_code: Some(status),
+            }));
+        }
+
+        let byte_stream = resp.bytes_stream().map(|r| {
+            r.map_err(|e| DriftProviderError::InitializationError(format!("Stream error: {e}")))
+        });
+        Self::aggregate_sse_stream(Box::pin(byte_stream), &sink).await
+    }
+
+    /// Aggregates an Anthropic SSE byte stream into a GenerateResponse while
+    /// forwarding text/reasoning deltas to `sink`.
+    pub(crate) async fn aggregate_sse_stream(
+        mut byte_stream: Pin<
+            Box<dyn Stream<Item = Result<bytes::Bytes, DriftProviderError>> + Send>,
+        >,
+        sink: &tokio::sync::mpsc::UnboundedSender<crate::StreamDelta>,
+    ) -> DriftProviderResult<GenerateResponse> {
+        let mut state = SseParserState::default();
+        let mut text = String::new();
+        let mut reasoning = String::new();
+        let mut tool_calls: Vec<ToolCall> = Vec::new();
+        let mut open_tool: Option<(String, String, String)> = None;
+        let mut usage: Option<crate::TokenUsage> = None;
+        let mut stop_reason: Option<String> = None;
+
+        tracing::debug!("aggregate_sse_stream (native): stream started");
+
+        while let Some(bytes) = byte_stream.next().await {
+            let bytes = bytes?;
+            state.buffer.extend_from_slice(&bytes);
+            while let Some((event, data)) = parse_next_sse_event(&mut state.buffer) {
+                match event.as_str() {
+                    "message_start" => {
+                        tracing::debug!(
+                            data = truncate_for_log(&data, 200),
+                            "aggregate_sse_stream: message_start received"
+                        );
+                        if let Ok(ms) = serde_json::from_str::<SseMessageStart>(&data)
+                            && let Some(u) = ms.message.usage
+                        {
+                            usage = Some(crate::TokenUsage {
+                                input_tokens: u.input_tokens as u64,
+                                output_tokens: u.output_tokens as u64,
+                                cache_read_tokens: u.cache_read_input_tokens as u64,
+                                cache_creation_tokens: u.cache_creation_input_tokens as u64,
+                            });
+                        }
+                    }
+                    "message_delta" => {
+                        if let Ok(md) = serde_json::from_str::<SseMessageDelta>(&data) {
+                            if let Some(reason) = md.delta.stop_reason {
+                                tracing::debug!(
+                                    stop_reason = reason.as_str(),
+                                    "aggregate_sse_stream: stop_reason received"
+                                );
+                                stop_reason = Some(reason);
+                            }
+                            if let Some(out) = md.usage {
+                                let entry = usage.get_or_insert_with(Default::default);
+                                entry.output_tokens = out.output_tokens as u64;
+                            }
+                        }
+                    }
+                    "message_stop" => {
+                        tracing::debug!("aggregate_sse_stream: message_stop received");
+                    }
+                    "error" => {
+                        return Err(DriftProviderError::InitializationError(format!(
+                            "SSE error event from provider: {data}"
+                        )));
+                    }
+                    _ => {}
+                }
+                match classify_sse_delta(&event, &data) {
+                    Some(SseDelta::Text(t)) => {
+                        let _ = sink.send(crate::StreamDelta::Text(t.clone()));
+                        text.push_str(&t);
+                    }
+                    Some(SseDelta::Reasoning(r)) => {
+                        let _ = sink.send(crate::StreamDelta::Reasoning(r.clone()));
+                        reasoning.push_str(&r);
+                    }
+                    Some(SseDelta::ToolUseStart { id, name }) => {
+                        open_tool = Some((id, name, String::new()));
+                    }
+                    Some(SseDelta::ToolInputJson(partial)) => {
+                        if let Some((_, _, ref mut json)) = open_tool {
+                            json.push_str(&partial);
+                        }
+                    }
+                    Some(SseDelta::BlockStop) => {
+                        if let Some((id, name, json)) = open_tool.take() {
+                            let arguments =
+                                serde_json::from_str(&json).unwrap_or(serde_json::Value::Null);
+                            tool_calls.push(ToolCall { name, arguments, id: Some(id) });
+                        }
+                    }
+                    None => {}
+                }
+            }
+        }
+
+        // Max-tokens guard: stop_reason=max_tokens with no visible output.
+        if stop_reason.as_deref() == Some("max_tokens") {
+            if text.trim().is_empty() && tool_calls.is_empty() {
+                tracing::warn!(
+                    output_tokens = usage.as_ref().map(|u| u.output_tokens).unwrap_or(0),
+                    reasoning_chars = reasoning.len(),
+                    "provider exhausted max_tokens during thinking with no visible output"
+                );
+                return Err(DriftProviderError::MaxTokensNoOutput(format!(
+                    "the model exhausted its max_tokens budget before producing any visible \
+                     output ({} reasoning characters were generated). Increase max_tokens or \
+                     retry with a narrower prompt.",
+                    reasoning.len()
+                )));
+            }
+            tracing::warn!(
+                text_chars = text.len(),
+                tool_calls = tool_calls.len(),
+                "response truncated at max_tokens; keeping partial output"
+            );
+        }
+
+        Ok(GenerateResponse {
+            text,
+            tool_calls,
+            tool_results: Vec::new(),
+            is_finished: true,
+            reasoning_content: (!reasoning.is_empty()).then_some(reasoning),
+            usage,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Standalone request-building helpers
+// ---------------------------------------------------------------------------
+
+/// Converts aisdk assistant content to native Anthropic request blocks.
+/// Same logic as `AnthropicCompatClient::assistant_content_blocks` but returns
+/// `Vec<NativeRequestBlock>`.
+fn native_assistant_content_blocks(
+    content: &aisdk::core::language_model::LanguageModelResponseContentType,
+    synth_counter: &mut usize,
+    synthesized_ids: &mut std::collections::VecDeque<String>,
+) -> Vec<NativeRequestBlock> {
+    use aisdk::core::language_model::LanguageModelResponseContentType as C;
+
+    let text_block =
+        |text: &str| (!text.is_empty()).then(|| NativeRequestBlock::Text {
+            text: text.to_string(),
+        });
+    let tool_use_block = |info: &aisdk::core::tools::ToolCallInfo,
+                          synth_counter: &mut usize,
+                          synthesized_ids: &mut std::collections::VecDeque<String>| {
+        let id = if info.tool.id.is_empty() {
+            *synth_counter += 1;
+            let id = format!("toolu_drift_native_{synth_counter}");
+            synthesized_ids.push_back(id.clone());
+            id
+        } else {
+            info.tool.id.clone()
+        };
+        NativeRequestBlock::ToolUse {
+            id,
+            name: info.tool.name.clone(),
+            input: info.input.clone(),
+        }
+    };
+
+    match content {
+        C::Text(t) => text_block(t).into_iter().collect(),
+        C::ToolCall(info) => vec![tool_use_block(info, synth_counter, synthesized_ids)],
+        C::Reasoning { content, .. } => text_block(content).into_iter().collect(),
+        C::ReasonedResponse { reasoning, text, tool_calls, .. } => {
+            let mut blocks: Vec<NativeRequestBlock> =
+                text_block(reasoning).into_iter().chain(text_block(text)).collect();
+            blocks.extend(
+                tool_calls.iter().map(|tc| tool_use_block(tc, synth_counter, synthesized_ids)),
+            );
+            blocks
+        }
+        C::NotSupported(_) => Vec::new(),
+    }
+}
+
+/// Appends `blocks` to the trailing message when it already has the same role
+/// (merging consecutive same-role turns into one multi-block message).
+fn push_or_merge_native_blocks(
+    messages: &mut Vec<NativeMessage>,
+    role: &str,
+    blocks: Vec<NativeRequestBlock>,
+) {
+    if let Some(last) = messages.last_mut()
+        && last.role == role
+        && let NativeMessageContent::Blocks(existing) = &mut last.content
+    {
+        existing.extend(blocks);
+        return;
+    }
+    messages.push(NativeMessage {
+        role: role.to_string(),
+        content: NativeMessageContent::Blocks(blocks),
+    });
+}
+
+// ---------------------------------------------------------------------------
+// SSE parsing functions (same algorithms as anthropic_compat.rs)
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct SseParserState {
+    buffer: Vec<u8>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SseDelta {
+    Text(String),
+    Reasoning(String),
+    ToolUseStart { id: String, name: String },
+    ToolInputJson(String),
+    BlockStop,
+}
+
+fn parse_next_sse_event(buffer: &mut Vec<u8>) -> Option<(String, String)> {
+    loop {
+        let mut block_end = None;
+        let mut i = 0;
+        while i < buffer.len().saturating_sub(1) {
+            if buffer[i] == b'\n' {
+                if buffer[i + 1] == b'\n' {
+                    block_end = Some(i + 2);
+                    break;
+                }
+                if i + 2 < buffer.len() && buffer[i + 1] == b'\r' && buffer[i + 2] == b'\n' {
+                    block_end = Some(i + 3);
+                    break;
+                }
+            }
+            i += 1;
+        }
+        let block_end = block_end?;
+
+        let mut event_name = String::new();
+        let mut data = String::new();
+        let mut event_found = false;
+        let mut data_found = false;
+        {
+            let event_str = String::from_utf8_lossy(&buffer[..block_end]);
+            for line in event_str.split('\n') {
+                if let Some(rest) = line.strip_prefix("event:") {
+                    event_name = rest.trim().to_string();
+                    event_found = true;
+                } else if let Some(rest) = line.strip_prefix("data:") {
+                    data.push_str(rest.trim());
+                    data_found = true;
+                }
+            }
+        }
+
+        buffer.drain(..block_end);
+
+        if event_found && data_found {
+            return Some((event_name, data));
+        }
+    }
+}
+
+fn handle_sse_event(event: &str, data: &str) -> Option<String> {
+    match event {
+        "content_block_delta" => {
+            #[derive(Debug, Default, Deserialize)]
+            struct SseContentBlockDelta {
+                #[serde(default)]
+                delta: SseTextDelta,
+            }
+            #[derive(Debug, Default, Deserialize)]
+            struct SseTextDelta {
+                #[serde(default)]
+                text: String,
+            }
+
+            if let Ok(delta) = serde_json::from_str::<SseContentBlockDelta>(data)
+                && !delta.delta.text.is_empty()
+            {
+                return Some(delta.delta.text);
+            }
+            None
+        }
+        "message_start"
+        | "content_block_start"
+        | "content_block_stop"
+        | "message_delta"
+        | "message_stop"
+        | "ping" => None,
+        _ => None,
+    }
+}
+
+fn classify_sse_delta(event: &str, data: &str) -> Option<SseDelta> {
+    #[derive(Debug, Default, Deserialize)]
+    struct SseDeltaEnvelope {
+        #[serde(default)]
+        delta: SseDeltaInner,
+        #[serde(default)]
+        content_block: SseContentBlockStart,
+    }
+
+    #[derive(Debug, Default, Deserialize)]
+    struct SseDeltaInner {
+        #[serde(default, rename = "type")]
+        kind: String,
+        #[serde(default)]
+        text: String,
+        #[serde(default)]
+        thinking: String,
+        #[serde(default)]
+        partial_json: String,
+    }
+
+    #[derive(Debug, Default, Deserialize)]
+    struct SseContentBlockStart {
+        #[serde(default, rename = "type")]
+        kind: String,
+        #[serde(default)]
+        id: String,
+        #[serde(default)]
+        name: String,
+    }
+
+    match event {
+        "content_block_start" => {
+            let env: SseDeltaEnvelope = match serde_json::from_str(data) {
+                Ok(env) => env,
+                Err(e) => {
+                    tracing::debug!(
+                        event,
+                        error = %e,
+                        data = truncate_for_log(data, 200),
+                        "dropping SSE event: failed to parse content_block_start"
+                    );
+                    return None;
+                }
+            };
+            if env.content_block.kind == "tool_use" {
+                return Some(SseDelta::ToolUseStart {
+                    id: env.content_block.id,
+                    name: env.content_block.name,
+                });
+            }
+            tracing::debug!(
+                event,
+                kind = env.content_block.kind.as_str(),
+                "dropping content_block_start: not a tool_use block"
+            );
+            None
+        }
+        "content_block_delta" => {
+            let env: SseDeltaEnvelope = match serde_json::from_str(data) {
+                Ok(env) => env,
+                Err(e) => {
+                    tracing::debug!(
+                        event,
+                        error = %e,
+                        data = truncate_for_log(data, 200),
+                        "dropping SSE event: failed to parse content_block_delta"
+                    );
+                    return None;
+                }
+            };
+            match env.delta.kind.as_str() {
+                "text_delta" if !env.delta.text.is_empty() => Some(SseDelta::Text(env.delta.text)),
+                "thinking_delta" if !env.delta.thinking.is_empty() => {
+                    Some(SseDelta::Reasoning(env.delta.thinking))
+                }
+                "input_json_delta" => Some(SseDelta::ToolInputJson(env.delta.partial_json)),
+                other => {
+                    tracing::debug!(
+                        event,
+                        kind = other,
+                        data = truncate_for_log(data, 200),
+                        "dropping SSE event: unhandled delta kind"
+                    );
+                    None
+                }
+            }
+        }
+        "content_block_stop" => Some(SseDelta::BlockStop),
+        other => {
+            tracing::debug!(
+                event = other,
+                data = truncate_for_log(data, 200),
+                "dropping SSE event: unhandled event type"
+            );
+            None
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SSE envelope types (top-level deserialization targets)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Default, Deserialize)]
+struct SseMessageStart {
+    message: SseMessageStartInner,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct SseMessageStartInner {
+    #[serde(default)]
+    usage: Option<NativeUsage>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct SseMessageDelta {
+    #[serde(default)]
+    usage: Option<SseOutputUsage>,
+    #[serde(default)]
+    delta: SseMessageDeltaInner,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct SseMessageDeltaInner {
+    #[serde(default)]
+    stop_reason: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct SseOutputUsage {
+    #[serde(default)]
+    output_tokens: usize,
+}
+
+// ---------------------------------------------------------------------------
+// Request types
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Serialize)]
+pub(crate) struct NativeRequest {
+    pub model: String,
+    pub max_tokens: u32,
+    pub messages: Vec<NativeMessage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub system: Option<Vec<SystemBlock>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stream: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tools: Option<Vec<NativeTool>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub top_p: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub top_k: Option<u32>,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct NativeMessage {
+    pub role: String,
+    pub content: NativeMessageContent,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+enum NativeMessageContent {
+    Text(String),
+    Blocks(Vec<NativeRequestBlock>),
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(tag = "type")]
+enum NativeRequestBlock {
+    #[serde(rename = "text")]
+    Text { text: String },
+    #[serde(rename = "tool_use")]
+    ToolUse { id: String, name: String, input: serde_json::Value },
+    #[serde(rename = "tool_result")]
+    ToolResult { tool_use_id: String, content: String, is_error: bool },
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct SystemBlock {
+    #[serde(rename = "type")]
+    block_type: String,
+    text: String,
+    cache_control: CacheControl,
+}
+
+#[derive(Debug, Serialize)]
+struct CacheControl {
+    #[serde(rename = "type")]
+    cc_type: String,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct NativeTool {
+    pub name: String,
+    pub description: String,
+    pub input_schema: schemars::Schema,
+}
+
+// ---------------------------------------------------------------------------
+// Response types — all optional fields have #[serde(default)]
+// ---------------------------------------------------------------------------
+
+#[allow(dead_code)]
+#[derive(Debug, Deserialize)]
+pub(crate) struct NativeResponse {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub content: Vec<NativeContentBlock>,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub stop_reason: Option<String>,
+    #[serde(default)]
+    pub stop_sequence: Option<String>,
+    #[serde(default)]
+    pub usage: NativeUsage,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Default, Deserialize)]
+struct NativeUsage {
+    #[serde(default)]
+    pub input_tokens: usize,
+    #[serde(default)]
+    pub output_tokens: usize,
+    #[serde(default)]
+    pub cache_creation_input_tokens: usize,
+    #[serde(default)]
+    pub cache_read_input_tokens: usize,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type")]
+enum NativeContentBlock {
+    #[serde(rename = "text")]
+    Text { text: String },
+    #[serde(rename = "thinking")]
+    Thinking {
+        thinking: String,
+        #[serde(default)]
+        signature: String,
+    },
+    #[serde(rename = "redacted_thinking")]
+    RedactedThinking {
+        #[serde(default)]
+        data: String,
+    },
+    #[serde(rename = "tool_use")]
+    ToolUse {
+        #[serde(default)]
+        id: String,
+        #[serde(default)]
+        name: String,
+        #[serde(default)]
+        input: serde_json::Value,
+    },
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // ========================================================================
+    // Constructor tests
+    // ========================================================================
+
+    #[test]
+    fn new_generates_unique_session_ids() {
+        let c1 = AnthropicNativeClient::new(
+            "https://api.anthropic.com".into(),
+            "oat-token1".into(),
+            "claude-sonnet-4-5".into(),
+        );
+        let c2 = AnthropicNativeClient::new(
+            "https://api.anthropic.com".into(),
+            "oat-token2".into(),
+            "claude-sonnet-4-5".into(),
+        );
+        assert_ne!(c1.session_id, c2.session_id);
+    }
+
+    #[test]
+    fn session_id_is_valid_uuid() {
+        let client = AnthropicNativeClient::new(
+            "https://api.anthropic.com".into(),
+            "oat-token".into(),
+            "claude-sonnet-4-5".into(),
+        );
+        uuid::Uuid::parse_str(&client.session_id).expect("session_id must be a valid UUID v4");
+    }
+
+    #[test]
+    fn default_anthropic_beta_matches_constant() {
+        let client = AnthropicNativeClient::new(
+            "https://api.anthropic.com".into(),
+            "oat-token".into(),
+            "claude-sonnet-4-5".into(),
+        );
+        assert_eq!(client.anthropic_beta, ANTHROPIC_BETA_DEFAULT);
+    }
+
+    #[test]
+    fn custom_anthropic_beta_overrides_default() {
+        let client = AnthropicNativeClient::new(
+            "https://api.anthropic.com".into(),
+            "oat-token".into(),
+            "claude-sonnet-4-5".into(),
+        )
+        .with_anthropic_beta("custom-beta-1,custom-beta-2".into());
+        assert_eq!(client.anthropic_beta, "custom-beta-1,custom-beta-2");
+    }
+
+    #[test]
+    fn name_includes_model() {
+        let client = AnthropicNativeClient::new(
+            "https://api.anthropic.com".into(),
+            "oat-token".into(),
+            "claude-sonnet-4-5".into(),
+        );
+        assert!(client.name().contains("claude-sonnet-4-5"));
+        assert!(client.name().starts_with("anthropic_native/"));
+    }
+
+    #[test]
+    fn default_max_tokens_is_16384() {
+        assert_eq!(AnthropicNativeClient::DEFAULT_MAX_TOKENS, 16384);
+    }
+
+    #[test]
+    fn beta_update_hint_is_non_empty() {
+        assert!(!AnthropicNativeClient::BETA_UPDATE_HINT.is_empty());
+        assert!(AnthropicNativeClient::BETA_UPDATE_HINT.contains("OAuth"));
+    }
+
+    // ========================================================================
+    // Serialization tests
+    // ========================================================================
+
+    #[test]
+    fn native_request_with_system_serializes_as_array_with_cache_control() {
+        let request = NativeRequest {
+            model: "claude-sonnet-4-5".into(),
+            max_tokens: 1024,
+            messages: vec![],
+            system: Some(vec![SystemBlock {
+                block_type: "text".into(),
+                text: "You are helpful.".into(),
+                cache_control: CacheControl { cc_type: "ephemeral".into() },
+            }]),
+            stream: Some(false),
+            tools: None,
+            temperature: None,
+            top_p: None,
+            top_k: None,
+        };
+
+        let json = serde_json::to_value(&request).expect("request serializes");
+        let system = &json["system"];
+        assert!(system.is_array(), "system must be an array, got: {system}");
+        let block = &system[0];
+        assert_eq!(block["type"], "text");
+        assert_eq!(block["text"], "You are helpful.");
+        assert_eq!(block["cache_control"]["type"], "ephemeral");
+    }
+
+    #[test]
+    fn native_request_without_system_omits_field() {
+        let request = NativeRequest {
+            model: "claude-sonnet-4-5".into(),
+            max_tokens: 1024,
+            messages: vec![],
+            system: None,
+            stream: Some(false),
+            tools: None,
+            temperature: None,
+            top_p: None,
+            top_k: None,
+        };
+
+        let json = serde_json::to_value(&request).expect("request serializes");
+        assert!(json.get("system").is_none(), "system field must be absent");
+    }
+
+    #[test]
+    fn native_message_with_blocks_serializes_with_type_tags() {
+        let msg = NativeMessage {
+            role: "assistant".into(),
+            content: NativeMessageContent::Blocks(vec![
+                NativeRequestBlock::Text { text: "Hello".into() },
+                NativeRequestBlock::ToolUse {
+                    id: "toolu_01".into(),
+                    name: "search".into(),
+                    input: serde_json::json!({"q": "rust"}),
+                },
+            ]),
+        };
+
+        let json = serde_json::to_value(&msg).expect("message serializes");
+        assert_eq!(json["role"], "assistant");
+        let blocks = json["content"].as_array().expect("content is an array");
+        assert_eq!(blocks[0]["type"], "text");
+        assert_eq!(blocks[0]["text"], "Hello");
+        assert_eq!(blocks[1]["type"], "tool_use");
+        assert_eq!(blocks[1]["name"], "search");
+    }
+
+    // ========================================================================
+    // Deserialization tests
+    // ========================================================================
+
+    #[test]
+    fn native_response_parses_all_block_types() {
+        let json = serde_json::json!({
+            "id": "msg_01",
+            "model": "claude-sonnet-4-5",
+            "stop_reason": "end_turn",
+            "content": [
+                {"type": "text", "text": "Hello!"},
+                {"type": "thinking", "thinking": "Hmm...", "signature": "sig123"},
+                {"type": "redacted_thinking", "data": "redacted"},
+                {"type": "tool_use", "id": "toolu_01", "name": "search", "input": {"q": "rust"}}
+            ],
+            "usage": {"input_tokens": 100, "output_tokens": 50}
+        });
+
+        let resp: NativeResponse =
+            serde_json::from_value(json).expect("response deserializes");
+        assert_eq!(resp.id, "msg_01");
+        assert_eq!(resp.content.len(), 4);
+
+        match &resp.content[0] {
+            NativeContentBlock::Text { text } => assert_eq!(text, "Hello!"),
+            other => panic!("expected Text, got {other:?}"),
+        }
+        match &resp.content[1] {
+            NativeContentBlock::Thinking { thinking, signature } => {
+                assert_eq!(thinking, "Hmm...");
+                assert_eq!(signature, "sig123");
+            }
+            other => panic!("expected Thinking, got {other:?}"),
+        }
+        match &resp.content[2] {
+            NativeContentBlock::RedactedThinking { data } => assert_eq!(data, "redacted"),
+            other => panic!("expected RedactedThinking, got {other:?}"),
+        }
+        match &resp.content[3] {
+            NativeContentBlock::ToolUse { id, name, input } => {
+                assert_eq!(id, "toolu_01");
+                assert_eq!(name, "search");
+                assert_eq!(input, &serde_json::json!({"q": "rust"}));
+            }
+            other => panic!("expected ToolUse, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn native_response_handles_null_content() {
+        let json = serde_json::json!({
+            "id": "msg_01",
+            "model": "claude-sonnet-4-5",
+            "content": null,
+            "usage": {}
+        });
+
+        let resp: NativeResponse =
+            serde_json::from_value(json).expect("null content deserializes");
+        assert!(resp.content.is_empty());
+    }
+
+    #[test]
+    fn native_response_handles_missing_fields() {
+        let json = serde_json::json!({});
+
+        let resp: NativeResponse =
+            serde_json::from_value(json).expect("empty response deserializes");
+        assert!(resp.id.is_empty());
+        assert!(resp.content.is_empty());
+        assert!(resp.model.is_empty());
+        assert!(resp.stop_reason.is_none());
+    }
+
+    // ========================================================================
+    // build_request tests
+    // ========================================================================
+
+    fn make_client() -> AnthropicNativeClient {
+        AnthropicNativeClient::new(
+            "https://api.anthropic.com".into(),
+            "oat-token".into(),
+            "claude-sonnet-4-5".into(),
+        )
+    }
+
+    #[test]
+    fn build_request_system_is_always_array_with_cache_control() {
+        use aisdk::core::messages::{Message, SystemMessage};
+
+        let client = make_client();
+        let messages: Messages = vec![Message::System(SystemMessage::new("Be helpful."))];
+
+        let request = client.build_request(&messages, None, false, None, None);
+        let json = serde_json::to_value(&request).expect("request serializes");
+
+        let system = &json["system"];
+        assert!(system.is_array());
+        assert_eq!(system[0]["type"], "text");
+        assert_eq!(system[0]["text"], "Be helpful.");
+        assert_eq!(system[0]["cache_control"]["type"], "ephemeral");
+    }
+
+    #[test]
+    fn build_request_no_system_field_absent() {
+        let client = make_client();
+        let messages = Messages::new();
+
+        let request = client.build_request(&messages, None, false, None, None);
+        let json = serde_json::to_value(&request).expect("request serializes");
+
+        assert!(json.get("system").is_none());
+    }
+
+    #[test]
+    fn build_request_max_tokens_default_and_explicit() {
+        let client = make_client();
+        let messages = Messages::new();
+
+        // Default
+        let request = client.build_request(&messages, None, false, None, None);
+        assert_eq!(request.max_tokens, AnthropicNativeClient::DEFAULT_MAX_TOKENS);
+        let json = serde_json::to_value(&request).expect("request serializes");
+        assert_eq!(
+            json["max_tokens"],
+            serde_json::json!(AnthropicNativeClient::DEFAULT_MAX_TOKENS)
+        );
+
+        // Explicit
+        let request = client.build_request(&messages, None, false, Some(8192), None);
+        assert_eq!(request.max_tokens, 8192);
+    }
+
+    #[test]
+    fn build_request_stream_flag() {
+        let client = make_client();
+        let messages = Messages::new();
+
+        let request = client.build_request(&messages, None, true, None, None);
+        assert_eq!(request.stream, Some(true));
+
+        let request = client.build_request(&messages, None, false, None, None);
+        assert_eq!(request.stream, Some(false));
+    }
+
+    #[test]
+    fn build_request_assistant_tool_calls_become_tool_use_blocks() {
+        use aisdk::core::language_model::LanguageModelResponseContentType as C;
+        use aisdk::core::messages::{AssistantMessage, Message, UserMessage};
+        use aisdk::core::tools::ToolCallInfo;
+
+        let client = make_client();
+
+        let mut info = ToolCallInfo::new("get_weather");
+        info.id("call-1");
+        info.input(serde_json::json!({"city": "SF"}));
+
+        let messages: Messages = vec![
+            Message::User(UserMessage::new("weather?")),
+            Message::Assistant(AssistantMessage::new(C::ToolCall(info), None)),
+        ];
+
+        let request = client.build_request(&messages, None, false, None, None);
+        let assistant = request
+            .messages
+            .iter()
+            .find(|m| m.role == "assistant")
+            .expect("assistant message must be present");
+        let json = serde_json::to_value(&assistant.content).expect("content serializes");
+        let blocks = json.as_array().expect("assistant content is a block array");
+        assert!(!blocks.is_empty());
+        assert!(blocks.iter().any(|b| b["type"] == "tool_use" && b["name"] == "get_weather"));
+    }
+
+    #[test]
+    fn build_request_tool_results_become_tool_result_blocks() {
+        use aisdk::core::language_model::LanguageModelResponseContentType as C;
+        use aisdk::core::messages::{AssistantMessage, Message};
+        use aisdk::core::tools::{ToolCallInfo, ToolDetails, ToolResultInfo};
+
+        let client = make_client();
+
+        let mut info = ToolCallInfo::new("read");
+        info.id("call-9");
+        info.input(serde_json::json!({"path": "/tmp/x"}));
+
+        let messages: Messages = vec![
+            Message::Assistant(AssistantMessage::new(C::ToolCall(info), None)),
+            Message::Tool(ToolResultInfo {
+                tool: ToolDetails { name: "read".into(), id: "call-9".into() },
+                output: Ok(serde_json::json!({"content": "file body"})),
+            }),
+        ];
+
+        let request = client.build_request(&messages, None, false, None, None);
+        let user_msg = &request.messages[1];
+        assert_eq!(user_msg.role, "user");
+        let json = serde_json::to_value(&user_msg.content).expect("content serializes");
+        let blocks = json.as_array().expect("tool result content is a block array");
+        assert_eq!(blocks[0]["type"], "tool_result");
+        assert_eq!(blocks[0]["tool_use_id"], "call-9");
+    }
+
+    #[test]
+    fn build_request_consecutive_same_role_turns_merge() {
+        use aisdk::core::language_model::LanguageModelResponseContentType as C;
+        use aisdk::core::messages::{AssistantMessage, Message, UserMessage};
+        use aisdk::core::tools::ToolCallInfo;
+
+        let client = make_client();
+
+        let mut info = ToolCallInfo::new("search");
+        info.id("call-1");
+        info.input(serde_json::json!({"q": "rust"}));
+
+        let messages: Messages = vec![
+            Message::User(UserMessage::new("check both")),
+            Message::Assistant(AssistantMessage::new(C::Text("On it.".into()), None)),
+            Message::Assistant(AssistantMessage::new(C::ToolCall(info), None)),
+        ];
+
+        let request = client.build_request(&messages, None, false, None, None);
+        assert_eq!(request.messages.len(), 2, "user + merged assistant");
+        let blocks = serde_json::to_value(&request.messages[1].content).expect("serializes");
+        assert_eq!(blocks.as_array().unwrap().len(), 2, "text + tool_use merged");
+    }
+
+    #[test]
+    fn build_request_empty_assistant_skipped() {
+        use aisdk::core::language_model::LanguageModelResponseContentType as C;
+        use aisdk::core::messages::{AssistantMessage, Message, UserMessage};
+
+        let client = make_client();
+        let messages: Messages = vec![
+            Message::User(UserMessage::new("hi")),
+            Message::Assistant(AssistantMessage::new(C::Text(String::new()), None)),
+            Message::Assistant(AssistantMessage::new(C::NotSupported("x".into()), None)),
+        ];
+
+        let request = client.build_request(&messages, None, false, None, None);
+        assert_eq!(request.messages.len(), 1, "empty assistant turns are skipped");
+        assert_eq!(request.messages[0].role, "user");
+    }
+
+    #[test]
+    fn build_request_tools_serialize_with_schema() {
+        use aisdk::core::tools::Tool;
+        use schemars::Schema;
+
+        let client = make_client();
+        let messages: Messages = vec![];
+
+        let input_schema: Schema = serde_json::from_value(serde_json::json!({
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Search query"}
+            }
+        }))
+        .unwrap();
+
+        let tool_list = ToolList::new(vec![Tool {
+            name: "search".into(),
+            description: "Search the web".into(),
+            input_schema,
+            execute: aisdk::core::tools::ToolExecute::from_sync(|_, _| {
+                Ok("ok".to_string())
+            }),
+        }]);
+
+        let request = client.build_request(&messages, Some(&tool_list), false, None, None);
+        let json = serde_json::to_value(&request).expect("request serializes");
+
+        let tools = json["tools"].as_array().expect("tools is an array");
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0]["name"], "search");
+        assert_eq!(tools[0]["description"], "Search the web");
+        assert!(tools[0].get("input_schema").is_some());
+    }
+
+    #[test]
+    fn build_request_reasoned_response_emits_text_blocks() {
+        use aisdk::core::language_model::LanguageModelResponseContentType as C;
+        use aisdk::core::messages::{AssistantMessage, Message};
+        use aisdk::core::tools::ToolCallInfo;
+
+        let client = make_client();
+
+        let mut info = ToolCallInfo::new("search");
+        info.id("call-1");
+        info.input(serde_json::json!({}));
+
+        let messages: Messages = vec![Message::Assistant(AssistantMessage::new(
+            C::ReasonedResponse {
+                reasoning: "let me think".into(),
+                text: "answer".into(),
+                tool_calls: vec![info],
+                extensions: Default::default(),
+            },
+            None,
+        ))];
+
+        let request = client.build_request(&messages, None, false, None, None);
+        let blocks = serde_json::to_value(&request.messages[0].content).expect("serializes");
+        assert_eq!(
+            blocks,
+            serde_json::json!([
+                {"type": "text", "text": "let me think"},
+                {"type": "text", "text": "answer"},
+                {"type": "tool_use", "id": "call-1", "name": "search", "input": {}},
+            ])
+        );
+    }
+
+    #[test]
+    fn build_request_developer_falls_back_to_system() {
+        use aisdk::core::messages::Message;
+
+        let client = make_client();
+        let messages: Messages = vec![Message::Developer("dev msg".to_string())];
+
+        let request = client.build_request(&messages, None, false, None, None);
+        let json = serde_json::to_value(&request).expect("request serializes");
+
+        let system = &json["system"];
+        assert!(system.is_array());
+        assert_eq!(system[0]["text"], "dev msg");
+        assert_eq!(system[0]["cache_control"]["type"], "ephemeral");
+    }
+
+    #[test]
+    fn build_request_developer_does_not_override_existing_system() {
+        use aisdk::core::messages::{Message, SystemMessage};
+
+        let client = make_client();
+        let messages: Messages = vec![
+            Message::System(SystemMessage::new("system first")),
+            Message::Developer("dev msg".to_string()),
+        ];
+
+        let request = client.build_request(&messages, None, false, None, None);
+        let json = serde_json::to_value(&request).expect("request serializes");
+
+        let system = &json["system"];
+        assert!(system.is_array());
+        assert_eq!(system[0]["text"], "system first", "system message takes priority");
+    }
+
+    #[test]
+    fn build_request_empty_tool_id_synthesizes_drift_native_id() {
+        use aisdk::core::language_model::LanguageModelResponseContentType as C;
+        use aisdk::core::messages::{AssistantMessage, Message};
+        use aisdk::core::tools::{ToolCallInfo, ToolDetails, ToolResultInfo};
+
+        let client = make_client();
+
+        let mut info = ToolCallInfo::new("search");
+        // Empty id triggers synthesis
+        info.input(serde_json::json!({}));
+
+        let messages: Messages = vec![
+            Message::Assistant(AssistantMessage::new(C::ToolCall(info), None)),
+            Message::Tool(ToolResultInfo {
+                tool: ToolDetails { name: "search".into(), id: String::new() },
+                output: Ok(serde_json::json!("done")),
+            }),
+        ];
+
+        let request = client.build_request(&messages, None, false, None, None);
+        let assistant_blocks =
+            serde_json::to_value(&request.messages[0].content).expect("serializes");
+        let minted = assistant_blocks[0]["id"].as_str().expect("id minted");
+        assert!(
+            minted.starts_with("toolu_drift_native_"),
+            "placeholder id, got: {minted}"
+        );
+
+        let user_blocks = serde_json::to_value(&request.messages[1].content).expect("serializes");
+        assert_eq!(
+            user_blocks[0]["tool_use_id"], minted,
+            "result references the minted id"
+        );
+    }
+
+    // ========================================================================
+    // response_to_generate_response tests
+    // ========================================================================
+
+    #[test]
+    fn response_to_generate_response_text_and_tool_use() {
+        let client = make_client();
+        let response = NativeResponse {
+            id: "msg_01".into(),
+            content: vec![
+                NativeContentBlock::Text { text: "Let me search.".into() },
+                NativeContentBlock::ToolUse {
+                    id: "toolu_01".into(),
+                    name: "search".into(),
+                    input: serde_json::json!({"q": "rust"}),
+                },
+            ],
+            model: "claude-sonnet-4-5".into(),
+            stop_reason: Some("tool_use".into()),
+            stop_sequence: None,
+            usage: NativeUsage::default(),
+        };
+
+        let result = client.response_to_generate_response(&response);
+        assert!(result.text.contains("Let me search."));
+        assert_eq!(result.tool_calls.len(), 1);
+        assert_eq!(result.tool_calls[0].name, "search");
+    }
+
+    #[test]
+    fn response_to_generate_response_thinking_captured_as_reasoning_content() {
+        let client = make_client();
+        let response = NativeResponse {
+            id: "msg_01".into(),
+            content: vec![
+                NativeContentBlock::Thinking {
+                    thinking: "Let me think about this...".into(),
+                    signature: "sig123".into(),
+                },
+                NativeContentBlock::Text { text: "Here is the answer.".into() },
+            ],
+            model: "claude-sonnet-4-5".into(),
+            stop_reason: Some("end_turn".into()),
+            stop_sequence: None,
+            usage: NativeUsage::default(),
+        };
+
+        let result = client.response_to_generate_response(&response);
+        assert_eq!(
+            result.reasoning_content.as_deref(),
+            Some("Let me think about this...")
+        );
+        assert!(result.text.contains("Here is the answer."));
+    }
+
+    #[test]
+    fn response_to_generate_response_max_tokens_not_finished() {
+        let client = make_client();
+        let response = NativeResponse {
+            id: "msg_01".into(),
+            content: vec![NativeContentBlock::Text { text: "partial...".into() }],
+            model: "claude-sonnet-4-5".into(),
+            stop_reason: Some("max_tokens".into()),
+            stop_sequence: None,
+            usage: NativeUsage::default(),
+        };
+
+        let result = client.response_to_generate_response(&response);
+        assert!(!result.is_finished, "max_tokens stop_reason should not mark finished");
+    }
+
+    #[test]
+    fn response_to_generate_response_usage_fields_mapped() {
+        let client = make_client();
+        let response = NativeResponse {
+            id: "msg_01".into(),
+            content: vec![NativeContentBlock::Text { text: "hello".into() }],
+            model: "claude-sonnet-4-5".into(),
+            stop_reason: Some("end_turn".into()),
+            stop_sequence: None,
+            usage: NativeUsage {
+                input_tokens: 100,
+                output_tokens: 20,
+                cache_creation_input_tokens: 3,
+                cache_read_input_tokens: 5,
+            },
+        };
+
+        let result = client.response_to_generate_response(&response);
+        let usage = result.usage.expect("usage must be Some");
+        assert_eq!(usage.input_tokens, 100);
+        assert_eq!(usage.output_tokens, 20);
+        assert_eq!(usage.cache_creation_tokens, 3);
+        assert_eq!(usage.cache_read_tokens, 5);
+        assert_eq!(usage.total(), 28);
+    }
+
+    #[test]
+    fn response_to_generate_response_end_turn_is_finished() {
+        let client = make_client();
+        let response = NativeResponse {
+            id: "msg_01".into(),
+            content: vec![NativeContentBlock::Text { text: "done".into() }],
+            model: "claude-sonnet-4-5".into(),
+            stop_reason: Some("end_turn".into()),
+            stop_sequence: None,
+            usage: NativeUsage::default(),
+        };
+
+        let result = client.response_to_generate_response(&response);
+        assert!(result.is_finished);
+    }
+
+    #[test]
+    fn response_to_generate_response_stop_sequence_is_finished() {
+        let client = make_client();
+        let response = NativeResponse {
+            id: "msg_01".into(),
+            content: vec![NativeContentBlock::Text { text: "done".into() }],
+            model: "claude-sonnet-4-5".into(),
+            stop_reason: Some("stop_sequence".into()),
+            stop_sequence: None,
+            usage: NativeUsage::default(),
+        };
+
+        let result = client.response_to_generate_response(&response);
+        assert!(result.is_finished);
+    }
+
+    // ========================================================================
+    // SSE tests
+    // ========================================================================
+
+    #[tokio::test]
+    async fn aggregate_sse_stream_collects_text_and_tool_call() {
+        let sse = b"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"reason\"}}\n\n\
+event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n\
+event: content_block_start\ndata: {\"type\":\"content_block_start\",\"content_block\":{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"search\"}}\n\n\
+event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"q\\\":\\\"rust\\\"}\"}}\n\n\
+event: content_block_stop\ndata: {}\n\n";
+
+        let stream = futures::stream::iter(vec![Ok::<bytes::Bytes, DriftProviderError>(
+            bytes::Bytes::from_static(sse),
+        )]);
+        let (sink, mut rx) = tokio::sync::mpsc::unbounded_channel::<crate::StreamDelta>();
+
+        let out = AnthropicNativeClient::aggregate_sse_stream(Box::pin(stream), &sink)
+            .await
+            .expect("aggregate ok");
+
+        assert_eq!(out.text, "hi");
+        assert_eq!(out.reasoning_content.as_deref(), Some("reason"));
+        assert_eq!(out.tool_calls.len(), 1);
+        assert_eq!(out.tool_calls[0].name, "search");
+        assert_eq!(out.tool_calls[0].id.as_deref(), Some("t1"));
+        assert_eq!(out.tool_calls[0].arguments, serde_json::json!({ "q": "rust" }));
+
+        let mut deltas = Vec::new();
+        while let Ok(d) = rx.try_recv() {
+            deltas.push(d);
+        }
+        assert_eq!(
+            deltas,
+            vec![
+                crate::StreamDelta::Reasoning("reason".into()),
+                crate::StreamDelta::Text("hi".into()),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn aggregate_sse_stream_max_tokens_with_no_text_returns_err() {
+        let sse = b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":100,\"output_tokens\":1}}}\n\n\
+event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"let me think\"}}\n\n\
+event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":4096}}\n\n\
+event: message_stop\ndata: {}\n\n";
+
+        let stream = futures::stream::iter(vec![Ok::<bytes::Bytes, DriftProviderError>(
+            bytes::Bytes::from_static(sse),
+        )]);
+        let (sink, _rx) = tokio::sync::mpsc::unbounded_channel::<crate::StreamDelta>();
+
+        let err = AnthropicNativeClient::aggregate_sse_stream(Box::pin(stream), &sink)
+            .await
+            .expect_err("max_tokens with no visible output must yield Err");
+        let msg = err.to_string();
+        assert!(
+            matches!(err, DriftProviderError::MaxTokensNoOutput(_)),
+            "expected MaxTokensNoOutput, got: {msg}"
+        );
+        assert!(msg.contains("max_tokens"), "error must name the cause, got: {msg}");
+    }
+
+    #[tokio::test]
+    async fn aggregate_sse_stream_captures_usage() {
+        let sse = b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":50,\"cache_creation_input_tokens\":7,\"cache_read_input_tokens\":3,\"output_tokens\":1}}}\n\n\
+event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n\
+event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":12}}\n\n\
+event: message_stop\ndata: {}\n\n";
+
+        let stream = futures::stream::iter(vec![Ok::<bytes::Bytes, DriftProviderError>(
+            bytes::Bytes::from_static(sse),
+        )]);
+        let (sink, _rx) = tokio::sync::mpsc::unbounded_channel::<crate::StreamDelta>();
+
+        let out = AnthropicNativeClient::aggregate_sse_stream(Box::pin(stream), &sink)
+            .await
+            .expect("aggregate ok");
+
+        let usage = out.usage.expect("streaming usage should be captured");
+        assert_eq!(usage.input_tokens, 50);
+        assert_eq!(usage.cache_creation_tokens, 7);
+        assert_eq!(usage.cache_read_tokens, 3);
+        assert_eq!(usage.output_tokens, 12);
+        assert_eq!(usage.total(), 3 + 7 + 12);
+    }
+
+    #[test]
+    fn parse_next_sse_event_single() {
+        let sse_data = b"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"Hello\"}}\n\n";
+        let mut buffer = sse_data.to_vec();
+
+        let result = parse_next_sse_event(&mut buffer);
+        assert!(result.is_some());
+        let (event, data) = result.unwrap();
+        assert_eq!(event, "content_block_delta");
+        assert!(data.contains("\"text\":\"Hello\""));
+        assert!(buffer.is_empty());
+    }
+
+    #[test]
+    fn parse_next_sse_event_incomplete() {
+        let sse_data = b"event: content_block_delta\ndata: {\"type\":\"content_block_delta\"";
+        let mut buffer = sse_data.to_vec();
+
+        let result = parse_next_sse_event(&mut buffer);
+        assert!(result.is_none());
+        assert_eq!(buffer.len(), sse_data.len());
+    }
+
+    #[test]
+    fn parse_next_sse_event_skips_keepalive_before_real_event() {
+        let sse = b": ping\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"Hi\"}}\n\n";
+        let mut buffer = sse.to_vec();
+
+        let result = parse_next_sse_event(&mut buffer);
+        assert!(result.is_some(), "real event behind a keep-alive must still be parsed");
+        let (event, data) = result.unwrap();
+        assert_eq!(event, "content_block_delta");
+        assert!(data.contains("\"text\":\"Hi\""));
+    }
+
+    #[test]
+    fn classify_sse_delta_distinguishes_all_kinds() {
+        let text = r#"{"type":"content_block_delta","delta":{"type":"text_delta","text":"Hi"}}"#;
+        assert_eq!(
+            classify_sse_delta("content_block_delta", text),
+            Some(SseDelta::Text("Hi".into()))
+        );
+
+        let think =
+            r#"{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"hmm"}}"#;
+        assert_eq!(
+            classify_sse_delta("content_block_delta", think),
+            Some(SseDelta::Reasoning("hmm".into()))
+        );
+
+        let start = r#"{"type":"content_block_start","content_block":{"type":"tool_use","id":"t1","name":"search"}}"#;
+        assert_eq!(
+            classify_sse_delta("content_block_start", start),
+            Some(SseDelta::ToolUseStart { id: "t1".into(), name: "search".into() })
+        );
+
+        let input = r#"{"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":"{\"q\":"}}"#;
+        assert_eq!(
+            classify_sse_delta("content_block_delta", input),
+            Some(SseDelta::ToolInputJson("{\"q\":".into()))
+        );
+
+        assert_eq!(classify_sse_delta("content_block_stop", "{}"), Some(SseDelta::BlockStop));
+        assert_eq!(classify_sse_delta("message_stop", "{}"), None);
+    }
+
+    #[test]
+    fn handle_sse_event_content_block_delta() {
+        let data = "{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"Hello World\"}}";
+        let result = handle_sse_event("content_block_delta", data);
+        assert_eq!(result, Some("Hello World".to_string()));
+    }
+
+    #[test]
+    fn handle_sse_event_empty_text() {
+        let data =
+            "{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"\"}}";
+        let result = handle_sse_event("content_block_delta", data);
+        assert_eq!(result, None);
+    }
+
+    #[test]
+    fn handle_sse_event_ignores_other_events() {
+        let events = [
+            "message_start",
+            "content_block_start",
+            "content_block_stop",
+            "message_delta",
+            "message_stop",
+            "ping",
+            "unknown_event",
+        ];
+        for event in events.iter() {
+            let result = handle_sse_event(event, "{}");
+            assert_eq!(result, None);
+        }
+    }
+
+    // ========================================================================
+    // HTTP helper tests
+    // ========================================================================
+
+    #[test]
+    fn build_http_client_without_proxy() {
+        let client = make_client();
+        let result = client.build_http_client();
+        assert!(result.is_ok(), "client without proxy should build: {:?}", result.err());
+    }
+
+    #[test]
+    fn build_http_client_with_http_proxy() {
+        let client = make_client().with_http_proxy("http://127.0.0.1:7890".into());
+        let result = client.build_http_client();
+        assert!(result.is_ok(), "client with proxy should build: {:?}", result.err());
+    }
+
+    #[test]
+    fn messages_url_includes_beta_true() {
+        let client = make_client();
+        let url = client.messages_url();
+        assert!(url.contains("?beta=true"));
+        assert!(url.contains("/messages"));
+    }
+
+    #[test]
+    fn messages_url_handles_trailing_slash() {
+        let client = AnthropicNativeClient::new(
+            "https://api.anthropic.com/".into(),
+            "oat-token".into(),
+            "claude-sonnet-4-5".into(),
+        );
+        let url = client.messages_url();
+        assert_eq!(url, "https://api.anthropic.com/messages?beta=true");
+        assert!(!url.contains("//messages"), "no double slash, got: {url}");
+    }
+
+    #[test]
+    fn sse_parser_state_default() {
+        let state = SseParserState::default();
+        assert!(state.buffer.is_empty());
+    }
+
+    #[tokio::test]
+    async fn aggregate_sse_stream_error_event_returns_err() {
+        let sse = b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{}}\n\n\
+event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n";
+
+        let stream = futures::stream::iter(vec![Ok::<bytes::Bytes, DriftProviderError>(
+            bytes::Bytes::from_static(sse),
+        )]);
+        let (sink, _rx) = tokio::sync::mpsc::unbounded_channel::<crate::StreamDelta>();
+
+        let err = AnthropicNativeClient::aggregate_sse_stream(Box::pin(stream), &sink)
+            .await
+            .expect_err("in-stream error event must yield Err");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("overloaded_error"),
+            "error must carry the original payload, got: {msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn aggregate_sse_stream_end_turn_stop_reason_is_ok() {
+        let sse = b"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"done\"}}\n\n\
+event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":5}}\n\n\
+event: message_stop\ndata: {}\n\n";
+
+        let stream = futures::stream::iter(vec![Ok::<bytes::Bytes, DriftProviderError>(
+            bytes::Bytes::from_static(sse),
+        )]);
+        let (sink, _rx) = tokio::sync::mpsc::unbounded_channel::<crate::StreamDelta>();
+
+        let out = AnthropicNativeClient::aggregate_sse_stream(Box::pin(stream), &sink)
+            .await
+            .expect("end_turn must remain Ok");
+        assert_eq!(out.text, "done");
+    }
+
+    #[tokio::test]
+    async fn aggregate_sse_stream_max_tokens_with_partial_text_keeps_output() {
+        let sse = b"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"partial answer\"}}\n\n\
+event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":4096}}\n\n\
+event: message_stop\ndata: {}\n\n";
+
+        let stream = futures::stream::iter(vec![Ok::<bytes::Bytes, DriftProviderError>(
+            bytes::Bytes::from_static(sse),
+        )]);
+        let (sink, _rx) = tokio::sync::mpsc::unbounded_channel::<crate::StreamDelta>();
+
+        let out = AnthropicNativeClient::aggregate_sse_stream(Box::pin(stream), &sink)
+            .await
+            .expect("truncated response with text must stay Ok");
+        assert_eq!(out.text, "partial answer");
+    }
+
+    #[test]
+    fn parse_next_sse_event_partial_then_complete() {
+        let partial = b"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"Hi\"}}\n";
+        let mut buffer = partial.to_vec();
+
+        let result = parse_next_sse_event(&mut buffer);
+        assert!(result.is_none());
+
+        buffer.extend_from_slice(b"\n");
+
+        let result = parse_next_sse_event(&mut buffer);
+        assert!(result.is_some());
+        let (event, data) = result.unwrap();
+        assert_eq!(event, "content_block_delta");
+        assert!(data.contains("\"text\":\"Hi\""));
+    }
+
+    #[test]
+    fn parse_next_sse_event_multiple_events() {
+        let sse_data = b"event: message_start\ndata: {\"type\":\"message_start\"}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"World\"}}\n\n";
+        let mut buffer = sse_data.to_vec();
+
+        let (event1, data1) = parse_next_sse_event(&mut buffer).expect("first event");
+        assert_eq!(event1, "message_start");
+        assert!(data1.contains("message_start"));
+
+        let (event2, data2) = parse_next_sse_event(&mut buffer).expect("second event");
+        assert_eq!(event2, "content_block_delta");
+        assert!(data2.contains("\"text\":\"World\""));
+        assert!(buffer.is_empty());
+    }
+}
