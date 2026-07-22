@@ -1850,7 +1850,9 @@ impl AcpServer {
                     "per-turn token usage"
                 );
 
-                Self::send_usage_update(&state, session_id, usage, &usage_sink).await;
+                Self::send_usage_update(
+                    &state, session_id, usage, response.model_used.as_deref(), &usage_sink,
+                ).await;
             }
 
             // Partition schema-only special tools from normal tool calls. The
@@ -2650,6 +2652,7 @@ impl AcpServer {
         state: &ServerState,
         session_id: &DriftSessionId,
         usage: &drift_provider::TokenUsage,
+        model_used: Option<&str>,
         sink: &Option<tokio::sync::mpsc::UnboundedSender<SessionNotification>>,
     ) {
         let sink = match sink {
@@ -2677,6 +2680,9 @@ impl AcpServer {
         meta.insert("inputHuman".into(), format_token_count(usage.input_tokens).into());
         meta.insert("outputHuman".into(), format_token_count(usage.output_tokens).into());
         meta.insert("turnTotalHuman".into(), format_token_count(usage.total()).into());
+        if let Some(m) = model_used {
+            meta.insert("model".into(), m.into());
+        }
         meta.insert(
             "sessionTotalTokensHuman".into(),
             format_token_count(totals.total_tokens).into(),
@@ -8853,6 +8859,7 @@ steps:
             is_finished: false,
             reasoning_content: None,
             usage: None,
+            model_used: None,
         };
         let final_resp = GenerateResponse { text: "done".into(), ..Default::default() };
 
@@ -8927,6 +8934,7 @@ steps:
                 cache_read_tokens: 5,
                 cache_creation_tokens: 3,
             }),
+            model_used: None,
             reasoning_content: None,
         };
         let final_resp = GenerateResponse { text: "done".into(), ..Default::default() };
@@ -9139,6 +9147,7 @@ steps:
             is_finished: false,
             usage: None,
             reasoning_content: None,
+            model_used: None,
         };
         let final_resp = GenerateResponse { text: "done".into(), ..Default::default() };
 
@@ -9243,7 +9252,7 @@ steps:
         };
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<SessionNotification>();
-        AcpServer::send_usage_update(&state, &session_id, &usage, &Some(tx)).await;
+        AcpServer::send_usage_update(&state, &session_id, &usage, None, &Some(tx)).await;
 
         let notification = rx.try_recv().expect("a usage update must be emitted");
         match notification.update {
@@ -9311,7 +9320,7 @@ steps:
         };
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<SessionNotification>();
-        AcpServer::send_usage_update(&state, &session_id, &usage, &Some(tx)).await;
+        AcpServer::send_usage_update(&state, &session_id, &usage, None, &Some(tx)).await;
 
         let notification = rx.try_recv().expect("a usage update must be emitted");
         match notification.update {
@@ -9478,6 +9487,7 @@ steps:
             is_finished: false,
             usage: None,
             reasoning_content: None,
+            model_used: None,
         };
         let final_resp = GenerateResponse { text: "done".into(), ..Default::default() };
         let mock = MockProvider::new(vec![first, final_resp]);
@@ -9568,6 +9578,7 @@ steps:
             is_finished: false,
             usage: None,
             reasoning_content: None,
+            model_used: None,
         };
         let final_resp = GenerateResponse { text: "done".into(), ..Default::default() };
         let mock = MockProvider::new(vec![first, final_resp]);
@@ -9666,6 +9677,7 @@ steps:
             is_finished: false,
             usage: None,
             reasoning_content: None,
+            model_used: None,
         };
         let final_resp = GenerateResponse {
             text: "workflow done".into(),
@@ -9838,6 +9850,7 @@ steps:
             is_finished: false,
             reasoning_content: None,
             usage: None,
+            model_used: None,
         };
         let mut q = std::collections::VecDeque::new();
         q.push_back(Ok(ok_text("keep")));
@@ -10157,6 +10170,7 @@ steps:
             is_finished: false,
             reasoning_content: None,
             usage: None,
+            model_used: None,
         };
         let mut q = std::collections::VecDeque::new();
         q.push_back(Err(rate_limit_err()));
@@ -10236,6 +10250,7 @@ steps:
             is_finished: false,
             reasoning_content: None,
             usage: None,
+            model_used: None,
         }
     }
 
@@ -10467,6 +10482,7 @@ steps:
             is_finished: false,
             reasoning_content: None,
             usage: None,
+            model_used: None,
         };
         // Turn 2: close the item (id 1) so no open items remain. This keeps
         // the test focused on interception + persistence.
@@ -10486,6 +10502,7 @@ steps:
             is_finished: false,
             reasoning_content: None,
             usage: None,
+            model_used: None,
         };
         // Turn 3: no tool calls -> text "done", turn ends (no open items).
         let final_resp = GenerateResponse { text: "done".into(), ..Default::default() };
@@ -10559,6 +10576,7 @@ steps:
             is_finished: false,
             reasoning_content: None,
             usage: None,
+            model_used: None,
         }));
         q.push_back(Ok(ok_text("SUMMARY OF EARLIER MESSAGES")));
         q.push_back(Ok(ok_text("done")));

@@ -48,6 +48,7 @@ fn render_usage_update(usage: &UsageUpdate, use_color: bool) -> String {
             .map(format_token_count).unwrap_or_else(|| "?".to_string());
         let cache_read = meta.get("cacheRead").and_then(|v| v.as_u64())
             .map(format_token_count).unwrap_or_else(|| "?".to_string());
+        let model = meta.get("model").and_then(|v| v.as_str()).unwrap_or("");
 
         let ctx_part = if usage.size == 0 {
             format!("{used} ctx")
@@ -57,7 +58,7 @@ fn render_usage_update(usage: &UsageUpdate, use_color: bool) -> String {
         };
 
         let line = format!(
-            "📊 Tokens: {input} in · {output} out | cache +{cache_new} new · {cache_read} hit | {ctx_part}"
+            "📊 {model} {input} in · {output} out | cache +{cache_new} new · {cache_read} hit | {ctx_part}"
         );
 
         let at_limit = usage.size > 0 && (usage.used * 100 / usage.size) >= 90;
