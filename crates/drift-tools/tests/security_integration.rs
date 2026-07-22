@@ -7,8 +7,8 @@
 //! features (allow/deny enforcement, recursive deny-skip, symlink-aware
 //! canonicalization, and private-network blocking) behave end-to-end.
 
-use drift_core::permissions::PermissionSet;
 use drift_core::SessionContext;
+use drift_core::permissions::PermissionSet;
 use drift_tools::{FileGrepTool, FileReadTool, ToolRegistry, WebFetchTool};
 use serde_json::json;
 use tempfile::tempdir;
@@ -33,7 +33,8 @@ fn file_read_allow_deny_enforced_through_registry() {
 
     let allowed_input =
         json!({ "path": allowed.to_string_lossy(), "start_line": 1, "end_line": 1 });
-    let ok = registry.execute_checked("file_read", &allowed_input, &SessionContext::test()).unwrap();
+    let ok =
+        registry.execute_checked("file_read", &allowed_input, &SessionContext::test()).unwrap();
     assert_eq!(ok["content"].as_str().unwrap(), "visible line");
 
     let denied_input = json!({ "path": secret.to_string_lossy(), "start_line": 1, "end_line": 1 });
@@ -64,7 +65,8 @@ fn file_grep_skips_denied_subpath_through_registry() {
         "fs:read:{}*",
         base.to_string_lossy()
     )]));
-    let baseline = allow_only.execute_checked("file_grep", &input, &SessionContext::test()).unwrap();
+    let baseline =
+        allow_only.execute_checked("file_grep", &input, &SessionContext::test()).unwrap();
     assert_eq!(baseline["total_files"].as_u64().unwrap(), 2);
 
     // Explicit deny on the secret/ subtree: only the public file survives.
@@ -75,7 +77,8 @@ fn file_grep_skips_denied_subpath_through_registry() {
     perms.deny(format!("fs:read:{}*", secret_dir.to_string_lossy()));
     denied_registry.set_permissions(perms);
 
-    let result = denied_registry.execute_checked("file_grep", &input, &SessionContext::test()).unwrap();
+    let result =
+        denied_registry.execute_checked("file_grep", &input, &SessionContext::test()).unwrap();
     assert_eq!(result["total_files"].as_u64().unwrap(), 1);
     let only = result["files"][0]["file"].as_str().unwrap();
     assert!(only.contains("public.txt"));

@@ -24,7 +24,9 @@ struct SonnetRequest {
 }
 
 /// Build a full Anthropic tool schema from a drift Tool.
-fn drift_tool_to_anthropic_schema(tool: &(dyn drift_tools::Tool + Send + Sync)) -> serde_json::Value {
+fn drift_tool_to_anthropic_schema(
+    tool: &(dyn drift_tools::Tool + Send + Sync),
+) -> serde_json::Value {
     serde_json::json!({
         "name": tool.name(),
         "description": tool.description(),
@@ -117,8 +119,8 @@ async fn test_sonnet(body: &SonnetRequest) -> Result<u16, String> {
 #[tokio::test]
 #[ignore = "requires ANTHROPIC_NATIVE_TEST_TOKEN env var"]
 async fn detect_sonnet_gate_with_drift_tools() {
-    let _ = env::var("ANTHROPIC_NATIVE_TEST_TOKEN")
-        .expect("ANTHROPIC_NATIVE_TEST_TOKEN must be set");
+    let _ =
+        env::var("ANTHROPIC_NATIVE_TEST_TOKEN").expect("ANTHROPIC_NATIVE_TEST_TOKEN must be set");
 
     // Use a base system prompt similar to drift's coding agent
     let base_system = "You are drift, an interactive CLI agent that helps users \
@@ -183,7 +185,5 @@ async fn detect_sonnet_gate_with_drift_tools() {
     // Drift's context_total() = input + cache_read + output.
     // The typical first-request input is dominated by the JSON body.
     // With cache_control, cached reads reduce subsequent input.
-    println!(
-        "Recommendation: set PROBE_INTERVAL based on ~{min_kb}KB minimum body size",
-    );
+    println!("Recommendation: set PROBE_INTERVAL based on ~{min_kb}KB minimum body size",);
 }

@@ -1,8 +1,8 @@
 //! Shell execution tool for the Drift AI agent.
 
 use crate::{Tool, ToolError, expand_tilde};
-use drift_core::permissions::Permission;
 use drift_core::SessionContext;
+use drift_core::permissions::Permission;
 use std::io::Read;
 use std::process::{Child, Command, Stdio};
 use std::thread;

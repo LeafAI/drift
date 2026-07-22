@@ -2251,7 +2251,8 @@ mod tests {
         registry.register("tool2", TestTool2);
         let registry = Arc::new(registry);
 
-        let tool_list = create_filtered_tool_list_from_registry(&registry, None, SessionContext::test());
+        let tool_list =
+            create_filtered_tool_list_from_registry(&registry, None, SessionContext::test());
         let tools = tool_list.tools.lock().unwrap();
 
         assert_eq!(tools.len(), 2);
@@ -2320,7 +2321,11 @@ mod tests {
         let registry = Arc::new(registry);
 
         let filter = vec!["tool1".to_string(), "tool3".to_string()];
-        let tool_list = create_filtered_tool_list_from_registry(&registry, Some(&filter), SessionContext::test());
+        let tool_list = create_filtered_tool_list_from_registry(
+            &registry,
+            Some(&filter),
+            SessionContext::test(),
+        );
         let tools = tool_list.tools.lock().unwrap();
 
         assert_eq!(tools.len(), 2);
@@ -2357,7 +2362,11 @@ mod tests {
         let registry = Arc::new(registry);
 
         let filter = Vec::new();
-        let tool_list = create_filtered_tool_list_from_registry(&registry, Some(&filter), SessionContext::test());
+        let tool_list = create_filtered_tool_list_from_registry(
+            &registry,
+            Some(&filter),
+            SessionContext::test(),
+        );
         let tools = tool_list.tools.lock().unwrap();
 
         assert!(tools.is_empty());
@@ -2390,7 +2399,11 @@ mod tests {
         let registry = Arc::new(registry);
 
         let filter = vec!["nonexistent".to_string()];
-        let tool_list = create_filtered_tool_list_from_registry(&registry, Some(&filter), SessionContext::test());
+        let tool_list = create_filtered_tool_list_from_registry(
+            &registry,
+            Some(&filter),
+            SessionContext::test(),
+        );
         let tools = tool_list.tools.lock().unwrap();
 
         assert!(tools.is_empty());

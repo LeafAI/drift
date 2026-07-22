@@ -1,8 +1,8 @@
 //! Directory tools for the Drift AI agent.
 
 use crate::{Tool, ToolError, expand_tilde, fs_read_perm, fs_write_perm};
-use drift_core::permissions::Permission;
 use drift_core::SessionContext;
+use drift_core::permissions::Permission;
 use std::path::Path;
 
 /// Creates a directory (and parent directories if needed) at the given path.

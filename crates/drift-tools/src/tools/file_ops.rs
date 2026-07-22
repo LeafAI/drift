@@ -1,8 +1,8 @@
 //! File operation tools for the Drift AI agent.
 
 use crate::{Tool, ToolError, expand_tilde, fs_read_perm, fs_write_perm, normalize_path_lexically};
-use drift_core::permissions::{Permission, PermissionSet};
 use drift_core::SessionContext;
+use drift_core::permissions::{Permission, PermissionSet};
 use glob::glob;
 use std::path::Path;
 
@@ -867,14 +867,17 @@ mod tests {
             "fs:read:{}*",
             normalize_path_lexically(&dir.path().to_string_lossy())
         )]);
-        let allow_only_result =
-            FileGlobTool.execute_with_permissions(&input, Some(&allow_only), &SessionContext::test()).unwrap();
+        let allow_only_result = FileGlobTool
+            .execute_with_permissions(&input, Some(&allow_only), &SessionContext::test())
+            .unwrap();
         assert_eq!(allow_only_result["count"].as_u64().unwrap(), 2);
 
         // Explicit sub-path deny subtracts the secret/ match.
         let mut denied = allow_only.clone();
         denied.deny(format!("fs:read:{}*", normalize_path_lexically(&subdir.to_string_lossy())));
-        let denied_result = FileGlobTool.execute_with_permissions(&input, Some(&denied), &SessionContext::test()).unwrap();
+        let denied_result = FileGlobTool
+            .execute_with_permissions(&input, Some(&denied), &SessionContext::test())
+            .unwrap();
         assert_eq!(denied_result["count"].as_u64().unwrap(), 1);
         let matches = denied_result["matches"].as_array().unwrap();
         assert!(matches.iter().any(|m| m.as_str().unwrap().contains("root.txt")));
