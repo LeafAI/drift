@@ -21,6 +21,7 @@ use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 
 mod anthropic_compat;
+mod anthropic_native;
 pub mod rate_limiter;
 pub mod retry;
 pub use rate_limiter::{RateLimitError, RateLimiter};
