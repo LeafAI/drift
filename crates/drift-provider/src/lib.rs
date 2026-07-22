@@ -508,6 +508,13 @@ const MAX_TOKENS_WINDOW_DIVISOR: u32 = 8;
 const MIN_DERIVED_MAX_TOKENS: u32 = 4096;
 const MAX_DERIVED_MAX_TOKENS: u32 = 32768;
 
+/// Default Anthropic-Beta header value, sourced from Claude Code's current
+/// beta feature set. Required for OAuth bearer tokens to access Sonnet-class
+/// models. When this falls out of date (Anthropic returns 400/429), capture
+/// the latest header from Claude Code traffic via the transparent proxy and
+/// set `anthropic_beta` in the provider config.
+pub(crate) const ANTHROPIC_BETA_DEFAULT: &str = "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,redact-thinking-2026-02-12,thinking-token-count-2026-05-13,context-management-2025-06-27,prompt-caching-scope-2026-01-05,mid-conversation-system-2026-04-07,advisor-tool-2026-03-01,advanced-tool-use-2025-11-20,effort-2025-11-24,extended-cache-ttl-2025-04-11,cache-diagnosis-2026-04-07";
+
 /// Configuration for creating a DriftProvider instance.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DriftProviderConfig {
@@ -572,6 +579,12 @@ pub struct DriftProviderConfig {
     /// "bearer" sends `Authorization: Bearer <token>` (for OAuth tokens).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_type: Option<String>,
+
+    /// Anthropic-Beta header value. Defaults to the Claude Code beta feature
+    /// set. Set explicitly to update without recompiling. Only meaningful for
+    /// `provider_type: "anthropic"` with `auth_type: "bearer"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anthropic_beta: Option<String>,
 }
 
 impl DriftProviderConfig {
@@ -590,6 +603,7 @@ impl DriftProviderConfig {
             http_proxy: None,
             https_proxy: None,
             auth_type: None,
+            anthropic_beta: None,
         }
     }
 
@@ -654,6 +668,12 @@ impl DriftProviderConfig {
     /// Sets the authentication type ("api-key" or "bearer").
     pub fn with_auth_type(mut self, auth_type: impl Into<String>) -> Self {
         self.auth_type = Some(auth_type.into());
+        self
+    }
+
+    /// Sets the Anthropic-Beta header value (Anthropic OAuth provider only).
+    pub fn with_anthropic_beta(mut self, beta: impl Into<String>) -> Self {
+        self.anthropic_beta = Some(beta.into());
         self
     }
 
