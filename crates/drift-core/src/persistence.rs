@@ -1333,10 +1333,8 @@ mod tests {
         assert_eq!(lines.len(), 5);
 
         // Deserialize and verify each line.
-        let events: Vec<ProviderIoEvent> = lines
-            .iter()
-            .map(|l| serde_json::from_str(l).unwrap())
-            .collect();
+        let events: Vec<ProviderIoEvent> =
+            lines.iter().map(|l| serde_json::from_str(l).unwrap()).collect();
 
         // Chunk 1: reasoning_delta
         match &events[0] {

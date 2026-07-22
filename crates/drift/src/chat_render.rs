@@ -44,10 +44,16 @@ fn render_usage_update(usage: &UsageUpdate, use_color: bool) -> String {
     if let Some(ref meta) = usage.meta {
         let input = meta.get("inputHuman").and_then(|v| v.as_str()).unwrap_or("?");
         let output = meta.get("outputHuman").and_then(|v| v.as_str()).unwrap_or("?");
-        let cache_new = meta.get("cacheNew").and_then(|v| v.as_u64())
-            .map(format_token_count).unwrap_or_else(|| "?".to_string());
-        let cache_read = meta.get("cacheRead").and_then(|v| v.as_u64())
-            .map(format_token_count).unwrap_or_else(|| "?".to_string());
+        let cache_new = meta
+            .get("cacheNew")
+            .and_then(|v| v.as_u64())
+            .map(format_token_count)
+            .unwrap_or_else(|| "?".to_string());
+        let cache_read = meta
+            .get("cacheRead")
+            .and_then(|v| v.as_u64())
+            .map(format_token_count)
+            .unwrap_or_else(|| "?".to_string());
         let model = meta.get("model").and_then(|v| v.as_str()).unwrap_or("");
 
         let ctx_part = if usage.size == 0 {

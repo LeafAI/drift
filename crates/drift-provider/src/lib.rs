@@ -197,6 +197,13 @@ impl TokenUsage {
     pub fn total(&self) -> u64 {
         self.cache_read_tokens + self.cache_creation_tokens + self.output_tokens
     }
+
+    /// Total tokens occupying the context window: input + cache_read + output.
+    /// input includes both new and cached tokens; cache_read is the subset
+    /// already cached (counted in input too, but shown separately for billing).
+    pub fn context_total(&self) -> u64 {
+        self.input_tokens + self.cache_read_tokens + self.output_tokens
+    }
 }
 
 /// An incremental piece of model output produced while streaming.
@@ -524,7 +531,9 @@ const MAX_TOKENS_WINDOW_DIVISOR: u32 = 8;
 /// itself triggers an API-side rejection.
 const MIN_DERIVED_MAX_TOKENS: u32 = 4096;
 
-fn default_warmup_turns() -> usize { 3 }
+fn default_warmup_turns() -> usize {
+    3
+}
 const MAX_DERIVED_MAX_TOKENS: u32 = 32768;
 
 /// Default Anthropic-Beta header value, sourced from Claude Code's current
@@ -882,10 +891,8 @@ impl DriftProvider {
                 "api_key for Anthropic native (bearer) provider".into(),
             )
         })?;
-        let base_url = config
-            .base_url
-            .clone()
-            .unwrap_or_else(|| "https://api.anthropic.com/v1".to_string());
+        let base_url =
+            config.base_url.clone().unwrap_or_else(|| "https://api.anthropic.com/v1".to_string());
 
         let mut client =
             anthropic_native::AnthropicNativeClient::new(base_url, api_key, config.model.clone());
@@ -1793,8 +1800,7 @@ mod tests {
     #[test]
     fn test_effective_max_tokens_derivation_is_clamped() {
         // Small window: 16_000 / 8 = 2_000, floored to 4_096.
-        let config =
-            DriftProviderConfig::new("openai", "gpt-4o-mini").with_context_window(16_000);
+        let config = DriftProviderConfig::new("openai", "gpt-4o-mini").with_context_window(16_000);
         assert_eq!(config.effective_max_tokens(), Some(4096));
 
         // Huge window: 1_000_000 / 8 = 125_000, capped at 32_768.

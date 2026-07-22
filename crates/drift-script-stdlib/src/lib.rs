@@ -104,7 +104,7 @@ impl BindingRegistry {
         self.register_module("log", log::all_bindings());
     }
 
-fn register_process(&mut self) {
+    fn register_process(&mut self) {
         self.register_module("process", process::all_bindings());
     }
 

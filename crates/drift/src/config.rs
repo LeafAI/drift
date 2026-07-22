@@ -205,7 +205,6 @@ pub struct ProviderConfig {
     pub compaction: CompactionConfig,
 }
 
-
 impl ProviderConfig {
     /// Returns the effective provider type: explicit `type` field, or the key name.
     pub fn effective_type(&self, key_name: &str) -> String {
@@ -287,10 +286,18 @@ pub struct MemoryConfig {
 }
 
 impl MemoryConfig {
-    fn default_global_capacity() -> usize { 50 }
-    fn default_user_capacity() -> usize { 200 }
-    fn default_project_capacity() -> usize { 500 }
-    fn default_session_capacity() -> usize { 100 }
+    fn default_global_capacity() -> usize {
+        50
+    }
+    fn default_user_capacity() -> usize {
+        200
+    }
+    fn default_project_capacity() -> usize {
+        500
+    }
+    fn default_session_capacity() -> usize {
+        100
+    }
 }
 
 impl Default for MemoryConfig {
@@ -821,9 +828,7 @@ profiles:
       FOO: "bar"
 "#;
         let cfg: DriftConfig = serde_yaml::from_str(yaml).unwrap();
-        let (hp, hsp, env) = cfg
-            .resolve_profiles(&["cn".into()])
-            .expect("should resolve");
+        let (hp, hsp, env) = cfg.resolve_profiles(&["cn".into()]).expect("should resolve");
         assert_eq!(hp.as_deref(), Some("http://127.0.0.1:7890"));
         assert!(hsp.is_none());
         assert_eq!(env.get("FOO").map(|s| s.as_str()), Some("bar"));
@@ -844,9 +849,8 @@ profiles:
       EXTRA: "from-b-too"
 "#;
         let cfg: DriftConfig = serde_yaml::from_str(yaml).unwrap();
-        let (hp, _hsp, env) = cfg
-            .resolve_profiles(&["a".into(), "b".into()])
-            .expect("should resolve");
+        let (hp, _hsp, env) =
+            cfg.resolve_profiles(&["a".into(), "b".into()]).expect("should resolve");
         // b wins (later in list)
         assert_eq!(hp.as_deref(), Some("http://b:2222"));
         assert_eq!(env.get("KEY").map(|s| s.as_str()), Some("from-b"));
@@ -856,9 +860,7 @@ profiles:
     #[test]
     fn test_resolve_profiles_unknown_error() {
         let cfg = DriftConfig::default();
-        let err = cfg
-            .resolve_profiles(&["nonexistent".into()])
-            .expect_err("should fail");
+        let err = cfg.resolve_profiles(&["nonexistent".into()]).expect_err("should fail");
         assert!(err.contains("nonexistent"), "got: {err}");
     }
 

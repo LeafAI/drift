@@ -363,14 +363,10 @@ pub(crate) fn build_tool_registry(
     if let Some(ref mem) = memory_binding {
         tool_registry.register("memory_add", memory_tools::MemoryAddTool::new(Arc::clone(mem)));
         tool_registry.register("memory_list", memory_tools::MemoryListTool::new(Arc::clone(mem)));
-        tool_registry.register(
-            "memory_delete",
-            memory_tools::MemoryDeleteTool::new(Arc::clone(mem)),
-        );
-        tool_registry.register(
-            "memory_promote",
-            memory_tools::MemoryPromoteTool::new(Arc::clone(mem)),
-        );
+        tool_registry
+            .register("memory_delete", memory_tools::MemoryDeleteTool::new(Arc::clone(mem)));
+        tool_registry
+            .register("memory_promote", memory_tools::MemoryPromoteTool::new(Arc::clone(mem)));
     }
     tool_registry
 }
@@ -654,7 +650,8 @@ async fn run_loops(args: LoopsArgs) -> Result<(), Box<dyn Error>> {
             provider_config = provider_config.with_api_key(k);
         }
 
-        if let Some(auth_type) = cfg.providers.get(&provider_name).and_then(|p| p.auth_type.clone()) {
+        if let Some(auth_type) = cfg.providers.get(&provider_name).and_then(|p| p.auth_type.clone())
+        {
             provider_config = provider_config.with_auth_type(auth_type);
         }
 

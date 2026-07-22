@@ -82,27 +82,27 @@ fn assistant_content_blocks(
 ) -> Vec<AnthropicCompatRequestBlock> {
     use aisdk::core::language_model::LanguageModelResponseContentType as C;
 
-    let text_block =
-        |text: &str| (!text.is_empty()).then(|| AnthropicCompatRequestBlock::Text {
-            text: text.to_string(),
-        });
-    let tool_use_block = |info: &aisdk::core::tools::ToolCallInfo,
-                          synth_counter: &mut usize,
-                          synthesized_ids: &mut std::collections::VecDeque<String>| {
-        let id = if info.tool.id.is_empty() {
-            *synth_counter += 1;
-            let id = format!("toolu_drift_{synth_counter}");
-            synthesized_ids.push_back(id.clone());
-            id
-        } else {
-            info.tool.id.clone()
-        };
-        AnthropicCompatRequestBlock::ToolUse {
-            id,
-            name: info.tool.name.clone(),
-            input: info.input.clone(),
-        }
+    let text_block = |text: &str| {
+        (!text.is_empty()).then(|| AnthropicCompatRequestBlock::Text { text: text.to_string() })
     };
+    let tool_use_block =
+        |info: &aisdk::core::tools::ToolCallInfo,
+         synth_counter: &mut usize,
+         synthesized_ids: &mut std::collections::VecDeque<String>| {
+            let id = if info.tool.id.is_empty() {
+                *synth_counter += 1;
+                let id = format!("toolu_drift_{synth_counter}");
+                synthesized_ids.push_back(id.clone());
+                id
+            } else {
+                info.tool.id.clone()
+            };
+            AnthropicCompatRequestBlock::ToolUse {
+                id,
+                name: info.tool.name.clone(),
+                input: info.input.clone(),
+            }
+        };
 
     match content {
         C::Text(t) => text_block(t).into_iter().collect(),
@@ -166,7 +166,15 @@ pub(crate) struct AnthropicCompatClient {
 
 impl AnthropicCompatClient {
     pub fn new(base_url: String, api_key: String, model: String) -> Self {
-        Self { base_url, api_key, model, flatten_tool_messages: false, http_proxy: None, https_proxy: None, auth_type: None }
+        Self {
+            base_url,
+            api_key,
+            model,
+            flatten_tool_messages: false,
+            http_proxy: None,
+            https_proxy: None,
+            auth_type: None,
+        }
     }
 
     pub fn with_flatten_tool_messages(mut self, flatten: bool) -> Self {
@@ -237,10 +245,7 @@ impl AnthropicCompatClient {
         let url = format!("{}/messages", self.base_url.trim_end_matches('/'));
 
         let client = self.build_http_client()?;
-        let req = client
-            .post(&url)
-            .header("content-type", "application/json")
-            .json(&request);
+        let req = client.post(&url).header("content-type", "application/json").json(&request);
         let resp = self
             .add_auth_headers(req)
             .send()
@@ -280,10 +285,7 @@ impl AnthropicCompatClient {
         let url = format!("{}/messages", self.base_url.trim_end_matches('/'));
 
         let client = self.build_http_client()?;
-        let req = client
-            .post(&url)
-            .header("content-type", "application/json")
-            .json(&request);
+        let req = client.post(&url).header("content-type", "application/json").json(&request);
         let resp = self
             .add_auth_headers(req)
             .send()
@@ -488,10 +490,7 @@ impl AnthropicCompatClient {
         let url = format!("{}/messages", self.base_url.trim_end_matches('/'));
 
         let client = self.build_http_client()?;
-        let req = client
-            .post(&url)
-            .header("content-type", "application/json")
-            .json(&request);
+        let req = client.post(&url).header("content-type", "application/json").json(&request);
         let resp = self
             .add_auth_headers(req)
             .send()
@@ -1600,11 +1599,19 @@ event: message_stop\ndata: {}\n\n";
             Message::User(UserMessage::new("check both cities")),
             Message::Assistant(AssistantMessage::new(C::Text("On it.".to_string()), None)),
             Message::Assistant(AssistantMessage::new(
-                C::ToolCall(tool_call_info("get_weather", "call-1", serde_json::json!({"city":"SF"}))),
+                C::ToolCall(tool_call_info(
+                    "get_weather",
+                    "call-1",
+                    serde_json::json!({"city":"SF"}),
+                )),
                 None,
             )),
             Message::Assistant(AssistantMessage::new(
-                C::ToolCall(tool_call_info("get_weather", "call-2", serde_json::json!({"city":"NYC"}))),
+                C::ToolCall(tool_call_info(
+                    "get_weather",
+                    "call-2",
+                    serde_json::json!({"city":"NYC"}),
+                )),
                 None,
             )),
         ];
@@ -1772,10 +1779,7 @@ event: message_stop\ndata: {}\n\n";
                 tool: ToolDetails { name: "read".into(), id: "call-1".into() },
                 output: Ok(serde_json::json!({"content": "hello"})),
             }),
-            Message::Assistant(AssistantMessage::new(
-                C::Text("It contains hello.".into()),
-                None,
-            )),
+            Message::Assistant(AssistantMessage::new(C::Text("It contains hello.".into()), None)),
         ];
 
         let request = client.build_request(&messages, None, false, None, None);
@@ -1783,7 +1787,10 @@ event: message_stop\ndata: {}\n\n";
         assert_eq!(roles, vec!["user", "assistant", "user", "assistant"]);
 
         let json = serde_json::to_value(&request.messages).expect("messages serialize");
-        assert_eq!(json[0]["content"][0], serde_json::json!({"type":"text","text":"what's in /tmp/x?"}));
+        assert_eq!(
+            json[0]["content"][0],
+            serde_json::json!({"type":"text","text":"what's in /tmp/x?"})
+        );
         assert_eq!(
             json[1]["content"],
             serde_json::json!([
@@ -1797,7 +1804,10 @@ event: message_stop\ndata: {}\n\n";
                 {"type":"tool_result","tool_use_id":"call-1","content":"{\"content\":\"hello\"}","is_error":false}
             ])
         );
-        assert_eq!(json[3]["content"][0], serde_json::json!({"type":"text","text":"It contains hello."}));
+        assert_eq!(
+            json[3]["content"][0],
+            serde_json::json!({"type":"text","text":"It contains hello."})
+        );
     }
 
     // ========================================================================
@@ -1810,7 +1820,11 @@ event: message_stop\ndata: {}\n\n";
         let messages: Messages = vec![
             Message::User(UserMessage::new("weather?")),
             Message::Assistant(AssistantMessage::new(
-                C::ToolCall(tool_call_info("get_weather", "call-1", serde_json::json!({"city":"SF"}))),
+                C::ToolCall(tool_call_info(
+                    "get_weather",
+                    "call-1",
+                    serde_json::json!({"city":"SF"}),
+                )),
                 None,
             )),
             Message::Tool(ToolResultInfo {
@@ -1921,7 +1935,9 @@ event: message_stop\ndata: {}\n\n";
         .with_http_proxy("".into());
         let err = client.build_http_client().expect_err("should fail on bad URL");
         let msg = format!("{err}");
-        assert!(msg.contains("bad http_proxy") || msg.contains("builder error"),
-            "expected proxy error, got: {msg}");
+        assert!(
+            msg.contains("bad http_proxy") || msg.contains("builder error"),
+            "expected proxy error, got: {msg}"
+        );
     }
 }

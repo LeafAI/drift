@@ -198,7 +198,9 @@ pub fn parse_slash(text: &str) -> Option<Result<SlashCommand, String>> {
                 "add" => {
                     let scope = match tokens.next() {
                         Some(s) => s.to_string(),
-                        None => return Some(Err("Usage: /memory add <scope> <content>".to_string())),
+                        None => {
+                            return Some(Err("Usage: /memory add <scope> <content>".to_string()));
+                        }
                     };
                     let content: String = tokens.collect::<Vec<_>>().join(" ");
                     if content.is_empty() {
@@ -220,24 +222,27 @@ pub fn parse_slash(text: &str) -> Option<Result<SlashCommand, String>> {
                 "promote" => {
                     let source = match tokens.next() {
                         Some(s) => s.to_string(),
-                        None =>
+                        None => {
                             return Some(Err(
                                 "Usage: /memory promote <source> <id> <target>".to_string()
-                            )),
+                            ));
+                        }
                     };
                     let id = match tokens.next() {
                         Some(s) => s.to_string(),
-                        None =>
+                        None => {
                             return Some(Err(
                                 "Usage: /memory promote <source> <id> <target>".to_string()
-                            )),
+                            ));
+                        }
                     };
                     let target = match tokens.next() {
                         Some(s) => s.to_string(),
-                        None =>
+                        None => {
                             return Some(Err(
                                 "Usage: /memory promote <source> <id> <target>".to_string()
-                            )),
+                            ));
+                        }
                     };
                     Some(Ok(SlashCommand::Memory(MemoryCommand::Promote { source, id, target })))
                 }
@@ -290,10 +295,11 @@ pub fn command_specs() -> Vec<AvailableCommand> {
         AvailableCommand::new("unmark", "Allow messages to be compacted again.")
             .input(AvailableCommandInput::Unstructured(UnstructuredCommandInput::new("n[,n..]"))),
         AvailableCommand::new("help", "List the available commands."),
-        AvailableCommand::new("memory", "Manage persistent memories across scopes.")
-            .input(AvailableCommandInput::Unstructured(UnstructuredCommandInput::new(
+        AvailableCommand::new("memory", "Manage persistent memories across scopes.").input(
+            AvailableCommandInput::Unstructured(UnstructuredCommandInput::new(
                 "[list|add|delete|promote|search] ...",
-            ))),
+            )),
+        ),
         AvailableCommand::new(
             "nudge",
             "Re-prompt a stalled model while a condition holds (off by default).",
@@ -506,8 +512,7 @@ pub async fn dispatch(
 /// with this marker before appending the new snapshot, so repeated `/memory`
 /// edits keep exactly one snapshot — the latest — instead of accumulating
 /// stale copies.
-pub(crate) const MEMORY_SNAPSHOT_MARKER: &str =
-    "Memory update — the persistent memories changed during this session. \
+pub(crate) const MEMORY_SNAPSHOT_MARKER: &str = "Memory update — the persistent memories changed during this session. \
      This snapshot supersedes any earlier memory sections.";
 
 /// Appends a fresh layered-memory snapshot as a System message so the current
@@ -520,17 +525,12 @@ async fn refresh_memory_snapshot(state: &ServerState, session_id: &DriftSessionI
     let memory_text = state.memory.as_layered_prompt().await;
     // `as_layered_prompt` is empty when the last memory was deleted; still
     // announce the change so stale memories aren't acted on.
-    let body = if memory_text.is_empty() {
-        "## Memories\n\n(none)".to_string()
-    } else {
-        memory_text
-    };
+    let body =
+        if memory_text.is_empty() { "## Memories\n\n(none)".to_string() } else { memory_text };
     let snapshot = format!("{MEMORY_SNAPSHOT_MARKER}\n\n{body}");
 
     if let Ok(session) = state.session_manager.get_session(session_id).await {
-        let is_stale = |m: &Message| {
-            matches!(m, Message::System(s) if s.content.starts_with(MEMORY_SNAPSHOT_MARKER))
-        };
+        let is_stale = |m: &Message| matches!(m, Message::System(s) if s.content.starts_with(MEMORY_SNAPSHOT_MARKER));
         if session.messages.iter().any(|m| is_stale(m)) {
             let (mut messages, mut compactable, mut times) = (Vec::new(), Vec::new(), Vec::new());
             for (i, m) in session.messages.iter().enumerate() {
@@ -592,40 +592,36 @@ async fn dispatch_memory(memory: &MemoryBinding, cmd: MemoryCommand) -> (String,
             };
             (reply, false)
         }
-        MemoryCommand::Add { scope, content } => {
-            match memory.scope_manager(&scope) {
-                Ok(mgr) => {
-                    let mut m = mgr.lock().await;
-                    let entry = MemoryEntry::new(content);
-                    let id = entry.id.clone();
-                    if m.append(entry) {
-                        match m.save() {
-                            Ok(()) => (format!("Added memory to '{scope}': [{id}]"), true),
-                            Err(e) => (format!("Added to memory but save failed: {e}"), false),
-                        }
-                    } else {
-                        ("Duplicate content already exists in this scope.".to_string(), false)
+        MemoryCommand::Add { scope, content } => match memory.scope_manager(&scope) {
+            Ok(mgr) => {
+                let mut m = mgr.lock().await;
+                let entry = MemoryEntry::new(content);
+                let id = entry.id.clone();
+                if m.append(entry) {
+                    match m.save() {
+                        Ok(()) => (format!("Added memory to '{scope}': [{id}]"), true),
+                        Err(e) => (format!("Added to memory but save failed: {e}"), false),
                     }
+                } else {
+                    ("Duplicate content already exists in this scope.".to_string(), false)
                 }
-                Err(e) => (e, false),
             }
-        }
-        MemoryCommand::Delete { scope, id } => {
-            match memory.scope_manager(&scope) {
-                Ok(mgr) => {
-                    let mut m = mgr.lock().await;
-                    if m.delete(&id) {
-                        match m.save() {
-                            Ok(()) => (format!("Deleted memory [{id}] from '{scope}'."), true),
-                            Err(e) => (format!("Deleted from memory but save failed: {e}"), false),
-                        }
-                    } else {
-                        (format!("Memory [{id}] not found in scope '{scope}'."), false)
+            Err(e) => (e, false),
+        },
+        MemoryCommand::Delete { scope, id } => match memory.scope_manager(&scope) {
+            Ok(mgr) => {
+                let mut m = mgr.lock().await;
+                if m.delete(&id) {
+                    match m.save() {
+                        Ok(()) => (format!("Deleted memory [{id}] from '{scope}'."), true),
+                        Err(e) => (format!("Deleted from memory but save failed: {e}"), false),
                     }
+                } else {
+                    (format!("Memory [{id}] not found in scope '{scope}'."), false)
                 }
-                Err(e) => (e, false),
             }
-        }
+            Err(e) => (e, false),
+        },
         MemoryCommand::Promote { source, id, target } => {
             match memory.promote(&source, &id, &target).await {
                 Ok(()) => (format!("Promoted memory [{id}] from '{source}' to '{target}'."), true),
@@ -639,7 +635,11 @@ async fn dispatch_memory(memory: &MemoryBinding, cmd: MemoryCommand) -> (String,
                     let m = mgr.lock().await;
                     for entry in m.list() {
                         if entry.content.contains(&query) {
-                            results.push((scope.to_string(), entry.id.clone(), entry.content.clone()));
+                            results.push((
+                                scope.to_string(),
+                                entry.id.clone(),
+                                entry.content.clone(),
+                            ));
                         }
                     }
                 }

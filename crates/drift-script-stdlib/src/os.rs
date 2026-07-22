@@ -151,8 +151,7 @@ mod tests {
         // If this ever regresses to `std::process::exit`, the whole test
         // process dies here — the assertion below never being reached is the
         // failure mode being guarded against.
-        let result =
-            call_native(&native_os_exit_embedded(), vec![DriftValue::Number(0.0)]).await;
+        let result = call_native(&native_os_exit_embedded(), vec![DriftValue::Number(0.0)]).await;
         if let DriftValue::Object(map) = result {
             assert!(map.contains_key("error"));
         } else {
