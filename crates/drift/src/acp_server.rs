@@ -321,6 +321,7 @@ fn send_tool_call_completed(
     )))];
     let fields = ToolCallUpdateFields::new()
         .status(status)
+        .title(result.name.clone())
         .content(content)
         .raw_output(result.content.clone());
     let update = ToolCallUpdate::new(acp_tool_call_id(&result.id, &result.name), fields);
