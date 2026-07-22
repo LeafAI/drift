@@ -897,7 +897,6 @@ impl DriftProvider {
         if let Some(ref warmup) = config.warmup_model {
             client = client.with_warmup_model(warmup.clone());
         }
-        client = client.with_warmup_turns(config.warmup_turns);
         Ok(ProviderEnum::AnthropicNative(client))
     }
 

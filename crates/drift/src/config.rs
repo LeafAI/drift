@@ -197,8 +197,6 @@ pub struct ProviderConfig {
     pub warmup_model: Option<String>,
 
     /// Number of turns to use `warmup_model` before switching. Default 3.
-    #[serde(default = "default_warmup_turns")]
-    pub warmup_turns: usize,
 
     /// Reactive context-compaction policy for this provider. Defaults to
     /// enabled: when the provider rejects a turn as too long, drift summarizes
@@ -207,7 +205,6 @@ pub struct ProviderConfig {
     pub compaction: CompactionConfig,
 }
 
-fn default_warmup_turns() -> usize { 3 }
 
 impl ProviderConfig {
     /// Returns the effective provider type: explicit `type` field, or the key name.

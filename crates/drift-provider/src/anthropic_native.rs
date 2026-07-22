@@ -13,7 +13,7 @@ use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -46,15 +46,18 @@ pub(crate) struct AnthropicNativeClient {
     pub https_proxy: Option<String>,
     pub anthropic_beta: String,
     session_id: String,
-    /// Optional warm-up model used for the first `warmup_turns` requests to
-    /// build cached context before switching to the primary `model`. Mirrors
-    /// Claude Code's Haiku→Sonnet warm-up strategy.
+    /// Optional warm-up model used to build context before the primary model.
+    /// When set, `effective_model()` probes the primary periodically; on 429
+    /// it falls back to this model and retries with exponential backoff.
+    /// Once the primary succeeds, it's locked in permanently.
     pub warmup_model: Option<String>,
-    /// Number of turns to use `warmup_model` before switching.
-    warmup_turns: usize,
-    /// Track how many requests have been made so we know when warm-up ends.
-    /// Shared via Arc so Clone still works (Arc<AtomicUsize> is Clone).
+    /// Request counter, incremented each turn.
     turn_count: Arc<AtomicUsize>,
+    /// Turn number for the next primary-model probe. Starts at 0 (try primary
+    /// immediately). On 429, set to turn + backoff (2, 4, 8, ... max 32).
+    next_probe: Arc<AtomicUsize>,
+    /// Set to true after the primary model responds successfully once.
+    warmed: Arc<AtomicBool>,
 }
 
 impl AnthropicNativeClient {
@@ -76,8 +79,9 @@ impl AnthropicNativeClient {
             anthropic_beta: ANTHROPIC_BETA_DEFAULT.to_string(),
             session_id: uuid::Uuid::new_v4().to_string(),
             warmup_model: None,
-            warmup_turns: 3,
             turn_count: Arc::new(AtomicUsize::new(0)),
+            next_probe: Arc::new(AtomicUsize::new(0)),
+            warmed: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -98,11 +102,6 @@ impl AnthropicNativeClient {
 
     pub fn with_warmup_model(mut self, model: String) -> Self {
         self.warmup_model = Some(model);
-        self
-    }
-
-    pub fn with_warmup_turns(mut self, turns: usize) -> Self {
-        self.warmup_turns = turns;
         self
     }
 
@@ -255,24 +254,47 @@ impl AnthropicNativeClient {
         }
     }
 
-    /// Returns the effective model for this request, honoring the warm-up
-    /// phase. During the first `warmup_turns` requests, uses `warmup_model`
-    /// (typically Haiku) to build cached context. After that, switches to the
-    /// primary model (typically Sonnet). If the primary model returns 429
-    /// (context still too small), the caller sees the error with the beta
-    /// update hint — increase `warmup_turns` or add more context.
+    /// Returns the effective model for this request. When a warmup model is
+    /// configured, probes the primary model periodically; if the primary
+    /// returns 429, falls back to warmup with exponential backoff (2, 4, 8,
+    /// … max 32 turns). Once the primary succeeds, it's locked in permanently.
     fn effective_model(&self) -> String {
-        match &self.warmup_model {
-            Some(warmup) if self.turn_count.load(Ordering::SeqCst) < self.warmup_turns => {
-                self.turn_count.fetch_add(1, Ordering::SeqCst);
-                tracing::debug!(
-                    turn = self.turn_count.load(Ordering::SeqCst),
-                    warmup = warmup.as_str(),
-                    "using warm-up model"
-                );
-                warmup.clone()
+        if self.warmed.load(Ordering::SeqCst) {
+            return self.model.clone();
+        }
+        self.turn_count.fetch_add(1, Ordering::SeqCst);
+        let turn = self.turn_count.load(Ordering::SeqCst);
+        if let Some(ref warmup) = self.warmup_model {
+            if turn > self.next_probe.load(Ordering::SeqCst) {
+                tracing::debug!(turn, "using warm-up model");
+                return warmup.clone();
             }
-            _ => self.model.clone(),
+            tracing::debug!(turn, "probing primary model");
+        }
+        self.model.clone()
+    }
+
+    /// Call after every API response so the gate detector can track
+    /// success/failure of the primary model and adjust the probe schedule.
+    fn record_response(&self, model_used: &str, status: reqwest::StatusCode) {
+        if model_used != self.model { return; }
+        if status.is_success() {
+            if !self.warmed.swap(true, Ordering::SeqCst) {
+                tracing::info!("primary model gate passed — locking to {}", self.model);
+            }
+        } else if status == reqwest::StatusCode::TOO_MANY_REQUESTS
+            && self.warmup_model.is_some()
+            && !self.warmed.load(Ordering::SeqCst)
+        {
+            let turn = self.turn_count.load(Ordering::SeqCst);
+            let current = self.next_probe.load(Ordering::SeqCst);
+            let delay = (current.max(1) * 2).min(32);
+            self.next_probe.store(turn + delay, Ordering::SeqCst);
+            tracing::info!(
+                turn, delay,
+                "primary model 429 — next probe at turn {}",
+                turn + delay
+            );
         }
     }
 
@@ -303,6 +325,7 @@ impl AnthropicNativeClient {
             .map_err(|e| DriftProviderError::InitializationError(format!("HTTP error: {e}")))?;
 
         let status = resp.status();
+        self.record_response(&request.model, status);
         let body = resp.text().await.map_err(|e| {
             DriftProviderError::InitializationError(format!("Failed to read response: {e}"))
         })?;
