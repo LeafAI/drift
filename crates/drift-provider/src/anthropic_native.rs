@@ -26,6 +26,17 @@ pub(crate) fn billing_header() -> String {
     format!("x-anthropic-billing-header: cc_version=drift; cc_entrypoint=cli; cch={cch}")
 }
 
+/// Sets `cache_control` on a single `NativeRequestBlock`.
+fn set_cache_control(block: &mut NativeRequestBlock, cc: &CacheControl) {
+    match block {
+        NativeRequestBlock::Text { cache_control, .. }
+        | NativeRequestBlock::ToolUse { cache_control, .. }
+        | NativeRequestBlock::ToolResult { cache_control, .. } => {
+            *cache_control = Some(cc.clone());
+        }
+    }
+}
+
 /// Truncates a payload for log output so a dropped SSE event can't flood the
 /// logs with a multi-KB data line.
 fn truncate_for_log(data: &str, max: usize) -> &str {
@@ -307,30 +318,48 @@ impl AnthropicNativeClient {
             }
         }
 
-        // Apply cache_control to historical messages for prompt caching.
-        // All messages except the LAST user message get cache_control on every
-        // content block. The last user message is the current query and should
-        // not be cached.
+        // Anthropic allows at most 4 blocks with cache_control total (system +
+        // messages). System blocks already use 2 (instructions + tool_docs).
+        // We have 2 remaining slots — apply to the most recent assistant
+        // message (the largest) and the most recent cached user message.
+        const MAX_CACHE_BLOCKS: usize = 4;
+        let system_cache_count = system
+            .as_ref()
+            .map(|blocks| blocks.iter().filter(|b| b.cache_control.is_some()).count())
+            .unwrap_or(0);
+        let mut remaining = MAX_CACHE_BLOCKS.saturating_sub(system_cache_count);
+
         let last_user_idx = native_messages.iter().rposition(|m| m.role == "user");
-        for (i, msg) in native_messages.iter_mut().enumerate() {
-            let should_cache = match msg.role.as_str() {
-                "user" => Some(i) != last_user_idx,
-                "assistant" => true,
-                _ => false,
-            };
-            if should_cache {
-                if let NativeMessageContent::Blocks(blocks) = &mut msg.content {
+        if remaining > 0 {
+            // Cache the most recent assistant message first (largest, most valuable).
+            if let Some(last_assistant) =
+                native_messages.iter_mut().rev().find(|m| m.role == "assistant")
+            {
+                if let NativeMessageContent::Blocks(blocks) = &mut last_assistant.content {
                     for block in blocks.iter_mut() {
-                        let cc = match block {
-                            NativeRequestBlock::Text { cache_control, .. }
-                            | NativeRequestBlock::ToolUse { cache_control, .. }
-                            | NativeRequestBlock::ToolResult { cache_control, .. } => cache_control,
-                        };
-                        *cc = Some(CacheControl {
-                            cc_type: "ephemeral".into(),
-                            ttl: Some("1h".into()),
-                            scope: None,
-                        });
+                        if remaining == 0 {
+                            break;
+                        }
+                        set_cache_control(block, &Self::cc_1h());
+                        remaining -= 1;
+                    }
+                }
+            }
+        }
+        if remaining > 0 {
+            // Cache the user message just before the last (system-reminder/memory).
+            if let Some(last_user) = last_user_idx
+                .and_then(|idx| idx.checked_sub(1))
+                .and_then(|i| native_messages.get_mut(i))
+                .filter(|m| m.role == "user")
+            {
+                if let NativeMessageContent::Blocks(blocks) = &mut last_user.content {
+                    for block in blocks.iter_mut() {
+                        if remaining == 0 {
+                            break;
+                        }
+                        set_cache_control(block, &Self::cc_1h());
+                        remaining -= 1;
                     }
                 }
             }
