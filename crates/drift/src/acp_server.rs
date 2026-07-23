@@ -211,6 +211,27 @@ fn extract_text_from_prompt(blocks: &[ContentBlock]) -> String {
         .join("\n")
 }
 
+/// Builds a compact project layout tree of the current directory for the
+/// system prompt, so the LLM knows the file structure without probing.
+pub(crate) fn project_layout() -> String {
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let mut lines = vec!["<project_layout>".to_string()];
+    if let Ok(entries) = std::fs::read_dir(&cwd) {
+        let mut dirs: Vec<_> = entries.filter_map(|e| e.ok()).collect();
+        dirs.sort_by_key(|e| e.file_name());
+        for entry in dirs {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') || name == "target" {
+                continue;
+            }
+            let prefix = if entry.path().is_dir() { "📁 " } else { "📄 " };
+            lines.push(format!("{prefix}{name}"));
+        }
+    }
+    lines.push("</project_layout>".to_string());
+    lines.join("\n")
+}
+
 /// Creates a Text ContentBlock from a string.
 fn create_text_content_block(text: String) -> ContentBlock {
     ContentBlock::Text(TextContent::new(text))
@@ -1028,8 +1049,9 @@ impl AcpServer {
         // Inject the active agent's system prompt with layered memory.
         let memory_text = state.memory.as_layered_prompt().await;
         let tool_docs = state.tool_registry.generate_tool_documentation();
+        let layout = project_layout();
         let full_system_prompt = format!(
-            "{}\n\n{tool_docs}{}",
+            "{}\n\n{layout}\n\n{tool_docs}{}",
             state.system_prompt,
             if memory_text.is_empty() { String::new() } else { format!("\n\n{memory_text}") },
         );
@@ -1271,8 +1293,9 @@ impl AcpServer {
                         .await;
                 }
                 // Inject the active agent's system prompt for both branches.
+                let layout = project_layout();
                 let tool_docs = state.tool_registry.generate_tool_documentation();
-                let full = format!("{}\n\n{tool_docs}", state.system_prompt);
+                let full = format!("{}\n\n{layout}\n\n{tool_docs}", state.system_prompt);
                 state
                     .session_manager
                     .add_message(&session_id, Message::System(full.as_str().into()))
@@ -2624,7 +2647,12 @@ impl AcpServer {
                     if let Some(id) = &tc.id {
                         info.id(id.clone());
                     }
-                    info.input(tc.arguments.clone());
+                    let input = if tc.arguments.is_object() {
+                        tc.arguments.clone()
+                    } else {
+                        serde_json::json!({}) // null for no arguments
+                    };
+                    info.input(input);
                     info
                 })
                 .collect();
@@ -2651,7 +2679,11 @@ impl AcpServer {
             if let Some(id) = &tc.id {
                 tool_info.id(id.clone());
             }
-            tool_info.input(tc.arguments.clone());
+            // MCP tools can produce null inputs (e.g. contexts__status with no
+            // arguments). Anthropic requires tool_use.input to be a JSON object.
+            let input =
+                if tc.arguments.is_object() { tc.arguments.clone() } else { serde_json::json!({}) };
+            tool_info.input(input);
             messages.push(Message::Assistant(aisdk::core::AssistantMessage {
                 content: LanguageModelResponseContentType::ToolCall(tool_info),
                 usage: None,

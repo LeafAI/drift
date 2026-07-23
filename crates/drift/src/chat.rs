@@ -175,10 +175,11 @@ pub(crate) async fn run_chat(args: AcpArgs) -> Result<(), Box<dyn Error>> {
     // its system prompt seeded before the first turn runs.
     if state.session_manager.message_count(&session_id).await.unwrap_or(0) == 0 {
         let memory_text = state.memory.as_layered_prompt().await;
+        let layout = crate::acp_server::project_layout();
         let full_system_prompt = if memory_text.is_empty() {
-            state.system_prompt.clone()
+            format!("{}\n\n{layout}", state.system_prompt)
         } else {
-            format!("{}\n\n{}", state.system_prompt, memory_text)
+            format!("{}\n\n{layout}\n\n{}", state.system_prompt, memory_text)
         };
         state
             .session_manager
