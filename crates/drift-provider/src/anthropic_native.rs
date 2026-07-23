@@ -19,6 +19,13 @@ use std::pin::Pin;
 // Helpers
 // ---------------------------------------------------------------------------
 
+/// Generates a billing header string with a random cache-control hash.
+/// Format: x-anthropic-billing-header: cc_version=drift; cc_entrypoint=cli; cch=<random 32 hex>
+pub(crate) fn billing_header() -> String {
+    let cch = uuid::Uuid::new_v4().to_string().replace('-', "");
+    format!("x-anthropic-billing-header: cc_version=drift; cc_entrypoint=cli; cch={cch}")
+}
+
 /// Truncates a payload for log output so a dropped SSE event can't flood the
 /// logs with a multi-KB data line.
 fn truncate_for_log(data: &str, max: usize) -> &str {
@@ -50,6 +57,8 @@ pub(crate) struct AnthropicNativeClient {
     session_id: String,
     /// Prepended as the first (uncached) system block for OAuth identity check.
     pub system_identity: Option<String>,
+    /// Tool documentation injected as a separate cached system block.
+    pub tool_documentation: Option<String>,
 }
 
 impl AnthropicNativeClient {
@@ -88,6 +97,7 @@ impl AnthropicNativeClient {
             anthropic_beta: beta,
             session_id: uuid::Uuid::new_v4().to_string(),
             system_identity: Some(Self::CLAUDE_CODE_IDENTITY.to_string()),
+            tool_documentation: None,
         }
     }
 
@@ -191,20 +201,34 @@ impl AnthropicNativeClient {
             match msg {
                 aisdk::core::messages::Message::System(s) => {
                     let mut blocks = Vec::new();
-                    // [0] Identity: always sent, cached with 1h TTL.
+                    // [0] Billing header: no cache.
+                    blocks.push(SystemBlock {
+                        block_type: "text".to_string(),
+                        text: billing_header(),
+                        cache_control: None,
+                    });
+                    // [1] Identity: no cache.
                     if let Some(ref identity) = self.system_identity {
                         blocks.push(SystemBlock {
                             block_type: "text".to_string(),
                             text: identity.clone(),
-                            cache_control: Some(Self::cc_1h()),
+                            cache_control: None,
                         });
                     }
-                    // [1] Main instructions: cross-session cache with global scope.
+                    // [2] Main instructions: cross-session cache with global scope.
                     blocks.push(SystemBlock {
                         block_type: "text".to_string(),
                         text: s.content.clone(),
                         cache_control: Some(Self::cc_global_1h()),
                     });
+                    // [3] Tool documentation: cached with 1h TTL.
+                    if let Some(ref docs) = self.tool_documentation {
+                        blocks.push(SystemBlock {
+                            block_type: "text".to_string(),
+                            text: docs.clone(),
+                            cache_control: Some(Self::cc_1h()),
+                        });
+                    }
                     system = Some(blocks);
                 }
                 aisdk::core::messages::Message::User(u) => {
@@ -212,7 +236,10 @@ impl AnthropicNativeClient {
                         push_or_merge_native_blocks(
                             &mut native_messages,
                             "user",
-                            vec![NativeRequestBlock::Text { text: u.content.clone() }],
+                            vec![NativeRequestBlock::Text {
+                                text: u.content.clone(),
+                                cache_control: None,
+                            }],
                         );
                     }
                 }
@@ -239,16 +266,71 @@ impl AnthropicNativeClient {
                     push_or_merge_native_blocks(
                         &mut native_messages,
                         "user",
-                        vec![NativeRequestBlock::ToolResult { tool_use_id, content, is_error }],
+                        vec![NativeRequestBlock::ToolResult {
+                            tool_use_id,
+                            content,
+                            is_error,
+                            cache_control: None,
+                        }],
                     );
                 }
                 aisdk::core::messages::Message::Developer(d) => {
                     if system.is_none() {
-                        system = Some(vec![SystemBlock {
+                        let mut blocks = Vec::new();
+                        blocks.push(SystemBlock {
+                            block_type: "text".to_string(),
+                            text: billing_header(),
+                            cache_control: None,
+                        });
+                        if let Some(ref identity) = self.system_identity {
+                            blocks.push(SystemBlock {
+                                block_type: "text".to_string(),
+                                text: identity.clone(),
+                                cache_control: None,
+                            });
+                        }
+                        blocks.push(SystemBlock {
                             block_type: "text".to_string(),
                             text: d.clone(),
                             cache_control: Some(Self::cc_1h()),
-                        }]);
+                        });
+                        if let Some(ref docs) = self.tool_documentation {
+                            blocks.push(SystemBlock {
+                                block_type: "text".to_string(),
+                                text: docs.clone(),
+                                cache_control: Some(Self::cc_1h()),
+                            });
+                        }
+                        system = Some(blocks);
+                    }
+                }
+            }
+        }
+
+        // Apply cache_control to historical messages for prompt caching.
+        // All messages except the LAST user message get cache_control on every
+        // content block. The last user message is the current query and should
+        // not be cached.
+        let last_user_idx = native_messages.iter().rposition(|m| m.role == "user");
+        for (i, msg) in native_messages.iter_mut().enumerate() {
+            let should_cache = match msg.role.as_str() {
+                "user" => Some(i) != last_user_idx,
+                "assistant" => true,
+                _ => false,
+            };
+            if should_cache {
+                if let NativeMessageContent::Blocks(blocks) = &mut msg.content {
+                    for block in blocks.iter_mut() {
+                        let cc = match block {
+                            NativeRequestBlock::Text { cache_control, .. }
+                            | NativeRequestBlock::ToolUse { cache_control, .. }
+                            | NativeRequestBlock::ToolResult { cache_control, .. } => cache_control,
+                        };
+                        *cc = Some(CacheControl {
+                            cc_type: "ephemeral".into(),
+                            ttl: Some("1h".into()),
+                            scope: None,
+                        });
                     }
                 }
             }
@@ -648,7 +730,8 @@ fn native_assistant_content_blocks(
     use aisdk::core::language_model::LanguageModelResponseContentType as C;
 
     let text_block = |text: &str| {
-        (!text.is_empty()).then(|| NativeRequestBlock::Text { text: text.to_string() })
+        (!text.is_empty())
+            .then(|| NativeRequestBlock::Text { text: text.to_string(), cache_control: None })
     };
     let tool_use_block =
         |info: &aisdk::core::tools::ToolCallInfo,
@@ -666,6 +749,7 @@ fn native_assistant_content_blocks(
                 id,
                 name: info.tool.name.clone(),
                 input: info.input.clone(),
+                cache_control: None,
             }
         };
 
@@ -974,11 +1058,27 @@ pub(crate) enum NativeMessageContent {
 #[serde(tag = "type")]
 pub(crate) enum NativeRequestBlock {
     #[serde(rename = "text")]
-    Text { text: String },
+    Text {
+        text: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cache_control: Option<CacheControl>,
+    },
     #[serde(rename = "tool_use")]
-    ToolUse { id: String, name: String, input: serde_json::Value },
+    ToolUse {
+        id: String,
+        name: String,
+        input: serde_json::Value,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cache_control: Option<CacheControl>,
+    },
     #[serde(rename = "tool_result")]
-    ToolResult { tool_use_id: String, content: String, is_error: bool },
+    ToolResult {
+        tool_use_id: String,
+        content: String,
+        is_error: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cache_control: Option<CacheControl>,
+    },
 }
 
 #[derive(Debug, Serialize)]
@@ -990,7 +1090,7 @@ pub(crate) struct SystemBlock {
     cache_control: Option<CacheControl>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize, PartialEq)]
 pub(crate) struct CacheControl {
     #[serde(rename = "type")]
     cc_type: String,
@@ -1115,8 +1215,8 @@ mod tests {
             "claude-sonnet-4-5".into(),
         );
         assert!(
-            client.anthropic_beta.contains("sonnet") || client.anthropic_beta.contains("Sonnet"),
-            "sonnet model should get sonnet beta headers, got: {}",
+            client.anthropic_beta.contains("claude-code-20250219"),
+            "sonnet model should get sonnet-specific beta, got: {}",
             client.anthropic_beta
         );
 
@@ -1127,9 +1227,8 @@ mod tests {
             "claude-haiku-4-5".into(),
         );
         assert!(
-            haiku_client.anthropic_beta.contains("haiku")
-                || haiku_client.anthropic_beta.contains("Haiku"),
-            "haiku model should get haiku beta headers, got: {}",
+            haiku_client.anthropic_beta.contains("structured-outputs-2025-12-15"),
+            "haiku model should get haiku-specific beta, got: {}",
             haiku_client.anthropic_beta
         );
     }
@@ -1225,11 +1324,12 @@ mod tests {
         let msg = NativeMessage {
             role: "assistant".into(),
             content: NativeMessageContent::Blocks(vec![
-                NativeRequestBlock::Text { text: "Hello".into() },
+                NativeRequestBlock::Text { text: "Hello".into(), cache_control: None },
                 NativeRequestBlock::ToolUse {
                     id: "toolu_01".into(),
                     name: "search".into(),
                     input: serde_json::json!({"q": "rust"}),
+                    cache_control: None,
                 },
             ]),
         };
@@ -1340,9 +1440,18 @@ mod tests {
 
         let system = &json["system"];
         assert!(system.is_array());
+        // [0] billing header – no cache_control
         assert_eq!(system[0]["type"], "text");
-        assert_eq!(system[0]["text"], "Be helpful.");
-        assert_eq!(system[0]["cache_control"]["type"], "ephemeral");
+        assert!(system[0]["text"].as_str().unwrap().starts_with("x-anthropic-billing-header:"));
+        assert!(system[0].get("cache_control").is_none());
+        // [1] identity – no cache_control
+        assert_eq!(system[1]["type"], "text");
+        assert!(system[1].get("cache_control").is_none());
+        // [2] main instructions – cache_control with global scope
+        assert_eq!(system[2]["type"], "text");
+        assert_eq!(system[2]["text"], "Be helpful.");
+        assert_eq!(system[2]["cache_control"]["type"], "ephemeral");
+        assert_eq!(system[2]["cache_control"]["scope"], "global");
     }
 
     #[test]
@@ -1546,9 +1655,9 @@ mod tests {
         assert_eq!(
             blocks,
             serde_json::json!([
-                {"type": "text", "text": "let me think"},
-                {"type": "text", "text": "answer"},
-                {"type": "tool_use", "id": "call-1", "name": "search", "input": {}},
+                {"type": "text", "text": "let me think", "cache_control": {"type": "ephemeral", "ttl": "1h"}},
+                {"type": "text", "text": "answer", "cache_control": {"type": "ephemeral", "ttl": "1h"}},
+                {"type": "tool_use", "id": "call-1", "name": "search", "input": {}, "cache_control": {"type": "ephemeral", "ttl": "1h"}},
             ])
         );
     }
@@ -1565,8 +1674,13 @@ mod tests {
 
         let system = &json["system"];
         assert!(system.is_array());
-        assert_eq!(system[0]["text"], "dev msg");
-        assert_eq!(system[0]["cache_control"]["type"], "ephemeral");
+        // [0] billing header
+        assert!(system[0]["text"].as_str().unwrap().starts_with("x-anthropic-billing-header:"));
+        // [1] identity
+        assert!(system[1].get("cache_control").is_none());
+        // [2] dev msg with cache
+        assert_eq!(system[2]["text"], "dev msg");
+        assert_eq!(system[2]["cache_control"]["type"], "ephemeral");
     }
 
     #[test]
@@ -1584,7 +1698,8 @@ mod tests {
 
         let system = &json["system"];
         assert!(system.is_array());
-        assert_eq!(system[0]["text"], "system first", "system message takes priority");
+        // [2] contains the system message content
+        assert_eq!(system[2]["text"], "system first", "system message takes priority");
     }
 
     #[test]

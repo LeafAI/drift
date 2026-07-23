@@ -365,6 +365,10 @@ pub trait TextGenerator: Send + Sync {
         }
         Ok(response)
     }
+
+    /// Sets tool documentation for providers that support separate cached
+    /// system blocks (e.g. Anthropic native). Default is a no-op.
+    fn set_tool_documentation(&mut self, _docs: String) {}
 }
 
 #[async_trait::async_trait]
@@ -453,6 +457,10 @@ impl TextGenerator for DriftProvider {
                     .await
             }
         }
+    }
+
+    fn set_tool_documentation(&mut self, docs: String) {
+        DriftProvider::set_tool_documentation(self, docs);
     }
 }
 
@@ -995,6 +1003,14 @@ impl DriftProvider {
     /// Returns a reference to the configuration.
     pub fn config(&self) -> &DriftProviderConfig {
         &self.config
+    }
+
+    /// Sets the tool documentation on the native Anthropic provider, if this
+    /// provider is the AnthropicNative variant. No-op for other variants.
+    pub fn set_tool_documentation(&mut self, docs: String) {
+        if let ProviderEnum::AnthropicNative(ref mut client) = self.provider {
+            client.tool_documentation = Some(docs);
+        }
     }
 
     /// Generates text without tool support, returning both text and tool calls.
