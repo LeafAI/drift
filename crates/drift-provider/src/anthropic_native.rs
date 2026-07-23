@@ -60,6 +60,17 @@ impl AnthropicNativeClient {
     pub const CLAUDE_CODE_IDENTITY: &str =
         "You are Claude Code, Anthropic's official CLI for Claude.";
 
+    fn cc_1h() -> CacheControl {
+        CacheControl { cc_type: "ephemeral".into(), ttl: Some("1h".into()), scope: None }
+    }
+    fn cc_global_1h() -> CacheControl {
+        CacheControl {
+            cc_type: "ephemeral".into(),
+            ttl: Some("1h".into()),
+            scope: Some("global".into()),
+        }
+    }
+
     pub const BETA_UPDATE_HINT: &str = "If you are using OAuth (auth_type: bearer), your beta headers may be outdated. \
          To get the latest headers: capture the `anthropic-beta` value from Claude Code \
          traffic using the transparent proxy, then add `anthropic_beta` to this \
@@ -78,11 +89,6 @@ impl AnthropicNativeClient {
             session_id: uuid::Uuid::new_v4().to_string(),
             system_identity: Some(Self::CLAUDE_CODE_IDENTITY.to_string()),
         }
-    }
-
-    pub fn with_system_identity(mut self, identity: Option<String>) -> Self {
-        self.system_identity = identity;
-        self
     }
 
     pub fn with_http_proxy(mut self, url: String) -> Self {
@@ -185,18 +191,19 @@ impl AnthropicNativeClient {
             match msg {
                 aisdk::core::messages::Message::System(s) => {
                     let mut blocks = Vec::new();
-                    // Prepend identity block (uncached) for OAuth provider check.
+                    // [0] Identity: always sent, cached with 1h TTL.
                     if let Some(ref identity) = self.system_identity {
                         blocks.push(SystemBlock {
                             block_type: "text".to_string(),
                             text: identity.clone(),
-                            cache_control: CacheControl { cc_type: "ephemeral".to_string() },
+                            cache_control: Some(Self::cc_1h()),
                         });
                     }
+                    // [1] Main instructions: cross-session cache with global scope.
                     blocks.push(SystemBlock {
                         block_type: "text".to_string(),
                         text: s.content.clone(),
-                        cache_control: CacheControl { cc_type: "ephemeral".to_string() },
+                        cache_control: Some(Self::cc_global_1h()),
                     });
                     system = Some(blocks);
                 }
@@ -240,7 +247,7 @@ impl AnthropicNativeClient {
                         system = Some(vec![SystemBlock {
                             block_type: "text".to_string(),
                             text: d.clone(),
-                            cache_control: CacheControl { cc_type: "ephemeral".to_string() },
+                            cache_control: Some(Self::cc_1h()),
                         }]);
                     }
                 }
@@ -979,13 +986,18 @@ pub(crate) struct SystemBlock {
     #[serde(rename = "type")]
     block_type: String,
     text: String,
-    cache_control: CacheControl,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cache_control: Option<CacheControl>,
 }
 
 #[derive(Debug, Serialize)]
 pub(crate) struct CacheControl {
     #[serde(rename = "type")]
     cc_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ttl: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scope: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1168,7 +1180,11 @@ mod tests {
             system: Some(vec![SystemBlock {
                 block_type: "text".into(),
                 text: "You are helpful.".into(),
-                cache_control: CacheControl { cc_type: "ephemeral".into() },
+                cache_control: Some(CacheControl {
+                    cc_type: "ephemeral".into(),
+                    ttl: None,
+                    scope: None,
+                }),
             }]),
             stream: Some(false),
             tools: None,
