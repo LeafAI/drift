@@ -1051,7 +1051,7 @@ impl AcpServer {
         let tool_docs = state.tool_registry.generate_tool_documentation();
         let layout = project_layout();
         let full_system_prompt = format!(
-            "{}\n\n{layout}\n\n{tool_docs}{}",
+            "{}\n\n{layout}{}",
             state.system_prompt,
             if memory_text.is_empty() { String::new() } else { format!("\n\n{memory_text}") },
         );
@@ -1063,6 +1063,9 @@ impl AcpServer {
             )
             .await
             .ok();
+        // Pass tool docs to the provider for separate cached system block.
+        let mut provider = state.provider.lock().await;
+        provider.set_tool_documentation(tool_docs);
         info!("Creating new session: {}", session.id.0);
 
         let acp_session_id: SessionId = session.id.0.clone().into();
@@ -1101,7 +1104,7 @@ impl AcpServer {
         let memory_text = state.memory.as_layered_prompt().await;
         let tool_docs = state.tool_registry.generate_tool_documentation();
         let full_system_prompt = format!(
-            "{}\n\n{tool_docs}{}",
+            "{}{}",
             state.system_prompt,
             if memory_text.is_empty() { String::new() } else { format!("\n\n{memory_text}") },
         );
@@ -1110,6 +1113,9 @@ impl AcpServer {
             .add_message(&session_id, Message::System(full_system_prompt.as_str().into()))
             .await
             .ok();
+        // Pass tool docs to the provider for separate cached system block.
+        let mut provider = state.provider.lock().await;
+        provider.set_tool_documentation(tool_docs);
     }
 
     /// Handles session load request — restores an *existing* session from disk.
@@ -1295,12 +1301,15 @@ impl AcpServer {
                 // Inject the active agent's system prompt for both branches.
                 let layout = project_layout();
                 let tool_docs = state.tool_registry.generate_tool_documentation();
-                let full = format!("{}\n\n{layout}\n\n{tool_docs}", state.system_prompt);
+                let full = format!("{}\n\n{layout}", state.system_prompt);
                 state
                     .session_manager
                     .add_message(&session_id, Message::System(full.as_str().into()))
                     .await
                     .ok();
+                // Pass tool docs to the provider for separate cached system block.
+                let mut provider = state.provider.lock().await;
+                provider.set_tool_documentation(tool_docs);
             }
         }
 

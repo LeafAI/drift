@@ -186,6 +186,10 @@ pub(crate) async fn run_chat(args: AcpArgs) -> Result<(), Box<dyn Error>> {
             .add_message(&session_id, Message::System(full_system_prompt.as_str().into()))
             .await
             .ok();
+        // Pass tool docs to the provider for separate cached system block.
+        let tool_docs = state.tool_registry.generate_tool_documentation();
+        let mut provider = state.provider.lock().await;
+        provider.set_tool_documentation(tool_docs);
     }
 
     let use_color = crate::chat_color::stdout_supports_color();
