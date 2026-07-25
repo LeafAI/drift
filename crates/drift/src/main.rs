@@ -35,8 +35,22 @@ use drift_tools::{
 use std::error::Error;
 use std::sync::Arc;
 
+const VERSION: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    " (",
+    env!("DRIFT_GIT_SHA"),
+    ", ",
+    env!("DRIFT_BUILD_TIME"),
+    ")"
+);
+
 #[derive(Parser, Debug)]
-#[command(name = "drift", about = "Composable AI Agent Framework")]
+#[command(
+    name = "drift",
+    about = "Composable AI Agent Framework",
+    version = VERSION,
+    propagate_version = true
+)]
 struct Cli {
     #[arg(long, default_value = "info")]
     log_level: String,
