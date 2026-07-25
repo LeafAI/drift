@@ -3,7 +3,7 @@
 //!
 //! Uses reqwest directly with `#[serde(default)]` on all optional response fields.
 
-use super::anthropic_native::{CacheControl, SystemBlock, billing_header};
+use super::anthropic_native::{CacheControl, SystemBlock};
 use crate::{DriftProviderError, DriftProviderResult, GenerateResponse, ToolCall};
 use aisdk::core::messages::Messages;
 use aisdk::core::tools::ToolList;
@@ -178,8 +178,6 @@ pub(crate) struct AnthropicCompatClient {
     /// Authentication type: "api-key" (default) sends `x-api-key` header,
     /// "bearer" sends `Authorization: Bearer <token>` (for OAuth tokens).
     pub auth_type: Option<String>,
-    /// Prepended as the first (uncached) system block for OAuth identity check.
-    pub system_identity: Option<String>,
     /// Tool documentation injected as a separate cached system block.
     pub tool_documentation: Option<String>,
 }
@@ -194,26 +192,12 @@ impl AnthropicCompatClient {
             http_proxy: None,
             https_proxy: None,
             auth_type: None,
-            system_identity: None,
             tool_documentation: None,
         }
     }
 
-    /// System identity for OAuth-based providers. Must appear as the first
-    /// (uncached) system block. Can be overridden via config or builder.
-    #[allow(dead_code)]
-    pub const CLAUDE_CODE_IDENTITY: &str =
-        "You are Claude Code, Anthropic's official CLI for Claude.";
-
     fn cc_1h() -> CacheControl {
         CacheControl { cc_type: "ephemeral".into(), ttl: Some("1h".into()), scope: None }
-    }
-    fn cc_global_1h() -> CacheControl {
-        CacheControl {
-            cc_type: "ephemeral".into(),
-            ttl: Some("1h".into()),
-            scope: Some("global".into()),
-        }
     }
 
     pub fn with_flatten_tool_messages(mut self, flatten: bool) -> Self {
@@ -431,6 +415,21 @@ impl AnthropicCompatClient {
                             if let Some(out) = md.usage {
                                 let entry = usage.get_or_insert_with(Default::default);
                                 entry.output_tokens = out.output_tokens as u64;
+                                // Anthropic-compatible endpoints (verified against
+                                // kimi) report the authoritative cache/input counts
+                                // here rather than in message_start, where they are
+                                // still zeroed at turn start. Only override when the
+                                // field is actually present so the real Anthropic
+                                // API (which omits these here) is unaffected.
+                                if let Some(input_tokens) = out.input_tokens {
+                                    entry.input_tokens = input_tokens as u64;
+                                }
+                                if let Some(cache_creation) = out.cache_creation_input_tokens {
+                                    entry.cache_creation_tokens = cache_creation as u64;
+                                }
+                                if let Some(cache_read) = out.cache_read_input_tokens {
+                                    entry.cache_read_tokens = cache_read as u64;
+                                }
                             }
                         }
                     }
@@ -575,27 +574,18 @@ impl AnthropicCompatClient {
             match msg {
                 aisdk::core::messages::Message::System(s) => {
                     let mut blocks = Vec::new();
-                    // [0] Billing header: no cache.
-                    blocks.push(SystemBlock {
-                        block_type: "text".to_string(),
-                        text: billing_header(),
-                        cache_control: None,
-                    });
-                    // [1] Identity: no cache.
-                    if let Some(ref identity) = self.system_identity {
-                        blocks.push(SystemBlock {
-                            block_type: "text".to_string(),
-                            text: identity.clone(),
-                            cache_control: None,
-                        });
-                    }
-                    // [2] Main instructions: cross-session cache with global scope.
+                    // Compat endpoints (kimi, MiniMax) are not Anthropic first-party:
+                    // no billing header and no OAuth identity block, both of which
+                    // are Anthropic-internal. Main instructions are cached with a
+                    // plain ephemeral marker — `scope:"global"` is an Anthropic
+                    // extension that compat endpoints either ignore or, worse,
+                    // fold into the cache key so it never matches (verified against
+                    // the kimi endpoint).
                     blocks.push(SystemBlock {
                         block_type: "text".to_string(),
                         text: s.content.clone(),
-                        cache_control: Some(Self::cc_global_1h()),
+                        cache_control: Some(Self::cc_1h()),
                     });
-                    // [3] Tool documentation: cached with 1h TTL.
                     if let Some(ref docs) = self.tool_documentation {
                         blocks.push(SystemBlock {
                             block_type: "text".to_string(),
@@ -692,18 +682,8 @@ impl AnthropicCompatClient {
                 aisdk::core::messages::Message::Developer(d) => {
                     if system.is_none() {
                         let mut blocks = Vec::new();
-                        blocks.push(SystemBlock {
-                            block_type: "text".to_string(),
-                            text: billing_header(),
-                            cache_control: None,
-                        });
-                        if let Some(ref identity) = self.system_identity {
-                            blocks.push(SystemBlock {
-                                block_type: "text".to_string(),
-                                text: identity.clone(),
-                                cache_control: None,
-                            });
-                        }
+                        // See the System branch: no Anthropic-internal billing
+                        // header or identity block on compat endpoints.
                         blocks.push(SystemBlock {
                             block_type: "text".to_string(),
                             text: d.clone(),
@@ -722,52 +702,38 @@ impl AnthropicCompatClient {
             }
         }
 
-        // Anthropic allows at most 4 blocks with cache_control total (system +
-        // messages). Only apply message-level cache_control when there are
-        // system blocks present; without system context, the benefit is
-        // negligible and the cache-control markers add noise.
+        // At most 4 blocks with cache_control total (system + messages). Only
+        // apply message-level cache_control when there are system blocks present;
+        // without system context the benefit is negligible and the markers add
+        // noise. Each slot marks ONE breakpoint (the prefix ending at that block),
+        // so we mark only the LAST block of a target message — see the native
+        // provider for the same rule.
         if system.is_some() {
             const MAX_CACHE_BLOCKS: usize = 4;
             let system_cache_count = system
                 .as_ref()
                 .map(|blocks| blocks.iter().filter(|b| b.cache_control.is_some()).count())
                 .unwrap_or(0);
-            let mut remaining = MAX_CACHE_BLOCKS.saturating_sub(system_cache_count);
+            let message_slots = MAX_CACHE_BLOCKS.saturating_sub(system_cache_count);
 
             let last_user_idx = anthropic_messages.iter().rposition(|m| m.role == "user");
-            if remaining > 0 {
-                if let Some(last_assistant) =
+            if message_slots > 0
+                && let Some(last_assistant) =
                     anthropic_messages.iter_mut().rev().find(|m| m.role == "assistant")
-                {
-                    if let AnthropicCompatMessageContent::Blocks(blocks) =
-                        &mut last_assistant.content
-                    {
-                        for block in blocks.iter_mut() {
-                            if remaining == 0 {
-                                break;
-                            }
-                            set_cache_control(block, &Self::cc_1h());
-                            remaining -= 1;
-                        }
-                    }
-                }
+                && let AnthropicCompatMessageContent::Blocks(blocks) = &mut last_assistant.content
+                && let Some(last) = blocks.last_mut()
+            {
+                set_cache_control(last, &Self::cc_1h());
             }
-            if remaining > 0 {
-                if let Some(last_user) = last_user_idx
+            if message_slots > 1
+                && let Some(last_user) = last_user_idx
                     .and_then(|idx| idx.checked_sub(1))
                     .and_then(|i| anthropic_messages.get_mut(i))
                     .filter(|m| m.role == "user")
-                {
-                    if let AnthropicCompatMessageContent::Blocks(blocks) = &mut last_user.content {
-                        for block in blocks.iter_mut() {
-                            if remaining == 0 {
-                                break;
-                            }
-                            set_cache_control(block, &Self::cc_1h());
-                            remaining -= 1;
-                        }
-                    }
-                }
+                && let AnthropicCompatMessageContent::Blocks(blocks) = &mut last_user.content
+                && let Some(last) = blocks.last_mut()
+            {
+                set_cache_control(last, &Self::cc_1h());
             }
         }
 
@@ -884,10 +850,24 @@ struct SseMessageDeltaInner {
     #[serde(default)]
     stop_reason: Option<String>,
 }
+/// `message_delta.usage` on the wire. Anthropic's own API only ever populates
+/// `output_tokens` here (input/cache counts are final as of `message_start`
+/// and never revised). Anthropic-*compatible* endpoints (verified against
+/// kimi) instead send the message_start snapshot with `cache_read_input_tokens`
+/// / `cache_creation_input_tokens` still zeroed — the real, authoritative
+/// cache counts only show up once the turn completes, in this event. All
+/// fields are therefore optional and merged into the running usage rather
+/// than assumed absent, so the compat path doesn't silently drop them.
 #[derive(Debug, Default, Deserialize)]
 struct SseOutputUsage {
     #[serde(default)]
+    input_tokens: Option<usize>,
+    #[serde(default)]
     output_tokens: usize,
+    #[serde(default)]
+    cache_creation_input_tokens: Option<usize>,
+    #[serde(default)]
+    cache_read_input_tokens: Option<usize>,
 }
 
 fn parse_next_sse_event(buffer: &mut Vec<u8>) -> Option<(String, String)> {
@@ -1692,6 +1672,36 @@ event: message_stop\ndata: {}\n\n";
         assert_eq!(usage.total(), 3 + 7 + 12);
     }
 
+    #[tokio::test]
+    async fn aggregate_sse_stream_kimi_finalizes_cache_usage_in_message_delta() {
+        // Anthropic-compatible endpoints (verified against kimi) send zeroed
+        // cache/input counts in message_start and only report the real,
+        // authoritative cache_read/cache_creation/input token counts in the
+        // final message_delta event. These must not be silently dropped.
+        let sse = b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":14593,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0,\"output_tokens\":0}}}\n\n\
+event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"OK\"}}\n\n\
+event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"input_tokens\":1,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":14592,\"output_tokens\":29}}\n\n\
+event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+
+        let stream = futures::stream::iter(vec![Ok::<bytes::Bytes, DriftProviderError>(
+            bytes::Bytes::from_static(sse),
+        )]);
+        let (sink, _rx) = tokio::sync::mpsc::unbounded_channel::<crate::StreamDelta>();
+
+        let out = AnthropicCompatClient::aggregate_sse_stream(Box::pin(stream), &sink)
+            .await
+            .expect("aggregate ok");
+
+        let usage = out.usage.expect("streaming usage should be captured");
+        assert_eq!(
+            usage.cache_read_tokens, 14592,
+            "cache_read_input_tokens finalized in message_delta must not be dropped"
+        );
+        assert_eq!(usage.cache_creation_tokens, 0);
+        assert_eq!(usage.input_tokens, 1, "message_delta input_tokens overrides the placeholder");
+        assert_eq!(usage.output_tokens, 29);
+    }
+
     #[test]
     fn response_to_generate_response_maps_usage_fields() {
         let client = AnthropicCompatClient::new(
@@ -2058,6 +2068,161 @@ event: message_stop\ndata: {}\n\n";
                 }
             ])
         );
+    }
+
+    // ========================================================================
+    // cache_control wire format tests
+    // ========================================================================
+
+    #[test]
+    fn compat_system_is_array_with_plain_ephemeral_cache_control() {
+        use aisdk::core::messages::SystemMessage;
+
+        let client = native_client();
+        let messages: Messages = vec![Message::System(SystemMessage::new("Be helpful."))];
+
+        let request = client.build_request(&messages, None, false, None, None);
+        let json = serde_json::to_value(&request).expect("request serializes");
+
+        let system = &json["system"];
+        assert!(system.is_array(), "compat system must serialize as a block array");
+        // Compat endpoints are not Anthropic first-party: NO billing header and
+        // NO OAuth identity block. The single block is the main instructions.
+        assert_eq!(system.as_array().unwrap().len(), 1);
+        assert_eq!(system[0]["type"], "text");
+        assert_eq!(system[0]["text"], "Be helpful.");
+        assert_eq!(system[0]["cache_control"]["type"], "ephemeral");
+        assert_eq!(system[0]["cache_control"]["ttl"], "1h");
+        // `scope:"global"` is an Anthropic extension that compat endpoints either
+        // ignore or fold into the cache key (verified against kimi: it breaks the
+        // cache match). It must NOT be emitted.
+        assert!(
+            system[0]["cache_control"].get("scope").is_none(),
+            "compat must not emit scope: got {}",
+            system[0]["cache_control"]
+        );
+    }
+
+    #[test]
+    fn compat_system_excludes_billing_header_and_identity() {
+        use aisdk::core::messages::SystemMessage;
+
+        let client = native_client();
+        let messages: Messages = vec![Message::System(SystemMessage::new("Instructions."))];
+
+        let request = client.build_request(&messages, None, false, None, None);
+        let json = serde_json::to_value(&request).expect("request serializes");
+
+        let text = json["system"].to_string();
+        assert!(!text.contains("x-anthropic-billing-header"), "billing header leaks: {text}");
+        assert!(!text.contains("Claude Code"), "identity block leaks: {text}");
+    }
+
+    #[test]
+    fn compat_tool_documentation_is_a_second_cached_system_block() {
+        use aisdk::core::messages::SystemMessage;
+
+        let mut client = native_client();
+        client.tool_documentation = Some("TOOL DOCS".to_string());
+        let messages: Messages = vec![Message::System(SystemMessage::new("Be helpful."))];
+
+        let request = client.build_request(&messages, None, false, None, None);
+        let json = serde_json::to_value(&request).expect("request serializes");
+
+        let system = &json["system"];
+        assert_eq!(system.as_array().unwrap().len(), 2);
+        assert_eq!(system[1]["text"], "TOOL DOCS");
+        assert_eq!(system[1]["cache_control"]["type"], "ephemeral");
+        assert!(system[1]["cache_control"].get("scope").is_none());
+    }
+
+    #[test]
+    fn compat_marks_only_last_block_of_last_assistant_message() {
+        use aisdk::core::messages::SystemMessage;
+
+        let client = native_client();
+        let messages: Messages = vec![
+            Message::System(SystemMessage::new("sys")),
+            Message::User(UserMessage::new("u1")),
+            Message::Assistant(AssistantMessage::new(C::Text("reasoning".into()), None)),
+            Message::Assistant(AssistantMessage::new(C::Text("answer".into()), None)),
+            Message::User(UserMessage::new("u2")),
+        ];
+
+        let request = client.build_request(&messages, None, false, None, None);
+        let json = serde_json::to_value(&request.messages).expect("messages serialize");
+
+        // The two assistant text messages merge into one assistant message with
+        // two blocks. Only the LAST block carries the breakpoint.
+        let assistant = &json[1];
+        assert_eq!(assistant["role"], "assistant");
+        let blocks = assistant["content"].as_array().unwrap();
+        assert_eq!(blocks.len(), 2);
+        assert!(blocks[0].get("cache_control").is_none(), "first block must not be marked");
+        assert_eq!(blocks[1]["cache_control"]["type"], "ephemeral");
+        assert!(blocks[1]["cache_control"].get("scope").is_none());
+    }
+
+    #[test]
+    fn compat_respects_four_block_cache_control_cap() {
+        use aisdk::core::messages::SystemMessage;
+
+        let mut client = native_client();
+        client.tool_documentation = Some("docs".to_string());
+        let messages: Messages = vec![
+            Message::System(SystemMessage::new("sys")),
+            Message::User(UserMessage::new("u1")),
+            Message::Assistant(AssistantMessage::new(C::Text("a1".into()), None)),
+            Message::User(UserMessage::new("u2")),
+            Message::Assistant(AssistantMessage::new(C::Text("a2".into()), None)),
+            Message::User(UserMessage::new("u3")),
+        ];
+
+        let request = client.build_request(&messages, None, false, None, None);
+        let json = serde_json::to_value(&request).expect("request serializes");
+
+        // Count every cache_control marker across system + messages.
+        let mut count = 0;
+        for b in json["system"].as_array().unwrap() {
+            if b.get("cache_control").is_some() {
+                count += 1;
+            }
+        }
+        for m in json["messages"].as_array().unwrap() {
+            if let Some(blocks) = m["content"].as_array() {
+                for b in blocks {
+                    if b.get("cache_control").is_some() {
+                        count += 1;
+                    }
+                }
+            }
+        }
+        assert!(count <= 4, "cache_control markers must not exceed 4, got {count}");
+    }
+
+    #[test]
+    fn compat_no_message_cache_control_without_system() {
+        let client = native_client();
+        let messages: Messages = vec![
+            Message::User(UserMessage::new("u1")),
+            Message::Assistant(AssistantMessage::new(C::Text("a1".into()), None)),
+            Message::User(UserMessage::new("u2")),
+        ];
+
+        let request = client.build_request(&messages, None, false, None, None);
+        let json = serde_json::to_value(&request).expect("request serializes");
+
+        assert!(json.get("system").is_none());
+        for m in json["messages"].as_array().unwrap() {
+            if let Some(blocks) = m["content"].as_array() {
+                for b in blocks {
+                    assert!(
+                        b.get("cache_control").is_none(),
+                        "no message cache_control without system context"
+                    );
+                }
+            }
+        }
     }
 
     // ========================================================================

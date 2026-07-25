@@ -319,49 +319,40 @@ impl AnthropicNativeClient {
         }
 
         // Anthropic allows at most 4 blocks with cache_control total (system +
-        // messages). System blocks already use 2 (instructions + tool_docs).
-        // We have 2 remaining slots — apply to the most recent assistant
-        // message (the largest) and the most recent cached user message.
+        // messages). System blocks already use up to 2 (instructions + tool_docs).
+        // Each remaining slot marks ONE breakpoint = the cacheable prefix ending
+        // at that block, so we mark only the LAST block of a target message
+        // (marking every block would create redundant breakpoints and waste the
+        // 4-slot budget). Apply to the most recent assistant message first (the
+        // largest, most valuable prefix), then the most recent prior user message.
         const MAX_CACHE_BLOCKS: usize = 4;
         let system_cache_count = system
             .as_ref()
             .map(|blocks| blocks.iter().filter(|b| b.cache_control.is_some()).count())
             .unwrap_or(0);
-        let mut remaining = MAX_CACHE_BLOCKS.saturating_sub(system_cache_count);
+        let message_slots = MAX_CACHE_BLOCKS.saturating_sub(system_cache_count);
 
         let last_user_idx = native_messages.iter().rposition(|m| m.role == "user");
-        if remaining > 0 {
+        if message_slots > 0 {
             // Cache the most recent assistant message first (largest, most valuable).
             if let Some(last_assistant) =
                 native_messages.iter_mut().rev().find(|m| m.role == "assistant")
+                && let NativeMessageContent::Blocks(blocks) = &mut last_assistant.content
+                && let Some(last) = blocks.last_mut()
             {
-                if let NativeMessageContent::Blocks(blocks) = &mut last_assistant.content {
-                    for block in blocks.iter_mut() {
-                        if remaining == 0 {
-                            break;
-                        }
-                        set_cache_control(block, &Self::cc_1h());
-                        remaining -= 1;
-                    }
-                }
+                set_cache_control(last, &Self::cc_1h());
             }
         }
-        if remaining > 0 {
+        if message_slots > 1 {
             // Cache the user message just before the last (system-reminder/memory).
             if let Some(last_user) = last_user_idx
                 .and_then(|idx| idx.checked_sub(1))
                 .and_then(|i| native_messages.get_mut(i))
                 .filter(|m| m.role == "user")
+                && let NativeMessageContent::Blocks(blocks) = &mut last_user.content
+                && let Some(last) = blocks.last_mut()
             {
-                if let NativeMessageContent::Blocks(blocks) = &mut last_user.content {
-                    for block in blocks.iter_mut() {
-                        if remaining == 0 {
-                            break;
-                        }
-                        set_cache_control(block, &Self::cc_1h());
-                        remaining -= 1;
-                    }
-                }
+                set_cache_control(last, &Self::cc_1h());
             }
         }
 
@@ -377,7 +368,7 @@ impl AnthropicNativeClient {
                 .collect()
         });
 
-        let request = NativeRequest {
+        NativeRequest {
             model: self.model.clone(),
             max_tokens: max_tokens.unwrap_or(Self::DEFAULT_MAX_TOKENS),
             messages: native_messages,
@@ -387,8 +378,7 @@ impl AnthropicNativeClient {
             temperature,
             top_p: None,
             top_k: None,
-        };
-        request
+        }
     }
 
     // ------------------------------------------------------------------
@@ -668,6 +658,22 @@ impl AnthropicNativeClient {
                             if let Some(out) = md.usage {
                                 let entry = usage.get_or_insert_with(Default::default);
                                 entry.output_tokens = out.output_tokens as u64;
+                                // Anthropic's own API only ever populates
+                                // output_tokens here; input/cache counts are
+                                // final as of message_start and never revised.
+                                // Some compatible endpoints instead finalize
+                                // cache counts in this event, so merge any
+                                // present fields defensively (see
+                                // anthropic_compat's identical handling).
+                                if let Some(input_tokens) = out.input_tokens {
+                                    entry.input_tokens = input_tokens as u64;
+                                }
+                                if let Some(cache_creation) = out.cache_creation_input_tokens {
+                                    entry.cache_creation_tokens = cache_creation as u64;
+                                }
+                                if let Some(cache_read) = out.cache_read_input_tokens {
+                                    entry.cache_read_tokens = cache_read as u64;
+                                }
                             }
                         }
                     }
@@ -1040,10 +1046,22 @@ struct SseMessageDeltaInner {
     stop_reason: Option<String>,
 }
 
+/// `message_delta.usage` on the wire. Anthropic's own API only ever populates
+/// `output_tokens` here (input/cache counts are final as of `message_start`
+/// and never revised). Some Anthropic-compatible endpoints instead finalize
+/// cache counts in this event; all fields are therefore optional and merged
+/// defensively rather than assumed absent (see anthropic_compat's identical
+/// struct/handling, verified against kimi).
 #[derive(Debug, Default, Deserialize)]
 struct SseOutputUsage {
     #[serde(default)]
+    input_tokens: Option<usize>,
+    #[serde(default)]
     output_tokens: usize,
+    #[serde(default)]
+    cache_creation_input_tokens: Option<usize>,
+    #[serde(default)]
+    cache_read_input_tokens: Option<usize>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1681,11 +1699,14 @@ mod tests {
 
         let request = client.build_request(&messages, None, false, None, None);
         let blocks = serde_json::to_value(&request.messages[0].content).expect("serializes");
+        // Only the LAST block of the assistant message carries the cache
+        // breakpoint (the cacheable prefix ends there); marking every block would
+        // create redundant breakpoints and waste the 4-slot budget.
         assert_eq!(
             blocks,
             serde_json::json!([
-                {"type": "text", "text": "let me think", "cache_control": {"type": "ephemeral", "ttl": "1h"}},
-                {"type": "text", "text": "answer", "cache_control": {"type": "ephemeral", "ttl": "1h"}},
+                {"type": "text", "text": "let me think"},
+                {"type": "text", "text": "answer"},
                 {"type": "tool_use", "id": "call-1", "name": "search", "input": {}, "cache_control": {"type": "ephemeral", "ttl": "1h"}},
             ])
         );
@@ -1973,6 +1994,32 @@ event: message_stop\ndata: {}\n\n";
         assert_eq!(usage.cache_read_tokens, 3);
         assert_eq!(usage.output_tokens, 12);
         assert_eq!(usage.total(), 3 + 7 + 12);
+    }
+
+    #[tokio::test]
+    async fn aggregate_sse_stream_message_delta_input_and_cache_are_optional() {
+        // The real Anthropic API never sends input/cache fields in
+        // message_delta (only output_tokens) — the merge logic must leave
+        // message_start's values untouched when they're absent here.
+        let sse = b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":50,\"cache_creation_input_tokens\":7,\"cache_read_input_tokens\":3,\"output_tokens\":1}}}\n\n\
+event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n\
+event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":12}}\n\n\
+event: message_stop\ndata: {}\n\n";
+
+        let stream = futures::stream::iter(vec![Ok::<bytes::Bytes, DriftProviderError>(
+            bytes::Bytes::from_static(sse),
+        )]);
+        let (sink, _rx) = tokio::sync::mpsc::unbounded_channel::<crate::StreamDelta>();
+
+        let out = AnthropicNativeClient::aggregate_sse_stream(Box::pin(stream), &sink)
+            .await
+            .expect("aggregate ok");
+
+        let usage = out.usage.expect("streaming usage should be captured");
+        assert_eq!(usage.input_tokens, 50, "message_start input_tokens preserved");
+        assert_eq!(usage.cache_creation_tokens, 7, "message_start cache_creation preserved");
+        assert_eq!(usage.cache_read_tokens, 3, "message_start cache_read preserved");
+        assert_eq!(usage.output_tokens, 12, "message_delta output_tokens still overrides");
     }
 
     #[test]

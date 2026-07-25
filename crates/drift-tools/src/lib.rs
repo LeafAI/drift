@@ -162,7 +162,11 @@ pub use user_prompt::UserPrompter;
 
 #[derive(Default)]
 pub struct ToolRegistry {
-    tools: std::collections::HashMap<String, Box<dyn Tool + Sync + Send>>,
+    // BTreeMap (not HashMap) so iteration order is sorted and deterministic.
+    // The `tools` array sent to the LLM is part of the provider's cached
+    // prefix; a nondeterministic order would make otherwise-identical requests
+    // differ between turns and break prompt/prefix caching.
+    tools: std::collections::BTreeMap<String, Box<dyn Tool + Sync + Send>>,
     permissions: Option<PermissionSet>,
     canonicalize_paths: bool,
 }
@@ -170,7 +174,7 @@ pub struct ToolRegistry {
 impl ToolRegistry {
     pub fn new() -> Self {
         Self {
-            tools: std::collections::HashMap::new(),
+            tools: std::collections::BTreeMap::new(),
             permissions: None,
             canonicalize_paths: false,
         }
@@ -201,6 +205,12 @@ impl ToolRegistry {
         self.tools.get(name).map(|tool| tool.as_ref())
     }
 
+    /// Returns the registered tool names in sorted (deterministic) order.
+    ///
+    /// Backed by a `BTreeMap`, iteration is already key-ordered — no per-call
+    /// sort needed. A stable order keeps the `tools` array in the LLM request
+    /// byte-identical across turns, which provider prompt/prefix caching
+    /// depends on.
     pub fn list(&self) -> Vec<String> {
         self.tools.keys().cloned().collect()
     }
