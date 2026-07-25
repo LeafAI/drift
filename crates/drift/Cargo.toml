@@ -23,6 +23,9 @@ assets = [
     ["target/release/drift", "usr/bin/", "755"],
 ]
 
+[build-dependencies]
+chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
+
 [dependencies]
 clap = { workspace = true }
 tokio = { workspace = true }
