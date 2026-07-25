@@ -1005,11 +1005,16 @@ impl DriftProvider {
         &self.config
     }
 
-    /// Sets the tool documentation on the native Anthropic provider, if this
-    /// provider is the AnthropicNative variant. No-op for other variants.
+    /// Sets the tool documentation on the native or compat Anthropic provider.
     pub fn set_tool_documentation(&mut self, docs: String) {
-        if let ProviderEnum::AnthropicNative(ref mut client) = self.provider {
-            client.tool_documentation = Some(docs);
+        match &mut self.provider {
+            ProviderEnum::AnthropicNative(client) => {
+                client.tool_documentation = Some(docs);
+            }
+            ProviderEnum::AnthropicCompatible(client) => {
+                client.tool_documentation = Some(docs);
+            }
+            _ => {}
         }
     }
 

@@ -3,6 +3,7 @@
 //!
 //! Uses reqwest directly with `#[serde(default)]` on all optional response fields.
 
+use super::anthropic_native::{CacheControl, SystemBlock, billing_header};
 use crate::{DriftProviderError, DriftProviderResult, GenerateResponse, ToolCall};
 use aisdk::core::messages::Messages;
 use aisdk::core::tools::ToolList;
@@ -26,6 +27,17 @@ const DEFAULT_MAX_TOKENS: u32 = 16384;
 /// logs with a multi-KB data line.
 fn truncate_for_log(data: &str, max: usize) -> &str {
     if data.len() <= max { data } else { &data[..data.floor_char_boundary(max)] }
+}
+
+/// Sets `cache_control` on a single `AnthropicCompatRequestBlock`.
+fn set_cache_control(block: &mut AnthropicCompatRequestBlock, cc: &CacheControl) {
+    match block {
+        AnthropicCompatRequestBlock::Text { cache_control, .. }
+        | AnthropicCompatRequestBlock::ToolUse { cache_control, .. }
+        | AnthropicCompatRequestBlock::ToolResult { cache_control, .. } => {
+            *cache_control = Some(cc.clone());
+        }
+    }
 }
 
 /// Renders an aisdk assistant content variant to a non-empty text string for
@@ -83,7 +95,10 @@ fn assistant_content_blocks(
     use aisdk::core::language_model::LanguageModelResponseContentType as C;
 
     let text_block = |text: &str| {
-        (!text.is_empty()).then(|| AnthropicCompatRequestBlock::Text { text: text.to_string() })
+        (!text.is_empty()).then(|| AnthropicCompatRequestBlock::Text {
+            text: text.to_string(),
+            cache_control: None,
+        })
     };
     let tool_use_block =
         |info: &aisdk::core::tools::ToolCallInfo,
@@ -101,6 +116,7 @@ fn assistant_content_blocks(
                 id,
                 name: info.tool.name.clone(),
                 input: info.input.clone(),
+                cache_control: None,
             }
         };
 
@@ -162,6 +178,10 @@ pub(crate) struct AnthropicCompatClient {
     /// Authentication type: "api-key" (default) sends `x-api-key` header,
     /// "bearer" sends `Authorization: Bearer <token>` (for OAuth tokens).
     pub auth_type: Option<String>,
+    /// Prepended as the first (uncached) system block for OAuth identity check.
+    pub system_identity: Option<String>,
+    /// Tool documentation injected as a separate cached system block.
+    pub tool_documentation: Option<String>,
 }
 
 impl AnthropicCompatClient {
@@ -174,6 +194,25 @@ impl AnthropicCompatClient {
             http_proxy: None,
             https_proxy: None,
             auth_type: None,
+            system_identity: None,
+            tool_documentation: None,
+        }
+    }
+
+    /// System identity for OAuth-based providers. Must appear as the first
+    /// (uncached) system block. Can be overridden via config or builder.
+    #[allow(dead_code)]
+    pub const CLAUDE_CODE_IDENTITY: &str =
+        "You are Claude Code, Anthropic's official CLI for Claude.";
+
+    fn cc_1h() -> CacheControl {
+        CacheControl { cc_type: "ephemeral".into(), ttl: Some("1h".into()), scope: None }
+    }
+    fn cc_global_1h() -> CacheControl {
+        CacheControl {
+            cc_type: "ephemeral".into(),
+            ttl: Some("1h".into()),
+            scope: Some("global".into()),
         }
     }
 
@@ -522,7 +561,7 @@ impl AnthropicCompatClient {
         max_tokens: Option<u32>,
         temperature: Option<f32>,
     ) -> AnthropicCompatRequest {
-        let mut system: Option<String> = None;
+        let mut system: Option<Vec<SystemBlock>> = None;
         let mut anthropic_messages: Vec<AnthropicCompatMessage> = Vec::new();
         let flatten = self.flatten_tool_messages;
         // FIFO of ids synthesized for tool_use blocks that arrived without one,
@@ -535,7 +574,36 @@ impl AnthropicCompatClient {
         for msg in messages {
             match msg {
                 aisdk::core::messages::Message::System(s) => {
-                    system = Some(s.content.clone());
+                    let mut blocks = Vec::new();
+                    // [0] Billing header: no cache.
+                    blocks.push(SystemBlock {
+                        block_type: "text".to_string(),
+                        text: billing_header(),
+                        cache_control: None,
+                    });
+                    // [1] Identity: no cache.
+                    if let Some(ref identity) = self.system_identity {
+                        blocks.push(SystemBlock {
+                            block_type: "text".to_string(),
+                            text: identity.clone(),
+                            cache_control: None,
+                        });
+                    }
+                    // [2] Main instructions: cross-session cache with global scope.
+                    blocks.push(SystemBlock {
+                        block_type: "text".to_string(),
+                        text: s.content.clone(),
+                        cache_control: Some(Self::cc_global_1h()),
+                    });
+                    // [3] Tool documentation: cached with 1h TTL.
+                    if let Some(ref docs) = self.tool_documentation {
+                        blocks.push(SystemBlock {
+                            block_type: "text".to_string(),
+                            text: docs.clone(),
+                            cache_control: Some(Self::cc_1h()),
+                        });
+                    }
+                    system = Some(blocks);
                 }
                 aisdk::core::messages::Message::User(u) => {
                     if flatten {
@@ -547,7 +615,10 @@ impl AnthropicCompatClient {
                         push_or_merge_blocks(
                             &mut anthropic_messages,
                             "user",
-                            vec![AnthropicCompatRequestBlock::Text { text: u.content.clone() }],
+                            vec![AnthropicCompatRequestBlock::Text {
+                                text: u.content.clone(),
+                                cache_control: None,
+                            }],
                         );
                     }
                 }
@@ -613,13 +684,88 @@ impl AnthropicCompatClient {
                                 tool_use_id,
                                 content,
                                 is_error,
+                                cache_control: None,
                             }],
                         );
                     }
                 }
                 aisdk::core::messages::Message::Developer(d) => {
                     if system.is_none() {
-                        system = Some(d.clone());
+                        let mut blocks = Vec::new();
+                        blocks.push(SystemBlock {
+                            block_type: "text".to_string(),
+                            text: billing_header(),
+                            cache_control: None,
+                        });
+                        if let Some(ref identity) = self.system_identity {
+                            blocks.push(SystemBlock {
+                                block_type: "text".to_string(),
+                                text: identity.clone(),
+                                cache_control: None,
+                            });
+                        }
+                        blocks.push(SystemBlock {
+                            block_type: "text".to_string(),
+                            text: d.clone(),
+                            cache_control: Some(Self::cc_1h()),
+                        });
+                        if let Some(ref docs) = self.tool_documentation {
+                            blocks.push(SystemBlock {
+                                block_type: "text".to_string(),
+                                text: docs.clone(),
+                                cache_control: Some(Self::cc_1h()),
+                            });
+                        }
+                        system = Some(blocks);
+                    }
+                }
+            }
+        }
+
+        // Anthropic allows at most 4 blocks with cache_control total (system +
+        // messages). Only apply message-level cache_control when there are
+        // system blocks present; without system context, the benefit is
+        // negligible and the cache-control markers add noise.
+        if system.is_some() {
+            const MAX_CACHE_BLOCKS: usize = 4;
+            let system_cache_count = system
+                .as_ref()
+                .map(|blocks| blocks.iter().filter(|b| b.cache_control.is_some()).count())
+                .unwrap_or(0);
+            let mut remaining = MAX_CACHE_BLOCKS.saturating_sub(system_cache_count);
+
+            let last_user_idx = anthropic_messages.iter().rposition(|m| m.role == "user");
+            if remaining > 0 {
+                if let Some(last_assistant) =
+                    anthropic_messages.iter_mut().rev().find(|m| m.role == "assistant")
+                {
+                    if let AnthropicCompatMessageContent::Blocks(blocks) =
+                        &mut last_assistant.content
+                    {
+                        for block in blocks.iter_mut() {
+                            if remaining == 0 {
+                                break;
+                            }
+                            set_cache_control(block, &Self::cc_1h());
+                            remaining -= 1;
+                        }
+                    }
+                }
+            }
+            if remaining > 0 {
+                if let Some(last_user) = last_user_idx
+                    .and_then(|idx| idx.checked_sub(1))
+                    .and_then(|i| anthropic_messages.get_mut(i))
+                    .filter(|m| m.role == "user")
+                {
+                    if let AnthropicCompatMessageContent::Blocks(blocks) = &mut last_user.content {
+                        for block in blocks.iter_mut() {
+                            if remaining == 0 {
+                                break;
+                            }
+                            set_cache_control(block, &Self::cc_1h());
+                            remaining -= 1;
+                        }
                     }
                 }
             }
@@ -943,7 +1089,7 @@ struct AnthropicCompatRequest {
     pub max_tokens: u32,
     pub messages: Vec<AnthropicCompatMessage>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub system: Option<String>,
+    pub system: Option<Vec<SystemBlock>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stream: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -978,11 +1124,27 @@ enum AnthropicCompatMessageContent {
 #[serde(tag = "type")]
 enum AnthropicCompatRequestBlock {
     #[serde(rename = "text")]
-    Text { text: String },
+    Text {
+        text: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cache_control: Option<CacheControl>,
+    },
     #[serde(rename = "tool_use")]
-    ToolUse { id: String, name: String, input: serde_json::Value },
+    ToolUse {
+        id: String,
+        name: String,
+        input: serde_json::Value,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cache_control: Option<CacheControl>,
+    },
     #[serde(rename = "tool_result")]
-    ToolResult { tool_use_id: String, content: String, is_error: bool },
+    ToolResult {
+        tool_use_id: String,
+        content: String,
+        is_error: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cache_control: Option<CacheControl>,
+    },
 }
 
 #[derive(Debug, Serialize)]

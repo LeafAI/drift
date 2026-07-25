@@ -27,7 +27,7 @@ pub(crate) fn billing_header() -> String {
 }
 
 /// Sets `cache_control` on a single `NativeRequestBlock`.
-fn set_cache_control(block: &mut NativeRequestBlock, cc: &CacheControl) {
+pub(crate) fn set_cache_control(block: &mut NativeRequestBlock, cc: &CacheControl) {
     match block {
         NativeRequestBlock::Text { cache_control, .. }
         | NativeRequestBlock::ToolUse { cache_control, .. }
@@ -1113,20 +1113,20 @@ pub(crate) enum NativeRequestBlock {
 #[derive(Debug, Serialize)]
 pub(crate) struct SystemBlock {
     #[serde(rename = "type")]
-    block_type: String,
-    text: String,
+    pub(crate) block_type: String,
+    pub(crate) text: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    cache_control: Option<CacheControl>,
+    pub(crate) cache_control: Option<CacheControl>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub(crate) struct CacheControl {
     #[serde(rename = "type")]
-    cc_type: String,
+    pub(crate) cc_type: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    ttl: Option<String>,
+    pub(crate) ttl: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    scope: Option<String>,
+    pub(crate) scope: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
