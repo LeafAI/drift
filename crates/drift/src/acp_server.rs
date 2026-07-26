@@ -2992,7 +2992,13 @@ impl AcpServer {
         meta.insert("sessionTotalTokens".into(), totals.total_tokens.into());
 
         // Human-readable (M/K) variants for clients that surface `_meta`.
-        meta.insert("usedHuman".into(), format_token_count(usage.total()).into());
+        // `usedHuman` mirrors the numeric `used` field on the notification
+        // itself (context_total(): input + cache_read + cache_creation +
+        // output — how much of the context window this turn occupies), not
+        // `total()` (the billable/cost total, which excludes fresh input).
+        // The two must agree since both describe the "used" side of the
+        // used/size context-budget pair shown to the client.
+        meta.insert("usedHuman".into(), format_token_count(usage.context_total()).into());
         meta.insert("sizeHuman".into(), format_token_count(state.context_window).into());
         meta.insert("inputHuman".into(), format_token_count(usage.input_tokens).into());
         meta.insert("outputHuman".into(), format_token_count(usage.output_tokens).into());

@@ -997,16 +997,23 @@ async fn acp_binary_streams_multiple_message_chunks() {
     assert!(chunk_count >= 2, "streaming should emit multiple message chunks, got {chunk_count}");
     assert!(saw_stop, "session/prompt should return a PromptResponse");
 
-    // 9. A UsageUpdate notification must have been emitted with the billable
-    //    turn total: cache_read(6) + cache_creation(4) + output(15) = 25.
+    // 9. A UsageUpdate notification must have been emitted with the
+    //    context-window occupancy total: input(40) + cache_read(6) +
+    //    cache_creation(4) + output(15) = 65 (see commit 5625f0f, which
+    //    switched `used` from the billable total to the context-window
+    //    total so the displayed budget includes fresh input tokens).
     let usage = usage_update.expect("a usageUpdate session/update must be sent when --stream");
-    assert_eq!(usage["used"], json!(25), "used must equal the billable turn total (25)");
+    assert_eq!(usage["used"], json!(65), "used must equal the context-window total (65)");
     let meta = &usage["_meta"];
     assert_eq!(meta["cacheRead"], json!(6), "_meta.cacheRead must be 6");
     assert_eq!(meta["cacheNew"], json!(4), "_meta.cacheNew must be 4");
     assert_eq!(meta["output"], json!(15), "_meta.output must be 15");
-    assert_eq!(meta["turnTotal"], json!(25), "_meta.turnTotal must be 25");
-    assert_eq!(meta["sessionTotalTokens"], json!(25), "_meta.sessionTotalTokens must be 25");
+    assert_eq!(meta["turnTotal"], json!(25), "_meta.turnTotal (billable) must be 25");
+    assert_eq!(
+        meta["sessionTotalTokens"],
+        json!(25),
+        "_meta.sessionTotalTokens (billable) must be 25"
+    );
 
     // The binary must have called the mock endpoint.
     assert!(
@@ -3201,7 +3208,7 @@ async fn chat_binary_prints_context_usage_after_turn() {
     let _ = timeout(Duration::from_secs(10), child.wait()).await;
 
     assert!(
-        output.contains("📊 context:"),
+        output.contains("in ·") && output.contains("ctx"),
         "expected a context-usage line to print after the turn, got: {output:?}"
     );
 }
@@ -3251,12 +3258,12 @@ async fn chat_binary_separates_streamed_reply_from_usage_line() {
         "expected the streamed reply to appear, got: {output:?}"
     );
     assert!(
-        output.contains("📊 context:"),
+        output.contains("in ·") && output.contains("ctx"),
         "expected a context-usage line to print after the streamed turn, got: {output:?}"
     );
     for line in output.lines() {
         assert!(
-            !(line.contains("Lorem ipsum") && line.contains("📊 context:")),
+            !(line.contains("Lorem ipsum") && line.contains("ctx")),
             "usage line must not be glued onto the same line as the streamed reply, got line: {line:?}"
         );
     }
@@ -3340,7 +3347,10 @@ async fn chat_binary_never_glues_permission_prompt_to_other_output() {
         output.contains("requires permission"),
         "expected a permission prompt to print, got: {output:?}"
     );
-    assert!(output.contains("✅ call_1"), "expected the tool call to complete, got: {output:?}");
+    assert!(
+        output.contains("✅ shell_exec"),
+        "expected the tool call to complete, got: {output:?}"
+    );
 
     // The exact bug reported: a thinking notification (or any other line)
     // landing glued onto the same line as the "> " input indicator.
