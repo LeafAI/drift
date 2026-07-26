@@ -366,11 +366,22 @@ permissions:
 
 ### Context compaction
 
-Drift recovers from "context too long" provider rejections automatically. The
-behavior is **reactive** (it only fires when a turn is actually rejected — never
-preemptively) and **on by default**.
+Drift keeps a conversation within the model's context window two ways: a
+**proactive** check before every turn, and a **reactive** recovery after a
+turn is rejected as too long. Both are **on by default**.
 
-When a turn overflows, drift:
+**Proactive (pre-emptive):** before each turn's first provider call, drift
+compares the previous turn's reported context usage against `context_window`.
+At or above `auto_compact_threshold` (default 92%), it compacts immediately,
+before sending the turn — mirroring Claude Code's behavior. At or above
+`auto_compact_warn_threshold` (default 80%) but below the compact threshold,
+drift emits an advisory `AgentThoughtChunk` notice only (no history change) so
+a connected client can show the user context is filling up. A failed proactive
+compaction is logged and swallowed; the turn proceeds uncompacted, and the
+reactive path below remains the safety net if it then overflows.
+
+**Reactive (failure-triggered):** when a turn is actually rejected as "context
+too long" (or when proactive compaction is disabled or misses), drift:
 
 1. Keeps the leading system/developer messages and the most recent
    `keep_recent_messages` messages verbatim; tool-call and tool-result pairs are
@@ -386,15 +397,29 @@ If the retry still overflows, drift compacts again with a smaller window (halved
 each round, floored at 2), up to `max_rounds`. If recovery is impossible or the
 summarization call itself fails, the original context-length error is surfaced.
 
-Configure it per provider in `~/.drift/config.yaml` (see API.md for the full key
-table). To opt out and surface the raw error instead:
+**Summary shape:** by default drift asks the LLM for a `structured` summary — a
+fixed outline (primary intent, key technical concepts, files/code touched,
+errors and fixes, pending tasks, current work/next step) modeled on Claude
+Code's compaction summary, so a compacted session stays actionable for
+continuing engineering work. Set `summary_style: prose` for a free-form
+summary instead.
+
+Compaction settings have a **global default** (top-level `compaction:` in
+`~/.drift/config.yaml`) and an optional **per-provider override** (any subset
+of the same keys under that provider's own `compaction:` block); an unset key
+in a provider's override inherits the global value. See API.md for the full
+key table. To opt out and surface the raw error instead:
 
 ```yaml
+compaction:
+  auto_compact_threshold: 0.9   # global default for all providers
+
 providers:
   minimax:
     type: anthropic-compatible
     compaction:
-      enabled: false
+      enabled: false     # this provider only: disable reactive recovery
+      auto_compact: false # and proactive compaction
 ```
 
 ## Workflows

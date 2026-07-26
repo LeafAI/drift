@@ -3109,6 +3109,8 @@ impl AcpServer {
         stream_sink: &Option<tokio::sync::mpsc::UnboundedSender<drift_provider::StreamDelta>>,
         usage_sink: &Option<tokio::sync::mpsc::UnboundedSender<SessionNotification>>,
     ) -> AcpServerResult<drift_provider::GenerateResponse> {
+        Self::maybe_proactively_compact(state, session_id, usage_sink).await;
+
         let ctx = Self::make_session_context(state, session_id).await;
         let tool_list = Self::build_llm_tool_list(state, None, ctx).await;
         let mut messages = state.session_manager.get_messages(session_id).await?;
@@ -3162,6 +3164,69 @@ impl AcpServer {
         Err(last_err.into())
     }
 
+    /// Proactive (pre-emptive) compaction check, run before a turn's first
+    /// provider call. Compares the prior turn's reported context occupancy
+    /// (`Session::last_context_tokens`, one-turn-stale but free — no new
+    /// tokenizer estimate of the pending request) against `context_window`:
+    ///
+    /// - At or above `auto_compact_threshold`: compacts now (best-effort; a
+    ///   failure here is logged and swallowed, since the existing *reactive*
+    ///   post-error path remains the safety net if the turn then overflows).
+    /// - At or above `auto_compact_warn_threshold` but below the compact
+    ///   threshold: emits an advisory notice only, no history mutation.
+    /// - Below both, or `auto_compact` disabled, or `context_window` unknown
+    ///   (`0`): no-op.
+    async fn maybe_proactively_compact(
+        state: &ServerState,
+        session_id: &DriftSessionId,
+        usage_sink: &Option<tokio::sync::mpsc::UnboundedSender<SessionNotification>>,
+    ) {
+        if !state.compaction.auto_compact || state.context_window == 0 {
+            return;
+        }
+        let last_context_tokens = match state.session_manager.get_session(session_id).await {
+            Ok(s) => s.last_context_tokens,
+            Err(_) => return,
+        };
+        let ratio = last_context_tokens as f32 / state.context_window as f32;
+
+        if ratio >= state.compaction.auto_compact_threshold {
+            let keep = std::cmp::max(2, state.compaction.keep_recent_messages);
+            if let Err(e) = Self::compact_once(state, session_id, keep, usage_sink).await {
+                tracing::warn!(
+                    "Proactive compaction failed for session {} (ratio {:.2}): {}",
+                    session_id.0,
+                    ratio,
+                    e
+                );
+            }
+        } else if ratio >= state.compaction.auto_compact_warn_threshold {
+            Self::emit_context_warning_notice(session_id, ratio, usage_sink).await;
+        }
+    }
+
+    /// Emits an advisory (non-mutating) `session/update` notice that context
+    /// occupancy has entered the warn band, ahead of proactive compaction
+    /// actually running. Best-effort: a closed channel is ignored.
+    async fn emit_context_warning_notice(
+        session_id: &DriftSessionId,
+        ratio: f32,
+        sink: &Option<tokio::sync::mpsc::UnboundedSender<SessionNotification>>,
+    ) {
+        let sink = match sink {
+            Some(s) => s,
+            None => return,
+        };
+        let update = SessionUpdate::AgentThoughtChunk(ContentChunk::new(
+            create_text_content_block(format!(
+                "[context usage at {:.0}% — approaching auto-compact threshold]",
+                ratio * 100.0
+            )),
+        ));
+        let notification = SessionNotification::new(SessionId::new(session_id.0.clone()), update);
+        let _ = sink.send(notification);
+    }
+
     /// Summarizes older messages once, keeping the most recent `keep` verbatim.
     /// Replaces the summarized originals with a single detectable summary,
     /// persists the new history, and emits the client compaction notice.
@@ -3186,7 +3251,8 @@ impl AcpServer {
         }
 
         let summarized_count = plan.summarize.len();
-        let summary_prompt = Self::build_summary_prompt(&plan.summarize);
+        let summary_prompt =
+            Self::build_summary_prompt(&plan.summarize, state.compaction.summary_style);
         let summary_text = {
             let mut provider = state.provider.lock().await;
             provider
@@ -3361,19 +3427,43 @@ impl AcpServer {
     }
 
     /// Builds the prompt for the summarization call from the messages being
-    /// dropped. The instruction asks for a concise, information-preserving prose
-    /// summary.
-    fn build_summary_prompt(to_summarize: &[Message]) -> aisdk::core::messages::Messages {
+    /// dropped. `summary_style` selects between a free-form prose instruction
+    /// and a fixed-outline structured instruction (see
+    /// [`crate::config::SummaryStyle`]); both still produce a single prose
+    /// string that is inserted verbatim via [`Self::make_summary_messages`].
+    fn build_summary_prompt(
+        to_summarize: &[Message],
+        summary_style: crate::config::SummaryStyle,
+    ) -> aisdk::core::messages::Messages {
         use aisdk::core::messages::{SystemMessage, UserMessage};
         let mut transcript = String::new();
         for m in to_summarize {
             transcript.push_str(&Self::render_message_for_summary(m));
             transcript.push('\n');
         }
-        let instruction = "You are compacting a conversation to save context. \
-            Summarize the following earlier messages into a concise summary that \
-            preserves key facts, decisions, tool results, and open tasks. Write \
-            in plain prose. Do not omit information needed to continue the task.";
+        let instruction = match summary_style {
+            crate::config::SummaryStyle::Prose => {
+                "You are compacting a conversation to save context. \
+                Summarize the following earlier messages into a concise summary that \
+                preserves key facts, decisions, tool results, and open tasks. Write \
+                in plain prose. Do not omit information needed to continue the task."
+            }
+            crate::config::SummaryStyle::Structured => {
+                "You are compacting a conversation to save context. Summarize the \
+                following earlier messages so the conversation can be continued without \
+                losing any information needed to keep working. Write the summary as \
+                these sections, in order:\n\n\
+                1. Primary Request and Intent\n\
+                2. Key Technical Concepts\n\
+                3. Files and Code Sections (with relevant snippets)\n\
+                4. Errors and Fixes\n\
+                5. Problem Solving (approach and reasoning so far)\n\
+                6. All user messages verbatim\n\
+                7. Pending Tasks\n\
+                8. Current Work and Next Step\n\n\
+                Omit a section entirely if nothing in the conversation is relevant to it."
+            }
+        };
         vec![
             Message::System(SystemMessage::new(instruction)),
             Message::User(UserMessage::new(format!(
@@ -4288,7 +4378,12 @@ mod tests {
             workflow_definition: None,
             preload_session_id: None,
             stream: false,
-            compaction: CompactionConfig { enabled: false, keep_recent_messages: 2, max_rounds: 2 },
+            compaction: CompactionConfig {
+                enabled: false,
+                keep_recent_messages: 2,
+                max_rounds: 2,
+                ..Default::default()
+            },
             context_window: 0,
             cancellations: Default::default(),
             connections: Default::default(),
@@ -4349,7 +4444,12 @@ mod tests {
             workflow_definition: None,
             preload_session_id: None,
             stream: false,
-            compaction: CompactionConfig { enabled: true, keep_recent_messages: 2, max_rounds: 2 },
+            compaction: CompactionConfig {
+                enabled: true,
+                keep_recent_messages: 2,
+                max_rounds: 2,
+                ..Default::default()
+            },
             context_window: 0,
             cancellations: Default::default(),
             connections: Default::default(),
@@ -4419,7 +4519,12 @@ mod tests {
             workflow_definition: None,
             preload_session_id: None,
             stream: false,
-            compaction: CompactionConfig { enabled: true, keep_recent_messages: 2, max_rounds: 2 },
+            compaction: CompactionConfig {
+                enabled: true,
+                keep_recent_messages: 2,
+                max_rounds: 2,
+                ..Default::default()
+            },
             context_window: 0,
             cancellations: Default::default(),
             connections: Default::default(),
@@ -4483,7 +4588,12 @@ mod tests {
             workflow_definition: None,
             preload_session_id: None,
             stream: false,
-            compaction: CompactionConfig { enabled: false, keep_recent_messages: 8, max_rounds: 2 },
+            compaction: CompactionConfig {
+                enabled: false,
+                keep_recent_messages: 8,
+                max_rounds: 2,
+                ..Default::default()
+            },
             context_window: 0,
             cancellations: Default::default(),
             connections: Default::default(),
@@ -4497,6 +4607,220 @@ mod tests {
 
         let res = AcpServer::run_tool_calling_loop(state, &sid, None, None, None, None).await;
         assert!(res.is_err(), "disabled compaction must surface the overflow error");
+    }
+
+    /// Helper: builds a `ServerState` around `provider` with the given
+    /// `compaction` policy and `context_window`, and a session pre-seeded
+    /// with `last_context_tokens` (simulating "as of the prior turn").
+    async fn state_with_context_usage(
+        provider: QueueProvider,
+        compaction: CompactionConfig,
+        context_window: u64,
+        last_context_tokens: u64,
+    ) -> (ServerState, DriftSessionId) {
+        use aisdk::core::messages::{AssistantMessage, Message, SystemMessage, UserMessage};
+        let session_manager = SessionManager::new();
+        let session = session_manager.create_session("t".to_string()).await;
+        let sid = session.id.clone();
+        for m in [
+            Message::System(SystemMessage::new("sys")),
+            Message::User(UserMessage::new("u1")),
+            Message::Assistant(AssistantMessage::from("a1".to_string())),
+            Message::User(UserMessage::new("u2")),
+            Message::Assistant(AssistantMessage::from("a2".to_string())),
+            Message::User(UserMessage::new("u3")),
+        ] {
+            session_manager.add_message(&sid, m).await.unwrap();
+        }
+        session_manager.add_token_usage(&sid, last_context_tokens, 0, 0, 0).await;
+
+        let state = ServerState {
+            provider: std::sync::Arc::new(tokio::sync::Mutex::new(provider))
+                as std::sync::Arc<tokio::sync::Mutex<dyn TextGenerator>>,
+            tool_registry: std::sync::Arc::new(ToolRegistry::new()),
+            mcp_client_manager: std::sync::Arc::new(McpClientManager::new()),
+            session_manager: session_manager.clone(),
+            acp_binding: AcpBinding::with_shared(std::sync::Arc::new(session_manager.clone())),
+            workflow_definition: None,
+            preload_session_id: None,
+            stream: false,
+            compaction,
+            context_window,
+            cancellations: Default::default(),
+            connections: Default::default(),
+            turn_timeout: None,
+            model: String::new(),
+            permissions: Default::default(),
+            system_prompt: String::new(),
+            memory: MemoryBinding::empty(),
+            tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+        };
+        (state, sid)
+    }
+
+    #[tokio::test]
+    async fn proactive_compaction_triggers_above_threshold() {
+        use drift_core::compaction::COMPACTION_MARKER;
+
+        // Queue: proactive compact_once's summarization call, then the turn's
+        // provider call (which runs after the pre-check has already compacted).
+        let mut q = std::collections::VecDeque::new();
+        q.push_back(Ok(ok_text("SUMMARY OF EARLIER MESSAGES")));
+        q.push_back(Ok(ok_text("final answer")));
+        let provider = QueueProvider { results: std::sync::Mutex::new(q) };
+
+        let compaction = CompactionConfig {
+            enabled: true,
+            keep_recent_messages: 1,
+            max_rounds: 2,
+            auto_compact: true,
+            auto_compact_threshold: 0.9,
+            auto_compact_warn_threshold: 0.7,
+            summary_style: crate::config::SummaryStyle::Prose,
+        };
+        // context_window=100, last_context_tokens=95 -> ratio 0.95 >= 0.9.
+        let (state, sid) = state_with_context_usage(provider, compaction, 100, 95).await;
+        let session_manager = state.session_manager.clone();
+
+        let out =
+            AcpServer::run_tool_calling_loop(state, &sid, None, None, None, None).await.unwrap();
+        assert_eq!(out, "final answer");
+
+        let after = session_manager.get_messages(&sid).await.unwrap();
+        assert!(
+            after
+                .iter()
+                .any(|m| matches!(m, Message::User(u) if u.content.starts_with(COMPACTION_MARKER))),
+            "proactive compaction must have run and left a detectable summary"
+        );
+    }
+
+    #[tokio::test]
+    async fn proactive_compaction_below_threshold_does_not_mutate_history() {
+        let mut q = std::collections::VecDeque::new();
+        q.push_back(Ok(ok_text("final answer")));
+        let provider = QueueProvider { results: std::sync::Mutex::new(q) };
+
+        let compaction = CompactionConfig {
+            enabled: true,
+            keep_recent_messages: 1,
+            max_rounds: 2,
+            auto_compact: true,
+            auto_compact_threshold: 0.9,
+            auto_compact_warn_threshold: 0.7,
+            summary_style: crate::config::SummaryStyle::Prose,
+        };
+        // ratio 0.5 -- below both thresholds.
+        let (state, sid) = state_with_context_usage(provider, compaction, 100, 50).await;
+        let session_manager = state.session_manager.clone();
+
+        let before = session_manager.get_messages(&sid).await.unwrap().len();
+        let out =
+            AcpServer::run_tool_calling_loop(state, &sid, None, None, None, None).await.unwrap();
+        assert_eq!(out, "final answer");
+
+        let after_count = session_manager.get_messages(&sid).await.unwrap();
+        // history grows by exactly the new user+assistant turn message(s);
+        // no summary marker should appear.
+        assert!(
+            !after_count
+                .iter()
+                .any(|m| matches!(m, Message::User(u) if u.content.starts_with(drift_core::compaction::COMPACTION_MARKER))),
+            "no proactive compaction should occur below the warn threshold"
+        );
+        assert!(before <= after_count.len());
+    }
+
+    #[tokio::test]
+    async fn proactive_compaction_disabled_via_auto_compact_flag() {
+        let mut q = std::collections::VecDeque::new();
+        q.push_back(Ok(ok_text("final answer")));
+        let provider = QueueProvider { results: std::sync::Mutex::new(q) };
+
+        let compaction = CompactionConfig {
+            enabled: true,
+            keep_recent_messages: 1,
+            max_rounds: 2,
+            auto_compact: false, // disabled
+            auto_compact_threshold: 0.9,
+            auto_compact_warn_threshold: 0.7,
+            summary_style: crate::config::SummaryStyle::Prose,
+        };
+        // ratio 0.99 -- would trigger if auto_compact were enabled.
+        let (state, sid) = state_with_context_usage(provider, compaction, 100, 99).await;
+        let session_manager = state.session_manager.clone();
+
+        AcpServer::run_tool_calling_loop(state, &sid, None, None, None, None).await.unwrap();
+
+        let after = session_manager.get_messages(&sid).await.unwrap();
+        assert!(
+            !after
+                .iter()
+                .any(|m| matches!(m, Message::User(u) if u.content.starts_with(drift_core::compaction::COMPACTION_MARKER))),
+            "auto_compact: false must disable the proactive check"
+        );
+    }
+
+    #[tokio::test]
+    async fn context_warning_notice_emitted_in_warn_band() {
+        let mut q = std::collections::VecDeque::new();
+        q.push_back(Ok(ok_text("final answer")));
+        let provider = QueueProvider { results: std::sync::Mutex::new(q) };
+
+        let compaction = CompactionConfig {
+            enabled: true,
+            keep_recent_messages: 1,
+            max_rounds: 2,
+            auto_compact: true,
+            auto_compact_threshold: 0.9,
+            auto_compact_warn_threshold: 0.7,
+            summary_style: crate::config::SummaryStyle::Prose,
+        };
+        // ratio 0.8 -- inside the warn band, below the compact threshold.
+        let (state, sid) = state_with_context_usage(provider, compaction, 100, 80).await;
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<SessionNotification>();
+        AcpServer::run_tool_calling_loop(state, &sid, None, Some(tx), None, None).await.unwrap();
+
+        let texts = drain_thought_texts(&mut rx);
+        assert!(
+            texts.iter().any(|t| t.contains("context usage")),
+            "expected an advisory context-usage notice, got: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn structured_summary_prompt_contains_fixed_sections() {
+        use aisdk::core::messages::{Message, UserMessage};
+        let msgs = vec![Message::User(UserMessage::new("hi"))];
+        let prompt =
+            AcpServer::build_summary_prompt(&msgs, crate::config::SummaryStyle::Structured);
+        let system_text = prompt
+            .iter()
+            .find_map(|m| match m {
+                Message::System(s) => Some(s.content.clone()),
+                _ => None,
+            })
+            .expect("structured prompt must include a system instruction");
+        assert!(system_text.contains("Primary Request and Intent"));
+        assert!(system_text.contains("Pending Tasks"));
+        assert!(system_text.contains("Current Work and Next Step"));
+    }
+
+    #[test]
+    fn prose_summary_prompt_omits_structured_sections() {
+        use aisdk::core::messages::{Message, UserMessage};
+        let msgs = vec![Message::User(UserMessage::new("hi"))];
+        let prompt = AcpServer::build_summary_prompt(&msgs, crate::config::SummaryStyle::Prose);
+        let system_text = prompt
+            .iter()
+            .find_map(|m| match m {
+                Message::System(s) => Some(s.content.clone()),
+                _ => None,
+            })
+            .expect("prose prompt must include a system instruction");
+        assert!(!system_text.contains("Primary Request and Intent"));
+        assert!(system_text.contains("plain prose"));
     }
 
     #[test]
@@ -10664,7 +10988,12 @@ steps:
             workflow_definition: None,
             preload_session_id: None,
             stream: false,
-            compaction: CompactionConfig { enabled: false, keep_recent_messages: 2, max_rounds: 2 },
+            compaction: CompactionConfig {
+                enabled: false,
+                keep_recent_messages: 2,
+                max_rounds: 2,
+                ..Default::default()
+            },
             context_window: 0,
             cancellations: Default::default(),
             connections: Default::default(),
@@ -10721,7 +11050,12 @@ steps:
             workflow_definition: None,
             preload_session_id: None,
             stream: false,
-            compaction: CompactionConfig { enabled: false, keep_recent_messages: 2, max_rounds: 2 },
+            compaction: CompactionConfig {
+                enabled: false,
+                keep_recent_messages: 2,
+                max_rounds: 2,
+                ..Default::default()
+            },
             context_window: 0,
             cancellations: Default::default(),
             connections: Default::default(),
@@ -10817,7 +11151,12 @@ steps:
             workflow_definition: None,
             preload_session_id: None,
             stream: false,
-            compaction: CompactionConfig { enabled: false, keep_recent_messages: 2, max_rounds: 2 },
+            compaction: CompactionConfig {
+                enabled: false,
+                keep_recent_messages: 2,
+                max_rounds: 2,
+                ..Default::default()
+            },
             context_window: 0,
             cancellations: Default::default(),
             connections: Default::default(),
@@ -10889,7 +11228,12 @@ steps:
             workflow_definition: None,
             preload_session_id: None,
             stream: false,
-            compaction: CompactionConfig { enabled: false, keep_recent_messages: 2, max_rounds: 2 },
+            compaction: CompactionConfig {
+                enabled: false,
+                keep_recent_messages: 2,
+                max_rounds: 2,
+                ..Default::default()
+            },
             context_window: 0,
             cancellations: Default::default(),
             connections: Default::default(),
@@ -10984,7 +11328,12 @@ steps:
             workflow_definition: None,
             preload_session_id: None,
             stream: false,
-            compaction: CompactionConfig { enabled: false, keep_recent_messages: 2, max_rounds: 2 },
+            compaction: CompactionConfig {
+                enabled: false,
+                keep_recent_messages: 2,
+                max_rounds: 2,
+                ..Default::default()
+            },
             context_window: 0,
             cancellations: Default::default(),
             connections: Default::default(),
@@ -11046,7 +11395,12 @@ steps:
             workflow_definition: None,
             preload_session_id: None,
             stream: false,
-            compaction: CompactionConfig { enabled: false, keep_recent_messages: 2, max_rounds: 2 },
+            compaction: CompactionConfig {
+                enabled: false,
+                keep_recent_messages: 2,
+                max_rounds: 2,
+                ..Default::default()
+            },
             context_window: 0,
             cancellations: Default::default(),
             connections: Default::default(),
@@ -11388,7 +11742,12 @@ steps:
             stream: false,
             // Compaction config is irrelevant to the tool's availability, but
             // `keep_recent_messages` bounds how much the tool keeps verbatim.
-            compaction: CompactionConfig { enabled: false, keep_recent_messages: 2, max_rounds: 2 },
+            compaction: CompactionConfig {
+                enabled: false,
+                keep_recent_messages: 2,
+                max_rounds: 2,
+                ..Default::default()
+            },
             context_window: 0,
             cancellations: Default::default(),
             connections: Default::default(),
