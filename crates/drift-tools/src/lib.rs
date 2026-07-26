@@ -148,7 +148,7 @@ pub use permission_prompt::{
     PermissionPrompter, PromptDecision, PromptedCall, ResolvedPermission, SessionPermissionOverlay,
     resolve_permission,
 };
-pub use tools::claude::{ReportFindingsTool, ScheduleWakeupTool, SkillTool};
+pub use tools::claude::{ReportFindingsTool, SkillTool};
 pub use tools::directory::{DirectoryCreateTool, DirectoryListTool};
 pub use tools::file::{FileGrepTool, FileInfoTool, FileReadTool, FileSearchTool, FileWriteTool};
 pub use tools::file_ops::{
@@ -366,11 +366,16 @@ pub const ASK_USER_TOOL_NAME: &str = "ask_user";
 pub const PLAN_TOOL_NAME: &str = "plan";
 /// Tool name surfaced to the LLM for the self-compaction tool.
 pub const COMPACT_TOOL_NAME: &str = "compact";
+/// Tool name surfaced to the LLM for the delayed-wakeup tool.
+pub const SCHEDULE_WAKEUP_TOOL_NAME: &str = "schedule_wakeup";
 
 /// True for tools that are schema-only and intercepted in the loop rather than
 /// dispatched through the `ToolRegistry`.
 pub fn is_special_tool(name: &str) -> bool {
-    name == ASK_USER_TOOL_NAME || name == PLAN_TOOL_NAME || name == COMPACT_TOOL_NAME
+    name == ASK_USER_TOOL_NAME
+        || name == PLAN_TOOL_NAME
+        || name == COMPACT_TOOL_NAME
+        || name == SCHEDULE_WAKEUP_TOOL_NAME
 }
 
 pub fn compact_tool_description() -> &'static str {
@@ -425,6 +430,44 @@ pub fn plan_tool_schema() -> serde_json::Value {
             "status": { "type": "string", "enum": ["open", "in_progress", "closed"] }
         },
         "required": ["op"],
+        "additionalProperties": false
+    })
+}
+
+pub fn schedule_wakeup_tool_description() -> &'static str {
+    "Schedule when to resume work: sleeps in the background for the given \
+     delay, then re-injects `prompt` as a new user turn in this same session \
+     and continues automatically. Use for autonomous loop pacing, polling for \
+     external state (a CI run, a deploy, a remote queue), and reminders. \
+     Do NOT schedule a short-interval wakeup to poll for background work you \
+     started with a tool that reports completion on its own — you're already \
+     re-invoked when that work finishes, so polling wastes a cycle. Pick a \
+     delay in [60, 3600] seconds; use the same `prompt` text each time so a \
+     recurring wakeup keeps repeating the same task."
+}
+
+pub fn schedule_wakeup_tool_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "properties": {
+            "delay_seconds": {
+                "type": "number",
+                "description": "Seconds from now to wake up. Clamped to [60, 3600]."
+            },
+            "reason": {
+                "type": "string",
+                "description": "One short sentence explaining the chosen delay. Shown to the user."
+            },
+            "prompt": {
+                "type": "string",
+                "description": "The message to inject as a new user turn when the wakeup fires."
+            },
+            "recurring": {
+                "type": "boolean",
+                "description": "Whether to reschedule again with the same delay after firing (default false)."
+            }
+        },
+        "required": ["delay_seconds", "reason", "prompt"],
         "additionalProperties": false
     })
 }

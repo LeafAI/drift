@@ -6,7 +6,7 @@ pub mod script;
 pub mod shell;
 pub mod web;
 
-pub use claude::{ReportFindingsTool, ScheduleWakeupTool, SkillTool};
+pub use claude::{ReportFindingsTool, SkillTool};
 pub use directory::{DirectoryCreateTool, DirectoryListTool};
 pub use file::{FileGrepTool, FileInfoTool, FileReadTool, FileSearchTool, FileWriteTool};
 pub use file_ops::{

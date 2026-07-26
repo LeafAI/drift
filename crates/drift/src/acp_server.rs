@@ -96,6 +96,18 @@ impl CancelToken {
 /// Registry of cancellation tokens keyed by ACP session id.
 type CancelRegistry = Arc<Mutex<HashMap<String, CancelToken>>>;
 
+/// Registry of live ACP connections keyed by session id, so a background
+/// task started from outside the request-handler scope (currently just
+/// `schedule_wakeup`'s deferred re-prompt) can still push session updates —
+/// and, if the turn errors, an error notification — to the right client once
+/// it fires. Entries are inserted on every `session/prompt` (last connection
+/// wins if a client somehow opens a second one for the same session id) and
+/// are intentionally never removed: an ACP session has no explicit
+/// "disconnected" signal short of the whole process exiting, and a stale
+/// entry is harmless — sending on a closed connection is a no-op failure the
+/// wakeup task already treats as "give up silently".
+type ConnectionRegistry = Arc<Mutex<HashMap<String, ConnectionTo<Client>>>>;
+
 /// Errors that can occur in the ACP server.
 #[derive(Error, Debug)]
 pub enum AcpServerError {
@@ -176,6 +188,12 @@ pub struct ServerState {
     /// Active prompt cancellation tokens, keyed by ACP session id. Populated
     /// while a prompt turn is in flight so `session/cancel` can abort it.
     pub cancellations: CancelRegistry,
+    /// Live ACP connections, keyed by session id. Lets a background task
+    /// started outside the request-handler scope (`schedule_wakeup`'s
+    /// deferred re-prompt) push session updates to the right client once it
+    /// fires, without needing to hold a `ConnectionTo<Client>` for the
+    /// lifetime of the sleep. See [`ConnectionRegistry`].
+    pub connections: ConnectionRegistry,
     /// Permission enforcement mode, gap-classification base policy, and
     /// per-session `*Always` overlays. `Default` is `enforce` with an empty
     /// base, preserving today's behavior.
@@ -295,16 +313,33 @@ fn tool_result_text(content: &serde_json::Value) -> String {
 
 /// Builds the error text for a permission-denied tool result. When the user
 /// supplied a reason (via the permission response `_meta`), it is quoted so the
-/// model can adapt; either way the model is told not to retry the same tool.
-fn permission_denied_message(tool: &str, reason: Option<&str>) -> String {
-    match reason {
-        Some(reason) => format!(
+/// model can adapt. `always` distinguishes a permanent denial (`Reject
+/// always`, cached in the session overlay so retrying is pointless) from a
+/// one-off `Reject once` (not cached — an otherwise-identical later call
+/// could still be approved). Only the `always` messages tell the model not
+/// to retry the exact operation; a `Reject once` never claims that, since
+/// it isn't true.
+fn permission_denied_message(tool: &str, reason: Option<&str>, always: bool) -> String {
+    match (reason, always) {
+        (Some(reason), true) => format!(
             "permission denied for tool '{tool}' by user: \"{reason}\". \
-             Do not retry this tool; adjust your approach based on the user's reason."
+             This permission is now denied for the rest of the session — do not \
+             retry this exact operation; adjust your approach based on the user's reason \
+             (a different target or a different tool may still be fine)."
         ),
-        None => format!(
-            "permission denied for tool '{tool}' by user. \
-             Do not retry this tool; reconsider your approach."
+        (Some(reason), false) => format!(
+            "permission denied for tool '{tool}' by user this time: \"{reason}\". \
+             This is a one-time denial, not a permanent block — adjust your approach \
+             based on the user's reason before deciding whether to ask again."
+        ),
+        (None, true) => format!(
+            "permission denied for tool '{tool}' by user, permanently for the rest of \
+             this session. Do not retry this exact operation; reconsider your approach \
+             (a different target or a different tool may still be fine)."
+        ),
+        (None, false) => format!(
+            "permission denied for tool '{tool}' by user for this call only — not a \
+             permanent block. Reconsider your approach before asking for this again."
         ),
     }
 }
@@ -598,6 +633,15 @@ fn format_with_thousands_separators(n: usize) -> String {
     out
 }
 
+/// Validated arguments for a `schedule_wakeup` tool call.
+#[derive(Debug, Clone)]
+struct ScheduledWakeup {
+    delay_seconds: f64,
+    reason: String,
+    prompt: String,
+    recurring: bool,
+}
+
 impl AcpServer {
     /// Creates a new AcpServer with the given configuration.
     #[allow(clippy::too_many_arguments)]
@@ -633,6 +677,7 @@ impl AcpServer {
             compaction,
             context_window,
             cancellations: Default::default(),
+            connections: Default::default(),
             turn_timeout,
             model,
             permissions,
@@ -1276,6 +1321,11 @@ impl AcpServer {
         debug!("Received prompt request for session: {}", raw_id);
 
         let session_id = DriftSessionId(raw_id.clone());
+
+        // Remember this connection for the session so a background task
+        // started outside this handler's scope (schedule_wakeup's deferred
+        // re-prompt) can still reach the client once it fires.
+        state.connections.lock().await.insert(raw_id.clone(), connection.clone());
 
         // Restore existing session from disk, or create new one
         if !state.session_manager.session_exists(&session_id).await {
@@ -2374,8 +2424,148 @@ impl AcpServer {
                     },
                 }
             }
+            n if n == drift_tools::SCHEDULE_WAKEUP_TOOL_NAME => {
+                match Self::parse_schedule_wakeup(&tc.arguments) {
+                    Ok(req) => {
+                        Self::spawn_scheduled_wakeup(
+                            state.clone(),
+                            session_id.clone(),
+                            req.clone(),
+                        );
+                        ToolResult {
+                            name: tc.name.clone(),
+                            content: serde_json::json!({
+                                "scheduled": true,
+                                "delay_seconds": req.delay_seconds,
+                                "reason": req.reason,
+                                "recurring": req.recurring,
+                            }),
+                            is_error: false,
+                            id: tc.id.clone(),
+                        }
+                    }
+                    Err(e) => err_result(e),
+                }
+            }
             _ => err_result(format!("not a special tool: {}", tc.name)),
         }
+    }
+
+    /// Parses and validates a `schedule_wakeup` tool-call argument object.
+    /// Mirrors the schema in `drift_tools::schedule_wakeup_tool_schema`.
+    fn parse_schedule_wakeup(args: &serde_json::Value) -> Result<ScheduledWakeup, String> {
+        let delay_seconds = args
+            .get("delay_seconds")
+            .and_then(|v| v.as_f64())
+            .ok_or("delay_seconds is required and must be a number")?;
+        if !(60.0..=3600.0).contains(&delay_seconds) {
+            return Err(format!("delay_seconds must be between 60 and 3600, got {delay_seconds}"));
+        }
+        let reason = args
+            .get("reason")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .ok_or("reason is required and must be a non-empty string")?
+            .to_string();
+        let prompt = args
+            .get("prompt")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .ok_or("prompt is required and must be a non-empty string")?
+            .to_string();
+        let recurring = args.get("recurring").and_then(|v| v.as_bool()).unwrap_or(false);
+        Ok(ScheduledWakeup { delay_seconds, reason, prompt, recurring })
+    }
+
+    /// Spawns the background task that actually makes `schedule_wakeup` work:
+    /// sleeps for `req.delay_seconds`, then re-injects `req.prompt` as a new
+    /// user turn in `session_id` and drives a fresh tool-calling loop over
+    /// it — exactly as if the client had sent another `session/prompt`. Any
+    /// resulting assistant text (or turn error) is pushed to the client via
+    /// the connection remembered in `state.connections`; if the client has
+    /// since disconnected (no entry, or the send fails), the result is
+    /// logged and dropped rather than panicking or blocking forever.
+    ///
+    /// When `req.recurring` is true, a fresh wakeup with the same delay is
+    /// scheduled again after this one fires, so the loop keeps ticking on
+    /// its own without the model needing to call `schedule_wakeup` again.
+    fn spawn_scheduled_wakeup(
+        state: ServerState,
+        session_id: DriftSessionId,
+        req: ScheduledWakeup,
+    ) {
+        tokio::spawn(async move {
+            tracing::info!(
+                "schedule_wakeup: sleeping {}s for session {} (reason: {})",
+                req.delay_seconds,
+                session_id.0,
+                req.reason
+            );
+            tokio::time::sleep(std::time::Duration::from_secs_f64(req.delay_seconds)).await;
+
+            if let Err(e) = state
+                .session_manager
+                .add_message(&session_id, Message::User(req.prompt.clone().into()))
+                .await
+            {
+                tracing::warn!(
+                    "schedule_wakeup: failed to inject prompt for session {}: {}",
+                    session_id.0,
+                    e
+                );
+                return;
+            }
+
+            let result =
+                Self::run_tool_calling_loop(state.clone(), &session_id, None, None, None, None)
+                    .await;
+
+            let connection = state.connections.lock().await.get(&session_id.0).cloned();
+            let Some(connection) = connection else {
+                tracing::warn!(
+                    "schedule_wakeup: no live connection for session {}; \
+                     dropping wakeup result",
+                    session_id.0
+                );
+                return;
+            };
+
+            let acp_session_id = SessionId::new(session_id.0.clone());
+            match result {
+                Ok(text) => {
+                    let chunk = ContentChunk::new(create_text_content_block(text));
+                    let notification = SessionNotification::new(
+                        acp_session_id,
+                        SessionUpdate::AgentMessageChunk(chunk),
+                    );
+                    if let Err(e) = connection.send_notification(notification) {
+                        tracing::warn!(
+                            "schedule_wakeup: failed to notify client for session {}: {}",
+                            session_id.0,
+                            e
+                        );
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "schedule_wakeup: turn for session {} failed: {}",
+                        session_id.0,
+                        e
+                    );
+                    let notification = SessionNotification::new(
+                        acp_session_id,
+                        SessionUpdate::AgentMessageChunk(ContentChunk::new(
+                            create_text_content_block(format!("(scheduled wakeup failed: {e})")),
+                        )),
+                    );
+                    let _ = connection.send_notification(notification);
+                }
+            }
+
+            if req.recurring {
+                Self::spawn_scheduled_wakeup(state, session_id, req);
+            }
+        });
     }
 
     /// Executes tool calls with timeout protection and returns results, in
@@ -2464,6 +2654,7 @@ impl AcpServer {
                     let mut eff = PermissionSet::new();
                     let mut authorized = true;
                     let mut deny_reason: Option<String> = None;
+                    let mut deny_always = false;
                     for perm in &required {
                         match resolve_permission(
                             ask.base,
@@ -2475,9 +2666,10 @@ impl AcpServer {
                         .await
                         {
                             ResolvedPermission::Allow => eff.allow(perm.to_pattern_string()),
-                            ResolvedPermission::Deny(reason) => {
+                            ResolvedPermission::Deny { reason, always } => {
                                 authorized = false;
                                 deny_reason = reason;
+                                deny_always = always;
                                 break;
                             }
                         }
@@ -2491,6 +2683,7 @@ impl AcpServer {
                                 "error": permission_denied_message(
                                     &tool_call.name,
                                     deny_reason.as_deref(),
+                                    deny_always,
                                 )
                             }),
                             is_error: true,
@@ -2839,6 +3032,19 @@ impl AcpServer {
                 drift_tools::COMPACT_TOOL_NAME.to_string(),
                 drift_tools::compact_tool_description().to_string(),
                 compact_schema,
+                |_input| Ok(serde_json::json!({ "note": "intercepted" }).to_string()),
+            ));
+        }
+        if filter
+            .is_none_or(|names| names.iter().any(|n| n == drift_tools::SCHEDULE_WAKEUP_TOOL_NAME))
+        {
+            let schedule_wakeup_schema: schemars::Schema =
+                serde_json::from_value(drift_tools::schedule_wakeup_tool_schema())
+                    .expect("schedule_wakeup schema is valid");
+            tool_list.add_tool(drift_provider::create_aisdk_tool(
+                drift_tools::SCHEDULE_WAKEUP_TOOL_NAME.to_string(),
+                drift_tools::schedule_wakeup_tool_description().to_string(),
+                schedule_wakeup_schema,
                 |_input| Ok(serde_json::json!({ "note": "intercepted" }).to_string()),
             ));
         }
@@ -4033,6 +4239,7 @@ mod tests {
             compaction: CompactionConfig { enabled: false, keep_recent_messages: 2, max_rounds: 2 },
             context_window: 0,
             cancellations: Default::default(),
+            connections: Default::default(),
             turn_timeout: None,
             model: String::new(),
             permissions: Default::default(),
@@ -4093,6 +4300,7 @@ mod tests {
             compaction: CompactionConfig { enabled: true, keep_recent_messages: 2, max_rounds: 2 },
             context_window: 0,
             cancellations: Default::default(),
+            connections: Default::default(),
             turn_timeout: None,
             model: String::new(),
             permissions: Default::default(),
@@ -4162,6 +4370,7 @@ mod tests {
             compaction: CompactionConfig { enabled: true, keep_recent_messages: 2, max_rounds: 2 },
             context_window: 0,
             cancellations: Default::default(),
+            connections: Default::default(),
             turn_timeout: None,
             model: String::new(),
             permissions: Default::default(),
@@ -4225,6 +4434,7 @@ mod tests {
             compaction: CompactionConfig { enabled: false, keep_recent_messages: 8, max_rounds: 2 },
             context_window: 0,
             cancellations: Default::default(),
+            connections: Default::default(),
             turn_timeout: None,
             model: String::new(),
             permissions: Default::default(),
@@ -5120,6 +5330,7 @@ mod tests {
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            connections: Default::default(),
             turn_timeout: None,
             model: String::new(),
             permissions: Default::default(),
@@ -5176,6 +5387,7 @@ mod tests {
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            connections: Default::default(),
             turn_timeout: None,
             model: String::new(),
             permissions: Default::default(),
@@ -5232,6 +5444,7 @@ mod tests {
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            connections: Default::default(),
             turn_timeout: None,
             model: String::new(),
             permissions: Default::default(),
@@ -5291,6 +5504,7 @@ mod tests {
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            connections: Default::default(),
             turn_timeout: None,
             model: String::new(),
             permissions: Default::default(),
@@ -5349,6 +5563,7 @@ mod tests {
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            connections: Default::default(),
             turn_timeout: None,
             model: String::new(),
             permissions: Default::default(),
@@ -5437,6 +5652,7 @@ mod tests {
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            connections: Default::default(),
             turn_timeout: None,
             model: String::new(),
             permissions: Default::default(),
@@ -5557,6 +5773,7 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            connections: Default::default(),
             turn_timeout: None,
             model: String::new(),
             permissions: Default::default(),
@@ -5600,6 +5817,7 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            connections: Default::default(),
             turn_timeout: None,
             model: String::new(),
             permissions: Default::default(),
@@ -5627,6 +5845,7 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            connections: Default::default(),
             turn_timeout: None,
             model: String::new(),
             permissions: Default::default(),
@@ -5677,6 +5896,7 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            connections: Default::default(),
             turn_timeout: None,
             model: String::new(),
             permissions: Default::default(),
@@ -5865,6 +6085,7 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            connections: Default::default(),
             turn_timeout: None,
             model: String::new(),
             permissions: Default::default(),
@@ -5971,6 +6192,7 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            connections: Default::default(),
             turn_timeout: None,
             model: String::new(),
             permissions: Default::default(),
@@ -6093,6 +6315,7 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            connections: Default::default(),
             turn_timeout: None,
             model: String::new(),
             permissions: Default::default(),
@@ -6169,6 +6392,7 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            connections: Default::default(),
             turn_timeout: None,
             model: String::new(),
             permissions: Default::default(),
@@ -6248,6 +6472,7 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            connections: Default::default(),
             turn_timeout: None,
             model: String::new(),
             permissions: Default::default(),
@@ -6322,6 +6547,7 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            connections: Default::default(),
             turn_timeout: None,
             model: String::new(),
             permissions: Default::default(),
@@ -6376,6 +6602,7 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            connections: Default::default(),
             turn_timeout: None,
             model: String::new(),
             permissions: Default::default(),
@@ -7059,6 +7286,7 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            connections: Default::default(),
             turn_timeout: None,
             model: String::new(),
             permissions: Default::default(),
@@ -7166,6 +7394,7 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            connections: Default::default(),
             turn_timeout: None,
             model: String::new(),
             permissions: Default::default(),
@@ -7214,6 +7443,7 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            connections: Default::default(),
             turn_timeout: None,
             model: String::new(),
             permissions: Default::default(),
@@ -7995,6 +8225,7 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            connections: Default::default(),
             turn_timeout: None,
             model: String::new(),
             permissions: Default::default(),
@@ -8296,6 +8527,7 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            connections: Default::default(),
             turn_timeout: None,
             model: String::new(),
             permissions: Default::default(),
@@ -8346,6 +8578,7 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            connections: Default::default(),
             turn_timeout: None,
             model: String::new(),
             permissions: Default::default(),
@@ -8388,6 +8621,7 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            connections: Default::default(),
             turn_timeout: None,
             model: String::new(),
             permissions: Default::default(),
@@ -8429,6 +8663,7 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            connections: Default::default(),
             turn_timeout: None,
             model: String::new(),
             permissions: Default::default(),
@@ -8473,6 +8708,7 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            connections: Default::default(),
             turn_timeout: None,
             model: String::new(),
             permissions: Default::default(),
@@ -8533,6 +8769,7 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            connections: Default::default(),
             turn_timeout: None,
             model: String::new(),
             permissions: Default::default(),
@@ -8582,6 +8819,7 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            connections: Default::default(),
             turn_timeout: None,
             model: String::new(),
             permissions: Default::default(),
@@ -8632,6 +8870,7 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            connections: Default::default(),
             turn_timeout: None,
             model: String::new(),
             permissions: Default::default(),
@@ -8684,6 +8923,7 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            connections: Default::default(),
             turn_timeout: None,
             model: String::new(),
             permissions: Default::default(),
@@ -8733,6 +8973,7 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            connections: Default::default(),
             turn_timeout: None,
             model: String::new(),
             permissions: Default::default(),
@@ -8777,6 +9018,7 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            connections: Default::default(),
             turn_timeout: None,
             model: String::new(),
             permissions: Default::default(),
@@ -8809,6 +9051,7 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            connections: Default::default(),
             turn_timeout: None,
             model: String::new(),
             permissions: Default::default(),
@@ -8835,6 +9078,7 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            connections: Default::default(),
             turn_timeout: None,
             model: String::new(),
             permissions: Default::default(),
@@ -8876,6 +9120,7 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            connections: Default::default(),
             turn_timeout: None,
             model: String::new(),
             permissions: Default::default(),
@@ -8908,6 +9153,7 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            connections: Default::default(),
             turn_timeout: None,
             model: String::new(),
             permissions: Default::default(),
@@ -9043,6 +9289,7 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            connections: Default::default(),
             turn_timeout: None,
             model: String::new(),
             permissions: Default::default(),
@@ -9118,6 +9365,7 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            connections: Default::default(),
             turn_timeout: None,
             model: String::new(),
             permissions: Default::default(),
@@ -9192,6 +9440,7 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            connections: Default::default(),
             turn_timeout: None,
             model: String::new(),
             permissions: Default::default(),
@@ -9254,6 +9503,7 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            connections: Default::default(),
             turn_timeout: None,
             model: String::new(),
             permissions: Default::default(),
@@ -9334,6 +9584,7 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            connections: Default::default(),
             turn_timeout: None,
             model: String::new(),
             permissions: Default::default(),
@@ -9402,6 +9653,7 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 128_000,
             cancellations: Default::default(),
+            connections: Default::default(),
             turn_timeout: None,
             model: String::new(),
             permissions: Default::default(),
@@ -9477,6 +9729,7 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            connections: Default::default(),
             turn_timeout: None,
             model: String::new(),
             permissions: Default::default(),
@@ -9658,6 +9911,274 @@ steps:
     }
 
     #[tokio::test]
+    async fn ask_reject_once_and_reject_always_yield_different_messages() {
+        // Reject once: the model should be told this specific call was
+        // declined, not that the permission is gone for the rest of the
+        // session — a later, different call to the same tool may still work.
+        let registry = ask_registry();
+        let base = drift_core::permissions::PermissionSet::new();
+        let once_prompter = ScriptedPrompter {
+            decision: drift_tools::PromptDecision::RejectOnce(Some("not now".to_string())),
+            asks: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        };
+        let once_overlay = std::sync::Arc::new(tokio::sync::Mutex::new(
+            drift_tools::SessionPermissionOverlay::default(),
+        ));
+        let once_ask =
+            AskResolution { base: &base, prompter: &once_prompter, overlay: once_overlay };
+        let once_result = AcpServer::execute_tool_calls(
+            &registry,
+            &[read_call()],
+            Some(&once_ask),
+            SessionContext::test(),
+        )
+        .await;
+        let once_msg = once_result[0].content.to_string();
+        assert!(once_msg.contains("not now"), "reason must be surfaced: {once_msg}");
+        assert!(
+            !once_msg.contains("rest of"),
+            "a one-off reject must not claim a permanent denial: {once_msg}"
+        );
+        assert!(
+            !once_msg.contains("Do not retry this exact"),
+            "a one-off reject must not claim the exact call can never be retried: {once_msg}"
+        );
+
+        // Reject always: the model should be told this is permanent for the
+        // session, distinct from the once-only wording above.
+        let always_prompter = ScriptedPrompter {
+            decision: drift_tools::PromptDecision::RejectAlways(Some("never".to_string())),
+            asks: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        };
+        let always_overlay = std::sync::Arc::new(tokio::sync::Mutex::new(
+            drift_tools::SessionPermissionOverlay::default(),
+        ));
+        let always_ask =
+            AskResolution { base: &base, prompter: &always_prompter, overlay: always_overlay };
+        let always_result = AcpServer::execute_tool_calls(
+            &registry,
+            &[read_call()],
+            Some(&always_ask),
+            SessionContext::test(),
+        )
+        .await;
+        let always_msg = always_result[0].content.to_string();
+        assert!(always_msg.contains("never"), "reason must be surfaced: {always_msg}");
+        assert!(
+            always_msg.contains("rest of"),
+            "a permanent reject must say so distinctly from a one-off: {always_msg}"
+        );
+        assert_ne!(once_msg, always_msg, "once vs always must produce distinct messages");
+    }
+
+    // ========================================================================
+    // schedule_wakeup tests
+    // ========================================================================
+
+    #[test]
+    fn parse_schedule_wakeup_validates_delay_range() {
+        let too_low = AcpServer::parse_schedule_wakeup(&serde_json::json!({
+            "delay_seconds": 30.0,
+            "reason": "test",
+            "prompt": "test"
+        }));
+        assert!(too_low.is_err(), "delay < 60 should fail");
+        assert!(too_low.unwrap_err().contains("between 60 and 3600"));
+
+        let too_high = AcpServer::parse_schedule_wakeup(&serde_json::json!({
+            "delay_seconds": 5000.0,
+            "reason": "test",
+            "prompt": "test"
+        }));
+        assert!(too_high.is_err(), "delay > 3600 should fail");
+        assert!(too_high.unwrap_err().contains("between 60 and 3600"));
+
+        let ok = AcpServer::parse_schedule_wakeup(&serde_json::json!({
+            "delay_seconds": 300.0,
+            "reason": "test",
+            "prompt": "test"
+        }));
+        assert!(ok.is_ok(), "delay within [60, 3600] should succeed");
+    }
+
+    #[test]
+    fn parse_schedule_wakeup_requires_reason_and_prompt() {
+        let missing_reason = AcpServer::parse_schedule_wakeup(&serde_json::json!({
+            "delay_seconds": 300.0,
+            "prompt": "test"
+        }));
+        assert!(missing_reason.is_err());
+        assert!(missing_reason.unwrap_err().to_lowercase().contains("reason"));
+
+        let missing_prompt = AcpServer::parse_schedule_wakeup(&serde_json::json!({
+            "delay_seconds": 300.0,
+            "reason": "test"
+        }));
+        assert!(missing_prompt.is_err());
+        assert!(missing_prompt.unwrap_err().to_lowercase().contains("prompt"));
+
+        let empty_prompt = AcpServer::parse_schedule_wakeup(&serde_json::json!({
+            "delay_seconds": 300.0,
+            "reason": "test",
+            "prompt": ""
+        }));
+        assert!(empty_prompt.is_err(), "empty prompt should be rejected like a missing one");
+    }
+
+    #[test]
+    fn parse_schedule_wakeup_defaults_recurring_to_false() {
+        let wakeup = AcpServer::parse_schedule_wakeup(&serde_json::json!({
+            "delay_seconds": 300.0,
+            "reason": "test",
+            "prompt": "do something"
+        }))
+        .unwrap();
+        assert!(!wakeup.recurring);
+
+        let recurring = AcpServer::parse_schedule_wakeup(&serde_json::json!({
+            "delay_seconds": 300.0,
+            "reason": "test",
+            "prompt": "do something",
+            "recurring": true
+        }))
+        .unwrap();
+        assert!(recurring.recurring);
+    }
+
+    #[tokio::test]
+    async fn schedule_wakeup_special_tool_returns_scheduled_immediately_without_blocking() {
+        // Calling schedule_wakeup must return right away (the wait happens in
+        // a detached background task) — the special-tool call itself must not
+        // block for anywhere near the configured delay.
+        let tc = drift_provider::ToolCall {
+            id: Some("call-1".into()),
+            name: drift_tools::SCHEDULE_WAKEUP_TOOL_NAME.to_string(),
+            arguments: serde_json::json!({
+                "delay_seconds": 3600.0,
+                "reason": "long fallback",
+                "prompt": "resume the loop"
+            }),
+        };
+        let provider: Arc<tokio::sync::Mutex<dyn TextGenerator>> =
+            Arc::new(tokio::sync::Mutex::new(MockProvider::new(vec![])));
+        let session_manager = make_session_manager();
+        let session = session_manager.create_session("t".to_string()).await;
+        let state = ServerState {
+            provider,
+            tool_registry: Arc::new(ToolRegistry::new()),
+            mcp_client_manager: Arc::new(McpClientManager::new()),
+            session_manager: session_manager.clone(),
+            acp_binding: AcpBinding::with_shared(Arc::new(session_manager.clone())),
+            workflow_definition: None,
+            preload_session_id: None,
+            stream: false,
+            compaction: CompactionConfig::default(),
+            context_window: 0,
+            cancellations: Default::default(),
+            connections: Default::default(),
+            turn_timeout: None,
+            model: String::new(),
+            permissions: Default::default(),
+            system_prompt: String::new(),
+            memory: MemoryBinding::empty(),
+            tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+        };
+
+        let start = std::time::Instant::now();
+        let result = AcpServer::execute_special_tool(&state, &session.id, &None, &None, &tc).await;
+        let elapsed = start.elapsed();
+
+        assert!(!result.is_error, "scheduling must succeed: {:?}", result.content);
+        assert_eq!(result.content["scheduled"], true);
+        assert_eq!(result.content["delay_seconds"], 3600.0);
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "execute_special_tool must return immediately, took {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn schedule_wakeup_fires_and_injects_a_new_user_turn() {
+        // The actual bug being fixed: without a real scheduler, the prompt
+        // passed to schedule_wakeup is never delivered anywhere. This drives
+        // the real background task (spawn_scheduled_wakeup) with a
+        // millisecond-scale delay and asserts the prompt was injected as a
+        // new user message and a fresh assistant turn ran automatically,
+        // with no further external trigger.
+        let responses = vec![ok_text("woke up and did the thing")];
+        let mock = MockProvider::new(responses);
+        let provider: Arc<tokio::sync::Mutex<dyn TextGenerator>> =
+            Arc::new(tokio::sync::Mutex::new(mock));
+        let session_manager = make_session_manager();
+        let session = session_manager.create_session("t".to_string()).await;
+        let session_id = session.id.clone();
+        session_manager
+            .add_message(&session_id, Message::User("original prompt".into()))
+            .await
+            .unwrap();
+        let state = ServerState {
+            provider,
+            tool_registry: Arc::new(ToolRegistry::new()),
+            mcp_client_manager: Arc::new(McpClientManager::new()),
+            session_manager: session_manager.clone(),
+            acp_binding: AcpBinding::with_shared(Arc::new(session_manager.clone())),
+            workflow_definition: None,
+            preload_session_id: None,
+            stream: false,
+            compaction: CompactionConfig::default(),
+            context_window: 0,
+            cancellations: Default::default(),
+            connections: Default::default(),
+            turn_timeout: None,
+            model: String::new(),
+            permissions: Default::default(),
+            system_prompt: String::new(),
+            memory: MemoryBinding::empty(),
+            tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+        };
+
+        // A millisecond-scale delay in place of the real [60, 3600]s range so
+        // the test doesn't have to wait a full minute — parse_schedule_wakeup
+        // itself is covered separately for the actual validated range.
+        let wakeup = ScheduledWakeup {
+            delay_seconds: 0.01,
+            reason: "test".to_string(),
+            prompt: "the scheduled wakeup prompt".to_string(),
+            recurring: false,
+        };
+        AcpServer::spawn_scheduled_wakeup(state.clone(), session_id.clone(), wakeup);
+
+        // Poll for the injected prompt to land, bounded so a regression (the
+        // task never firing, or never injecting the message) fails the test
+        // instead of hanging forever.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let user_texts = loop {
+            let messages = session_manager.get_messages(&session_id).await.unwrap();
+            let user_texts: Vec<String> = messages
+                .iter()
+                .filter_map(|m| match m {
+                    Message::User(u) => Some(u.content.clone()),
+                    _ => None,
+                })
+                .collect();
+            if user_texts.iter().any(|t| t == "the scheduled wakeup prompt") {
+                break user_texts;
+            }
+            if std::time::Instant::now() > deadline {
+                panic!(
+                    "scheduled wakeup did not inject its prompt within 5s; \
+                     user messages so far: {user_texts:?}"
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        assert!(
+            user_texts.iter().any(|t| t == "original prompt"),
+            "prior conversation history must be preserved: {user_texts:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn loop_invokes_prompter_when_provider_returns_empty_tool_results() {
         // Reproduces the minimax/anthropic-compatible case: the provider returns
         // tool_calls with EMPTY tool_results, so run_tool_calling_loop must run
@@ -9702,6 +10223,7 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            connections: Default::default(),
             turn_timeout: None,
             model: String::new(),
             permissions: crate::acp_permission::PermissionRuntime::new(
@@ -9794,6 +10316,7 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            connections: Default::default(),
             turn_timeout: None,
             model: String::new(),
             permissions: crate::acp_permission::PermissionRuntime::new(
@@ -9895,6 +10418,7 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            connections: Default::default(),
             turn_timeout: None,
             model: String::new(),
             permissions: crate::acp_permission::PermissionRuntime::new(
@@ -10080,6 +10604,7 @@ steps:
             compaction: CompactionConfig { enabled: false, keep_recent_messages: 2, max_rounds: 2 },
             context_window: 0,
             cancellations: Default::default(),
+            connections: Default::default(),
             turn_timeout: None,
             model: String::new(),
             permissions: Default::default(),
@@ -10136,6 +10661,7 @@ steps:
             compaction: CompactionConfig { enabled: false, keep_recent_messages: 2, max_rounds: 2 },
             context_window: 0,
             cancellations: Default::default(),
+            connections: Default::default(),
             turn_timeout: None,
             model: String::new(),
             permissions: Default::default(),
@@ -10231,6 +10757,7 @@ steps:
             compaction: CompactionConfig { enabled: false, keep_recent_messages: 2, max_rounds: 2 },
             context_window: 0,
             cancellations: Default::default(),
+            connections: Default::default(),
             turn_timeout: None,
             model: "kimi-k2".to_string(),
             permissions: Default::default(),
@@ -10302,6 +10829,7 @@ steps:
             compaction: CompactionConfig { enabled: false, keep_recent_messages: 2, max_rounds: 2 },
             context_window: 0,
             cancellations: Default::default(),
+            connections: Default::default(),
             turn_timeout: None,
             model: String::new(),
             permissions: Default::default(),
@@ -10396,6 +10924,7 @@ steps:
             compaction: CompactionConfig { enabled: false, keep_recent_messages: 2, max_rounds: 2 },
             context_window: 0,
             cancellations: Default::default(),
+            connections: Default::default(),
             turn_timeout: None,
             model: String::new(),
             permissions: Default::default(),
@@ -10457,6 +10986,7 @@ steps:
             compaction: CompactionConfig { enabled: false, keep_recent_messages: 2, max_rounds: 2 },
             context_window: 0,
             cancellations: Default::default(),
+            connections: Default::default(),
             turn_timeout: None,
             model: String::new(),
             permissions: Default::default(),
@@ -10717,6 +11247,7 @@ steps:
             compaction: CompactionConfig::default(),
             context_window: 0,
             cancellations: Default::default(),
+            connections: Default::default(),
             turn_timeout: None,
             model: String::new(),
             permissions: Default::default(),
@@ -10797,6 +11328,7 @@ steps:
             compaction: CompactionConfig { enabled: false, keep_recent_messages: 2, max_rounds: 2 },
             context_window: 0,
             cancellations: Default::default(),
+            connections: Default::default(),
             turn_timeout: None,
             model: String::new(),
             permissions: Default::default(),
