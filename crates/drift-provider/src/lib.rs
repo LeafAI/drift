@@ -209,6 +209,52 @@ impl TokenUsage {
     }
 }
 
+/// Builds a [`TokenUsage`] from aisdk's generic [`aisdk::core::language_model::Usage`].
+///
+/// aisdk's `Usage.input_tokens` means different things depending on the
+/// upstream API shape, and the generic struct doesn't carry that
+/// distinction:
+/// - Anthropic's native Messages API reports `input_tokens` as the
+///   *non-cached* portion of the prompt — cache_read/cache_creation are
+///   separate, additive counters (verified against the wire format;
+///   `aisdk::providers::anthropic`'s conversion mirrors this exactly).
+/// - Every OpenAI-shaped API (OpenAI's own Responses/Chat Completions API,
+///   and every `openai_chat_completions`-based provider: Deepseek, Llama,
+///   OpenAICompatible) reports `input_tokens`/`prompt_tokens` as the
+///   *total* prompt size, with `cached_tokens` a **subset** of it — not
+///   additional tokens on top. Treating it as additive (as a naive
+///   passthrough of aisdk's `Usage` does) double-counts the cached portion:
+///   a fully cached 20K-token prompt would report `input: 20K, cache_new:
+///   20K` instead of `input: 0, cache_read: 20K`.
+///
+/// `input_includes_cached` selects which semantics apply; pass `true` for
+/// every provider except Anthropic. `cache_miss_tokens` (chat-completions'
+/// name for "prompt tokens not served from cache") is not used as
+/// cache-creation: chat-completions APIs don't report a distinct
+/// cache-write cost, and cache_miss_tokens is already implied by
+/// `input_tokens - cached_tokens`.
+fn token_usage_from_aisdk(
+    usage: &aisdk::core::language_model::Usage,
+    input_includes_cached: bool,
+) -> TokenUsage {
+    let cache_read = usage.cached_tokens.unwrap_or(0) as u64;
+    let raw_input = usage.input_tokens.unwrap_or(0) as u64;
+    let input_tokens =
+        if input_includes_cached { raw_input.saturating_sub(cache_read) } else { raw_input };
+    TokenUsage {
+        input_tokens,
+        output_tokens: usage.output_tokens.unwrap_or(0) as u64,
+        cache_read_tokens: cache_read,
+        // Only Anthropic's native usage carries a genuine cache-creation
+        // (cache-write) cost as a separate field; aisdk's generic Usage
+        // folds Anthropic's cache_creation_input_tokens into cached_tokens
+        // (see aisdk::providers::anthropic::conversions), so there is no
+        // separate signal left to recover it from here. OpenAI-shaped APIs
+        // never report a cache-write cost at all.
+        cache_creation_tokens: 0,
+    }
+}
+
 /// An incremental piece of model output produced while streaming.
 /// ACP-agnostic: the ACP server maps `Text` to `AgentMessageChunk` and
 /// `Reasoning` to `AgentThoughtChunk`.
@@ -392,8 +438,12 @@ impl TextGenerator for DriftProvider {
         sink: tokio::sync::mpsc::UnboundedSender<StreamDelta>,
     ) -> DriftProviderResult<GenerateResponse> {
         // Helper to attach tools + the stop-before-next-step hook to a builder.
+        // `$input_includes_cached` says whether this provider's `input_tokens`
+        // is the *total* prompt size (cached_tokens is a subset — every
+        // OpenAI-shaped API) or already excludes the cached portion
+        // (Anthropic's native semantics) — see `token_usage_from_aisdk`.
         macro_rules! stream_arm {
-            ($p:expr) => {{
+            ($p:expr, $input_includes_cached:expr) => {{
                 let mut builder =
                     Self::build_request_builder($p.clone(), messages, &self.config);
                 if let Some(tool_list) = tools {
@@ -418,22 +468,17 @@ impl TextGenerator for DriftProvider {
                 // aisdk populates usage from the stream's Done chunk; available
                 // only after the stream is fully drained.
                 let u = resp.usage().await;
-                generated.usage = Some(TokenUsage {
-                    input_tokens: u.input_tokens.unwrap_or(0) as u64,
-                    output_tokens: u.output_tokens.unwrap_or(0) as u64,
-                    cache_read_tokens: u.cached_tokens.unwrap_or(0) as u64,
-                    cache_creation_tokens: u.cache_miss_tokens.unwrap_or(0) as u64,
-                });
+                generated.usage = Some(token_usage_from_aisdk(&u, $input_includes_cached));
                 Ok(generated)
             }};
         }
 
         match &mut self.provider {
-            ProviderEnum::OpenAI(p) => stream_arm!(p),
-            ProviderEnum::Anthropic(p) => stream_arm!(p),
-            ProviderEnum::Deepseek(p) => stream_arm!(p),
-            ProviderEnum::Llama(p) => stream_arm!(p),
-            ProviderEnum::OpenAICompatible(p) => stream_arm!(p),
+            ProviderEnum::OpenAI(p) => stream_arm!(p, true),
+            ProviderEnum::Anthropic(p) => stream_arm!(p, false),
+            ProviderEnum::Deepseek(p) => stream_arm!(p, true),
+            ProviderEnum::Llama(p) => stream_arm!(p, true),
+            ProviderEnum::OpenAICompatible(p) => stream_arm!(p, true),
             ProviderEnum::AnthropicNative(client) => {
                 client
                     .generate_text_with_tools_streaming(
@@ -1027,31 +1072,31 @@ impl DriftProvider {
         &mut self,
         messages: Messages,
     ) -> DriftProviderResult<GenerateResponse> {
-        let response = match &mut self.provider {
+        let (response, input_includes_cached) = match &mut self.provider {
             ProviderEnum::OpenAI(p) => {
                 let builder = Self::build_request_builder(p.clone(), messages, &self.config);
                 let mut req = builder.build();
-                req.generate_text().await?
+                (req.generate_text().await?, true)
             }
             ProviderEnum::Anthropic(p) => {
                 let builder = Self::build_request_builder(p.clone(), messages, &self.config);
                 let mut req = builder.build();
-                req.generate_text().await?
+                (req.generate_text().await?, false)
             }
             ProviderEnum::Deepseek(p) => {
                 let builder = Self::build_request_builder(p.clone(), messages, &self.config);
                 let mut req = builder.build();
-                req.generate_text().await?
+                (req.generate_text().await?, true)
             }
             ProviderEnum::Llama(p) => {
                 let builder = Self::build_request_builder(p.clone(), messages, &self.config);
                 let mut req = builder.build();
-                req.generate_text().await?
+                (req.generate_text().await?, true)
             }
             ProviderEnum::OpenAICompatible(p) => {
                 let builder = Self::build_request_builder(p.clone(), messages, &self.config);
                 let mut req = builder.build();
-                req.generate_text().await?
+                (req.generate_text().await?, true)
             }
             ProviderEnum::AnthropicNative(client) => {
                 return client
@@ -1075,7 +1120,7 @@ impl DriftProvider {
             }
         };
 
-        Self::extract_tool_calls_from_response(response)
+        Self::extract_tool_calls_from_response(response, input_includes_cached)
     }
 
     /// Convenience method to generate text from messages.
@@ -1194,7 +1239,7 @@ impl DriftProvider {
         messages: Messages,
         tools: Option<ToolList>,
     ) -> DriftProviderResult<GenerateResponse> {
-        let response = match &mut self.provider {
+        let (response, input_includes_cached) = match &mut self.provider {
             ProviderEnum::OpenAI(p) => {
                 let mut builder = Self::build_request_builder(p.clone(), messages, &self.config);
                 if let Some(tool_list) = tools {
@@ -1206,7 +1251,7 @@ impl DriftProvider {
                 }
                 builder = builder.stop_when(|_| true);
                 let mut req = builder.build();
-                req.generate_text().await?
+                (req.generate_text().await?, true)
             }
             ProviderEnum::Anthropic(p) => {
                 let mut builder = Self::build_request_builder(p.clone(), messages, &self.config);
@@ -1219,7 +1264,7 @@ impl DriftProvider {
                 }
                 builder = builder.stop_when(|_| true);
                 let mut req = builder.build();
-                req.generate_text().await?
+                (req.generate_text().await?, false)
             }
             ProviderEnum::Deepseek(p) => {
                 let mut builder = Self::build_request_builder(p.clone(), messages, &self.config);
@@ -1232,7 +1277,7 @@ impl DriftProvider {
                 }
                 builder = builder.stop_when(|_| true);
                 let mut req = builder.build();
-                req.generate_text().await?
+                (req.generate_text().await?, true)
             }
             ProviderEnum::Llama(p) => {
                 let mut builder = Self::build_request_builder(p.clone(), messages, &self.config);
@@ -1245,7 +1290,7 @@ impl DriftProvider {
                 }
                 builder = builder.stop_when(|_| true);
                 let mut req = builder.build();
-                req.generate_text().await?
+                (req.generate_text().await?, true)
             }
             ProviderEnum::OpenAICompatible(p) => {
                 let mut builder = Self::build_request_builder(p.clone(), messages, &self.config);
@@ -1258,7 +1303,7 @@ impl DriftProvider {
                 }
                 builder = builder.stop_when(|_| true);
                 let mut req = builder.build();
-                req.generate_text().await?
+                (req.generate_text().await?, true)
             }
             ProviderEnum::AnthropicNative(client) => {
                 return client
@@ -1282,14 +1327,17 @@ impl DriftProvider {
             }
         };
 
-        Self::extract_tool_calls_from_response(response)
+        Self::extract_tool_calls_from_response(response, input_includes_cached)
     }
 
     /// Extracts tool calls from the generation response.
     /// is_finished indicates whether the LLM has completed its generation
     /// and no further tool calls or text are expected from this turn.
+    /// `input_includes_cached` is forwarded to `token_usage_from_aisdk` — see
+    /// its doc comment for why this varies by provider.
     fn extract_tool_calls_from_response(
         response: aisdk::core::language_model::generate_text::GenerateTextResponse,
+        input_includes_cached: bool,
     ) -> DriftProviderResult<GenerateResponse> {
         // aisdk's `tool_calls()`/`tool_results()` aggregate across the WHOLE
         // message history, including the prior tool call we re-send when the
@@ -1340,13 +1388,7 @@ impl DriftProvider {
         let is_finished = response.stop_reason().is_some();
 
         let aisdk_usage = response.usage();
-        let usage = Some(TokenUsage {
-            input_tokens: aisdk_usage.input_tokens.unwrap_or(0) as u64,
-            output_tokens: aisdk_usage.output_tokens.unwrap_or(0) as u64,
-            cache_read_tokens: aisdk_usage.cached_tokens.unwrap_or(0) as u64,
-            // aisdk does not expose cache-creation tokens.
-            cache_creation_tokens: 0,
-        });
+        let usage = Some(token_usage_from_aisdk(&aisdk_usage, input_includes_cached));
 
         Ok(GenerateResponse {
             text,
@@ -2682,6 +2724,94 @@ mod tests {
         };
         // total = cache_read + cache_new + output (NOT input).
         assert_eq!(u.total(), 28);
+    }
+
+    // ========================================================================
+    // token_usage_from_aisdk tests — the DeepSeek/OpenAI-chat-completions
+    // double-counting fix.
+    // ========================================================================
+
+    #[test]
+    fn token_usage_from_aisdk_subtracts_cached_when_input_includes_it() {
+        // DeepSeek/Llama/OpenAICompatible (and OpenAI itself) report
+        // input_tokens as the TOTAL prompt size, with cached_tokens a subset
+        // of it — not additional tokens. A fully cached 20K-token prompt
+        // must report input=0, cache_read=20K, not input=20K, cache_read=20K
+        // (which double-counts the same tokens under two labels).
+        let usage = aisdk::core::language_model::Usage {
+            input_tokens: Some(20_400),
+            output_tokens: Some(69),
+            cached_tokens: Some(20_400),
+            reasoning_tokens: None,
+            cache_miss_tokens: Some(0),
+        };
+        let t = token_usage_from_aisdk(&usage, true);
+        assert_eq!(t.input_tokens, 0, "fully-cached prompt must report zero NEW input");
+        assert_eq!(t.cache_read_tokens, 20_400);
+        assert_eq!(t.output_tokens, 69);
+        assert_eq!(t.cache_creation_tokens, 0);
+    }
+
+    #[test]
+    fn token_usage_from_aisdk_partial_cache_hit_when_input_includes_cached() {
+        let usage = aisdk::core::language_model::Usage {
+            input_tokens: Some(1000),
+            output_tokens: Some(50),
+            cached_tokens: Some(300),
+            reasoning_tokens: None,
+            cache_miss_tokens: Some(700),
+        };
+        let t = token_usage_from_aisdk(&usage, true);
+        assert_eq!(t.input_tokens, 700, "new input = total - cached, not the raw total");
+        assert_eq!(t.cache_read_tokens, 300);
+    }
+
+    #[test]
+    fn token_usage_from_aisdk_no_cache_hit_is_unaffected() {
+        let usage = aisdk::core::language_model::Usage {
+            input_tokens: Some(500),
+            output_tokens: Some(10),
+            cached_tokens: Some(0),
+            reasoning_tokens: None,
+            cache_miss_tokens: Some(500),
+        };
+        let t = token_usage_from_aisdk(&usage, true);
+        assert_eq!(t.input_tokens, 500);
+        assert_eq!(t.cache_read_tokens, 0);
+    }
+
+    #[test]
+    fn token_usage_from_aisdk_anthropic_input_is_additive_not_subtracted() {
+        // Anthropic's native usage already reports input_tokens as the
+        // non-cached portion; cache_read/cache_creation are separate,
+        // additive counters. input_includes_cached=false must leave
+        // input_tokens untouched.
+        let usage = aisdk::core::language_model::Usage {
+            input_tokens: Some(50),
+            output_tokens: Some(12),
+            cached_tokens: Some(10_000),
+            reasoning_tokens: None,
+            cache_miss_tokens: None,
+        };
+        let t = token_usage_from_aisdk(&usage, false);
+        assert_eq!(t.input_tokens, 50, "Anthropic's input_tokens must not be reduced");
+        assert_eq!(t.cache_read_tokens, 10_000);
+    }
+
+    #[test]
+    fn token_usage_from_aisdk_missing_fields_default_to_zero() {
+        let usage = aisdk::core::language_model::Usage {
+            input_tokens: None,
+            output_tokens: None,
+            cached_tokens: None,
+            reasoning_tokens: None,
+            cache_miss_tokens: None,
+        };
+        let t = token_usage_from_aisdk(&usage, true);
+        assert_eq!(t.input_tokens, 0);
+        assert_eq!(t.output_tokens, 0);
+        assert_eq!(t.cache_read_tokens, 0);
+        assert_eq!(t.cache_creation_tokens, 0);
     }
 
     #[test]
