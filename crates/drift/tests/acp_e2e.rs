@@ -91,7 +91,22 @@ async fn send(stdin: &mut ChildStdin, id: i64, m: &str, params: Value) {
 
 /// Reads stdout lines until `pred` returns `Some`, skipping non-JSON noise
 /// (the server's tracing layer also writes to stdout). Fails on timeout/EOF.
-async fn read_until<R, F>(reader: &mut BufReader<ChildStdout>, mut pred: F) -> R
+async fn read_until<R, F>(reader: &mut BufReader<ChildStdout>, pred: F) -> R
+where
+    F: FnMut(&Value, &str) -> Option<R>,
+{
+    read_until_with_timeout(reader, READ_TIMEOUT, pred).await
+}
+
+/// Like [`read_until`], but with a caller-supplied timeout instead of the
+/// default [`READ_TIMEOUT`] — used where a genuinely long wait is expected
+/// (e.g. a `schedule_wakeup` background re-entry, whose minimum legal delay
+/// is 60s).
+async fn read_until_with_timeout<R, F>(
+    reader: &mut BufReader<ChildStdout>,
+    budget: Duration,
+    mut pred: F,
+) -> R
 where
     F: FnMut(&Value, &str) -> Option<R>,
 {
@@ -114,7 +129,7 @@ where
             }
         }
     };
-    timeout(READ_TIMEOUT, fut).await.expect("timed out waiting for ACP message")
+    timeout(budget, fut).await.expect("timed out waiting for ACP message")
 }
 
 /// Writes an `openai-compatible` config whose `compaction` block keeps only the
@@ -1803,6 +1818,190 @@ async fn acp_binary_ask_mode_prompts_for_web_fetch_streaming_stdio() {
     let cwd = home.path().to_str().expect("temp path is utf-8").to_string();
     let child = spawn_drift_streaming(home.path());
     drive_ask_web_fetch_protocol(&mock, child, &cwd).await;
+}
+
+/// Regression test for the `schedule_wakeup` + `PermissionMode::Ask` bug: the
+/// background re-entry task (`spawn_scheduled_wakeup`) used to hardcode
+/// `prompter: None`, so any tool-call permission gap encountered during a
+/// scheduled-wakeup turn was silently denied instead of prompting the client —
+/// even though the exact same gap would correctly prompt in a foreground
+/// `session/prompt` turn.
+///
+/// Drives the real shipped binary: cycle 1 emits a `schedule_wakeup` call
+/// (the minimum legal `delay_seconds` is 60, so this test genuinely waits past
+/// that), then — once the wakeup fires and injects its prompt as a fresh user
+/// turn — cycle 2 emits a `web_fetch` tool call (an ask-mode permission gap).
+/// Asserts drift sends a real `session/request_permission` for that gap on the
+/// wakeup-triggered turn, not a silent denial, then grants it and confirms the
+/// fetch actually executed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_binary_schedule_wakeup_prompts_for_permission_gap_in_ask_mode() {
+    let home = TempDir::new().unwrap();
+    let mock = MockServer::start().await;
+    let fetch_url = format!("{}/fetched", mock.uri());
+    let fetch_arguments = json!({ "url": fetch_url }).to_string();
+    let wakeup_arguments = json!({
+        "delay_seconds": 60.0,
+        "reason": "e2e regression test",
+        "prompt": "resumed after scheduled wakeup"
+    })
+    .to_string();
+
+    // GET endpoint that `web_fetch` hits once permission is granted.
+    Mock::given(method("GET"))
+        .and(path("/fetched"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(WEB_FETCH_MARKER))
+        .mount(&mock)
+        .await;
+    // Highest priority: once web_fetch executes, its body is fed back — end the turn.
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .and(body_string_contains(WEB_FETCH_MARKER))
+        .respond_with(ResponseTemplate::new(200).set_body_json(chat_completion_body(MOCK_REPLY)))
+        .with_priority(1)
+        .mount(&mock)
+        .await;
+    // Matched once the *actual* injected wakeup prompt is present as a new
+    // user message (`"content":"..."`, unescaped) — not merely as a substring
+    // of the schedule_wakeup tool call's own arguments, which are also
+    // serialized into history (as an escaped JSON string within
+    // `function.arguments`) as soon as the first tool-result feedback request
+    // goes out, well before the real 60s wakeup fires. Using the unescaped
+    // `"content":"..."` form is what distinguishes "the wakeup actually fired
+    // and injected a fresh user turn" from "the tool call carrying this text
+    // as an argument is merely being echoed back in the same turn".
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .and(body_string_contains("\"content\":\"resumed after scheduled wakeup\""))
+        .respond_with(ResponseTemplate::new(200).set_body_json(tool_call_completion_body(
+            "call_web_1",
+            "web_fetch",
+            &fetch_arguments,
+        )))
+        .with_priority(1)
+        .mount(&mock)
+        .await;
+    // Matched on the immediate tool-result feedback after schedule_wakeup
+    // executes (the assistant's tool_call message carries this id, which the
+    // openai-compatible wire format echoes back verbatim, same pattern as the
+    // web_fetch id match above) — this second provider call within turn 1
+    // must end with plain text so the turn completes, rather than falling
+    // through to the schedule_wakeup fallback below and looping forever.
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .and(body_string_contains("call_wakeup_1"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(chat_completion_body("scheduled, turn 1 done")),
+        )
+        .with_priority(1)
+        .mount(&mock)
+        .await;
+    // Fallback (lowest priority, matches only the very first request in turn
+    // 1, which contains neither marker above): emit the schedule_wakeup call.
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(tool_call_completion_body(
+            "call_wakeup_1",
+            "schedule_wakeup",
+            &wakeup_arguments,
+        )))
+        .mount(&mock)
+        .await;
+
+    write_ask_config(home.path(), &mock.uri());
+    let cwd = home.path().to_str().expect("temp path is utf-8").to_string();
+    let mut child = spawn_drift(home.path());
+
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+
+    send(&mut stdin, 1, "initialize", json!({ "protocolVersion": 1, "clientCapabilities": {} }))
+        .await;
+    read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(1))).then(|| v.get("result").cloned())?
+    })
+    .await;
+
+    send(&mut stdin, 2, "session/new", json!({ "cwd": cwd, "mcpServers": [] })).await;
+    let session_result: Value = read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(2))).then(|| v.get("result").cloned())?
+    })
+    .await;
+    let session_id = session_result["sessionId"].as_str().expect("sessionId").to_string();
+
+    // session/prompt cycle 1: the model calls schedule_wakeup, the turn ends
+    // immediately (scheduling is fire-and-forget), well before the 60s delay.
+    send(
+        &mut stdin,
+        3,
+        "session/prompt",
+        json!({ "sessionId": session_id, "prompt": [{ "type": "text", "text": "Schedule a wakeup" }] }),
+    )
+    .await;
+    read_until(&mut reader, |v, _| {
+        if v.get("id") == Some(&json!(3)) {
+            assert!(v.get("error").is_none(), "initial turn must not error: {v}");
+            return Some(());
+        }
+        None
+    })
+    .await;
+
+    // Now wait past the 60s delay for the background wakeup to fire, inject
+    // its prompt, and drive a fresh turn — during which the model emits the
+    // web_fetch call. DECISIVE: this turn must produce a real
+    // `session/request_permission` for the http:fetch gap, not a silent deny
+    // (the original bug: prompter hardcoded to None on this code path).
+    let (perm_id, perm_params): (Value, Value) =
+        read_until_with_timeout(&mut reader, Duration::from_secs(90), |v, raw| {
+            if v.get("method").and_then(|m| m.as_str()) == Some("session/request_permission") {
+                let id = v.get("id").cloned().expect("request_permission must carry a request id");
+                let params =
+                    v.get("params").cloned().expect("request_permission must carry params");
+                return Some((id, params));
+            }
+            // Any other terminal signal on this connection while waiting is
+            // informational only; keep scanning until the deadline.
+            let _ = raw;
+            None
+        })
+        .await;
+
+    let perm_str = perm_params.to_string();
+    assert!(
+        perm_str.contains("web_fetch") && perm_str.contains("http:fetch"),
+        "the permission request from the scheduled-wakeup turn must reference \
+         the web_fetch gap (http:fetch); params: {perm_str}"
+    );
+
+    // Grant it and confirm the fetch actually executed.
+    send_result(
+        &mut stdin,
+        &perm_id,
+        json!({ "outcome": { "outcome": "selected", "optionId": "allow-once" } }),
+    )
+    .await;
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let requests = mock.received_requests().await.unwrap();
+        let bodies: Vec<String> =
+            requests.iter().map(|r| String::from_utf8_lossy(&r.body).into_owned()).collect();
+        if bodies.iter().any(|b| b.contains(WEB_FETCH_MARKER)) {
+            break;
+        }
+        if std::time::Instant::now() > deadline {
+            panic!(
+                "after granting allow-once, web_fetch must execute and feed its body \
+                 ({WEB_FETCH_MARKER}) back into a subsequent LLM request; bodies so far: {bodies:?}"
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    drop(stdin);
+    let _ = child.kill().await;
 }
 
 /// Proves cross-process session resume against the real shipped binary: one

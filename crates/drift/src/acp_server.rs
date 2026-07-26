@@ -108,6 +108,13 @@ type CancelRegistry = Arc<Mutex<HashMap<String, CancelToken>>>;
 /// wakeup task already treats as "give up silently".
 type ConnectionRegistry = Arc<Mutex<HashMap<String, ConnectionTo<Client>>>>;
 
+/// A resolved permission/user prompter pair for one turn, built once per
+/// `session/prompt` (or `schedule_wakeup` re-entry) and threaded through
+/// `run_tool_calling_loop`. `None` in either slot means no interactive
+/// channel is available for that concern.
+type TurnPrompters =
+    (Option<Arc<dyn drift_tools::PermissionPrompter>>, Option<Arc<dyn drift_tools::UserPrompter>>);
+
 /// Errors that can occur in the ACP server.
 #[derive(Error, Debug)]
 pub enum AcpServerError {
@@ -2477,14 +2484,27 @@ impl AcpServer {
         Ok(ScheduledWakeup { delay_seconds, reason, prompt, recurring })
     }
 
+    /// True when a `schedule_wakeup` re-entry should build a live permission
+    /// prompter for its turn (in addition to already having a connected
+    /// client) — i.e. exactly the condition under which the foreground
+    /// `session/prompt` path builds one (see the prompter construction in
+    /// `handle_prompt_request`). Extracted as a pure, unit-testable function
+    /// so the gating logic is covered without needing a live ACP connection.
+    fn wakeup_should_prompt(mode: crate::config::PermissionMode) -> bool {
+        mode == crate::config::PermissionMode::Ask
+    }
+
     /// Spawns the background task that actually makes `schedule_wakeup` work:
     /// sleeps for `req.delay_seconds`, then re-injects `req.prompt` as a new
     /// user turn in `session_id` and drives a fresh tool-calling loop over
-    /// it — exactly as if the client had sent another `session/prompt`. Any
-    /// resulting assistant text (or turn error) is pushed to the client via
-    /// the connection remembered in `state.connections`; if the client has
-    /// since disconnected (no entry, or the send fails), the result is
-    /// logged and dropped rather than panicking or blocking forever.
+    /// it — exactly as if the client had sent another `session/prompt`,
+    /// including a live permission prompter under `PermissionMode::Ask` when
+    /// the client is still connected (see the lookup just before the
+    /// `run_tool_calling_loop` call below). Any resulting assistant text (or
+    /// turn error) is pushed to the client via the connection remembered in
+    /// `state.connections`; if the client has since disconnected (no entry,
+    /// or the send fails), the result is logged and dropped rather than
+    /// panicking or blocking forever.
     ///
     /// When `req.recurring` is true, a fresh wakeup with the same delay is
     /// scheduled again after this one fires, so the loop keeps ticking on
@@ -2516,9 +2536,41 @@ impl AcpServer {
                 return;
             }
 
-            let result =
-                Self::run_tool_calling_loop(state.clone(), &session_id, None, None, None, None)
-                    .await;
+            // Look up the live connection *before* running the turn (not just
+            // afterward for the result notification): under
+            // `PermissionMode::Ask`, tool-call permission gaps need a real
+            // prompter bound to an active connection to interactively resolve
+            // via `session/request_permission`, exactly like a foreground
+            // `session/prompt` turn (see the prompter construction in
+            // `handle_prompt_request`). Passing `None` here would silently
+            // fall back to the enforce-mode inline path and deny every gap
+            // without ever asking. If the client has disconnected, there is
+            // nothing to prompt against anyway — the loop proceeds without a
+            // prompter (gaps deny, same fail-safe behavior as before).
+            let wakeup_connection = state.connections.lock().await.get(&session_id.0).cloned();
+            let (prompter, user_prompter): TurnPrompters = match &wakeup_connection {
+                Some(conn) if Self::wakeup_should_prompt(state.permissions.mode) => (
+                    Some(Arc::new(crate::acp_permission::AcpPermissionPrompter::new(
+                        session_id.0.clone(),
+                        conn.clone(),
+                    ))),
+                    Some(Arc::new(crate::acp_permission::AcpUserPrompter::new(
+                        session_id.0.clone(),
+                        conn.clone(),
+                    ))),
+                ),
+                _ => (None, None),
+            };
+
+            let result = Self::run_tool_calling_loop(
+                state.clone(),
+                &session_id,
+                None,
+                None,
+                prompter,
+                user_prompter,
+            )
+            .await;
 
             let connection = state.connections.lock().await.get(&session_id.0).cloned();
             let Some(connection) = connection else {
@@ -10043,6 +10095,17 @@ steps:
         }))
         .unwrap();
         assert!(recurring.recurring);
+    }
+
+    #[test]
+    fn wakeup_should_prompt_only_under_ask_mode() {
+        // Regression test for the bug where `spawn_scheduled_wakeup` hardcoded
+        // `prompter: None`, silently downgrading `PermissionMode::Ask` to a
+        // deny-every-gap enforce policy for any tool call made during a
+        // scheduled-wakeup re-entry. The gating condition must match the
+        // foreground `session/prompt` path exactly: prompt only in `Ask` mode.
+        assert!(AcpServer::wakeup_should_prompt(crate::config::PermissionMode::Ask));
+        assert!(!AcpServer::wakeup_should_prompt(crate::config::PermissionMode::Enforce));
     }
 
     #[tokio::test]
