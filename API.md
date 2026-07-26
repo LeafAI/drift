@@ -751,20 +751,35 @@ so they can display a "tokens used / context window" budget. Unset by default �
 clients then receive `0` and show no budget. In `~/.drift/config.yaml`, set it
 per provider via `context_window: 128000`.
 
-#### `compaction` (per provider)
+#### `compaction` (global default + per-provider override)
 
-Reactive context compaction. **On by default.** When the provider rejects a
-turn because the context is too long, drift summarizes older messages with the
-LLM, replaces them with a single detectable summary
-(`[drift:compaction-summary v1] …`), and retries the turn.
+Compaction keeps a conversation within the model's context window: a
+**proactive** pre-emptive check before every turn, and a **reactive**
+failure-triggered recovery after a turn is rejected as too long. Both are
+**on by default**. Settings are a **global default** (top-level `compaction:`)
+merged with an optional **per-provider override** (that provider's own
+`compaction:` block); any key left unset in the provider override inherits the
+global value; an entirely absent `compaction:` block anywhere reproduces the
+table's defaults below. Resolved via `DriftConfig::resolve_compaction`.
 
 | Key | Type | Default | Meaning |
 |-----|------|---------|---------|
-| `enabled` | bool | `true` | Master switch. Set `false` to surface the raw context-length error instead. |
-| `keep_recent_messages` | int | `8` | Most-recent messages kept verbatim (halved each retry round, floored at 2). |
-| `max_rounds` | int | `2` | Max compaction+retry rounds before surfacing the original error. |
+| `enabled` | bool | `true` | Reactive master switch. `false` surfaces the raw context-length error instead of recovering. |
+| `keep_recent_messages` | int | `8` | Most-recent messages kept verbatim (halved each reactive retry round, floored at 2; also the window proactive compaction keeps). |
+| `max_rounds` | int | `2` | Max reactive compaction+retry rounds before surfacing the original error. |
+| `auto_compact` | bool | `true` | Proactive master switch. `false` disables the pre-emptive threshold check (reactive recovery, if `enabled`, still applies). |
+| `auto_compact_threshold` | float | `0.92` | Fraction of `context_window` occupied (by the prior turn's reported usage) at or above which drift proactively compacts before the next provider call. |
+| `auto_compact_warn_threshold` | float | `0.80` | Fraction of `context_window` at or above which drift emits an advisory (non-mutating) notice, below the compact threshold. |
+| `summary_style` | `structured` \| `prose` | `structured` | Compaction summary shape. `structured` asks for a fixed outline (primary intent, key technical concepts, files/code, errors/fixes, pending tasks, current work/next step); `prose` is free-form. |
+
+Reactive compaction replaces older messages with a single detectable summary
+(`[drift:compaction-summary v1] …`) and retries the turn.
 
 ```yaml
+# global default, applies to every provider unless overridden below
+compaction:
+  auto_compact_threshold: 0.9
+
 providers:
   minimax:
     type: anthropic-compatible
@@ -772,6 +787,10 @@ providers:
       enabled: true
       keep_recent_messages: 8
       max_rounds: 2
+      auto_compact: true
+      auto_compact_threshold: 0.85   # overrides the global 0.9 for this provider only
+      auto_compact_warn_threshold: 0.8
+      summary_style: structured
 ```
 
 ### ProviderRegistry

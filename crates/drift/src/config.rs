@@ -81,6 +81,13 @@ pub struct DriftConfig {
     /// [`DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES`].
     #[serde(default)]
     pub tool_result_max_inline_bytes: Option<usize>,
+
+    /// Global default compaction policy. Each provider may sparsely override
+    /// any subset of these fields via its own `compaction:` block
+    /// (`ProviderConfig.compaction: CompactionOverride`); unset fields there
+    /// inherit the value here. See [`DriftConfig::resolve_compaction`].
+    #[serde(default)]
+    pub compaction: CompactionDefaults,
 }
 
 /// Permission enforcement mode. `Enforce` (default) preserves historical
@@ -190,11 +197,11 @@ pub struct ProviderConfig {
     #[serde(default)]
     pub anthropic_beta: Option<String>,
 
-    /// Reactive context-compaction policy for this provider. Defaults to
-    /// enabled: when the provider rejects a turn as too long, drift summarizes
-    /// older messages and retries (see `CompactionConfig`).
+    /// Per-provider compaction policy overrides. Any field left unset here
+    /// inherits the corresponding value from the global `compaction:` block
+    /// (see [`DriftConfig::resolve_compaction`]).
     #[serde(default)]
-    pub compaction: CompactionConfig,
+    pub compaction: CompactionOverride,
 }
 
 impl ProviderConfig {
@@ -220,12 +227,27 @@ pub struct ProfileConfig {
     pub env: HashMap<String, String>,
 }
 
-/// Reactive context-compaction policy. On by default: enabling only changes
-/// behavior on a turn that would otherwise hard-error with a context-length
-/// rejection.
+/// Prose vs. fixed-outline compaction summary. `Structured` asks the model for
+/// a fixed set of sections (primary intent, files/code touched, errors/fixes,
+/// pending tasks, etc.) so a compacted session stays actionable for
+/// continuing engineering work; `Prose` is a free-form summary instruction.
+/// Default `Structured`, matching drift's primary use case as an engineering
+/// agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SummaryStyle {
+    #[default]
+    Structured,
+    Prose,
+}
+
+/// Global default compaction policy (`DriftConfig.compaction`). Concrete
+/// values; each field falls back to its own hardcoded default when the
+/// top-level `compaction:` block (or the field within it) is absent, so an
+/// entirely absent block reproduces today's exact behavior.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CompactionConfig {
-    /// Master switch. Default true.
+pub struct CompactionDefaults {
+    /// Master switch for reactive (post-error) compaction. Default true.
     #[serde(default = "default_compaction_enabled")]
     pub enabled: bool,
     /// Number of most-recent messages kept verbatim on the first round.
@@ -236,6 +258,23 @@ pub struct CompactionConfig {
     /// Default 2.
     #[serde(default = "default_max_rounds")]
     pub max_rounds: u32,
+    /// Master switch for proactive (pre-emptive, threshold-based) compaction.
+    /// Default true.
+    #[serde(default = "default_auto_compact")]
+    pub auto_compact: bool,
+    /// Fraction of `context_window` occupied (by the prior turn's reported
+    /// usage) at or above which drift proactively compacts before the next
+    /// provider call. Default 0.92.
+    #[serde(default = "default_auto_compact_threshold")]
+    pub auto_compact_threshold: f32,
+    /// Fraction of `context_window` at or above which drift emits an
+    /// advisory (non-mutating) notice that the context is filling up.
+    /// Default 0.80.
+    #[serde(default = "default_auto_compact_warn_threshold")]
+    pub auto_compact_warn_threshold: f32,
+    /// Compaction summary shape. Default `structured`.
+    #[serde(default)]
+    pub summary_style: SummaryStyle,
 }
 
 fn default_compaction_enabled() -> bool {
@@ -247,13 +286,78 @@ fn default_keep_recent_messages() -> usize {
 fn default_max_rounds() -> u32 {
     2
 }
+fn default_auto_compact() -> bool {
+    true
+}
+fn default_auto_compact_threshold() -> f32 {
+    0.92
+}
+fn default_auto_compact_warn_threshold() -> f32 {
+    0.80
+}
 
-impl Default for CompactionConfig {
+impl Default for CompactionDefaults {
     fn default() -> Self {
         Self {
             enabled: default_compaction_enabled(),
             keep_recent_messages: default_keep_recent_messages(),
             max_rounds: default_max_rounds(),
+            auto_compact: default_auto_compact(),
+            auto_compact_threshold: default_auto_compact_threshold(),
+            auto_compact_warn_threshold: default_auto_compact_warn_threshold(),
+            summary_style: SummaryStyle::default(),
+        }
+    }
+}
+
+/// Per-provider sparse override of [`CompactionDefaults`]: every field is
+/// `Option`, and an unset field inherits the global default (see
+/// [`DriftConfig::resolve_compaction`]). An entirely absent `compaction:`
+/// block on a provider is equivalent to all-`None`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CompactionOverride {
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub keep_recent_messages: Option<usize>,
+    #[serde(default)]
+    pub max_rounds: Option<u32>,
+    #[serde(default)]
+    pub auto_compact: Option<bool>,
+    #[serde(default)]
+    pub auto_compact_threshold: Option<f32>,
+    #[serde(default)]
+    pub auto_compact_warn_threshold: Option<f32>,
+    #[serde(default)]
+    pub summary_style: Option<SummaryStyle>,
+}
+
+/// Resolved, concrete compaction policy for one provider — the merge of the
+/// global defaults and that provider's overrides. This is the shape consumed
+/// by `ServerState` and the compaction orchestration in `acp_server.rs`.
+/// Built via [`DriftConfig::resolve_compaction`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompactionConfig {
+    pub enabled: bool,
+    pub keep_recent_messages: usize,
+    pub max_rounds: u32,
+    pub auto_compact: bool,
+    pub auto_compact_threshold: f32,
+    pub auto_compact_warn_threshold: f32,
+    pub summary_style: SummaryStyle,
+}
+
+impl Default for CompactionConfig {
+    fn default() -> Self {
+        let d = CompactionDefaults::default();
+        Self {
+            enabled: d.enabled,
+            keep_recent_messages: d.keep_recent_messages,
+            max_rounds: d.max_rounds,
+            auto_compact: d.auto_compact,
+            auto_compact_threshold: d.auto_compact_threshold,
+            auto_compact_warn_threshold: d.auto_compact_warn_threshold,
+            summary_style: d.summary_style,
         }
     }
 }
@@ -368,6 +472,31 @@ impl DriftConfig {
     /// [`DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES`] when unconfigured.
     pub fn resolved_tool_result_max_inline_bytes(&self) -> usize {
         self.tool_result_max_inline_bytes.unwrap_or(DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES)
+    }
+
+    /// Resolves the effective compaction policy for `provider_key`: the
+    /// global `compaction:` defaults, with any field the provider's own
+    /// `compaction:` block sets explicitly taking priority. A provider with
+    /// no `compaction:` block, or no config for `provider_key` at all,
+    /// resolves to the global defaults unchanged.
+    pub fn resolve_compaction(&self, provider_key: &str) -> CompactionConfig {
+        let global = &self.compaction;
+        let over = self.providers.get(provider_key).map(|p| &p.compaction);
+        CompactionConfig {
+            enabled: over.and_then(|o| o.enabled).unwrap_or(global.enabled),
+            keep_recent_messages: over
+                .and_then(|o| o.keep_recent_messages)
+                .unwrap_or(global.keep_recent_messages),
+            max_rounds: over.and_then(|o| o.max_rounds).unwrap_or(global.max_rounds),
+            auto_compact: over.and_then(|o| o.auto_compact).unwrap_or(global.auto_compact),
+            auto_compact_threshold: over
+                .and_then(|o| o.auto_compact_threshold)
+                .unwrap_or(global.auto_compact_threshold),
+            auto_compact_warn_threshold: over
+                .and_then(|o| o.auto_compact_warn_threshold)
+                .unwrap_or(global.auto_compact_warn_threshold),
+            summary_style: over.and_then(|o| o.summary_style).unwrap_or(global.summary_style),
+        }
     }
 
     /// Builds the strict policy used in `ask` mode for both registry
@@ -534,10 +663,14 @@ providers:
     model: m
 "#;
         let cfg = parse(yaml);
-        let c = &cfg.providers.get("p").unwrap().compaction;
+        let c = cfg.resolve_compaction("p");
         assert!(c.enabled);
         assert_eq!(c.keep_recent_messages, 8);
         assert_eq!(c.max_rounds, 2);
+        assert!(c.auto_compact);
+        assert_eq!(c.auto_compact_threshold, 0.92);
+        assert_eq!(c.auto_compact_warn_threshold, 0.80);
+        assert_eq!(c.summary_style, SummaryStyle::Structured);
     }
 
     #[test]
@@ -550,7 +683,7 @@ providers:
       keep_recent_messages: 4
 "#;
         let cfg = parse(yaml);
-        let c = &cfg.providers.get("p").unwrap().compaction;
+        let c = cfg.resolve_compaction("p");
         assert!(c.enabled); // default
         assert_eq!(c.keep_recent_messages, 4); // overridden
         assert_eq!(c.max_rounds, 2); // default
@@ -566,7 +699,40 @@ providers:
       enabled: false
 "#;
         let cfg = parse(yaml);
-        assert!(!cfg.providers.get("p").unwrap().compaction.enabled);
+        assert!(!cfg.resolve_compaction("p").enabled);
+    }
+
+    #[test]
+    fn compaction_provider_override_inherits_unset_fields_from_global() {
+        let yaml = r#"
+compaction:
+  auto_compact_threshold: 0.5
+  keep_recent_messages: 6
+providers:
+  p:
+    model: m
+    compaction:
+      auto_compact_threshold: 0.75
+"#;
+        let cfg = parse(yaml);
+        let c = cfg.resolve_compaction("p");
+        // Provider override wins for the field it sets...
+        assert_eq!(c.auto_compact_threshold, 0.75);
+        // ...but inherits the global default for fields it doesn't set.
+        assert_eq!(c.keep_recent_messages, 6);
+    }
+
+    #[test]
+    fn compaction_provider_with_no_config_inherits_global_defaults() {
+        let yaml = r#"
+compaction:
+  auto_compact: false
+  summary_style: prose
+"#;
+        let cfg = parse(yaml);
+        let c = cfg.resolve_compaction("nonexistent");
+        assert!(!c.auto_compact);
+        assert_eq!(c.summary_style, SummaryStyle::Prose);
     }
 
     #[test]

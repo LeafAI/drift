@@ -1073,6 +1073,7 @@ mod tests {
                     enabled: false,
                     keep_recent_messages: 2,
                     max_rounds: 2,
+                    ..Default::default()
                 },
                 context_window: 0,
                 cancellations: Default::default(),

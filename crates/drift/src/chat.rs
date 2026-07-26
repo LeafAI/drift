@@ -108,8 +108,7 @@ async fn build_chat_state(args: &AcpArgs) -> Result<ServerState, Box<dyn Error>>
         )
     };
 
-    let compaction =
-        cfg.providers.get(&provider_name).map(|pc| pc.compaction.clone()).unwrap_or_default();
+    let compaction = cfg.resolve_compaction(&provider_name);
 
     let mcp_client_manager = McpClientManager::new();
     auto_connect_mcp_servers(&mcp_client_manager).await;

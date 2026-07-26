@@ -552,8 +552,7 @@ async fn run_acp(args: AcpArgs) -> Result<(), Box<dyn Error>> {
         )
     };
 
-    let compaction =
-        cfg.providers.get(&provider_name).map(|pc| pc.compaction.clone()).unwrap_or_default();
+    let compaction = cfg.resolve_compaction(&provider_name);
 
     let mcp_client_manager = McpClientManager::new();
     let permission_runtime = crate::acp_permission::PermissionRuntime::new(
@@ -678,8 +677,7 @@ async fn run_loops(args: LoopsArgs) -> Result<(), Box<dyn Error>> {
             project_name,
         );
 
-        let compaction =
-            cfg.providers.get(&provider_name).map(|pc| pc.compaction.clone()).unwrap_or_default();
+        let compaction = cfg.resolve_compaction(&provider_name);
 
         let mcp_client_manager = McpClientManager::new();
         let permission_runtime = crate::acp_permission::PermissionRuntime::new(

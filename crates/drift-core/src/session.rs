@@ -141,6 +141,13 @@ pub struct Session {
     /// Running token usage totals for the session.
     #[serde(default)]
     pub token_usage: SessionTokenUsage,
+    /// Context-window occupancy as of the most recently completed turn
+    /// (`input + cache_read + cache_creation + output` for that turn).
+    /// Overwritten (not accumulated) each turn by [`SessionManager::add_token_usage`].
+    /// Used by the proactive auto-compact threshold check. `0` until the
+    /// first turn completes.
+    #[serde(default)]
+    pub last_context_tokens: u64,
     #[serde(skip)]
     pub plan: Vec<crate::plan::PlanItem>,
     #[serde(skip)]
@@ -175,6 +182,7 @@ impl Session {
             message_times: Vec::new(),
             store: None,
             token_usage: SessionTokenUsage::default(),
+            last_context_tokens: 0,
             plan: Vec::new(),
             plan_carryover: false,
             nudges: Vec::new(),
@@ -198,6 +206,7 @@ impl Session {
             message_times: Vec::new(),
             store: None,
             token_usage: SessionTokenUsage::default(),
+            last_context_tokens: 0,
             plan: Vec::new(),
             plan_carryover: false,
             nudges: Vec::new(),
@@ -499,6 +508,7 @@ impl SessionManager {
             u.cache_creation_tokens += cache_creation;
             u.cache_hit_tokens += cache_read;
             u.total_tokens += cache_read + cache_creation + output;
+            session.last_context_tokens = input + cache_read + cache_creation + output;
         }
     }
 
@@ -711,6 +721,7 @@ impl SessionManager {
             store: Some(Arc::new(store)),
             // Token totals are not persisted; a restored session re-accumulates from zero.
             token_usage: SessionTokenUsage::default(),
+            last_context_tokens: 0,
             plan,
             plan_carryover,
             nudges: Vec::new(),
@@ -1724,6 +1735,9 @@ steps:
         // total = sum of per-turn (cache_read + cache_creation + output)
         // turn1: 5+3+20=28; turn2: 2+0+10=12; sum=40
         assert_eq!(u.total_tokens, 40);
+        // last_context_tokens is overwritten (not accumulated) each turn:
+        // turn2 = input(50) + cache_read(2) + cache_creation(0) + output(10)
+        assert_eq!(s.last_context_tokens, 62);
     }
 
     // ========================================================================
