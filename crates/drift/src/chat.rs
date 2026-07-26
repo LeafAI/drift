@@ -420,7 +420,7 @@ pub(crate) async fn run_chat(args: AcpArgs) -> Result<(), Box<dyn Error>> {
                                     "{}",
                                     crate::chat_color::dim(
                                         use_color,
-                                        "[y]es-once / [a]lways / [n]o-once / [N]ever"
+                                        "[y]es-once / [a]lways / [n]o-once / [N]ever — append a reason, e.g. \"n use curl instead\""
                                     )
                                 );
                                 print!("> ");

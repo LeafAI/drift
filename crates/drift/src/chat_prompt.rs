@@ -36,16 +36,23 @@ pub(crate) fn read_line_blocking() -> String {
 }
 
 /// Maps a permission-prompt answer to its decision: `y` allow-once, `a`
-/// allow-always (this session), `N` reject-always (this session). Any other
-/// input (including EOF/empty) is treated as `n` — fail safe, matching the
-/// ACP path's fallback to `PromptDecision::RejectOnce(None)` when no answer
-/// is obtained.
+/// allow-always (this session), `N` reject-always (this session), anything
+/// else (including EOF/empty) reject-once — fail safe, matching the ACP
+/// path's fallback to `PromptDecision::RejectOnce(None)` when no answer is
+/// obtained. A reject answer (`n`/`N`/unrecognized) may be followed by free
+/// text explaining why, e.g. `n use curl instead of wget` or `N never touch
+/// that file`; the remainder after the first whitespace-separated token is
+/// attached as the reason so the model sees *why* it was denied, not just
+/// that it was.
 pub(crate) fn map_permission_answer(answer: &str) -> PromptDecision {
-    match answer {
+    let mut parts = answer.splitn(2, char::is_whitespace);
+    let head = parts.next().unwrap_or("");
+    let reason = parts.next().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    match head {
         "y" => PromptDecision::AllowOnce,
         "a" => PromptDecision::AllowAlways,
-        "N" => PromptDecision::RejectAlways(None),
-        _ => PromptDecision::RejectOnce(None),
+        "N" => PromptDecision::RejectAlways(reason),
+        _ => PromptDecision::RejectOnce(reason),
     }
 }
 
@@ -123,6 +130,40 @@ mod tests {
         assert_eq!(map_permission_answer("n"), PromptDecision::RejectOnce(None));
         assert_eq!(map_permission_answer(""), PromptDecision::RejectOnce(None));
         assert_eq!(map_permission_answer("garbage"), PromptDecision::RejectOnce(None));
+    }
+
+    #[test]
+    fn reject_once_attaches_free_text_reason() {
+        assert_eq!(
+            map_permission_answer("n use curl instead"),
+            PromptDecision::RejectOnce(Some("use curl instead".to_string()))
+        );
+    }
+
+    #[test]
+    fn reject_always_attaches_free_text_reason() {
+        assert_eq!(
+            map_permission_answer("N never touch that file"),
+            PromptDecision::RejectAlways(Some("never touch that file".to_string()))
+        );
+    }
+
+    #[test]
+    fn allow_answers_ignore_trailing_text() {
+        // Only reject answers carry a reason through to the model; extra text
+        // after y/a is just ignored rather than silently discarded data loss
+        // (there's nowhere for an allow's "reason" to go).
+        assert_eq!(map_permission_answer("y sure go ahead"), PromptDecision::AllowOnce);
+        assert_eq!(map_permission_answer("a always fine"), PromptDecision::AllowAlways);
+    }
+
+    #[test]
+    fn reject_reason_whitespace_is_trimmed_and_empty_becomes_none() {
+        assert_eq!(map_permission_answer("n   "), PromptDecision::RejectOnce(None));
+        assert_eq!(
+            map_permission_answer("n   trim me  "),
+            PromptDecision::RejectOnce(Some("trim me".to_string()))
+        );
     }
 
     #[test]
