@@ -6,7 +6,7 @@
 //! client. [`command_specs`] is the advertised command list.
 
 use crate::acp_server::{AcpServer, ServerState};
-use agent_client_protocol::schema::{
+use agent_client_protocol::schema::v1::{
     AvailableCommand, AvailableCommandInput, SessionNotification, UnstructuredCommandInput,
 };
 use aisdk::core::messages::Message;
