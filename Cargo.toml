@@ -9,7 +9,7 @@ tokio-util = { version = "0.7", features = ["compat"] }
 serde = { version = "1", features = ["derive"] }
 serde_yaml = { version = "0.9" }
 serde_json = { version = "1" }
-agent-client-protocol = { version = "0.12" }
+agent-client-protocol = { git = "https://github.com/LeafAI/rust-sdk.git", package = "agent-client-protocol" }
 aisdk = { git = "https://github.com/LeafAI/aisdk.git" }
 thiserror = { version = "1" }
 tracing = { version = "0.1" }

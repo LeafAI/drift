@@ -5,7 +5,7 @@
 
 use crate::acp_permission::PermissionRuntime;
 use crate::config::CompactionConfig;
-use agent_client_protocol::schema::{
+use agent_client_protocol::schema::v1::{
     AgentCapabilities, AuthenticateRequest, AuthenticateResponse, AvailableCommandsUpdate,
     CloseSessionRequest, CloseSessionResponse, ContentBlock, ContentChunk, InitializeRequest,
     InitializeResponse, ListSessionsRequest, ListSessionsResponse, LoadSessionRequest,
@@ -16,7 +16,7 @@ use agent_client_protocol::schema::{
     SetSessionConfigOptionResponse, SetSessionModeRequest, SetSessionModeResponse, StopReason,
     TextContent, UsageUpdate,
 };
-use agent_client_protocol::schema::{
+use agent_client_protocol::schema::v1::{
     CancelNotification, Content as AcpContent, ToolCall as AcpToolCall, ToolCallContent,
     ToolCallId, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind as AcpToolKind,
 };
@@ -913,7 +913,7 @@ impl AcpServer {
                             // the awaiting task; dropping the router cancels its
                             // oneshot and the request fails with "never received".
                             Dispatch::Response(result, router) => {
-                                router.respond_with_result(result)
+                                router.route_with_result(result)
                             }
                             // Unhandled requests/notifications are fire-and-forget:
                             // erroring on them breaks session resume where clients
@@ -1285,7 +1285,12 @@ impl AcpServer {
         Self::ensure_session(&state, &raw_id).await;
         let session_id = DriftSessionId(raw_id);
         let config_id = req.config_id.0.to_string();
-        let value = req.value.0.to_string();
+        let value = req
+            .value
+            .as_value_id()
+            .map(ToString::to_string)
+            .or_else(|| req.value.as_bool().map(|b| b.to_string()))
+            .unwrap_or_default();
         info!("Setting config option for session {}: {} = {}", session_id.0, config_id, value);
 
         if let Err(e) =
@@ -8589,7 +8594,7 @@ steps:
 
     #[tokio::test]
     async fn connect_acp_mcp_servers_connects_stdio_and_http_skips_others() {
-        use agent_client_protocol::schema::{HttpHeader, McpServerHttp, McpServerStdio};
+        use agent_client_protocol::schema::v1::{HttpHeader, McpServerHttp, McpServerStdio};
 
         let mock = RecordingMcpClient::new(Vec::new());
         let mock = Arc::new(mock);

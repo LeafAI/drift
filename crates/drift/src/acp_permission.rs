@@ -6,7 +6,7 @@
 
 use crate::acp_server::{acp_tool_call_id, map_tool_kind};
 use crate::config::PermissionMode;
-use agent_client_protocol::schema::{
+use agent_client_protocol::schema::v1::{
     PermissionOption, PermissionOptionKind, RequestPermissionOutcome, RequestPermissionRequest,
     RequestPermissionResponse, SessionId, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields,
 };
@@ -256,7 +256,7 @@ impl PermissionRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agent_client_protocol::schema::SelectedPermissionOutcome;
+    use agent_client_protocol::schema::v1::SelectedPermissionOutcome;
 
     #[test]
     fn user_option_ids_are_index_based() {

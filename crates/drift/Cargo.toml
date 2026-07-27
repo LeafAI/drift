@@ -38,7 +38,7 @@ drift-script = { path = "../drift-script" }
 drift-script-stdlib = { path = "../drift-script-stdlib" }
 drift-script-ai = { path = "../drift-script-ai" }
 drift-script-signing = { path = "../drift-script-signing" }
-agent-client-protocol = { workspace = true, features = ["unstable_session_usage"] }
+agent-client-protocol = { workspace = true, features = ["unstable_end_turn_token_usage"] }
 aisdk = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

@@ -3,7 +3,7 @@
 
 use crate::acp_server::format_token_count;
 use crate::chat_color::{cyan, dim, green, red, yellow};
-use agent_client_protocol::schema::{
+use agent_client_protocol::schema::v1::{
     ContentBlock, ContentChunk, SessionNotification, SessionUpdate, TextContent, ToolCall,
     ToolCallStatus, ToolCallUpdate, UsageUpdate,
 };
@@ -97,7 +97,7 @@ fn render_tool_call_update(update: &ToolCallUpdate, use_color: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agent_client_protocol::schema::{SessionId, ToolCallUpdateFields, ToolKind};
+    use agent_client_protocol::schema::v1::{SessionId, ToolCallUpdateFields, ToolKind};
 
     fn text_chunk(text: &str) -> ContentChunk {
         ContentChunk::new(ContentBlock::Text(TextContent::new(text.to_string())))
