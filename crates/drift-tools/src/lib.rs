@@ -31,11 +31,11 @@ pub(crate) fn normalize_path_lexically(input: &str) -> String {
 
 /// Expands `~` at the beginning of a path to the user's home directory.
 pub(crate) fn expand_tilde(path: &str) -> String {
-    if path.starts_with("~/") || path == "~" {
-        if let Some(home) = dirs::home_dir() {
-            let home_str = home.to_string_lossy();
-            return format!("{}{}", home_str, &path[1..]);
-        }
+    if (path.starts_with("~/") || path == "~")
+        && let Some(home) = dirs::home_dir()
+    {
+        let home_str = home.to_string_lossy();
+        return format!("{}{}", home_str, &path[1..]);
     }
     path.to_string()
 }

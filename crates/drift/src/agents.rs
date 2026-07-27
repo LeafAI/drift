@@ -29,7 +29,7 @@ pub fn parse_agent(contents: &str) -> Option<Agent> {
     let yaml = &after_open[..close];
     // Body is everything after the line containing the closing "---".
     let after_close = &after_open[close + 1..];
-    let body = after_close.splitn(2, '\n').nth(1).unwrap_or("").trim();
+    let body = after_close.split_once('\n').map(|x| x.1).unwrap_or("").trim();
 
     let fm: Frontmatter = serde_yaml::from_str(yaml).ok()?;
     let name = fm.name?.trim().to_string();

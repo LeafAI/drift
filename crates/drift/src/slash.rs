@@ -531,7 +531,7 @@ async fn refresh_memory_snapshot(state: &ServerState, session_id: &DriftSessionI
 
     if let Ok(session) = state.session_manager.get_session(session_id).await {
         let is_stale = |m: &Message| matches!(m, Message::System(s) if s.content.starts_with(MEMORY_SNAPSHOT_MARKER));
-        if session.messages.iter().any(|m| is_stale(m)) {
+        if session.messages.iter().any(&is_stale) {
             let (mut messages, mut compactable, mut times) = (Vec::new(), Vec::new(), Vec::new());
             for (i, m) in session.messages.iter().enumerate() {
                 if !is_stale(m) {

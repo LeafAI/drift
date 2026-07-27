@@ -566,11 +566,11 @@ fn spawn_ctrl_c_watcher(
                 continue;
             }
             let turn_token = turn_token_rx.borrow_and_update().clone();
-            if let Some(token) = turn_token {
-                if !token.is_cancelled() {
-                    println!("{}", crate::chat_color::yellow(use_color, "cancelling turn"));
-                    token.cancel();
-                }
+            if let Some(token) = turn_token
+                && !token.is_cancelled()
+            {
+                println!("{}", crate::chat_color::yellow(use_color, "cancelling turn"));
+                token.cancel();
             }
         }
     });

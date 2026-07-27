@@ -60,7 +60,7 @@ fn build_drift_request(system_text: &str) -> SonnetRequest {
         .list()
         .iter()
         .filter_map(|name| registry.get(name))
-        .map(|tool| drift_tool_to_anthropic_schema(&*tool))
+        .map(drift_tool_to_anthropic_schema)
         .collect();
 
     let tool_count = tools.len();
@@ -143,7 +143,7 @@ async fn detect_sonnet_gate_with_drift_tools() {
         let kb = body_json.len() / 1024;
 
         match test_sonnet(&body).await {
-            Ok(code) if code == 200 => {
+            Ok(200) => {
                 println!("  ✅ 200 | {kb}KB | sys={mid} chars");
                 last_ok = Some(mid);
                 hi = mid;
