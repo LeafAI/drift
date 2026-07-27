@@ -87,11 +87,11 @@ pub fn plan_compaction(
     let head = messages[..head_end].to_vec();
     let mut summarize = Vec::new();
     let mut keep_from_middle = Vec::new();
-    for i in head_end..tail_start {
+    for (i, message) in messages.iter().enumerate().take(tail_start).skip(head_end) {
         if compactable.get(i).copied().unwrap_or(true) {
-            summarize.push(messages[i].clone());
+            summarize.push(message.clone());
         } else {
-            keep_from_middle.push(messages[i].clone());
+            keep_from_middle.push(message.clone());
         }
     }
     let tail = messages[tail_start..].to_vec();

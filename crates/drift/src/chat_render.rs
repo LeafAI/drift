@@ -56,18 +56,19 @@ fn render_usage_update(usage: &UsageUpdate, use_color: bool) -> String {
             .unwrap_or_else(|| "?".to_string());
         let model = meta.get("model").and_then(|v| v.as_str()).unwrap_or("");
 
-        let ctx_part = if usage.size == 0 {
-            format!("{used} ctx")
-        } else {
-            let pct = (usage.used * 100 / usage.size).min(100);
-            format!("{used} / {} ({pct}%)", format_token_count(usage.size))
+        let ctx_pct = (usage.used * 100).checked_div(usage.size);
+        let ctx_part = match ctx_pct {
+            None => format!("{used} ctx"),
+            Some(pct) => {
+                format!("{used} / {} ({}%)", format_token_count(usage.size), pct.min(100))
+            }
         };
 
         let line = format!(
             "📊 {model} {input} in · {output} out | cache +{cache_new} new · {cache_read} hit | {ctx_part}"
         );
 
-        let at_limit = usage.size > 0 && (usage.used * 100 / usage.size) >= 90;
+        let at_limit = ctx_pct.is_some_and(|pct| pct >= 90);
         return if at_limit { red(use_color, &line) } else { dim(use_color, &line) };
     }
 

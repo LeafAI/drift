@@ -138,14 +138,14 @@ impl Tool for ReportFindingsTool {
 
         // 4. Validate level if present
         const VALID_LEVELS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
-        if let Some(level) = input.get("level").and_then(|v| v.as_str()) {
-            if !VALID_LEVELS.contains(&level) {
-                return Err(format!(
-                    "Invalid level '{}': must be one of {:?}",
-                    level, VALID_LEVELS
-                )
-                .into());
-            }
+        if let Some(level) = input.get("level").and_then(|v| v.as_str())
+            && !VALID_LEVELS.contains(&level)
+        {
+            return Err(format!(
+                "Invalid level '{}': must be one of {:?}",
+                level, VALID_LEVELS
+            )
+            .into());
         }
 
         // 5. Write to session directory findings/

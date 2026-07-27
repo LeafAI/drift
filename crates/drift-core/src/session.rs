@@ -756,10 +756,10 @@ impl SessionManager {
         let session =
             sessions.get_mut(id).ok_or_else(|| CoreError::SessionNotFound(id.0.clone()))?;
         crate::plan::apply(&mut session.plan, op).map_err(CoreError::PlanError)?;
-        if let Some(ref store) = session.store {
-            if let Err(e) = store.save_plan(&session.plan) {
-                tracing::warn!("Failed to persist plan for session {}: {}", id.0, e);
-            }
+        if let Some(ref store) = session.store
+            && let Err(e) = store.save_plan(&session.plan)
+        {
+            tracing::warn!("Failed to persist plan for session {}: {}", id.0, e);
         }
         Ok(crate::plan::sorted(&session.plan))
     }
@@ -777,10 +777,10 @@ impl SessionManager {
         let session =
             sessions.get_mut(id).ok_or_else(|| CoreError::SessionNotFound(id.0.clone()))?;
         session.plan.clear();
-        if let Some(ref store) = session.store {
-            if let Err(e) = store.save_plan(&session.plan) {
-                tracing::warn!("Failed to persist cleared plan for session {}: {}", id.0, e);
-            }
+        if let Some(ref store) = session.store
+            && let Err(e) = store.save_plan(&session.plan)
+        {
+            tracing::warn!("Failed to persist cleared plan for session {}: {}", id.0, e);
         }
         Ok(())
     }

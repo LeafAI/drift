@@ -632,7 +632,7 @@ fn format_with_thousands_separators(n: usize) -> String {
     let digits = n.to_string();
     let mut out = String::with_capacity(digits.len() + digits.len() / 3);
     for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i) % 3 == 0 {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(c);
@@ -1416,23 +1416,22 @@ impl AcpServer {
         // was left with dangling items, not on every follow-up.
         if state.session_manager.take_plan_carryover(&session_id).await
             && state.session_manager.has_open_plan_items(&session_id).await
+            && let Some(p) = user_prompter.as_ref()
         {
-            if let Some(p) = user_prompter.as_ref() {
-                let open = state.session_manager.get_plan(&session_id).await.unwrap_or_default();
-                let n = open
-                    .iter()
-                    .filter(|i| i.status != drift_core::plan::PlanItemStatus::Closed)
-                    .count();
-                let question = format!(
-                    "You have {n} open plan items. Continue working on them, or clear the plan?"
-                );
-                let answer =
-                    p.ask_question(&question, &["Continue".to_string(), "Clear".to_string()]).await;
-                if answer.as_deref() == Some("Clear") {
-                    if let Err(e) = state.session_manager.clear_plan(&session_id).await {
-                        tracing::warn!("Failed to clear plan for session {}: {}", session_id.0, e);
-                    }
-                }
+            let open = state.session_manager.get_plan(&session_id).await.unwrap_or_default();
+            let n = open
+                .iter()
+                .filter(|i| i.status != drift_core::plan::PlanItemStatus::Closed)
+                .count();
+            let question = format!(
+                "You have {n} open plan items. Continue working on them, or clear the plan?"
+            );
+            let answer =
+                p.ask_question(&question, &["Continue".to_string(), "Clear".to_string()]).await;
+            if answer.as_deref() == Some("Clear")
+                && let Err(e) = state.session_manager.clear_plan(&session_id).await
+            {
+                tracing::warn!("Failed to clear plan for session {}: {}", session_id.0, e);
             }
             // If no prompter, keep the plan (flag already reset by take).
         }
@@ -1984,14 +1983,13 @@ impl AcpServer {
                     .session_manager
                     .get_nudge(session_id, drift_core::NudgeCondition::PlanNotEmpty)
                     .await
+                    && state.session_manager.has_open_plan_items(session_id).await
                 {
-                    if state.session_manager.has_open_plan_items(session_id).await {
-                        state
-                            .session_manager
-                            .add_message(session_id, Message::User(nudge.prompt.into()))
-                            .await?;
-                        continue; // re-query the LLM
-                    }
+                    state
+                        .session_manager
+                        .add_message(session_id, Message::User(nudge.prompt.into()))
+                        .await?;
+                    continue; // re-query the LLM
                 }
 
                 // A response with no text, no reasoning, no tool calls AND no
@@ -2755,7 +2753,7 @@ impl AcpServer {
         // through. Indices keep input order on reassembly.
         let mut handles = Vec::new();
         let mut denied: Vec<(usize, ToolResult)> = Vec::new();
-        for (idx, (tool_call, entry)) in tool_calls.iter().zip(plan.into_iter()).enumerate() {
+        for (idx, (tool_call, entry)) in tool_calls.iter().zip(plan).enumerate() {
             let eff = match entry {
                 Plan::Denied(result) => {
                     denied.push((idx, result));
@@ -3290,8 +3288,8 @@ impl AcpServer {
 
         let mut new_flags = Vec::with_capacity(new_messages.len());
         new_flags.extend_from_slice(&flags[..head_len]);
-        new_flags.extend(std::iter::repeat(true).take(summary_len));
-        new_flags.extend(std::iter::repeat(false).take(keep_mid_len));
+        new_flags.extend(std::iter::repeat_n(true, summary_len));
+        new_flags.extend(std::iter::repeat_n(false, keep_mid_len));
         new_flags.extend_from_slice(&flags[flags.len() - tail_len..]);
 
         let now = chrono::Utc::now();
@@ -4351,10 +4349,10 @@ mod tests {
     ) -> Vec<String> {
         let mut out = Vec::new();
         while let Ok(n) = rx.try_recv() {
-            if let SessionUpdate::AgentThoughtChunk(chunk) = n.update {
-                if let ContentBlock::Text(t) = chunk.content {
-                    out.push(t.text);
-                }
+            if let SessionUpdate::AgentThoughtChunk(chunk) = n.update
+                && let ContentBlock::Text(t) = chunk.content
+            {
+                out.push(t.text);
             }
         }
         out
@@ -7847,15 +7845,15 @@ steps:
     /// Provider mock that records the tool names passed to
     /// `generate_text_with_tools` (`None` when no tools were given) and
     /// replays preset responses in order.
+    type CapturedToolNames = Arc<std::sync::Mutex<Vec<Option<Vec<String>>>>>;
+
     struct ToolCapturingProvider {
-        captured: Arc<std::sync::Mutex<Vec<Option<Vec<String>>>>>,
+        captured: CapturedToolNames,
         responses: std::sync::Mutex<Vec<GenerateResponse>>,
     }
 
     impl ToolCapturingProvider {
-        fn new(
-            responses: Vec<GenerateResponse>,
-        ) -> (Self, Arc<std::sync::Mutex<Vec<Option<Vec<String>>>>>) {
+        fn new(responses: Vec<GenerateResponse>) -> (Self, CapturedToolNames) {
             let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
             (
                 Self {
@@ -7901,17 +7899,16 @@ steps:
 
     /// MCP mock that lists preset tools and records `execute_tool` calls,
     /// returning a preset result.
+    type ExecutedMcpCalls = Arc<std::sync::Mutex<Vec<(String, Value)>>>;
+
     struct ExecutingMcpClient {
         tools: Vec<drift_tools::McpToolInfo>,
         result: Value,
-        executed: Arc<std::sync::Mutex<Vec<(String, Value)>>>,
+        executed: ExecutedMcpCalls,
     }
 
     impl ExecutingMcpClient {
-        fn new(
-            tools: Vec<drift_tools::McpToolInfo>,
-            result: Value,
-        ) -> (Self, Arc<std::sync::Mutex<Vec<(String, Value)>>>) {
+        fn new(tools: Vec<drift_tools::McpToolInfo>, result: Value) -> (Self, ExecutedMcpCalls) {
             let executed = Arc::new(std::sync::Mutex::new(Vec::new()));
             (Self { tools, result, executed: Arc::clone(&executed) }, executed)
         }
@@ -8471,9 +8468,18 @@ steps:
         .await;
 
         // Restore writability before asserting so tempdir cleanup can't fail.
-        let mut perms = std::fs::metadata(&outputs).unwrap().permissions();
-        perms.set_readonly(false);
-        std::fs::set_permissions(&outputs, perms).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let perms = std::fs::Permissions::from_mode(0o755);
+            std::fs::set_permissions(&outputs, perms).unwrap();
+        }
+        #[cfg(not(unix))]
+        {
+            let mut perms = std::fs::metadata(&outputs).unwrap().permissions();
+            perms.set_readonly(false);
+            std::fs::set_permissions(&outputs, perms).unwrap();
+        }
 
         assert_eq!(results[0].content, Value::String("x".repeat(20_000)));
     }

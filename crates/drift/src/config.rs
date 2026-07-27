@@ -13,6 +13,9 @@ const CONFIG_FILE: &str = "config.yaml";
 /// the session's `outputs/` directory and replaced by a metadata pointer.
 pub const DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES: usize = 16 * 1024;
 
+/// Result of merging one or more `--profiles`: `(http_proxy, https_proxy, merged_env)`.
+pub type ResolvedProfiles = (Option<String>, Option<String>, HashMap<String, String>);
+
 /// Error loading the global config. A malformed config is fatal (fail-closed)
 /// so a broken policy never silently degrades to allow-all.
 #[derive(Debug, thiserror::Error)]
@@ -551,10 +554,7 @@ impl DriftConfig {
     /// Resolve --profiles p1,p2,... into merged proxy URLs and env vars.
     /// Returns (http_proxy, https_proxy, merged_env).
     /// Profiles merge left-to-right: later wins on field collision.
-    pub fn resolve_profiles(
-        &self,
-        names: &[String],
-    ) -> Result<(Option<String>, Option<String>, HashMap<String, String>), String> {
+    pub fn resolve_profiles(&self, names: &[String]) -> Result<ResolvedProfiles, String> {
         let mut http_proxy: Option<String> = None;
         let mut https_proxy: Option<String> = None;
         let mut merged_env = HashMap::new();
