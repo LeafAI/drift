@@ -91,6 +91,58 @@ where
     Err(last_error.expect("max_retries >= 0 ensures at least one attempt"))
 }
 
+/// Returns true when `err` is a transient transport-level failure — DNS
+/// resolution, TCP connect refused/reset, a timed-out connection, or a
+/// request that never made it out (reqwest's `Kind::Request`, which renders
+/// as "error sending request for url (...)") — as opposed to an HTTP-level
+/// rejection. `reqwest::RequestBuilder::send()` only ever returns `Err` for
+/// failures of this kind: any response the server actually sent, including
+/// 4xx/5xx statuses, comes back as `Ok(Response)` for the caller to inspect
+/// via `.status()`. That makes it safe to retry every `send()` error here
+/// without risking a retry of a non-idempotent request that already reached
+/// the server and produced a response.
+fn is_retryable_transport_error(err: &reqwest::Error) -> bool {
+    err.is_connect() || err.is_timeout() || err.is_request()
+}
+
+/// Sends an HTTP request built by `build_request`, retrying transient
+/// transport-level failures (see [`is_retryable_transport_error`]) with
+/// exponential backoff before giving up. `build_request` is called again on
+/// each attempt so a fresh `RequestBuilder` (and thus a fresh request body)
+/// is used every time — `reqwest::RequestBuilder` is consumed by `.send()`
+/// and can't be cloned/reused across retries.
+///
+/// This exists because drift's own Anthropic clients (`anthropic_native`,
+/// `anthropic_compat`) call `reqwest` directly rather than going through
+/// aisdk, so they don't benefit from aisdk's retry logic and would otherwise
+/// fail a whole turn on a single transient network blip.
+pub(crate) async fn send_with_retry<F>(
+    config: &RetryConfig,
+    build_request: F,
+) -> Result<reqwest::Response, reqwest::Error>
+where
+    F: Fn() -> reqwest::RequestBuilder,
+{
+    let mut attempt = 0;
+    loop {
+        match build_request().send().await {
+            Ok(resp) => return Ok(resp),
+            Err(e) if is_retryable_transport_error(&e) && attempt < config.max_retries => {
+                let delay = config.calculate_delay(attempt);
+                tracing::warn!(
+                    "HTTP request failed with retryable transport error (attempt {}/{}): {e}. \
+                     Retrying after {delay:?}...",
+                    attempt + 1,
+                    config.max_retries + 1,
+                );
+                attempt += 1;
+                sleep(delay).await;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

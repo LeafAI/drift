@@ -397,12 +397,13 @@ impl AnthropicNativeClient {
         let url = self.messages_url();
 
         let client = self.build_http_client()?;
-        let req = client.post(&url).header("content-type", "application/json").json(&request);
-        let resp = self
-            .add_headers(req)
-            .send()
-            .await
-            .map_err(|e| DriftProviderError::InitializationError(format!("HTTP error: {e}")))?;
+        let resp = crate::retry::send_with_retry(&crate::RetryConfig::default(), || {
+            self.add_headers(
+                client.post(&url).header("content-type", "application/json").json(&request),
+            )
+        })
+        .await
+        .map_err(|e| DriftProviderError::InitializationError(format!("HTTP error: {e}")))?;
 
         let status = resp.status();
         let model_used = request.model.clone();
@@ -503,12 +504,13 @@ impl AnthropicNativeClient {
         let url = self.messages_url();
 
         let client = self.build_http_client()?;
-        let req = client.post(&url).header("content-type", "application/json").json(&request);
-        let resp = self
-            .add_headers(req)
-            .send()
-            .await
-            .map_err(|e| DriftProviderError::InitializationError(format!("HTTP error: {e}")))?;
+        let resp = crate::retry::send_with_retry(&crate::RetryConfig::default(), || {
+            self.add_headers(
+                client.post(&url).header("content-type", "application/json").json(&request),
+            )
+        })
+        .await
+        .map_err(|e| DriftProviderError::InitializationError(format!("HTTP error: {e}")))?;
 
         let status = resp.status();
         if !status.is_success() {
@@ -571,12 +573,13 @@ impl AnthropicNativeClient {
         let url = self.messages_url();
 
         let client = self.build_http_client()?;
-        let req = client.post(&url).header("content-type", "application/json").json(&request);
-        let resp = self
-            .add_headers(req)
-            .send()
-            .await
-            .map_err(|e| DriftProviderError::InitializationError(format!("HTTP error: {e}")))?;
+        let resp = crate::retry::send_with_retry(&crate::RetryConfig::default(), || {
+            self.add_headers(
+                client.post(&url).header("content-type", "application/json").json(&request),
+            )
+        })
+        .await
+        .map_err(|e| DriftProviderError::InitializationError(format!("HTTP error: {e}")))?;
 
         let status = resp.status();
         let model_used = request.model.clone();
