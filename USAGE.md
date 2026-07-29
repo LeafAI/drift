@@ -804,6 +804,7 @@ These are registered in the ToolRegistry at build time and available in server/w
 | `shell_exec` | Execute a shell command |
 | `web_fetch` | Fetch a URL |
 | `web_download` | Download a file from URL |
+| `web_crawl` | Crawl a website from a start URL, following same-host links to a depth limit, and mirror the URL path structure onto a local destination directory |
 
 Tool access can be restricted per-workflow via `globals.tools` in the loop YAML.
 
@@ -816,6 +817,38 @@ Tool access can be restricted per-workflow via `globals.tools` in the loop YAML.
 ```
 
 Returns `{ path, content, total_lines, start_line, end_line }`. If `end_line` exceeds the file length, it is clamped to the last line.
+
+**`web_crawl` parameters:**
+
+```json
+{
+  "url": "https://docs.example.com/guide/",
+  "destination": "./scraped-docs",
+  "max_depth": 2,
+  "max_pages": 50,
+  "same_host_only": true,
+  "to_markdown": false,
+  "rate_limit_ms": 300
+}
+```
+
+| Field | Required | Default | Notes |
+|---|---|---|---|
+| `url` | yes | — | Starting URL to crawl from. |
+| `destination` | yes | — | Local directory the file tree is written under. Created if absent. |
+| `max_depth` | no | `2` | Link-hop limit from the start page (0 = only the start page itself). |
+| `max_pages` | no | `50` | Hard cap on total pages fetched, regardless of depth. |
+| `same_host_only` | no | `true` | Only follow links whose host matches the start URL's host (a `www.` prefix is ignored when comparing hosts). |
+| `to_markdown` | no | `false` | Convert each fetched HTML page to Markdown before writing; other content (CSS, images, etc.) is always written as-is. |
+| `rate_limit_ms` | no | `300` | Delay between successive page fetches, in milliseconds. |
+
+The site's URL path structure is mirrored onto `destination` (e.g. `https://host/guide/intro` →
+`guide/intro.md` when `to_markdown` is true, or `guide/intro.html` otherwise). Returns
+`{ url, destination, pages_fetched, pages_skipped, pages_failed, files, errors }`, where `files` lists
+each successfully written page (`url`, `path`, `status`) and `errors` lists fetch/write failures
+(`url`, `reason`) — a single dead link does not abort the whole crawl. Like `web_fetch`/`web_download`,
+requests to private/loopback/internal addresses are blocked when the server's `block_private_network`
+security setting is enabled, and this check applies to every discovered link, not just the start URL.
 
 ### 2. LLM-Driven Tool Calling (Conversation)
 

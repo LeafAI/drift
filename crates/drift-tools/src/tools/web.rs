@@ -354,6 +354,447 @@ impl Tool for WebDownloadTool {
     }
 }
 
+/// Maximum total pages fetched per crawl, used when `max_pages` is omitted.
+const DEFAULT_MAX_PAGES: u32 = 50;
+
+/// Maximum link-hop depth from the start page, used when `max_depth` is omitted.
+const DEFAULT_MAX_DEPTH: u32 = 2;
+
+/// Delay between successive page fetches, used when `rate_limit_ms` is omitted.
+const DEFAULT_RATE_LIMIT_MS: u64 = 300;
+
+/// Returns true when `a` and `b` should be considered the same host for
+/// `same_host_only` scoping purposes.
+///
+/// Design choice: a leading `www.` prefix is stripped before comparison, so
+/// `www.example.com` and `example.com` are treated as the same host. This
+/// matches common crawler expectations (most sites redirect one to the other
+/// and consider them interchangeable) and avoids surprising `pages_skipped`
+/// counts when a site mixes `www` and bare-domain links internally. The
+/// comparison is otherwise case-insensitive and ignores port, matching the
+/// spec's suggested default.
+fn same_host(a: &url::Url, b: &url::Url) -> bool {
+    fn normalized_host(u: &url::Url) -> String {
+        let host = u.host_str().unwrap_or("").to_ascii_lowercase();
+        host.strip_prefix("www.").map(str::to_string).unwrap_or(host)
+    }
+    normalized_host(a) == normalized_host(b)
+}
+
+/// Extracts absolute http(s) links from `<a href>` attributes in `html`,
+/// resolved against `base_url`. Fragment-only differences are dropped by
+/// stripping the fragment from every resolved link (a page and
+/// `page#section` are the same crawl target). Non-http(s) schemes (
+/// `mailto:`, `javascript:`, `tel:`, etc.) are skipped.
+fn extract_links(html: &str, base_url: &url::Url) -> Vec<url::Url> {
+    let document = scraper::Html::parse_document(html);
+    let selector = match scraper::Selector::parse("a[href]") {
+        Ok(s) => s,
+        Err(_) => return Vec::new(),
+    };
+    let mut links = Vec::new();
+    for element in document.select(&selector) {
+        let Some(href) = element.value().attr("href") else { continue };
+        let Ok(mut resolved) = base_url.join(href) else { continue };
+        if resolved.scheme() != "http" && resolved.scheme() != "https" {
+            continue;
+        }
+        resolved.set_fragment(None);
+        links.push(resolved);
+    }
+    links
+}
+
+/// Returns true for a decoded path segment that is exactly `.` or `..`.
+///
+/// In practice `url::Url` already normalizes literal and percent-encoded
+/// `.`/`..` segments away during parsing/joining (per the WHATWG URL
+/// Standard's "shorten a path" algorithm), so this can never actually
+/// trigger via a `url::Url` produced by this module's own parsing/joining
+/// call sites — see `test_url_to_relative_path_dotdot_normalized_by_url_crate`.
+/// It is kept as defense-in-depth in case a future refactor constructs
+/// segments from a source other than `url::Url::path_segments()`.
+fn is_dot_segment(decoded: &str) -> bool {
+    decoded == "." || decoded == ".."
+}
+
+/// Converts a crawled URL into a filesystem-relative path under the crawl's
+/// destination directory, mirroring the URL's path structure per the design
+/// spec's path-mapping table.
+///
+/// - Query string and fragment are always dropped.
+/// - Path segments are percent-decoded.
+/// - `.` and `..` segments are rejected outright (returns `None`) rather than
+///   silently normalized: a page under attacker control could otherwise
+///   supply a link whose path climbs out of `destination` via `..` segments,
+///   and normalizing them away would still let a deep enough `../../..`
+///   chain point outside the destination root. Rejecting keeps the crawl
+///   strictly confined to a subtree that is safe to `join` onto
+///   `destination` (the caller must still verify the joined path stays under
+///   `destination`, since a lone empty/rooted path can't be relied upon).
+/// - A path ending in `/` (or empty) gets an `index` filename.
+/// - The extension is rewritten to `.md` only when `to_markdown` is true and
+///   the final segment looks like an HTML page (`.html`, `.htm`, or no
+///   extension at all); other extensions (e.g. `.css`, `.png`) are preserved
+///   verbatim even when `to_markdown` is set, since converting a stylesheet
+///   or image "to markdown" would just corrupt it.
+fn url_to_relative_path(url: &url::Url, to_markdown: bool) -> Option<std::path::PathBuf> {
+    use std::path::PathBuf;
+
+    let mut segments: Vec<String> = Vec::new();
+    if let Some(path_segments) = url.path_segments() {
+        for raw in path_segments {
+            if raw.is_empty() {
+                continue;
+            }
+            let decoded = percent_decode(raw);
+            if is_dot_segment(&decoded) {
+                return None;
+            }
+            segments.push(decoded);
+        }
+    }
+
+    let index_filename = || if to_markdown { "index.md".to_string() } else { "index.html".to_string() };
+
+    if segments.is_empty() {
+        segments.push(index_filename());
+    } else {
+        let last = segments.len() - 1;
+        let is_dir_like = url.path().ends_with('/');
+        if is_dir_like {
+            segments.push(index_filename());
+        } else {
+            let name = segments[last].clone();
+            let (stem, ext) = match name.rsplit_once('.') {
+                Some((stem, ext)) if !stem.is_empty() => (stem.to_string(), Some(ext.to_string())),
+                _ => (name, None),
+            };
+            let is_html_like =
+                matches!(ext.as_deref(), None | Some("html") | Some("htm"));
+            let new_name = if to_markdown && is_html_like {
+                format!("{}.md", stem)
+            } else if let Some(ext) = ext {
+                format!("{}.{}", stem, ext)
+            } else {
+                format!("{}.html", stem)
+            };
+            segments[last] = new_name;
+        }
+    }
+
+    let mut path = PathBuf::new();
+    for seg in segments {
+        path.push(seg);
+    }
+    Some(path)
+}
+
+/// Minimal percent-decoding for URL path segments (no external crate needed
+/// beyond `url`, which does not itself expose a decode helper on
+/// `path_segments()`). Invalid UTF-8 byte sequences fall back to lossy
+/// replacement, matching `url`'s own lossy-decoding behavior elsewhere.
+fn percent_decode(segment: &str) -> String {
+    let bytes = segment.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(byte) = u8::from_str_radix(hex, 16)
+        {
+            out.push(byte);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+}
+
+/// Strips noise tags (`<script>`, `<style>`, `<nav>`, `<footer>`, `<header>`)
+/// from `html` and converts the remainder to Markdown via `htmd`. This is a
+/// basic denoise pass, not full Readability-grade content extraction.
+fn html_to_markdown(html: &str) -> String {
+    let converter = htmd::HtmlToMarkdown::builder()
+        .skip_tags(vec!["script", "style", "nav", "footer", "header"])
+        .build();
+    converter.convert(html).unwrap_or_else(|_| String::new())
+}
+
+/// Crawls a website starting from a URL, following same-host links up to a
+/// depth limit, optionally converting each page to Markdown, and mirroring
+/// the site's URL path structure onto a local destination directory.
+pub struct WebCrawlTool {
+    /// When true, requests to private/loopback/link-local addresses are rejected.
+    block_private_network: bool,
+}
+
+impl WebCrawlTool {
+    /// Creates a tool that blocks requests to private/internal addresses when
+    /// `block_private_network` is true.
+    pub fn new(block_private_network: bool) -> Self {
+        Self { block_private_network }
+    }
+
+    /// Fetches a single page's body as a UTF-8 (lossy) string, applying the
+    /// same per-page `MAX_BODY_BYTES` cap used by `WebFetchTool`.
+    fn fetch_body(&self, url: &str) -> Result<(u16, String), ToolError> {
+        let response = http_agent(self.block_private_network)
+            .get(url)
+            .call()
+            .map_err(|e| ToolError::ExecutionError(format!("HTTP request failed: {}", e)))?;
+        let status = response.status();
+        let mut buf = Vec::new();
+        response.into_reader().take(MAX_BODY_BYTES + 1).read_to_end(&mut buf).map_err(|e| {
+            ToolError::ExecutionError(format!("failed to read response body: {}", e))
+        })?;
+        if buf.len() as u64 > MAX_BODY_BYTES {
+            return Err(ToolError::ExecutionError(format!(
+                "response body exceeds maximum size of {} bytes",
+                MAX_BODY_BYTES
+            )));
+        }
+        Ok((status, String::from_utf8_lossy(&buf).to_string()))
+    }
+}
+
+impl Tool for WebCrawlTool {
+    fn name(&self) -> &str {
+        "web_crawl"
+    }
+
+    fn description(&self) -> &str {
+        "Crawls a website starting from a URL, following same-host links up to a depth limit, \
+         optionally converting each page to Markdown, and mirroring the site's URL path \
+         structure onto a local destination directory. Only use on content you have the right \
+         to fetch."
+    }
+
+    fn required_permissions(&self, input: &serde_json::Value) -> Vec<Permission> {
+        let mut perms = match input.get("url").and_then(|v| v.as_str()) {
+            Some(url) => vec![Permission::HttpFetch(url.to_string())],
+            None => Vec::new(),
+        };
+        perms.extend(fs_write_perm(input, "destination"));
+        perms
+    }
+
+    fn parameters_schema(&self) -> schemars::Schema {
+        serde_json::from_value(serde_json::json!({
+            "type": "object",
+            "properties": {
+                "url": {
+                    "type": "string",
+                    "description": "Starting URL to crawl from"
+                },
+                "destination": {
+                    "type": "string",
+                    "description": "Local directory the crawled file tree is written under. Created if absent."
+                },
+                "max_depth": {
+                    "type": "integer",
+                    "description": "Link-hop limit from the start page (0 = only the start page itself). Default 2."
+                },
+                "max_pages": {
+                    "type": "integer",
+                    "description": "Hard cap on total pages fetched, regardless of depth. Default 50."
+                },
+                "same_host_only": {
+                    "type": "boolean",
+                    "description": "When true (default), only follow links whose host matches the start URL's host."
+                },
+                "to_markdown": {
+                    "type": "boolean",
+                    "description": "Convert each fetched page's HTML body to Markdown before writing. Default false (raw HTML written as-is)."
+                },
+                "rate_limit_ms": {
+                    "type": "integer",
+                    "description": "Delay between successive page fetches, in milliseconds. Default 300."
+                }
+            },
+            "required": ["url", "destination"],
+            "additionalProperties": false
+        }))
+        .unwrap()
+    }
+
+    fn execute(
+        &self,
+        input: &serde_json::Value,
+        _ctx: &SessionContext,
+    ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+        let start_url_str = input["url"]
+            .as_str()
+            .ok_or_else(|| ToolError::InvalidInput("missing 'url' field".into()))?;
+        let destination = input["destination"]
+            .as_str()
+            .ok_or_else(|| ToolError::InvalidInput("missing 'destination' field".into()))?;
+
+        if start_url_str.is_empty() {
+            return Err(Box::new(ToolError::InvalidInput("url must not be empty".into())));
+        }
+        if destination.is_empty() {
+            return Err(Box::new(ToolError::InvalidInput("destination must not be empty".into())));
+        }
+
+        let start_url = url::Url::parse(start_url_str)
+            .map_err(|e| ToolError::InvalidInput(format!("invalid url: {}", e)))?;
+        if start_url.scheme() != "http" && start_url.scheme() != "https" {
+            return Err(Box::new(ToolError::InvalidInput(format!(
+                "unsupported url scheme: {}",
+                start_url.scheme()
+            ))));
+        }
+
+        let max_depth = input.get("max_depth").and_then(|v| v.as_u64()).unwrap_or(DEFAULT_MAX_DEPTH as u64) as u32;
+        let max_pages = input.get("max_pages").and_then(|v| v.as_u64()).unwrap_or(DEFAULT_MAX_PAGES as u64).max(1) as u32;
+        let same_host_only = input.get("same_host_only").and_then(|v| v.as_bool()).unwrap_or(true);
+        let to_markdown = input.get("to_markdown").and_then(|v| v.as_bool()).unwrap_or(false);
+        let rate_limit_ms =
+            input.get("rate_limit_ms").and_then(|v| v.as_u64()).unwrap_or(DEFAULT_RATE_LIMIT_MS);
+
+        let destination_expanded = expand_tilde(destination);
+        let dest_dir = Path::new(&destination_expanded).to_path_buf();
+        std::fs::create_dir_all(&dest_dir).map_err(|e| {
+            ToolError::ExecutionError(format!(
+                "failed to create destination directory {}: {}",
+                dest_dir.display(),
+                e
+            ))
+        })?;
+        let dest_dir_canonical = dest_dir
+            .canonicalize()
+            .map_err(|e| ToolError::ExecutionError(format!("failed to resolve destination directory {}: {}", dest_dir.display(), e)))?;
+
+        let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut queue: std::collections::VecDeque<(url::Url, u32)> =
+            std::collections::VecDeque::from([(start_url.clone(), 0)]);
+        let mut files = Vec::new();
+        let mut errors = Vec::new();
+        let (mut fetched, mut skipped, mut failed) = (0u32, 0u32, 0u32);
+        let mut first_fetch = true;
+
+        while let Some((url, depth)) = queue.pop_front() {
+            let key = url.as_str().to_string();
+            if visited.contains(&key) {
+                continue;
+            }
+            if fetched >= max_pages {
+                skipped += 1;
+                continue;
+            }
+            visited.insert(key.clone());
+
+            if self.block_private_network && enforce_no_private_address(url.as_str()).is_err() {
+                failed += 1;
+                errors.push(serde_json::json!({
+                    "url": key,
+                    "reason": "blocked private/internal address"
+                }));
+                continue;
+            }
+
+            if !first_fetch && rate_limit_ms > 0 {
+                std::thread::sleep(Duration::from_millis(rate_limit_ms));
+            }
+            first_fetch = false;
+
+            let (status, body) = match self.fetch_body(url.as_str()) {
+                Ok(v) => v,
+                Err(e) => {
+                    failed += 1;
+                    errors.push(serde_json::json!({ "url": key, "reason": e.to_string() }));
+                    continue;
+                }
+            };
+            if !(200..300).contains(&status) {
+                failed += 1;
+                errors.push(serde_json::json!({
+                    "url": key,
+                    "reason": format!("non-2xx status: {}", status)
+                }));
+                continue;
+            }
+            fetched += 1;
+
+            let Some(rel_path) = url_to_relative_path(&url, to_markdown) else {
+                failed += 1;
+                errors.push(serde_json::json!({
+                    "url": key,
+                    "reason": "url path contains '.' or '..' segments; rejected"
+                }));
+                continue;
+            };
+            let out_path = dest_dir.join(&rel_path);
+
+            // Defense in depth: even though url_to_relative_path rejects
+            // `.`/`..` segments, verify the resolved path still lands under
+            // the destination directory before writing.
+            if let Some(parent) = out_path.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    ToolError::ExecutionError(format!(
+                        "failed to create directory {}: {}",
+                        parent.display(),
+                        e
+                    ))
+                })?;
+            }
+            let out_path_canonical_parent = out_path
+                .parent()
+                .and_then(|p| p.canonicalize().ok())
+                .unwrap_or_else(|| dest_dir_canonical.clone());
+            if !out_path_canonical_parent.starts_with(&dest_dir_canonical) {
+                failed += 1;
+                errors.push(serde_json::json!({
+                    "url": key,
+                    "reason": "resolved path escapes destination directory; rejected"
+                }));
+                continue;
+            }
+
+            let content = if to_markdown { html_to_markdown(&body) } else { body.clone() };
+            std::fs::write(&out_path, &content).map_err(|e| {
+                ToolError::ExecutionError(format!(
+                    "failed to write {}: {}",
+                    out_path.display(),
+                    e
+                ))
+            })?;
+
+            files.push(serde_json::json!({
+                "url": key,
+                "path": rel_path.to_string_lossy().to_string(),
+                "status": status
+            }));
+
+            if depth < max_depth {
+                for link in extract_links(&body, &url) {
+                    if same_host_only && !same_host(&link, &start_url) {
+                        skipped += 1;
+                        continue;
+                    }
+                    if !visited.contains(link.as_str()) {
+                        queue.push_back((link, depth + 1));
+                    }
+                }
+            }
+        }
+
+        Ok(serde_json::json!({
+            "url": start_url_str,
+            "destination": dest_dir.display().to_string(),
+            "pages_fetched": fetched,
+            "pages_skipped": skipped,
+            "pages_failed": failed,
+            "files": files,
+            "errors": errors
+        }))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -570,6 +1011,262 @@ mod tests {
                 assert_eq!(val["status"].as_u64().unwrap(), 200);
                 assert!(dest_path.exists());
                 assert!(val["bytes_downloaded"].as_u64().unwrap() > 0);
+            }
+            Err(_e) => {
+                // Network not available in CI / offline — skip
+            }
+        }
+    }
+
+    // --- WebCrawlTool: pure-helper unit tests (no network needed) ---
+
+    #[test]
+    fn test_same_host_exact_match() {
+        let a = url::Url::parse("https://example.com/a").unwrap();
+        let b = url::Url::parse("https://example.com/b").unwrap();
+        assert!(same_host(&a, &b));
+    }
+
+    #[test]
+    fn test_same_host_www_prefix_treated_as_same() {
+        let a = url::Url::parse("https://www.example.com/a").unwrap();
+        let b = url::Url::parse("https://example.com/b").unwrap();
+        assert!(same_host(&a, &b));
+    }
+
+    #[test]
+    fn test_same_host_different_hosts() {
+        let a = url::Url::parse("https://example.com/a").unwrap();
+        let b = url::Url::parse("https://other.com/b").unwrap();
+        assert!(!same_host(&a, &b));
+    }
+
+    #[test]
+    fn test_same_host_ignores_port() {
+        let a = url::Url::parse("https://example.com:8080/a").unwrap();
+        let b = url::Url::parse("https://example.com/b").unwrap();
+        assert!(same_host(&a, &b));
+    }
+
+    #[test]
+    fn test_same_host_case_insensitive() {
+        let a = url::Url::parse("https://EXAMPLE.com/a").unwrap();
+        let b = url::Url::parse("https://example.com/b").unwrap();
+        assert!(same_host(&a, &b));
+    }
+
+    #[test]
+    fn test_extract_links_resolves_relative_and_drops_fragment() {
+        let base = url::Url::parse("https://example.com/guide/").unwrap();
+        let html = r#"
+            <html><body>
+                <a href="intro">Intro</a>
+                <a href="/guide/setup#section">Setup</a>
+                <a href="https://external.com/page">External</a>
+                <a href="mailto:test@example.com">Mail</a>
+                <a href="javascript:void(0)">JS</a>
+            </body></html>
+        "#;
+        let links = extract_links(html, &base);
+        let link_strs: Vec<String> = links.iter().map(|u| u.as_str().to_string()).collect();
+        assert!(link_strs.contains(&"https://example.com/guide/intro".to_string()));
+        assert!(link_strs.contains(&"https://example.com/guide/setup".to_string()));
+        assert!(link_strs.contains(&"https://external.com/page".to_string()));
+        assert!(!link_strs.iter().any(|s| s.contains('#')));
+        assert!(!link_strs.iter().any(|s| s.starts_with("mailto:")));
+        assert!(!link_strs.iter().any(|s| s.starts_with("javascript:")));
+    }
+
+    #[test]
+    fn test_extract_links_no_anchors() {
+        let base = url::Url::parse("https://example.com/").unwrap();
+        let links = extract_links("<html><body><p>no links</p></body></html>", &base);
+        assert!(links.is_empty());
+    }
+
+    #[test]
+    fn test_url_to_relative_path_simple_page() {
+        let url = url::Url::parse("https://host/guide/intro").unwrap();
+        let path = url_to_relative_path(&url, true).unwrap();
+        assert_eq!(path, std::path::PathBuf::from("guide/intro.md"));
+    }
+
+    #[test]
+    fn test_url_to_relative_path_no_markdown_no_extension() {
+        let url = url::Url::parse("https://host/guide/intro").unwrap();
+        let path = url_to_relative_path(&url, false).unwrap();
+        assert_eq!(path, std::path::PathBuf::from("guide/intro.html"));
+    }
+
+    #[test]
+    fn test_url_to_relative_path_query_and_fragment_dropped() {
+        let url = url::Url::parse("https://host/guide/intro?x=1#y").unwrap();
+        let path = url_to_relative_path(&url, true).unwrap();
+        assert_eq!(path, std::path::PathBuf::from("guide/intro.md"));
+    }
+
+    #[test]
+    fn test_url_to_relative_path_root_gets_index() {
+        let url = url::Url::parse("https://host/").unwrap();
+        let path = url_to_relative_path(&url, true).unwrap();
+        assert_eq!(path, std::path::PathBuf::from("index.md"));
+    }
+
+    #[test]
+    fn test_url_to_relative_path_dir_like_gets_index() {
+        let url = url::Url::parse("https://host/guide/").unwrap();
+        let path = url_to_relative_path(&url, true).unwrap();
+        assert_eq!(path, std::path::PathBuf::from("guide/index.md"));
+    }
+
+    #[test]
+    fn test_url_to_relative_path_non_html_extension_preserved() {
+        let url = url::Url::parse("https://host/assets/style.css").unwrap();
+        let path = url_to_relative_path(&url, false).unwrap();
+        assert_eq!(path, std::path::PathBuf::from("assets/style.css"));
+    }
+
+    #[test]
+    fn test_url_to_relative_path_non_html_extension_preserved_even_with_markdown() {
+        let url = url::Url::parse("https://host/assets/style.css").unwrap();
+        let path = url_to_relative_path(&url, true).unwrap();
+        assert_eq!(path, std::path::PathBuf::from("assets/style.css"));
+    }
+
+    #[test]
+    fn test_url_to_relative_path_dotdot_normalized_by_url_crate() {
+        // The `url` crate itself resolves `..` (and its percent-encoded form
+        // `%2e%2e`, per the WHATWG URL Standard's "shorten a path"
+        // algorithm) during `Url::parse`, so `path_segments()` never
+        // actually yields a literal `.`/`..` component for any URL reaching
+        // `url_to_relative_path` — the function's own decode+reject guard
+        // (see its doc comment) is unreachable defense-in-depth for the
+        // current call sites, which all construct `url::Url` via `parse`/
+        // `join`. This test documents that normalization guarantee: both
+        // inputs collapse to the same path as if the dot-segments were
+        // absent, so neither is rejected by `url_to_relative_path`.
+        let literal = url::Url::parse("https://host/guide/../secret").unwrap();
+        let encoded = url::Url::parse("https://host/guide/%2e%2e/secret").unwrap();
+        assert_eq!(literal.path(), "/secret");
+        assert_eq!(encoded.path(), "/secret");
+        assert_eq!(
+            url_to_relative_path(&literal, false).unwrap(),
+            std::path::PathBuf::from("secret.html")
+        );
+        assert_eq!(
+            url_to_relative_path(&encoded, false).unwrap(),
+            std::path::PathBuf::from("secret.html")
+        );
+    }
+
+    #[test]
+    fn test_is_dot_segment_rejects_dot_and_dotdot() {
+        // Unit-tests `url_to_relative_path`'s reject condition directly,
+        // since (per the previous test) `url::Url` normalizes real `.`/`..`
+        // segments away before `url_to_relative_path` ever sees them, so
+        // this guard can't be exercised end-to-end through a `url::Url`.
+        assert!(is_dot_segment("."));
+        assert!(is_dot_segment(".."));
+        assert!(!is_dot_segment("..secret"));
+        assert!(!is_dot_segment("secret.."));
+        assert!(!is_dot_segment(""));
+        assert!(!is_dot_segment("guide"));
+    }
+
+    #[test]
+    fn test_html_to_markdown_strips_noise_tags() {
+        let html = "<html><body><nav>NAV</nav><h1>Title</h1><p>Body text</p><footer>FOOT</footer></body></html>";
+        let md = html_to_markdown(html);
+        assert!(md.contains("Title"));
+        assert!(md.contains("Body text"));
+        assert!(!md.contains("NAV"));
+        assert!(!md.contains("FOOT"));
+    }
+
+    #[test]
+    fn test_web_crawl_tool_name() {
+        assert_eq!(WebCrawlTool::new(false).name(), "web_crawl");
+    }
+
+    #[test]
+    fn test_web_crawl_required_permissions_fetch_and_write() {
+        let perms = WebCrawlTool::new(false).required_permissions(&serde_json::json!({
+            "url": "https://example.com",
+            "destination": "/tmp/crawl-out"
+        }));
+        assert!(perms.contains(&Permission::HttpFetch("https://example.com".to_string())));
+        assert!(perms.contains(&Permission::FsWrite("/tmp/crawl-out".to_string())));
+    }
+
+    #[test]
+    fn test_web_crawl_missing_url() {
+        let input = serde_json::json!({"destination": "/tmp/x"});
+        let result = WebCrawlTool::new(false).execute(&input, &SessionContext::test());
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_web_crawl_missing_destination() {
+        let input = serde_json::json!({"url": "https://example.com"});
+        let result = WebCrawlTool::new(false).execute(&input, &SessionContext::test());
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_web_crawl_invalid_url_scheme() {
+        let dir = tempdir().unwrap();
+        let input = serde_json::json!({
+            "url": "ftp://example.com/file",
+            "destination": dir.path().to_str().unwrap()
+        });
+        let result = WebCrawlTool::new(false).execute(&input, &SessionContext::test());
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_web_crawl_blocks_private_start_url() {
+        let dir = tempdir().unwrap();
+        let input = serde_json::json!({
+            "url": "http://127.0.0.1:1/secret",
+            "destination": dir.path().to_str().unwrap(),
+            "max_pages": 1
+        });
+        let result = WebCrawlTool::new(true).execute(&input, &SessionContext::test()).unwrap();
+        assert_eq!(result["pages_fetched"].as_u64().unwrap(), 0);
+        assert_eq!(result["pages_failed"].as_u64().unwrap(), 1);
+    }
+
+    #[test]
+    fn test_web_crawl_small_site_smoke() {
+        // Network-dependent: gracefully skip on failure rather than asserting
+        // unconditional success, matching test_web_fetch_https_url's pattern.
+        let dir = tempdir().unwrap();
+        let input = serde_json::json!({
+            "url": "https://httpbin.org/html",
+            "destination": dir.path().to_str().unwrap(),
+            "max_depth": 0,
+            "max_pages": 1,
+            "to_markdown": true,
+            "rate_limit_ms": 0
+        });
+        let result = WebCrawlTool::new(true).execute(&input, &SessionContext::test());
+        match result {
+            // `execute` reports per-page network failures via
+            // `pages_failed` rather than a top-level `Err` (a single dead
+            // link should not fail the whole crawl — see the design spec),
+            // so an offline/unreachable-network environment surfaces here
+            // as `Ok` with zero fetched pages, not `Err`. Treat that the
+            // same as the `Err` arm below: skip the assertions rather than
+            // failing the test.
+            Ok(val) if val["pages_fetched"].as_u64().unwrap_or(0) == 0 => {
+                // Network not available in CI / offline — skip
+            }
+            Ok(val) => {
+                assert_eq!(val["pages_fetched"].as_u64().unwrap(), 1);
+                let files = val["files"].as_array().unwrap();
+                assert_eq!(files.len(), 1);
+                let rel_path = files[0]["path"].as_str().unwrap();
+                assert!(dir.path().join(rel_path).exists());
             }
             Err(_e) => {
                 // Network not available in CI / offline — skip

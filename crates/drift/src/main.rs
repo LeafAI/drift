@@ -29,8 +29,8 @@ use drift_tools::{
     DirectoryCreateTool, DirectoryListTool, FileAppendTool, FileCopyTool, FileDeleteTool,
     FileEditTool, FileExistsTool, FileGlobTool, FileGrepTool, FileInfoTool, FileMoveTool,
     FileReadTool, FileSearchTool, FileWriteTool, McpClientManager, McpServersConfig,
-    ReportFindingsTool, ScriptExecTool, ShellExecTool, SkillTool, ToolRegistry, WebDownloadTool,
-    WebFetchTool,
+    ReportFindingsTool, ScriptExecTool, ShellExecTool, SkillTool, ToolRegistry, WebCrawlTool,
+    WebDownloadTool, WebFetchTool,
 };
 use std::error::Error;
 use std::sync::Arc;
@@ -369,6 +369,7 @@ pub(crate) fn build_tool_registry(
     tool_registry.register("shell_exec", ShellExecTool);
     tool_registry.register("web_download", WebDownloadTool::new(block_private));
     tool_registry.register("web_fetch", WebFetchTool::new(block_private));
+    tool_registry.register("web_crawl", WebCrawlTool::new(block_private));
     tool_registry.register("report_findings", ReportFindingsTool);
     tool_registry.register("skill", SkillTool);
     let perms = match cfg.permission_mode() {
@@ -1123,6 +1124,7 @@ mod tests {
             "script_exec",
             "shell_exec",
             "skill",
+            "web_crawl",
             "web_download",
             "web_fetch",
         ];
