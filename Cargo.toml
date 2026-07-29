@@ -22,3 +22,6 @@ oxc_parser = { version = "0.26" }
 oxc_ast = { version = "0.26" }
 oxc_span = { version = "0.26" }
 rustyline = { version = "15" }
+url = { version = "2" }
+scraper = { version = "0.27" }
+htmd = { version = "0.5" }

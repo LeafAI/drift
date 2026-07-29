@@ -157,7 +157,7 @@ pub use tools::file_ops::{
 };
 pub use tools::script::ScriptExecTool;
 pub use tools::shell::ShellExecTool;
-pub use tools::web::{WebDownloadTool, WebFetchTool};
+pub use tools::web::{WebCrawlTool, WebDownloadTool, WebFetchTool};
 pub use user_prompt::UserPrompter;
 
 #[derive(Default)]
