@@ -362,8 +362,22 @@ impl SessionManager {
         sessions.len()
     }
 
-    /// Adds a message to the session's in-memory conversation history. The new
-    /// message is compactable by default and stamped with the current UTC time.
+    /// Adds a message to the session's in-memory conversation history and
+    /// persists the updated history to disk immediately (when persistence is
+    /// configured). The new message is compactable by default and stamped
+    /// with the current UTC time.
+    ///
+    /// Persisting on every call rather than once at end-of-turn (the
+    /// previous behavior, via a separate `save_messages` call in the ACP
+    /// handler) means a mid-turn crash — a killed process, panic, or a tool
+    /// like `shell_exec` corrupting drift's own stdio — loses at most the
+    /// single message that was never added, never a whole turn's worth of
+    /// assistant/tool_call/tool_result history. A turn that produces N
+    /// messages does N small atomic writes instead of one at the end; for
+    /// the message volumes and turn lengths this handles that overhead is
+    /// negligible next to the LLM round-trip it's paired with, and each write
+    /// is still atomic (temp file + rename) so a crash mid-write can't
+    /// corrupt `messages.json` itself, only leave it one message stale.
     pub async fn add_message(&self, id: &SessionId, message: Message) -> Result<(), CoreError> {
         let mut sessions = self.sessions.write().await;
         let session =
@@ -371,6 +385,9 @@ impl SessionManager {
         session.messages.push(message);
         session.compactable.push(true);
         session.message_times.push(chrono::Utc::now());
+        if let Some(ref store) = session.store {
+            store.save_messages(&session.messages, &session.compactable, &session.message_times)?;
+        }
         Ok(())
     }
 

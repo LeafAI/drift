@@ -1140,11 +1140,24 @@ impl AcpServer {
         let session_id = DriftSessionId(raw_id.to_string());
 
         if state.session_manager.session_exists(&session_id).await {
+            Self::ensure_system_message(state, &session_id).await;
             return;
         }
 
         // Try restoring from disk; if not found, create a fresh session.
         if state.session_manager.restore_session(&session_id).await.is_some() {
+            // A session persisted before a turn crashed mid-flight (e.g. the
+            // provider process was killed before `save_messages` ran at
+            // turn-end) can be missing its system message entirely, since
+            // only user/assistant/tool messages that made it to disk before
+            // the crash are restored. Sending a follow-up request with no
+            // system block at all — not just a missing agent prompt, but the
+            // OAuth-mandated identity string for Sonnet-5 bearer auth — gets
+            // rejected by Anthropic's OAuth gate check, which surfaces
+            // (confusingly) as an HTTP 429 rather than 400/401. Backfill the
+            // system message here so a resumed session is never sent without
+            // one.
+            Self::ensure_system_message(state, &session_id).await;
             return;
         }
 
@@ -1161,20 +1174,56 @@ impl AcpServer {
         let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
         state.memory.new_session(&cwd, raw_id).await;
 
-        // Inject the active agent's system prompt with layered memory.
-        let memory_text = state.memory.as_layered_prompt().await;
+        Self::ensure_system_message(state, &session_id).await;
+    }
+
+    /// Injects the active agent's system prompt (with layered memory) into
+    /// `session_id` if its in-memory message history has no `System` message.
+    /// No-op when one is already present.
+    ///
+    /// Every provider builds its request straight from this history, so a
+    /// session missing a system message sends every subsequent provider
+    /// request with no system prompt at all — for Anthropic's OAuth-bearer
+    /// path specifically, that also omits the identity string Sonnet-5's
+    /// OAuth gate check requires on every request, which gets rejected with
+    /// HTTP 429 rather than a more diagnosable 400/401.
+    ///
+    /// This can legitimately happen on session restore: a session whose most
+    /// recent turn crashed (process killed, panic) before reaching the
+    /// end-of-turn `save_messages` call restores with only whatever had been
+    /// persisted before that — possibly no system message at all, if the
+    /// crash happened within the session's first turn. Always (re-)passes
+    /// tool documentation to the provider regardless, since that binding is
+    /// process-local state that is never persisted.
+    async fn ensure_system_message(state: &ServerState, session_id: &DriftSessionId) {
         let tool_docs = state.tool_registry.generate_tool_documentation();
-        let full_system_prompt = format!(
-            "{}{}",
-            state.system_prompt,
-            if memory_text.is_empty() { String::new() } else { format!("\n\n{memory_text}") },
-        );
-        state
+
+        let has_system = state
             .session_manager
-            .add_message(&session_id, Message::System(full_system_prompt.as_str().into()))
+            .get_messages(session_id)
             .await
-            .ok();
-        // Pass tool docs to the provider for separate cached system block.
+            .map(|msgs| msgs.iter().any(|m| matches!(m, Message::System(_))))
+            .unwrap_or(false);
+
+        if !has_system {
+            tracing::warn!(
+                "Session {} has no system message in its history (likely restored from a \
+                 turn that never completed persistence); injecting the active agent's \
+                 system prompt before the next request",
+                session_id.0
+            );
+            let memory_text = state.memory.as_layered_prompt().await;
+            let full_system_prompt = format!(
+                "{}{}",
+                state.system_prompt,
+                if memory_text.is_empty() { String::new() } else { format!("\n\n{memory_text}") },
+            );
+            state
+                .session_manager
+                .add_message(session_id, Message::System(full_system_prompt.as_str().into()))
+                .await
+                .ok();
+        }
         let mut provider = state.provider.lock().await;
         provider.set_tool_documentation(tool_docs);
     }
@@ -1381,7 +1430,22 @@ impl AcpServer {
                 // Pass tool docs to the provider for separate cached system block.
                 let mut provider = state.provider.lock().await;
                 provider.set_tool_documentation(tool_docs);
+            } else {
+                // Restored from disk: a turn that crashed before its
+                // end-of-turn `save_messages` call can leave `messages.json`
+                // with no system message at all (see `ensure_system_message`
+                // for the full explanation and why this matters especially
+                // for Anthropic's OAuth-bearer path). Repair it here too, not
+                // just on the `session/resume` path, since a client may send
+                // `session/prompt` directly against a session ID it never
+                // explicitly resumed.
+                Self::ensure_system_message(&state, &session_id).await;
             }
+        } else {
+            // Already in memory — e.g. an earlier `session/resume` on this
+            // same connection already restored it, possibly without a system
+            // message. Idempotent no-op if one is already present.
+            Self::ensure_system_message(&state, &session_id).await;
         }
 
         // Route tracing for this turn into the session's own drift.log so logs
