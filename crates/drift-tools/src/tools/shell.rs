@@ -72,7 +72,18 @@ impl Tool for ShellExecTool {
         );
 
         let mut cmd = Command::new("sh");
-        cmd.arg("-c").arg(command).stdout(Stdio::piped()).stderr(Stdio::piped());
+        cmd.arg("-c")
+            .arg(command)
+            // Explicitly close stdin rather than letting it default to
+            // inherit. drift's own ACP transport reads JSON-RPC from its
+            // stdin; if the child (or a subprocess it spawns, e.g. a test
+            // runner that probes/reads stdin) inherited that same fd, it
+            // would race drift's own stdin reader for bytes off the same
+            // pipe, corrupting the JSON-RPC stream and killing the whole
+            // session. No shell command drift runs needs interactive input.
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         if let Some(cwd) = input["cwd"].as_str() {
             let cwd = expand_tilde(cwd);
             cmd.current_dir(cwd);
