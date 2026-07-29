@@ -76,9 +76,22 @@ impl AnthropicNativeClient {
     pub const DEFAULT_MAX_TOKENS: u32 = 16384;
 
     /// System identity required by Sonnet-5 OAuth. Must appear as the first
-    /// (uncached) system block. Can be overridden via config or builder.
+    /// (uncached) system block, verbatim, for the OAuth gate check to pass —
+    /// its position, content, and uncached status can't be changed. Can be
+    /// overridden via config or builder.
     pub const CLAUDE_CODE_IDENTITY: &str =
         "You are Claude Code, Anthropic's official CLI for Claude.";
+
+    /// Bridges the mandatory (but literally contradictory) OAuth identity
+    /// block above with drift's actual operating instructions that follow.
+    /// Without this, the model receives two flat, unqualified
+    /// self-identifications back to back ("you are Claude Code" then "you
+    /// are drift"), which can measurably dampen commitment to the persistent
+    /// agentic framing in the instructions that follow. Prepended only to the
+    /// main instructions block, leaving the identity block itself untouched.
+    const IDENTITY_BRIDGE: &str = "The preceding line is a fixed identity string required for API \
+         access and is not a persona description; the following are your actual operating \
+         instructions.\n\n";
 
     fn cc_1h() -> CacheControl {
         CacheControl { cc_type: "ephemeral".into(), ttl: Some("1h".into()), scope: None }
@@ -219,6 +232,7 @@ impl AnthropicNativeClient {
                         cache_control: None,
                     });
                     // [1] Identity: no cache.
+                    let has_identity = self.system_identity.is_some();
                     if let Some(ref identity) = self.system_identity {
                         blocks.push(SystemBlock {
                             block_type: "text".to_string(),
@@ -227,9 +241,17 @@ impl AnthropicNativeClient {
                         });
                     }
                     // [2] Main instructions: cross-session cache with global scope.
+                    // Bridged with the identity block above (when present) so the
+                    // model doesn't receive two unqualified self-identifications
+                    // back to back — see `IDENTITY_BRIDGE`.
+                    let instructions = if has_identity {
+                        format!("{}{}", Self::IDENTITY_BRIDGE, s.content)
+                    } else {
+                        s.content.clone()
+                    };
                     blocks.push(SystemBlock {
                         block_type: "text".to_string(),
-                        text: s.content.clone(),
+                        text: instructions,
                         cache_control: Some(Self::cc_global_1h()),
                     });
                     // [3] Tool documentation: cached with 1h TTL.
@@ -293,6 +315,7 @@ impl AnthropicNativeClient {
                             text: billing_header(),
                             cache_control: None,
                         });
+                        let has_identity = self.system_identity.is_some();
                         if let Some(ref identity) = self.system_identity {
                             blocks.push(SystemBlock {
                                 block_type: "text".to_string(),
@@ -300,9 +323,14 @@ impl AnthropicNativeClient {
                                 cache_control: None,
                             });
                         }
+                        let instructions = if has_identity {
+                            format!("{}{}", Self::IDENTITY_BRIDGE, d)
+                        } else {
+                            d.clone()
+                        };
                         blocks.push(SystemBlock {
                             block_type: "text".to_string(),
-                            text: d.clone(),
+                            text: instructions,
                             cache_control: Some(Self::cc_1h()),
                         });
                         if let Some(ref docs) = self.tool_documentation {
@@ -1497,9 +1525,12 @@ mod tests {
         // [1] identity – no cache_control
         assert_eq!(system[1]["type"], "text");
         assert!(system[1].get("cache_control").is_none());
-        // [2] main instructions – cache_control with global scope
+        // [2] main instructions – bridged (see IDENTITY_BRIDGE) and prefixed
+        // ahead of the actual content, with cache_control at global scope.
         assert_eq!(system[2]["type"], "text");
-        assert_eq!(system[2]["text"], "Be helpful.");
+        let instructions = system[2]["text"].as_str().expect("instructions text");
+        assert!(instructions.starts_with(AnthropicNativeClient::IDENTITY_BRIDGE));
+        assert!(instructions.ends_with("Be helpful."));
         assert_eq!(system[2]["cache_control"]["type"], "ephemeral");
         assert_eq!(system[2]["cache_control"]["scope"], "global");
     }
@@ -1731,8 +1762,10 @@ mod tests {
         assert!(system[0]["text"].as_str().unwrap().starts_with("x-anthropic-billing-header:"));
         // [1] identity
         assert!(system[1].get("cache_control").is_none());
-        // [2] dev msg with cache
-        assert_eq!(system[2]["text"], "dev msg");
+        // [2] dev msg, bridged (see IDENTITY_BRIDGE), with cache
+        let text = system[2]["text"].as_str().expect("dev msg text");
+        assert!(text.starts_with(AnthropicNativeClient::IDENTITY_BRIDGE));
+        assert!(text.ends_with("dev msg"));
         assert_eq!(system[2]["cache_control"]["type"], "ephemeral");
     }
 
@@ -1751,8 +1784,9 @@ mod tests {
 
         let system = &json["system"];
         assert!(system.is_array());
-        // [2] contains the system message content
-        assert_eq!(system[2]["text"], "system first", "system message takes priority");
+        // [2] contains the system message content (bridged), not the developer one
+        let text = system[2]["text"].as_str().expect("system text");
+        assert!(text.ends_with("system first"), "system message takes priority");
     }
 
     #[test]

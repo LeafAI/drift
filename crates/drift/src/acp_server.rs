@@ -262,6 +262,15 @@ fn create_text_content_block(text: String) -> ContentBlock {
     ContentBlock::Text(TextContent::new(text))
 }
 
+/// Default one-shot prompt sent when a no-tool-call turn ends with open plan
+/// items and no explicit `/nudge plan-not-empty` is configured. Phrased to
+/// let a model that's genuinely waiting on the user say so explicitly,
+/// rather than assuming it simply lost track of the plan.
+pub(crate) const DEFAULT_PLAN_CONTINUATION_PROMPT: &str =
+    "You have open plan items remaining. If you're intentionally waiting for \
+     user input or a decision, say so explicitly; otherwise continue working \
+     through the plan.";
+
 /// Backoff before a `{429}`-nudge retry: 1s, 2s, then 4s for every retry
 /// after that (base 2, capped at 4s). `consecutive` is the number of
 /// consecutive HTTP 429 rejections observed so far, starting at 1.
@@ -1756,6 +1765,12 @@ impl AcpServer {
         // Consecutive HTTP 429 rejections, reset by any completed generation.
         // Drives the exponential backoff of the opt-in `{429}` nudge.
         let mut consecutive_rate_limits: u32 = 0;
+        // Default (no `/nudge plan-not-empty` configured) one-shot plan
+        // continuation: unlike the opt-in nudge, this fires at most once per
+        // turn so a model genuinely waiting on the user (e.g. a confirmation)
+        // is asked to say so explicitly instead of being silently re-queried
+        // forever. Reset by any turn that actually makes tool calls.
+        let mut default_plan_continuation_used = false;
         // Spill policy for oversized tool results: computed once per turn, the
         // session's outputs dir is stable for the turn's lifetime.
         let spill = ToolResultSpill::for_session(&state, session_id).await;
@@ -1974,11 +1989,7 @@ impl AcpServer {
                 // and the plan still has open items, send the configured prompt
                 // and re-query, repeating on every consecutive stall. (The
                 // `429` nudge reacts to provider errors above, never to a
-                // model that stopped calling tools.) Off by default: drift
-                // cannot tell a model that lost track of its plan from one
-                // legitimately waiting on the user (e.g. a termination or
-                // permission confirmation), so without a nudge the turn ends
-                // normally even when plan items remain open.
+                // model that stopped calling tools.)
                 if let Some(nudge) = state
                     .session_manager
                     .get_nudge(session_id, drift_core::NudgeCondition::PlanNotEmpty)
@@ -1990,6 +2001,26 @@ impl AcpServer {
                         .add_message(session_id, Message::User(nudge.prompt.into()))
                         .await?;
                     continue; // re-query the LLM
+                }
+
+                // Default one-shot continuation (no `/nudge` configured):
+                // drift cannot tell a model that simply lost track of its
+                // plan from one legitimately waiting on the user (e.g. a
+                // confirmation), so it re-prompts exactly once per turn,
+                // explicitly inviting the model to say so if it's waiting on
+                // purpose, rather than silently ending with work left undone.
+                if !default_plan_continuation_used
+                    && state.session_manager.has_open_plan_items(session_id).await
+                {
+                    default_plan_continuation_used = true;
+                    state
+                        .session_manager
+                        .add_message(
+                            session_id,
+                            Message::User(DEFAULT_PLAN_CONTINUATION_PROMPT.into()),
+                        )
+                        .await?;
+                    continue; // re-query the LLM, once
                 }
 
                 // A response with no text, no reasoning, no tool calls AND no
@@ -2055,6 +2086,11 @@ impl AcpServer {
 
                 return Ok(response.text);
             }
+
+            // The turn made tool calls this iteration — real progress, so the
+            // one-shot default continuation is available again if the model
+            // stalls on a later iteration.
+            default_plan_continuation_used = false;
 
             // Record tool use events before execution (all calls, including special)
             for tc in &response.tool_calls {
@@ -11040,12 +11076,15 @@ steps:
     }
 
     #[tokio::test]
-    async fn no_nudge_by_default_ends_turn_with_open_plan() {
+    async fn default_continuation_nudges_once_then_ends_turn_with_open_plan() {
         use aisdk::core::messages::Message;
-        // Without `/nudge`, a no-tool-call turn ends normally even though the
-        // plan still has open items — the model may legitimately be waiting on
-        // the user (e.g. a confirmation), so drift must not auto-re-prompt.
+        // Without `/nudge`, a no-tool-call turn with open plan items gets the
+        // default one-shot continuation prompt, inviting the model to say so
+        // explicitly if it's intentionally waiting on the user. If it repeats
+        // that it's waiting, the turn ends normally on the second response —
+        // the default continuation fires at most once per turn, never twice.
         let mut q = std::collections::VecDeque::new();
+        q.push_back(Ok(ok_text("checking something")));
         q.push_back(Ok(ok_text("waiting for your confirmation")));
         let provider = QueueProvider { results: std::sync::Mutex::new(q) };
 
@@ -11084,20 +11123,22 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
         };
 
-        // The single queued response ends the turn; if drift still nudged, the
-        // loop would re-query an empty queue and panic/err instead.
+        // The second queued response ends the turn; if drift nudged more than
+        // once, the loop would re-query an empty queue and panic/err instead.
         let out =
             AcpServer::run_tool_calling_loop(state, &sid, None, None, None, None).await.unwrap();
         assert_eq!(out, "waiting for your confirmation");
 
-        // The plan is untouched and still open, and no user message was
-        // injected behind the user's back.
+        // The plan is untouched and still open, and exactly one auto-injected
+        // continuation prompt was sent — not zero (silent stop), not repeated
+        // (which would ignore the model's second "waiting" response).
         assert!(session_manager.has_open_plan_items(&sid).await);
         let msgs = session_manager.get_messages(&sid).await.unwrap();
-        assert!(
-            !msgs.iter().any(|m| matches!(m, Message::User(_))),
-            "no auto-injected user message expected, got {msgs:?}"
-        );
+        let continuations = msgs
+            .iter()
+            .filter(|m| matches!(m, Message::User(u) if u.content == DEFAULT_PLAN_CONTINUATION_PROMPT))
+            .count();
+        assert_eq!(continuations, 1, "expected exactly one default continuation, got {msgs:?}");
     }
 
     #[test]
