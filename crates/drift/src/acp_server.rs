@@ -1653,10 +1653,36 @@ impl AcpServer {
             }
         });
 
+        // Preempt any turn already running for this session (an overlapping
+        // or retried `session/prompt`, or a `schedule_wakeup` re-entry that
+        // hasn't finished yet): cancel it exactly as a `session/cancel`
+        // notification would. Two turns racing the same session's message
+        // history otherwise interleave their reads/writes into what is
+        // effectively a forked, incoherent conversation -- there is
+        // deliberately no queuing or rejection here, since a fresh prompt is
+        // a clear signal the user wants to redirect the agent now, not once
+        // whatever it was doing finishes.
+        if let Some(old_token) = state.cancellations.lock().await.get(&session_id.0) {
+            old_token.cancel();
+        }
+
         // Register a cancellation token so a `session/cancel` notification can
         // abort this turn. Removed in the cleanup below once the turn settles.
         let cancel_token = CancelToken::default();
         state.cancellations.lock().await.insert(session_id.0.clone(), cancel_token.clone());
+
+        // Acquire this session's turn guard and hold it for this turn's
+        // entire body (released via `drop(turn_guard)` in the cleanup below).
+        // Cancelling the preempted turn above only signals its `select!` to
+        // resolve -- its in-flight history mutation (if any) still runs
+        // synchronously to completion first (see `SessionManager::
+        // add_messages`'s doc for why that's safe to let finish rather than
+        // abort mid-write), and its cleanup still needs to remove its own
+        // registry entries, including dropping *its* turn guard. Blocking
+        // here until that guard is free guarantees this turn never starts
+        // touching the session until the preempted one has fully unwound.
+        let turn_lock = state.session_manager.turn_guard(&session_id).await;
+        let turn_guard = turn_lock.lock().await;
 
         let prompter: Option<Arc<dyn drift_tools::PermissionPrompter>> =
             if state.permissions.mode == crate::config::PermissionMode::Ask {
@@ -1719,8 +1745,11 @@ impl AcpServer {
             })),
         };
 
-        // Turn settled (or was cancelled) — deregister the token.
+        // Turn settled (or was cancelled) — deregister the token and release
+        // the turn guard so a preempting or subsequent `session/prompt` for
+        // this session can proceed.
         state.cancellations.lock().await.remove(&session_id.0);
+        drop(turn_guard);
 
         drop(stream_sink);
         // Drain the streaming forwarder before the final PromptResponse is
@@ -2719,6 +2748,19 @@ impl AcpServer {
             );
             tokio::time::sleep(std::time::Duration::from_secs_f64(req.delay_seconds)).await;
 
+            // Wait for this session's turn guard before touching its history
+            // at all (not just before running the loop below): a
+            // `schedule_wakeup` re-entry is not a fresh user action like a
+            // `session/prompt` (which does preempt an in-flight turn in
+            // `handle_prompt_request`) -- if the user is actively
+            // interacting with the session right now, injecting this
+            // background prompt mid-turn would land confusingly in the
+            // middle of an unrelated live conversation. Waiting for the
+            // guard means the injection and the loop that consumes it both
+            // happen only once any foreground turn has finished.
+            let turn_lock = state.session_manager.turn_guard(&session_id).await;
+            let _turn_guard = turn_lock.lock().await;
+
             if let Err(e) = state
                 .session_manager
                 .add_message(&session_id, Message::User(req.prompt.clone().into()))
@@ -2767,6 +2809,7 @@ impl AcpServer {
                 user_prompter,
             )
             .await;
+            drop(_turn_guard);
 
             let connection = state.connections.lock().await.get(&session_id.0).cloned();
             let Some(connection) = connection else {
@@ -3566,6 +3609,22 @@ impl AcpServer {
     /// compact). Used by both reactive overflow recovery and the LLM-invoked
     /// `compact` tool. Surfaces an error only when summarization or persistence
     /// fails.
+    ///
+    /// Callers must already hold `session_id`'s turn guard (see
+    /// [`SessionManager::turn_guard`]) for their entire call -- every
+    /// production call site (the `compact` tool, proactive compaction, and
+    /// reactive overflow recovery) runs from inside `run_tool_calling_loop`
+    /// or `execute_agent_turn`, both of which hold it for the whole turn in
+    /// `handle_prompt_request`/`run_workflow`. `compact_once` does *not*
+    /// acquire it itself: `tokio::sync::Mutex` is not reentrant, and every
+    /// caller above is already nested inside the same turn's guard, so a
+    /// second acquire here would deadlock. This still serializes compactions
+    /// against each other (no two turns run concurrently for one session,
+    /// so at most one is ever inside `compact_once` at a time) -- the
+    /// remaining gap is `web_crawl`'s background completion message, which
+    /// runs outside any turn and is instead handled by
+    /// [`apply_compaction`](drift_core::SessionManager::apply_compaction)'s
+    /// reconciliation below rather than by locking.
     pub(crate) async fn compact_once(
         state: &ServerState,
         session_id: &DriftSessionId,
@@ -3573,6 +3632,7 @@ impl AcpServer {
         usage_sink: &Option<tokio::sync::mpsc::UnboundedSender<SessionNotification>>,
     ) -> AcpServerResult<usize> {
         let messages = state.session_manager.get_messages(session_id).await?;
+        let snapshot_len = messages.len();
         let raw_flags = state.session_manager.get_compactable_flags(session_id).await?;
         // Normalize flags to lockstep length (legacy sessions may lack them).
         let flags: Vec<bool> =
@@ -3615,14 +3675,26 @@ impl AcpServer {
         new_flags.extend(std::iter::repeat_n(false, keep_mid_len));
         new_flags.extend_from_slice(&flags[flags.len() - tail_len..]);
 
-        let now = chrono::Utc::now();
-        let new_times = vec![now; new_messages.len()];
-
-        state
+        // Reconciles against the session's *current* history instead of
+        // blindly overwriting it with a plan computed from `messages` (a
+        // snapshot taken before the slow `generate_text` call above): any
+        // message appended concurrently since that snapshot -- e.g. a
+        // `web_crawl` background task's completion message, which is not
+        // itself covered by the turn lock held above since it runs outside
+        // any turn -- is preserved rather than silently discarded. Returns
+        // `false` (rare, since the turn lock above already serializes
+        // same-session compactions) if a concurrent compaction already
+        // shrank history below what this plan was computed against; in that
+        // case this compaction's work is redundant and its result is
+        // dropped rather than re-summarizing on top of an already-summarized
+        // history.
+        let applied = state
             .session_manager
-            .replace_messages_with_meta(session_id, new_messages, new_flags, new_times)
+            .apply_compaction(session_id, snapshot_len, new_messages, new_flags)
             .await?;
-        let _ = state.session_manager.save_messages(session_id).await;
+        if !applied {
+            return Ok(0);
+        }
         if let Err(e) = state
             .session_manager
             .record_event(
@@ -4884,6 +4956,95 @@ mod tests {
                 .iter()
                 .any(|m| matches!(m, Message::User(u) if u.content == "u1" || u.content == "u2")),
             "summarized originals must be dropped"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn compact_once_preserves_a_message_appended_during_summarization() {
+        // Reproduces the bug this test guards against: a message appended
+        // to the session (e.g. a concurrent web_crawl completion, which runs
+        // outside any turn and thus outside the turn lock) while
+        // `compact_once`'s summarization call to the LLM is still in flight
+        // must survive, not be silently dropped by an overwrite based on the
+        // pre-summarization snapshot.
+        use aisdk::core::messages::{AssistantMessage, Message, SystemMessage, UserMessage};
+        use drift_core::compaction::COMPACTION_MARKER;
+
+        let mut q = std::collections::VecDeque::new();
+        q.push_back((Duration::from_secs(5), Ok(ok_text("SUMMARY OF EARLIER MESSAGES"))));
+        let provider = DelayedQueueProvider { results: std::sync::Mutex::new(q) };
+
+        let session_manager = SessionManager::new();
+        let session = session_manager.create_session("t".to_string()).await;
+        let sid = session.id;
+        for m in [
+            Message::System(SystemMessage::new("sys")),
+            Message::User(UserMessage::new("u1")),
+            Message::Assistant(AssistantMessage::from("a1".to_string())),
+            Message::User(UserMessage::new("u2")),
+            Message::Assistant(AssistantMessage::from("a2".to_string())),
+            Message::User(UserMessage::new("u3")),
+        ] {
+            session_manager.add_message(&sid, m).await.unwrap();
+        }
+
+        let state = ServerState {
+            provider: std::sync::Arc::new(tokio::sync::Mutex::new(provider))
+                as std::sync::Arc<tokio::sync::Mutex<dyn TextGenerator>>,
+            tool_registry: std::sync::Arc::new(ToolRegistry::new()),
+            mcp_client_manager: std::sync::Arc::new(McpClientManager::new()),
+            session_manager: session_manager.clone(),
+            acp_binding: AcpBinding::with_shared(std::sync::Arc::new(session_manager.clone())),
+            workflow_definition: None,
+            preload_session_id: None,
+            stream: false,
+            compaction: CompactionConfig {
+                enabled: true,
+                keep_recent_messages: 2,
+                max_rounds: 2,
+                ..Default::default()
+            },
+            context_window: 0,
+            cancellations: Default::default(),
+            connections: Default::default(),
+            turn_timeout: None,
+            model: String::new(),
+            permissions: Default::default(),
+            system_prompt: String::new(),
+            memory: MemoryBinding::empty(),
+            tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+        };
+
+        let compact_sid = sid.clone();
+        let compact_handle = tokio::spawn(async move {
+            AcpServer::compact_once(&state, &compact_sid, 2, &None).await.unwrap()
+        });
+
+        // Let the summarization call start (and register its virtual-time
+        // sleep) before injecting the concurrent append.
+        tokio::task::yield_now().await;
+        session_manager
+            .add_message(&sid, Message::User(UserMessage::new("concurrent-during-summarize")))
+            .await
+            .unwrap();
+
+        // Advance virtual time so the provider's 5s delay resolves.
+        tokio::time::advance(Duration::from_secs(6)).await;
+        let n = compact_handle.await.unwrap();
+        assert!(n > 0, "expected some messages to be summarized");
+
+        let after = session_manager.get_messages(&sid).await.unwrap();
+        assert!(
+            after.iter().any(
+                |m| matches!(m, Message::User(u) if u.content == "concurrent-during-summarize")
+            ),
+            "a message appended during summarization must survive, not be silently dropped: {after:?}"
+        );
+        assert!(
+            after
+                .iter()
+                .any(|m| matches!(m, Message::User(u) if u.content.starts_with(COMPACTION_MARKER))),
+            "a detectable summary message must still be present"
         );
     }
 

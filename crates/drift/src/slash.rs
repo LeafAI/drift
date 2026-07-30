@@ -514,6 +514,22 @@ pub async fn dispatch(
 ) -> String {
     match cmd {
         SlashCommand::Compact => {
+            // `/compact` runs outside any turn (slash commands are
+            // intercepted in `handle_prompt_request` before a turn starts),
+            // so unlike `compact_once`'s other callers it must acquire the
+            // turn guard itself to satisfy `compact_once`'s documented
+            // precondition and serialize against a concurrently in-flight
+            // turn for this session. A non-blocking `try_lock` rather than
+            // waiting: unlike a `session/prompt`, `/compact` has no
+            // preemption path, so blocking here would make the reply hang
+            // for as long as the other turn runs, which reads as a stuck
+            // client rather than a deliberate wait.
+            let turn_lock = state.session_manager.turn_guard(session_id).await;
+            let Ok(_turn_guard) = turn_lock.try_lock() else {
+                return "A turn is currently in progress for this session; \
+                         try /compact again once it finishes (or /cancel it first)."
+                    .to_string();
+            };
             let keep = std::cmp::max(2, state.compaction.keep_recent_messages);
             match AcpServer::compact_once(state, session_id, keep, usage_sink).await {
                 Ok(0) => "Nothing to compact.".to_string(),

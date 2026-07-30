@@ -257,6 +257,31 @@ pub struct SessionManager {
     /// as "task-1", "task-2", ... within a session regardless of how many
     /// other sessions exist.
     background_task_counters: Arc<RwLock<HashMap<SessionId, u64>>>,
+    /// Per-session turn mutex. The ACP request handler holds this for the
+    /// full duration of a `session/prompt` turn (or workflow run), and
+    /// `compact_once` also holds it for its snapshot-summarize-writeback
+    /// sequence, so at most one turn -- and at most one compaction -- ever
+    /// runs per session at a time.
+    ///
+    /// Without this, two sources of concurrency corrupt session state:
+    /// - Two full turns racing the same session (an overlapping/retried
+    ///   `session/prompt`, or a `schedule_wakeup` firing mid-turn) each read
+    ///   and append to the same message history independently, interleaving
+    ///   their writes into what is effectively a forked, incoherent
+    ///   conversation.
+    /// - Two compactions racing the same session (e.g. a proactive check on
+    ///   one turn-loop iteration overlapping another from a second
+    ///   concurrent turn) each read the same stale snapshot, summarize
+    ///   independently, and their writebacks stomp on each other -- observed
+    ///   as repeated "[context compacted]" notices with the message count
+    ///   growing instead of shrinking.
+    ///
+    /// A new `session/prompt` for a session with an already-running turn
+    /// preempts it (cancels the old turn, then waits for this lock) rather
+    /// than queuing or rejecting -- see `handle_prompt_request`. Created
+    /// lazily per session, never removed (a session's lock is cheap to keep
+    /// for its lifetime).
+    turn_locks: Arc<RwLock<HashMap<SessionId, Arc<tokio::sync::Mutex<()>>>>>,
 }
 
 impl SessionManager {
@@ -266,6 +291,7 @@ impl SessionManager {
             persistence: None,
             background_tasks: Arc::new(RwLock::new(HashMap::new())),
             background_task_counters: Arc::new(RwLock::new(HashMap::new())),
+            turn_locks: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -275,6 +301,7 @@ impl SessionManager {
             persistence: Some(PersistenceConfig { base_dir, project_name }),
             background_tasks: Arc::new(RwLock::new(HashMap::new())),
             background_task_counters: Arc::new(RwLock::new(HashMap::new())),
+            turn_locks: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -457,6 +484,14 @@ impl SessionManager {
     /// Replaces a session's message history along with its per-message
     /// compactable flags and timestamps. Panics if the three vectors are not
     /// the same length (a programming error — they are always built lockstep).
+    ///
+    /// This is an unconditional overwrite: it discards whatever is currently
+    /// in `session.messages` in favor of `messages`. Safe only when the
+    /// caller holds a lock (or otherwise guarantees) that nothing else can
+    /// have appended to the session between the caller's read and this
+    /// write. Compaction does *not* use this directly for that reason -- see
+    /// [`apply_compaction`](Self::apply_compaction), which detects and
+    /// preserves concurrent appends instead of silently dropping them.
     pub async fn replace_messages_with_meta(
         &self,
         id: &SessionId,
@@ -473,6 +508,77 @@ impl SessionManager {
         session.compactable = compactable;
         session.message_times = times;
         Ok(())
+    }
+
+    /// Applies a compaction result computed from a message-history snapshot
+    /// of length `snapshot_len`, safely reconciling against whatever the
+    /// session's *current* history looks like rather than blindly
+    /// overwriting it.
+    ///
+    /// `compact_once`'s summarization call to the LLM can take seconds; if
+    /// anything else appended messages to this session while it was running
+    /// (a concurrent `web_crawl` completion, a retried/overlapping
+    /// `session/prompt`, another nudge), an unconditional overwrite based on
+    /// the pre-summarization snapshot would silently discard every message
+    /// appended since -- and if two compactions race the same way, each
+    /// stomping on the other's result, the net effect is the message count
+    /// growing instead of shrinking with a fresh "\[context compacted\]"
+    /// notice every time, never actually converging.
+    ///
+    /// Instead: if the session's current message count still equals
+    /// `snapshot_len`, nothing was appended concurrently and `messages` is
+    /// used as-is (the common, fast path). If the count has grown to `n >
+    /// snapshot_len`, every message from index `snapshot_len..n` -- newer
+    /// than anything the compaction plan saw -- is preserved by appending it
+    /// (compactable, timestamped `now`) after `messages`. If the session's
+    /// current count is *less* than `snapshot_len` (another compaction won
+    /// the race and already shrank history while this one was summarizing),
+    /// this call is abandoned entirely (returns `Ok(false)`) rather than
+    /// re-introducing the very duplication a second overwrite would cause;
+    /// the caller's compaction is treated as redundant work whose result is
+    /// simply dropped.
+    ///
+    /// Returns `Ok(true)` when the compaction was applied, `Ok(false)` when
+    /// it was abandoned because a concurrent compaction already ran.
+    pub async fn apply_compaction(
+        &self,
+        id: &SessionId,
+        snapshot_len: usize,
+        messages: Vec<Message>,
+        compactable: Vec<bool>,
+    ) -> Result<bool, CoreError> {
+        assert_eq!(messages.len(), compactable.len(), "messages/compactable length mismatch");
+        let mut sessions = self.sessions.write().await;
+        let session =
+            sessions.get_mut(id).ok_or_else(|| CoreError::SessionNotFound(id.0.clone()))?;
+
+        let current_len = session.messages.len();
+        if current_len < snapshot_len {
+            // A concurrent compaction already shrank history below what this
+            // one planned against; applying this stale plan on top would
+            // re-duplicate work that's already done. Drop it.
+            return Ok(false);
+        }
+
+        let now = chrono::Utc::now();
+        let mut new_messages = messages;
+        let mut new_compactable = compactable;
+        // Preserve anything appended after the snapshot this plan was built
+        // from -- it's strictly newer than everything the plan accounted
+        // for, so it belongs after the plan's own tail.
+        for i in snapshot_len..current_len {
+            new_messages.push(session.messages[i].clone());
+            new_compactable.push(session.compactable.get(i).copied().unwrap_or(true));
+        }
+        let new_times = vec![now; new_messages.len()];
+
+        session.messages = new_messages;
+        session.compactable = new_compactable;
+        session.message_times = new_times;
+        if let Some(ref store) = session.store {
+            store.save_messages(&session.messages, &session.compactable, &session.message_times)?;
+        }
+        Ok(true)
     }
 
     /// Number of messages currently in the session's history.
@@ -967,6 +1073,22 @@ impl SessionManager {
         Ok(())
     }
 
+    /// Returns the per-session turn mutex, creating it on first use. A caller
+    /// running a full turn (`session/prompt`, a workflow run, or a
+    /// `schedule_wakeup` re-entry) or a compaction should hold this for its
+    /// entire duration so at most one of either ever runs per session at a
+    /// time -- see the field doc on `turn_locks` for why.
+    pub async fn turn_guard(&self, id: &SessionId) -> Arc<tokio::sync::Mutex<()>> {
+        {
+            let locks = self.turn_locks.read().await;
+            if let Some(lock) = locks.get(id) {
+                return Arc::clone(lock);
+            }
+        }
+        let mut locks = self.turn_locks.write().await;
+        Arc::clone(locks.entry(id.clone()).or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))))
+    }
+
     /// Registers a new running background task for `id`, returning its
     /// generated session-scoped id (e.g. "task-3"), the
     /// [`tokio_util::sync::CancellationToken`] a caller can later trip via
@@ -1075,6 +1197,7 @@ impl Clone for SessionManager {
             persistence: self.persistence.clone(),
             background_tasks: Arc::clone(&self.background_tasks),
             background_task_counters: Arc::clone(&self.background_task_counters),
+            turn_locks: Arc::clone(&self.turn_locks),
         }
     }
 }
@@ -1202,6 +1325,122 @@ mod tests {
         let mgr = SessionManager::new();
         let missing = SessionId("nope".to_string());
         assert!(mgr.replace_messages(&missing, vec![]).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn apply_compaction_fast_path_when_nothing_appended_concurrently() {
+        use aisdk::core::messages::{Message, UserMessage};
+        let mgr = SessionManager::new();
+        let session = mgr.create_session("t".to_string()).await;
+        let id = session.id;
+        mgr.add_message(&id, Message::User(UserMessage::new("a"))).await.unwrap();
+        mgr.add_message(&id, Message::User(UserMessage::new("b"))).await.unwrap();
+        let snapshot_len = mgr.get_messages(&id).await.unwrap().len();
+
+        let applied = mgr
+            .apply_compaction(
+                &id,
+                snapshot_len,
+                vec![Message::User(UserMessage::new("summary"))],
+                vec![true],
+            )
+            .await
+            .unwrap();
+        assert!(applied);
+
+        let msgs = mgr.get_messages(&id).await.unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert!(matches!(&msgs[0], Message::User(u) if u.content == "summary"));
+    }
+
+    #[tokio::test]
+    async fn apply_compaction_preserves_messages_appended_during_summarization() {
+        use aisdk::core::messages::{Message, UserMessage};
+        let mgr = SessionManager::new();
+        let session = mgr.create_session("t".to_string()).await;
+        let id = session.id;
+        mgr.add_message(&id, Message::User(UserMessage::new("a"))).await.unwrap();
+        mgr.add_message(&id, Message::User(UserMessage::new("b"))).await.unwrap();
+        let snapshot_len = mgr.get_messages(&id).await.unwrap().len();
+
+        // Simulates a message appended concurrently while the plan built
+        // from `snapshot_len` was being summarized (e.g. a web_crawl
+        // completion, or a message added by another turn).
+        mgr.add_message(&id, Message::User(UserMessage::new("concurrent"))).await.unwrap();
+
+        let applied = mgr
+            .apply_compaction(
+                &id,
+                snapshot_len,
+                vec![Message::User(UserMessage::new("summary"))],
+                vec![true],
+            )
+            .await
+            .unwrap();
+        assert!(applied);
+
+        // The concurrently-appended message survives, ordered after the
+        // compaction's own result rather than being silently dropped.
+        let msgs = mgr.get_messages(&id).await.unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert!(matches!(&msgs[0], Message::User(u) if u.content == "summary"));
+        assert!(matches!(&msgs[1], Message::User(u) if u.content == "concurrent"));
+    }
+
+    #[tokio::test]
+    async fn apply_compaction_abandons_when_a_concurrent_compaction_already_shrank_history() {
+        use aisdk::core::messages::{Message, UserMessage};
+        let mgr = SessionManager::new();
+        let session = mgr.create_session("t".to_string()).await;
+        let id = session.id;
+        mgr.add_message(&id, Message::User(UserMessage::new("a"))).await.unwrap();
+        mgr.add_message(&id, Message::User(UserMessage::new("b"))).await.unwrap();
+        mgr.add_message(&id, Message::User(UserMessage::new("c"))).await.unwrap();
+        let snapshot_len = mgr.get_messages(&id).await.unwrap().len();
+
+        // A second, faster compaction already replaced history with a
+        // shorter result before this one's plan is applied.
+        mgr.replace_messages(&id, vec![Message::User(UserMessage::new("other summary"))])
+            .await
+            .unwrap();
+
+        let applied = mgr
+            .apply_compaction(
+                &id,
+                snapshot_len,
+                vec![Message::User(UserMessage::new("stale summary"))],
+                vec![true],
+            )
+            .await
+            .unwrap();
+        assert!(!applied);
+
+        // The other compaction's result is untouched -- this stale one was
+        // dropped rather than re-summarizing on top of it.
+        let msgs = mgr.get_messages(&id).await.unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert!(matches!(&msgs[0], Message::User(u) if u.content == "other summary"));
+    }
+
+    #[tokio::test]
+    async fn turn_guard_returns_the_same_lock_for_repeated_calls() {
+        let mgr = SessionManager::new();
+        let session = mgr.create_session("t".to_string()).await;
+        let a = mgr.turn_guard(&session.id).await;
+        let b = mgr.turn_guard(&session.id).await;
+        assert!(Arc::ptr_eq(&a, &b));
+    }
+
+    #[tokio::test]
+    async fn turn_guard_serializes_concurrent_holders() {
+        let mgr = SessionManager::new();
+        let session = mgr.create_session("t".to_string()).await;
+        let lock = mgr.turn_guard(&session.id).await;
+
+        let guard = lock.lock().await;
+        assert!(lock.try_lock().is_err(), "a second acquire must not succeed while held");
+        drop(guard);
+        assert!(lock.try_lock().is_ok(), "the lock is free once released");
     }
 
     #[tokio::test]
