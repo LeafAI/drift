@@ -13,7 +13,8 @@ use agent_client_protocol::schema::v1::{
 use agent_client_protocol::{Client, ConnectionTo};
 use drift_core::permissions::{Permission, PermissionSet};
 use drift_tools::{
-    PermissionPrompter, PromptDecision, PromptedCall, SessionPermissionOverlay, UserPrompter,
+    PermissionPrompter, PromptDecision, PromptedCall, SessionPermissionOverlay, UserAnswer,
+    UserPrompter,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -192,7 +193,7 @@ impl AcpUserPrompter {
 
 #[async_trait::async_trait]
 impl UserPrompter for AcpUserPrompter {
-    async fn ask_question(&self, question: &str, options: &[String]) -> Option<String> {
+    async fn ask_question(&self, question: &str, options: &[String]) -> Option<UserAnswer> {
         let fields = ToolCallUpdateFields::new()
             .kind(map_tool_kind("ask_user"))
             .status(ToolCallStatus::Pending)
@@ -206,7 +207,14 @@ impl UserPrompter for AcpUserPrompter {
         );
 
         let response = request_permission_detached(&self.connection, request).await?;
-        label_from_outcome(&response.outcome, options)
+        let label = label_from_outcome(&response.outcome, options)?;
+        // Reuses the same `_meta.prompt` free-text convention a permission
+        // prompt's `Reject*` decisions already carry (see `reason_from_meta`)
+        // -- a client that already supports attaching a comment to a
+        // permission response gets this for `ask_user` answers for free,
+        // with no new protocol field.
+        let extra = reason_from_meta(response.meta.as_ref());
+        Some(UserAnswer { label, extra })
     }
 }
 

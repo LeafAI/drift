@@ -450,6 +450,14 @@ pub(crate) async fn run_chat(args: AcpArgs) -> Result<(), Box<dyn Error>> {
                                         )
                                     );
                                 }
+                                println!(
+                                    "{}",
+                                    crate::chat_color::dim(
+                                        use_color,
+                                        "  (optionally add free text after the number, e.g. \
+                                         \"2 but keep the budget under $500\")"
+                                    )
+                                );
                                 print!("> ");
                                 let _ = std::io::stdout().flush();
                                 mid_line = true;
