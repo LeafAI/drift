@@ -44,6 +44,15 @@ pub enum NudgeCommand {
     Set { condition: NudgeCondition, prompt: String, timeout_secs: Option<u64> },
 }
 
+/// A parsed `/task` subcommand.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TaskCommand {
+    /// `/task` — list background tasks for this session.
+    List,
+    /// `/task cancel <id>` — cancel a running background task by id.
+    Cancel { id: String },
+}
+
 /// A parsed user slash command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SlashCommand {
@@ -63,6 +72,8 @@ pub enum SlashCommand {
     Nudge(NudgeCommand),
     /// `/cancel` — cancel the turn currently in flight, if any.
     Cancel,
+    /// `/task ...` — manage background tasks (e.g. `web_crawl`).
+    Task(TaskCommand),
 }
 
 fn recent_usage() -> String {
@@ -73,6 +84,10 @@ fn recent_usage() -> String {
 
 fn mark_usage(cmd: &str) -> String {
     format!("Usage: /{cmd} n[,n..] — one or more 0-based message indices.")
+}
+
+fn task_usage() -> String {
+    "Usage: /task — list background tasks; /task cancel <id> — cancel a running one.".to_string()
 }
 
 fn nudge_usage() -> String {
@@ -187,6 +202,19 @@ pub fn parse_slash(text: &str) -> Option<Result<SlashCommand, String>> {
         },
         "help" => Some(Ok(SlashCommand::Help)),
         "cancel" => Some(Ok(SlashCommand::Cancel)),
+        "task" => {
+            let mut tokens = args.split_whitespace();
+            match tokens.next() {
+                None => Some(Ok(SlashCommand::Task(TaskCommand::List))),
+                Some("cancel") => match tokens.next() {
+                    Some(id) => {
+                        Some(Ok(SlashCommand::Task(TaskCommand::Cancel { id: id.to_string() })))
+                    }
+                    None => Some(Err(task_usage())),
+                },
+                Some(other) => Some(Err(format!("Unknown /task subcommand: {other}"))),
+            }
+        }
         "memory" => {
             let mut tokens = args.split_whitespace();
             let sub = tokens.next().unwrap_or("list");
@@ -311,6 +339,9 @@ pub fn command_specs() -> Vec<AvailableCommand> {
             "cancel",
             "Cancel the turn currently in flight (generation and queued tool calls).",
         ),
+        AvailableCommand::new("task", "Manage background tasks (e.g. web_crawl).").input(
+            AvailableCommandInput::Unstructured(UnstructuredCommandInput::new("[cancel <id>]")),
+        ),
     ]
 }
 
@@ -319,7 +350,7 @@ pub fn command_specs() -> Vec<AvailableCommand> {
 const HELP_GROUPS: &[(&str, &[&str])] = &[
     ("Message Compaction", &["compact", "recent", "mark", "unmark"]),
     ("Memory Management", &["memory"]),
-    ("Workflow Control", &["nudge", "cancel"]),
+    ("Workflow Control", &["nudge", "cancel", "task"]),
     ("General", &["help"]),
 ];
 
@@ -368,6 +399,58 @@ fn render_help() -> String {
 
 fn join_nums(nums: &[usize]) -> String {
     nums.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(", ")
+}
+
+/// Renders a coarse "Ns ago" / "Nm ago" / "Nh ago" / "Nd ago" relative
+/// timestamp for `/task`'s listing. No existing shared humanized-duration
+/// helper was found elsewhere in the codebase (`session.rs`/`slash.rs`), so
+/// this is a minimal purpose-built one — precision beyond whole units isn't
+/// needed for a coarse task-status listing.
+fn humanize_since(since: chrono::DateTime<chrono::Utc>) -> String {
+    let secs = (chrono::Utc::now() - since).num_seconds().max(0);
+    if secs < 60 {
+        format!("{secs}s ago")
+    } else if secs < 3600 {
+        format!("{}m ago", secs / 60)
+    } else if secs < 86400 {
+        format!("{}h ago", secs / 3600)
+    } else {
+        format!("{}d ago", secs / 86400)
+    }
+}
+
+/// Renders one [`drift_core::BackgroundTaskInfo`] as a single `/task` listing
+/// line, e.g.:
+/// `task-1 [web_crawl] running   started 2m ago — crawling https://x -> ./y`
+fn render_task_line(task: &drift_core::BackgroundTaskInfo) -> String {
+    use drift_core::BackgroundTaskStatus as Status;
+    match task.status {
+        Status::Running => format!(
+            "{} [{}] running   started {} — {}",
+            task.id,
+            task.kind,
+            humanize_since(task.started_at),
+            task.description
+        ),
+        _ => {
+            let status_label = match task.status {
+                Status::Completed => "completed",
+                Status::Failed => "failed   ",
+                Status::Cancelled => "cancelled",
+                Status::Running => unreachable!(),
+            };
+            let finished = task.finished_at.unwrap_or(task.started_at);
+            let summary = task.result_summary.as_deref().unwrap_or(&task.description);
+            format!(
+                "{} [{}] {} {} — {}",
+                task.id,
+                task.kind,
+                status_label,
+                humanize_since(finished),
+                summary
+            )
+        }
+    }
 }
 
 /// Executes a slash command against the session, returning the reply text.
@@ -455,6 +538,20 @@ pub async fn dispatch(
                     "Turn cancelled.".to_string()
                 }
                 None => "No turn in progress.".to_string(),
+            }
+        }
+        SlashCommand::Task(TaskCommand::List) => {
+            let tasks = state.session_manager.list_background_tasks(session_id).await;
+            if tasks.is_empty() {
+                "No background tasks.".to_string()
+            } else {
+                tasks.iter().map(render_task_line).collect::<Vec<_>>().join("\n")
+            }
+        }
+        SlashCommand::Task(TaskCommand::Cancel { id }) => {
+            match state.session_manager.cancel_background_task(session_id, &id).await {
+                Ok(()) => format!("Cancelled task {id}."),
+                Err(e) => format!("Failed to cancel task {id}: {e}"),
             }
         }
         SlashCommand::Memory(cmd) => {
@@ -697,6 +794,19 @@ mod tests {
     }
 
     #[test]
+    fn parse_slash_task_list_and_cancel() {
+        assert!(matches!(parse_slash("/task"), Some(Ok(SlashCommand::Task(TaskCommand::List)))));
+        assert!(matches!(
+            parse_slash("/task cancel task-3"),
+            Some(Ok(SlashCommand::Task(TaskCommand::Cancel { id }))) if id == "task-3"
+        ));
+        // Missing id after "cancel" is a usage error, not a panic.
+        assert!(matches!(parse_slash("/task cancel"), Some(Err(_))));
+        // Unknown subcommand is also a usage error.
+        assert!(matches!(parse_slash("/task bogus"), Some(Err(_))));
+    }
+
+    #[test]
     fn non_slash_is_none_and_bad_args_are_err() {
         assert!(parse_slash("hello").is_none());
         assert!(matches!(parse_slash("/mark x"), Some(Err(_))));
@@ -711,7 +821,9 @@ mod tests {
         let names: Vec<&str> = specs.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(
             names,
-            vec!["compact", "recent", "mark", "unmark", "help", "memory", "nudge", "cancel"]
+            vec![
+                "compact", "recent", "mark", "unmark", "help", "memory", "nudge", "cancel", "task"
+            ]
         );
     }
 

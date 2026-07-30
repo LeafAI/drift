@@ -10,6 +10,7 @@ use std::sync::Arc;
 use tokio::sync::RwLock;
 use tracing::info;
 
+use crate::background_task::{BackgroundTaskInfo, BackgroundTaskStatus};
 use crate::persistence::{
     ProviderIoEvent, SessionMetadata, SessionStatus, SessionStore, TrajectoryEvent,
 };
@@ -241,17 +242,31 @@ fn fingerprint_message(v: &serde_json::Value) -> u64 {
 pub struct SessionManager {
     sessions: Arc<RwLock<HashMap<SessionId, Session>>>,
     persistence: Option<PersistenceConfig>,
+    /// Runtime-only background task table, one list per session, oldest
+    /// first. Not persisted — same lifetime as `nudges`.
+    background_tasks: Arc<RwLock<HashMap<SessionId, Vec<BackgroundTaskInfo>>>>,
+    /// Monotonic per-session task id counter, keyed by session so ids read
+    /// as "task-1", "task-2", ... within a session regardless of how many
+    /// other sessions exist.
+    background_task_counters: Arc<RwLock<HashMap<SessionId, u64>>>,
 }
 
 impl SessionManager {
     pub fn new() -> Self {
-        Self { sessions: Arc::new(RwLock::new(HashMap::new())), persistence: None }
+        Self {
+            sessions: Arc::new(RwLock::new(HashMap::new())),
+            persistence: None,
+            background_tasks: Arc::new(RwLock::new(HashMap::new())),
+            background_task_counters: Arc::new(RwLock::new(HashMap::new())),
+        }
     }
 
     pub fn with_persistence(base_dir: PathBuf, project_name: String) -> Self {
         Self {
             sessions: Arc::new(RwLock::new(HashMap::new())),
             persistence: Some(PersistenceConfig { base_dir, project_name }),
+            background_tasks: Arc::new(RwLock::new(HashMap::new())),
+            background_task_counters: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -920,6 +935,88 @@ impl SessionManager {
         info!("Closed session: {}", id.0);
         Ok(())
     }
+
+    /// Registers a new running background task for `id`, returning its
+    /// generated session-scoped id (e.g. "task-3") and the
+    /// [`tokio_util::sync::CancellationToken`] a caller can later trip via
+    /// [`cancel_background_task`](Self::cancel_background_task).
+    pub async fn register_background_task(
+        &self,
+        id: &SessionId,
+        kind: &str,
+        description: String,
+    ) -> (String, tokio_util::sync::CancellationToken) {
+        let task_id = {
+            let mut counters = self.background_task_counters.write().await;
+            let counter = counters.entry(id.clone()).or_insert(0);
+            *counter += 1;
+            format!("task-{counter}")
+        };
+
+        let (info, cancel_token) =
+            BackgroundTaskInfo::new(task_id.clone(), kind.to_string(), description);
+
+        let mut tasks = self.background_tasks.write().await;
+        tasks.entry(id.clone()).or_default().push(info);
+
+        (task_id, cancel_token)
+    }
+
+    /// Marks a task's final status and result summary. No-op if the session
+    /// or task id is unknown (e.g. already cleaned up) — callers should not
+    /// treat this as an error.
+    pub async fn complete_background_task(
+        &self,
+        id: &SessionId,
+        task_id: &str,
+        status: BackgroundTaskStatus,
+        summary: Option<String>,
+    ) {
+        let mut tasks = self.background_tasks.write().await;
+        if let Some(list) = tasks.get_mut(id)
+            && let Some(task) = list.iter_mut().find(|t| t.id == task_id)
+        {
+            task.status = status;
+            task.finished_at = Some(chrono::Utc::now());
+            task.result_summary = summary;
+        }
+    }
+
+    /// Returns all tasks (running and finished) recorded for this session,
+    /// oldest first. Empty when the session has no background tasks (or is
+    /// unknown).
+    pub async fn list_background_tasks(&self, id: &SessionId) -> Vec<BackgroundTaskInfo> {
+        let tasks = self.background_tasks.read().await;
+        tasks.get(id).cloned().unwrap_or_default()
+    }
+
+    /// Cancels a running task by id via its `CancellationToken`, marking it
+    /// [`BackgroundTaskStatus::Cancelled`]. Errors if the session has no such
+    /// task id, or if the task is not currently `Running` (already finished).
+    pub async fn cancel_background_task(
+        &self,
+        id: &SessionId,
+        task_id: &str,
+    ) -> Result<(), CoreError> {
+        let mut tasks = self.background_tasks.write().await;
+        let list = tasks
+            .get_mut(id)
+            .ok_or_else(|| CoreError::LoopExecutionError(format!("no such task: {task_id}")))?;
+        let task = list
+            .iter_mut()
+            .find(|t| t.id == task_id)
+            .ok_or_else(|| CoreError::LoopExecutionError(format!("no such task: {task_id}")))?;
+        if task.status != BackgroundTaskStatus::Running {
+            return Err(CoreError::LoopExecutionError(format!(
+                "task {task_id} is not running (status: {:?})",
+                task.status
+            )));
+        }
+        task.cancel_token.cancel();
+        task.status = BackgroundTaskStatus::Cancelled;
+        task.finished_at = Some(chrono::Utc::now());
+        Ok(())
+    }
 }
 
 impl Default for SessionManager {
@@ -930,7 +1027,12 @@ impl Default for SessionManager {
 
 impl Clone for SessionManager {
     fn clone(&self) -> Self {
-        Self { sessions: Arc::clone(&self.sessions), persistence: self.persistence.clone() }
+        Self {
+            sessions: Arc::clone(&self.sessions),
+            persistence: self.persistence.clone(),
+            background_tasks: Arc::clone(&self.background_tasks),
+            background_task_counters: Arc::clone(&self.background_task_counters),
+        }
     }
 }
 
@@ -1839,5 +1941,106 @@ steps:
         let content = std::fs::read_to_string(&msg_path).unwrap();
         assert!(content.contains("msg1"));
         assert!(content.contains("reply"));
+    }
+
+    // ========================================================================
+    // Background task tests
+    // ========================================================================
+
+    #[tokio::test]
+    async fn register_background_task_returns_monotonic_ids_per_session() {
+        let mgr = SessionManager::new();
+        let s = mgr.create_session("t".to_string()).await;
+        let (id1, _token1) =
+            mgr.register_background_task(&s.id, "web_crawl", "crawling a".to_string()).await;
+        let (id2, _token2) =
+            mgr.register_background_task(&s.id, "web_crawl", "crawling b".to_string()).await;
+        assert_eq!(id1, "task-1");
+        assert_eq!(id2, "task-2");
+    }
+
+    #[tokio::test]
+    async fn list_background_tasks_reflects_registration_and_completion() {
+        let mgr = SessionManager::new();
+        let s = mgr.create_session("t".to_string()).await;
+        let (task_id, _token) =
+            mgr.register_background_task(&s.id, "web_crawl", "crawling x".to_string()).await;
+
+        let tasks = mgr.list_background_tasks(&s.id).await;
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].id, task_id);
+        assert_eq!(tasks[0].status, BackgroundTaskStatus::Running);
+        assert!(tasks[0].finished_at.is_none());
+
+        mgr.complete_background_task(
+            &s.id,
+            &task_id,
+            BackgroundTaskStatus::Completed,
+            Some("done".to_string()),
+        )
+        .await;
+
+        let tasks = mgr.list_background_tasks(&s.id).await;
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].status, BackgroundTaskStatus::Completed);
+        assert!(tasks[0].finished_at.is_some());
+        assert_eq!(tasks[0].result_summary.as_deref(), Some("done"));
+    }
+
+    #[tokio::test]
+    async fn complete_background_task_is_noop_for_unknown_id() {
+        let mgr = SessionManager::new();
+        let s = mgr.create_session("t".to_string()).await;
+        // No task registered at all — should not panic.
+        mgr.complete_background_task(&s.id, "task-999", BackgroundTaskStatus::Completed, None)
+            .await;
+        assert!(mgr.list_background_tasks(&s.id).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancel_background_task_flips_status_and_fires_token() {
+        let mgr = SessionManager::new();
+        let s = mgr.create_session("t".to_string()).await;
+        let (task_id, token) =
+            mgr.register_background_task(&s.id, "web_crawl", "crawling x".to_string()).await;
+
+        assert!(!token.is_cancelled());
+        mgr.cancel_background_task(&s.id, &task_id).await.unwrap();
+        assert!(token.is_cancelled());
+
+        let tasks = mgr.list_background_tasks(&s.id).await;
+        assert_eq!(tasks[0].status, BackgroundTaskStatus::Cancelled);
+        assert!(tasks[0].finished_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn cancel_background_task_errors_for_unknown_id() {
+        let mgr = SessionManager::new();
+        let s = mgr.create_session("t".to_string()).await;
+        let result = mgr.cancel_background_task(&s.id, "task-does-not-exist").await;
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn cancel_background_task_errors_for_already_finished_task() {
+        let mgr = SessionManager::new();
+        let s = mgr.create_session("t".to_string()).await;
+        let (task_id, _token) =
+            mgr.register_background_task(&s.id, "web_crawl", "crawling x".to_string()).await;
+        mgr.complete_background_task(&s.id, &task_id, BackgroundTaskStatus::Completed, None).await;
+
+        let result = mgr.cancel_background_task(&s.id, &task_id).await;
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn background_tasks_are_scoped_per_session() {
+        let mgr = SessionManager::new();
+        let s1 = mgr.create_session("a".to_string()).await;
+        let s2 = mgr.create_session("b".to_string()).await;
+        mgr.register_background_task(&s1.id, "web_crawl", "crawling a".to_string()).await;
+
+        assert_eq!(mgr.list_background_tasks(&s1.id).await.len(), 1);
+        assert!(mgr.list_background_tasks(&s2.id).await.is_empty());
     }
 }

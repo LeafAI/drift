@@ -283,6 +283,26 @@ The plan survives session restart.
   plan has no open items or the per-turn iteration limit is reached, at which
   point the turn ends and the unclosed items carry over to the next prompt.
 
+### Slash Commands
+
+Typed as a prompt starting with `/`, these run against the session directly
+instead of going to the LLM: `/compact`, `/recent`, `/mark`/`/unmark`,
+`/memory`, `/nudge`, `/cancel`, `/task`, and `/help` (lists all of them).
+
+**`/task`** manages background tasks — currently just `web_crawl` (see
+below), but any future async tool can register into the same table.
+
+- `/task` — lists every background task for this session (running and
+  finished), oldest first, e.g.:
+  ```
+  task-1 [web_crawl] running   started 2m ago — crawling https://docs.example.com/ -> ./scraped-docs
+  task-2 [web_crawl] completed 5m ago — 23 pages fetched, 2 failed, 4 skipped -> ./old-docs
+  ```
+- `/task cancel <id>` — cancels a running task by id. Cancellation is
+  best-effort: it stops the task from being waited on and reports its
+  outcome, but does not forcibly interrupt an in-flight page fetch or file
+  write already underway.
+
 ## Configuration Files
 
 | File | Purpose | Scope |
@@ -836,19 +856,28 @@ Returns `{ path, content, total_lines, start_line, end_line }`. If `end_line` ex
 |---|---|---|---|
 | `url` | yes | — | Starting URL to crawl from. |
 | `destination` | yes | — | Local directory the file tree is written under. Created if absent. |
-| `max_depth` | no | `2` | Link-hop limit from the start page (0 = only the start page itself). |
-| `max_pages` | no | `50` | Hard cap on total pages fetched, regardless of depth. |
+| `max_depth` | no | unlimited | Link-hop limit from the start page (0 = only the start page itself). Omit for no cap — the crawl follows links until none remain, or until stopped with `/task cancel`. |
+| `max_pages` | no | unlimited | Hard cap on total pages fetched, regardless of depth. Omit for no cap — see `/task cancel` below. |
 | `same_host_only` | no | `true` | Only follow links whose host matches the start URL's host (a `www.` prefix is ignored when comparing hosts). |
 | `to_markdown` | no | `false` | Convert each fetched HTML page to Markdown before writing; other content (CSS, images, etc.) is always written as-is. |
 | `rate_limit_ms` | no | `300` | Delay between successive page fetches, in milliseconds. |
 
 The site's URL path structure is mirrored onto `destination` (e.g. `https://host/guide/intro` →
-`guide/intro.md` when `to_markdown` is true, or `guide/intro.html` otherwise). Returns
-`{ url, destination, pages_fetched, pages_skipped, pages_failed, files, errors }`, where `files` lists
-each successfully written page (`url`, `path`, `status`) and `errors` lists fetch/write failures
-(`url`, `reason`) — a single dead link does not abort the whole crawl. Like `web_fetch`/`web_download`,
-requests to private/loopback/internal addresses are blocked when the server's `block_private_network`
-security setting is enabled, and this check applies to every discovered link, not just the start URL.
+`guide/intro.md` when `to_markdown` is true, or `guide/intro.html` otherwise). Like
+`web_fetch`/`web_download`, requests to private/loopback/internal addresses are blocked when the
+server's `block_private_network` security setting is enabled, and this check applies to every
+discovered link, not just the start URL.
+
+`web_crawl` runs **asynchronously**: unlike every other built-in tool, the call returns immediately
+with `{ status: "started", task_id, note }` rather than waiting for the crawl to finish — a crawl
+with no `max_depth`/`max_pages` cap can run far longer than the per-tool-call timeout applied to
+every other tool, so it's dispatched to a detached background task instead of blocking the turn.
+Use `/task` to check on it (see below); when it finishes (success, failure, or `/task cancel`), a
+one-line `[background task task-N] ...` summary — pages fetched/failed/skipped and the destination,
+or the failure/cancellation reason — is silently appended to the conversation's message history.
+This does **not** trigger a fresh LLM turn on its own; the model sees the outcome the next time
+it's actually queried (e.g. your next message). A human watching the client UI additionally gets an
+immediate real-time notification when the crawl completes, independent of when the model next runs.
 
 ### 2. LLM-Driven Tool Calling (Conversation)
 

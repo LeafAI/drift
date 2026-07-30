@@ -368,14 +368,22 @@ pub const PLAN_TOOL_NAME: &str = "plan";
 pub const COMPACT_TOOL_NAME: &str = "compact";
 /// Tool name surfaced to the LLM for the delayed-wakeup tool.
 pub const SCHEDULE_WAKEUP_TOOL_NAME: &str = "schedule_wakeup";
+/// Tool name surfaced to the LLM for the background website-crawl tool.
+pub const WEB_CRAWL_TOOL_NAME: &str = "web_crawl";
 
-/// True for tools that are schema-only and intercepted in the loop rather than
-/// dispatched through the `ToolRegistry`.
+/// True for tools intercepted in the loop rather than run through the normal
+/// synchronous `ToolRegistry` dispatch path. Most of these (`ask_user`,
+/// `plan`, `compact`, `schedule_wakeup`) are schema-only and have no
+/// `ToolRegistry` entry at all. `web_crawl` is the exception: it stays
+/// registered in the `ToolRegistry` as before (so its normal permission
+/// checks and schema still apply), but is intercepted here so its actual
+/// execution can be spawned in the background instead of blocking the turn.
 pub fn is_special_tool(name: &str) -> bool {
     name == ASK_USER_TOOL_NAME
         || name == PLAN_TOOL_NAME
         || name == COMPACT_TOOL_NAME
         || name == SCHEDULE_WAKEUP_TOOL_NAME
+        || name == WEB_CRAWL_TOOL_NAME
 }
 
 pub fn compact_tool_description() -> &'static str {
@@ -1370,6 +1378,7 @@ mod schema_tests {
     fn is_special_tool_matches_both() {
         assert!(is_special_tool("ask_user"));
         assert!(is_special_tool("plan"));
+        assert!(is_special_tool("web_crawl"));
         assert!(!is_special_tool("file_read"));
     }
 }

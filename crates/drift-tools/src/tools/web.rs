@@ -354,12 +354,6 @@ impl Tool for WebDownloadTool {
     }
 }
 
-/// Maximum total pages fetched per crawl, used when `max_pages` is omitted.
-const DEFAULT_MAX_PAGES: u32 = 50;
-
-/// Maximum link-hop depth from the start page, used when `max_depth` is omitted.
-const DEFAULT_MAX_DEPTH: u32 = 2;
-
 /// Delay between successive page fetches, used when `rate_limit_ms` is omitted.
 const DEFAULT_RATE_LIMIT_MS: u64 = 300;
 
@@ -455,7 +449,8 @@ fn url_to_relative_path(url: &url::Url, to_markdown: bool) -> Option<std::path::
         }
     }
 
-    let index_filename = || if to_markdown { "index.md".to_string() } else { "index.html".to_string() };
+    let index_filename =
+        || if to_markdown { "index.md".to_string() } else { "index.html".to_string() };
 
     if segments.is_empty() {
         segments.push(index_filename());
@@ -470,8 +465,7 @@ fn url_to_relative_path(url: &url::Url, to_markdown: bool) -> Option<std::path::
                 Some((stem, ext)) if !stem.is_empty() => (stem.to_string(), Some(ext.to_string())),
                 _ => (name, None),
             };
-            let is_html_like =
-                matches!(ext.as_deref(), None | Some("html") | Some("htm"));
+            let is_html_like = matches!(ext.as_deref(), None | Some("html") | Some("htm"));
             let new_name = if to_markdown && is_html_like {
                 format!("{}.md", stem)
             } else if let Some(ext) = ext {
@@ -596,11 +590,11 @@ impl Tool for WebCrawlTool {
                 },
                 "max_depth": {
                     "type": "integer",
-                    "description": "Link-hop limit from the start page (0 = only the start page itself). Default 2."
+                    "description": "Link-hop limit from the start page (0 = only the start page itself). Unlimited by default (crawls until no new same-host links remain, or /task cancel is used to stop it)."
                 },
                 "max_pages": {
                     "type": "integer",
-                    "description": "Hard cap on total pages fetched, regardless of depth. Default 50."
+                    "description": "Hard cap on total pages fetched, regardless of depth. Unlimited by default (crawls until no new same-host links remain, or /task cancel is used to stop it)."
                 },
                 "same_host_only": {
                     "type": "boolean",
@@ -649,8 +643,13 @@ impl Tool for WebCrawlTool {
             ))));
         }
 
-        let max_depth = input.get("max_depth").and_then(|v| v.as_u64()).unwrap_or(DEFAULT_MAX_DEPTH as u64) as u32;
-        let max_pages = input.get("max_pages").and_then(|v| v.as_u64()).unwrap_or(DEFAULT_MAX_PAGES as u64).max(1) as u32;
+        // `None` means unlimited: no server-imposed cap on crawl depth or
+        // page count. `/task cancel` is the intended stop mechanism for a
+        // crawl that turns out larger than expected.
+        let max_depth: Option<u32> =
+            input.get("max_depth").and_then(|v| v.as_u64()).map(|v| v as u32);
+        let max_pages: Option<u32> =
+            input.get("max_pages").and_then(|v| v.as_u64()).map(|v| (v as u32).max(1));
         let same_host_only = input.get("same_host_only").and_then(|v| v.as_bool()).unwrap_or(true);
         let to_markdown = input.get("to_markdown").and_then(|v| v.as_bool()).unwrap_or(false);
         let rate_limit_ms =
@@ -665,9 +664,13 @@ impl Tool for WebCrawlTool {
                 e
             ))
         })?;
-        let dest_dir_canonical = dest_dir
-            .canonicalize()
-            .map_err(|e| ToolError::ExecutionError(format!("failed to resolve destination directory {}: {}", dest_dir.display(), e)))?;
+        let dest_dir_canonical = dest_dir.canonicalize().map_err(|e| {
+            ToolError::ExecutionError(format!(
+                "failed to resolve destination directory {}: {}",
+                dest_dir.display(),
+                e
+            ))
+        })?;
 
         let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut queue: std::collections::VecDeque<(url::Url, u32)> =
@@ -682,7 +685,9 @@ impl Tool for WebCrawlTool {
             if visited.contains(&key) {
                 continue;
             }
-            if fetched >= max_pages {
+            if let Some(cap) = max_pages
+                && fetched >= cap
+            {
                 skipped += 1;
                 continue;
             }
@@ -757,11 +762,7 @@ impl Tool for WebCrawlTool {
 
             let content = if to_markdown { html_to_markdown(&body) } else { body.clone() };
             std::fs::write(&out_path, &content).map_err(|e| {
-                ToolError::ExecutionError(format!(
-                    "failed to write {}: {}",
-                    out_path.display(),
-                    e
-                ))
+                ToolError::ExecutionError(format!("failed to write {}: {}", out_path.display(), e))
             })?;
 
             files.push(serde_json::json!({
@@ -770,7 +771,7 @@ impl Tool for WebCrawlTool {
                 "status": status
             }));
 
-            if depth < max_depth {
+            if max_depth.is_none_or(|cap| depth < cap) {
                 for link in extract_links(&body, &url) {
                     if same_host_only && !same_host(&link, &start_url) {
                         skipped += 1;
@@ -1272,5 +1273,24 @@ mod tests {
                 // Network not available in CI / offline — skip
             }
         }
+    }
+
+    #[test]
+    fn test_web_crawl_omitted_max_depth_and_max_pages_parses_and_runs() {
+        // No `max_depth`/`max_pages` set at all — confirms the omitted-field
+        // (unlimited/`None`) path parses correctly and the crawl still
+        // terminates rather than looping forever, without depending on
+        // network access or the size of a real site's link graph: the SSRF
+        // guard rejects the single start URL deterministically before any
+        // link extraction happens, so the queue never grows past one entry.
+        let dir = tempdir().unwrap();
+        let input = serde_json::json!({
+            "url": "http://127.0.0.1:1/unreachable",
+            "destination": dir.path().to_str().unwrap()
+        });
+        let result = WebCrawlTool::new(true).execute(&input, &SessionContext::test()).unwrap();
+        assert_eq!(result["pages_fetched"].as_u64().unwrap(), 0);
+        assert_eq!(result["pages_failed"].as_u64().unwrap(), 1);
+        assert_eq!(result["pages_skipped"].as_u64().unwrap(), 0);
     }
 }
