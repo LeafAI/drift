@@ -266,8 +266,7 @@ fn create_text_content_block(text: String) -> ContentBlock {
 /// items and no explicit `/nudge plan-not-empty` is configured. Phrased to
 /// let a model that's genuinely waiting on the user say so explicitly,
 /// rather than assuming it simply lost track of the plan.
-pub(crate) const DEFAULT_PLAN_CONTINUATION_PROMPT: &str =
-    "You have open plan items remaining. If you're intentionally waiting for \
+pub(crate) const DEFAULT_PLAN_CONTINUATION_PROMPT: &str = "You have open plan items remaining. If you're intentionally waiting for \
      user input or a decision, say so explicitly; otherwise continue working \
      through the plan.";
 
@@ -921,9 +920,7 @@ impl AcpServer {
                             // `session/request_permission`) must be forwarded to
                             // the awaiting task; dropping the router cancels its
                             // oneshot and the request fails with "never received".
-                            Dispatch::Response(result, router) => {
-                                router.route_with_result(result)
-                            }
+                            Dispatch::Response(result, router) => router.route_with_result(result),
                             // Unhandled requests/notifications are fire-and-forget:
                             // erroring on them breaks session resume where clients
                             // may replay cached dispatches the server no longer
@@ -2557,6 +2554,35 @@ impl AcpServer {
                     Err(e) => err_result(e),
                 }
             }
+            n if n == drift_tools::WEB_CRAWL_TOOL_NAME => {
+                let description = format!(
+                    "crawling {} -> {}",
+                    tc.arguments.get("url").and_then(|v| v.as_str()).unwrap_or("?"),
+                    tc.arguments.get("destination").and_then(|v| v.as_str()).unwrap_or("?"),
+                );
+                let (task_id, cancel_token) = state
+                    .session_manager
+                    .register_background_task(session_id, "web_crawl", description)
+                    .await;
+                Self::spawn_web_crawl(
+                    state.clone(),
+                    session_id.clone(),
+                    tc.arguments.clone(),
+                    task_id.clone(),
+                    cancel_token,
+                );
+                ToolResult {
+                    name: tc.name.clone(),
+                    content: serde_json::json!({
+                        "status": "started",
+                        "task_id": task_id,
+                        "note": "Crawling in the background; use /task to check progress. \
+                                 Results will be added to the conversation when it finishes."
+                    }),
+                    is_error: false,
+                    id: tc.id.clone(),
+                }
+            }
             _ => err_result(format!("not a special tool: {}", tc.name)),
         }
     }
@@ -2719,6 +2745,120 @@ impl AcpServer {
 
             if req.recurring {
                 Self::spawn_scheduled_wakeup(state, session_id, req);
+            }
+        });
+    }
+
+    /// Spawns the background task that actually runs a `web_crawl` special
+    /// tool call: the crawl runs on a blocking thread via the same
+    /// permission-checked `execute_checked_with` path a synchronous tool call
+    /// would have gone through (`check_set = None`, matching
+    /// `execute_tool_calls_inner`'s no-`ask`-overlay case — `web_crawl`'s
+    /// permissions were already resolved before this special-tool dispatch),
+    /// just off the turn's critical path so it isn't subject to the per-tool
+    /// timeout and doesn't block the client.
+    ///
+    /// Cancellation via `/task cancel` is best-effort, not mid-page:
+    /// `tokio::select!` races the crawl's `JoinHandle` against
+    /// `cancel_token.cancelled()`, so cancelling stops *waiting* for the
+    /// crawl but does not interrupt whatever HTTP request or file write is
+    /// already in progress inside the `spawn_blocking` closure — that
+    /// closure keeps running to completion in the background (its result is
+    /// simply discarded). Tighter cancellation (interrupting between pages)
+    /// would require threading the `CancellationToken` into
+    /// `WebCrawlTool::execute`'s loop itself; out of scope for this
+    /// iteration.
+    ///
+    /// On completion (success, failure, or cancellation), the task's status
+    /// is recorded via `complete_background_task`, a one-line summary is
+    /// silently appended to the session's message history as a new
+    /// `Message::User` (Option A: no automatic re-trigger of
+    /// `run_tool_calling_loop` — the model sees the outcome on its next
+    /// actual turn), and a lightweight `AgentThoughtChunk` notification is
+    /// sent immediately over the live connection (if any) so a human
+    /// watching the client UI sees completion in real time.
+    fn spawn_web_crawl(
+        state: ServerState,
+        session_id: DriftSessionId,
+        tool_args: serde_json::Value,
+        task_id: String,
+        cancel_token: tokio_util::sync::CancellationToken,
+    ) {
+        tokio::spawn(async move {
+            let registry = Arc::clone(&state.tool_registry);
+            let ctx = Self::make_session_context(&state, &session_id).await;
+
+            let crawl_args = tool_args.clone();
+            let crawl = tokio::task::spawn_blocking(move || {
+                registry.execute_checked_with(
+                    drift_tools::WEB_CRAWL_TOOL_NAME,
+                    &crawl_args,
+                    None,
+                    &ctx,
+                )
+            });
+
+            let outcome: Result<serde_json::Value, String> = tokio::select! {
+                result = crawl => match result {
+                    Ok(Ok(value)) => Ok(value),
+                    Ok(Err(e)) => Err(e.to_string()),
+                    Err(join_err) => Err(format!("crawl task panicked: {join_err}")),
+                },
+                _ = cancel_token.cancelled() => Err("cancelled by /task cancel".to_string()),
+            };
+
+            let (status, summary) = match &outcome {
+                Ok(value) => (
+                    drift_core::BackgroundTaskStatus::Completed,
+                    format!(
+                        "web_crawl [{task_id}] finished: {} pages fetched, {} failed, {} skipped -> {}",
+                        value.get("pages_fetched").cloned().unwrap_or_default(),
+                        value.get("pages_failed").cloned().unwrap_or_default(),
+                        value.get("pages_skipped").cloned().unwrap_or_default(),
+                        value.get("destination").cloned().unwrap_or_default(),
+                    ),
+                ),
+                Err(e) if e.starts_with("cancelled") => (
+                    drift_core::BackgroundTaskStatus::Cancelled,
+                    format!("web_crawl [{task_id}] cancelled."),
+                ),
+                Err(e) => (
+                    drift_core::BackgroundTaskStatus::Failed,
+                    format!("web_crawl [{task_id}] failed: {e}"),
+                ),
+            };
+
+            state
+                .session_manager
+                .complete_background_task(&session_id, &task_id, status, Some(summary.clone()))
+                .await;
+
+            // Option A: silently append to history, no LLM re-trigger.
+            if let Err(e) = state
+                .session_manager
+                .add_message(
+                    &session_id,
+                    Message::User(format!("[background task {task_id}] {summary}").into()),
+                )
+                .await
+            {
+                tracing::warn!(
+                    "web_crawl: failed to append background task summary for session {}: {}",
+                    session_id.0,
+                    e
+                );
+            }
+
+            // Lightweight, immediate notification for a human watching the
+            // client — independent of whether/when the model is next queried.
+            if let Some(connection) = state.connections.lock().await.get(&session_id.0).cloned() {
+                let notification = SessionNotification::new(
+                    SessionId::new(session_id.0.clone()),
+                    SessionUpdate::AgentThoughtChunk(ContentChunk::new(create_text_content_block(
+                        summary,
+                    ))),
+                );
+                let _ = connection.send_notification(notification);
             }
         });
     }
@@ -10601,6 +10741,77 @@ steps:
         );
     }
 
+    // ========================================================================
+    // web_crawl special-tool tests
+    // ========================================================================
+
+    #[tokio::test]
+    async fn web_crawl_special_tool_returns_immediately_with_task_id_without_blocking() {
+        // The whole point of making web_crawl a special tool: the call must
+        // return right away with a task id (the crawl itself runs in a
+        // detached background task), never blocking the turn on network I/O.
+        // A start URL that resolves to a black-hole address (TEST-NET-1,
+        // RFC 5737) means the background crawl itself will fail quickly too,
+        // but critically the *call under test* must not wait for that.
+        let tc = drift_provider::ToolCall {
+            id: Some("call-1".into()),
+            name: drift_tools::WEB_CRAWL_TOOL_NAME.to_string(),
+            arguments: serde_json::json!({
+                "url": "http://192.0.2.1/",
+                "destination": "/tmp/drift-web-crawl-test-dest"
+            }),
+        };
+        let provider: Arc<tokio::sync::Mutex<dyn TextGenerator>> =
+            Arc::new(tokio::sync::Mutex::new(MockProvider::new(vec![])));
+        let mut registry = ToolRegistry::new();
+        registry.register(
+            drift_tools::WEB_CRAWL_TOOL_NAME,
+            drift_tools::tools::web::WebCrawlTool::new(true),
+        );
+        let session_manager = make_session_manager();
+        let session = session_manager.create_session("t".to_string()).await;
+        let state = ServerState {
+            provider,
+            tool_registry: Arc::new(registry),
+            mcp_client_manager: Arc::new(McpClientManager::new()),
+            session_manager: session_manager.clone(),
+            acp_binding: AcpBinding::with_shared(Arc::new(session_manager.clone())),
+            workflow_definition: None,
+            preload_session_id: None,
+            stream: false,
+            compaction: CompactionConfig::default(),
+            context_window: 0,
+            cancellations: Default::default(),
+            connections: Default::default(),
+            turn_timeout: None,
+            model: String::new(),
+            permissions: Default::default(),
+            system_prompt: String::new(),
+            memory: MemoryBinding::empty(),
+            tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+        };
+
+        let start = std::time::Instant::now();
+        let result = AcpServer::execute_special_tool(&state, &session.id, &None, &None, &tc).await;
+        let elapsed = start.elapsed();
+
+        assert!(!result.is_error, "starting a crawl must succeed: {:?}", result.content);
+        assert_eq!(result.content["status"], "started");
+        assert!(
+            result.content["task_id"].as_str().is_some(),
+            "response must carry a task_id: {:?}",
+            result.content
+        );
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "execute_special_tool must return immediately, took {elapsed:?}"
+        );
+
+        let tasks = session_manager.list_background_tasks(&session.id).await;
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].kind, "web_crawl");
+    }
+
     #[tokio::test]
     async fn schedule_wakeup_fires_and_injects_a_new_user_turn() {
         // The actual bug being fixed: without a real scheduler, the prompt
@@ -11200,7 +11411,9 @@ steps:
         let msgs = session_manager.get_messages(&sid).await.unwrap();
         let continuations = msgs
             .iter()
-            .filter(|m| matches!(m, Message::User(u) if u.content == DEFAULT_PLAN_CONTINUATION_PROMPT))
+            .filter(
+                |m| matches!(m, Message::User(u) if u.content == DEFAULT_PLAN_CONTINUATION_PROMPT),
+            )
             .count();
         assert_eq!(continuations, 1, "expected exactly one default continuation, got {msgs:?}");
     }

@@ -6,6 +6,7 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub mod background_task;
 pub mod compaction;
 pub mod memory;
 pub mod observers;
@@ -16,6 +17,7 @@ pub mod session;
 pub mod workflow;
 pub mod workflow_validation;
 
+pub use background_task::{BackgroundTaskInfo, BackgroundTaskStatus};
 pub use memory::{MemoryEntry, MemoryManager};
 pub use observers::{LoggingObserver, StepContext, StepObserver};
 pub use permissions::{Permission, PermissionError, PermissionSet};
