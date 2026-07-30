@@ -5,7 +5,7 @@
 //! effect against the session and returns the reply text streamed back to the
 //! client. [`command_specs`] is the advertised command list.
 
-use crate::acp_server::{AcpServer, ServerState};
+use crate::acp_server::{AcpServer, DEFAULT_PLAN_CONTINUATION_PROMPT, ServerState};
 use agent_client_protocol::schema::v1::{
     AvailableCommand, AvailableCommandInput, SessionNotification, UnstructuredCommandInput,
 };
@@ -97,8 +97,11 @@ fn nudge_usage() -> String {
      the :sec suffix, also cancel a generation that returns nothing within sec \
      seconds (sec > 0) and send <prompt> as a fresh request; \
      /nudge 429 <prompt> — when the provider rejects a request with \
-     HTTP 429, back off exponentially, then send <prompt> and retry. \
-     The two conditions are independent and may be configured together."
+     HTTP 429, back off exponentially, then send <prompt> and retry; \
+     /nudge plan-not-empty-once — a lighter opt-in toggle (no <prompt> needed): \
+     the first time a turn stalls with open plan items, send a single built-in \
+     reminder and continue, at most once per turn. All three conditions are \
+     independent and may be configured together."
         .to_string()
 }
 
@@ -106,6 +109,11 @@ fn nudge_usage() -> String {
 /// the optional `:sec` suffix (a positive integer, `plan-not-empty` only)
 /// becomes the timeout. The legacy `{...}`-braced forms are still accepted.
 /// `None` (a usage error) for unknown tokens and malformed suffixes.
+///
+/// `plan-not-empty-once` is deliberately *not* recognized here: unlike the
+/// other conditions it takes no `<prompt>` argument, so it's special-cased
+/// directly in `parse_slash`'s `"nudge"` arm (alongside `off`) rather than
+/// going through this prompt-requiring path.
 fn parse_nudge_condition(token: &str) -> Option<(NudgeCondition, Option<u64>)> {
     let bare = token.strip_prefix('{').and_then(|t| t.strip_suffix('}')).unwrap_or(token);
     match bare {
@@ -126,6 +134,7 @@ fn nudge_condition_token(condition: NudgeCondition) -> &'static str {
     match condition {
         NudgeCondition::PlanNotEmpty => "plan-not-empty",
         NudgeCondition::RateLimited => "429",
+        NudgeCondition::PlanNotEmptyOnce => "plan-not-empty-once",
     }
 }
 
@@ -291,6 +300,18 @@ pub fn parse_slash(text: &str) -> Option<Result<SlashCommand, String>> {
             if args == "off" || args == "disable" {
                 return Some(Ok(SlashCommand::Nudge(NudgeCommand::Off)));
             }
+            // No-argument toggle: unlike `plan-not-empty`/`429`, this one
+            // never takes a user-supplied prompt -- it always sends the
+            // built-in `DEFAULT_PLAN_CONTINUATION_PROMPT` text, so it's
+            // special-cased here rather than going through the generic
+            // `<prompt>`-requiring path below.
+            if args == "plan-not-empty-once" {
+                return Some(Ok(SlashCommand::Nudge(NudgeCommand::Set {
+                    condition: NudgeCondition::PlanNotEmptyOnce,
+                    prompt: DEFAULT_PLAN_CONTINUATION_PROMPT.to_string(),
+                    timeout_secs: None,
+                })));
+            }
             let (cond_token, prompt) = match args.split_once(char::is_whitespace) {
                 Some((c, p)) => (c, p.trim()),
                 None => (args, ""),
@@ -419,30 +440,61 @@ fn humanize_since(since: chrono::DateTime<chrono::Utc>) -> String {
     }
 }
 
+/// Renders a task's live [`drift_core::ProgressHandle`] snapshot (if any) as
+/// a short human-readable suffix, e.g. `\" (fetched: 3, pending: 12)\"`. Keys
+/// are read generically off the JSON object -- this isn't `web_crawl`-
+/// specific -- so any future async tool's progress reports render the same
+/// way as long as they're a flat object of scalar fields. Returns an empty
+/// string when there's no progress yet, or it isn't a JSON object.
+fn render_progress_suffix(task: &drift_core::BackgroundTaskInfo) -> String {
+    let Some(value) = task.progress.read().unwrap().clone() else {
+        return String::new();
+    };
+    let Some(obj) = value.as_object() else {
+        return String::new();
+    };
+    if obj.is_empty() {
+        return String::new();
+    }
+    let fields = obj
+        .iter()
+        .map(|(k, v)| format!("{k}: {}", v.as_str().map(str::to_string).unwrap_or(v.to_string())))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(" ({fields})")
+}
+
 /// Renders one [`drift_core::BackgroundTaskInfo`] as a single `/task` listing
-/// line, e.g.:
-/// `task-1 [web_crawl] running   started 2m ago — crawling https://x -> ./y`
+/// item: a Markdown bullet with the id and kind backtick-quoted (matching the
+/// convention used elsewhere, e.g. [`render_help_item`]), e.g.:
+/// `- \`task-1\` [\`web_crawl\`] running, started 2m ago (fetched: 3, pending: 12) — crawling https://x -> ./y`
+///
+/// `Cancelled` tasks are handled defensively but never actually reach here in
+/// practice: [`drift_core::SessionManager::cancel_background_task`] removes a
+/// task from the list the moment it's cancelled rather than retaining it with
+/// a `Cancelled` status, so `list_background_tasks` never returns one.
 fn render_task_line(task: &drift_core::BackgroundTaskInfo) -> String {
     use drift_core::BackgroundTaskStatus as Status;
     match task.status {
         Status::Running => format!(
-            "{} [{}] running   started {} — {}",
+            "- `{}` [`{}`] running, started {}{} — {}",
             task.id,
             task.kind,
             humanize_since(task.started_at),
+            render_progress_suffix(task),
             task.description
         ),
-        _ => {
+        Status::Completed | Status::Failed | Status::Cancelled => {
             let status_label = match task.status {
                 Status::Completed => "completed",
-                Status::Failed => "failed   ",
+                Status::Failed => "failed",
                 Status::Cancelled => "cancelled",
                 Status::Running => unreachable!(),
             };
             let finished = task.finished_at.unwrap_or(task.started_at);
             let summary = task.result_summary.as_deref().unwrap_or(&task.description);
             format!(
-                "{} [{}] {} {} — {}",
+                "- `{}` [`{}`] {}, finished {} — {}",
                 task.id,
                 task.kind,
                 status_label,
@@ -545,7 +597,9 @@ pub async fn dispatch(
             if tasks.is_empty() {
                 "No background tasks.".to_string()
             } else {
-                tasks.iter().map(render_task_line).collect::<Vec<_>>().join("\n")
+                let mut out = String::from("## Background Tasks\n\n");
+                out.push_str(&tasks.iter().map(render_task_line).collect::<Vec<_>>().join("\n"));
+                out
             }
         }
         SlashCommand::Task(TaskCommand::Cancel { id }) => {
@@ -597,6 +651,11 @@ pub async fn dispatch(
                     (NudgeCondition::RateLimited, _) => format!(
                         "Nudge enabled: on {token}, drift backs off (1s/2s/4s cap) and retries \
                          with your prompt."
+                    ),
+                    (NudgeCondition::PlanNotEmptyOnce, _) => format!(
+                        "Nudge enabled: the first time a turn stalls with open plan items, \
+                         {token} sends a single built-in reminder and continues, at most once \
+                         per turn."
                     ),
                 }
             }
@@ -804,6 +863,50 @@ mod tests {
         assert!(matches!(parse_slash("/task cancel"), Some(Err(_))));
         // Unknown subcommand is also a usage error.
         assert!(matches!(parse_slash("/task bogus"), Some(Err(_))));
+    }
+
+    #[test]
+    fn render_task_line_produces_a_markdown_bullet() {
+        use drift_core::{BackgroundTaskInfo, BackgroundTaskStatus};
+
+        let (mut running, _token, _progress) = BackgroundTaskInfo::new(
+            "task-1".to_string(),
+            "web_crawl".to_string(),
+            "crawling https://x -> ./y".to_string(),
+        );
+        let line = render_task_line(&running);
+        assert!(line.starts_with("- `task-1` [`web_crawl`] running"), "got: {line}");
+        assert!(line.contains("crawling https://x -> ./y"));
+
+        running.status = BackgroundTaskStatus::Completed;
+        running.finished_at = Some(chrono::Utc::now());
+        running.result_summary = Some("done".to_string());
+        let line = render_task_line(&running);
+        assert!(line.starts_with("- `task-1` [`web_crawl`] completed"), "got: {line}");
+        assert!(line.contains("done"));
+    }
+
+    #[test]
+    fn render_task_line_shows_live_progress_while_running() {
+        use drift_core::BackgroundTaskInfo;
+
+        let (running, _token, progress) = BackgroundTaskInfo::new(
+            "task-1".to_string(),
+            "web_crawl".to_string(),
+            "crawling https://x -> ./y".to_string(),
+        );
+
+        // No progress reported yet: no parenthesized suffix at all.
+        let line = render_task_line(&running);
+        assert!(!line.contains('('), "got: {line}");
+
+        *progress.write().unwrap() =
+            Some(serde_json::json!({ "fetched": 3, "pending": 12, "failed": 0, "skipped": 1 }));
+        let line = render_task_line(&running);
+        assert!(line.contains("fetched: 3"), "got: {line}");
+        assert!(line.contains("pending: 12"), "got: {line}");
+        assert!(line.contains("failed: 0"), "got: {line}");
+        assert!(line.contains("skipped: 1"), "got: {line}");
     }
 
     #[test]
@@ -1071,6 +1174,29 @@ mod tests {
             parse_slash("/nudge"),
             Some(Ok(SlashCommand::Nudge(NudgeCommand::Status)))
         ));
+    }
+
+    #[test]
+    fn parses_nudge_plan_not_empty_once_bare_toggle() {
+        // Unlike `plan-not-empty`/`429`, this condition takes no <prompt> --
+        // it always uses the built-in DEFAULT_PLAN_CONTINUATION_PROMPT text.
+        let cmd = parse_slash("/nudge plan-not-empty-once");
+        match &cmd {
+            Some(Ok(SlashCommand::Nudge(NudgeCommand::Set {
+                condition,
+                prompt,
+                timeout_secs,
+            }))) => {
+                assert_eq!(*condition, NudgeCondition::PlanNotEmptyOnce);
+                assert_eq!(prompt, crate::acp_server::DEFAULT_PLAN_CONTINUATION_PROMPT);
+                assert_eq!(*timeout_secs, None);
+            }
+            _ => panic!("Expected Nudge Set for plan-not-empty-once, got {:?}", cmd),
+        }
+        // Trailing text after the bare toggle is not accepted -- it's not a
+        // <prompt>-taking condition, so anything extra falls through to the
+        // generic parser and fails as an unrecognized condition token.
+        assert!(matches!(parse_slash("/nudge plan-not-empty-once extra text"), Some(Err(_))));
     }
 
     #[test]

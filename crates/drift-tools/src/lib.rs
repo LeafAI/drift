@@ -64,6 +64,16 @@ pub(crate) fn fs_write_perm(input: &serde_json::Value, field: &str) -> Vec<Permi
     }
 }
 
+/// Callback a long-running synchronous tool can invoke to report
+/// intermediate progress (e.g. "fetched 3 pages, 12 pending") while it's
+/// still executing. Deliberately a plain `Fn`, not a channel/tokio type:
+/// `drift-tools` has no async runtime dependency for this, and a caller
+/// running the tool on a blocking thread (as background tasks do) can
+/// safely call this synchronously -- typically it just writes into a
+/// shared `RwLock` cell the caller reads from elsewhere (see
+/// `drift_core::background_task::ProgressHandle`).
+pub type ProgressSink<'a> = &'a (dyn Fn(serde_json::Value) + Send + Sync);
+
 pub trait Tool: Sync + Send {
     fn name(&self) -> &str;
     fn description(&self) -> &str;
@@ -100,6 +110,24 @@ pub trait Tool: Sync + Send {
         ctx: &SessionContext,
     ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
         self.execute(input, ctx)
+    }
+
+    /// Executes the tool with access to both the active [`PermissionSet`]
+    /// and an optional [`ProgressSink`] the tool may call zero or more
+    /// times before returning to report live progress.
+    ///
+    /// Defaults to [`Tool::execute_with_permissions`], ignoring `progress` --
+    /// existing tools and callers are entirely unaffected. Only tools whose
+    /// `execute` runs a long internal loop worth reporting on (currently
+    /// `web_crawl`) override this.
+    fn execute_with_progress(
+        &self,
+        input: &serde_json::Value,
+        permissions: Option<&PermissionSet>,
+        ctx: &SessionContext,
+        _progress: Option<ProgressSink<'_>>,
+    ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+        self.execute_with_permissions(input, permissions, ctx)
     }
 }
 
@@ -249,13 +277,29 @@ impl ToolRegistry {
         check_set: Option<&PermissionSet>,
         ctx: &SessionContext,
     ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+        self.execute_checked_with_progress(name, input, check_set, ctx, None)
+    }
+
+    /// Like [`execute_checked_with`](Self::execute_checked_with) but also
+    /// threads an optional [`ProgressSink`] through to the tool, which it may
+    /// call zero or more times before returning to report live progress
+    /// (e.g. `web_crawl`'s fetched/pending counts). `progress = None` behaves
+    /// identically to `execute_checked_with`.
+    pub fn execute_checked_with_progress(
+        &self,
+        name: &str,
+        input: &serde_json::Value,
+        check_set: Option<&PermissionSet>,
+        ctx: &SessionContext,
+        progress: Option<ProgressSink<'_>>,
+    ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
         let tool = self.get(name).ok_or_else(|| {
             Box::new(ToolError::ToolNotFound(name.to_string()))
                 as Box<dyn std::error::Error + Send + Sync>
         })?;
         self.check_tool_permissions_with(name, input, check_set)
             .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
-        tool.execute_with_permissions(input, self.permissions.as_ref(), ctx)
+        tool.execute_with_progress(input, self.permissions.as_ref(), ctx, progress)
     }
 
     /// Returns the permissions a tool requires for `input`, or an empty vec when

@@ -101,6 +101,14 @@ pub enum NudgeCondition {
     PlanNotEmpty,
     /// The provider rejected the last request with HTTP 429 (rate limited).
     RateLimited,
+    /// Like `PlanNotEmpty`, but fires at most once per turn regardless of how
+    /// many consecutive no-tool-call responses occur, rather than repeating
+    /// on every stall. Disabled by default: unlike `PlanNotEmpty` (which
+    /// repeats every stall once configured), this is the one-shot "maybe the
+    /// model just lost track of its plan" nudge -- opt-in via
+    /// `/nudge plan-not-empty-once <prompt>` so it never fires unless a user
+    /// explicitly wants it.
+    PlanNotEmptyOnce,
 }
 
 /// Per-session auto-nudge setting, configured via `/nudge`. When the model
@@ -960,15 +968,20 @@ impl SessionManager {
     }
 
     /// Registers a new running background task for `id`, returning its
-    /// generated session-scoped id (e.g. "task-3") and the
+    /// generated session-scoped id (e.g. "task-3"), the
     /// [`tokio_util::sync::CancellationToken`] a caller can later trip via
-    /// [`cancel_background_task`](Self::cancel_background_task).
+    /// [`cancel_background_task`](Self::cancel_background_task), and the
+    /// [`crate::background_task::ProgressHandle`] the caller should hand to
+    /// the running task so it can report live progress (e.g. fetched/pending
+    /// counts) back without any channel/tokio plumbing -- just a shared
+    /// `RwLock` cell the task writes into and `/task` reads from.
     pub async fn register_background_task(
         &self,
         id: &SessionId,
         kind: &str,
         description: String,
-    ) -> (String, tokio_util::sync::CancellationToken) {
+    ) -> (String, tokio_util::sync::CancellationToken, crate::background_task::ProgressHandle)
+    {
         let task_id = {
             let mut counters = self.background_task_counters.write().await;
             let counter = counters.entry(id.clone()).or_insert(0);
@@ -976,13 +989,13 @@ impl SessionManager {
             format!("task-{counter}")
         };
 
-        let (info, cancel_token) =
+        let (info, cancel_token, progress) =
             BackgroundTaskInfo::new(task_id.clone(), kind.to_string(), description);
 
         let mut tasks = self.background_tasks.write().await;
         tasks.entry(id.clone()).or_default().push(info);
 
-        (task_id, cancel_token)
+        (task_id, cancel_token, progress)
     }
 
     /// Marks a task's final status and result summary. No-op if the session
@@ -1013,9 +1026,17 @@ impl SessionManager {
         tasks.get(id).cloned().unwrap_or_default()
     }
 
-    /// Cancels a running task by id via its `CancellationToken`, marking it
-    /// [`BackgroundTaskStatus::Cancelled`]. Errors if the session has no such
-    /// task id, or if the task is not currently `Running` (already finished).
+    /// Cancels a running task by id via its `CancellationToken` and removes
+    /// it from the session's task list immediately -- a cancelled task has
+    /// no useful history to keep around (unlike `Completed`/`Failed`, there
+    /// is no result to inspect), so `/task` simply stops listing it rather
+    /// than retaining a `Cancelled` entry. The background job's own
+    /// eventual `complete_background_task` call (once its `tokio::select!`
+    /// observes the cancellation) becomes a no-op against the now-missing
+    /// id, which is the documented, safe behavior for an unknown task.
+    ///
+    /// Errors if the session has no such task id, or if the task is not
+    /// currently `Running` (already finished).
     pub async fn cancel_background_task(
         &self,
         id: &SessionId,
@@ -1025,19 +1046,18 @@ impl SessionManager {
         let list = tasks
             .get_mut(id)
             .ok_or_else(|| CoreError::LoopExecutionError(format!("no such task: {task_id}")))?;
-        let task = list
-            .iter_mut()
-            .find(|t| t.id == task_id)
+        let pos = list
+            .iter()
+            .position(|t| t.id == task_id)
             .ok_or_else(|| CoreError::LoopExecutionError(format!("no such task: {task_id}")))?;
-        if task.status != BackgroundTaskStatus::Running {
+        if list[pos].status != BackgroundTaskStatus::Running {
             return Err(CoreError::LoopExecutionError(format!(
                 "task {task_id} is not running (status: {:?})",
-                task.status
+                list[pos].status
             )));
         }
+        let task = list.remove(pos);
         task.cancel_token.cancel();
-        task.status = BackgroundTaskStatus::Cancelled;
-        task.finished_at = Some(chrono::Utc::now());
         Ok(())
     }
 }
@@ -1974,9 +1994,9 @@ steps:
     async fn register_background_task_returns_monotonic_ids_per_session() {
         let mgr = SessionManager::new();
         let s = mgr.create_session("t".to_string()).await;
-        let (id1, _token1) =
+        let (id1, _token1, _progress1) =
             mgr.register_background_task(&s.id, "web_crawl", "crawling a".to_string()).await;
-        let (id2, _token2) =
+        let (id2, _token2, _progress2) =
             mgr.register_background_task(&s.id, "web_crawl", "crawling b".to_string()).await;
         assert_eq!(id1, "task-1");
         assert_eq!(id2, "task-2");
@@ -1986,7 +2006,7 @@ steps:
     async fn list_background_tasks_reflects_registration_and_completion() {
         let mgr = SessionManager::new();
         let s = mgr.create_session("t".to_string()).await;
-        let (task_id, _token) =
+        let (task_id, _token, _progress) =
             mgr.register_background_task(&s.id, "web_crawl", "crawling x".to_string()).await;
 
         let tasks = mgr.list_background_tasks(&s.id).await;
@@ -2011,6 +2031,40 @@ steps:
     }
 
     #[tokio::test]
+    async fn background_task_progress_handle_is_shared_and_last_value_wins() {
+        let mgr = SessionManager::new();
+        let s = mgr.create_session("t".to_string()).await;
+        let (task_id, _token, progress) =
+            mgr.register_background_task(&s.id, "web_crawl", "crawling x".to_string()).await;
+
+        // Fresh task: no progress reported yet.
+        let tasks = mgr.list_background_tasks(&s.id).await;
+        assert_eq!(tasks[0].id, task_id);
+        assert!(tasks[0].progress.read().unwrap().is_none());
+
+        // The "task" side writes through the handle it was given...
+        *progress.write().unwrap() =
+            Some(serde_json::json!({ "fetched": 1, "pending": 9 }));
+
+        // ...and the registry's own copy (as returned by list_background_tasks)
+        // observes the same value, since both alias the same RwLock cell.
+        let tasks = mgr.list_background_tasks(&s.id).await;
+        assert_eq!(
+            *tasks[0].progress.read().unwrap(),
+            Some(serde_json::json!({ "fetched": 1, "pending": 9 }))
+        );
+
+        // Last value wins: a second write overwrites, it doesn't accumulate.
+        *progress.write().unwrap() =
+            Some(serde_json::json!({ "fetched": 2, "pending": 8 }));
+        let tasks = mgr.list_background_tasks(&s.id).await;
+        assert_eq!(
+            *tasks[0].progress.read().unwrap(),
+            Some(serde_json::json!({ "fetched": 2, "pending": 8 }))
+        );
+    }
+
+    #[tokio::test]
     async fn complete_background_task_is_noop_for_unknown_id() {
         let mgr = SessionManager::new();
         let s = mgr.create_session("t".to_string()).await;
@@ -2021,19 +2075,19 @@ steps:
     }
 
     #[tokio::test]
-    async fn cancel_background_task_flips_status_and_fires_token() {
+    async fn cancel_background_task_fires_token_and_removes_it_from_the_list() {
         let mgr = SessionManager::new();
         let s = mgr.create_session("t".to_string()).await;
-        let (task_id, token) =
+        let (task_id, token, _progress) =
             mgr.register_background_task(&s.id, "web_crawl", "crawling x".to_string()).await;
 
         assert!(!token.is_cancelled());
         mgr.cancel_background_task(&s.id, &task_id).await.unwrap();
         assert!(token.is_cancelled());
 
-        let tasks = mgr.list_background_tasks(&s.id).await;
-        assert_eq!(tasks[0].status, BackgroundTaskStatus::Cancelled);
-        assert!(tasks[0].finished_at.is_some());
+        // A cancelled task has no result worth keeping around -- unlike
+        // Completed/Failed, it should simply disappear from the listing.
+        assert!(mgr.list_background_tasks(&s.id).await.is_empty());
     }
 
     #[tokio::test]
@@ -2048,7 +2102,7 @@ steps:
     async fn cancel_background_task_errors_for_already_finished_task() {
         let mgr = SessionManager::new();
         let s = mgr.create_session("t".to_string()).await;
-        let (task_id, _token) =
+        let (task_id, _token, _progress) =
             mgr.register_background_task(&s.id, "web_crawl", "crawling x".to_string()).await;
         mgr.complete_background_task(&s.id, &task_id, BackgroundTaskStatus::Completed, None).await;
 
