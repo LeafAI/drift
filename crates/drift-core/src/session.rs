@@ -394,12 +394,35 @@ impl SessionManager {
     /// is still atomic (temp file + rename) so a crash mid-write can't
     /// corrupt `messages.json` itself, only leave it one message stale.
     pub async fn add_message(&self, id: &SessionId, message: Message) -> Result<(), CoreError> {
+        self.add_messages(id, vec![message]).await
+    }
+
+    /// Adds a batch of messages atomically: all of `messages` are appended
+    /// under a single write-lock acquisition and persisted in one
+    /// `save_messages` call, so no other writer (a concurrent background-task
+    /// completion, another turn) can observe or insert a message in between
+    /// any two of them. Use this instead of multiple sequential
+    /// [`add_message`](Self::add_message) calls whenever the messages must
+    /// stay contiguous — e.g. an assistant tool-call message immediately
+    /// followed by its tool-result message, which some providers (DeepSeek,
+    /// other OpenAI-compatible APIs) require to be strictly adjacent.
+    pub async fn add_messages(
+        &self,
+        id: &SessionId,
+        messages: Vec<Message>,
+    ) -> Result<(), CoreError> {
+        if messages.is_empty() {
+            return Ok(());
+        }
         let mut sessions = self.sessions.write().await;
         let session =
             sessions.get_mut(id).ok_or_else(|| CoreError::SessionNotFound(id.0.clone()))?;
-        session.messages.push(message);
-        session.compactable.push(true);
-        session.message_times.push(chrono::Utc::now());
+        let now = chrono::Utc::now();
+        for message in messages {
+            session.messages.push(message);
+            session.compactable.push(true);
+            session.message_times.push(now);
+        }
         if let Some(ref store) = session.store {
             store.save_messages(&session.messages, &session.compactable, &session.message_times)?;
         }
