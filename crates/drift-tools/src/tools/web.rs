@@ -2,7 +2,7 @@
 
 use crate::{Tool, ToolError, expand_tilde, fs_write_perm};
 use drift_core::SessionContext;
-use drift_core::permissions::Permission;
+use drift_core::permissions::{Permission, PermissionSet};
 use std::io::Read;
 use std::net::{IpAddr, ToSocketAddrs};
 use std::path::Path;
@@ -375,6 +375,26 @@ fn same_host(a: &url::Url, b: &url::Url) -> bool {
     normalized_host(a) == normalized_host(b)
 }
 
+/// Returns true when `link`'s path stays under `start`'s path, for
+/// `same_path_prefix_only` scoping purposes.
+///
+/// Matches only an exact path match or a match followed by `/` -- e.g.
+/// starting from `/docs/concepts`, this matches `/docs/concepts` and
+/// `/docs/concepts/anything`, but *not* `/docs/concepts-2` or
+/// `/docs/tutorials`. A naive `str::starts_with` would incorrectly accept
+/// that `/docs/concepts-2` case; requiring an exact match or a following `/`
+/// avoids it. A trailing `/` on `start`'s own path is trimmed first (so
+/// `/docs/concepts/` behaves identically to `/docs/concepts`), and a bare
+/// root path (`/`) matches every path, same-host link.
+fn same_path_prefix(link: &url::Url, start: &url::Url) -> bool {
+    let start_path = start.path().strip_suffix('/').unwrap_or(start.path());
+    if start_path.is_empty() {
+        return true; // start was "/" -- every path is "under" the root.
+    }
+    let link_path = link.path();
+    link_path == start_path || link_path.starts_with(&format!("{start_path}/"))
+}
+
 /// Extracts absolute http(s) links from `<a href>` attributes in `html`,
 /// resolved against `base_url`. Fragment-only differences are dropped by
 /// stripping the fragment from every resolved link (a page and
@@ -561,10 +581,10 @@ impl Tool for WebCrawlTool {
     }
 
     fn description(&self) -> &str {
-        "Crawls a website starting from a URL, following same-host links up to a depth limit, \
-         optionally converting each page to Markdown, and mirroring the site's URL path \
-         structure onto a local destination directory. Only use on content you have the right \
-         to fetch."
+        "Crawls a website starting from a URL, following same-host links that stay under the \
+         start URL's path by default, up to a depth limit, optionally converting each page to \
+         Markdown, and mirroring the site's URL path structure onto a local destination \
+         directory. Only use on content you have the right to fetch."
     }
 
     fn required_permissions(&self, input: &serde_json::Value) -> Vec<Permission> {
@@ -600,6 +620,10 @@ impl Tool for WebCrawlTool {
                     "type": "boolean",
                     "description": "When true (default), only follow links whose host matches the start URL's host."
                 },
+                "same_path_prefix_only": {
+                    "type": "boolean",
+                    "description": "When true (default), only follow links whose path stays under the start URL's path -- e.g. starting from '/docs/concepts' follows '/docs/concepts/anything' but not '/docs/tutorials' or '/docs/concepts-2'. Set to false to crawl the whole host regardless of the start path."
+                },
                 "to_markdown": {
                     "type": "boolean",
                     "description": "Convert each fetched page's HTML body to Markdown before writing. Default false (raw HTML written as-is)."
@@ -619,6 +643,32 @@ impl Tool for WebCrawlTool {
         &self,
         input: &serde_json::Value,
         _ctx: &SessionContext,
+    ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+        self.crawl(input, None)
+    }
+
+    fn execute_with_progress(
+        &self,
+        input: &serde_json::Value,
+        _permissions: Option<&PermissionSet>,
+        _ctx: &SessionContext,
+        progress: Option<crate::ProgressSink<'_>>,
+    ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+        self.crawl(input, progress)
+    }
+}
+
+impl WebCrawlTool {
+    /// Shared crawl implementation behind both [`Tool::execute`] (no
+    /// progress reporting) and [`Tool::execute_with_progress`] (optional
+    /// live progress after each page). `progress`, when present, is called
+    /// once per loop iteration with the running `fetched`/`pending`/
+    /// `failed`/`skipped` counts so a caller (e.g. `/task`) can show live
+    /// state for a crawl that hasn't finished yet.
+    fn crawl(
+        &self,
+        input: &serde_json::Value,
+        progress: Option<crate::ProgressSink<'_>>,
     ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
         let start_url_str = input["url"]
             .as_str()
@@ -651,6 +701,8 @@ impl Tool for WebCrawlTool {
         let max_pages: Option<u32> =
             input.get("max_pages").and_then(|v| v.as_u64()).map(|v| (v as u32).max(1));
         let same_host_only = input.get("same_host_only").and_then(|v| v.as_bool()).unwrap_or(true);
+        let same_path_prefix_only =
+            input.get("same_path_prefix_only").and_then(|v| v.as_bool()).unwrap_or(true);
         let to_markdown = input.get("to_markdown").and_then(|v| v.as_bool()).unwrap_or(false);
         let rate_limit_ms =
             input.get("rate_limit_ms").and_then(|v| v.as_u64()).unwrap_or(DEFAULT_RATE_LIMIT_MS);
@@ -680,6 +732,20 @@ impl Tool for WebCrawlTool {
         let (mut fetched, mut skipped, mut failed) = (0u32, 0u32, 0u32);
         let mut first_fetch = true;
 
+        // Reports the running counts plus how many URLs remain queued, so a
+        // caller (e.g. `/task`) can show live progress for a crawl that
+        // hasn't finished yet. A no-op when `progress` is `None`.
+        let report_progress = |fetched: u32, failed: u32, skipped: u32, pending: usize| {
+            if let Some(sink) = progress {
+                sink(serde_json::json!({
+                    "fetched": fetched,
+                    "failed": failed,
+                    "skipped": skipped,
+                    "pending": pending
+                }));
+            }
+        };
+
         while let Some((url, depth)) = queue.pop_front() {
             let key = url.as_str().to_string();
             if visited.contains(&key) {
@@ -689,99 +755,117 @@ impl Tool for WebCrawlTool {
                 && fetched >= cap
             {
                 skipped += 1;
+                report_progress(fetched, failed, skipped, queue.len());
                 continue;
             }
             visited.insert(key.clone());
 
-            if self.block_private_network && enforce_no_private_address(url.as_str()).is_err() {
-                failed += 1;
-                errors.push(serde_json::json!({
-                    "url": key,
-                    "reason": "blocked private/internal address"
-                }));
-                continue;
-            }
-
-            if !first_fetch && rate_limit_ms > 0 {
-                std::thread::sleep(Duration::from_millis(rate_limit_ms));
-            }
-            first_fetch = false;
-
-            let (status, body) = match self.fetch_body(url.as_str()) {
-                Ok(v) => v,
-                Err(e) => {
+            // A single labeled block so every early-exit branch below (a
+            // failed fetch, a rejected path, a successful write, ...) falls
+            // through to one `report_progress` call after the block instead
+            // of each branch needing its own.
+            'step: {
+                if self.block_private_network && enforce_no_private_address(url.as_str()).is_err()
+                {
                     failed += 1;
-                    errors.push(serde_json::json!({ "url": key, "reason": e.to_string() }));
-                    continue;
+                    errors.push(serde_json::json!({
+                        "url": key,
+                        "reason": "blocked private/internal address"
+                    }));
+                    break 'step;
                 }
-            };
-            if !(200..300).contains(&status) {
-                failed += 1;
-                errors.push(serde_json::json!({
-                    "url": key,
-                    "reason": format!("non-2xx status: {}", status)
-                }));
-                continue;
-            }
-            fetched += 1;
 
-            let Some(rel_path) = url_to_relative_path(&url, to_markdown) else {
-                failed += 1;
-                errors.push(serde_json::json!({
-                    "url": key,
-                    "reason": "url path contains '.' or '..' segments; rejected"
-                }));
-                continue;
-            };
-            let out_path = dest_dir.join(&rel_path);
+                if !first_fetch && rate_limit_ms > 0 {
+                    std::thread::sleep(Duration::from_millis(rate_limit_ms));
+                }
+                first_fetch = false;
 
-            // Defense in depth: even though url_to_relative_path rejects
-            // `.`/`..` segments, verify the resolved path still lands under
-            // the destination directory before writing.
-            if let Some(parent) = out_path.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| {
+                let (status, body) = match self.fetch_body(url.as_str()) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        failed += 1;
+                        errors.push(serde_json::json!({ "url": key, "reason": e.to_string() }));
+                        break 'step;
+                    }
+                };
+                if !(200..300).contains(&status) {
+                    failed += 1;
+                    errors.push(serde_json::json!({
+                        "url": key,
+                        "reason": format!("non-2xx status: {}", status)
+                    }));
+                    break 'step;
+                }
+                fetched += 1;
+
+                let Some(rel_path) = url_to_relative_path(&url, to_markdown) else {
+                    failed += 1;
+                    errors.push(serde_json::json!({
+                        "url": key,
+                        "reason": "url path contains '.' or '..' segments; rejected"
+                    }));
+                    break 'step;
+                };
+                let out_path = dest_dir.join(&rel_path);
+
+                // Defense in depth: even though url_to_relative_path rejects
+                // `.`/`..` segments, verify the resolved path still lands
+                // under the destination directory before writing.
+                if let Some(parent) = out_path.parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| {
+                        ToolError::ExecutionError(format!(
+                            "failed to create directory {}: {}",
+                            parent.display(),
+                            e
+                        ))
+                    })?;
+                }
+                let out_path_canonical_parent = out_path
+                    .parent()
+                    .and_then(|p| p.canonicalize().ok())
+                    .unwrap_or_else(|| dest_dir_canonical.clone());
+                if !out_path_canonical_parent.starts_with(&dest_dir_canonical) {
+                    failed += 1;
+                    errors.push(serde_json::json!({
+                        "url": key,
+                        "reason": "resolved path escapes destination directory; rejected"
+                    }));
+                    break 'step;
+                }
+
+                let content = if to_markdown { html_to_markdown(&body) } else { body.clone() };
+                std::fs::write(&out_path, &content).map_err(|e| {
                     ToolError::ExecutionError(format!(
-                        "failed to create directory {}: {}",
-                        parent.display(),
+                        "failed to write {}: {}",
+                        out_path.display(),
                         e
                     ))
                 })?;
-            }
-            let out_path_canonical_parent = out_path
-                .parent()
-                .and_then(|p| p.canonicalize().ok())
-                .unwrap_or_else(|| dest_dir_canonical.clone());
-            if !out_path_canonical_parent.starts_with(&dest_dir_canonical) {
-                failed += 1;
-                errors.push(serde_json::json!({
+
+                files.push(serde_json::json!({
                     "url": key,
-                    "reason": "resolved path escapes destination directory; rejected"
+                    "path": rel_path.to_string_lossy().to_string(),
+                    "status": status
                 }));
-                continue;
-            }
 
-            let content = if to_markdown { html_to_markdown(&body) } else { body.clone() };
-            std::fs::write(&out_path, &content).map_err(|e| {
-                ToolError::ExecutionError(format!("failed to write {}: {}", out_path.display(), e))
-            })?;
-
-            files.push(serde_json::json!({
-                "url": key,
-                "path": rel_path.to_string_lossy().to_string(),
-                "status": status
-            }));
-
-            if max_depth.is_none_or(|cap| depth < cap) {
-                for link in extract_links(&body, &url) {
-                    if same_host_only && !same_host(&link, &start_url) {
-                        skipped += 1;
-                        continue;
-                    }
-                    if !visited.contains(link.as_str()) {
-                        queue.push_back((link, depth + 1));
+                if max_depth.is_none_or(|cap| depth < cap) {
+                    for link in extract_links(&body, &url) {
+                        if same_host_only && !same_host(&link, &start_url) {
+                            skipped += 1;
+                            continue;
+                        }
+                        if same_path_prefix_only && !same_path_prefix(&link, &start_url) {
+                            skipped += 1;
+                            continue;
+                        }
+                        if !visited.contains(link.as_str()) {
+                            queue.push_back((link, depth + 1));
+                        }
                     }
                 }
             }
+
+            report_progress(fetched, failed, skipped, queue.len());
         }
 
         Ok(serde_json::json!({
@@ -1054,6 +1138,61 @@ mod tests {
         let a = url::Url::parse("https://EXAMPLE.com/a").unwrap();
         let b = url::Url::parse("https://example.com/b").unwrap();
         assert!(same_host(&a, &b));
+    }
+
+    #[test]
+    fn test_same_path_prefix_exact_match() {
+        let start = url::Url::parse("https://x.com/docs/concepts").unwrap();
+        let link = url::Url::parse("https://x.com/docs/concepts").unwrap();
+        assert!(same_path_prefix(&link, &start));
+    }
+
+    #[test]
+    fn test_same_path_prefix_subpath_matches() {
+        let start = url::Url::parse("https://x.com/docs/concepts").unwrap();
+        let link = url::Url::parse("https://x.com/docs/concepts/subsection").unwrap();
+        assert!(same_path_prefix(&link, &start));
+    }
+
+    #[test]
+    fn test_same_path_prefix_sibling_with_shared_string_prefix_rejected() {
+        // The whole point of the fix: "/docs/concepts-2" shares a string
+        // prefix with "/docs/concepts" but is not actually a subpath of it,
+        // and must not match.
+        let start = url::Url::parse("https://x.com/docs/concepts").unwrap();
+        let link = url::Url::parse("https://x.com/docs/concepts-2").unwrap();
+        assert!(!same_path_prefix(&link, &start));
+    }
+
+    #[test]
+    fn test_same_path_prefix_unrelated_path_rejected() {
+        let start = url::Url::parse("https://x.com/docs/concepts").unwrap();
+        let link = url::Url::parse("https://x.com/docs/tutorials").unwrap();
+        assert!(!same_path_prefix(&link, &start));
+    }
+
+    #[test]
+    fn test_same_path_prefix_parent_path_rejected() {
+        // A link to a parent of the start path is not "under" it.
+        let start = url::Url::parse("https://x.com/docs/concepts").unwrap();
+        let link = url::Url::parse("https://x.com/docs").unwrap();
+        assert!(!same_path_prefix(&link, &start));
+    }
+
+    #[test]
+    fn test_same_path_prefix_trailing_slash_on_start_normalized() {
+        let start = url::Url::parse("https://x.com/docs/concepts/").unwrap();
+        let link = url::Url::parse("https://x.com/docs/concepts/subsection").unwrap();
+        assert!(same_path_prefix(&link, &start));
+        let sibling = url::Url::parse("https://x.com/docs/concepts-2").unwrap();
+        assert!(!same_path_prefix(&sibling, &start));
+    }
+
+    #[test]
+    fn test_same_path_prefix_root_start_matches_everything() {
+        let start = url::Url::parse("https://x.com/").unwrap();
+        let link = url::Url::parse("https://x.com/anything/at/all").unwrap();
+        assert!(same_path_prefix(&link, &start));
     }
 
     #[test]

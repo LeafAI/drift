@@ -262,8 +262,9 @@ fn create_text_content_block(text: String) -> ContentBlock {
     ContentBlock::Text(TextContent::new(text))
 }
 
-/// Default one-shot prompt sent when a no-tool-call turn ends with open plan
-/// items and no explicit `/nudge plan-not-empty` is configured. Phrased to
+/// One-shot prompt sent when a no-tool-call turn ends with open plan items
+/// and the user has explicitly configured `/nudge plan-not-empty-once`.
+/// Disabled by default -- never sent unless that nudge is set. Phrased to
 /// let a model that's genuinely waiting on the user say so explicitly,
 /// rather than assuming it simply lost track of the plan.
 pub(crate) const DEFAULT_PLAN_CONTINUATION_PROMPT: &str = "You have open plan items remaining. If you're intentionally waiting for \
@@ -1826,11 +1827,12 @@ impl AcpServer {
         // Consecutive HTTP 429 rejections, reset by any completed generation.
         // Drives the exponential backoff of the opt-in `{429}` nudge.
         let mut consecutive_rate_limits: u32 = 0;
-        // Default (no `/nudge plan-not-empty` configured) one-shot plan
-        // continuation: unlike the opt-in nudge, this fires at most once per
-        // turn so a model genuinely waiting on the user (e.g. a confirmation)
-        // is asked to say so explicitly instead of being silently re-queried
-        // forever. Reset by any turn that actually makes tool calls.
+        // Opt-in (`/nudge plan-not-empty-once`) one-shot plan continuation:
+        // disabled unless the user explicitly configures it. When enabled,
+        // fires at most once per turn so a model genuinely waiting on the
+        // user (e.g. a confirmation) is asked to say so explicitly instead of
+        // being silently re-queried forever. Reset by any turn that actually
+        // makes tool calls.
         let mut default_plan_continuation_used = false;
         // Spill policy for oversized tool results: computed once per turn, the
         // session's outputs dir is stable for the turn's lifetime.
@@ -2064,13 +2066,20 @@ impl AcpServer {
                     continue; // re-query the LLM
                 }
 
-                // Default one-shot continuation (no `/nudge` configured):
+                // Opt-in one-shot continuation (`/nudge plan-not-empty-once`):
                 // drift cannot tell a model that simply lost track of its
                 // plan from one legitimately waiting on the user (e.g. a
-                // confirmation), so it re-prompts exactly once per turn,
+                // confirmation), so this re-prompts at most once per turn,
                 // explicitly inviting the model to say so if it's waiting on
                 // purpose, rather than silently ending with work left undone.
+                // Disabled unless the user explicitly configures it -- with
+                // no `/nudge` set up, a stalled turn simply ends.
                 if !default_plan_continuation_used
+                    && state
+                        .session_manager
+                        .get_nudge(session_id, drift_core::NudgeCondition::PlanNotEmptyOnce)
+                        .await
+                        .is_some()
                     && state.session_manager.has_open_plan_items(session_id).await
                 {
                     default_plan_continuation_used = true;
@@ -2616,7 +2625,7 @@ impl AcpServer {
                     tc.arguments.get("url").and_then(|v| v.as_str()).unwrap_or("?"),
                     tc.arguments.get("destination").and_then(|v| v.as_str()).unwrap_or("?"),
                 );
-                let (task_id, cancel_token) = state
+                let (task_id, cancel_token, progress) = state
                     .session_manager
                     .register_background_task(session_id, "web_crawl", description)
                     .await;
@@ -2627,6 +2636,7 @@ impl AcpServer {
                     effective_permissions,
                     task_id.clone(),
                     cancel_token,
+                    progress,
                 );
                 ToolResult {
                     name: tc.name.clone(),
@@ -2836,6 +2846,15 @@ impl AcpServer {
     /// actual turn), and a lightweight `AgentThoughtChunk` notification is
     /// sent immediately over the live connection (if any) so a human
     /// watching the client UI sees completion in real time.
+    ///
+    /// `progress` is the [`drift_core::ProgressHandle`] returned alongside
+    /// `task_id`/`cancel_token` by `register_background_task`: the write side
+    /// of a shared `RwLock` cell, not a channel. It's wrapped in a plain
+    /// closure and passed to `execute_checked_with_progress`, which the crawl
+    /// (running synchronously on the blocking thread below) calls directly
+    /// after each page to report live fetched/pending/failed/skipped counts
+    /// -- `/task` reads the same cell to render them while the crawl is
+    /// still running.
     fn spawn_web_crawl(
         state: ServerState,
         session_id: DriftSessionId,
@@ -2843,6 +2862,7 @@ impl AcpServer {
         effective_permissions: Option<PermissionSet>,
         task_id: String,
         cancel_token: tokio_util::sync::CancellationToken,
+        progress: drift_core::ProgressHandle,
     ) {
         tokio::spawn(async move {
             let registry = Arc::clone(&state.tool_registry);
@@ -2850,11 +2870,14 @@ impl AcpServer {
 
             let crawl_args = tool_args.clone();
             let crawl = tokio::task::spawn_blocking(move || {
-                registry.execute_checked_with(
+                let report: &(dyn Fn(serde_json::Value) + Send + Sync) =
+                    &|value| *progress.write().unwrap() = Some(value);
+                registry.execute_checked_with_progress(
                     drift_tools::WEB_CRAWL_TOOL_NAME,
                     &crawl_args,
                     effective_permissions.as_ref(),
                     &ctx,
+                    Some(report),
                 )
             });
 
@@ -11406,13 +11429,66 @@ steps:
     }
 
     #[tokio::test]
-    async fn default_continuation_nudges_once_then_ends_turn_with_open_plan() {
+    async fn no_nudge_configured_ends_turn_silently_with_open_plan() {
+        // The old always-on behavior is gone: with no `/nudge` configured at
+        // all, a no-tool-call turn with open plan items simply ends on the
+        // first response instead of being auto-re-prompted.
+        let mut q = std::collections::VecDeque::new();
+        q.push_back(Ok(ok_text("waiting for your confirmation")));
+        let provider = QueueProvider { results: std::sync::Mutex::new(q) };
+
+        let session_manager = SessionManager::new();
+        let session = session_manager.create_session("t".to_string()).await;
+        let sid = session.id;
+        session_manager
+            .apply_plan_op(&sid, drift_core::plan::PlanOp::Add { content: "y".into(), order: None })
+            .await
+            .unwrap();
+
+        let state = ServerState {
+            provider: std::sync::Arc::new(tokio::sync::Mutex::new(provider))
+                as std::sync::Arc<tokio::sync::Mutex<dyn TextGenerator>>,
+            tool_registry: std::sync::Arc::new(ToolRegistry::new()),
+            mcp_client_manager: std::sync::Arc::new(McpClientManager::new()),
+            session_manager: session_manager.clone(),
+            acp_binding: AcpBinding::with_shared(std::sync::Arc::new(session_manager.clone())),
+            workflow_definition: None,
+            preload_session_id: None,
+            stream: false,
+            compaction: CompactionConfig {
+                enabled: false,
+                keep_recent_messages: 2,
+                max_rounds: 2,
+                ..Default::default()
+            },
+            context_window: 0,
+            cancellations: Default::default(),
+            connections: Default::default(),
+            turn_timeout: None,
+            model: String::new(),
+            permissions: Default::default(),
+            system_prompt: String::new(),
+            memory: MemoryBinding::empty(),
+            tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+        };
+
+        // A single queued response and no panic: the turn ends immediately,
+        // it never re-queries for a nudge that was never configured.
+        let out =
+            AcpServer::run_tool_calling_loop(state, &sid, None, None, None, None).await.unwrap();
+        assert_eq!(out, "waiting for your confirmation");
+        assert!(session_manager.has_open_plan_items(&sid).await);
+    }
+
+    #[tokio::test]
+    async fn plan_not_empty_once_nudge_fires_once_then_ends_turn_with_open_plan() {
         use aisdk::core::messages::Message;
-        // Without `/nudge`, a no-tool-call turn with open plan items gets the
-        // default one-shot continuation prompt, inviting the model to say so
-        // explicitly if it's intentionally waiting on the user. If it repeats
-        // that it's waiting, the turn ends normally on the second response —
-        // the default continuation fires at most once per turn, never twice.
+        // With `/nudge plan-not-empty-once` explicitly configured, a
+        // no-tool-call turn with open plan items gets the built-in one-shot
+        // continuation prompt, inviting the model to say so explicitly if
+        // it's intentionally waiting on the user. If it repeats that it's
+        // waiting, the turn ends normally on the second response — the
+        // continuation fires at most once per turn, never twice.
         let mut q = std::collections::VecDeque::new();
         q.push_back(Ok(ok_text("checking something")));
         q.push_back(Ok(ok_text("waiting for your confirmation")));
@@ -11425,6 +11501,16 @@ steps:
             .apply_plan_op(&sid, drift_core::plan::PlanOp::Add { content: "y".into(), order: None })
             .await
             .unwrap();
+        session_manager
+            .set_nudge(
+                &sid,
+                drift_core::NudgeConfig {
+                    condition: drift_core::NudgeCondition::PlanNotEmptyOnce,
+                    prompt: DEFAULT_PLAN_CONTINUATION_PROMPT.to_string(),
+                    timeout_secs: None,
+                },
+            )
+            .await;
 
         let state = ServerState {
             provider: std::sync::Arc::new(tokio::sync::Mutex::new(provider))

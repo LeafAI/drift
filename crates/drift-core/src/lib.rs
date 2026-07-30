@@ -17,7 +17,7 @@ pub mod session;
 pub mod workflow;
 pub mod workflow_validation;
 
-pub use background_task::{BackgroundTaskInfo, BackgroundTaskStatus};
+pub use background_task::{BackgroundTaskInfo, BackgroundTaskStatus, ProgressHandle};
 pub use memory::{MemoryEntry, MemoryManager};
 pub use observers::{LoggingObserver, StepContext, StepObserver};
 pub use permissions::{Permission, PermissionError, PermissionSet};
