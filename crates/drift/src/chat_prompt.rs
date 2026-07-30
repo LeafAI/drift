@@ -12,7 +12,7 @@
 //! that one printer task, never from here.
 
 use drift_core::permissions::Permission;
-use drift_tools::{PermissionPrompter, PromptDecision, PromptedCall, UserPrompter};
+use drift_tools::{PermissionPrompter, PromptDecision, PromptedCall, UserAnswer, UserPrompter};
 use tokio::sync::{mpsc, oneshot};
 
 /// One request to show something in the terminal and block for the user's
@@ -24,7 +24,7 @@ pub enum PromptRequest {
     /// blocks for one of the four answers.
     Permission { header: String, args_line: String, reply: oneshot::Sender<PromptDecision> },
     /// A mid-turn `ask_user` question with numbered options.
-    Question { question: String, options: Vec<String>, reply: oneshot::Sender<Option<String>> },
+    Question { question: String, options: Vec<String>, reply: oneshot::Sender<Option<UserAnswer>> },
 }
 
 /// Reads one line from stdin on a blocking thread, trimmed. Returns an empty
@@ -56,12 +56,18 @@ pub(crate) fn map_permission_answer(answer: &str) -> PromptDecision {
     }
 }
 
-/// Maps a 1-based option-number answer to the selected option's label, or
-/// `None` if unparseable/out-of-range/empty — matching `UserPrompter`'s
-/// contract that `None` means "cancelled or no interactive user available".
-pub(crate) fn map_question_answer(line: &str, options: &[String]) -> Option<String> {
-    let idx: usize = line.parse().ok()?;
-    options.get(idx.checked_sub(1)?).cloned()
+/// Maps a 1-based option-number answer to the selected option's
+/// [`UserAnswer`], or `None` if unparseable/out-of-range/empty — matching
+/// `UserPrompter`'s contract that `None` means "cancelled or no interactive
+/// user available". The number may be followed by free text, e.g. `2 but
+/// keep the budget under $500`; mirrors `map_permission_answer`'s "first
+/// token is the decision, the rest is a free-text comment" convention.
+pub(crate) fn map_question_answer(line: &str, options: &[String]) -> Option<UserAnswer> {
+    let mut parts = line.splitn(2, char::is_whitespace);
+    let idx: usize = parts.next().unwrap_or("").parse().ok()?;
+    let label = options.get(idx.checked_sub(1)?).cloned()?;
+    let extra = parts.next().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    Some(UserAnswer { label, extra })
 }
 
 /// Sends a [`PromptRequest::Permission`] and awaits the printer task's reply.
@@ -104,7 +110,7 @@ impl TerminalUserPrompter {
 
 #[async_trait::async_trait]
 impl UserPrompter for TerminalUserPrompter {
-    async fn ask_question(&self, question: &str, options: &[String]) -> Option<String> {
+    async fn ask_question(&self, question: &str, options: &[String]) -> Option<UserAnswer> {
         let (reply_tx, reply_rx) = oneshot::channel();
         let request = PromptRequest::Question {
             question: question.to_string(),
@@ -166,17 +172,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn question_index_mapping_is_correct() {
-        let options = vec!["Continue".to_string(), "Clear".to_string()];
-        assert_eq!(map_question_answer("1", &options), Some("Continue".to_string()));
-        assert_eq!(map_question_answer("2", &options), Some("Clear".to_string()));
-        assert_eq!(map_question_answer("0", &options), None);
-        assert_eq!(map_question_answer("3", &options), None);
-        assert_eq!(map_question_answer("garbage", &options), None);
-        assert_eq!(map_question_answer("", &options), None);
-    }
-
     #[tokio::test]
     async fn permission_prompter_sends_request_and_returns_reply() {
         let (tx, mut rx) = mpsc::unbounded_channel();
@@ -224,10 +219,47 @@ mod tests {
             PromptRequest::Question { question, options: got, reply } => {
                 assert_eq!(question, "what now?");
                 assert_eq!(got, options);
-                let _ = reply.send(Some("Clear".to_string()));
+                let _ = reply.send(Some(UserAnswer { label: "Clear".to_string(), extra: None }));
             }
             PromptRequest::Permission { .. } => panic!("expected a Question request"),
         }
-        assert_eq!(handle.await.unwrap(), Some("Clear".to_string()));
+        assert_eq!(
+            handle.await.unwrap(),
+            Some(UserAnswer { label: "Clear".to_string(), extra: None })
+        );
+    }
+
+    #[test]
+    fn question_answer_mapping_is_correct() {
+        let options = vec!["Continue".to_string(), "Clear".to_string()];
+        assert_eq!(
+            map_question_answer("1", &options),
+            Some(UserAnswer { label: "Continue".to_string(), extra: None })
+        );
+        assert_eq!(
+            map_question_answer("2", &options),
+            Some(UserAnswer { label: "Clear".to_string(), extra: None })
+        );
+        assert_eq!(map_question_answer("0", &options), None, "out of range (too low)");
+        assert_eq!(map_question_answer("3", &options), None, "out of range (too high)");
+        assert_eq!(map_question_answer("garbage", &options), None);
+        assert_eq!(map_question_answer("", &options), None);
+    }
+
+    #[test]
+    fn question_answer_attaches_free_text_extra() {
+        let options = vec!["Continue".to_string(), "Clear".to_string()];
+        assert_eq!(
+            map_question_answer("2 but keep the budget under $500", &options),
+            Some(UserAnswer {
+                label: "Clear".to_string(),
+                extra: Some("but keep the budget under $500".to_string())
+            })
+        );
+        // Whitespace-only trailing text is treated as no extra.
+        assert_eq!(
+            map_question_answer("1   ", &options),
+            Some(UserAnswer { label: "Continue".to_string(), extra: None })
+        );
     }
 }

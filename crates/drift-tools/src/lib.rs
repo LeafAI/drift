@@ -186,7 +186,7 @@ pub use tools::file_ops::{
 pub use tools::script::ScriptExecTool;
 pub use tools::shell::ShellExecTool;
 pub use tools::web::{WebCrawlTool, WebDownloadTool, WebFetchTool};
-pub use user_prompt::UserPrompter;
+pub use user_prompt::{UserAnswer, UserPrompter};
 
 #[derive(Default)]
 pub struct ToolRegistry {
@@ -447,7 +447,10 @@ pub fn compact_tool_schema() -> serde_json::Value {
 
 pub fn ask_user_tool_description() -> &'static str {
     "Ask the user a clarifying question when a decision is ambiguous or you lack \
-     information only the user has. Provide 2-4 concrete options."
+     information only the user has. Provide 2-4 concrete options. The result may \
+     include an 'extra' field: free-text the user chose to add alongside their \
+     selected option (e.g. a caveat or additional detail) -- read it when present, \
+     it is not always empty."
 }
 
 pub fn ask_user_tool_schema() -> serde_json::Value {

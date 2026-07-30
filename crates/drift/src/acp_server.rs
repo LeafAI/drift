@@ -1499,7 +1499,7 @@ impl AcpServer {
             );
             let answer =
                 p.ask_question(&question, &["Continue".to_string(), "Clear".to_string()]).await;
-            if answer.as_deref() == Some("Clear")
+            if answer.as_ref().map(|a| a.label.as_str()) == Some("Clear")
                 && let Err(e) = state.session_manager.clear_plan(&session_id).await
             {
                 tracing::warn!("Failed to clear plan for session {}: {}", session_id.0, e);
@@ -2553,9 +2553,12 @@ impl AcpServer {
                 }
                 match user_prompter {
                     Some(p) => match p.ask_question(&question, &options).await {
-                        Some(label) => ToolResult {
+                        Some(answer) => ToolResult {
                             name: tc.name.clone(),
-                            content: serde_json::json!({ "answer": label }),
+                            content: serde_json::json!({
+                                "answer": answer.label,
+                                "extra": answer.extra
+                            }),
                             is_error: false,
                             id: tc.id.clone(),
                         },
@@ -10977,6 +10980,126 @@ steps:
             elapsed < Duration::from_secs(1),
             "execute_special_tool must return immediately, took {elapsed:?}"
         );
+    }
+
+    // ========================================================================
+    // ask_user special-tool tests
+    // ========================================================================
+
+    /// A [`drift_tools::UserPrompter`] that always answers with a fixed
+    /// [`drift_tools::UserAnswer`], for exercising `ask_user`'s result
+    /// shape without a live ACP/terminal round-trip.
+    struct FixedUserPrompter(drift_tools::UserAnswer);
+
+    #[async_trait]
+    impl drift_tools::UserPrompter for FixedUserPrompter {
+        async fn ask_question(
+            &self,
+            _question: &str,
+            _options: &[String],
+        ) -> Option<drift_tools::UserAnswer> {
+            Some(self.0.clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn ask_user_special_tool_includes_extra_free_text_when_present() {
+        let tc = drift_provider::ToolCall {
+            id: Some("call-1".into()),
+            name: drift_tools::ASK_USER_TOOL_NAME.to_string(),
+            arguments: serde_json::json!({
+                "question": "Which model?",
+                "options": ["Fast", "Accurate"]
+            }),
+        };
+        let provider: Arc<tokio::sync::Mutex<dyn TextGenerator>> =
+            Arc::new(tokio::sync::Mutex::new(MockProvider::new(vec![])));
+        let session_manager = make_session_manager();
+        let session = session_manager.create_session("t".to_string()).await;
+        let state = ServerState {
+            provider,
+            tool_registry: Arc::new(ToolRegistry::new()),
+            mcp_client_manager: Arc::new(McpClientManager::new()),
+            session_manager: session_manager.clone(),
+            acp_binding: AcpBinding::with_shared(Arc::new(session_manager.clone())),
+            workflow_definition: None,
+            preload_session_id: None,
+            stream: false,
+            compaction: CompactionConfig::default(),
+            context_window: 0,
+            cancellations: Default::default(),
+            connections: Default::default(),
+            turn_timeout: None,
+            model: String::new(),
+            permissions: Default::default(),
+            system_prompt: String::new(),
+            memory: MemoryBinding::empty(),
+            tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+        };
+
+        let user_prompter: Option<Arc<dyn drift_tools::UserPrompter>> =
+            Some(Arc::new(FixedUserPrompter(drift_tools::UserAnswer {
+                label: "Accurate".to_string(),
+                extra: Some("but keep it under 500ms".to_string()),
+            })));
+
+        let result =
+            AcpServer::execute_special_tool(&state, &session.id, &user_prompter, &None, None, &tc)
+                .await;
+
+        assert!(!result.is_error, "ask_user must succeed: {:?}", result.content);
+        assert_eq!(result.content["answer"], "Accurate");
+        assert_eq!(result.content["extra"], "but keep it under 500ms");
+    }
+
+    #[tokio::test]
+    async fn ask_user_special_tool_extra_is_null_when_absent() {
+        let tc = drift_provider::ToolCall {
+            id: Some("call-1".into()),
+            name: drift_tools::ASK_USER_TOOL_NAME.to_string(),
+            arguments: serde_json::json!({
+                "question": "Which model?",
+                "options": ["Fast", "Accurate"]
+            }),
+        };
+        let provider: Arc<tokio::sync::Mutex<dyn TextGenerator>> =
+            Arc::new(tokio::sync::Mutex::new(MockProvider::new(vec![])));
+        let session_manager = make_session_manager();
+        let session = session_manager.create_session("t".to_string()).await;
+        let state = ServerState {
+            provider,
+            tool_registry: Arc::new(ToolRegistry::new()),
+            mcp_client_manager: Arc::new(McpClientManager::new()),
+            session_manager: session_manager.clone(),
+            acp_binding: AcpBinding::with_shared(Arc::new(session_manager.clone())),
+            workflow_definition: None,
+            preload_session_id: None,
+            stream: false,
+            compaction: CompactionConfig::default(),
+            context_window: 0,
+            cancellations: Default::default(),
+            connections: Default::default(),
+            turn_timeout: None,
+            model: String::new(),
+            permissions: Default::default(),
+            system_prompt: String::new(),
+            memory: MemoryBinding::empty(),
+            tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+        };
+
+        let user_prompter: Option<Arc<dyn drift_tools::UserPrompter>> =
+            Some(Arc::new(FixedUserPrompter(drift_tools::UserAnswer {
+                label: "Fast".to_string(),
+                extra: None,
+            })));
+
+        let result =
+            AcpServer::execute_special_tool(&state, &session.id, &user_prompter, &None, None, &tc)
+                .await;
+
+        assert!(!result.is_error, "ask_user must succeed: {:?}", result.content);
+        assert_eq!(result.content["answer"], "Fast");
+        assert!(result.content["extra"].is_null());
     }
 
     // ========================================================================
