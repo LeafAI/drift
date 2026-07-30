@@ -2199,6 +2199,16 @@ impl AcpServer {
                 }
                 _ => None,
             };
+            // Shared ask-resolution handle: also used below for special calls
+            // that themselves require permissions (currently only
+            // `web_crawl`), so a permission granted via
+            // `session/request_permission` for one call is honored for the
+            // other within the same turn.
+            let ask_for_special = ask_owned.as_ref().map(|(p, overlay)| AskResolution {
+                base: &state.permissions.base,
+                prompter: p.as_ref(),
+                overlay: overlay.clone(),
+            });
             // Ask mode must prompt for every permission gap regardless of
             // streaming. aisdk pre-executes tools inline via the *enforce*
             // policy (in both the streaming and non-streaming generation
@@ -2212,13 +2222,7 @@ impl AcpServer {
             // latter would double-execute side effects or fail with "Tool not
             // found". Outside ask mode, reuse aisdk's inline results when
             // present, else execute ourselves.
-            let mut tool_results = if let Some((p, overlay)) = ask_owned.as_ref() {
-                let ask = AskResolution {
-                    base: &state.permissions.base,
-                    prompter: p.as_ref(),
-                    overlay: overlay.clone(),
-                };
-
+            let mut tool_results = if let Some(ask) = ask_for_special.as_ref() {
                 let mut gap_calls: Vec<ToolCall> = Vec::new();
                 let mut gap_indices: Vec<usize> = Vec::new();
                 for (idx, tc) in normal_calls.iter().enumerate() {
@@ -2235,7 +2239,7 @@ impl AcpServer {
                         &state.tool_registry,
                         &state.mcp_client_manager,
                         &gap_calls,
-                        Some(&ask),
+                        Some(ask),
                         Some(&spill),
                         ctx.clone(),
                     )
@@ -2302,9 +2306,15 @@ impl AcpServer {
 
             // Execute special calls out-of-band and append results.
             for tc in &special_calls {
-                let result =
-                    Self::execute_special_tool(&state, session_id, &user_prompter, &usage_sink, tc)
-                        .await;
+                let result = Self::execute_special_tool(
+                    &state,
+                    session_id,
+                    &user_prompter,
+                    &usage_sink,
+                    ask_for_special.as_ref(),
+                    tc,
+                )
+                .await;
                 tool_results.push(result);
             }
 
@@ -2364,20 +2374,20 @@ impl AcpServer {
                 send_tool_call_completed(session_id, result, &usage_sink);
             }
 
-            for msg in Self::create_assistant_tool_call_messages(
+            // Appended as a single atomic batch (not one `add_message` call
+            // per message): a background task's completion message (e.g.
+            // `web_crawl`) can be appended concurrently from another task,
+            // and if it lands between an assistant tool-call message and its
+            // paired tool-result message, providers requiring strict
+            // adjacency (DeepSeek and other OpenAI-compatible APIs) reject
+            // every subsequent request built from that history with a 400.
+            let mut turn_messages = Self::create_assistant_tool_call_messages(
                 &response.text,
                 &response.tool_calls,
                 response.reasoning_content.as_deref(),
-            ) {
-                state.session_manager.add_message(session_id, msg).await?;
-            }
-
-            for result in &tool_results {
-                state
-                    .session_manager
-                    .add_message(session_id, Self::create_tool_message(result))
-                    .await?;
-            }
+            );
+            turn_messages.extend(tool_results.iter().map(Self::create_tool_message));
+            state.session_manager.add_messages(session_id, turn_messages).await?;
         }
     }
 
@@ -2445,6 +2455,7 @@ impl AcpServer {
         session_id: &DriftSessionId,
         user_prompter: &Option<Arc<dyn drift_tools::UserPrompter>>,
         usage_sink: &Option<tokio::sync::mpsc::UnboundedSender<SessionNotification>>,
+        ask: Option<&AskResolution<'_>>,
         tc: &ToolCall,
     ) -> ToolResult {
         let err_result = |msg: String| ToolResult {
@@ -2555,6 +2566,51 @@ impl AcpServer {
                 }
             }
             n if n == drift_tools::WEB_CRAWL_TOOL_NAME => {
+                // Unlike normal tool calls, `web_crawl` is intercepted here
+                // and never passes through `execute_tool_calls_inner`'s own
+                // gap-resolution path. In `PermissionMode::Ask` with a live
+                // prompter, resolve its permissions the same way a normal
+                // tool call's gaps would be resolved — via
+                // `session/request_permission` — so an interactively granted
+                // permission actually takes effect; otherwise (enforce mode,
+                // or ask mode without a live connection) fall through to
+                // `None`, deferring to `execute_checked_with`'s own registry
+                // policy + bypass semantics inside `spawn_web_crawl`, exactly
+                // as a normal tool call would be checked outside ask mode.
+                let effective_permissions = if let Some(ask) = ask {
+                    let required =
+                        state.tool_registry.required_permissions(&tc.name, &tc.arguments);
+                    let mut eff = PermissionSet::new();
+                    for perm in &required {
+                        let call = PromptedCall {
+                            id: tc.id.clone(),
+                            name: tc.name.clone(),
+                            input: tc.arguments.clone(),
+                        };
+                        match resolve_permission(
+                            ask.base,
+                            ask.overlay.as_ref(),
+                            ask.prompter,
+                            &call,
+                            perm,
+                        )
+                        .await
+                        {
+                            ResolvedPermission::Allow => eff.allow(perm.to_pattern_string()),
+                            ResolvedPermission::Deny { reason, always } => {
+                                return err_result(permission_denied_message(
+                                    &tc.name,
+                                    reason.as_deref(),
+                                    always,
+                                ));
+                            }
+                        }
+                    }
+                    Some(eff)
+                } else {
+                    None
+                };
+
                 let description = format!(
                     "crawling {} -> {}",
                     tc.arguments.get("url").and_then(|v| v.as_str()).unwrap_or("?"),
@@ -2568,6 +2624,7 @@ impl AcpServer {
                     state.clone(),
                     session_id.clone(),
                     tc.arguments.clone(),
+                    effective_permissions,
                     task_id.clone(),
                     cancel_token,
                 );
@@ -2752,11 +2809,13 @@ impl AcpServer {
     /// Spawns the background task that actually runs a `web_crawl` special
     /// tool call: the crawl runs on a blocking thread via the same
     /// permission-checked `execute_checked_with` path a synchronous tool call
-    /// would have gone through (`check_set = None`, matching
-    /// `execute_tool_calls_inner`'s no-`ask`-overlay case — `web_crawl`'s
-    /// permissions were already resolved before this special-tool dispatch),
-    /// just off the turn's critical path so it isn't subject to the per-tool
-    /// timeout and doesn't block the client.
+    /// would have gone through. `effective_permissions` is the set already
+    /// resolved by the caller (`execute_special_tool`) — via the same
+    /// ask/session-overlay flow normal tool calls use in `PermissionMode::Ask`,
+    /// or the static base policy otherwise — so this call is authorized
+    /// against exactly what was granted, not re-derived from the static
+    /// policy alone. Running just off the turn's critical path means it
+    /// isn't subject to the per-tool timeout and doesn't block the client.
     ///
     /// Cancellation via `/task cancel` is best-effort, not mid-page:
     /// `tokio::select!` races the crawl's `JoinHandle` against
@@ -2781,6 +2840,7 @@ impl AcpServer {
         state: ServerState,
         session_id: DriftSessionId,
         tool_args: serde_json::Value,
+        effective_permissions: Option<PermissionSet>,
         task_id: String,
         cancel_token: tokio_util::sync::CancellationToken,
     ) {
@@ -2793,7 +2853,7 @@ impl AcpServer {
                 registry.execute_checked_with(
                     drift_tools::WEB_CRAWL_TOOL_NAME,
                     &crawl_args,
-                    None,
+                    effective_permissions.as_ref(),
                     &ctx,
                 )
             });
@@ -4118,20 +4178,13 @@ impl AcpServer {
                     .ok();
             }
 
-            for msg in Self::create_assistant_tool_call_messages(
+            let mut turn_messages = Self::create_assistant_tool_call_messages(
                 &response.text,
                 &response.tool_calls,
                 response.reasoning_content.as_deref(),
-            ) {
-                state.session_manager.add_message(session_id, msg).await?;
-            }
-
-            for result in &tool_results {
-                state
-                    .session_manager
-                    .add_message(session_id, Self::create_tool_message(result))
-                    .await?;
-            }
+            );
+            turn_messages.extend(tool_results.iter().map(Self::create_tool_message));
+            state.session_manager.add_messages(session_id, turn_messages).await?;
         }
 
         Ok(StepOutput {
@@ -10729,7 +10782,8 @@ steps:
         };
 
         let start = std::time::Instant::now();
-        let result = AcpServer::execute_special_tool(&state, &session.id, &None, &None, &tc).await;
+        let result =
+            AcpServer::execute_special_tool(&state, &session.id, &None, &None, None, &tc).await;
         let elapsed = start.elapsed();
 
         assert!(!result.is_error, "scheduling must succeed: {:?}", result.content);
@@ -10792,7 +10846,8 @@ steps:
         };
 
         let start = std::time::Instant::now();
-        let result = AcpServer::execute_special_tool(&state, &session.id, &None, &None, &tc).await;
+        let result =
+            AcpServer::execute_special_tool(&state, &session.id, &None, &None, None, &tc).await;
         let elapsed = start.elapsed();
 
         assert!(!result.is_error, "starting a crawl must succeed: {:?}", result.content);
