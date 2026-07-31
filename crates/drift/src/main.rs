@@ -10,6 +10,7 @@ pub mod chat;
 pub mod chat_color;
 pub mod chat_prompt;
 pub mod chat_render;
+pub mod claude_import;
 pub mod config;
 pub mod debug_proxy;
 pub mod log_writer;
@@ -221,8 +222,15 @@ pub(crate) struct AcpArgs {
 
     /// Resume an existing session by ID. The session is loaded from disk and
     /// restored into memory before the ACP server starts accepting requests.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "claude")]
     session: Option<String>,
+
+    /// Migrate a Claude Code session (by its UUID, from
+    /// ~/.claude/projects/*/<uuid>.jsonl) into a new drift session and
+    /// resume it. Chat mode only — the printed session id can then be
+    /// resumed in ACP mode with `--session <id>`.
+    #[arg(long, value_name = "UUID")]
+    claude: Option<String>,
 
     /// Stream LLM text/reasoning to the client incrementally (default: off).
     #[arg(long)]
@@ -345,6 +353,38 @@ fn derive_project_name() -> String {
         .unwrap_or_else(|_| "unknown-project".to_string())
 }
 
+/// Resolves `--claude <uuid>`: migrates the Claude Code transcript into a
+/// brand-new drift session under the current project and returns the new
+/// session id to resume (i.e. what `--session` would have carried). Must run
+/// *after* any `--cwd` change so the session lands in the right project
+/// folder. A `None` input passes `session` through untouched.
+pub(crate) fn resolve_claude_migration(
+    claude: Option<&str>,
+    session: Option<String>,
+) -> Result<Option<String>, Box<dyn Error>> {
+    let Some(uuid) = claude else {
+        return Ok(session);
+    };
+    let home = dirs::home_dir().ok_or("HOME directory not found")?;
+    let report = claude_import::import_claude_session(
+        &home.join(".claude"),
+        &home.join(".drift"),
+        &derive_project_name(),
+        uuid,
+    )?;
+    // Report to stderr: stdout may be the ACP JSON-RPC channel.
+    eprintln!(
+        "Migrated Claude Code session {uuid} -> drift session {} ({} messages, {} lines skipped, {} compacted-away messages dropped, {} project memories imported, source: {})",
+        report.session_id,
+        report.message_count,
+        report.skipped_lines,
+        report.invalidated_messages,
+        report.memories_imported,
+        report.source.display()
+    );
+    Ok(Some(report.session_id))
+}
+
 pub(crate) fn build_tool_registry(
     cfg: &config::DriftConfig,
     memory_binding: Option<Arc<MemoryBinding>>,
@@ -435,6 +475,17 @@ async fn run_acp(args: AcpArgs) -> Result<(), Box<dyn Error>> {
             .map_err(|e| format!("Failed to change to --cwd '{}': {}", cwd, e))?;
         tracing::info!("Changed working directory to --cwd: {}", cwd);
     }
+    // `--claude` is chat-mode only: ACP clients drive sessions via
+    // `session/new`, which would create a fresh session and never resume the
+    // migrated one — a confusing silent no-op. Migrate in chat mode first,
+    // then resume the printed id here with `--session`.
+    if args.claude.is_some() {
+        return Err("--claude is supported in chat mode only. \
+                    Run `drift chat --claude <uuid>` to migrate (it prints the new session id), \
+                    then resume it in ACP mode with `--session <id>`."
+            .into());
+    }
+    let resume_session = args.session.clone();
     let cfg = config::DriftConfig::load()?;
     let cwd = std::env::current_dir()?;
     let discovered = crate::agents::discover_agents(&cwd, dirs::home_dir().as_deref());
@@ -567,7 +618,7 @@ async fn run_acp(args: AcpArgs) -> Result<(), Box<dyn Error>> {
         mcp_client_manager,
         session_manager,
         workflow_definition,
-        args.session,
+        resume_session,
         stream,
         compaction,
         permission_runtime,
