@@ -144,9 +144,14 @@ async fn build_chat_state(args: &AcpArgs) -> Result<ServerState, Box<dyn Error>>
 pub(crate) async fn run_chat(args: AcpArgs) -> Result<(), Box<dyn Error>> {
     let state = build_chat_state(&args).await?;
 
-    let session_id_str = args
-        .session
-        .clone()
+    // `--claude <uuid>`: migrate the Claude Code transcript (and project
+    // memories) into a fresh drift session, then resume it. Runs after
+    // `build_chat_state` so any `--cwd` change has already landed and the
+    // imported session is created under the right project folder.
+    let resume_session =
+        crate::resolve_claude_migration(args.claude.as_deref(), args.session.clone())?;
+
+    let session_id_str = resume_session
         .unwrap_or_else(|| chrono::Utc::now().format("%y%m%d%H%M%S").to_string());
     let session_id = DriftSessionId(session_id_str.clone());
 
@@ -168,11 +173,19 @@ pub(crate) async fn run_chat(args: AcpArgs) -> Result<(), Box<dyn Error>> {
     let log_path = state.session_manager.session_log_path(&session_id).await;
     crate::log_writer::set_session_log(log_path);
 
-    // Covers both a brand-new session and a restored session whose disk
-    // state has metadata.json but no messages.json (e.g. a session from
-    // before messages were persisted after each turn) — either way it needs
-    // its system prompt seeded before the first turn runs.
-    if state.session_manager.message_count(&session_id).await.unwrap_or(0) == 0 {
+    // Covers a brand-new session, a restored session whose disk state has
+    // metadata.json but no messages.json (e.g. a session from before
+    // messages were persisted after each turn), and a session imported from
+    // Claude Code (`--claude`), which carries history but no drift system
+    // message — any of these needs the system prompt seeded before the
+    // first turn runs.
+    let has_system = state
+        .session_manager
+        .get_messages(&session_id)
+        .await
+        .map(|msgs| msgs.iter().any(|m| matches!(m, Message::System(_))))
+        .unwrap_or(false);
+    if !has_system {
         let memory_text = state.memory.as_layered_prompt().await;
         let layout = crate::acp_server::project_layout();
         let full_system_prompt = if memory_text.is_empty() {
