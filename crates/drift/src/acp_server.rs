@@ -1508,32 +1508,10 @@ impl AcpServer {
         }
 
         let user_text = extract_text_from_prompt(&req.prompt);
-        if let Err(e) = state
-            .session_manager
-            .add_message(&session_id, Message::User(user_text.clone().into()))
-            .await
-        {
-            tracing::warn!("Failed to add message for session {}: {}", session_id.0, e);
-        }
 
         // Set up ACP session context so scripts can use acp.send() / acp.receive()
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         state.acp_binding.set_session_context(tx, user_text.clone()).await;
-
-        // Record user trajectory event
-        if let Err(e) = state
-            .session_manager
-            .record_event(
-                &session_id,
-                TrajectoryEvent::User {
-                    timestamp: chrono::Utc::now().to_rfc3339(),
-                    content: user_text,
-                },
-            )
-            .await
-        {
-            tracing::warn!("Failed to record user event for session {}: {}", session_id.0, e);
-        }
 
         // Spawn a task that forwards outbox messages as SessionNotifications
         let notify_session_id = req.session_id.clone();
@@ -1683,6 +1661,40 @@ impl AcpServer {
         // touching the session until the preempted one has fully unwound.
         let turn_lock = state.session_manager.turn_guard(&session_id).await;
         let turn_guard = turn_lock.lock().await;
+
+        // Append this prompt's user message only now, *inside* the turn
+        // guard. Appending it earlier (before the lock) let a prompt that had
+        // to wait for an un-preemptible in-flight turn (a `schedule_wakeup`
+        // re-entry holds the guard but registers no cancel token) wedge its
+        // user message mid-history; the old turn then kept appending after
+        // it and ended on its own assistant text, so when this turn finally
+        // started, the history's last message was `assistant` — which
+        // Anthropic rejects with "This model does not support assistant
+        // message prefill. The conversation must end with a user message."
+        // Inside the guard, this message is guaranteed to be the history's
+        // tail when generation begins.
+        if let Err(e) = state
+            .session_manager
+            .add_message(&session_id, Message::User(user_text.clone().into()))
+            .await
+        {
+            tracing::warn!("Failed to add message for session {}: {}", session_id.0, e);
+        }
+
+        // Record user trajectory event
+        if let Err(e) = state
+            .session_manager
+            .record_event(
+                &session_id,
+                TrajectoryEvent::User {
+                    timestamp: chrono::Utc::now().to_rfc3339(),
+                    content: user_text,
+                },
+            )
+            .await
+        {
+            tracing::warn!("Failed to record user event for session {}: {}", session_id.0, e);
+        }
 
         let prompter: Option<Arc<dyn drift_tools::PermissionPrompter>> =
             if state.permissions.mode == crate::config::PermissionMode::Ask {
