@@ -351,6 +351,12 @@ pub(crate) async fn run_chat(args: AcpArgs) -> Result<(), Box<dyn Error>> {
             let mut usage_open = true;
             let mut mid_line = false;
             let mut thinking = String::new();
+            // Whitespace-only text deltas are buffered rather than printed:
+            // some models (agnes-2.0-flash) emit only newlines on the text
+            // channel during tool-calling steps (real content is in
+            // reasoning), which would render as stray blank lines. Flushed as
+            // a prefix of the next real text delta, dropped at stream end.
+            let mut pending_ws = String::new();
             let mut flush_deadline: Option<tokio::time::Instant> = None;
 
             fn print_line(mid_line: &mut bool, text: &str) {
@@ -373,6 +379,10 @@ pub(crate) async fn run_chat(args: AcpArgs) -> Result<(), Box<dyn Error>> {
                                 );
                             }
                             Some(drift_provider::StreamDelta::Text(t)) => {
+                                if t.trim().is_empty() {
+                                    pending_ws.push_str(&t);
+                                    continue;
+                                }
                                 if !thinking.is_empty() {
                                     print_line(
                                         &mut mid_line,
@@ -383,7 +393,7 @@ pub(crate) async fn run_chat(args: AcpArgs) -> Result<(), Box<dyn Error>> {
                                     );
                                 }
                                 flush_deadline = None;
-                                print!("{t}");
+                                print!("{}{t}", std::mem::take(&mut pending_ws));
                                 let _ = std::io::stdout().flush();
                                 mid_line = true;
                             }
