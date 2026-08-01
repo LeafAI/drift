@@ -91,6 +91,28 @@ impl CancelToken {
             notified.await;
         }
     }
+
+    /// True when `other` is the same underlying token (same `Arc` cells),
+    /// not merely an equal-state clone.
+    fn same_token(&self, other: &CancelToken) -> bool {
+        Arc::ptr_eq(&self.flag, &other.flag)
+    }
+}
+
+/// Removes `session_id`'s registry entry only if it still holds `token`.
+/// A preempting turn inserts *its* token before the preempted turn unwinds;
+/// an unconditional `remove` in the preempted turn's cleanup would delete
+/// the preemptor's token, leaving the new turn un-preemptible (a later
+/// `session/cancel` or preempting prompt would find nothing to cancel).
+async fn remove_cancel_token_if_same(
+    registry: &CancelRegistry,
+    session_id: &str,
+    token: &CancelToken,
+) {
+    let mut map = registry.lock().await;
+    if map.get(session_id).is_some_and(|t| t.same_token(token)) {
+        map.remove(session_id);
+    }
 }
 
 /// Registry of cancellation tokens keyed by ACP session id.
@@ -1759,8 +1781,9 @@ impl AcpServer {
 
         // Turn settled (or was cancelled) — deregister the token and release
         // the turn guard so a preempting or subsequent `session/prompt` for
-        // this session can proceed.
-        state.cancellations.lock().await.remove(&session_id.0);
+        // this session can proceed. Guarded removal: if a preempting turn
+        // already replaced the registry entry with *its* token, leave it.
+        remove_cancel_token_if_same(&state.cancellations, &session_id.0, &cancel_token).await;
         drop(turn_guard);
 
         drop(stream_sink);
@@ -2774,7 +2797,48 @@ impl AcpServer {
             // guard means the injection and the loop that consumes it both
             // happen only once any foreground turn has finished.
             let turn_lock = state.session_manager.turn_guard(&session_id).await;
-            let _turn_guard = turn_lock.lock().await;
+            let turn_guard = turn_lock.lock().await;
+
+            // Register a cancel token for this wakeup turn. Without one, a
+            // wakeup turn is un-preemptible: an incoming `session/prompt`
+            // (a fresh user message, or a subagent completion report
+            // injected by an external gateway) finds no token to cancel and
+            // blocks on the turn guard until the wakeup turn finishes on
+            // its own -- which can be *never* if the model stalls inside
+            // the turn (e.g. an `ask_user` awaiting an answer that never
+            // comes because the very information the model is asking for is
+            // the report stuck waiting behind this guard).
+            //
+            // Registration is a check-and-insert under one lock, never a
+            // preempting cancel: a token already present here (while this
+            // task holds the turn guard, so no turn is running) can only
+            // belong to a `session/prompt` that registered and is now
+            // waiting on the guard. That prompt is fresh user engagement --
+            // the wakeup yields to it instead of racing it for the session.
+            let cancel_token = CancelToken::default();
+            let registered = {
+                let mut map = state.cancellations.lock().await;
+                match map.get(&session_id.0) {
+                    Some(_) => false,
+                    None => {
+                        map.insert(session_id.0.clone(), cancel_token.clone());
+                        true
+                    }
+                }
+            };
+            if !registered {
+                drop(turn_guard);
+                tracing::info!(
+                    "schedule_wakeup: session {} has a prompt pending; yielding \
+                     (wakeup prompt dropped{})",
+                    session_id.0,
+                    if req.recurring { ", recurring wakeup rescheduled" } else { "" }
+                );
+                if req.recurring {
+                    Self::spawn_scheduled_wakeup(state, session_id, req);
+                }
+                return;
+            }
 
             if let Err(e) = state
                 .session_manager
@@ -2786,6 +2850,8 @@ impl AcpServer {
                     session_id.0,
                     e
                 );
+                remove_cancel_token_if_same(&state.cancellations, &session_id.0, &cancel_token)
+                    .await;
                 return;
             }
 
@@ -2815,16 +2881,45 @@ impl AcpServer {
                 _ => (None, None),
             };
 
-            let result = Self::run_tool_calling_loop(
+            // Race the wakeup turn against its cancel token, exactly like a
+            // foreground prompt turn: a preempting `session/prompt` (fresh
+            // user message or an externally injected report) cancels this
+            // token and takes over the session as soon as the in-flight
+            // future is dropped and the guard released below.
+            let turn = Self::run_tool_calling_loop(
                 state.clone(),
                 &session_id,
                 None,
                 None,
                 prompter,
                 user_prompter,
-            )
-            .await;
-            drop(_turn_guard);
+            );
+            let result = tokio::select! {
+                biased;
+                _ = cancel_token.cancelled() => None,
+                r = turn => Some(r),
+            };
+            // Guarded removal (see `remove_cancel_token_if_same`): a
+            // preemptor's freshly inserted token must survive this cleanup.
+            remove_cancel_token_if_same(&state.cancellations, &session_id.0, &cancel_token).await;
+            drop(turn_guard);
+
+            let Some(result) = result else {
+                tracing::info!(
+                    "schedule_wakeup: turn for session {} preempted by an \
+                     incoming prompt; wakeup result dropped",
+                    session_id.0
+                );
+                // Preserve history like a cancelled foreground turn does.
+                if let Err(e) = state.session_manager.save_messages(&session_id).await {
+                    tracing::warn!(
+                        "schedule_wakeup: failed to save messages for session {}: {}",
+                        session_id.0,
+                        e
+                    );
+                }
+                return;
+            };
 
             let connection = state.connections.lock().await.get(&session_id.0).cloned();
             let Some(connection) = connection else {
@@ -11264,6 +11359,190 @@ steps:
         assert!(
             user_texts.iter().any(|t| t == "original prompt"),
             "prior conversation history must be preserved: {user_texts:?}"
+        );
+        // The wakeup turn finished; its cancel token must be deregistered.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while state.cancellations.lock().await.contains_key(&session_id.0) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "wakeup turn must deregister its cancel token after finishing"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn scheduled_wakeup_turn_is_preemptible_via_cancel_token() {
+        // The fix under test: a wakeup turn must register a cancel token so
+        // an incoming session/prompt (or session/cancel) can abort it. The
+        // provider never responds, simulating a turn stalled indefinitely
+        // (e.g. an ask_user awaiting an answer that never comes); before the
+        // fix, the turn guard stayed held forever and every later prompt for
+        // the session queued behind it.
+        struct NeverProvider;
+
+        #[async_trait]
+        impl TextGenerator for NeverProvider {
+            async fn generate_text(
+                &mut self,
+                _messages: Messages,
+            ) -> DriftProviderResult<GenerateResponse> {
+                std::future::pending().await
+            }
+            async fn generate_text_with_tools(
+                &mut self,
+                _messages: Messages,
+                _tools: Option<ToolList>,
+            ) -> DriftProviderResult<GenerateResponse> {
+                std::future::pending().await
+            }
+        }
+
+        let provider: Arc<tokio::sync::Mutex<dyn TextGenerator>> =
+            Arc::new(tokio::sync::Mutex::new(NeverProvider));
+        let session_manager = make_session_manager();
+        let session = session_manager.create_session("t".to_string()).await;
+        let session_id = session.id.clone();
+        let state = ServerState {
+            provider,
+            tool_registry: Arc::new(ToolRegistry::new()),
+            mcp_client_manager: Arc::new(McpClientManager::new()),
+            session_manager: session_manager.clone(),
+            acp_binding: AcpBinding::with_shared(Arc::new(session_manager.clone())),
+            workflow_definition: None,
+            preload_session_id: None,
+            stream: false,
+            compaction: CompactionConfig::default(),
+            context_window: 0,
+            cancellations: Default::default(),
+            connections: Default::default(),
+            turn_timeout: None,
+            model: String::new(),
+            permissions: Default::default(),
+            system_prompt: String::new(),
+            memory: MemoryBinding::empty(),
+            tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+        };
+
+        let wakeup = ScheduledWakeup {
+            delay_seconds: 0.01,
+            reason: "test".to_string(),
+            prompt: "stalling wakeup prompt".to_string(),
+            recurring: false,
+        };
+        AcpServer::spawn_scheduled_wakeup(state.clone(), session_id.clone(), wakeup);
+
+        // Wait until the wakeup turn is in flight (its token registered).
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let token = loop {
+            if let Some(t) = state.cancellations.lock().await.get(&session_id.0).cloned() {
+                break t;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "wakeup turn must register a cancel token"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+
+        // Preempt it, as handle_prompt_request (or handle_cancel) would.
+        token.cancel();
+
+        // The stalled turn must unwind: guard released (provable by locking
+        // it ourselves) and token deregistered.
+        let turn_lock = session_manager.turn_guard(&session_id).await;
+        let guard = tokio::time::timeout(Duration::from_secs(5), turn_lock.lock())
+            .await
+            .expect("preempted wakeup turn must release the turn guard");
+        drop(guard);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let entry = state.cancellations.lock().await.get(&session_id.0).cloned();
+            match entry {
+                // Deregistered, or already replaced by a hypothetical newer
+                // turn's token (not this one) — both are correct end states.
+                None => break,
+                Some(t) if !t.same_token(&token) => break,
+                Some(_) => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "preempted wakeup turn must deregister its own token"
+                    );
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn scheduled_wakeup_yields_to_a_pending_prompt_token() {
+        // If a session/prompt has already registered its cancel token and is
+        // waiting on the turn guard, a firing wakeup must NOT cancel it (the
+        // prompt is fresh user engagement); the wakeup yields and drops its
+        // own prompt instead.
+        let responses = vec![ok_text("should never be needed")];
+        let mock = MockProvider::new(responses);
+        let provider: Arc<tokio::sync::Mutex<dyn TextGenerator>> =
+            Arc::new(tokio::sync::Mutex::new(mock));
+        let session_manager = make_session_manager();
+        let session = session_manager.create_session("t".to_string()).await;
+        let session_id = session.id.clone();
+        let state = ServerState {
+            provider,
+            tool_registry: Arc::new(ToolRegistry::new()),
+            mcp_client_manager: Arc::new(McpClientManager::new()),
+            session_manager: session_manager.clone(),
+            acp_binding: AcpBinding::with_shared(Arc::new(session_manager.clone())),
+            workflow_definition: None,
+            preload_session_id: None,
+            stream: false,
+            compaction: CompactionConfig::default(),
+            context_window: 0,
+            cancellations: Default::default(),
+            connections: Default::default(),
+            turn_timeout: None,
+            model: String::new(),
+            permissions: Default::default(),
+            system_prompt: String::new(),
+            memory: MemoryBinding::empty(),
+            tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+        };
+
+        // Simulate a pending session/prompt: token registered, guard free.
+        let prompt_token = CancelToken::default();
+        state
+            .cancellations
+            .lock()
+            .await
+            .insert(session_id.0.clone(), prompt_token.clone());
+
+        let wakeup = ScheduledWakeup {
+            delay_seconds: 0.01,
+            reason: "test".to_string(),
+            prompt: "wakeup that must yield".to_string(),
+            recurring: false,
+        };
+        AcpServer::spawn_scheduled_wakeup(state.clone(), session_id.clone(), wakeup);
+
+        // Give the wakeup task ample time to fire and (incorrectly) act.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        assert!(
+            !prompt_token.is_cancelled(),
+            "wakeup must not cancel a pending prompt's token"
+        );
+        let messages = session_manager.get_messages(&session_id).await.unwrap();
+        assert!(
+            !messages
+                .iter()
+                .any(|m| matches!(m, Message::User(u) if u.content == "wakeup that must yield")),
+            "yielding wakeup must not inject its prompt"
+        );
+        // The pending prompt's token must still be registered, untouched.
+        let entry = state.cancellations.lock().await.get(&session_id.0).cloned();
+        assert!(
+            entry.is_some_and(|t| t.same_token(&prompt_token)),
+            "pending prompt token must remain registered"
         );
     }
 
