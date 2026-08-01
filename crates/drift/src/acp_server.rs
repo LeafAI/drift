@@ -1568,8 +1568,20 @@ impl AcpServer {
                 //   - answer text begins (the model moved past thinking), or
                 //   - the stream closes (the response — possibly tool-call-only —
                 //     completed).
-                // Answer text is forwarded immediately, unbuffered.
+                // Answer text is forwarded immediately — except whitespace-only
+                // deltas: some models (agnes-2.0-flash) emit nothing but
+                // newlines on the text channel during tool-calling steps, with
+                // all real content in reasoning — forwarding those blank
+                // deltas renders as empty message bubbles on the client.
+                // Whitespace is therefore buffered in `pending_ws` and flushed
+                // as a prefix of the next non-whitespace delta (preserving
+                // intentional formatting like paragraph breaks), or silently
+                // dropped when the stream/turn ends without further real text.
+                // The sink spans the whole turn (several generations), so this
+                // buffering also swallows the blank text of later tool-call-
+                // only generations, not just a leading one.
                 let mut thinking = String::new();
+                let mut pending_ws = String::new();
                 // Deadline pushed forward on every thinking delta, so it fires ~1s
                 // after the model stops emitting reasoning rather than mid-thought.
                 let mut flush_deadline: Option<tokio::time::Instant> = None;
@@ -1607,15 +1619,25 @@ impl AcpServer {
                             );
                         }
                         Some(drift_provider::StreamDelta::Text(t)) => {
-                            // Answer text is starting: flush pending thinking first
-                            // so it renders as a complete block before the answer.
+                            // Whitespace-only text: hold it back (don't flush
+                            // thinking, don't emit a bubble). It is prepended to
+                            // the next real delta so intentional formatting
+                            // (paragraph breaks) survives, and silently dropped
+                            // if none ever arrives.
+                            if t.trim().is_empty() {
+                                pending_ws.push_str(&t);
+                                continue;
+                            }
+                            // Real answer text is starting: flush pending thinking
+                            // first so it renders as a complete block before it.
                             if !thinking.is_empty() && !send_thought(std::mem::take(&mut thinking))
                             {
                                 break;
                             }
                             flush_deadline = None;
+                            let payload = format!("{}{t}", std::mem::take(&mut pending_ws));
                             let update = SessionUpdate::AgentMessageChunk(ContentChunk::new(
-                                create_text_content_block(t),
+                                create_text_content_block(payload),
                             ));
                             if conn
                                 .send_notification(SessionNotification::new(sid.clone(), update))
