@@ -3380,71 +3380,91 @@ impl AcpServer {
     /// preceded by an assistant `tool_use`/`tool_call` block carrying the same
     /// id. Persisting only the assistant *text* (and then the tool results)
     /// leaves the results orphaned, so the next replay is rejected with HTTP
-    /// 400. We therefore emit the assistant text (when non-empty) followed by
-    /// one `ToolCall` assistant message per call, ids preserved.
+    /// 400.
     ///
-    /// Thinking models (e.g. DeepSeek) additionally require the assistant's
-    /// `reasoning_content` to be replayed alongside its tool calls — without it
-    /// the tool-result continuation fails with "reasoning_content in the
-    /// thinking mode must be passed back to the API" (HTTP 400). When reasoning
-    /// is present we emit a single `ReasonedResponse`, which aisdk serializes
-    /// into one well-formed API message carrying reasoning + text + tool_calls.
+    /// Shapes emitted (see the inline comments for the API-compat rationale):
+    /// - no reasoning, ≤1 call: optional text message + one `ToolCall`
+    ///   message (unchanged simple path),
+    /// - reasoning present, or ≥2 parallel calls: exactly ONE
+    ///   `ReasonedResponse` message carrying reasoning + text + all calls.
     fn create_assistant_tool_call_messages(
         text: &str,
         tool_calls: &[ToolCall],
         reasoning_content: Option<&str>,
     ) -> Vec<Message> {
-        if let Some(reasoning) = reasoning_content.filter(|r| !r.is_empty()) {
-            let tool_infos = tool_calls
-                .iter()
-                .map(|tc| {
-                    let mut info = ToolCallInfo::new(tc.name.clone());
-                    if let Some(id) = &tc.id {
-                        info.id(id.clone());
-                    }
-                    let input = if tc.arguments.is_object() {
-                        tc.arguments.clone()
-                    } else {
-                        serde_json::json!({}) // null for no arguments
-                    };
-                    info.input(input);
-                    info
-                })
-                .collect();
+        // Builds a ToolCallInfo, defaulting non-object arguments to `{}`:
+        // MCP tools can produce null inputs (e.g. contexts__status with no
+        // arguments) and Anthropic requires tool_use.input to be an object.
+        let to_info = |tc: &ToolCall| {
+            let mut info = ToolCallInfo::new(tc.name.clone());
+            if let Some(id) = &tc.id {
+                info.id(id.clone());
+            }
+            let input =
+                if tc.arguments.is_object() { tc.arguments.clone() } else { serde_json::json!({}) };
+            info.input(input);
+            info
+        };
+
+        let has_reasoning = reasoning_content.is_some_and(|r| !r.is_empty());
+
+        // A single plain tool call stays the simple `ToolCall` variant; text
+        // (when present) precedes it as its own message. Anthropic-side
+        // conversion merges consecutive same-role messages into blocks, and
+        // OpenAI-side accepts assistant text directly before a tool-call
+        // assistant message.
+        if !has_reasoning && tool_calls.len() == 1 && text.is_empty() {
             return vec![Message::Assistant(aisdk::core::AssistantMessage {
-                content: LanguageModelResponseContentType::ReasonedResponse {
-                    reasoning: reasoning.to_string(),
-                    text: text.to_string(),
-                    tool_calls: tool_infos,
-                    extensions: aisdk::extensions::Extensions::default(),
-                },
+                content: LanguageModelResponseContentType::ToolCall(to_info(&tool_calls[0])),
                 usage: None,
             })];
         }
 
-        let mut messages = Vec::with_capacity(tool_calls.len() + 1);
-        if !text.is_empty() {
-            messages.push(Message::Assistant(aisdk::core::AssistantMessage {
-                content: LanguageModelResponseContentType::Text(text.to_string()),
-                usage: None,
-            }));
-        }
-        for tc in tool_calls {
-            let mut tool_info = ToolCallInfo::new(tc.name.clone());
-            if let Some(id) = &tc.id {
-                tool_info.id(id.clone());
+        if !has_reasoning && tool_calls.len() <= 1 {
+            // Text plus at most one call: text message, then the call.
+            let mut messages = Vec::with_capacity(2);
+            if !text.is_empty() {
+                messages.push(Message::Assistant(aisdk::core::AssistantMessage {
+                    content: LanguageModelResponseContentType::Text(text.to_string()),
+                    usage: None,
+                }));
             }
-            // MCP tools can produce null inputs (e.g. contexts__status with no
-            // arguments). Anthropic requires tool_use.input to be a JSON object.
-            let input =
-                if tc.arguments.is_object() { tc.arguments.clone() } else { serde_json::json!({}) };
-            tool_info.input(input);
-            messages.push(Message::Assistant(aisdk::core::AssistantMessage {
-                content: LanguageModelResponseContentType::ToolCall(tool_info),
-                usage: None,
-            }));
+            if let Some(tc) = tool_calls.first() {
+                messages.push(Message::Assistant(aisdk::core::AssistantMessage {
+                    content: LanguageModelResponseContentType::ToolCall(to_info(tc)),
+                    usage: None,
+                }));
+            }
+            return messages;
         }
-        messages
+
+        // Reasoning present, or multiple (parallel) tool calls: emit ONE
+        // message carrying reasoning + text + all calls.
+        //
+        // Parallel calls must never be persisted as consecutive single-call
+        // assistant messages: Anthropic-shaped APIs tolerate that shape, but
+        // OpenAI-shaped ones (OpenAI, DeepSeek) reject its replay with HTTP
+        // 400 ("An assistant message with 'tool_calls' must be followed by
+        // tool messages responding to each 'tool_call_id'"), which broke
+        // switching a session from an Anthropic-shaped provider to an
+        // OpenAI-shaped one. One `ReasonedResponse` message serializes to the
+        // canonical form both API families accept: a single assistant turn
+        // with every call attached (empty reasoning/text are skipped by the
+        // provider conversions).
+        //
+        // Thinking models (e.g. DeepSeek) additionally require the
+        // assistant's `reasoning_content` to be replayed alongside its tool
+        // calls — without it the continuation fails with HTTP 400
+        // ("reasoning_content in the thinking mode must be passed back").
+        vec![Message::Assistant(aisdk::core::AssistantMessage {
+            content: LanguageModelResponseContentType::ReasonedResponse {
+                reasoning: reasoning_content.unwrap_or_default().to_string(),
+                text: text.to_string(),
+                tool_calls: tool_calls.iter().map(to_info).collect(),
+                extensions: aisdk::extensions::Extensions::default(),
+            },
+            usage: None,
+        })]
     }
 
     /// Creates an aisdk Tool message from our ToolResult.
@@ -5480,6 +5500,79 @@ mod tests {
         let messages = AcpServer::create_assistant_tool_call_messages("", &calls, None);
         // Empty text must not produce a stray empty assistant text message.
         assert_eq!(messages.len(), 1);
+    }
+
+    #[test]
+    fn test_parallel_tool_calls_collapse_into_one_message() {
+        // Parallel calls persisted as consecutive single-call assistant
+        // messages replay fine against Anthropic-shaped APIs but are rejected
+        // by OpenAI-shaped ones (DeepSeek: "An assistant message with
+        // 'tool_calls' must be followed by tool messages responding to each
+        // 'tool_call_id'"), breaking provider switching. They must collapse
+        // into ONE multi-call message.
+        let calls = vec![
+            ToolCall {
+                name: "file_read".to_string(),
+                arguments: serde_json::json!({ "path": "a.rs" }),
+                id: Some("call-a".to_string()),
+            },
+            ToolCall {
+                name: "directory_list".to_string(),
+                arguments: serde_json::json!({ "path": "." }),
+                id: Some("call-b".to_string()),
+            },
+        ];
+        let messages = AcpServer::create_assistant_tool_call_messages("", &calls, None);
+        assert_eq!(messages.len(), 1, "parallel calls must be one message");
+        match &messages[0] {
+            Message::Assistant(a) => match &a.content {
+                LanguageModelResponseContentType::ReasonedResponse {
+                    reasoning,
+                    text,
+                    tool_calls,
+                    ..
+                } => {
+                    assert!(reasoning.is_empty());
+                    assert!(text.is_empty());
+                    assert_eq!(tool_calls.len(), 2);
+                    assert_eq!(tool_calls[0].tool.id, "call-a");
+                    assert_eq!(tool_calls[1].tool.id, "call-b");
+                }
+                other => panic!("expected ReasonedResponse, got {other:?}"),
+            },
+            _ => panic!("expected an assistant message"),
+        }
+    }
+
+    #[test]
+    fn test_parallel_tool_calls_with_text_still_one_message() {
+        let calls = vec![
+            ToolCall {
+                name: "a".to_string(),
+                arguments: serde_json::json!({}),
+                id: Some("c1".to_string()),
+            },
+            ToolCall {
+                name: "b".to_string(),
+                arguments: serde_json::json!({}),
+                id: Some("c2".to_string()),
+            },
+        ];
+        let messages =
+            AcpServer::create_assistant_tool_call_messages("checking both", &calls, None);
+        assert_eq!(messages.len(), 1);
+        match &messages[0] {
+            Message::Assistant(a) => match &a.content {
+                LanguageModelResponseContentType::ReasonedResponse {
+                    text, tool_calls, ..
+                } => {
+                    assert_eq!(text, "checking both");
+                    assert_eq!(tool_calls.len(), 2);
+                }
+                other => panic!("expected ReasonedResponse, got {other:?}"),
+            },
+            _ => panic!("expected an assistant message"),
+        }
     }
 
     #[test]

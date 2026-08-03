@@ -9,6 +9,7 @@ use thiserror::Error;
 pub mod background_task;
 pub mod compaction;
 pub mod memory;
+pub mod normalize;
 pub mod observers;
 pub mod permissions;
 pub mod persistence;
