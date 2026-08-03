@@ -871,7 +871,28 @@ impl SessionManager {
 
         // Load messages from disk along with per-message compactable flags and
         // timestamps (legacy files default to compactable/now).
-        let (messages, compactable, message_times) = store.load_messages().ok().unwrap_or_default();
+        let (mut messages, mut compactable, mut message_times) =
+            store.load_messages().ok().unwrap_or_default();
+
+        // Repair non-canonical tool-calling shapes (per-call assistant runs
+        // from older drift versions, results wedged apart from their calls,
+        // interrupted calls with no result) so the restored history replays
+        // against any provider — OpenAI-shaped endpoints reject shapes that
+        // the Anthropic-shaped provider that wrote them tolerated. The
+        // normalized history is persisted at the next `save_messages`.
+        let repair =
+            crate::normalize::normalize_history(&mut messages, &mut compactable, &mut message_times);
+        if repair.changed() {
+            info!(
+                "Normalized restored session {}: merged {} call groups, relocated {} results, \
+                 synthesized {} missing results, dropped {} orphan results",
+                id.0,
+                repair.merged_call_groups,
+                repair.relocated_results,
+                repair.synthesized_results,
+                repair.dropped_orphan_results
+            );
+        }
         let plan = store.load_plan().ok().unwrap_or_default();
         let plan_carryover = crate::plan::has_open(&plan);
 
