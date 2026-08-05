@@ -1417,6 +1417,25 @@ impl AcpServer {
         // re-prompt) can still reach the client once it fires.
         state.connections.lock().await.insert(raw_id.clone(), connection.clone());
 
+        // Wire up the session-scope memory path unconditionally, before the
+        // session-exists branch below: `MemoryBinding`'s session-scope
+        // manager starts with no storage path configured (see its doc
+        // comment) and only `new_session` sets one. `handle_new_session`
+        // (ACP `session/new`) and the create-fresh branch of `ensure_session`
+        // both call it, but this handler -- the actual `session/prompt` entry
+        // point every real turn goes through, including a session that was
+        // already restored/created earlier in this same connection's
+        // lifetime -- previously never did, on any of its three branches
+        // (restore, create-fresh, or already-in-memory). `memory_add(scope:
+        // "session")` therefore always failed with "No storage path
+        // configured" for a real prompt turn, even though the same call
+        // under `scope: "user"` succeeded (that scope's path is set at
+        // `MemoryBinding::new()` and never depends on this hook). Setting it
+        // here, unconditionally and idempotently, before any branch runs
+        // closes that gap for every path through this handler.
+        let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        state.memory.new_session(&cwd, &raw_id).await;
+
         // Restore existing session from disk, or create new one
         if !state.session_manager.session_exists(&session_id).await {
             // Try restoring from persisted messages first

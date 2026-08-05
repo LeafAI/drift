@@ -635,6 +635,155 @@ async fn acp_binary_drives_multi_cycle_tool_calling_loop() {
     let _ = child.kill().await;
 }
 
+/// Regression test: `handle_prompt_request` (the real `session/prompt` entry
+/// point every turn goes through) previously never called
+/// `MemoryBinding::new_session`, so its session-scope `MemoryManager` never
+/// had a storage path configured -- `memory_add(scope: "session")` always
+/// failed with "saved to memory but persist failed: ... No storage path
+/// configured", even though the identical call under `scope: "user"`
+/// succeeded (session `20260728114226` hit this in production). Drives a real
+/// `session/prompt` turn whose mocked LLM response calls `memory_add(scope:
+/// "session", ...)`, and asserts both that the tool result reports success
+/// and that the entry actually landed in the session's `memories.yaml` on
+/// disk.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_binary_memory_add_session_scope_succeeds_on_first_prompt() {
+    let mock = MockServer::start().await;
+    // Cycle 2 (after the tool result is fed back): plain text reply, ends
+    // the turn.
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .and(body_string_contains("call_mem_1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(chat_completion_body(MOCK_REPLY)))
+        .with_priority(1)
+        .mount(&mock)
+        .await;
+    // Cycle 1: the model calls memory_add with scope: "session".
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(tool_call_completion_body(
+            "call_mem_1",
+            "memory_add",
+            "{\"scope\":\"session\",\"content\":\"remember this for the session\"}",
+        )))
+        .mount(&mock)
+        .await;
+
+    let home = TempDir::new().unwrap();
+    write_config(home.path(), &mock.uri());
+
+    // Persistence must be enabled (default for spawn_drift_persistent_with_cwd)
+    // since the defect is specifically about the on-disk session-scope path.
+    let cwd = home.path().to_str().expect("temp path is utf-8").to_string();
+    let mut child = spawn_drift_persistent_with_cwd(home.path(), &cwd, None);
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+
+    send(&mut stdin, 1, "initialize", json!({ "protocolVersion": 1, "clientCapabilities": {} }))
+        .await;
+    let _: Value = read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(1))).then(|| v.get("result").cloned())?
+    })
+    .await;
+
+    send(&mut stdin, 2, "session/new", json!({ "cwd": cwd, "mcpServers": [] })).await;
+    let session_result: Value = read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(2))).then(|| v.get("result").cloned())?
+    })
+    .await;
+    let session_id =
+        session_result["sessionId"].as_str().expect("sessionId must be a string").to_string();
+
+    // The single session/prompt call that goes through handle_prompt_request
+    // -- the exact path that previously never wired up session-scope memory.
+    send(
+        &mut stdin,
+        3,
+        "session/prompt",
+        json!({ "sessionId": session_id, "prompt": [{ "type": "text", "text": "remember this" }] }),
+    )
+    .await;
+
+    let mut saw_reply = false;
+    let mut saw_stop = false;
+    while !(saw_reply && saw_stop) {
+        let (reply, stop): (bool, bool) = read_until(&mut reader, |v, raw| {
+            let reply = raw.contains(MOCK_REPLY);
+            let stop = v.get("id") == Some(&json!(3)) && v.get("result").is_some();
+            if v.get("id") == Some(&json!(3)) {
+                assert!(
+                    v.get("error").is_none(),
+                    "session/prompt failed: {}",
+                    v.get("error").map(|e| e.to_string()).unwrap_or_default()
+                );
+            }
+            (reply || stop).then_some((reply, stop))
+        })
+        .await;
+        saw_reply |= reply;
+        saw_stop |= stop;
+    }
+    assert!(saw_stop, "session/prompt should return a PromptResponse");
+
+    // The second LLM request carries the fed-back memory_add tool result;
+    // it must report success, not the "No storage path configured" failure.
+    let requests = mock.received_requests().await.unwrap();
+    assert_eq!(
+        requests.len(),
+        2,
+        "expected tool-call cycle then final-reply cycle, got {} requests: {:?}",
+        requests.len(),
+        requests.iter().map(|r| String::from_utf8_lossy(&r.body).into_owned()).collect::<Vec<_>>()
+    );
+    let second_body = String::from_utf8_lossy(&requests[1].body);
+    assert!(
+        second_body.contains("success") && second_body.contains("true"),
+        "memory_add tool result fed back to the LLM must report success; body: {second_body}"
+    );
+    assert!(
+        !second_body.contains("No storage path configured"),
+        "memory_add must not fail with 'No storage path configured' on the first \
+         session/prompt turn; body: {second_body}"
+    );
+
+    // The entry must actually be persisted to disk under the session's
+    // memories.yaml. The exact project-name path segment depends on
+    // sanitization of `cwd`, so search for it rather than hardcoding it.
+    let candidates = walk_for_file(home.path(), "memories.yaml");
+    let found = candidates.iter().any(|p| {
+        std::fs::read_to_string(p)
+            .map(|c| c.contains("remember this for the session"))
+            .unwrap_or(false)
+    });
+    assert!(
+        found,
+        "session-scope memories.yaml with the added entry must exist on disk; \
+         candidates found: {candidates:?}"
+    );
+
+    drop(stdin);
+    let _ = child.kill().await;
+}
+
+/// Recursively finds all files named `name` under `root` (small test-only
+/// helper; the session's project-name directory segment is derived from a
+/// sanitized `cwd`, so the exact path isn't worth hardcoding).
+fn walk_for_file(root: &std::path::Path, name: &str) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            out.extend(walk_for_file(&path, name));
+        } else if path.file_name().and_then(|n| n.to_str()) == Some(name) {
+            out.push(path);
+        }
+    }
+    out
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn acp_binary_emits_tool_call_notifications() {
     // Same two-cycle setup as the multi-cycle loop test: cycle 1 returns a
