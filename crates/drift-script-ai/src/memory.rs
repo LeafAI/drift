@@ -107,7 +107,17 @@ impl MemoryBinding {
         }
     }
 
-    /// Sets up session-scoped memory for the given session id.
+    /// Sets up session-scoped memory for the given session id. Idempotent and
+    /// safe to call on every `session/prompt` turn (not just once at session
+    /// creation): a call for a session whose path is already configured is a
+    /// no-op, so in-memory entries added via `memory_add(scope: "session")`
+    /// earlier in the same session are never discarded by a later call.
+    ///
+    /// The first call for a given session replaces the (path-less) manager
+    /// and loads any entries already persisted for it from disk -- so this
+    /// is also safe to call after a session has been restored across a
+    /// process restart, picking up its prior session-scope memories rather
+    /// than starting that scope over.
     pub async fn new_session(&self, cwd: &Path, session_id: &str) {
         let home = match dirs::home_dir() {
             Some(h) => h,
@@ -120,8 +130,20 @@ impl MemoryBinding {
             .join(&project)
             .join(session_id)
             .join("memories.yaml");
+
         let mut mgr = self.session_manager.lock().await;
-        *mgr = MemoryManager::with_storage(path);
+        if mgr.storage_path() == Some(path.as_path()) {
+            return;
+        }
+        let mut fresh = MemoryManager::with_storage(path);
+        if let Err(e) = fresh.load() {
+            tracing::warn!(
+                "Failed to load session-scope memories for session {}: {}",
+                session_id,
+                e
+            );
+        }
+        *mgr = fresh;
     }
 
     /// Loads all four managers from disk. Silently succeeds if a file
@@ -827,5 +849,78 @@ mod tests {
             },
             _ => panic!("expected Object for memory"),
         }
+    }
+
+    /// A freshly constructed `MemoryBinding` has no session-scope storage
+    /// path configured — `memory_add(scope: "session")` fails until
+    /// `new_session` is called. Regression guard for the underlying defect:
+    /// `handle_prompt_request` previously never called `new_session` at all.
+    #[tokio::test]
+    async fn session_scope_has_no_storage_until_new_session_is_called() {
+        let binding = MemoryBinding::empty();
+        let mgr = binding.session_manager();
+        assert!(mgr.lock().await.storage_path().is_none());
+    }
+
+    /// Covers `new_session`'s storage setup, idempotency, and disk-load
+    /// behavior together in one test (rather than three parallel tests) to
+    /// avoid mutating the process-global `HOME` env var from concurrent test
+    /// threads, which `MemoryBinding::new`/`new_session` read via
+    /// `dirs::home_dir()`.
+    ///
+    /// - `new_session` sets the session-scope storage path, unblocking saves
+    ///   (regression guard for the underlying defect: `handle_prompt_request`
+    ///   previously never called `new_session` at all, so `memory_add(scope:
+    ///   "session")` always failed with "No storage path configured").
+    /// - A second `new_session` call for the same session id (as now happens
+    ///   on every `session/prompt` turn, not just session creation) must NOT
+    ///   discard entries added via `memory_add` in between.
+    /// - A session restored across a process restart must recover its
+    ///   previously persisted session-scope memories, not start that scope
+    ///   over empty.
+    #[tokio::test]
+    async fn new_session_configures_is_idempotent_and_loads_persisted_entries() {
+        let dir = tempdir().unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let cwd = dir.path().join("project");
+        std::fs::create_dir_all(&cwd).unwrap();
+
+        // SAFETY: this crate's test binary runs these HOME-dependent
+        // assertions in a single sequential test function specifically so no
+        // other test thread observes or mutates HOME concurrently.
+        unsafe { std::env::set_var("HOME", &home) };
+
+        let binding = MemoryBinding::new(&cwd).expect("HOME is set");
+        binding.new_session(&cwd, "sess-1").await;
+        {
+            let mgr = binding.session_manager();
+            let mut guard = mgr.lock().await;
+            assert!(guard.storage_path().is_some());
+            assert!(guard.append_content("added mid-session".to_string()));
+            guard.save().expect("save must succeed once storage_path is configured");
+        }
+
+        // Simulate the next turn's call at the top of handle_prompt_request:
+        // must not wipe the entry just added.
+        binding.new_session(&cwd, "sess-1").await;
+        {
+            let mgr = binding.session_manager();
+            let guard = mgr.lock().await;
+            assert_eq!(
+                guard.list().len(),
+                1,
+                "a second new_session call for the same session must not wipe prior entries"
+            );
+        }
+
+        // A fresh binding (simulating a process restart) restoring the same
+        // session id must load the persisted entry back in.
+        let restarted = MemoryBinding::new(&cwd).expect("HOME is set");
+        restarted.new_session(&cwd, "sess-1").await;
+        let mgr = restarted.session_manager();
+        let guard = mgr.lock().await;
+        assert_eq!(guard.list().len(), 1);
+        assert_eq!(guard.list()[0].content, "added mid-session");
     }
 }

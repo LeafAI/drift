@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::info;
 use uuid::Uuid;
@@ -50,6 +50,11 @@ impl MemoryManager {
 
     pub fn with_storage(path: PathBuf) -> Self {
         Self { memories: Vec::new(), seen_hashes: HashSet::new(), storage_path: Some(path) }
+    }
+
+    /// Returns the configured storage path, if any.
+    pub fn storage_path(&self) -> Option<&Path> {
+        self.storage_path.as_deref()
     }
 
     pub fn append(&mut self, entry: MemoryEntry) -> bool {
