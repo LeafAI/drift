@@ -680,6 +680,18 @@ struct ScheduledWakeup {
     recurring: bool,
 }
 
+/// `/task`-visible registration for one `schedule_wakeup` background task.
+///
+/// Carried through every recurrence of a recurring wakeup: the whole chain
+/// shows up as a single `Running` entry in `/task`, and `/task cancel <id>`
+/// trips `cancel_token`, which both interrupts the current sleep/turn and
+/// stops the chain from rescheduling itself.
+#[derive(Debug, Clone)]
+struct WakeupTaskRegistration {
+    task_id: String,
+    cancel_token: tokio_util::sync::CancellationToken,
+}
+
 impl AcpServer {
     /// Creates a new AcpServer with the given configuration.
     #[allow(clippy::too_many_arguments)]
@@ -2662,10 +2674,21 @@ impl AcpServer {
             n if n == drift_tools::SCHEDULE_WAKEUP_TOOL_NAME => {
                 match Self::parse_schedule_wakeup(&tc.arguments) {
                     Ok(req) => {
+                        let description = format!(
+                            "wakeup in {}s ({}): {}",
+                            req.delay_seconds,
+                            if req.recurring { "recurring" } else { "once" },
+                            req.reason,
+                        );
+                        let (task_id, cancel_token, _progress) = state
+                            .session_manager
+                            .register_background_task(session_id, "schedule_wakeup", description)
+                            .await;
                         Self::spawn_scheduled_wakeup(
                             state.clone(),
                             session_id.clone(),
                             req.clone(),
+                            Some(WakeupTaskRegistration { task_id: task_id.clone(), cancel_token }),
                         );
                         ToolResult {
                             name: tc.name.clone(),
@@ -2674,6 +2697,8 @@ impl AcpServer {
                                 "delay_seconds": req.delay_seconds,
                                 "reason": req.reason,
                                 "recurring": req.recurring,
+                                "task_id": task_id,
+                                "note": "Listed under /task; cancel with /task cancel <task_id>.",
                             }),
                             is_error: false,
                             id: tc.id.clone(),
@@ -2769,8 +2794,10 @@ impl AcpServer {
             .get("delay_seconds")
             .and_then(|v| v.as_f64())
             .ok_or("delay_seconds is required and must be a number")?;
-        if !(60.0..=3600.0).contains(&delay_seconds) {
-            return Err(format!("delay_seconds must be between 60 and 3600, got {delay_seconds}"));
+        if !(60.0..=86400.0).contains(&delay_seconds) {
+            return Err(format!(
+                "delay_seconds must be between 60 and 86400, got {delay_seconds}"
+            ));
         }
         let reason = args
             .get("reason")
@@ -2813,10 +2840,20 @@ impl AcpServer {
     /// When `req.recurring` is true, a fresh wakeup with the same delay is
     /// scheduled again after this one fires, so the loop keeps ticking on
     /// its own without the model needing to call `schedule_wakeup` again.
+    ///
+    /// `registration` ties the wakeup to the session's background-task
+    /// registry (the same table `/task` lists and `/task cancel` cancels):
+    /// the caller (`execute_special_tool`) registers one task per
+    /// `schedule_wakeup` call, and the registration is carried through every
+    /// recurrence so the whole recurring chain is a single `/task` entry.
+    /// Tripping its cancel token (via `/task cancel <id>`) interrupts the
+    /// sleep or the in-flight turn and stops the chain from rescheduling.
+    /// `None` (tests) skips all registry interaction.
     fn spawn_scheduled_wakeup(
         state: ServerState,
         session_id: DriftSessionId,
         req: ScheduledWakeup,
+        registration: Option<WakeupTaskRegistration>,
     ) {
         tokio::spawn(async move {
             tracing::info!(
@@ -2825,7 +2862,24 @@ impl AcpServer {
                 session_id.0,
                 req.reason
             );
-            tokio::time::sleep(std::time::Duration::from_secs_f64(req.delay_seconds)).await;
+            let sleep = tokio::time::sleep(std::time::Duration::from_secs_f64(req.delay_seconds));
+            match &registration {
+                Some(reg) => {
+                    tokio::select! {
+                        _ = sleep => {}
+                        _ = reg.cancel_token.cancelled() => {
+                            tracing::info!(
+                                "schedule_wakeup: task {} for session {} cancelled while \
+                                 sleeping; wakeup dropped",
+                                reg.task_id,
+                                session_id.0,
+                            );
+                            return;
+                        }
+                    }
+                }
+                None => sleep.await,
+            }
 
             // Wait for this session's turn guard before touching its history
             // at all (not just before running the loop below): a
@@ -2876,7 +2930,21 @@ impl AcpServer {
                     if req.recurring { ", recurring wakeup rescheduled" } else { "" }
                 );
                 if req.recurring {
-                    Self::spawn_scheduled_wakeup(state, session_id, req);
+                    if let Some(reg) = &registration
+                        && reg.cancel_token.is_cancelled()
+                    {
+                        return;
+                    }
+                    Self::spawn_scheduled_wakeup(state, session_id, req, registration);
+                } else {
+                    Self::complete_wakeup_task(
+                        &state,
+                        &session_id,
+                        registration.as_ref(),
+                        drift_core::BackgroundTaskStatus::Cancelled,
+                        "wakeup yielded to a pending prompt".to_string(),
+                    )
+                    .await;
                 }
                 return;
             }
@@ -2893,6 +2961,14 @@ impl AcpServer {
                 );
                 remove_cancel_token_if_same(&state.cancellations, &session_id.0, &cancel_token)
                     .await;
+                Self::complete_wakeup_task(
+                    &state,
+                    &session_id,
+                    registration.as_ref(),
+                    drift_core::BackgroundTaskStatus::Failed,
+                    format!("failed to inject wakeup prompt: {e}"),
+                )
+                .await;
                 return;
             }
 
@@ -2926,7 +3002,15 @@ impl AcpServer {
             // foreground prompt turn: a preempting `session/prompt` (fresh
             // user message or an externally injected report) cancels this
             // token and takes over the session as soon as the in-flight
-            // future is dropped and the guard released below.
+            // future is dropped and the guard released below. A third branch
+            // races `/task cancel`: like preemption it aborts the turn, but
+            // it also stops a recurring chain from rescheduling (the whole
+            // point of cancelling the task).
+            enum WakeupTurnOutcome {
+                Preempted,
+                TaskCancelled,
+                Finished(Result<String, AcpServerError>),
+            }
             let turn = Self::run_tool_calling_loop(
                 state.clone(),
                 &session_id,
@@ -2935,31 +3019,63 @@ impl AcpServer {
                 prompter,
                 user_prompter,
             );
-            let result = tokio::select! {
-                biased;
-                _ = cancel_token.cancelled() => None,
-                r = turn => Some(r),
+            let outcome = match &registration {
+                Some(reg) => {
+                    tokio::select! {
+                        biased;
+                        _ = reg.cancel_token.cancelled() => WakeupTurnOutcome::TaskCancelled,
+                        _ = cancel_token.cancelled() => WakeupTurnOutcome::Preempted,
+                        r = turn => WakeupTurnOutcome::Finished(r),
+                    }
+                }
+                None => {
+                    tokio::select! {
+                        biased;
+                        _ = cancel_token.cancelled() => WakeupTurnOutcome::Preempted,
+                        r = turn => WakeupTurnOutcome::Finished(r),
+                    }
+                }
             };
             // Guarded removal (see `remove_cancel_token_if_same`): a
             // preemptor's freshly inserted token must survive this cleanup.
             remove_cancel_token_if_same(&state.cancellations, &session_id.0, &cancel_token).await;
             drop(turn_guard);
 
-            let Some(result) = result else {
-                tracing::info!(
-                    "schedule_wakeup: turn for session {} preempted by an \
-                     incoming prompt; wakeup result dropped",
-                    session_id.0
-                );
-                // Preserve history like a cancelled foreground turn does.
-                if let Err(e) = state.session_manager.save_messages(&session_id).await {
-                    tracing::warn!(
-                        "schedule_wakeup: failed to save messages for session {}: {}",
+            let result = match outcome {
+                WakeupTurnOutcome::Finished(r) => r,
+                WakeupTurnOutcome::Preempted | WakeupTurnOutcome::TaskCancelled => {
+                    let task_cancelled = matches!(outcome, WakeupTurnOutcome::TaskCancelled);
+                    tracing::info!(
+                        "schedule_wakeup: turn for session {} {}; wakeup result dropped",
                         session_id.0,
-                        e
+                        if task_cancelled {
+                            "cancelled via /task cancel"
+                        } else {
+                            "preempted by an incoming prompt"
+                        },
                     );
+                    // Preserve history like a cancelled foreground turn does.
+                    if let Err(e) = state.session_manager.save_messages(&session_id).await {
+                        tracing::warn!(
+                            "schedule_wakeup: failed to save messages for session {}: {}",
+                            session_id.0,
+                            e
+                        );
+                    }
+                    Self::complete_wakeup_task(
+                        &state,
+                        &session_id,
+                        registration.as_ref(),
+                        drift_core::BackgroundTaskStatus::Cancelled,
+                        if task_cancelled {
+                            "cancelled via /task cancel".to_string()
+                        } else {
+                            "preempted by an incoming prompt".to_string()
+                        },
+                    )
+                    .await;
+                    return;
                 }
-                return;
             };
 
             let connection = state.connections.lock().await.get(&session_id.0).cloned();
@@ -2969,13 +3085,21 @@ impl AcpServer {
                      dropping wakeup result",
                     session_id.0
                 );
+                Self::complete_wakeup_task(
+                    &state,
+                    &session_id,
+                    registration.as_ref(),
+                    drift_core::BackgroundTaskStatus::Failed,
+                    "wakeup fired but the client had disconnected; result dropped".to_string(),
+                )
+                .await;
                 return;
             };
 
             let acp_session_id = SessionId::new(session_id.0.clone());
-            match result {
+            let task_summary = match &result {
                 Ok(text) => {
-                    let chunk = ContentChunk::new(create_text_content_block(text));
+                    let chunk = ContentChunk::new(create_text_content_block(text.clone()));
                     let notification = SessionNotification::new(
                         acp_session_id,
                         SessionUpdate::AgentMessageChunk(chunk),
@@ -2987,6 +3111,7 @@ impl AcpServer {
                             e
                         );
                     }
+                    format!("wakeup fired ({})", req.reason)
                 }
                 Err(e) => {
                     tracing::warn!(
@@ -3001,13 +3126,55 @@ impl AcpServer {
                         )),
                     );
                     let _ = connection.send_notification(notification);
+                    format!("wakeup turn failed: {e}")
                 }
-            }
+            };
 
             if req.recurring {
-                Self::spawn_scheduled_wakeup(state, session_id, req);
+                if let Some(reg) = &registration
+                    && reg.cancel_token.is_cancelled()
+                {
+                    return;
+                }
+                // A recurring chain stays one `Running` /task entry across
+                // firings; completing it here only to re-register would spam
+                // the listing, so terminal status is recorded only when the
+                // chain actually ends.
+                Self::spawn_scheduled_wakeup(state, session_id, req, registration);
+            } else {
+                let status = if result.is_ok() {
+                    drift_core::BackgroundTaskStatus::Completed
+                } else {
+                    drift_core::BackgroundTaskStatus::Failed
+                };
+                Self::complete_wakeup_task(
+                    &state,
+                    &session_id,
+                    registration.as_ref(),
+                    status,
+                    task_summary,
+                )
+                .await;
             }
         });
+    }
+
+    /// Marks a registered `schedule_wakeup` background task's terminal
+    /// status; a no-op when the wakeup was spawned without a registration
+    /// (tests) or the entry is already gone (e.g. removed by
+    /// `/task cancel`, whose own removal wins over this late completion).
+    async fn complete_wakeup_task(
+        state: &ServerState,
+        session_id: &DriftSessionId,
+        registration: Option<&WakeupTaskRegistration>,
+        status: drift_core::BackgroundTaskStatus,
+        summary: String,
+    ) {
+        let Some(reg) = registration else { return };
+        state
+            .session_manager
+            .complete_background_task(session_id, &reg.task_id, status, Some(summary))
+            .await;
     }
 
     /// Spawns the background task that actually runs a `web_crawl` special
@@ -5582,9 +5749,7 @@ mod tests {
         assert_eq!(messages.len(), 1);
         match &messages[0] {
             Message::Assistant(a) => match &a.content {
-                LanguageModelResponseContentType::ReasonedResponse {
-                    text, tool_calls, ..
-                } => {
+                LanguageModelResponseContentType::ReasonedResponse { text, tool_calls, .. } => {
                     assert_eq!(text, "checking both");
                     assert_eq!(tool_calls.len(), 2);
                 }
@@ -11097,22 +11262,29 @@ steps:
             "prompt": "test"
         }));
         assert!(too_low.is_err(), "delay < 60 should fail");
-        assert!(too_low.unwrap_err().contains("between 60 and 3600"));
+        assert!(too_low.unwrap_err().contains("between 60 and 86400"));
 
         let too_high = AcpServer::parse_schedule_wakeup(&serde_json::json!({
-            "delay_seconds": 5000.0,
+            "delay_seconds": 90000.0,
             "reason": "test",
             "prompt": "test"
         }));
-        assert!(too_high.is_err(), "delay > 3600 should fail");
-        assert!(too_high.unwrap_err().contains("between 60 and 3600"));
+        assert!(too_high.is_err(), "delay > 86400 should fail");
+        assert!(too_high.unwrap_err().contains("between 60 and 86400"));
 
         let ok = AcpServer::parse_schedule_wakeup(&serde_json::json!({
             "delay_seconds": 300.0,
             "reason": "test",
             "prompt": "test"
         }));
-        assert!(ok.is_ok(), "delay within [60, 3600] should succeed");
+        assert!(ok.is_ok(), "delay within [60, 86400] should succeed");
+
+        let one_day = AcpServer::parse_schedule_wakeup(&serde_json::json!({
+            "delay_seconds": 86400.0,
+            "reason": "test",
+            "prompt": "test"
+        }));
+        assert!(one_day.is_ok(), "delay of exactly 86400 (1 day) should succeed");
     }
 
     #[test]
@@ -11455,7 +11627,7 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
         };
 
-        // A millisecond-scale delay in place of the real [60, 3600]s range so
+        // A millisecond-scale delay in place of the real [60, 86400]s range so
         // the test doesn't have to wait a full minute — parse_schedule_wakeup
         // itself is covered separately for the actual validated range.
         let wakeup = ScheduledWakeup {
@@ -11464,7 +11636,7 @@ steps:
             prompt: "the scheduled wakeup prompt".to_string(),
             recurring: false,
         };
-        AcpServer::spawn_scheduled_wakeup(state.clone(), session_id.clone(), wakeup);
+        AcpServer::spawn_scheduled_wakeup(state.clone(), session_id.clone(), wakeup, None);
 
         // Poll for the injected prompt to land, bounded so a regression (the
         // task never firing, or never injecting the message) fails the test
@@ -11564,7 +11736,7 @@ steps:
             prompt: "stalling wakeup prompt".to_string(),
             recurring: false,
         };
-        AcpServer::spawn_scheduled_wakeup(state.clone(), session_id.clone(), wakeup);
+        AcpServer::spawn_scheduled_wakeup(state.clone(), session_id.clone(), wakeup, None);
 
         // Wait until the wakeup turn is in flight (its token registered).
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -11644,11 +11816,7 @@ steps:
 
         // Simulate a pending session/prompt: token registered, guard free.
         let prompt_token = CancelToken::default();
-        state
-            .cancellations
-            .lock()
-            .await
-            .insert(session_id.0.clone(), prompt_token.clone());
+        state.cancellations.lock().await.insert(session_id.0.clone(), prompt_token.clone());
 
         let wakeup = ScheduledWakeup {
             delay_seconds: 0.01,
@@ -11656,15 +11824,12 @@ steps:
             prompt: "wakeup that must yield".to_string(),
             recurring: false,
         };
-        AcpServer::spawn_scheduled_wakeup(state.clone(), session_id.clone(), wakeup);
+        AcpServer::spawn_scheduled_wakeup(state.clone(), session_id.clone(), wakeup, None);
 
         // Give the wakeup task ample time to fire and (incorrectly) act.
         tokio::time::sleep(Duration::from_millis(300)).await;
 
-        assert!(
-            !prompt_token.is_cancelled(),
-            "wakeup must not cancel a pending prompt's token"
-        );
+        assert!(!prompt_token.is_cancelled(), "wakeup must not cancel a pending prompt's token");
         let messages = session_manager.get_messages(&session_id).await.unwrap();
         assert!(
             !messages
@@ -11678,6 +11843,209 @@ steps:
             entry.is_some_and(|t| t.same_token(&prompt_token)),
             "pending prompt token must remain registered"
         );
+    }
+
+    #[tokio::test]
+    async fn schedule_wakeup_special_tool_registers_a_cancellable_background_task() {
+        // The feature under test: a scheduled wakeup must show up in `/task`
+        // (same registry as web_crawl) and be cancellable via
+        // `/task cancel <id>` — i.e. `cancel_background_task` must find a
+        // Running entry whose token stops the pending wakeup.
+        let tc = drift_provider::ToolCall {
+            id: Some("call-1".into()),
+            name: drift_tools::SCHEDULE_WAKEUP_TOOL_NAME.to_string(),
+            arguments: serde_json::json!({
+                "delay_seconds": 3600.0,
+                "reason": "poll the queue",
+                "prompt": "check the queue again",
+                "recurring": true
+            }),
+        };
+        let provider: Arc<tokio::sync::Mutex<dyn TextGenerator>> =
+            Arc::new(tokio::sync::Mutex::new(MockProvider::new(vec![])));
+        let session_manager = make_session_manager();
+        let session = session_manager.create_session("t".to_string()).await;
+        let state = ServerState {
+            provider,
+            tool_registry: Arc::new(ToolRegistry::new()),
+            mcp_client_manager: Arc::new(McpClientManager::new()),
+            session_manager: session_manager.clone(),
+            acp_binding: AcpBinding::with_shared(Arc::new(session_manager.clone())),
+            workflow_definition: None,
+            preload_session_id: None,
+            stream: false,
+            compaction: CompactionConfig::default(),
+            context_window: 0,
+            cancellations: Default::default(),
+            connections: Default::default(),
+            turn_timeout: None,
+            model: String::new(),
+            permissions: Default::default(),
+            system_prompt: String::new(),
+            memory: MemoryBinding::empty(),
+            tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+        };
+
+        let result =
+            AcpServer::execute_special_tool(&state, &session.id, &None, &None, None, &tc).await;
+
+        assert!(!result.is_error, "scheduling must succeed: {:?}", result.content);
+        let task_id = result.content["task_id"]
+            .as_str()
+            .expect("schedule_wakeup result must report its background task id")
+            .to_string();
+
+        let tasks = session_manager.list_background_tasks(&session.id).await;
+        assert_eq!(tasks.len(), 1, "the wakeup must be listed as a background task");
+        assert_eq!(tasks[0].id, task_id);
+        assert_eq!(tasks[0].kind, "schedule_wakeup");
+        assert_eq!(tasks[0].status, drift_core::BackgroundTaskStatus::Running);
+
+        // `/task cancel <id>` must succeed against the registered wakeup.
+        session_manager.cancel_background_task(&session.id, &task_id).await.unwrap();
+        assert!(session_manager.list_background_tasks(&session.id).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancelled_wakeup_during_sleep_never_fires() {
+        // Tripping the registration's cancel token while the wakeup is still
+        // sleeping must drop it entirely: no prompt injection, no turn — and
+        // for a recurring wakeup, no rescheduling either (the whole chain is
+        // dead, which is the point of `/task cancel`).
+        let responses = vec![ok_text("should never run")];
+        let mock = MockProvider::new(responses);
+        let provider: Arc<tokio::sync::Mutex<dyn TextGenerator>> =
+            Arc::new(tokio::sync::Mutex::new(mock));
+        let session_manager = make_session_manager();
+        let session = session_manager.create_session("t".to_string()).await;
+        let session_id = session.id.clone();
+        let state = ServerState {
+            provider,
+            tool_registry: Arc::new(ToolRegistry::new()),
+            mcp_client_manager: Arc::new(McpClientManager::new()),
+            session_manager: session_manager.clone(),
+            acp_binding: AcpBinding::with_shared(Arc::new(session_manager.clone())),
+            workflow_definition: None,
+            preload_session_id: None,
+            stream: false,
+            compaction: CompactionConfig::default(),
+            context_window: 0,
+            cancellations: Default::default(),
+            connections: Default::default(),
+            turn_timeout: None,
+            model: String::new(),
+            permissions: Default::default(),
+            system_prompt: String::new(),
+            memory: MemoryBinding::empty(),
+            tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+        };
+
+        let (task_id, cancel_token, _progress) = session_manager
+            .register_background_task(&session_id, "schedule_wakeup", "test wakeup".to_string())
+            .await;
+        let wakeup = ScheduledWakeup {
+            delay_seconds: 0.05,
+            reason: "test".to_string(),
+            prompt: "cancelled wakeup prompt".to_string(),
+            recurring: true,
+        };
+        AcpServer::spawn_scheduled_wakeup(
+            state.clone(),
+            session_id.clone(),
+            wakeup,
+            Some(WakeupTaskRegistration {
+                task_id: task_id.clone(),
+                cancel_token: cancel_token.clone(),
+            }),
+        );
+
+        // Cancel before the first fire, then wait well past several
+        // recurrence intervals: if cancellation were ignored, a recurring
+        // 50ms chain would inject its prompt many times in 300ms.
+        cancel_token.cancel();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        let messages = session_manager.get_messages(&session_id).await.unwrap();
+        assert!(
+            !messages
+                .iter()
+                .any(|m| matches!(m, Message::User(u) if u.content == "cancelled wakeup prompt")),
+            "a wakeup cancelled while sleeping must never inject its prompt"
+        );
+    }
+
+    #[tokio::test]
+    async fn registered_wakeup_records_terminal_status_when_it_fires() {
+        // A non-recurring registered wakeup that fires and runs its turn to
+        // completion must record a terminal status on its /task entry (here
+        // Failed: the test has no live ACP connection, so the result cannot
+        // be delivered — the important part is that the entry leaves the
+        // Running state instead of leaking forever).
+        let responses = vec![ok_text("woke up")];
+        let mock = MockProvider::new(responses);
+        let provider: Arc<tokio::sync::Mutex<dyn TextGenerator>> =
+            Arc::new(tokio::sync::Mutex::new(mock));
+        let session_manager = make_session_manager();
+        let session = session_manager.create_session("t".to_string()).await;
+        let session_id = session.id.clone();
+        let state = ServerState {
+            provider,
+            tool_registry: Arc::new(ToolRegistry::new()),
+            mcp_client_manager: Arc::new(McpClientManager::new()),
+            session_manager: session_manager.clone(),
+            acp_binding: AcpBinding::with_shared(Arc::new(session_manager.clone())),
+            workflow_definition: None,
+            preload_session_id: None,
+            stream: false,
+            compaction: CompactionConfig::default(),
+            context_window: 0,
+            cancellations: Default::default(),
+            connections: Default::default(),
+            turn_timeout: None,
+            model: String::new(),
+            permissions: Default::default(),
+            system_prompt: String::new(),
+            memory: MemoryBinding::empty(),
+            tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+        };
+
+        let (task_id, cancel_token, _progress) = session_manager
+            .register_background_task(&session_id, "schedule_wakeup", "test wakeup".to_string())
+            .await;
+        let wakeup = ScheduledWakeup {
+            delay_seconds: 0.01,
+            reason: "test".to_string(),
+            prompt: "one-shot wakeup prompt".to_string(),
+            recurring: false,
+        };
+        AcpServer::spawn_scheduled_wakeup(
+            state.clone(),
+            session_id.clone(),
+            wakeup,
+            Some(WakeupTaskRegistration { task_id: task_id.clone(), cancel_token }),
+        );
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let tasks = session_manager.list_background_tasks(&session_id).await;
+            let finished =
+                tasks.iter().any(|t| t.status != drift_core::BackgroundTaskStatus::Running);
+            if finished {
+                let task = tasks.iter().find(|t| t.id == task_id).unwrap();
+                assert_eq!(task.status, drift_core::BackgroundTaskStatus::Failed);
+                assert!(
+                    task.result_summary.as_deref().unwrap_or("").contains("disconnected"),
+                    "summary must explain the dropped delivery: {:?}",
+                    task.result_summary
+                );
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "fired one-shot wakeup must record a terminal background-task status"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 
     #[tokio::test]
