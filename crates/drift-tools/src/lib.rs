@@ -497,8 +497,11 @@ pub fn schedule_wakeup_tool_description() -> &'static str {
      Do NOT schedule a short-interval wakeup to poll for background work you \
      started with a tool that reports completion on its own — you're already \
      re-invoked when that work finishes, so polling wastes a cycle. Pick a \
-     delay in [60, 3600] seconds; use the same `prompt` text each time so a \
-     recurring wakeup keeps repeating the same task."
+     delay in [60, 86400] seconds (1 minute to 1 day); use the same `prompt` \
+     text each time so a \
+     recurring wakeup keeps repeating the same task. Returns a `task_id`: the \
+     wakeup is listed under `/task` and the user can stop it (including a \
+     recurring chain) with `/task cancel <task_id>`."
 }
 
 pub fn schedule_wakeup_tool_schema() -> serde_json::Value {
@@ -507,7 +510,7 @@ pub fn schedule_wakeup_tool_schema() -> serde_json::Value {
         "properties": {
             "delay_seconds": {
                 "type": "number",
-                "description": "Seconds from now to wake up. Clamped to [60, 3600]."
+                "description": "Seconds from now to wake up. Clamped to [60, 86400] (1 minute to 1 day)."
             },
             "reason": {
                 "type": "string",

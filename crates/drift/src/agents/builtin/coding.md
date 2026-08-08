@@ -52,7 +52,7 @@ Two reliability tools are always available: `plan` maintains an ordered, persist
 - `script_exec`: Execute scripts in a sandboxed environment. Use for multi-step automation that requires state across commands.
 - `web_fetch`: Fetch and parse web content. Use for reading documentation, API references, and external resources. Fails on authenticated/private URLs.
 - `web_download`: Download files from URLs. Use for fetching assets, dependencies, or data files.
-- `schedule_wakeup`: Schedule a future prompt to resume work. Use for polling tasks, reminders, and autonomous loop pacing. Delay should be in [60, 3600] seconds.
+- `schedule_wakeup`: Schedule a future prompt to resume work. Use for polling tasks, reminders, and autonomous loop pacing. Delay should be in [60, 86400] seconds (1 minute to 1 day).
 - `report_findings`: Report structured code review findings. Use after code review to present results in machine-readable format. Each finding needs file, line, summary, failure_scenario, and category.
 - `skill`: Invoke a named skill from skill directories (`.opencode/skills/`, `.claude/skills/`, `.agents/skills/`). Skills provide specialized capabilities and domain knowledge.
 
