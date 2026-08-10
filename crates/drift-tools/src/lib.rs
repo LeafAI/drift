@@ -490,16 +490,24 @@ pub fn plan_tool_schema() -> serde_json::Value {
 }
 
 pub fn schedule_wakeup_tool_description() -> &'static str {
-    "Schedule when to resume work: sleeps in the background for the given \
-     delay, then re-injects `prompt` as a new user turn in this same session \
-     and continues automatically. Use for autonomous loop pacing, polling for \
-     external state (a CI run, a deploy, a remote queue), and reminders. \
+    "Schedule when to resume work: sleeps in the background until the \
+     requested time, then re-injects `prompt` as a new user turn in this \
+     same session and continues automatically. Use for autonomous loop \
+     pacing, polling for external state (a CI run, a deploy, a remote \
+     queue), and reminders. \
      Do NOT schedule a short-interval wakeup to poll for background work you \
      started with a tool that reports completion on its own — you're already \
-     re-invoked when that work finishes, so polling wastes a cycle. Pick a \
-     delay in [60, 86400] seconds (1 minute to 1 day); use the same `prompt` \
-     text each time so a \
-     recurring wakeup keeps repeating the same task. Returns a `task_id`: the \
+     re-invoked when that work finishes, so polling wastes a cycle. \
+     Provide exactly ONE of:\n\
+     - `delay_seconds`: relative, in [60, 86400] seconds (1 minute to 1 day).\n\
+     - `wakeup_at`: an absolute RFC 3339 timestamp at least 60 seconds in \
+       the future (no upper bound — use this for \"remind me next Tuesday\" \
+       style requests `delay_seconds`' 1-day cap can't express).\n\
+     Use the same `prompt` text each time so a recurring wakeup keeps \
+     repeating the same task; with `wakeup_at` + `recurring`, each \
+     subsequent firing keeps the same interval between *targets* (not \
+     between the previous firing and now), so the cadence doesn't drift \
+     later by however long each turn took to run. Returns a `task_id`: the \
      wakeup is listed under `/task` and the user can stop it (including a \
      recurring chain) with `/task cancel <task_id>`."
 }
@@ -510,11 +518,15 @@ pub fn schedule_wakeup_tool_schema() -> serde_json::Value {
         "properties": {
             "delay_seconds": {
                 "type": "number",
-                "description": "Seconds from now to wake up. Clamped to [60, 86400] (1 minute to 1 day)."
+                "description": "Seconds from now to wake up. Clamped to [60, 86400] (1 minute to 1 day). Mutually exclusive with wakeup_at — provide exactly one."
+            },
+            "wakeup_at": {
+                "type": "string",
+                "description": "Absolute RFC 3339 timestamp to wake up at, at least 60 seconds in the future (no upper bound). Mutually exclusive with delay_seconds — provide exactly one."
             },
             "reason": {
                 "type": "string",
-                "description": "One short sentence explaining the chosen delay. Shown to the user."
+                "description": "One short sentence explaining the chosen time. Shown to the user."
             },
             "prompt": {
                 "type": "string",
@@ -522,10 +534,10 @@ pub fn schedule_wakeup_tool_schema() -> serde_json::Value {
             },
             "recurring": {
                 "type": "boolean",
-                "description": "Whether to reschedule again with the same delay after firing (default false)."
+                "description": "Whether to reschedule again after firing (default false). With wakeup_at, each subsequent firing keeps the same interval between targets."
             }
         },
-        "required": ["delay_seconds", "reason", "prompt"],
+        "required": ["reason", "prompt"],
         "additionalProperties": false
     })
 }

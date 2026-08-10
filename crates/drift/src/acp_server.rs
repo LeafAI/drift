@@ -672,12 +672,56 @@ fn format_with_thousands_separators(n: usize) -> String {
 }
 
 /// Validated arguments for a `schedule_wakeup` tool call.
+///
+/// Exactly one of two ways to say "when": a relative `delay_seconds`, or an
+/// absolute `wakeup_at` timestamp. Both normalize to `delay_seconds` for the
+/// *next* sleep (computed fresh each time from "now"), so the sleep/spawn
+/// code only ever deals with a duration. `interval` additionally carries the
+/// original spec, needed only to reschedule a recurring `wakeup_at` wakeup:
+/// each firing computes the next absolute target as `fired_at + interval`
+/// rather than re-adding the original `delay_seconds` to a *new* "now" (which
+/// would drift the schedule later by however long the turn itself took to
+/// run).
 #[derive(Debug, Clone)]
 struct ScheduledWakeup {
     delay_seconds: f64,
     reason: String,
     prompt: String,
     recurring: bool,
+    interval: WakeupInterval,
+}
+
+/// How a recurring `ScheduledWakeup` computes its *next* firing once the
+/// current one fires. Irrelevant for one-shot wakeups.
+#[derive(Debug, Clone, Copy)]
+enum WakeupInterval {
+    /// `delay_seconds` was given directly: reschedule with the same delay
+    /// from whenever the wakeup actually fires (existing behavior).
+    Delay,
+    /// `wakeup_at` was given: reschedule at `fired_at + duration`, where
+    /// `duration` is the gap between the original `wakeup_at` and the moment
+    /// `schedule_wakeup` was called — so a "wake me every 15 minutes"
+    /// absolute-timestamp wakeup keeps a stable 15-minute cadence instead of
+    /// drifting later by each turn's own run time.
+    FixedInterval(chrono::Duration),
+}
+
+impl ScheduledWakeup {
+    /// Returns the request to use for the *next* firing of a recurring
+    /// wakeup, called right before rescheduling (i.e. "now" is the actual
+    /// fire time, not the original call time). `Delay` wakeups repeat
+    /// unchanged; `FixedInterval` wakeups get a freshly computed
+    /// `delay_seconds` so the cadence between *targets* stays stable rather
+    /// than drifting later by however long each turn took to run.
+    fn rescheduled(&self) -> ScheduledWakeup {
+        match self.interval {
+            WakeupInterval::Delay => self.clone(),
+            WakeupInterval::FixedInterval(interval) => {
+                let delay_seconds = interval.num_milliseconds() as f64 / 1000.0;
+                ScheduledWakeup { delay_seconds, ..self.clone() }
+            }
+        }
+    }
 }
 
 /// `/task`-visible registration for one `schedule_wakeup` background task.
@@ -2789,16 +2833,52 @@ impl AcpServer {
 
     /// Parses and validates a `schedule_wakeup` tool-call argument object.
     /// Mirrors the schema in `drift_tools::schedule_wakeup_tool_schema`.
+    ///
+    /// Exactly one of `delay_seconds` or `wakeup_at` must be given:
+    /// - `delay_seconds`: relative, clamped to `[60, 86400]` seconds (1
+    ///   minute to 1 day) as before.
+    /// - `wakeup_at`: an absolute RFC 3339 timestamp, at least 60 seconds in
+    ///   the future (no upper bound — a reminder for next week is a valid
+    ///   use case `delay_seconds`' 1-day cap couldn't express).
     fn parse_schedule_wakeup(args: &serde_json::Value) -> Result<ScheduledWakeup, String> {
-        let delay_seconds = args
-            .get("delay_seconds")
-            .and_then(|v| v.as_f64())
-            .ok_or("delay_seconds is required and must be a number")?;
-        if !(60.0..=86400.0).contains(&delay_seconds) {
-            return Err(format!(
-                "delay_seconds must be between 60 and 86400, got {delay_seconds}"
-            ));
-        }
+        let raw_delay = args.get("delay_seconds").and_then(|v| v.as_f64());
+        let raw_wakeup_at = args.get("wakeup_at").and_then(|v| v.as_str());
+
+        let (delay_seconds, interval) = match (raw_delay, raw_wakeup_at) {
+            (Some(_), Some(_)) => {
+                return Err(
+                    "provide exactly one of delay_seconds or wakeup_at, not both".to_string()
+                );
+            }
+            (None, None) => {
+                return Err(
+                    "one of delay_seconds or wakeup_at is required".to_string()
+                );
+            }
+            (Some(delay_seconds), None) => {
+                if !(60.0..=86400.0).contains(&delay_seconds) {
+                    return Err(format!(
+                        "delay_seconds must be between 60 and 86400, got {delay_seconds}"
+                    ));
+                }
+                (delay_seconds, WakeupInterval::Delay)
+            }
+            (None, Some(raw)) => {
+                let target = chrono::DateTime::parse_from_rfc3339(raw)
+                    .map_err(|e| format!("wakeup_at must be a valid RFC 3339 timestamp: {e}"))?
+                    .with_timezone(&chrono::Utc);
+                let now = chrono::Utc::now();
+                let until = target - now;
+                if until < chrono::Duration::seconds(60) {
+                    return Err(format!(
+                        "wakeup_at must be at least 60 seconds in the future, got {raw} \
+                         ({} seconds from now)",
+                        until.num_seconds()
+                    ));
+                }
+                (until.num_milliseconds() as f64 / 1000.0, WakeupInterval::FixedInterval(until))
+            }
+        };
         let reason = args
             .get("reason")
             .and_then(|v| v.as_str())
@@ -2812,7 +2892,7 @@ impl AcpServer {
             .ok_or("prompt is required and must be a non-empty string")?
             .to_string();
         let recurring = args.get("recurring").and_then(|v| v.as_bool()).unwrap_or(false);
-        Ok(ScheduledWakeup { delay_seconds, reason, prompt, recurring })
+        Ok(ScheduledWakeup { delay_seconds, reason, prompt, recurring, interval })
     }
 
     /// True when a `schedule_wakeup` re-entry should build a live permission
@@ -2935,7 +3015,12 @@ impl AcpServer {
                     {
                         return;
                     }
-                    Self::spawn_scheduled_wakeup(state, session_id, req, registration);
+                    // The sleep already completed (this is the yield-to-a-
+                    // pending-prompt branch, reached after waking up), so a
+                    // FixedInterval wakeup reschedules from *this* moment —
+                    // same as the normal-completion path below.
+                    let next = req.rescheduled();
+                    Self::spawn_scheduled_wakeup(state, session_id, next, registration);
                 } else {
                     Self::complete_wakeup_task(
                         &state,
@@ -3139,8 +3224,12 @@ impl AcpServer {
                 // A recurring chain stays one `Running` /task entry across
                 // firings; completing it here only to re-register would spam
                 // the listing, so terminal status is recorded only when the
-                // chain actually ends.
-                Self::spawn_scheduled_wakeup(state, session_id, req, registration);
+                // chain actually ends. `rescheduled()` recomputes
+                // `delay_seconds` for a FixedInterval (wakeup_at) wakeup from
+                // *this* fire time, keeping its cadence stable rather than
+                // drifting later by however long the turn just took.
+                let next = req.rescheduled();
+                Self::spawn_scheduled_wakeup(state, session_id, next, registration);
             } else {
                 let status = if result.is_ok() {
                     drift_core::BackgroundTaskStatus::Completed
@@ -11332,6 +11421,119 @@ steps:
     }
 
     #[test]
+    fn parse_schedule_wakeup_requires_exactly_one_of_delay_or_wakeup_at() {
+        let neither = AcpServer::parse_schedule_wakeup(&serde_json::json!({
+            "reason": "test",
+            "prompt": "test"
+        }));
+        assert!(neither.is_err());
+        assert!(neither.unwrap_err().contains("one of delay_seconds or wakeup_at is required"));
+
+        let both = AcpServer::parse_schedule_wakeup(&serde_json::json!({
+            "delay_seconds": 300.0,
+            "wakeup_at": (chrono::Utc::now() + chrono::Duration::minutes(10)).to_rfc3339(),
+            "reason": "test",
+            "prompt": "test"
+        }));
+        assert!(both.is_err());
+        assert!(both.unwrap_err().contains("not both"));
+    }
+
+    #[test]
+    fn parse_schedule_wakeup_accepts_valid_wakeup_at() {
+        let target = chrono::Utc::now() + chrono::Duration::minutes(10);
+        let parsed = AcpServer::parse_schedule_wakeup(&serde_json::json!({
+            "wakeup_at": target.to_rfc3339(),
+            "reason": "test",
+            "prompt": "do something"
+        }))
+        .expect("valid future wakeup_at must parse");
+        // ~10 minutes = 600s; allow slack for test execution time.
+        assert!(
+            (595.0..=600.0).contains(&parsed.delay_seconds),
+            "delay_seconds should be derived from wakeup_at, got {}",
+            parsed.delay_seconds
+        );
+        assert!(matches!(parsed.interval, WakeupInterval::FixedInterval(_)));
+    }
+
+    #[test]
+    fn parse_schedule_wakeup_rejects_wakeup_at_too_soon_or_in_the_past() {
+        let too_soon = AcpServer::parse_schedule_wakeup(&serde_json::json!({
+            "wakeup_at": (chrono::Utc::now() + chrono::Duration::seconds(10)).to_rfc3339(),
+            "reason": "test",
+            "prompt": "test"
+        }));
+        assert!(too_soon.is_err());
+        assert!(too_soon.unwrap_err().contains("at least 60 seconds in the future"));
+
+        let in_the_past = AcpServer::parse_schedule_wakeup(&serde_json::json!({
+            "wakeup_at": (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339(),
+            "reason": "test",
+            "prompt": "test"
+        }));
+        assert!(in_the_past.is_err(), "a past timestamp must be rejected");
+    }
+
+    #[test]
+    fn parse_schedule_wakeup_rejects_malformed_wakeup_at() {
+        let bad = AcpServer::parse_schedule_wakeup(&serde_json::json!({
+            "wakeup_at": "not-a-timestamp",
+            "reason": "test",
+            "prompt": "test"
+        }));
+        assert!(bad.is_err());
+        assert!(bad.unwrap_err().contains("RFC 3339"));
+    }
+
+    #[test]
+    fn parse_schedule_wakeup_accepts_wakeup_at_with_no_upper_bound() {
+        // delay_seconds caps at 86400 (1 day); wakeup_at must not.
+        let far_future = chrono::Utc::now() + chrono::Duration::days(30);
+        let parsed = AcpServer::parse_schedule_wakeup(&serde_json::json!({
+            "wakeup_at": far_future.to_rfc3339(),
+            "reason": "test",
+            "prompt": "next month reminder"
+        }));
+        assert!(parsed.is_ok(), "wakeup_at 30 days out must be accepted: {parsed:?}");
+    }
+
+    #[test]
+    fn rescheduled_delay_wakeup_is_unchanged() {
+        let original = AcpServer::parse_schedule_wakeup(&serde_json::json!({
+            "delay_seconds": 300.0,
+            "reason": "test",
+            "prompt": "poll",
+            "recurring": true
+        }))
+        .unwrap();
+        let next = original.rescheduled();
+        assert_eq!(next.delay_seconds, 300.0);
+        assert!(matches!(next.interval, WakeupInterval::Delay));
+    }
+
+    #[test]
+    fn rescheduled_fixed_interval_wakeup_recomputes_from_the_original_gap() {
+        // wakeup_at 10 minutes out -> interval is ~600s. Rescheduling (as if
+        // called right at fire time) must reproduce ~600s again, not drift.
+        let target = chrono::Utc::now() + chrono::Duration::minutes(10);
+        let original = AcpServer::parse_schedule_wakeup(&serde_json::json!({
+            "wakeup_at": target.to_rfc3339(),
+            "reason": "test",
+            "prompt": "every 10 minutes",
+            "recurring": true
+        }))
+        .unwrap();
+        let next = original.rescheduled();
+        assert!(
+            (595.0..=600.0).contains(&next.delay_seconds),
+            "rescheduled delay should reproduce the original ~600s interval, got {}",
+            next.delay_seconds
+        );
+        assert!(matches!(next.interval, WakeupInterval::FixedInterval(_)));
+    }
+
+    #[test]
     fn wakeup_should_prompt_only_under_ask_mode() {
         // Regression test for the bug where `spawn_scheduled_wakeup` hardcoded
         // `prompter: None`, silently downgrading `PermissionMode::Ask` to a
@@ -11389,6 +11591,66 @@ steps:
         assert!(!result.is_error, "scheduling must succeed: {:?}", result.content);
         assert_eq!(result.content["scheduled"], true);
         assert_eq!(result.content["delay_seconds"], 3600.0);
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "execute_special_tool must return immediately, took {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn schedule_wakeup_special_tool_accepts_wakeup_at() {
+        // End-to-end through execute_special_tool (not just parse_schedule_wakeup
+        // directly): a wakeup_at call must be accepted, scheduled immediately
+        // (same as delay_seconds), and its reported delay_seconds derived from
+        // the timestamp.
+        let target = chrono::Utc::now() + chrono::Duration::minutes(30);
+        let tc = drift_provider::ToolCall {
+            id: Some("call-1".into()),
+            name: drift_tools::SCHEDULE_WAKEUP_TOOL_NAME.to_string(),
+            arguments: serde_json::json!({
+                "wakeup_at": target.to_rfc3339(),
+                "reason": "specific time reminder",
+                "prompt": "resume the loop"
+            }),
+        };
+        let provider: Arc<tokio::sync::Mutex<dyn TextGenerator>> =
+            Arc::new(tokio::sync::Mutex::new(MockProvider::new(vec![])));
+        let session_manager = make_session_manager();
+        let session = session_manager.create_session("t".to_string()).await;
+        let state = ServerState {
+            provider,
+            tool_registry: Arc::new(ToolRegistry::new()),
+            mcp_client_manager: Arc::new(McpClientManager::new()),
+            session_manager: session_manager.clone(),
+            acp_binding: AcpBinding::with_shared(Arc::new(session_manager.clone())),
+            workflow_definition: None,
+            preload_session_id: None,
+            stream: false,
+            compaction: CompactionConfig::default(),
+            context_window: 0,
+            cancellations: Default::default(),
+            connections: Default::default(),
+            turn_timeout: None,
+            model: String::new(),
+            permissions: Default::default(),
+            system_prompt: String::new(),
+            memory: MemoryBinding::empty(),
+            tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+        };
+
+        let start = std::time::Instant::now();
+        let result =
+            AcpServer::execute_special_tool(&state, &session.id, &None, &None, None, &tc).await;
+        let elapsed = start.elapsed();
+
+        assert!(!result.is_error, "scheduling via wakeup_at must succeed: {:?}", result.content);
+        assert_eq!(result.content["scheduled"], true);
+        let reported_delay =
+            result.content["delay_seconds"].as_f64().expect("delay_seconds must be a number");
+        assert!(
+            (1795.0..=1800.0).contains(&reported_delay),
+            "delay_seconds should be derived from wakeup_at (~1800s), got {reported_delay}"
+        );
         assert!(
             elapsed < Duration::from_secs(1),
             "execute_special_tool must return immediately, took {elapsed:?}"
@@ -11635,6 +11897,7 @@ steps:
             reason: "test".to_string(),
             prompt: "the scheduled wakeup prompt".to_string(),
             recurring: false,
+            interval: WakeupInterval::Delay,
         };
         AcpServer::spawn_scheduled_wakeup(state.clone(), session_id.clone(), wakeup, None);
 
@@ -11735,6 +11998,7 @@ steps:
             reason: "test".to_string(),
             prompt: "stalling wakeup prompt".to_string(),
             recurring: false,
+            interval: WakeupInterval::Delay,
         };
         AcpServer::spawn_scheduled_wakeup(state.clone(), session_id.clone(), wakeup, None);
 
@@ -11823,6 +12087,7 @@ steps:
             reason: "test".to_string(),
             prompt: "wakeup that must yield".to_string(),
             recurring: false,
+            interval: WakeupInterval::Delay,
         };
         AcpServer::spawn_scheduled_wakeup(state.clone(), session_id.clone(), wakeup, None);
 
@@ -11948,6 +12213,7 @@ steps:
             reason: "test".to_string(),
             prompt: "cancelled wakeup prompt".to_string(),
             recurring: true,
+            interval: WakeupInterval::Delay,
         };
         AcpServer::spawn_scheduled_wakeup(
             state.clone(),
@@ -12017,6 +12283,7 @@ steps:
             reason: "test".to_string(),
             prompt: "one-shot wakeup prompt".to_string(),
             recurring: false,
+            interval: WakeupInterval::Delay,
         };
         AcpServer::spawn_scheduled_wakeup(
             state.clone(),
