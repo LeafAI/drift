@@ -688,6 +688,44 @@ impl SessionManager {
         Ok(session.messages.clone())
     }
 
+    /// Replaces `id`'s active system prompt with `new_prompt`, for
+    /// mid-session agent switching (`/agent:<plugin>:<agent>` and the
+    /// `agent` tool). Replaces every leading [`Message::System`] entry
+    /// (there is normally exactly one) with a single new one; the rest of
+    /// the history (and its compactable flags/timestamps) is left
+    /// untouched, so the switch does not discard conversation context —
+    /// only the instructions governing it change for subsequent turns.
+    pub async fn switch_system_prompt(
+        &self,
+        id: &SessionId,
+        new_prompt: &str,
+    ) -> Result<(), CoreError> {
+        let messages = self.get_messages(id).await?;
+        let compactable = self.get_compactable_flags(id).await?;
+
+        let first_non_system = messages
+            .iter()
+            .position(|m| !matches!(m, Message::System(_)))
+            .unwrap_or(messages.len());
+
+        let mut new_messages = Vec::with_capacity(messages.len() - first_non_system + 1);
+        new_messages.push(Message::System(new_prompt.into()));
+        new_messages.extend(messages[first_non_system..].iter().cloned());
+
+        let mut new_flags = Vec::with_capacity(new_messages.len());
+        new_flags.push(true);
+        new_flags
+            .extend(compactable.get(first_non_system..).map(<[bool]>::to_vec).unwrap_or_default());
+
+        // Timestamps are cosmetic (used only for /recent's anchor filter);
+        // stamping the whole rebuilt list with "now" rather than threading
+        // original per-message times through avoids adding a new getter
+        // just for this.
+        let new_times = vec![chrono::Utc::now(); new_messages.len()];
+
+        self.replace_messages_with_meta(id, new_messages, new_flags, new_times).await
+    }
+
     /// Records a trajectory event to the session's persistent store.
     /// Silently succeeds if persistence is not configured for this session.
     pub async fn record_event(
@@ -880,8 +918,11 @@ impl SessionManager {
         // against any provider — OpenAI-shaped endpoints reject shapes that
         // the Anthropic-shaped provider that wrote them tolerated. The
         // normalized history is persisted at the next `save_messages`.
-        let repair =
-            crate::normalize::normalize_history(&mut messages, &mut compactable, &mut message_times);
+        let repair = crate::normalize::normalize_history(
+            &mut messages,
+            &mut compactable,
+            &mut message_times,
+        );
         if repair.changed() {
             info!(
                 "Normalized restored session {}: merged {} call groups, relocated {} results, \
@@ -1123,8 +1164,7 @@ impl SessionManager {
         id: &SessionId,
         kind: &str,
         description: String,
-    ) -> (String, tokio_util::sync::CancellationToken, crate::background_task::ProgressHandle)
-    {
+    ) -> (String, tokio_util::sync::CancellationToken, crate::background_task::ProgressHandle) {
         let task_id = {
             let mut counters = self.background_task_counters.write().await;
             let counter = counters.entry(id.clone()).or_insert(0);
@@ -1873,6 +1913,42 @@ steps:
     }
 
     #[tokio::test]
+    async fn test_switch_system_prompt_replaces_leading_system_messages() {
+        let manager = SessionManager::new();
+        let session = manager.create_session("Switch Prompt Test".to_string()).await;
+
+        manager.add_message(&session.id, Message::System("old prompt".into())).await.unwrap();
+        manager.add_message(&session.id, Message::User("hello".to_string().into())).await.unwrap();
+        manager
+            .add_message(&session.id, Message::Assistant("hi".to_string().into()))
+            .await
+            .unwrap();
+
+        manager.switch_system_prompt(&session.id, "new prompt").await.unwrap();
+
+        let messages = manager.get_messages(&session.id).await.unwrap();
+        assert_eq!(messages.len(), 3);
+        match &messages[0] {
+            Message::System(s) => assert_eq!(s.content, "new prompt"),
+            other => panic!("expected System message, got {other:?}"),
+        }
+        assert!(matches!(&messages[1], Message::User(_)));
+        assert!(matches!(&messages[2], Message::Assistant(_)));
+
+        let compactable = manager.get_compactable_flags(&session.id).await.unwrap();
+        assert_eq!(compactable.len(), 3);
+        assert!(compactable[0], "new system message should be compactable");
+    }
+
+    #[tokio::test]
+    async fn test_switch_system_prompt_errors_on_unknown_session() {
+        let manager = SessionManager::new();
+        let unknown = SessionId("does-not-exist".to_string());
+        let result = manager.switch_system_prompt(&unknown, "new prompt").await;
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
     async fn test_update_session_status() {
         let dir = tempfile::tempdir().unwrap();
         let manager =
@@ -2303,8 +2379,7 @@ steps:
         assert!(tasks[0].progress.read().unwrap().is_none());
 
         // The "task" side writes through the handle it was given...
-        *progress.write().unwrap() =
-            Some(serde_json::json!({ "fetched": 1, "pending": 9 }));
+        *progress.write().unwrap() = Some(serde_json::json!({ "fetched": 1, "pending": 9 }));
 
         // ...and the registry's own copy (as returned by list_background_tasks)
         // observes the same value, since both alias the same RwLock cell.
@@ -2315,8 +2390,7 @@ steps:
         );
 
         // Last value wins: a second write overwrites, it doesn't accumulate.
-        *progress.write().unwrap() =
-            Some(serde_json::json!({ "fetched": 2, "pending": 8 }));
+        *progress.write().unwrap() = Some(serde_json::json!({ "fetched": 2, "pending": 8 }));
         let tasks = mgr.list_background_tasks(&s.id).await;
         assert_eq!(
             *tasks[0].progress.read().unwrap(),

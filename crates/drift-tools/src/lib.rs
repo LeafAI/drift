@@ -165,6 +165,8 @@ pub struct ToolOutput {
 pub mod mcp_client;
 pub mod mcp_config;
 pub mod permission_prompt;
+pub mod plugin_content;
+pub mod plugins_config;
 pub mod tools;
 pub mod user_prompt;
 pub use mcp_client::{McpClientManager, McpClientProvider, McpError, McpToolInfo};
@@ -183,6 +185,7 @@ pub use tools::file_ops::{
     FileAppendTool, FileCopyTool, FileDeleteTool, FileEditTool, FileExistsTool, FileGlobTool,
     FileMoveTool,
 };
+pub use tools::plugin_tools::{AgentTool, CommandTool};
 pub use tools::script::ScriptExecTool;
 pub use tools::shell::ShellExecTool;
 pub use tools::web::{WebCrawlTool, WebDownloadTool, WebFetchTool};

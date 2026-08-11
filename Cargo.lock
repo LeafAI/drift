@@ -1051,6 +1051,7 @@ name = "drift-tools"
 version = "0.1.0"
 dependencies = [
  "agent-client-protocol",
+ "aisdk",
  "async-trait",
  "chrono",
  "dirs",

@@ -363,6 +363,36 @@ pub fn command_specs() -> Vec<AvailableCommand> {
         AvailableCommand::new("task", "Manage background tasks (e.g. web_crawl).").input(
             AvailableCommandInput::Unstructured(UnstructuredCommandInput::new("[cancel <id>]")),
         ),
+        // These three are handled by `crate::plugin_invoke`, not this module
+        // (they run before `parse_slash` and, unlike every command above,
+        // don't short-circuit the turn on success -- they rewrite the
+        // effective prompt and let a real turn run). Advertised here purely
+        // for discoverability/help text.
+        //
+        // `render_help_item` always renders `` `/{name}` `{hint}` `` with a
+        // space between the name and the hint, so the hint field can only
+        // ever hold space-separated trailing arguments -- it cannot express
+        // `<plugin>:<skill>`, which is colon-*glued* directly onto the
+        // command word with no space (`/skill:<plugin>:<skill>`, never
+        // `/skill :<plugin>:<skill>` or `/skill <plugin>:<skill>`). The
+        // glued `:<plugin>:<skill>` part is therefore placeholder text baked
+        // into `name` itself; only the actually space-separated
+        // `[description]` argument goes in the hint.
+        AvailableCommand::new(
+            "skill:<plugin>:<skill>",
+            "Run an installed plugin's skill (see `drift plugin list`).",
+        )
+        .input(AvailableCommandInput::Unstructured(UnstructuredCommandInput::new("[description]"))),
+        AvailableCommand::new(
+            "cmd:<plugin>:<command>",
+            "Run an installed plugin's command (see `drift plugin list`).",
+        )
+        .input(AvailableCommandInput::Unstructured(UnstructuredCommandInput::new("[description]"))),
+        AvailableCommand::new(
+            "agent:<plugin>:<agent>",
+            "Switch this session's active agent to a plugin's (see `drift plugin list`).",
+        )
+        .input(AvailableCommandInput::Unstructured(UnstructuredCommandInput::new("[description]"))),
     ]
 }
 
@@ -372,6 +402,7 @@ const HELP_GROUPS: &[(&str, &[&str])] = &[
     ("Message Compaction", &["compact", "recent", "mark", "unmark"]),
     ("Memory Management", &["memory"]),
     ("Workflow Control", &["nudge", "cancel", "task"]),
+    ("Plugins", &["skill:<plugin>:<skill>", "cmd:<plugin>:<command>", "agent:<plugin>:<agent>"]),
     ("General", &["help"]),
 ];
 
@@ -941,7 +972,18 @@ mod tests {
         assert_eq!(
             names,
             vec![
-                "compact", "recent", "mark", "unmark", "help", "memory", "nudge", "cancel", "task"
+                "compact",
+                "recent",
+                "mark",
+                "unmark",
+                "help",
+                "memory",
+                "nudge",
+                "cancel",
+                "task",
+                "skill:<plugin>:<skill>",
+                "cmd:<plugin>:<command>",
+                "agent:<plugin>:<agent>"
             ]
         );
     }

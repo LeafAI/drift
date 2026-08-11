@@ -15,6 +15,8 @@ pub mod config;
 pub mod debug_proxy;
 pub mod log_writer;
 pub mod memory_tools;
+pub mod plugin_invoke;
+pub mod plugin_manager;
 pub mod run;
 pub mod slash;
 
@@ -27,9 +29,9 @@ use drift_provider::DriftProviderConfig;
 use drift_script_ai::MemoryBinding;
 use drift_script_signing::{KeyError, SignError, generate_keypair, sign_script};
 use drift_tools::{
-    DirectoryCreateTool, DirectoryListTool, FileAppendTool, FileCopyTool, FileDeleteTool,
-    FileEditTool, FileExistsTool, FileGlobTool, FileGrepTool, FileInfoTool, FileMoveTool,
-    FileReadTool, FileSearchTool, FileWriteTool, McpClientManager, McpServersConfig,
+    AgentTool, CommandTool, DirectoryCreateTool, DirectoryListTool, FileAppendTool, FileCopyTool,
+    FileDeleteTool, FileEditTool, FileExistsTool, FileGlobTool, FileGrepTool, FileInfoTool,
+    FileMoveTool, FileReadTool, FileSearchTool, FileWriteTool, McpClientManager, McpServersConfig,
     ReportFindingsTool, ScriptExecTool, ShellExecTool, SkillTool, ToolRegistry, WebCrawlTool,
     WebDownloadTool, WebFetchTool,
 };
@@ -79,6 +81,9 @@ enum Commands {
 
     /// Manage MCP server configurations
     Mcp(McpArgs),
+
+    /// Manage plugins (agents/commands/skills bundles from a git URL or local path)
+    Plugin(PluginArgs),
 
     /// Run a Drift Script file
     Run(run::RunArgs),
@@ -190,6 +195,40 @@ enum McpCommands {
     /// List tools available from a connected MCP server
     Tools {
         /// Name of the connected MCP server
+        name: String,
+    },
+}
+
+#[derive(Parser, Debug)]
+struct PluginArgs {
+    #[command(subcommand)]
+    command: PluginCommands,
+}
+
+#[derive(Subcommand, Debug)]
+enum PluginCommands {
+    /// Install a plugin from a git URL or local directory path, registering
+    /// its agents/, commands/, and skills/ directories in ~/.drift/config.yaml
+    Install {
+        /// Name to register the plugin under
+        name: String,
+
+        /// Git URL (cloned via `git clone`) or a local directory path
+        source: String,
+    },
+
+    /// Remove a plugin registration (and its clone, if drift owns it)
+    Remove {
+        /// Name of the plugin to remove
+        name: String,
+    },
+
+    /// List all installed plugins
+    List,
+
+    /// Show details for a specific plugin
+    Show {
+        /// Name of the plugin
         name: String,
     },
 }
@@ -323,6 +362,7 @@ async fn run_main() -> Result<(), Box<dyn Error>> {
         Some(Commands::Chat(args)) => run_chat(args).await,
         Some(Commands::Loops(args)) => run_loops(args).await,
         Some(Commands::Mcp(args)) => run_mcp(args).await,
+        Some(Commands::Plugin(args)) => run_plugin(args).await,
         Some(Commands::Run(args)) => run::run_script(args).await,
         Some(Commands::Session(args)) => run_session(args).await,
         Some(Commands::Keygen) => run_keygen().await,
@@ -390,6 +430,7 @@ pub(crate) fn build_tool_registry(
     memory_binding: Option<Arc<MemoryBinding>>,
 ) -> ToolRegistry {
     let block_private = cfg.security.block_private_network;
+    let http_proxy = cfg.security.http_proxy.clone();
     let mut tool_registry = ToolRegistry::new();
     tool_registry.register("directory_create", DirectoryCreateTool);
     tool_registry.register("directory_list", DirectoryListTool);
@@ -407,11 +448,15 @@ pub(crate) fn build_tool_registry(
     tool_registry.register("file_write", FileWriteTool);
     tool_registry.register("script_exec", ScriptExecTool);
     tool_registry.register("shell_exec", ShellExecTool);
-    tool_registry.register("web_download", WebDownloadTool::new(block_private));
-    tool_registry.register("web_fetch", WebFetchTool::new(block_private));
-    tool_registry.register("web_crawl", WebCrawlTool::new(block_private));
+    tool_registry
+        .register("web_download", WebDownloadTool::with_proxy(block_private, http_proxy.clone()));
+    tool_registry
+        .register("web_fetch", WebFetchTool::with_proxy(block_private, http_proxy.clone()));
+    tool_registry.register("web_crawl", WebCrawlTool::with_proxy(block_private, http_proxy));
     tool_registry.register("report_findings", ReportFindingsTool);
     tool_registry.register("skill", SkillTool);
+    tool_registry.register("command", CommandTool);
+    tool_registry.register("agent", AgentTool);
     let perms = match cfg.permission_mode() {
         config::PermissionMode::Ask => cfg.classify_permission_set(),
         config::PermissionMode::Enforce => cfg.permission_set(),
@@ -1039,6 +1084,96 @@ async fn run_mcp(args: McpArgs) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+async fn run_plugin(args: PluginArgs) -> Result<(), Box<dyn Error>> {
+    match args.command {
+        PluginCommands::Install { name, source } => {
+            if plugin_manager::is_url_source(&source) {
+                eprintln!(
+                    "Warning: installing '{name}' from a remote URL — its agents/commands/skills \
+                     become executable instructions (system prompts, injected turns) the model \
+                     will follow. Only install plugins you trust."
+                );
+            }
+            match plugin_manager::install(&name, &source) {
+                Ok(report) => {
+                    println!("Installed plugin '{}' from {}", report.name, source);
+                    println!("  Root:     {}", report.root.display());
+                    match &report.agents_dir {
+                        Some(p) => println!("  Agents:   {}", p.display()),
+                        None => println!("  Agents:   (none)"),
+                    }
+                    match &report.commands_dir {
+                        Some(p) => println!("  Commands: {}", p.display()),
+                        None => println!("  Commands: (none)"),
+                    }
+                    match &report.skills_dir {
+                        Some(p) => println!("  Skills:   {}", p.display()),
+                        None => println!("  Skills:   (none)"),
+                    }
+                }
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        PluginCommands::Remove { name } => match plugin_manager::remove(&name) {
+            Ok(()) => println!("Removed plugin '{}'", name),
+            Err(e) => {
+                eprintln!("Error: {e}");
+                std::process::exit(1);
+            }
+        },
+        PluginCommands::List => match plugin_manager::list() {
+            Ok(plugins) if plugins.is_empty() => println!("No plugins installed."),
+            Ok(plugins) => {
+                println!("Installed plugins:");
+                for (name, cfg) in &plugins {
+                    let mut parts = Vec::new();
+                    if cfg.agents_dir.is_some() {
+                        parts.push("agents");
+                    }
+                    if cfg.commands_dir.is_some() {
+                        parts.push("commands");
+                    }
+                    if cfg.skills_dir.is_some() {
+                        parts.push("skills");
+                    }
+                    println!("  - {}: {} [{}]", name, cfg.source, parts.join(", "));
+                }
+            }
+            Err(e) => {
+                eprintln!("Error: {e}");
+                std::process::exit(1);
+            }
+        },
+        PluginCommands::Show { name } => match plugin_manager::show(&name) {
+            Ok(cfg) => {
+                println!("Name:     {}", name);
+                println!("Source:   {}", cfg.source);
+                println!("Root:     {}", cfg.root.display());
+                match &cfg.agents_dir {
+                    Some(p) => println!("Agents:   {}", p.display()),
+                    None => println!("Agents:   (none)"),
+                }
+                match &cfg.commands_dir {
+                    Some(p) => println!("Commands: {}", p.display()),
+                    None => println!("Commands: (none)"),
+                }
+                match &cfg.skills_dir {
+                    Some(p) => println!("Skills:   {}", p.display()),
+                    None => println!("Skills:   (none)"),
+                }
+            }
+            Err(e) => {
+                eprintln!("Error: {e}");
+                std::process::exit(1);
+            }
+        },
+    }
+    Ok(())
+}
+
 async fn run_keygen() -> Result<(), Box<dyn Error>> {
     match generate_keypair() {
         Ok((private_path, public_path)) => {
@@ -1157,6 +1292,8 @@ mod tests {
         let tools = registry.list();
 
         let expected_tools = vec![
+            "agent",
+            "command",
             "directory_create",
             "directory_list",
             "file_append",

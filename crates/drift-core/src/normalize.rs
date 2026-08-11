@@ -152,14 +152,12 @@ pub fn normalize_history(
     let mut report = NormalizeReport::default();
 
     // Every call id anywhere in the history (orphan detection).
-    let all_call_ids: HashSet<String> =
-        messages.iter().flat_map(assistant_call_ids).collect();
+    let all_call_ids: HashSet<String> = messages.iter().flat_map(assistant_call_ids).collect();
 
     let now = chrono::Utc::now();
     let flag_at = |i: usize, flags: &[bool]| flags.get(i).copied().unwrap_or(true);
-    let time_at = |i: usize, ts: &[chrono::DateTime<chrono::Utc>]| {
-        ts.get(i).copied().unwrap_or(now)
-    };
+    let time_at =
+        |i: usize, ts: &[chrono::DateTime<chrono::Utc>]| ts.get(i).copied().unwrap_or(now);
 
     let mut out_msgs: Vec<Message> = Vec::with_capacity(n);
     let mut out_flags: Vec<bool> = Vec::with_capacity(n);
@@ -299,12 +297,7 @@ mod tests {
 
     #[test]
     fn canonical_history_is_untouched() {
-        let msgs = vec![
-            user("go"),
-            call("a", "file_read"),
-            result("a", "file_read"),
-            user("next"),
-        ];
+        let msgs = vec![user("go"), call("a", "file_read"), result("a", "file_read"), user("next")];
         let (out, report) = run(msgs.clone());
         assert!(!report.changed(), "report: {report:?}");
         assert_eq!(out.len(), 4);
@@ -332,11 +325,8 @@ mod tests {
     fn wedged_user_message_moves_after_results() {
         // The corruption shape from the fixed message-ordering race: a user
         // message inserted between the call and its result.
-        let (out, report) = run(vec![
-            call("a", "shell_exec"),
-            user("wedged mid-group"),
-            result("a", "shell_exec"),
-        ]);
+        let (out, report) =
+            run(vec![call("a", "shell_exec"), user("wedged mid-group"), result("a", "shell_exec")]);
         assert_eq!(report.relocated_results, 1);
         assert_eq!(out.len(), 3);
         assert!(!assistant_call_ids(&out[0]).is_empty());
@@ -401,8 +391,7 @@ mod tests {
             },
             usage: None,
         });
-        let (out, report) =
-            run(vec![reasoned, call("b", "y"), result("a", "x"), result("b", "y")]);
+        let (out, report) = run(vec![reasoned, call("b", "y"), result("a", "x"), result("b", "y")]);
         assert_eq!(report.merged_call_groups, 1);
         match &out[0] {
             Message::Assistant(a) => match &a.content {
