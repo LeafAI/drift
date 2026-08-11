@@ -21,14 +21,22 @@ const MAX_BODY_BYTES: u64 = 100 * 1024 * 1024;
 ///
 /// When `block_private` is true, automatic redirect following is disabled so a
 /// remote server cannot redirect (e.g. 302) to a private/loopback address and
-/// bypass the SSRF check applied to the initial URL only.
-fn http_agent(block_private: bool) -> ureq::Agent {
+/// bypass the SSRF check applied to the initial URL only. When `proxy` is
+/// `Some`, every request routes through it instead of connecting directly;
+/// `proxy` accepts the same forms as `ureq::Proxy::new` (e.g.
+/// `http://user:pass@host:port`, `socks5://host:port`).
+fn http_agent(block_private: bool, proxy: Option<&str>) -> Result<ureq::Agent, ToolError> {
     let mut builder =
         ureq::AgentBuilder::new().timeout_connect(CONNECT_TIMEOUT).timeout_read(READ_TIMEOUT);
     if block_private {
         builder = builder.redirects(0);
     }
-    builder.build()
+    if let Some(proxy_url) = proxy {
+        let proxy = ureq::Proxy::new(proxy_url)
+            .map_err(|e| ToolError::InvalidInput(format!("invalid proxy URL: {e}")))?;
+        builder = builder.proxy(proxy);
+    }
+    Ok(builder.build())
 }
 
 /// Extracts `(host, port)` from a URL without a URL-parser dependency.
@@ -118,6 +126,10 @@ fn enforce_no_private_address(url: &str) -> Result<(), ToolError> {
 pub struct WebFetchTool {
     /// When true, requests to private/loopback/link-local addresses are rejected.
     block_private_network: bool,
+    /// Optional proxy URL routed through for every request. See
+    /// `SecurityConfig::http_proxy`'s doc for its interaction with
+    /// `block_private_network`.
+    proxy: Option<String>,
 }
 
 impl WebFetchTool {
@@ -125,7 +137,13 @@ impl WebFetchTool {
     /// `block_private_network` is true. Default (`WebFetchTool::default()`)
     /// preserves the historical permissive behavior.
     pub fn new(block_private_network: bool) -> Self {
-        Self { block_private_network }
+        Self { block_private_network, proxy: None }
+    }
+
+    /// Like [`Self::new`], additionally routing every request through
+    /// `proxy` (accepts the same forms as `ureq::Proxy::new`).
+    pub fn with_proxy(block_private_network: bool, proxy: Option<String>) -> Self {
+        Self { block_private_network, proxy }
     }
 }
 
@@ -173,11 +191,14 @@ impl Tool for WebFetchTool {
             return Err(Box::new(ToolError::InvalidInput("url must not be empty".into())));
         }
 
-        if self.block_private_network {
+        // The SSRF DNS check resolves the target directly, which is
+        // meaningless (and can wrongly reject legitimate targets) once a
+        // proxy does its own resolution -- see `SecurityConfig::http_proxy`.
+        if self.block_private_network && self.proxy.is_none() {
             enforce_no_private_address(url)?;
         }
 
-        let response = http_agent(self.block_private_network)
+        let response = http_agent(self.block_private_network, self.proxy.as_deref())?
             .get(url)
             .call()
             .map_err(|e| ToolError::ExecutionError(format!("HTTP request failed: {}", e)))?;
@@ -212,6 +233,10 @@ impl Tool for WebFetchTool {
 pub struct WebDownloadTool {
     /// When true, requests to private/loopback/link-local addresses are rejected.
     block_private_network: bool,
+    /// Optional proxy URL routed through for every request. See
+    /// `SecurityConfig::http_proxy`'s doc for its interaction with
+    /// `block_private_network`.
+    proxy: Option<String>,
 }
 
 impl WebDownloadTool {
@@ -219,7 +244,13 @@ impl WebDownloadTool {
     /// `block_private_network` is true. Default (`WebDownloadTool::default()`)
     /// preserves the historical permissive behavior.
     pub fn new(block_private_network: bool) -> Self {
-        Self { block_private_network }
+        Self { block_private_network, proxy: None }
+    }
+
+    /// Like [`Self::new`], additionally routing every request through
+    /// `proxy` (accepts the same forms as `ureq::Proxy::new`).
+    pub fn with_proxy(block_private_network: bool, proxy: Option<String>) -> Self {
+        Self { block_private_network, proxy }
     }
 }
 
@@ -300,11 +331,13 @@ impl Tool for WebDownloadTool {
             })?;
         }
 
-        if self.block_private_network {
+        // See `WebFetchTool::execute`'s identical comment on why this check
+        // is skipped when a proxy is configured.
+        if self.block_private_network && self.proxy.is_none() {
             enforce_no_private_address(url)?;
         }
 
-        let response = http_agent(self.block_private_network)
+        let response = http_agent(self.block_private_network, self.proxy.as_deref())?
             .get(url)
             .call()
             .map_err(|e| ToolError::ExecutionError(format!("HTTP request failed: {}", e)))?;
@@ -544,19 +577,29 @@ fn html_to_markdown(html: &str) -> String {
 pub struct WebCrawlTool {
     /// When true, requests to private/loopback/link-local addresses are rejected.
     block_private_network: bool,
+    /// Optional proxy URL routed through for every request. See
+    /// `SecurityConfig::http_proxy`'s doc for its interaction with
+    /// `block_private_network`.
+    proxy: Option<String>,
 }
 
 impl WebCrawlTool {
     /// Creates a tool that blocks requests to private/internal addresses when
     /// `block_private_network` is true.
     pub fn new(block_private_network: bool) -> Self {
-        Self { block_private_network }
+        Self { block_private_network, proxy: None }
+    }
+
+    /// Like [`Self::new`], additionally routing every request through
+    /// `proxy` (accepts the same forms as `ureq::Proxy::new`).
+    pub fn with_proxy(block_private_network: bool, proxy: Option<String>) -> Self {
+        Self { block_private_network, proxy }
     }
 
     /// Fetches a single page's body as a UTF-8 (lossy) string, applying the
     /// same per-page `MAX_BODY_BYTES` cap used by `WebFetchTool`.
     fn fetch_body(&self, url: &str) -> Result<(u16, String), ToolError> {
-        let response = http_agent(self.block_private_network)
+        let response = http_agent(self.block_private_network, self.proxy.as_deref())?
             .get(url)
             .call()
             .map_err(|e| ToolError::ExecutionError(format!("HTTP request failed: {}", e)))?;
@@ -765,7 +808,9 @@ impl WebCrawlTool {
             // through to one `report_progress` call after the block instead
             // of each branch needing its own.
             'step: {
-                if self.block_private_network && enforce_no_private_address(url.as_str()).is_err()
+                if self.block_private_network
+                    && self.proxy.is_none()
+                    && enforce_no_private_address(url.as_str()).is_err()
                 {
                     failed += 1;
                     errors.push(serde_json::json!({
@@ -941,8 +986,60 @@ mod tests {
     fn test_http_agent_builds_in_both_modes() {
         // ureq's Agent does not expose its redirect policy for introspection,
         // so this asserts both branches of http_agent construct a usable agent.
-        let _blocking = http_agent(true);
-        let _permissive = http_agent(false);
+        let _blocking = http_agent(true, None).unwrap();
+        let _permissive = http_agent(false, None).unwrap();
+    }
+
+    #[test]
+    fn test_http_agent_accepts_a_valid_proxy() {
+        let agent = http_agent(false, Some("http://127.0.0.1:8080"));
+        assert!(agent.is_ok());
+    }
+
+    #[test]
+    fn test_http_agent_rejects_a_malformed_proxy() {
+        // An unrecognized scheme is the one input `ureq::Proxy::new` reports
+        // as invalid rather than silently accepting best-effort.
+        let err = http_agent(false, Some("ftp://host:8080")).unwrap_err();
+        assert!(err.to_string().contains("invalid proxy URL"));
+    }
+
+    #[test]
+    fn test_web_fetch_routes_through_configured_proxy() {
+        // A local listener standing in for the proxy: `example.invalid` (a
+        // reserved, unresolvable TLD per RFC 2606) would fail at DNS
+        // resolution if fetched directly, so a connection actually reaching
+        // this listener proves the request was routed through the
+        // configured proxy rather than attempted directly.
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let hit = Arc::new(AtomicBool::new(false));
+        let hit_writer = Arc::clone(&hit);
+        std::thread::spawn(move || {
+            if let Ok((stream, _)) = listener.accept() {
+                hit_writer.store(true, Ordering::SeqCst);
+                drop(stream); // close immediately; the request itself is expected to fail
+            }
+        });
+
+        let tool = WebFetchTool::with_proxy(false, Some(format!("http://{proxy_addr}")));
+        let input = serde_json::json!({"url": "http://example.invalid/"});
+        let _ = tool.execute(&input, &SessionContext::test());
+
+        for _ in 0..50 {
+            if hit.load(Ordering::SeqCst) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            hit.load(Ordering::SeqCst),
+            "request for an unresolvable host must still reach the configured proxy"
+        );
     }
 
     #[test]

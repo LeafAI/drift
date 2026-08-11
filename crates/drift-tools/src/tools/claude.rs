@@ -141,11 +141,9 @@ impl Tool for ReportFindingsTool {
         if let Some(level) = input.get("level").and_then(|v| v.as_str())
             && !VALID_LEVELS.contains(&level)
         {
-            return Err(format!(
-                "Invalid level '{}': must be one of {:?}",
-                level, VALID_LEVELS
-            )
-            .into());
+            return Err(
+                format!("Invalid level '{}': must be one of {:?}", level, VALID_LEVELS).into()
+            );
         }
 
         // 5. Write to session directory findings/
@@ -255,52 +253,32 @@ impl Tool for SkillTool {
 
         let args = input.get("args").and_then(|v| v.as_str()).map(|s| s.to_string());
 
-        let home = dirs::home_dir();
-        let cwd = &ctx.cwd;
-
-        // Search paths in order: .opencode -> .claude -> .agents
-        // For each: project-local first, then global (home)
-        let search_dirs: Vec<(&str, std::path::PathBuf)> = {
-            let mut dirs = Vec::new();
-            for prefix in &[".drift", ".opencode", ".claude", ".agents"] {
-                dirs.push((*prefix, cwd.join(prefix).join("skills").join(name)));
-                if let Some(ref h) = home {
-                    // ~/.config/opencode for .opencode, ~/.claude for .claude, ~/.agents for .agents
-                    let global_base = if *prefix == ".opencode" {
-                        h.join(".config").join("opencode")
-                    } else {
-                        h.join(prefix)
-                    };
-                    dirs.push((*prefix, global_base.join("skills").join(name)));
-                }
-            }
-            dirs
-        };
-
-        let skill_file = "SKILL.md";
-        let mut searched = Vec::new();
-
-        for (_prefix, dir) in &search_dirs {
-            let path = dir.join(skill_file);
-            searched.push(path.display().to_string());
-            if let Ok(content) = std::fs::read_to_string(&path) {
-                return Ok(serde_json::json!({
-                    "invoked": true,
-                    "skill": name,
-                    "args": args,
-                    "content": content,
-                }));
-            }
+        // A fully-qualified `plugin:skill` name resolves against the
+        // installed-plugins registry instead of the local search paths
+        // below — plugins are not laid out under `.claude/skills/` etc.
+        if let Some((plugin, skill)) = name.split_once(':') {
+            let cfg = crate::plugins_config::PluginsConfig::load()
+                .map_err(|e| format!("failed to load plugin registry: {e}"))?;
+            let content = crate::plugin_content::read_skill(&cfg, plugin, skill)?;
+            return Ok(serde_json::json!({
+                "invoked": true,
+                "skill": name,
+                "args": args,
+                "content": content,
+            }));
         }
 
-        Err(Box::<dyn std::error::Error + Send + Sync>::from(format!(
-            "skill '{}' not found — searched:\n{}",
-            name,
-            searched.iter().map(|p| format!("  - {}", p)).collect::<Vec<_>>().join("\n"),
-        )))
+        let home = dirs::home_dir();
+        let content = crate::plugin_content::read_local_skill(&ctx.cwd, home.as_deref(), name)
+            .map_err(Box::<dyn std::error::Error + Send + Sync>::from)?;
+        Ok(serde_json::json!({
+            "invoked": true,
+            "skill": name,
+            "args": args,
+            "content": content,
+        }))
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

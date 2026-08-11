@@ -151,8 +151,8 @@ pub(crate) async fn run_chat(args: AcpArgs) -> Result<(), Box<dyn Error>> {
     let resume_session =
         crate::resolve_claude_migration(args.claude.as_deref(), args.session.clone())?;
 
-    let session_id_str = resume_session
-        .unwrap_or_else(|| chrono::Utc::now().format("%y%m%d%H%M%S").to_string());
+    let session_id_str =
+        resume_session.unwrap_or_else(|| chrono::Utc::now().format("%y%m%d%H%M%S").to_string());
     let session_id = DriftSessionId(session_id_str.clone());
 
     // Wire up the session-scope memory path now that the session id is known.
@@ -266,7 +266,59 @@ pub(crate) async fn run_chat(args: AcpArgs) -> Result<(), Box<dyn Error>> {
             break;
         }
 
-        if let Some(parsed) = crate::slash::parse_slash(trimmed) {
+        // Intercept `/skill:<plugin>:<skill>`, `/cmd:<plugin>:<command>`, and
+        // `/agent:<plugin>:<agent>` BEFORE the built-in slash-command parser
+        // below, for the same reason `handle_prompt_request` (ACP mode) does:
+        // `parse_slash`'s catch-all `other => Unknown command: /{other}` arm
+        // matches every `/`-prefixed line, so it would swallow
+        // `/skill:demo:greet` as an "unknown command" before this branch ever
+        // ran. Unlike the built-in commands below, a resolved invocation does
+        // NOT print-and-continue: it rewrites `effective_text` and falls
+        // through into the normal turn below, so the model actually runs
+        // against the resolved skill/command/agent content. `/agent`
+        // additionally switches the session's system prompt immediately;
+        // with no trailing description there is nothing to run, so that case
+        // still prints a confirmation and `continue`s like a slash command.
+        let mut effective_text = trimmed.to_string();
+        if let Some(parsed) = crate::plugin_invoke::parse(trimmed) {
+            match parsed.and_then(|inv| crate::plugin_invoke::resolve(&inv)) {
+                Ok(crate::plugin_invoke::PluginResolution::Prompt(text)) => {
+                    effective_text = text;
+                }
+                Ok(crate::plugin_invoke::PluginResolution::List(listing)) => {
+                    println!("{listing}");
+                    continue;
+                }
+                Ok(crate::plugin_invoke::PluginResolution::AgentSwitch {
+                    system_prompt,
+                    continuation,
+                }) => {
+                    if let Err(e) =
+                        AcpServer::switch_session_system_prompt(&state, &session_id, &system_prompt)
+                            .await
+                    {
+                        eprintln!(
+                            "{}",
+                            crate::chat_color::red(
+                                crate::chat_color::stderr_supports_color(),
+                                &format!("Warning: failed to switch agent: {e}")
+                            )
+                        );
+                    }
+                    match continuation {
+                        Some(text) => effective_text = text,
+                        None => {
+                            println!("Switched this session's active agent.");
+                            continue;
+                        }
+                    }
+                }
+                Err(usage_or_error) => {
+                    println!("{usage_or_error}");
+                    continue;
+                }
+            }
+        } else if let Some(parsed) = crate::slash::parse_slash(trimmed) {
             let is_help = parsed == Ok(crate::slash::SlashCommand::Help);
             let reply = match parsed {
                 Ok(cmd) => crate::slash::dispatch(&state, &session_id, cmd, &None).await,
@@ -295,7 +347,7 @@ pub(crate) async fn run_chat(args: AcpArgs) -> Result<(), Box<dyn Error>> {
 
         if let Err(e) = state
             .session_manager
-            .add_message(&session_id, Message::User(trimmed.to_string().into()))
+            .add_message(&session_id, Message::User(effective_text.clone().into()))
             .await
         {
             eprintln!(

@@ -4,7 +4,7 @@
 //! live `session/request_permission` round-trip with the connected client, and
 //! holds the per-session in-memory overlay of `*Always` decisions.
 
-use crate::acp_server::{acp_tool_call_id, map_tool_kind};
+use crate::acp_server::{acp_tool_call_id, map_tool_kind, tool_call_meta};
 use crate::config::PermissionMode;
 use agent_client_protocol::schema::v1::{
     PermissionOption, PermissionOptionKind, RequestPermissionOutcome, RequestPermissionRequest,
@@ -123,7 +123,8 @@ impl PermissionPrompter for AcpPermissionPrompter {
             .status(ToolCallStatus::Pending)
             .title(format!("{} requires permission: {}", call.name, perm.to_pattern_string()))
             .raw_input(call.input.clone());
-        let tool_call = ToolCallUpdate::new(acp_tool_call_id(&call.id, &call.name), fields);
+        let tool_call = ToolCallUpdate::new(acp_tool_call_id(&call.id, &call.name), fields)
+            .meta(tool_call_meta(&call.name));
 
         let request = RequestPermissionRequest::new(
             SessionId::new(self.session_id.clone()),
@@ -198,7 +199,8 @@ impl UserPrompter for AcpUserPrompter {
             .kind(map_tool_kind("ask_user"))
             .status(ToolCallStatus::Pending)
             .title(question.to_string());
-        let tool_call = ToolCallUpdate::new(acp_tool_call_id(&None, "ask_user"), fields);
+        let tool_call = ToolCallUpdate::new(acp_tool_call_id(&None, "ask_user"), fields)
+            .meta(tool_call_meta("ask_user"));
 
         let request = RequestPermissionRequest::new(
             SessionId::new(self.session_id.clone()),

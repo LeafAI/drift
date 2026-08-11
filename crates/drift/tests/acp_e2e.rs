@@ -1582,6 +1582,17 @@ async fn acp_binary_ask_mode_requests_permission_and_grants_over_stdio() {
         perm_str.contains("file_read") && perm_str.contains("fs:read"),
         "the permission request must reference the file_read gap (fs:read); params: {perm_str}"
     );
+    let meta_tool_name = perm_params
+        .get("toolCall")
+        .and_then(|tc| tc.get("_meta"))
+        .and_then(|m| m.get("toolName"))
+        .and_then(|v| v.as_str());
+    assert_eq!(
+        meta_tool_name,
+        Some("file_read"),
+        "the permission request's toolCall._meta.toolName must carry the raw tool name; \
+         params: {perm_str}"
+    );
 
     // Grant it: allow-once.
     send_result(
@@ -3518,4 +3529,180 @@ async fn chat_binary_never_glues_permission_prompt_to_other_output() {
             "thinking must never share a line with a tool-call completion, got line: {line:?}"
         );
     }
+}
+
+/// End-to-end test for the plugin-invocation feature (`drift plugin install`
+/// + `/skill:<plugin>:<skill> [description]`): installs a fixture plugin
+/// from a local directory via `plugin_manager::install_at` directly (the
+/// same code the `drift plugin install` CLI subcommand calls), then drives a
+/// real `session/prompt` turn whose text is `/skill:<plugin>:<skill>
+/// <description>` and asserts the request actually sent to the LLM carries
+/// the skill file's content plus the description -- not the literal
+/// `/skill:...` text a user typed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_binary_skill_invocation_resolves_and_prompts_the_model() {
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(chat_completion_body(MOCK_REPLY)))
+        .mount(&mock)
+        .await;
+
+    let home = TempDir::new().unwrap();
+    write_config(home.path(), &mock.uri());
+
+    // Fixture plugin: skills/greet/SKILL.md with a distinctive marker.
+    let plugin_src = TempDir::new().unwrap();
+    let skill_dir = plugin_src.path().join("skills").join("greet");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: greet\n---\nSKILL_E2E_MARKER: say hello warmly",
+    )
+    .unwrap();
+
+    // Install via the real `drift plugin install` CLI subcommand (the same
+    // path a user would run), writing into this test's isolated
+    // $HOME/.drift/plugins.yaml.
+    let install_status = std::process::Command::new(env!("CARGO_BIN_EXE_drift"))
+        .args(["plugin", "install", "e2e-demo", plugin_src.path().to_str().unwrap()])
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .status()
+        .expect("spawn drift plugin install");
+    assert!(install_status.success(), "drift plugin install must succeed");
+
+    let mut child = spawn_drift(home.path());
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+
+    send(&mut stdin, 1, "initialize", json!({ "protocolVersion": 1, "clientCapabilities": {} }))
+        .await;
+    let _: Value = read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(1))).then(|| v.get("result").cloned())?
+    })
+    .await;
+
+    let cwd = home.path().to_str().expect("temp path is utf-8");
+    send(&mut stdin, 2, "session/new", json!({ "cwd": cwd, "mcpServers": [] })).await;
+    let session_result: Value = read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(2))).then(|| v.get("result").cloned())?
+    })
+    .await;
+    let session_id =
+        session_result["sessionId"].as_str().expect("sessionId must be a string").to_string();
+
+    send(
+        &mut stdin,
+        3,
+        "session/prompt",
+        json!({
+            "sessionId": session_id,
+            "prompt": [{ "type": "text", "text": "/skill:e2e-demo:greet be extra friendly" }]
+        }),
+    )
+    .await;
+
+    let mut saw_reply = false;
+    let mut saw_stop = false;
+    while !(saw_reply && saw_stop) {
+        let (reply, stop): (bool, bool) = read_until(&mut reader, |v, raw| {
+            let reply = raw.contains(MOCK_REPLY);
+            let stop = v.get("id") == Some(&json!(3)) && v.get("result").is_some();
+            if v.get("id") == Some(&json!(3)) {
+                assert!(
+                    v.get("error").is_none(),
+                    "session/prompt failed: {}",
+                    v.get("error").map(|e| e.to_string()).unwrap_or_default()
+                );
+            }
+            (reply || stop).then_some((reply, stop))
+        })
+        .await;
+        saw_reply |= reply;
+        saw_stop |= stop;
+    }
+    assert!(saw_reply, "the LLM reply should be streamed back after skill resolution");
+    assert!(saw_stop, "session/prompt should return a PromptResponse");
+
+    let requests = mock.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1, "a plain skill invocation should drive exactly one LLM call");
+    let body = String::from_utf8_lossy(&requests[0].body);
+    assert!(
+        body.contains("SKILL_E2E_MARKER"),
+        "the request sent to the LLM must carry the resolved SKILL.md content; body: {body}"
+    );
+    assert!(
+        body.contains("be extra friendly"),
+        "the request must carry the trailing description as extra context; body: {body}"
+    );
+    assert!(
+        !body.contains("/skill:e2e-demo:greet"),
+        "the literal /skill:... text must NOT reach the LLM once resolved; body: {body}"
+    );
+
+    drop(stdin);
+    let _ = child.kill().await;
+}
+
+/// Companion to the success-path test above: an unknown plugin must end the
+/// turn with a clear error and never reach the LLM at all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_binary_skill_invocation_unknown_plugin_errors_without_calling_llm() {
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(chat_completion_body(MOCK_REPLY)))
+        .mount(&mock)
+        .await;
+
+    let home = TempDir::new().unwrap();
+    write_config(home.path(), &mock.uri());
+
+    let mut child = spawn_drift(home.path());
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+
+    send(&mut stdin, 1, "initialize", json!({ "protocolVersion": 1, "clientCapabilities": {} }))
+        .await;
+    let _: Value = read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(1))).then(|| v.get("result").cloned())?
+    })
+    .await;
+
+    let cwd = home.path().to_str().expect("temp path is utf-8");
+    send(&mut stdin, 2, "session/new", json!({ "cwd": cwd, "mcpServers": [] })).await;
+    let session_result: Value = read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(2))).then(|| v.get("result").cloned())?
+    })
+    .await;
+    let session_id =
+        session_result["sessionId"].as_str().expect("sessionId must be a string").to_string();
+
+    send(
+        &mut stdin,
+        3,
+        "session/prompt",
+        json!({
+            "sessionId": session_id,
+            "prompt": [{ "type": "text", "text": "/skill:ghost-plugin:x" }]
+        }),
+    )
+    .await;
+
+    let error_text: String = read_until(&mut reader, |v, raw| {
+        let is_final = v.get("id") == Some(&json!(3)) && v.get("result").is_some();
+        (raw.contains("no plugin named") || is_final).then(|| raw.to_string())
+    })
+    .await;
+    assert!(
+        error_text.contains("no plugin named 'ghost-plugin'"),
+        "expected a clear unknown-plugin error, got: {error_text}"
+    );
+
+    let requests = mock.received_requests().await.unwrap();
+    assert!(requests.is_empty(), "an unresolved plugin invocation must never reach the LLM");
+
+    drop(stdin);
+    let _ = child.kill().await;
 }

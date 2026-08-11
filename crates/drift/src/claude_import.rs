@@ -111,12 +111,12 @@ fn convert_user(
             .iter()
             .filter_map(|block| {
                 match block.get("type").and_then(|v| v.as_str()) {
-                    Some("text") => block.get("text").and_then(|v| v.as_str()).map(|text| {
-                        ImportedMessage {
+                    Some("text") => {
+                        block.get("text").and_then(|v| v.as_str()).map(|text| ImportedMessage {
                             message: StoredMessage::User { content: text.to_string() },
                             timestamp,
-                        }
-                    }),
+                        })
+                    }
                     Some("tool_result") => {
                         let id = block
                             .get("tool_use_id")
@@ -314,7 +314,8 @@ pub(crate) fn parse_transcript(text: &str) -> ParsedTranscript {
     let converted: Vec<ImportedMessage> = converted.drain(live_from..).collect();
 
     // Pass 2: reconcile tool call/result pairing.
-    let mut call_names: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut call_names: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
     let mut answered: std::collections::HashSet<String> = std::collections::HashSet::new();
     for im in &converted {
         match &im.message {
@@ -477,10 +478,7 @@ pub(crate) fn import_claude_session(
     uuid: &str,
 ) -> Result<ImportReport, String> {
     let transcript = find_transcript(claude_root, uuid).ok_or_else(|| {
-        format!(
-            "no Claude Code session '{uuid}' found under {}/projects/*/",
-            claude_root.display()
-        )
+        format!("no Claude Code session '{uuid}' found under {}/projects/*/", claude_root.display())
     })?;
 
     let text = std::fs::read_to_string(&transcript)
@@ -573,9 +571,7 @@ mod tests {
             r#"{"type":"user","message":{"role":"user","content":"ping"},"timestamp":"2026-07-22T09:31:22.030Z"}"#,
         );
         assert_eq!(msgs.len(), 1);
-        assert!(
-            matches!(&msgs[0].message, StoredMessage::User { content } if content == "ping")
-        );
+        assert!(matches!(&msgs[0].message, StoredMessage::User { content } if content == "ping"));
         assert!(msgs[0].timestamp.is_some());
     }
 
@@ -693,8 +689,7 @@ mod tests {
 
     #[test]
     fn transcript_synthesizes_results_for_dangling_tool_calls() {
-        let text =
-            r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"tc9","name":"Bash","input":{}}]}}"#;
+        let text = r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"tc9","name":"Bash","input":{}}]}}"#;
         let parsed = parse_transcript(text);
         let msgs = &parsed.messages;
         assert_eq!(msgs.len(), 2);
@@ -878,8 +873,8 @@ mod tests {
         let claude_root = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(claude_root.path().join("projects")).unwrap();
         let drift_base = tempfile::tempdir().unwrap();
-        let err = import_claude_session(claude_root.path(), drift_base.path(), "p", "nope")
-            .unwrap_err();
+        let err =
+            import_claude_session(claude_root.path(), drift_base.path(), "p", "nope").unwrap_err();
         assert!(err.contains("no Claude Code session"), "got: {err}");
     }
 

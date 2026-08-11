@@ -70,20 +70,44 @@ pub enum CoreError {
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, Hash)]
 pub struct SessionId(pub String);
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SessionContext {
     pub session_id: SessionId,
     pub session_dir: std::path::PathBuf,
     pub cwd: std::path::PathBuf,
+    /// Access to the owning [`SessionManager`], for tools that need to
+    /// mutate session state directly (e.g. the `agent` tool replacing the
+    /// active system prompt). `None` in contexts where no session manager
+    /// is available or relevant (tests, and any call site that predates
+    /// this field) — tools needing it must handle that case explicitly
+    /// rather than assuming it is always populated.
+    pub session_manager: Option<SessionManager>,
+}
+
+// Manual `Debug`: `SessionManager` does not implement it (it holds live
+// `RwLock`/background-task state that isn't meaningfully printable), so it
+// is shown only as present/absent rather than deriving and losing `Debug`
+// for the whole struct.
+impl std::fmt::Debug for SessionContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionContext")
+            .field("session_id", &self.session_id)
+            .field("session_dir", &self.session_dir)
+            .field("cwd", &self.cwd)
+            .field("session_manager", &self.session_manager.is_some())
+            .finish()
+    }
 }
 
 impl SessionContext {
-    /// Creates a dummy context for tests.
+    /// Creates a dummy context for tests. `session_manager` is `None`;
+    /// tests that need it should build a `SessionContext` by hand instead.
     pub fn test() -> Self {
         Self {
             session_id: SessionId("test-session".to_string()),
             session_dir: std::path::PathBuf::from("."),
             cwd: std::path::PathBuf::from("."),
+            session_manager: None,
         }
     }
 }

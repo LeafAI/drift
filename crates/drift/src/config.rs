@@ -129,6 +129,7 @@ pub struct PermissionsConfig {
 pub struct SecurityConfig {
     /// When true, `web_fetch`/`web_download` reject URLs that resolve to
     /// private, loopback, or link-local addresses (SSRF / metadata protection).
+    /// Ignored (no-op) when `http_proxy` is set -- see that field's doc.
     #[serde(default)]
     pub block_private_network: bool,
 
@@ -138,6 +139,23 @@ pub struct SecurityConfig {
     /// the lexical-normalization contract unchanged.
     #[serde(default)]
     pub canonicalize_symlinks: bool,
+
+    /// Optional HTTP/SOCKS proxy URL (e.g. `http://user:pass@host:port`,
+    /// `socks5://host:port`) used by `web_fetch`/`web_download`/`web_crawl`
+    /// for all outbound requests. `None` (default) makes no proxied
+    /// requests -- this is independent of the LLM provider's own
+    /// `http_proxy`/`https_proxy` profile settings, which only affect the
+    /// provider client, not these tools. Not read from `HTTP_PROXY`/
+    /// `HTTPS_PROXY` env vars automatically; must be set explicitly here.
+    ///
+    /// When set, `block_private_network`'s DNS-resolution SSRF check is
+    /// skipped for these tools: that check resolves and validates the
+    /// *target* URL's own address directly, which is meaningless once a
+    /// proxy does its own resolution, and would incorrectly reject
+    /// legitimate requests to an internal target the proxy is specifically
+    /// set up to reach.
+    #[serde(default)]
+    pub http_proxy: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -850,6 +868,14 @@ permissions:
         assert!(!cfg.security.block_private_network);
         let cfg = parse("security:\n  block_private_network: true");
         assert!(cfg.security.block_private_network);
+    }
+
+    #[test]
+    fn test_security_http_proxy_default_none() {
+        let cfg = DriftConfig::default();
+        assert!(cfg.security.http_proxy.is_none());
+        let cfg = parse("security:\n  http_proxy: \"http://127.0.0.1:8080\"");
+        assert_eq!(cfg.security.http_proxy.as_deref(), Some("http://127.0.0.1:8080"));
     }
 
     #[test]

@@ -68,7 +68,7 @@ Tool registry with permission checking and MCP client management.
 
 **MCP Client:** `McpClientManager` manages stdio/HTTP MCP server connections. Tools are namespaced as `server__tool`. Supports `list_tools`, `list_server_tools`, `execute_tool`. Config loaded from project or global `mcp.yaml`.
 
-**Permissions:** `ToolRegistry` enforces a `PermissionSet` on every tool call via `execute_checked()`. All built-in tools declare concrete required permissions (`fs:read`/`fs:write` paths, `shell:exec` command, `http:fetch` URL). The policy is configured from `~/.drift/config.yaml` `[permissions]` (`allow`/`deny` glob patterns, deny wins); absent → allow-all (backward compatible). `[security] block_private_network` (default off) additionally blocks `web_fetch`/`web_download` SSRF to loopback/private/link-local/metadata IPs.
+**Permissions:** `ToolRegistry` enforces a `PermissionSet` on every tool call via `execute_checked()`. All built-in tools declare concrete required permissions (`fs:read`/`fs:write` paths, `shell:exec` command, `http:fetch` URL). The policy is configured from `~/.drift/config.yaml` `[permissions]` (`allow`/`deny` glob patterns, deny wins); absent → allow-all (backward compatible). `[security] block_private_network` (default off) additionally blocks `web_fetch`/`web_download`/`web_crawl` SSRF to loopback/private/link-local/metadata IPs; `[security] http_proxy` (default unset) routes all three tools' outbound requests through a proxy URL (`http://`/`socks5://`/etc., same syntax as `ureq::Proxy::new`) and, when set, disables the SSRF check (meaningless once a proxy resolves the target itself).
 
 ### drift-script (language interpreter, 105 tests)
 

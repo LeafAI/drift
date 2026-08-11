@@ -382,6 +382,18 @@ fn permission_denied_message(tool: &str, reason: Option<&str>, always: bool) -> 
     }
 }
 
+/// Builds a `_meta` map carrying the tool's raw name under `toolName`. ACP's
+/// `ToolCall`/`ToolCallUpdate` only has a human-oriented `title` (which
+/// `send_tool_call_started`/`send_tool_call_completed` set to the same
+/// string) -- there is no dedicated structured field for the original,
+/// machine-stable tool name, so clients that need to key off it exactly
+/// (rather than parse `title`) can read it from `_meta` instead.
+pub(crate) fn tool_call_meta(name: &str) -> serde_json::Map<String, serde_json::Value> {
+    let mut meta = serde_json::Map::new();
+    meta.insert("toolName".into(), name.into());
+    meta
+}
+
 /// Emits a `tool_call` session update announcing the start of a tool
 /// invocation. No-op when no notification sink is wired.
 fn send_tool_call_started(
@@ -393,7 +405,8 @@ fn send_tool_call_started(
     let acp_call = AcpToolCall::new(acp_tool_call_id(&tc.id, &tc.name), tc.name.clone())
         .kind(map_tool_kind(&tc.name))
         .status(ToolCallStatus::InProgress)
-        .raw_input(tc.arguments.clone());
+        .raw_input(tc.arguments.clone())
+        .meta(tool_call_meta(&tc.name));
     let notification = SessionNotification::new(
         SessionId::new(session_id.0.clone()),
         SessionUpdate::ToolCall(acp_call),
@@ -418,7 +431,8 @@ fn send_tool_call_completed(
         .title(result.name.clone())
         .content(content)
         .raw_output(result.content.clone());
-    let update = ToolCallUpdate::new(acp_tool_call_id(&result.id, &result.name), fields);
+    let update = ToolCallUpdate::new(acp_tool_call_id(&result.id, &result.name), fields)
+        .meta(tool_call_meta(&result.name));
     let notification = SessionNotification::new(
         SessionId::new(session_id.0.clone()),
         SessionUpdate::ToolCallUpdate(update),
@@ -1304,6 +1318,21 @@ impl AcpServer {
         provider.set_tool_documentation(tool_docs);
     }
 
+    /// Replaces `session_id`'s active system prompt with `new_prompt`, for
+    /// `/agent:<plugin>:<agent>` mid-session agent switching. Replaces every
+    /// leading `Message::System` entry (there is normally exactly one) with
+    /// a single new one; the rest of the history (and its compactable
+    /// flags/timestamps) is left untouched, so the switch does not discard
+    /// conversation context — only the instructions governing it change for
+    /// subsequent turns.
+    pub(crate) async fn switch_session_system_prompt(
+        state: &ServerState,
+        session_id: &DriftSessionId,
+        new_prompt: &str,
+    ) -> Result<(), drift_core::CoreError> {
+        state.session_manager.switch_system_prompt(session_id, new_prompt).await
+    }
+
     /// Handles session load request — restores an *existing* session from disk.
     ///
     /// Per ACP `session/load` semantics, the session must already exist; an
@@ -1549,10 +1578,108 @@ impl AcpServer {
             state.session_manager.session_log_path(&session_id).await,
         );
 
-        // Intercept slash commands before this counts as a real turn: no user
-        // message is added and the LLM loop is skipped. The session already
-        // exists (restore/create above) so /recent works on a resumed session.
-        if let Some(parsed) = crate::slash::parse_slash(&extract_text_from_prompt(&req.prompt)) {
+        // Intercept `/skill:<plugin>:<skill>`, `/cmd:<plugin>:<command>`, and
+        // `/agent:<plugin>:<agent>` BEFORE the built-in slash-command parser
+        // below: `plugin_invoke::parse` only recognizes those three exact
+        // prefixes and returns `None` for anything else (including plain
+        // `/skill` with no plugin, which `parse_slash` doesn't otherwise
+        // claim either), so checking it first cannot shadow any built-in
+        // command. The reverse order would be wrong: `parse_slash`'s
+        // catch-all `other => Unknown command: /{other}` arm matches
+        // *everything* starting with `/`, so it would swallow
+        // `/skill:demo:greet` as an "unknown command" before this branch
+        // ever ran.
+        //
+        // Unlike the built-in slash commands below, these do NOT
+        // short-circuit the turn on success: resolution failure ends the
+        // turn with an error reply (matching a slash-command usage error),
+        // but success rewrites the effective prompt text and falls through
+        // into the normal turn flow, so the model actually runs against the
+        // resolved skill/command/agent content. `/agent` additionally
+        // replaces the session's active system message before falling
+        // through (or, with no `description`, ends the turn immediately
+        // after switching — there is nothing to run yet).
+        let raw_prompt_text = extract_text_from_prompt(&req.prompt);
+        let mut plugin_prompt_override: Option<String> = None;
+        if let Some(parsed) = crate::plugin_invoke::parse(&raw_prompt_text) {
+            match parsed.and_then(|inv| crate::plugin_invoke::resolve(&inv)) {
+                Ok(crate::plugin_invoke::PluginResolution::Prompt(text)) => {
+                    plugin_prompt_override = Some(text);
+                }
+                Ok(crate::plugin_invoke::PluginResolution::List(listing)) => {
+                    let notification = SessionNotification::new(
+                        req.session_id.clone(),
+                        SessionUpdate::AgentMessageChunk(ContentChunk::new(
+                            create_text_content_block(listing),
+                        )),
+                    );
+                    if let Err(e) = connection.send_notification(notification) {
+                        error!("Failed to send plugin-listing reply: {}", e);
+                    }
+                    let _ = responder.respond(PromptResponse::new(StopReason::EndTurn));
+                    return;
+                }
+                Ok(crate::plugin_invoke::PluginResolution::AgentSwitch {
+                    system_prompt,
+                    continuation,
+                }) => {
+                    if let Err(e) =
+                        Self::switch_session_system_prompt(&state, &session_id, &system_prompt)
+                            .await
+                    {
+                        tracing::warn!(
+                            "Failed to switch system prompt for session {}: {}",
+                            session_id.0,
+                            e
+                        );
+                    }
+                    match continuation {
+                        Some(text) => plugin_prompt_override = Some(text),
+                        None => {
+                            let notification = SessionNotification::new(
+                                req.session_id.clone(),
+                                SessionUpdate::AgentMessageChunk(ContentChunk::new(
+                                    create_text_content_block(
+                                        "Switched this session's active agent.".to_string(),
+                                    ),
+                                )),
+                            );
+                            if let Err(e) = connection.send_notification(notification) {
+                                error!("Failed to send agent-switch reply: {}", e);
+                            }
+                            let _ = responder.respond(PromptResponse::new(StopReason::EndTurn));
+                            return;
+                        }
+                    }
+                }
+                Err(usage_or_error) => {
+                    let notification = SessionNotification::new(
+                        req.session_id.clone(),
+                        SessionUpdate::AgentMessageChunk(ContentChunk::new(
+                            create_text_content_block(usage_or_error),
+                        )),
+                    );
+                    if let Err(e) = connection.send_notification(notification) {
+                        error!("Failed to send plugin-invocation error reply: {}", e);
+                    }
+                    let _ = responder.respond(PromptResponse::new(StopReason::EndTurn));
+                    return;
+                }
+            }
+        }
+
+        // Intercept built-in slash commands before this counts as a real
+        // turn: no user message is added and the LLM loop is skipped. Only
+        // reached when the text was NOT a `/skill:`/`/cmd:`/`/agent:`
+        // invocation above (`plugin_prompt_override` would already carry a
+        // resolved prompt otherwise, and re-parsing *that* resolved text as
+        // a slash command here would be wrong — a skill/command body that
+        // happens to start with `/` is prompt content, not a command). The
+        // session already exists (restore/create above) so /recent works on
+        // a resumed session.
+        if plugin_prompt_override.is_none()
+            && let Some(parsed) = crate::slash::parse_slash(&raw_prompt_text)
+        {
             let reply = match parsed {
                 Ok(cmd) => crate::slash::dispatch(&state, &session_id, cmd, &None).await,
                 Err(usage) => usage,
@@ -1604,7 +1731,11 @@ impl AcpServer {
             // If no prompter, keep the plan (flag already reset by take).
         }
 
-        let user_text = extract_text_from_prompt(&req.prompt);
+        // A resolved `/skill:`/`/cmd:`/`/agent:<...> <description>` invocation
+        // replaces the effective prompt text with its resolved content; a
+        // plain prompt (or a failed/absent invocation, already handled above)
+        // uses the raw text as before.
+        let user_text = plugin_prompt_override.unwrap_or(raw_prompt_text);
 
         // Set up ACP session context so scripts can use acp.send() / acp.receive()
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -2851,9 +2982,7 @@ impl AcpServer {
                 );
             }
             (None, None) => {
-                return Err(
-                    "one of delay_seconds or wakeup_at is required".to_string()
-                );
+                return Err("one of delay_seconds or wakeup_at is required".to_string());
             }
             (Some(delay_seconds), None) => {
                 if !(60.0..=86400.0).contains(&delay_seconds) {
@@ -3426,7 +3555,12 @@ impl AcpServer {
             .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
             .unwrap_or_else(|| std::path::PathBuf::from("."));
         let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-        SessionContext { session_id: session_id.clone(), session_dir, cwd }
+        SessionContext {
+            session_id: session_id.clone(),
+            session_dir,
+            cwd,
+            session_manager: Some(state.session_manager.clone()),
+        }
     }
 
     /// Like [`Self::execute_tool_calls`], but calls whose names are absent
@@ -10996,11 +11130,15 @@ steps:
         assert_eq!(started.status, ToolCallStatus::InProgress);
         assert_eq!(started.kind, AcpToolKind::Read);
         assert_eq!(started.raw_input, Some(json!({ "path": "/tmp/x" })));
+        let started_meta = started.meta.expect("tool_call meta must be attached");
+        assert_eq!(started_meta["toolName"], "file_read");
 
         let completed = completed.expect("a tool_call_update notification must be emitted");
         assert_eq!(completed.tool_call_id.0.as_ref(), "call-1");
         assert_eq!(completed.fields.status, Some(ToolCallStatus::Completed));
         assert_eq!(completed.fields.raw_output, Some(json!("file contents")));
+        let completed_meta = completed.meta.expect("tool_call_update meta must be attached");
+        assert_eq!(completed_meta["toolName"], "file_read");
     }
 
     #[tokio::test]
