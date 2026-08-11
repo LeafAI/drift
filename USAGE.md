@@ -822,7 +822,7 @@ These are registered in the ToolRegistry at build time and available in server/w
 | `directory_list` | List directory contents |
 | `directory_create` | Create a directory |
 | `shell_exec` | Execute a shell command |
-| `web_fetch` | Fetch a URL |
+| `web_fetch` | Fetch a URL (optional `headless: true` loads it in a real headless Chrome instance and returns the rendered visible text instead of the raw HTTP body; optional `user_agent` overrides the browser's UA in headless mode, defaulting to a realistic desktop Chrome UA) |
 | `web_download` | Download a file from URL |
 | `web_crawl` | Crawl a website from a start URL, following same-host links to a depth limit, and mirror the URL path structure onto a local destination directory |
 
