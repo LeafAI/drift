@@ -64,7 +64,7 @@ Tool registry with permission checking and MCP client management.
 | Directory | `directory_create` (-p behavior), `directory_list` |
 | Shell | `shell_exec` (sh -c) |
 | Script | `script_exec` (inline Drift Script) |
-| Web | `web_fetch` (HTTP GET), `web_download` (streaming save) |
+| Web | `web_fetch` (HTTP GET; optional `headless: true` renders the page in a real headless Chrome via `headless_chrome` and returns `document.body.innerText`), `web_download` (streaming save) |
 
 **MCP Client:** `McpClientManager` manages stdio/HTTP MCP server connections. Tools are namespaced as `server__tool`. Supports `list_tools`, `list_server_tools`, `execute_tool`. Config loaded from project or global `mcp.yaml`.
 

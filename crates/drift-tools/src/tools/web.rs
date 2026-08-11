@@ -14,6 +14,48 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Read timeout for outbound HTTP requests.
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Wall-clock budget for a headless-Chrome fetch: launching the browser,
+/// navigating, waiting for the page to settle, and reading back its
+/// rendered text.
+///
+/// Deliberately kept *below* the ACP tool-calling loop's outer
+/// `DEFAULT_TOOL_TIMEOUT_SECS` (30s, in `acp_server.rs`), which wraps every
+/// `Tool::execute` call (this one included) in `tokio::time::timeout` around
+/// `spawn_blocking`. If this internal budget were allowed to exceed that
+/// outer timeout, a slow page could let the outer timeout fire first --
+/// `tokio::time::timeout` drops the `JoinHandle` future, but does **not**
+/// cancel the underlying OS thread `spawn_blocking` runs on, so the browser
+/// process this function launched would keep running, fully detached from
+/// the (already "timed out") tool call, until *this* function's own budget
+/// finally expired and its `Browser` guard dropped. Staying comfortably
+/// under the outer timeout means `fetch_headless` always reaches its own
+/// `Browser` drop (killing the child Chrome process) before that can happen.
+const HEADLESS_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Extra settle delay after `Tab::wait_until_navigated` returns, before
+/// reading back the page's text. `wait_until_navigated` only tracks the
+/// top-level document navigation event -- it returns as soon as the initial
+/// HTML has loaded, which for a client-rendered/hydrated page (React, Vue,
+/// ...) can be well before the page's actual content has been populated
+/// into the DOM by JavaScript. A fixed delay is a blunt fix, but there is no
+/// generic "the page is done rendering" signal to wait on instead (no known
+/// selector, no network-idle event exposed by this crate).
+const HEADLESS_SETTLE_DELAY: Duration = Duration::from_millis(1500);
+
+/// Default User-Agent sent by a headless fetch when the caller doesn't
+/// supply one, spoofing a real desktop Chrome install. `headless_chrome`
+/// otherwise leaves Chrome's own default in place, which advertises itself
+/// as `HeadlessChrome/<version>` -- some sites specifically gate on that
+/// substring and serve a static "please use our API instead" page rather
+/// than their real content (observed on jiqizhixin.com: a plain UA
+/// override was sufficient to get the real, hydrated page back, with no
+/// other automation signal -- e.g. `navigator.webdriver` -- needing to be
+/// suppressed). Since the whole point of `headless: true` is emulating a
+/// real user's browser, defaulting away from the dead-giveaway UA serves
+/// that goal directly rather than being a deception added on top of it.
+const DEFAULT_HEADLESS_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) \
+     AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36";
+
 /// Maximum response body size accepted, in bytes (100 MiB).
 const MAX_BODY_BYTES: u64 = 100 * 1024 * 1024;
 
@@ -37,6 +79,97 @@ fn http_agent(block_private: bool, proxy: Option<&str>) -> Result<ureq::Agent, T
         builder = builder.proxy(proxy);
     }
     Ok(builder.build())
+}
+
+/// Loads `url` in a real headless Chrome/Chromium instance -- running its
+/// JavaScript and waiting for it to settle -- and returns
+/// `document.body.innerText` (the page's visible rendered text, the same
+/// text a real user would see and select, not the raw HTML/JS source).
+///
+/// Locates a browser binary via `headless_chrome::browser::default_executable`
+/// first (a system Chrome/Chromium/Edge install, or the `CHROME` env var);
+/// if none is found, falls back to the crate's `fetch` feature to download a
+/// known-good Chromium build on first use (cached under the platform data
+/// dir for subsequent calls). `proxy`, when set, is passed through to the
+/// launched browser itself (`--proxy-server`), so a headless fetch honors
+/// the same `security.http_proxy` setting as a plain `web_fetch`. `user_agent`
+/// overrides the browser's outgoing User-Agent header (and `navigator.userAgent`);
+/// `None` falls back to `DEFAULT_HEADLESS_USER_AGENT`, since stock headless
+/// Chrome's own default (`HeadlessChrome/<version>`) undermines the very
+/// purpose of `headless: true` -- see that constant's doc for why.
+fn fetch_headless(
+    url: &str,
+    proxy: Option<&str>,
+    user_agent: Option<&str>,
+) -> Result<String, ToolError> {
+    let path = headless_chrome::browser::default_executable().ok();
+
+    let mut builder = headless_chrome::LaunchOptions::default_builder();
+    builder.headless(true).sandbox(true).idle_browser_timeout(HEADLESS_TIMEOUT).path(path);
+    if let Some(proxy_url) = proxy {
+        builder.proxy_server(Some(proxy_url));
+    }
+    let launch_options = builder
+        .build()
+        .map_err(|e| ToolError::ExecutionError(format!("invalid headless launch options: {e}")))?;
+
+    let browser = headless_chrome::Browser::new(launch_options)
+        .map_err(|e| ToolError::ExecutionError(format!("failed to launch headless Chrome: {e}")))?;
+
+    // All fallible work happens in this closure, over a `&Tab` borrowed from
+    // `browser`, so every return path -- success, any `?`-propagated error,
+    // or (via unwind) a panic -- reaches the single `drop(browser)` below
+    // deterministically, without scattering early `return`s that each have
+    // to independently remember to clean up. `BrowserInner::drop` (in
+    // `headless_chrome`) closes the DevTools connection and kills the child
+    // Chrome process it launched; running that explicitly and immediately
+    // after this closure, rather than relying on `browser` merely falling
+    // out of scope at the end of the function, keeps the child process's
+    // lifetime tightly scoped to exactly the work above instead of
+    // (harmlessly, but needlessly) outliving it until the function returns.
+    let result = (|| -> Result<String, ToolError> {
+        let tab = browser
+            .new_tab()
+            .map_err(|e| ToolError::ExecutionError(format!("failed to open a browser tab: {e}")))?;
+        tab.set_default_timeout(HEADLESS_TIMEOUT);
+
+        let effective_ua = user_agent.unwrap_or(DEFAULT_HEADLESS_USER_AGENT);
+        tab.set_user_agent(effective_ua, None, None)
+            .map_err(|e| ToolError::ExecutionError(format!("failed to set user agent: {e}")))?;
+
+        tab.navigate_to(url)
+            .map_err(|e| ToolError::ExecutionError(format!("failed to navigate to {url}: {e}")))?;
+        tab.wait_until_navigated().map_err(|e| {
+            ToolError::ExecutionError(format!("page failed to finish loading: {e}"))
+        })?;
+        // See `HEADLESS_SETTLE_DELAY`'s doc: give client-side rendering a
+        // beat to populate the DOM after the top-level navigation event
+        // fires.
+        std::thread::sleep(HEADLESS_SETTLE_DELAY);
+
+        let text = tab
+            .evaluate("document.body ? document.body.innerText : ''", false)
+            .map_err(|e| ToolError::ExecutionError(format!("failed to read page text: {e}")))?
+            .value
+            .and_then(|v| v.as_str().map(str::to_string))
+            .unwrap_or_default();
+
+        if text.len() as u64 > MAX_BODY_BYTES {
+            return Err(ToolError::ExecutionError(format!(
+                "rendered page text exceeds maximum size of {MAX_BODY_BYTES} bytes"
+            )));
+        }
+
+        Ok(text)
+    })();
+
+    // Explicit, immediate cleanup -- see the closure's doc above. `browser`
+    // would also be dropped here implicitly at the end of the function, but
+    // spelling it out keeps the child-process lifetime visibly tied to this
+    // one call regardless of how the function might grow after this point.
+    drop(browser);
+
+    result
 }
 
 /// Extracts `(host, port)` from a URL without a URL-parser dependency.
@@ -153,7 +286,12 @@ impl Tool for WebFetchTool {
     }
 
     fn description(&self) -> &str {
-        "Fetches content from a URL via HTTP GET."
+        "Fetches content from a URL via HTTP GET. Set `headless: true` to instead load the \
+         page in a real (headless) Chrome instance -- runs the page's JavaScript, waits for \
+         it to settle, and returns the rendered text as a real user's browser would see it. \
+         Use this for pages that render content client-side or that block plain HTTP clients; \
+         it is slower and heavier than a normal fetch, so only opt into it when a plain fetch \
+         doesn't return the content you need."
     }
 
     fn required_permissions(&self, input: &serde_json::Value) -> Vec<Permission> {
@@ -170,6 +308,14 @@ impl Tool for WebFetchTool {
                 "url": {
                     "type": "string",
                     "description": "URL to fetch content from"
+                },
+                "headless": {
+                    "type": "boolean",
+                    "description": "When true, load the page in a real headless Chrome instance (runs JavaScript, waits for the page to settle) and return its rendered visible text instead of the raw HTTP response body. Default false."
+                },
+                "user_agent": {
+                    "type": "string",
+                    "description": "Only used when `headless` is true. Overrides the browser's User-Agent string (and navigator.userAgent) for this fetch. Defaults to a realistic desktop Chrome User-Agent -- stock headless Chrome otherwise identifies itself as 'HeadlessChrome/...', which some sites specifically detect and block."
                 }
             },
             "required": ["url"],
@@ -196,6 +342,16 @@ impl Tool for WebFetchTool {
         // proxy does its own resolution -- see `SecurityConfig::http_proxy`.
         if self.block_private_network && self.proxy.is_none() {
             enforce_no_private_address(url)?;
+        }
+
+        if input.get("headless").and_then(|v| v.as_bool()).unwrap_or(false) {
+            let user_agent = input.get("user_agent").and_then(|v| v.as_str());
+            let text = fetch_headless(url, self.proxy.as_deref(), user_agent)?;
+            return Ok(serde_json::json!({
+                "url": url,
+                "headless": true,
+                "body": text,
+            }));
         }
 
         let response = http_agent(self.block_private_network, self.proxy.as_deref())?
@@ -930,6 +1086,19 @@ mod tests {
     use super::*;
     use tempfile::tempdir;
 
+    /// Serializes every `#[test]` that launches headless Chrome. Rust's
+    /// default test runner executes `#[test]` fns concurrently on a thread
+    /// pool, so without this a `ps aux` snapshot taken by one headless test
+    /// (e.g. checking for leaked processes) can observe another headless
+    /// test's own, perfectly legitimate, still-running Chrome instance and
+    /// misreport it as a leak. Held for the duration of each headless test,
+    /// not just the `fetch_headless` call, so the snapshot is guaranteed
+    /// clean of any other test's browser too.
+    fn headless_test_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     #[test]
     fn test_host_and_port_parsing() {
         assert_eq!(host_and_port("http://example.com/path"), Some(("example.com".into(), 80)));
@@ -1098,6 +1267,190 @@ mod tests {
                 // Network not available in CI / offline — skip
             }
         }
+    }
+
+    #[test]
+    fn test_web_fetch_schema_includes_headless_flag() {
+        let schema = serde_json::to_value(WebFetchTool::default().parameters_schema()).unwrap();
+        let props = schema["properties"].as_object().unwrap();
+        assert!(props.contains_key("headless"));
+        assert_eq!(schema["properties"]["headless"]["type"], "boolean");
+        // headless and user_agent must stay optional -- only "url" is required.
+        assert_eq!(schema["required"], serde_json::json!(["url"]));
+    }
+
+    #[test]
+    fn test_web_fetch_schema_includes_user_agent_field() {
+        let schema = serde_json::to_value(WebFetchTool::default().parameters_schema()).unwrap();
+        let props = schema["properties"].as_object().unwrap();
+        assert!(props.contains_key("user_agent"));
+        assert_eq!(schema["properties"]["user_agent"]["type"], "string");
+    }
+
+    #[test]
+    fn test_web_fetch_headless_custom_user_agent_is_applied() {
+        let _guard = headless_test_lock();
+        // httpbin's /user-agent endpoint echoes back the request's UA header
+        // as plain-text JSON, which is exactly what a headless page's
+        // innerText captures for a non-HTML response -- letting this assert
+        // the override actually reached the browser (and thence the
+        // outgoing request), not just that the call didn't error.
+        let custom_ua = "drift-test-agent/1.0";
+        let input = serde_json::json!({
+            "url": "https://httpbin.org/user-agent",
+            "headless": true,
+            "user_agent": custom_ua
+        });
+        let result = WebFetchTool::default().execute(&input, &SessionContext::test());
+        match result {
+            Ok(val) => {
+                let body = val["body"].as_str().unwrap();
+                if body.contains("Service Temporarily Unavailable") || body.contains("503") {
+                    eprintln!("skipping custom user_agent test: httpbin.org returned 503");
+                    return;
+                }
+                assert!(body.contains(custom_ua), "expected custom UA in echoed body: {body}");
+            }
+            Err(e) => {
+                eprintln!("skipping custom user_agent test (no network/Chrome?): {e}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_web_fetch_headless_defaults_to_false_and_behaves_like_normal_fetch() {
+        // Omitting `headless` (and explicitly passing `false`) must not touch
+        // the headless-Chrome code path at all -- exercised implicitly by
+        // every other `test_web_fetch_*` test, which never sets it.
+        let input = serde_json::json!({"url": "not-a-valid-url", "headless": false});
+        let result = WebFetchTool::default().execute(&input, &SessionContext::test());
+        assert!(result.is_err(), "headless:false must go through the normal ureq path");
+    }
+
+    #[test]
+    fn test_web_fetch_headless_loads_a_real_page() {
+        let _guard = headless_test_lock();
+        // Requires a system Chrome/Chromium (or network access to download
+        // one via the `fetch` feature); skip rather than fail if launching
+        // isn't possible in this environment (e.g. sandboxed CI).
+        let input = serde_json::json!({
+            "url": "https://example.com/",
+            "headless": true
+        });
+        let result = WebFetchTool::default().execute(&input, &SessionContext::test());
+        match result {
+            Ok(val) => {
+                assert_eq!(val["headless"], true);
+                let body = val["body"].as_str().unwrap();
+                // The visible rendered text of example.com, not raw HTML --
+                // no tags should be present in innerText's output.
+                assert!(body.contains("Example Domain"), "body: {body}");
+                assert!(!body.contains("<html"), "body should be rendered text, not HTML: {body}");
+            }
+            Err(e) => {
+                eprintln!("skipping headless fetch test: {e}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_web_fetch_headless_waits_for_client_side_hydration() {
+        let _guard = headless_test_lock();
+        // Regression test: jiqizhixin.com's homepage server-renders its nav
+        // (e.g. the "文章库" link) directly into the initial HTML, but its
+        // main content area is an empty `<div data-react-class=...>` until
+        // client-side JS hydrates it -- `wait_until_navigated` alone (no
+        // settle delay) used to return before that hydration completed,
+        // silently truncating the captured text to just a slider banner.
+        let input = serde_json::json!({
+            "url": "https://www.jiqizhixin.com/",
+            "headless": true
+        });
+        let result = WebFetchTool::default().execute(&input, &SessionContext::test());
+        match result {
+            Ok(val) => {
+                let body = val["body"].as_str().unwrap();
+                assert!(
+                    body.contains("文章库") || body.len() > 200,
+                    "expected hydrated nav/content text, got only: {body:?}"
+                );
+            }
+            Err(e) => {
+                eprintln!("skipping hydration regression test (no network/Chrome?): {e}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_web_fetch_headless_does_not_leak_the_chrome_process() {
+        let _guard = headless_test_lock();
+        // Regression guard for the tool-call-timeout leak scenario analyzed
+        // in `HEADLESS_TIMEOUT`'s doc: after a headless fetch returns
+        // (success or error), its launched Chrome child process must
+        // already be gone -- not still running, waiting on some later
+        // event to finally exit.
+        //
+        // This drives `headless_chrome::Browser` directly (mirroring
+        // `fetch_headless`'s own launch sequence) rather than going through
+        // `WebFetchTool::execute`, specifically so the exact PID Chrome
+        // launched under can be captured via `get_process_id()` and checked
+        // by PID afterward -- grepping `ps aux` for a shared marker like
+        // the temp profile-dir prefix every headless launch uses is not
+        // reliable here, since other Chrome instances (this machine's own
+        // browser, or another headless fetch made outside this test
+        // process entirely, e.g. by a running `drift` agent) can transiently
+        // share that same substring or general shape without being a leak
+        // from *this* call.
+        let path = headless_chrome::browser::default_executable().ok();
+        if path.is_none() {
+            eprintln!("skipping leak-check test: no system Chrome/Chromium found");
+            return;
+        }
+        let launch_options = headless_chrome::LaunchOptions::default_builder()
+            .headless(true)
+            .sandbox(true)
+            .idle_browser_timeout(HEADLESS_TIMEOUT)
+            .path(path)
+            .build()
+            .unwrap();
+        let browser = match headless_chrome::Browser::new(launch_options) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("skipping leak-check test: failed to launch Chrome: {e}");
+                return;
+            }
+        };
+        let pid = match browser.get_process_id() {
+            Some(pid) => pid,
+            None => {
+                eprintln!("skipping leak-check test: browser exposed no process id");
+                return;
+            }
+        };
+
+        // The work itself doesn't matter -- only that the browser (and thus
+        // its child process) is fully dropped afterward, exactly as
+        // `fetch_headless` drops its own `browser` handle once done.
+        if let Ok(tab) = browser.new_tab() {
+            let _ = tab.navigate_to("https://example.com/");
+        }
+        drop(browser);
+
+        // Give the OS a brief moment to reap the killed child -- `kill()` in
+        // `TemporaryProcess::drop` is synchronous, but process teardown
+        // (especially Chrome's own multi-process helpers) isn't instant.
+        std::thread::sleep(Duration::from_millis(500));
+
+        let ps = std::process::Command::new("ps").arg("-p").arg(pid.to_string()).output();
+        let Ok(ps) = ps else {
+            eprintln!("skipping leak-check test: `ps` unavailable on this platform");
+            return;
+        };
+        assert!(
+            !ps.status.success(),
+            "Chrome process (PID {pid}) launched by this test is still running after \
+             the Browser handle was dropped -- it leaked"
+        );
     }
 
     #[test]
