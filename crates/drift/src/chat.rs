@@ -116,6 +116,11 @@ async fn build_chat_state(args: &AcpArgs) -> Result<ServerState, Box<dyn Error>>
     let permission_runtime =
         PermissionRuntime::new(cfg.permission_mode(), cfg.classify_permission_set());
     let turn_timeout = cfg.turn_timeout_seconds.map(std::time::Duration::from_secs);
+    let hooks_config =
+        drift_tools::hooks_config::HooksConfig::load_merged(&cwd).unwrap_or_else(|e| {
+            tracing::warn!("Failed to load hooks.yaml: {}; continuing with no hooks", e);
+            Default::default()
+        });
 
     let server = AcpServer::new(
         provider_config,
@@ -131,6 +136,7 @@ async fn build_chat_state(args: &AcpArgs) -> Result<ServerState, Box<dyn Error>>
         turn_timeout,
         memory_binding,
         cfg.resolved_tool_result_max_inline_bytes(),
+        hooks_config,
     )
     .map_err(|e| format!("Failed to build chat session state: {}", e))?;
 
@@ -321,7 +327,16 @@ pub(crate) async fn run_chat(args: AcpArgs) -> Result<(), Box<dyn Error>> {
         } else if let Some(parsed) = crate::slash::parse_slash(trimmed) {
             let is_help = parsed == Ok(crate::slash::SlashCommand::Help);
             let reply = match parsed {
-                Ok(cmd) => crate::slash::dispatch(&state, &session_id, cmd, &None).await,
+                Ok(cmd) => {
+                    crate::slash::dispatch(
+                        &state,
+                        &session_id,
+                        cmd,
+                        &None,
+                        crate::slash::SlashOutputFormat::Chat,
+                    )
+                    .await
+                }
                 Err(usage) => usage,
             };
             println!("{reply}");

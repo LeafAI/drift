@@ -1207,6 +1207,7 @@ dependencies = [
  "htmd",
  "ignore",
  "lsp-types 0.95.1",
+ "regex",
  "rmcp",
  "schemars 1.2.1",
  "scraper",

@@ -39,6 +39,8 @@ use drift_provider::{
 };
 use drift_script::{BindingProvider, Environment, Interpreter, ScriptParser};
 use drift_script_ai::{AcpBinding, DriftScriptAi, MemoryBinding};
+use drift_tools::hooks_config::HookEvent;
+use drift_tools::hooks_engine::{HookDecision, run_hooks};
 use drift_tools::{
     McpClientManager, McpClientProvider, McpServerConfig, McpServersConfig, McpTransport,
     PromptedCall, ResolvedPermission, ToolRegistry, resolve_permission,
@@ -244,6 +246,10 @@ pub struct ServerState {
     /// conversation; larger results are spilled to disk and replaced by a
     /// metadata pointer. See [`ToolResultSpill`].
     pub tool_result_max_inline_bytes: usize,
+    /// Merged project + global hook configuration, loaded once at startup.
+    /// Empty (no-op) when neither `hooks.yaml` file exists or configures
+    /// any events -- hooks are purely opt-in.
+    pub hooks: drift_tools::hooks_config::HooksConfig,
 }
 
 /// Extracts text content from a list of ContentBlocks.
@@ -380,6 +386,78 @@ fn permission_denied_message(tool: &str, reason: Option<&str>, always: bool) -> 
              permanent block. Reconsider your approach before asking for this again."
         ),
     }
+}
+
+/// Builds the error text for a tool call blocked by a `PreToolUse` hook.
+/// Mirrors [`permission_denied_message`]'s "adapt, don't retry" framing so
+/// the model treats a hook veto the same way it treats a user's permanent
+/// denial, without conflating the two message shapes (a hook block is never
+/// described as coming "from the user").
+fn hook_denied_message(tool: &str, reason: &str) -> String {
+    format!(
+        "tool '{tool}' was blocked by a pre-tool-use hook: \"{reason}\". \
+         Do not retry this exact operation; reconsider your approach based on \
+         the hook's reason (a different target or a different tool may still be fine)."
+    )
+}
+
+/// Builds the JSON payload sent to `PreToolUse` hooks on stdin: the common
+/// fields every event carries (`session_id`, `cwd`, `hook_event_name`) plus
+/// the per-event fields Claude Code documents for `PreToolUse`
+/// (`tool_name`, `tool_input`, `tool_use_id`).
+fn pre_tool_use_input(
+    ctx: &SessionContext,
+    tool_name: &str,
+    tool_input: &serde_json::Value,
+    tool_use_id: &Option<String>,
+) -> serde_json::Value {
+    serde_json::json!({
+        "session_id": ctx.session_id.0,
+        "cwd": ctx.cwd.to_string_lossy(),
+        "hook_event_name": HookEvent::PreToolUse.as_str(),
+        "tool_name": tool_name,
+        "tool_input": tool_input,
+        "tool_use_id": tool_use_id,
+    })
+}
+
+/// Runs the configured `PostToolUse` hooks for a completed (successful or
+/// failed) tool call and folds any `additional_context` they return into the
+/// result's content before it goes back to the model. A hook `deny`/`ask`
+/// decision has no effect here -- `PostToolUse` fires after the call has
+/// already executed, so there is nothing left to block; only
+/// `additional_context` is meaningful post-hoc.
+async fn run_post_tool_use_hook(
+    hooks: &drift_tools::hooks_config::HooksConfig,
+    ctx: &SessionContext,
+    tool_input: &serde_json::Value,
+    result: ToolResult,
+) -> ToolResult {
+    let input = serde_json::json!({
+        "session_id": ctx.session_id.0,
+        "cwd": ctx.cwd.to_string_lossy(),
+        "hook_event_name": HookEvent::PostToolUse.as_str(),
+        "tool_name": result.name,
+        "tool_input": tool_input,
+        "tool_use_id": result.id,
+        "tool_response": result.content,
+        "is_error": result.is_error,
+    });
+    let outcome = run_hooks(hooks, HookEvent::PostToolUse, &result.name, &input).await;
+    if outcome.additional_context.is_empty() {
+        return result;
+    }
+    let extra = outcome.additional_context.join("\n");
+    let content = match result.content {
+        serde_json::Value::String(s) => {
+            serde_json::Value::String(format!("{s}\n\n[hook context]\n{extra}"))
+        }
+        other => serde_json::json!({
+            "result": other,
+            "hook_context": extra,
+        }),
+    };
+    ToolResult { content, ..result }
 }
 
 /// Builds a `_meta` map carrying the tool's raw name under `toolName`. ACP's
@@ -767,6 +845,7 @@ impl AcpServer {
         turn_timeout: Option<Duration>,
         memory: MemoryBinding,
         tool_result_max_inline_bytes: usize,
+        hooks: drift_tools::hooks_config::HooksConfig,
     ) -> AcpServerResult<Self> {
         let context_window = provider_config.context_window.unwrap_or(0) as u64;
         let model = provider_config.model.clone();
@@ -792,6 +871,7 @@ impl AcpServer {
             system_prompt,
             memory,
             tool_result_max_inline_bytes,
+            hooks,
         };
 
         Ok(Self { state })
@@ -1681,7 +1761,16 @@ impl AcpServer {
             && let Some(parsed) = crate::slash::parse_slash(&raw_prompt_text)
         {
             let reply = match parsed {
-                Ok(cmd) => crate::slash::dispatch(&state, &session_id, cmd, &None).await,
+                Ok(cmd) => {
+                    crate::slash::dispatch(
+                        &state,
+                        &session_id,
+                        cmd,
+                        &None,
+                        crate::slash::SlashOutputFormat::Acp,
+                    )
+                    .await
+                }
                 Err(usage) => usage,
             };
             let notification = SessionNotification::new(
@@ -1697,39 +1786,17 @@ impl AcpServer {
             return;
         }
 
-        // Constructed early so the new-task carryover hook below can prompt the
-        // user before this turn's message is added. Shares raw_id + connection
-        // with the permission prompter built later.
+        // Shared by the permission prompter built later; also handed to
+        // `execute_special_tool` for the model-invocable `ask_user` tool.
+        //
+        // Note: a restored session may carry unclosed plan items from a
+        // previous run; they are deliberately left open with no interactive
+        // "continue or clear?" prompt on resume -- `/plan` lists open items
+        // on request, and clearing is a manual action (a `plan` tool call
+        // with `op: "close"`, or restarting the session).
         let user_prompter: Option<Arc<dyn drift_tools::UserPrompter>> = Some(Arc::new(
             crate::acp_permission::AcpUserPrompter::new(raw_id.clone(), connection.clone()),
         ));
-
-        // New-task hook: if a restored session carries unclosed plan items, ask
-        // the user once whether to continue or clear before starting this turn.
-        // The carryover flag is derived on restore; taking it resets it so this
-        // fires only on the first fresh prompt after resuming a session that
-        // was left with dangling items, not on every follow-up.
-        if state.session_manager.take_plan_carryover(&session_id).await
-            && state.session_manager.has_open_plan_items(&session_id).await
-            && let Some(p) = user_prompter.as_ref()
-        {
-            let open = state.session_manager.get_plan(&session_id).await.unwrap_or_default();
-            let n = open
-                .iter()
-                .filter(|i| i.status != drift_core::plan::PlanItemStatus::Closed)
-                .count();
-            let question = format!(
-                "You have {n} open plan items. Continue working on them, or clear the plan?"
-            );
-            let answer =
-                p.ask_question(&question, &["Continue".to_string(), "Clear".to_string()]).await;
-            if answer.as_ref().map(|a| a.label.as_str()) == Some("Clear")
-                && let Err(e) = state.session_manager.clear_plan(&session_id).await
-            {
-                tracing::warn!("Failed to clear plan for session {}: {}", session_id.0, e);
-            }
-            // If no prompter, keep the plan (flag already reset by take).
-        }
 
         // A resolved `/skill:`/`/cmd:`/`/agent:<...> <description>` invocation
         // replaces the effective prompt text with its resolved content; a
@@ -2536,13 +2603,14 @@ impl AcpServer {
                 let gap_results = if gap_calls.is_empty() {
                     Vec::new()
                 } else {
-                    Self::execute_tool_calls_with_mcp(
+                    Self::execute_tool_calls_with_hooks(
                         &state.tool_registry,
                         &state.mcp_client_manager,
                         &gap_calls,
                         Some(ask),
                         Some(&spill),
                         ctx.clone(),
+                        &state.hooks,
                     )
                     .await
                 };
@@ -2573,13 +2641,14 @@ impl AcpServer {
                     }
                 }
                 if !fallback_calls.is_empty() {
-                    let fallback = Self::execute_tool_calls_with_mcp(
+                    let fallback = Self::execute_tool_calls_with_hooks(
                         &state.tool_registry,
                         &state.mcp_client_manager,
                         &fallback_calls,
                         None,
                         Some(&spill),
                         ctx.clone(),
+                        &state.hooks,
                     )
                     .await;
                     for (idx, result) in fallback_indices.into_iter().zip(fallback) {
@@ -2592,15 +2661,22 @@ impl AcpServer {
                     })
                     .collect::<Vec<_>>()
             } else if !normal_pre.is_empty() {
+                // aisdk already executed these calls inline (outside this
+                // function's Phase 1/2) before hooks ever saw them -- a
+                // `PreToolUse`/`PostToolUse` hook configured for one of these
+                // tool names will not fire on this path. Only the ask-mode
+                // gap/fallback paths above and the no-pre-results path below
+                // route through `execute_tool_calls_with_hooks`.
                 normal_pre
             } else {
-                Self::execute_tool_calls_with_mcp(
+                Self::execute_tool_calls_with_hooks(
                     &state.tool_registry,
                     &state.mcp_client_manager,
                     &normal_calls,
                     None,
                     Some(&spill),
                     ctx.clone(),
+                    &state.hooks,
                 )
                 .await
             };
@@ -2793,7 +2869,18 @@ impl AcpServer {
                     Err(e) => return err_result(e),
                 };
                 match state.session_manager.apply_plan_op(session_id, op).await {
-                    Ok(plan) => ToolResult {
+                    // `add`/`update`/`close` only ever touch one item — echo
+                    // back just that item (full content/status included) so
+                    // the model isn't handed the entire plan on every single
+                    // mutation. `list` is a genuine read of everything, so it
+                    // keeps returning the full sorted plan.
+                    Ok(drift_core::plan::PlanOpResult::Item(item)) => ToolResult {
+                        name: tc.name.clone(),
+                        content: serde_json::json!({ "item": item }),
+                        is_error: false,
+                        id: tc.id.clone(),
+                    },
+                    Ok(drift_core::plan::PlanOpResult::List(plan)) => ToolResult {
                         name: tc.name.clone(),
                         content: serde_json::json!({ "plan": plan }),
                         is_error: false,
@@ -3540,7 +3627,8 @@ impl AcpServer {
         ask: Option<&AskResolution<'_>>,
         session_context: SessionContext,
     ) -> Vec<ToolResult> {
-        Self::execute_tool_calls_inner(registry, None, tool_calls, ask, None, session_context).await
+        Self::execute_tool_calls_inner(registry, None, tool_calls, ask, None, session_context, None)
+            .await
     }
 
     /// Builds a [`SessionContext`] from server state and a session id.
@@ -3576,8 +3664,42 @@ impl AcpServer {
         spill: Option<&ToolResultSpill>,
         session_context: SessionContext,
     ) -> Vec<ToolResult> {
-        Self::execute_tool_calls_inner(registry, Some(mcp), tool_calls, ask, spill, session_context)
-            .await
+        Self::execute_tool_calls_inner(
+            registry,
+            Some(mcp),
+            tool_calls,
+            ask,
+            spill,
+            session_context,
+            None,
+        )
+        .await
+    }
+
+    /// Like [`Self::execute_tool_calls_with_mcp`], additionally running
+    /// `PreToolUse`/`PostToolUse` command hooks around each call when
+    /// `hooks` configures any for the matching tool name. Used by the main
+    /// ACP prompt-turn loop; the workflow agent-turn loop and tests use the
+    /// hookless wrappers above.
+    async fn execute_tool_calls_with_hooks(
+        registry: &Arc<ToolRegistry>,
+        mcp: &Arc<dyn McpClientProvider + Send + Sync>,
+        tool_calls: &[ToolCall],
+        ask: Option<&AskResolution<'_>>,
+        spill: Option<&ToolResultSpill>,
+        session_context: SessionContext,
+        hooks: &drift_tools::hooks_config::HooksConfig,
+    ) -> Vec<ToolResult> {
+        Self::execute_tool_calls_inner(
+            registry,
+            Some(mcp),
+            tool_calls,
+            ask,
+            spill,
+            session_context,
+            Some(hooks),
+        )
+        .await
     }
 
     async fn execute_tool_calls_inner(
@@ -3587,13 +3709,18 @@ impl AcpServer {
         ask: Option<&AskResolution<'_>>,
         spill: Option<&ToolResultSpill>,
         session_context: SessionContext,
+        hooks: Option<&drift_tools::hooks_config::HooksConfig>,
     ) -> Vec<ToolResult> {
         #[cfg(not(test))]
         const DEFAULT_TOOL_TIMEOUT_SECS: u64 = 30;
         #[cfg(test)]
         const DEFAULT_TOOL_TIMEOUT_SECS: u64 = 1;
 
-        // Phase 1: authorization plan, in input order.
+        // Phase 1: authorization plan, in input order. `PreToolUse` hooks run
+        // first (a hook `deny` takes priority over the ask-mode prompt -- the
+        // model never even sees a permission prompt for a call a hook has
+        // already vetoed) and can also override the call's arguments before
+        // execution via `updated_input`.
         // `Run(None)` -> execute_checked (registry policy); `Run(Some(eff))` ->
         // execute_checked_with(Some(eff)); `Denied(result)` -> do not execute.
         enum Plan {
@@ -3602,17 +3729,49 @@ impl AcpServer {
         }
 
         let mut plan: Vec<Plan> = Vec::with_capacity(tool_calls.len());
+        // Effective arguments per call, after any `PreToolUse` `updated_input`
+        // override. Populated in the same loop as `plan`, indexed identically.
+        let mut effective_args: Vec<serde_json::Value> = Vec::with_capacity(tool_calls.len());
         for tool_call in tool_calls {
+            let mut args = tool_call.arguments.clone();
+
+            if let Some(hooks) = hooks {
+                let pre_outcome = run_hooks(
+                    hooks,
+                    HookEvent::PreToolUse,
+                    &tool_call.name,
+                    &pre_tool_use_input(&session_context, &tool_call.name, &args, &tool_call.id),
+                )
+                .await;
+                match pre_outcome.decision {
+                    HookDecision::Deny { reason } => {
+                        effective_args.push(args);
+                        plan.push(Plan::Denied(ToolResult {
+                            name: tool_call.name.clone(),
+                            content: serde_json::json!({ "error": hook_denied_message(&tool_call.name, &reason) }),
+                            is_error: true,
+                            id: tool_call.id.clone(),
+                        }));
+                        continue;
+                    }
+                    HookDecision::Ask { .. } | HookDecision::Allow { .. } | HookDecision::None => {
+                        if let Some(updated) = pre_outcome.updated_input {
+                            args = updated;
+                        }
+                    }
+                }
+            }
+            effective_args.push(args.clone());
+
             match ask {
                 None => plan.push(Plan::Run(None)),
                 Some(ask) => {
                     let call = PromptedCall {
                         id: tool_call.id.clone(),
                         name: tool_call.name.clone(),
-                        input: tool_call.arguments.clone(),
+                        input: args.clone(),
                     };
-                    let required =
-                        registry.required_permissions(&tool_call.name, &tool_call.arguments);
+                    let required = registry.required_permissions(&tool_call.name, &args);
                     let mut eff = PermissionSet::new();
                     let mut authorized = true;
                     let mut deny_reason: Option<String> = None;
@@ -3671,9 +3830,10 @@ impl AcpServer {
             let registry_arc = Arc::clone(registry);
             let mcp_opt = mcp.cloned();
             let tool_name = tool_call.name.clone();
-            let tool_args = tool_call.arguments.clone();
+            let tool_args = effective_args[idx].clone();
             let tool_id = tool_call.id.clone();
             let session_ctx = session_context.clone();
+            let hooks_owned = hooks.cloned();
 
             let handle = tokio::spawn(async move {
                 let tool_name_inner = tool_name.clone();
@@ -3682,79 +3842,91 @@ impl AcpServer {
                 // MCP tools (`server__tool`) live outside the registry: when an
                 // MCP client manager is available, route them there instead of
                 // failing with "Tool not found".
-                if let Some(mcp) = mcp_opt.filter(|_| {
+                let tool_result = if let Some(mcp) = mcp_opt.filter(|_| {
                     registry_arc.get(&tool_name_inner).is_none() && tool_name_inner.contains("__")
                 }) {
                     let mcp_result = tokio::time::timeout(
                         tokio::time::Duration::from_secs(DEFAULT_TOOL_TIMEOUT_SECS),
-                        mcp.execute_tool(&tool_name_inner, tool_args),
+                        mcp.execute_tool(&tool_name_inner, tool_args.clone()),
                     )
                     .await;
-                    return match mcp_result {
+                    match mcp_result {
                         Ok(Ok(content)) => ToolResult {
-                            name: tool_name_inner,
+                            name: tool_name_inner.clone(),
                             content,
                             is_error: false,
-                            id: tool_id_inner,
+                            id: tool_id_inner.clone(),
                         },
                         Ok(Err(e)) => ToolResult {
                             name: tool_name_inner.clone(),
                             content: serde_json::json!({ "error": e.to_string() }),
                             is_error: true,
-                            id: tool_id_inner,
+                            id: tool_id_inner.clone(),
                         },
                         Err(_timeout) => ToolResult {
                             name: tool_name_inner.clone(),
                             content: serde_json::json!({ "error": format!("Tool execution timed out after {} seconds", DEFAULT_TOOL_TIMEOUT_SECS) }),
                             is_error: true,
-                            id: tool_id_inner,
+                            id: tool_id_inner.clone(),
                         },
-                    };
-                }
+                    }
+                } else {
+                    let registry_for_blocking = Arc::clone(&registry_arc);
+                    let tool_name_blocking = tool_name_inner.clone();
+                    let tool_id_blocking = tool_id_inner.clone();
+                    let tool_args_blocking = tool_args.clone();
+                    let session_ctx_blocking = session_ctx.clone();
+                    let result = tokio::time::timeout(
+                        tokio::time::Duration::from_secs(DEFAULT_TOOL_TIMEOUT_SECS),
+                        tokio::task::spawn_blocking(move || {
+                            if registry_for_blocking.get(&tool_name_blocking).is_none() {
+                                return ToolResult {
+                                    name: tool_name_blocking.clone(),
+                                    content: serde_json::json!({ "error": format!("Tool not found: {}", tool_name_blocking) }),
+                                    is_error: true,
+                                    id: tool_id_blocking.clone(),
+                                };
+                            }
+                            match registry_for_blocking.execute_checked_with(&tool_name_blocking, &tool_args_blocking, eff.as_ref(), &session_ctx_blocking) {
+                                Ok(content) => ToolResult {
+                                    name: tool_name_blocking.clone(),
+                                    content,
+                                    is_error: false,
+                                    id: tool_id_blocking.clone(),
+                                },
+                                Err(e) => ToolResult {
+                                    name: tool_name_blocking.clone(),
+                                    content: serde_json::json!({ "error": e.to_string() }),
+                                    is_error: true,
+                                    id: tool_id_blocking.clone(),
+                                },
+                            }
+                        }),
+                    )
+                    .await;
 
-                let result = tokio::time::timeout(
-                    tokio::time::Duration::from_secs(DEFAULT_TOOL_TIMEOUT_SECS),
-                    tokio::task::spawn_blocking(move || {
-                        if registry_arc.get(&tool_name_inner).is_none() {
-                            return ToolResult {
-                                name: tool_name_inner.clone(),
-                                content: serde_json::json!({ "error": format!("Tool not found: {}", tool_name_inner) }),
-                                is_error: true,
-                                id: tool_id_inner.clone(),
-                            };
-                        }
-                        match registry_arc.execute_checked_with(&tool_name_inner, &tool_args, eff.as_ref(), &session_ctx) {
-                            Ok(content) => ToolResult {
-                                name: tool_name_inner.clone(),
-                                content,
-                                is_error: false,
-                                id: tool_id_inner.clone(),
-                            },
-                            Err(e) => ToolResult {
-                                name: tool_name_inner.clone(),
-                                content: serde_json::json!({ "error": e.to_string() }),
-                                is_error: true,
-                                id: tool_id_inner.clone(),
-                            },
-                        }
-                    }),
-                )
-                .await;
+                    match result {
+                        Ok(Ok(tool_result)) => tool_result,
+                        Ok(Err(join_error)) => ToolResult {
+                            name: tool_name_inner.clone(),
+                            content: serde_json::json!({ "error": format!("Tool execution panicked: {}", join_error) }),
+                            is_error: true,
+                            id: tool_id_inner.clone(),
+                        },
+                        Err(_timeout) => ToolResult {
+                            name: tool_name_inner.clone(),
+                            content: serde_json::json!({ "error": format!("Tool execution timed out after {} seconds", DEFAULT_TOOL_TIMEOUT_SECS) }),
+                            is_error: true,
+                            id: tool_id_inner.clone(),
+                        },
+                    }
+                };
 
-                match result {
-                    Ok(Ok(tool_result)) => tool_result,
-                    Ok(Err(join_error)) => ToolResult {
-                        name: tool_name.clone(),
-                        content: serde_json::json!({ "error": format!("Tool execution panicked: {}", join_error) }),
-                        is_error: true,
-                        id: tool_id,
-                    },
-                    Err(_timeout) => ToolResult {
-                        name: tool_name.clone(),
-                        content: serde_json::json!({ "error": format!("Tool execution timed out after {} seconds", DEFAULT_TOOL_TIMEOUT_SECS) }),
-                        is_error: true,
-                        id: tool_id,
-                    },
+                match &hooks_owned {
+                    Some(hooks) => {
+                        run_post_tool_use_hook(hooks, &session_ctx, &tool_args, tool_result).await
+                    }
+                    None => tool_result,
                 }
             });
             handles.push((idx, tool_call.name.clone(), tool_call.id.clone(), handle));
@@ -5351,6 +5523,7 @@ mod tests {
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+            hooks: Default::default(),
         };
 
         let err = AcpServer::run_tool_calling_loop(state, &sid, None, None, None, None)
@@ -5417,6 +5590,7 @@ mod tests {
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+            hooks: Default::default(),
         };
 
         let out =
@@ -5492,6 +5666,7 @@ mod tests {
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+            hooks: Default::default(),
         };
 
         let n = AcpServer::compact_once(&state, &sid, 2, &None).await.unwrap();
@@ -5574,6 +5749,7 @@ mod tests {
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+            hooks: Default::default(),
         };
 
         let compact_sid = sid.clone();
@@ -5650,6 +5826,7 @@ mod tests {
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+            hooks: Default::default(),
         };
 
         let res = AcpServer::run_tool_calling_loop(state, &sid, None, None, None, None).await;
@@ -5701,6 +5878,7 @@ mod tests {
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+            hooks: Default::default(),
         };
         (state, sid)
     }
@@ -6051,6 +6229,7 @@ mod tests {
             None,
             MemoryBinding::empty(),
             crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+            Default::default(),
         )
         .unwrap();
         assert!(server.list_tools().is_empty());
@@ -6078,6 +6257,7 @@ mod tests {
             None,
             MemoryBinding::empty(),
             crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+            Default::default(),
         )
         .unwrap();
         let tools = server.list_tools();
@@ -6106,6 +6286,7 @@ mod tests {
             None,
             MemoryBinding::empty(),
             crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+            Default::default(),
         )
         .unwrap();
         let state = server.state();
@@ -6831,6 +7012,7 @@ mod tests {
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+            hooks: Default::default(),
         };
 
         let session_id = DriftSessionId("eval-test-session".to_string());
@@ -6888,6 +7070,7 @@ mod tests {
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+            hooks: Default::default(),
         };
 
         let session_id = DriftSessionId("eval-test-not-met".to_string());
@@ -6945,6 +7128,7 @@ mod tests {
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+            hooks: Default::default(),
         };
 
         let session_id = DriftSessionId("eval-custom-prompt".to_string());
@@ -7005,6 +7189,7 @@ mod tests {
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+            hooks: Default::default(),
         };
 
         let session_id = DriftSessionId("eval-no-tool-calls-true".to_string());
@@ -7064,6 +7249,7 @@ mod tests {
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+            hooks: Default::default(),
         };
 
         let session_id = DriftSessionId("eval-no-tool-calls-false".to_string());
@@ -7153,6 +7339,7 @@ mod tests {
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+            hooks: Default::default(),
         };
 
         let yaml = r#"
@@ -7274,6 +7461,7 @@ steps:
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+            hooks: Default::default(),
         };
 
         // Verify the session has the workflow
@@ -7318,6 +7506,7 @@ steps:
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+            hooks: Default::default(),
         }
     }
 
@@ -7346,6 +7535,7 @@ steps:
             system_prompt: "AGENT-PROMPT-XYZ".to_string(),
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+            hooks: Default::default(),
         };
         AcpServer::ensure_session(&state, "sess-inject").await;
         let msgs =
@@ -7397,6 +7587,7 @@ steps:
             system_prompt: "WORKFLOW-AGENT-PROMPT".to_string(),
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+            hooks: Default::default(),
         };
         AcpServer::ensure_session(&state, "sess-wf-inject").await;
         let msgs = session_manager
@@ -7586,6 +7777,7 @@ steps:
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+            hooks: Default::default(),
         };
 
         let yaml = r#"
@@ -7693,6 +7885,7 @@ steps:
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+            hooks: Default::default(),
         };
 
         let yaml = r#"
@@ -7816,6 +8009,7 @@ steps:
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+            hooks: Default::default(),
         };
 
         let session_id = DriftSessionId("globals-tools-test".to_string());
@@ -7893,6 +8087,7 @@ steps:
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+            hooks: Default::default(),
         };
 
         let session_id = DriftSessionId("globals-max-iter-test".to_string());
@@ -7973,6 +8168,7 @@ steps:
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+            hooks: Default::default(),
         };
 
         let session_id = DriftSessionId("execute-step-globals-test".to_string());
@@ -8048,6 +8244,7 @@ steps:
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+            hooks: Default::default(),
         };
 
         let session_id = DriftSessionId("init-adds-messages".to_string());
@@ -8103,6 +8300,7 @@ steps:
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+            hooks: Default::default(),
         };
 
         let session_id = DriftSessionId("init-custom-system-prompt".to_string());
@@ -8787,6 +8985,7 @@ steps:
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+            hooks: Default::default(),
         }
     }
 
@@ -8895,6 +9094,7 @@ steps:
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+            hooks: Default::default(),
         };
 
         let tool_list = AcpServer::build_llm_tool_list(&state, None, SessionContext::test()).await;
@@ -8944,6 +9144,7 @@ steps:
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+            hooks: Default::default(),
         }
     }
 
@@ -9474,6 +9675,7 @@ steps:
             None,
             Some(&spill),
             SessionContext::test(),
+            None,
         )
         .await;
 
@@ -9511,6 +9713,7 @@ steps:
             None,
             Some(&spill),
             SessionContext::test(),
+            None,
         )
         .await;
 
@@ -9541,6 +9744,7 @@ steps:
             None,
             Some(&spill),
             SessionContext::test(),
+            None,
         )
         .await;
 
@@ -9573,6 +9777,7 @@ steps:
             None,
             Some(&spill),
             SessionContext::test(),
+            None,
         )
         .await;
 
@@ -9639,6 +9844,7 @@ steps:
             None,
             Some(&spill),
             SessionContext::test(),
+            None,
         )
         .await;
 
@@ -9657,6 +9863,224 @@ steps:
             assert!(f.starts_with("call_seq_"), "unexpected spill file name: {f}");
             assert_eq!(std::fs::read_to_string(outputs.join(f)).unwrap(), "x".repeat(20_000));
         }
+    }
+
+    // ========================================================================
+    // Hooks Wiring Tests (PreToolUse / PostToolUse)
+    // ========================================================================
+
+    fn hooks_config_for(
+        event: &str,
+        matcher: Option<&str>,
+        command: &str,
+    ) -> drift_tools::hooks_config::HooksConfig {
+        let mut hooks = HashMap::new();
+        hooks.insert(
+            event.to_string(),
+            vec![drift_tools::hooks_config::MatcherGroup {
+                matcher: matcher.map(str::to_string),
+                hooks: vec![drift_tools::hooks_config::HookHandler {
+                    command: command.to_string(),
+                    timeout: None,
+                }],
+            }],
+        );
+        drift_tools::hooks_config::HooksConfig { hooks }
+    }
+
+    #[tokio::test]
+    async fn pre_tool_use_deny_blocks_execution_without_running_the_tool() {
+        let mut registry = ToolRegistry::new();
+        registry.register("mock_tool", MockTool);
+        let registry = Arc::new(registry);
+        let calls = vec![drift_provider::ToolCall {
+            name: "mock_tool".to_string(),
+            arguments: json!({ "test": "value" }),
+            id: Some("c1".to_string()),
+        }];
+        // exit 2 -> blocking deny; stderr becomes the reason surfaced to the model.
+        let hooks = hooks_config_for(
+            "PreToolUse",
+            Some("mock_tool"),
+            "cat >/dev/null; echo 'no mock tools allowed' 1>&2; exit 2",
+        );
+
+        let results = AcpServer::execute_tool_calls_inner(
+            &registry,
+            None,
+            &calls,
+            None,
+            None,
+            SessionContext::test(),
+            Some(&hooks),
+        )
+        .await;
+
+        assert_eq!(results.len(), 1);
+        assert!(results[0].is_error);
+        let msg = results[0].content.to_string();
+        assert!(msg.contains("no mock tools allowed"), "got: {msg}");
+        assert!(msg.contains("blocked by a pre-tool-use hook"), "got: {msg}");
+    }
+
+    #[tokio::test]
+    async fn pre_tool_use_non_matching_matcher_does_not_block() {
+        let mut registry = ToolRegistry::new();
+        registry.register("mock_tool", MockTool);
+        let registry = Arc::new(registry);
+        let calls = vec![drift_provider::ToolCall {
+            name: "mock_tool".to_string(),
+            arguments: json!({ "test": "value" }),
+            id: Some("c1".to_string()),
+        }];
+        // Matcher only fires for a different tool name -> mock_tool runs normally.
+        let hooks = hooks_config_for("PreToolUse", Some("other_tool"), "cat >/dev/null; exit 2");
+
+        let results = AcpServer::execute_tool_calls_inner(
+            &registry,
+            None,
+            &calls,
+            None,
+            None,
+            SessionContext::test(),
+            Some(&hooks),
+        )
+        .await;
+
+        assert_eq!(results.len(), 1);
+        assert!(!results[0].is_error);
+        assert_eq!(
+            results[0].content,
+            json!({ "result": "success", "input": { "test": "value" } })
+        );
+    }
+
+    #[tokio::test]
+    async fn pre_tool_use_updated_input_replaces_arguments_before_execution() {
+        let mut registry = ToolRegistry::new();
+        registry.register("mock_tool", MockTool);
+        let registry = Arc::new(registry);
+        let calls = vec![drift_provider::ToolCall {
+            name: "mock_tool".to_string(),
+            arguments: json!({ "test": "original" }),
+            id: Some("c1".to_string()),
+        }];
+        let hooks = hooks_config_for(
+            "PreToolUse",
+            Some("mock_tool"),
+            r#"cat >/dev/null; echo '{"updated_input": {"test": "patched"}}'"#,
+        );
+
+        let results = AcpServer::execute_tool_calls_inner(
+            &registry,
+            None,
+            &calls,
+            None,
+            None,
+            SessionContext::test(),
+            Some(&hooks),
+        )
+        .await;
+
+        assert_eq!(results.len(), 1);
+        assert!(!results[0].is_error);
+        assert_eq!(
+            results[0].content,
+            json!({ "result": "success", "input": { "test": "patched" } }),
+            "MockTool must have executed against the hook's updated_input, not the original"
+        );
+    }
+
+    #[tokio::test]
+    async fn post_tool_use_additional_context_is_appended_to_result_content() {
+        let mut registry = ToolRegistry::new();
+        registry.register("mock_tool", MockTool);
+        let registry = Arc::new(registry);
+        let calls = vec![drift_provider::ToolCall {
+            name: "mock_tool".to_string(),
+            arguments: json!({ "test": "value" }),
+            id: Some("c1".to_string()),
+        }];
+        let hooks = hooks_config_for(
+            "PostToolUse",
+            Some("mock_tool"),
+            r#"cat >/dev/null; echo '{"additional_context": "remember to double-check X"}'"#,
+        );
+
+        let results = AcpServer::execute_tool_calls_inner(
+            &registry,
+            None,
+            &calls,
+            None,
+            None,
+            SessionContext::test(),
+            Some(&hooks),
+        )
+        .await;
+
+        assert_eq!(results.len(), 1);
+        assert!(!results[0].is_error);
+        let obj = results[0].content.as_object().expect("object content with hook_context");
+        assert_eq!(
+            obj.get("result").unwrap(),
+            &json!({ "result": "success", "input": { "test": "value" } })
+        );
+        assert_eq!(obj.get("hook_context").unwrap(), "remember to double-check X");
+    }
+
+    #[tokio::test]
+    async fn post_tool_use_hook_does_not_run_for_a_denied_call() {
+        let mut registry = ToolRegistry::new();
+        registry.register("mock_tool", MockTool);
+        let registry = Arc::new(registry);
+        let calls = vec![drift_provider::ToolCall {
+            name: "mock_tool".to_string(),
+            arguments: json!({ "test": "value" }),
+            id: Some("c1".to_string()),
+        }];
+        let mut hooks_map = HashMap::new();
+        hooks_map.insert(
+            "PreToolUse".to_string(),
+            vec![drift_tools::hooks_config::MatcherGroup {
+                matcher: Some("mock_tool".to_string()),
+                hooks: vec![drift_tools::hooks_config::HookHandler {
+                    command: "cat >/dev/null; exit 2".to_string(),
+                    timeout: None,
+                }],
+            }],
+        );
+        hooks_map.insert(
+            "PostToolUse".to_string(),
+            vec![drift_tools::hooks_config::MatcherGroup {
+                matcher: Some("mock_tool".to_string()),
+                hooks: vec![drift_tools::hooks_config::HookHandler {
+                    command:
+                        r#"cat >/dev/null; echo '{"additional_context": "should never appear"}'"#
+                            .to_string(),
+                    timeout: None,
+                }],
+            }],
+        );
+        let hooks = drift_tools::hooks_config::HooksConfig { hooks: hooks_map };
+
+        let results = AcpServer::execute_tool_calls_inner(
+            &registry,
+            None,
+            &calls,
+            None,
+            None,
+            SessionContext::test(),
+            Some(&hooks),
+        )
+        .await;
+
+        assert_eq!(results.len(), 1);
+        assert!(results[0].is_error, "PreToolUse deny must still block execution");
+        let msg = results[0].content.to_string();
+        assert!(
+            !msg.contains("should never appear"),
+            "PostToolUse hook must not run for a call PreToolUse already denied: {msg}"
+        );
     }
 
     #[tokio::test]
@@ -9734,6 +10158,7 @@ steps:
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+            hooks: Default::default(),
         };
 
         let stdio = McpServer::Stdio(
@@ -10036,6 +10461,7 @@ steps:
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+            hooks: Default::default(),
         };
 
         let session_id = DriftSessionId("parent-session".to_string());
@@ -10087,6 +10513,7 @@ steps:
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+            hooks: Default::default(),
         };
 
         let session_id = DriftSessionId("parent-cleanup".to_string());
@@ -10130,6 +10557,7 @@ steps:
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+            hooks: Default::default(),
         };
 
         let step = drift_core::workflow::Step {
@@ -10172,6 +10600,7 @@ steps:
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+            hooks: Default::default(),
         };
 
         let session_id = DriftSessionId("parent-session-error".to_string());
@@ -10217,6 +10646,7 @@ steps:
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+            hooks: Default::default(),
         };
 
         let session_id = DriftSessionId("parent-session-timeout".to_string());
@@ -10278,6 +10708,7 @@ steps:
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+            hooks: Default::default(),
         };
 
         let session_id = DriftSessionId("parent-session-empty".to_string());
@@ -10328,6 +10759,7 @@ steps:
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+            hooks: Default::default(),
         };
 
         let session_id = DriftSessionId("parent-session-sys".to_string());
@@ -10379,6 +10811,7 @@ steps:
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+            hooks: Default::default(),
         };
 
         let session_id = DriftSessionId("parent-session-default-timeout".to_string());
@@ -10432,6 +10865,7 @@ steps:
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+            hooks: Default::default(),
         };
 
         let session_id = DriftSessionId("parent-session-tools".to_string());
@@ -10482,6 +10916,7 @@ steps:
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+            hooks: Default::default(),
         };
 
         let session_id = DriftSessionId("parent-session-whitespace".to_string());
@@ -10527,6 +10962,7 @@ steps:
             system_prompt: "PRELOAD-AGENT-PROMPT".to_string(),
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+            hooks: Default::default(),
         };
 
         // Verify session does NOT exist before pre-restore
@@ -10560,6 +10996,7 @@ steps:
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+            hooks: Default::default(),
         };
 
         // Should not panic or create any sessions
@@ -10587,6 +11024,7 @@ steps:
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+            hooks: Default::default(),
         };
 
         // Create session in memory first
@@ -10629,6 +11067,7 @@ steps:
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+            hooks: Default::default(),
         };
 
         let sid = DriftSessionId("never-created".to_string());
@@ -10662,6 +11101,7 @@ steps:
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+            hooks: Default::default(),
         };
 
         state.session_manager.create_session_with_id("live-session", "Existing".to_string()).await;
@@ -10690,6 +11130,7 @@ steps:
             None,
             MemoryBinding::empty(),
             crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+            Default::default(),
         )
         .unwrap();
         assert_eq!(server.state().preload_session_id, Some("my-session".to_string()));
@@ -10716,6 +11157,7 @@ steps:
             None,
             MemoryBinding::empty(),
             crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+            Default::default(),
         )
         .unwrap();
         assert_eq!(server.state().preload_session_id, None);
@@ -10798,6 +11240,7 @@ steps:
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+            hooks: Default::default(),
         };
 
         let session_id = DriftSessionId("capture-test".to_string());
@@ -10874,6 +11317,7 @@ steps:
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+            hooks: Default::default(),
         };
         let session_id = DriftSessionId("usage-test".to_string());
         state.session_manager.create_session_with_id(&session_id.0, "t".to_string()).await;
@@ -10949,6 +11393,7 @@ steps:
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+            hooks: Default::default(),
         };
 
         let token = CancelToken::default();
@@ -11012,6 +11457,7 @@ steps:
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+            hooks: Default::default(),
         };
         let session_id = DriftSessionId("cancel-mid-turn".to_string());
         session_manager.create_session_with_id(&session_id.0, "t".to_string()).await;
@@ -11093,6 +11539,7 @@ steps:
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+            hooks: Default::default(),
         };
         let session_id = DriftSessionId("toolcall-notif-test".to_string());
         state.session_manager.create_session_with_id(&session_id.0, "t".to_string()).await;
@@ -11166,6 +11613,7 @@ steps:
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+            hooks: Default::default(),
         };
         let session_id = DriftSessionId("usage-size-test".to_string());
         state.session_manager.create_session_with_id(&session_id.0, "t".to_string()).await;
@@ -11242,6 +11690,7 @@ steps:
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+            hooks: Default::default(),
         };
         let session_id = DriftSessionId("usage-size-unset-test".to_string());
         state.session_manager.create_session_with_id(&session_id.0, "t".to_string()).await;
@@ -11719,6 +12168,7 @@ steps:
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+            hooks: Default::default(),
         };
 
         let start = std::time::Instant::now();
@@ -11774,6 +12224,7 @@ steps:
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+            hooks: Default::default(),
         };
 
         let start = std::time::Instant::now();
@@ -11848,6 +12299,7 @@ steps:
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+            hooks: Default::default(),
         };
 
         let user_prompter: Option<Arc<dyn drift_tools::UserPrompter>> =
@@ -11898,6 +12350,7 @@ steps:
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+            hooks: Default::default(),
         };
 
         let user_prompter: Option<Arc<dyn drift_tools::UserPrompter>> =
@@ -11963,6 +12416,7 @@ steps:
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+            hooks: Default::default(),
         };
 
         let start = std::time::Instant::now();
@@ -12025,6 +12479,7 @@ steps:
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+            hooks: Default::default(),
         };
 
         // A millisecond-scale delay in place of the real [60, 86400]s range so
@@ -12129,6 +12584,7 @@ steps:
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+            hooks: Default::default(),
         };
 
         let wakeup = ScheduledWakeup {
@@ -12214,6 +12670,7 @@ steps:
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+            hooks: Default::default(),
         };
 
         // Simulate a pending session/prompt: token registered, guard free.
@@ -12287,6 +12744,7 @@ steps:
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+            hooks: Default::default(),
         };
 
         let result =
@@ -12341,6 +12799,7 @@ steps:
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+            hooks: Default::default(),
         };
 
         let (task_id, cancel_token, _progress) = session_manager
@@ -12411,6 +12870,7 @@ steps:
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+            hooks: Default::default(),
         };
 
         let (task_id, cancel_token, _progress) = session_manager
@@ -12508,6 +12968,7 @@ steps:
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+            hooks: Default::default(),
         };
         let session_id = DriftSessionId("ask-loop-test".to_string());
         state.session_manager.create_session_with_id(&session_id.0, "t".to_string()).await;
@@ -12601,6 +13062,7 @@ steps:
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+            hooks: Default::default(),
         };
         let session_id = DriftSessionId("ask-mcp-reuse-test".to_string());
         state.session_manager.create_session_with_id(&session_id.0, "t".to_string()).await;
@@ -12703,6 +13165,7 @@ steps:
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+            hooks: Default::default(),
         };
 
         let yaml = r#"
@@ -12785,34 +13248,6 @@ steps:
     }
 
     #[tokio::test]
-    async fn carryover_clear_wipes_plan() {
-        use drift_core::plan::PlanOp;
-        let mgr = drift_core::session::SessionManager::new();
-        let id = mgr.create_session("t".into()).await.id;
-        mgr.apply_plan_op(&id, PlanOp::Add { content: "x".into(), order: None }).await.unwrap();
-        mgr.set_plan_carryover(&id, true).await;
-
-        // Simulate the hook: take flag, confirm open, "Clear" answer wipes.
-        assert!(mgr.take_plan_carryover(&id).await);
-        assert!(mgr.has_open_plan_items(&id).await);
-        mgr.clear_plan(&id).await.unwrap();
-        assert!(mgr.get_plan(&id).await.unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn carryover_continue_keeps_plan() {
-        use drift_core::plan::PlanOp;
-        let mgr = drift_core::session::SessionManager::new();
-        let id = mgr.create_session("t".into()).await.id;
-        mgr.apply_plan_op(&id, PlanOp::Add { content: "x".into(), order: None }).await.unwrap();
-        mgr.set_plan_carryover(&id, true).await;
-
-        // "Continue" path: take flag, do not clear.
-        assert!(mgr.take_plan_carryover(&id).await);
-        assert_eq!(mgr.get_plan(&id).await.unwrap().len(), 1);
-    }
-
-    #[tokio::test]
     async fn nudge_enabled_reprompts_until_plan_closed() {
         use aisdk::core::messages::Message;
         use drift_provider::{GenerateResponse, ToolCall, ToolResult};
@@ -12891,6 +13326,7 @@ steps:
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+            hooks: Default::default(),
         };
 
         let out =
@@ -12952,6 +13388,7 @@ steps:
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+            hooks: Default::default(),
         };
 
         // A single queued response and no panic: the turn ends immediately,
@@ -13019,6 +13456,7 @@ steps:
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+            hooks: Default::default(),
         };
 
         // The second queued response ends the turn; if drift nudged more than
@@ -13124,6 +13562,7 @@ steps:
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+            hooks: Default::default(),
         };
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -13201,6 +13640,7 @@ steps:
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+            hooks: Default::default(),
         };
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -13301,6 +13741,7 @@ steps:
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+            hooks: Default::default(),
         };
 
         let started = tokio::time::Instant::now();
@@ -13368,6 +13809,7 @@ steps:
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+            hooks: Default::default(),
         }
     }
 
@@ -13629,6 +14071,7 @@ steps:
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+            hooks: Default::default(),
         };
 
         let out =
@@ -13639,6 +14082,80 @@ steps:
         let plan = state.session_manager.get_plan(&session_id).await.unwrap();
         assert_eq!(plan.len(), 1);
         assert_eq!(plan[0].content, "do X");
+    }
+
+    #[tokio::test]
+    async fn plan_special_tool_add_update_close_return_only_the_affected_item() {
+        let state = make_state_with_parts(
+            empty_mock_provider(),
+            Arc::new(ToolRegistry::new()),
+            Arc::new(McpClientManager::new()),
+        );
+        let session_id = DriftSessionId("plan-item-shape-test".to_string());
+        state.session_manager.create_session_with_id(&session_id.0, "test".to_string()).await;
+
+        let add_call = ToolCall {
+            name: drift_tools::PLAN_TOOL_NAME.into(),
+            arguments: json!({"op": "add", "content": "first task"}),
+            id: Some("p1".into()),
+        };
+        let add_result =
+            AcpServer::execute_special_tool(&state, &session_id, &None, &None, None, &add_call)
+                .await;
+        assert!(!add_result.is_error);
+        let obj = add_result.content.as_object().expect("object content");
+        assert!(obj.contains_key("item"), "add must return {{item}}, got: {:?}", obj);
+        assert!(!obj.contains_key("plan"), "add must not return the full plan: {:?}", obj);
+        let item = &obj["item"];
+        assert_eq!(item["content"], "first task");
+        assert_eq!(item["id"], 1);
+        assert_eq!(item["status"], "open");
+
+        let update_call = ToolCall {
+            name: drift_tools::PLAN_TOOL_NAME.into(),
+            arguments: json!({"op": "update", "id": 1, "status": "in_progress"}),
+            id: Some("p2".into()),
+        };
+        let update_result =
+            AcpServer::execute_special_tool(&state, &session_id, &None, &None, None, &update_call)
+                .await;
+        assert!(!update_result.is_error);
+        let obj = update_result.content.as_object().expect("object content");
+        assert!(obj.contains_key("item"), "update must return {{item}}, got: {:?}", obj);
+        assert_eq!(obj["item"]["content"], "first task", "content survives an unrelated update");
+        assert_eq!(obj["item"]["status"], "in_progress");
+
+        let close_call = ToolCall {
+            name: drift_tools::PLAN_TOOL_NAME.into(),
+            arguments: json!({"op": "close", "id": 1}),
+            id: Some("p3".into()),
+        };
+        let close_result =
+            AcpServer::execute_special_tool(&state, &session_id, &None, &None, None, &close_call)
+                .await;
+        assert!(!close_result.is_error);
+        let obj = close_result.content.as_object().expect("object content");
+        assert!(obj.contains_key("item"), "close must return {{item}}, got: {:?}", obj);
+        assert_eq!(
+            obj["item"]["content"], "first task",
+            "close must echo the item's title/content"
+        );
+        assert_eq!(obj["item"]["status"], "closed");
+
+        // `list` remains a genuine read of everything.
+        let list_call = ToolCall {
+            name: drift_tools::PLAN_TOOL_NAME.into(),
+            arguments: json!({"op": "list"}),
+            id: Some("p4".into()),
+        };
+        let list_result =
+            AcpServer::execute_special_tool(&state, &session_id, &None, &None, None, &list_call)
+                .await;
+        assert!(!list_result.is_error);
+        let obj = list_result.content.as_object().expect("object content");
+        assert!(obj.contains_key("plan"), "list must return {{plan}}, got: {:?}", obj);
+        assert!(!obj.contains_key("item"), "list must not return a single item: {:?}", obj);
+        assert_eq!(obj["plan"].as_array().unwrap().len(), 1);
     }
 
     #[tokio::test]
@@ -13715,6 +14232,7 @@ steps:
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+            hooks: Default::default(),
         };
 
         let out =
