@@ -74,6 +74,23 @@ pub enum SlashCommand {
     Cancel,
     /// `/task ...` — manage background tasks (e.g. `web_crawl`).
     Task(TaskCommand),
+    /// `/plan` — list every plan item (any status), full detail.
+    Plan,
+}
+
+/// How [`dispatch`]'s reply text should be shaped for the surface it's
+/// headed to. Most commands render identically either way (plain text/
+/// Markdown), but a command whose payload is genuinely structured data
+/// (currently only `/plan`) renders as raw JSON for a programmatic ACP
+/// client and as a human-readable list for an interactive terminal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlashOutputFormat {
+    /// ACP mode: the reply is a `SessionUpdate::AgentMessageChunk` a
+    /// programmatic client may parse — structured commands emit JSON.
+    Acp,
+    /// Interactive terminal chat mode: the reply is printed directly for a
+    /// human to read — structured commands emit a rendered Markdown list.
+    Chat,
 }
 
 fn recent_usage() -> String {
@@ -211,6 +228,7 @@ pub fn parse_slash(text: &str) -> Option<Result<SlashCommand, String>> {
         },
         "help" => Some(Ok(SlashCommand::Help)),
         "cancel" => Some(Ok(SlashCommand::Cancel)),
+        "plan" => Some(Ok(SlashCommand::Plan)),
         "task" => {
             let mut tokens = args.split_whitespace();
             match tokens.next() {
@@ -363,6 +381,10 @@ pub fn command_specs() -> Vec<AvailableCommand> {
         AvailableCommand::new("task", "Manage background tasks (e.g. web_crawl).").input(
             AvailableCommandInput::Unstructured(UnstructuredCommandInput::new("[cancel <id>]")),
         ),
+        AvailableCommand::new(
+            "plan",
+            "List every plan item, any status. JSON in ACP mode, a rendered list in chat mode.",
+        ),
         // These three are handled by `crate::plugin_invoke`, not this module
         // (they run before `parse_slash` and, unlike every command above,
         // don't short-circuit the turn on success -- they rewrite the
@@ -401,7 +423,7 @@ pub fn command_specs() -> Vec<AvailableCommand> {
 const HELP_GROUPS: &[(&str, &[&str])] = &[
     ("Message Compaction", &["compact", "recent", "mark", "unmark"]),
     ("Memory Management", &["memory"]),
-    ("Workflow Control", &["nudge", "cancel", "task"]),
+    ("Workflow Control", &["nudge", "cancel", "task", "plan"]),
     ("Plugins", &["skill:<plugin>:<skill>", "cmd:<plugin>:<command>", "agent:<plugin>:<agent>"]),
     ("General", &["help"]),
 ];
@@ -536,12 +558,48 @@ fn render_task_line(task: &drift_core::BackgroundTaskInfo) -> String {
     }
 }
 
+/// Renders `/plan`'s reply: every plan item, any status (open, in_progress,
+/// or closed — unlike the carryover prompt, which only counts non-closed
+/// ones). `format` decides the shape: [`SlashOutputFormat::Acp`] emits the
+/// items as a raw JSON array a programmatic client can parse directly;
+/// [`SlashOutputFormat::Chat`] renders a Markdown checklist for a human to
+/// read in the terminal, with a checkbox reflecting status (`[x]` closed,
+/// `[~]` in progress, `[ ]` open).
+fn render_plan(items: &[drift_core::plan::PlanItem], format: SlashOutputFormat) -> String {
+    if items.is_empty() {
+        return match format {
+            SlashOutputFormat::Acp => "[]".to_string(),
+            SlashOutputFormat::Chat => "No plan items.".to_string(),
+        };
+    }
+    match format {
+        SlashOutputFormat::Acp => serde_json::to_string(items).unwrap_or_else(|_| "[]".to_string()),
+        SlashOutputFormat::Chat => {
+            let mut out = String::from("## Plan\n\n");
+            for item in items {
+                let checkbox = match item.status {
+                    drift_core::plan::PlanItemStatus::Closed => "x",
+                    drift_core::plan::PlanItemStatus::InProgress => "~",
+                    drift_core::plan::PlanItemStatus::Open => " ",
+                };
+                out.push_str(&format!("- [{checkbox}] `{}` {}\n", item.id, item.content));
+            }
+            out.pop(); // drop the trailing newline; callers println! the whole reply
+            out
+        }
+    }
+}
+
 /// Executes a slash command against the session, returning the reply text.
+/// `format` only affects commands whose payload is structured data (see
+/// [`SlashOutputFormat`]); every other command renders identically in both
+/// modes.
 pub async fn dispatch(
     state: &ServerState,
     session_id: &DriftSessionId,
     cmd: SlashCommand,
     usage_sink: &Option<UnboundedSender<SessionNotification>>,
+    format: SlashOutputFormat,
 ) -> String {
     match cmd {
         SlashCommand::Compact => {
@@ -654,6 +712,13 @@ pub async fn dispatch(
                 Ok(()) => format!("Cancelled task {id}."),
                 Err(e) => format!("Failed to cancel task {id}: {e}"),
             }
+        }
+        SlashCommand::Plan => {
+            let items = match state.session_manager.get_plan(session_id).await {
+                Ok(items) => items,
+                Err(e) => return format!("Failed to read plan: {e}"),
+            };
+            render_plan(&items, format)
         }
         SlashCommand::Memory(cmd) => {
             let (reply, changed) = dispatch_memory(&state.memory, cmd).await;
@@ -897,6 +962,7 @@ mod tests {
         assert!(matches!(parse_slash("/help"), Some(Ok(SlashCommand::Help))));
         assert!(matches!(parse_slash("/cancel"), Some(Ok(SlashCommand::Cancel))));
         assert!(matches!(parse_slash("/cancel now"), Some(Ok(SlashCommand::Cancel))));
+        assert!(matches!(parse_slash("/plan"), Some(Ok(SlashCommand::Plan))));
     }
 
     #[test]
@@ -981,6 +1047,7 @@ mod tests {
                 "nudge",
                 "cancel",
                 "task",
+                "plan",
                 "skill:<plugin>:<skill>",
                 "cmd:<plugin>:<command>",
                 "agent:<plugin>:<agent>"
@@ -1300,6 +1367,7 @@ mod tests {
                 system_prompt: String::new(),
                 memory: MemoryBinding::empty(),
                 tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+                hooks: Default::default(),
             };
             (state, DriftSessionId("cancel-test".to_string()))
         }
@@ -1307,7 +1375,8 @@ mod tests {
         #[tokio::test]
         async fn cancel_without_turn_reports_no_turn_in_progress() {
             let (state, sid) = test_state();
-            let reply = dispatch(&state, &sid, SlashCommand::Cancel, &None).await;
+            let reply =
+                dispatch(&state, &sid, SlashCommand::Cancel, &None, SlashOutputFormat::Chat).await;
             assert_eq!(reply, "No turn in progress.");
         }
 
@@ -1317,10 +1386,156 @@ mod tests {
             let token = CancelToken::default();
             state.cancellations.lock().await.insert(sid.0.clone(), token.clone());
 
-            let reply = dispatch(&state, &sid, SlashCommand::Cancel, &None).await;
+            let reply =
+                dispatch(&state, &sid, SlashCommand::Cancel, &None, SlashOutputFormat::Chat).await;
 
             assert_eq!(reply, "Turn cancelled.");
             assert!(token.is_cancelled(), "the in-flight turn's token must be signalled");
+        }
+    }
+
+    mod plan {
+        use super::*;
+        use crate::config::CompactionConfig;
+        use drift_core::SessionManager;
+        use drift_provider::{MockProvider, TextGenerator};
+        use drift_script_ai::AcpBinding;
+        use drift_tools::{McpClientManager, ToolRegistry};
+        use std::sync::Arc;
+        use tokio::sync::Mutex;
+
+        async fn test_state() -> (ServerState, DriftSessionId) {
+            let session_manager = SessionManager::new();
+            let session = session_manager.create_session("t".to_string()).await;
+            let sid = session.id.clone();
+            let state = ServerState {
+                provider: Arc::new(Mutex::new(MockProvider::new(vec![])))
+                    as Arc<Mutex<dyn TextGenerator>>,
+                tool_registry: Arc::new(ToolRegistry::new()),
+                mcp_client_manager: Arc::new(McpClientManager::new()),
+                session_manager: session_manager.clone(),
+                acp_binding: AcpBinding::with_shared(Arc::new(session_manager)),
+                workflow_definition: None,
+                preload_session_id: None,
+                stream: false,
+                compaction: CompactionConfig::default(),
+                context_window: 0,
+                cancellations: Default::default(),
+                connections: Default::default(),
+                turn_timeout: None,
+                model: String::new(),
+                permissions: Default::default(),
+                system_prompt: String::new(),
+                memory: MemoryBinding::empty(),
+                tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+                hooks: Default::default(),
+            };
+            (state, sid)
+        }
+
+        #[tokio::test]
+        async fn plan_with_no_items_reports_empty_in_both_formats() {
+            let (state, sid) = test_state().await;
+            let acp =
+                dispatch(&state, &sid, SlashCommand::Plan, &None, SlashOutputFormat::Acp).await;
+            assert_eq!(acp, "[]");
+            let chat =
+                dispatch(&state, &sid, SlashCommand::Plan, &None, SlashOutputFormat::Chat).await;
+            assert_eq!(chat, "No plan items.");
+        }
+
+        #[tokio::test]
+        async fn acp_format_returns_raw_json_array_with_every_status() {
+            let (state, sid) = test_state().await;
+            state
+                .session_manager
+                .apply_plan_op(
+                    &sid,
+                    drift_core::plan::PlanOp::Add { content: "open item".into(), order: None },
+                )
+                .await
+                .unwrap();
+            state
+                .session_manager
+                .apply_plan_op(
+                    &sid,
+                    drift_core::plan::PlanOp::Add {
+                        content: "in progress item".into(),
+                        order: None,
+                    },
+                )
+                .await
+                .unwrap();
+            state
+                .session_manager
+                .apply_plan_op(
+                    &sid,
+                    drift_core::plan::PlanOp::Update {
+                        id: 2,
+                        content: None,
+                        order: None,
+                        status: Some(drift_core::plan::PlanItemStatus::InProgress),
+                    },
+                )
+                .await
+                .unwrap();
+            state
+                .session_manager
+                .apply_plan_op(
+                    &sid,
+                    drift_core::plan::PlanOp::Add { content: "closed item".into(), order: None },
+                )
+                .await
+                .unwrap();
+            state
+                .session_manager
+                .apply_plan_op(&sid, drift_core::plan::PlanOp::Close { id: 3 })
+                .await
+                .unwrap();
+
+            let reply =
+                dispatch(&state, &sid, SlashCommand::Plan, &None, SlashOutputFormat::Acp).await;
+
+            let parsed: serde_json::Value = serde_json::from_str(&reply).unwrap_or_else(|e| {
+                panic!("ACP /plan reply must be valid JSON: {e}; got: {reply}")
+            });
+            let items = parsed.as_array().expect("top-level JSON array");
+            assert_eq!(items.len(), 3, "every status must be included, not just open items");
+            assert_eq!(items[0]["content"], "open item");
+            assert_eq!(items[0]["status"], "open");
+            assert_eq!(items[1]["content"], "in progress item");
+            assert_eq!(items[1]["status"], "in_progress");
+            assert_eq!(items[2]["content"], "closed item");
+            assert_eq!(items[2]["status"], "closed");
+        }
+
+        #[tokio::test]
+        async fn chat_format_renders_a_markdown_checklist() {
+            let (state, sid) = test_state().await;
+            state
+                .session_manager
+                .apply_plan_op(
+                    &sid,
+                    drift_core::plan::PlanOp::Add {
+                        content: "write the tests".into(),
+                        order: None,
+                    },
+                )
+                .await
+                .unwrap();
+            state
+                .session_manager
+                .apply_plan_op(&sid, drift_core::plan::PlanOp::Close { id: 1 })
+                .await
+                .unwrap();
+
+            let reply =
+                dispatch(&state, &sid, SlashCommand::Plan, &None, SlashOutputFormat::Chat).await;
+
+            assert!(reply.contains("## Plan"), "got: {reply}");
+            assert!(reply.contains("- [x] `1` write the tests"), "got: {reply}");
+            // Must not be parseable as a bare JSON array -- it's rendered text.
+            assert!(serde_json::from_str::<serde_json::Value>(&reply).is_err());
         }
     }
 
@@ -1380,6 +1595,7 @@ mod tests {
                 system_prompt: "base system prompt".to_string(),
                 memory,
                 tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+                hooks: Default::default(),
             };
             (state, sid)
         }
@@ -1387,7 +1603,7 @@ mod tests {
         /// Parses and dispatches a slash-command line, returning the reply.
         async fn run(state: &ServerState, sid: &DriftSessionId, line: &str) -> String {
             let cmd = parse_slash(line).expect("slash").expect("valid command");
-            dispatch(state, sid, cmd, &None).await
+            dispatch(state, sid, cmd, &None, SlashOutputFormat::Chat).await
         }
 
         /// Contents of every snapshot System message currently in the history.

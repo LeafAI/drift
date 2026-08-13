@@ -657,6 +657,11 @@ async fn run_acp(args: AcpArgs) -> Result<(), Box<dyn Error>> {
         cfg.classify_permission_set(),
     );
     let turn_timeout = cfg.turn_timeout_seconds.map(std::time::Duration::from_secs);
+    let hooks_config =
+        drift_tools::hooks_config::HooksConfig::load_merged(&cwd).unwrap_or_else(|e| {
+            tracing::warn!("Failed to load hooks.yaml: {}; continuing with no hooks", e);
+            Default::default()
+        });
     let server = AcpServer::new(
         provider_config,
         tool_registry,
@@ -671,6 +676,7 @@ async fn run_acp(args: AcpArgs) -> Result<(), Box<dyn Error>> {
         turn_timeout,
         memory_binding,
         cfg.resolved_tool_result_max_inline_bytes(),
+        hooks_config,
     )
     .map_err(|e| format!("Failed to create ACP server: {}", e))?;
 
@@ -785,6 +791,12 @@ async fn run_loops(args: LoopsArgs) -> Result<(), Box<dyn Error>> {
             crate::agents::discover_agents(&std::env::current_dir()?, dirs::home_dir().as_deref());
         let active_agent =
             crate::agents::resolve_active_agent(&discovered, None, cfg.default_agent.as_deref())?;
+        let hooks_config =
+            drift_tools::hooks_config::HooksConfig::load_merged(&std::env::current_dir()?)
+                .unwrap_or_else(|e| {
+                    tracing::warn!("Failed to load hooks.yaml: {}; continuing with no hooks", e);
+                    Default::default()
+                });
         let server = AcpServer::new(
             provider_config,
             tool_registry,
@@ -799,6 +811,7 @@ async fn run_loops(args: LoopsArgs) -> Result<(), Box<dyn Error>> {
             None,
             MemoryBinding::empty(),
             cfg.resolved_tool_result_max_inline_bytes(),
+            hooks_config,
         )
         .map_err(|e| format!("Failed to create ACP server: {}", e))?;
 

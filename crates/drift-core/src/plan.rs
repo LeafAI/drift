@@ -37,16 +37,28 @@ pub fn next_id(items: &[PlanItem]) -> u32 {
     items.iter().map(|i| i.id).max().map(|m| m + 1).unwrap_or(1)
 }
 
+/// What [`apply`] hands back to the caller: a single affected item for
+/// `Add`/`Update`/`Close` (the tool call only ever touches one item, so only
+/// that item — full content/title included — needs echoing back), or the
+/// full sorted plan for `List` (a genuine read of everything).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlanOpResult {
+    Item(PlanItem),
+    List(Vec<PlanItem>),
+}
+
 /// Applies one op in place. Returns Err with a human-readable message when an
 /// `Update`/`Close` references an unknown id. `Add` defaults `order` to the
-/// current append position; `List` is a no-op.
-pub fn apply(items: &mut Vec<PlanItem>, op: PlanOp) -> Result<(), String> {
+/// current append position. On success, returns the single item that was
+/// added/updated/closed, or the full sorted plan for `List`.
+pub fn apply(items: &mut Vec<PlanItem>, op: PlanOp) -> Result<PlanOpResult, String> {
     match op {
         PlanOp::Add { content, order } => {
             let id = next_id(items);
             let order = order.unwrap_or(items.len() as u32);
-            items.push(PlanItem { id, order, content, status: PlanItemStatus::Open });
-            Ok(())
+            let item = PlanItem { id, order, content, status: PlanItemStatus::Open };
+            items.push(item.clone());
+            Ok(PlanOpResult::Item(item))
         }
         PlanOp::Update { id, content, order, status } => {
             let item = items
@@ -62,7 +74,7 @@ pub fn apply(items: &mut Vec<PlanItem>, op: PlanOp) -> Result<(), String> {
             if let Some(s) = status {
                 item.status = s;
             }
-            Ok(())
+            Ok(PlanOpResult::Item(item.clone()))
         }
         PlanOp::Close { id } => {
             let item = items
@@ -70,9 +82,9 @@ pub fn apply(items: &mut Vec<PlanItem>, op: PlanOp) -> Result<(), String> {
                 .find(|i| i.id == id)
                 .ok_or_else(|| format!("no plan item with id {}", id))?;
             item.status = PlanItemStatus::Closed;
-            Ok(())
+            Ok(PlanOpResult::Item(item.clone()))
         }
-        PlanOp::List => Ok(()),
+        PlanOp::List => Ok(PlanOpResult::List(sorted(items))),
     }
 }
 
@@ -103,6 +115,77 @@ mod tests {
         assert_eq!(items[1].id, 2);
         assert_eq!(items[1].order, 1);
         assert_eq!(items[0].status, PlanItemStatus::Open);
+    }
+
+    #[test]
+    fn add_returns_only_the_new_item_not_the_whole_plan() {
+        let mut items = Vec::new();
+        apply(&mut items, PlanOp::Add { content: "first".into(), order: None }).unwrap();
+        let result =
+            apply(&mut items, PlanOp::Add { content: "second".into(), order: None }).unwrap();
+        match result {
+            PlanOpResult::Item(item) => {
+                assert_eq!(item.id, 2);
+                assert_eq!(item.content, "second");
+                assert_eq!(item.status, PlanItemStatus::Open);
+            }
+            PlanOpResult::List(_) => panic!("Add must return a single Item, not a List"),
+        }
+    }
+
+    #[test]
+    fn update_returns_the_full_updated_item_including_content() {
+        let mut items = Vec::new();
+        apply(&mut items, PlanOp::Add { content: "a".into(), order: None }).unwrap();
+        let result = apply(
+            &mut items,
+            PlanOp::Update {
+                id: 1,
+                content: Some("a2".into()),
+                order: None,
+                status: Some(PlanItemStatus::InProgress),
+            },
+        )
+        .unwrap();
+        match result {
+            PlanOpResult::Item(item) => {
+                assert_eq!(item.id, 1);
+                assert_eq!(item.content, "a2", "returned item must carry the updated content");
+                assert_eq!(item.status, PlanItemStatus::InProgress);
+            }
+            PlanOpResult::List(_) => panic!("Update must return a single Item, not a List"),
+        }
+    }
+
+    #[test]
+    fn close_returns_the_closed_item_with_its_content() {
+        let mut items = Vec::new();
+        apply(&mut items, PlanOp::Add { content: "finish the report".into(), order: None })
+            .unwrap();
+        let result = apply(&mut items, PlanOp::Close { id: 1 }).unwrap();
+        match result {
+            PlanOpResult::Item(item) => {
+                assert_eq!(item.content, "finish the report");
+                assert_eq!(item.status, PlanItemStatus::Closed);
+            }
+            PlanOpResult::List(_) => panic!("Close must return a single Item, not a List"),
+        }
+    }
+
+    #[test]
+    fn list_returns_the_full_sorted_plan() {
+        let mut items = Vec::new();
+        apply(&mut items, PlanOp::Add { content: "a".into(), order: Some(2) }).unwrap();
+        apply(&mut items, PlanOp::Add { content: "b".into(), order: Some(1) }).unwrap();
+        let result = apply(&mut items, PlanOp::List).unwrap();
+        match result {
+            PlanOpResult::List(list) => {
+                assert_eq!(list.len(), 2);
+                assert_eq!(list[0].content, "b", "List must still be order-sorted");
+                assert_eq!(list[1].content, "a");
+            }
+            PlanOpResult::Item(_) => panic!("List must return a List, not a single Item"),
+        }
     }
 
     #[test]

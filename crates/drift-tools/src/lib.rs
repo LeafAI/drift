@@ -162,6 +162,8 @@ pub struct ToolOutput {
     pub error: Option<String>,
 }
 
+pub mod hooks_config;
+pub mod hooks_engine;
 pub mod mcp_client;
 pub mod mcp_config;
 pub mod permission_prompt;
@@ -474,7 +476,9 @@ pub fn ask_user_tool_schema() -> serde_json::Value {
 
 pub fn plan_tool_description() -> &'static str {
     "Manage an ordered task plan. Use 'add' to create items, 'update' to change \
-     content/status/order, 'close' to mark done, 'list' to read the current plan."
+     content/status/order, 'close' to mark done, 'list' to read the current plan. \
+     'add'/'update'/'close' return only the single affected item (with its full \
+     content); use 'list' to read every item."
 }
 
 pub fn plan_tool_schema() -> serde_json::Value {

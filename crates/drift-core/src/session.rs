@@ -159,8 +159,6 @@ pub struct Session {
     pub last_context_tokens: u64,
     #[serde(skip)]
     pub plan: Vec<crate::plan::PlanItem>,
-    #[serde(skip)]
-    pub plan_carryover: bool,
     /// Auto-nudge settings for this session, at most one per condition
     /// (runtime-only, empty = disabled).
     #[serde(skip)]
@@ -193,7 +191,6 @@ impl Session {
             token_usage: SessionTokenUsage::default(),
             last_context_tokens: 0,
             plan: Vec::new(),
-            plan_carryover: false,
             nudges: Vec::new(),
             io_logged_fingerprints: Vec::new(),
         }
@@ -217,7 +214,6 @@ impl Session {
             token_usage: SessionTokenUsage::default(),
             last_context_tokens: 0,
             plan: Vec::new(),
-            plan_carryover: false,
             nudges: Vec::new(),
             io_logged_fingerprints: Vec::new(),
         }
@@ -935,7 +931,6 @@ impl SessionManager {
             );
         }
         let plan = store.load_plan().ok().unwrap_or_default();
-        let plan_carryover = crate::plan::has_open(&plan);
 
         let created_at = chrono::DateTime::parse_from_rfc3339(&metadata.created_at)
             .map(|dt| dt.timestamp() as u64)
@@ -954,7 +949,6 @@ impl SessionManager {
             token_usage: SessionTokenUsage::default(),
             last_context_tokens: 0,
             plan,
-            plan_carryover,
             nudges: Vec::new(),
             io_logged_fingerprints: Vec::new(),
         };
@@ -976,23 +970,25 @@ impl SessionManager {
         Ok(())
     }
 
-    /// Applies a plan op to the session, persists the plan, and returns the
-    /// sorted plan. An unknown-id op maps to `CoreError::PlanError`.
+    /// Applies a plan op to the session and persists the plan. Returns just
+    /// the affected item for `Add`/`Update`/`Close` (full content/status
+    /// included), or the full sorted plan for `List`. An unknown-id op maps
+    /// to `CoreError::PlanError`.
     pub async fn apply_plan_op(
         &self,
         id: &SessionId,
         op: crate::plan::PlanOp,
-    ) -> Result<Vec<crate::plan::PlanItem>, CoreError> {
+    ) -> Result<crate::plan::PlanOpResult, CoreError> {
         let mut sessions = self.sessions.write().await;
         let session =
             sessions.get_mut(id).ok_or_else(|| CoreError::SessionNotFound(id.0.clone()))?;
-        crate::plan::apply(&mut session.plan, op).map_err(CoreError::PlanError)?;
+        let result = crate::plan::apply(&mut session.plan, op).map_err(CoreError::PlanError)?;
         if let Some(ref store) = session.store
             && let Err(e) = store.save_plan(&session.plan)
         {
             tracing::warn!("Failed to persist plan for session {}: {}", id.0, e);
         }
-        Ok(crate::plan::sorted(&session.plan))
+        Ok(result)
     }
 
     /// Returns the session's plan, sorted by order then id.
@@ -1021,14 +1017,6 @@ impl SessionManager {
     pub async fn has_open_plan_items(&self, id: &SessionId) -> bool {
         let sessions = self.sessions.read().await;
         sessions.get(id).map(|s| crate::plan::has_open(&s.plan)).unwrap_or(false)
-    }
-
-    /// Sets the in-memory carryover flag (no persistence — derived on restore).
-    pub async fn set_plan_carryover(&self, id: &SessionId, value: bool) {
-        let mut sessions = self.sessions.write().await;
-        if let Some(session) = sessions.get_mut(id) {
-            session.plan_carryover = value;
-        }
     }
 
     /// Sets the session's auto-nudge configuration for `config.condition`,
@@ -1069,19 +1057,6 @@ impl SessionManager {
     pub async fn get_nudges(&self, id: &SessionId) -> Vec<NudgeConfig> {
         let sessions = self.sessions.read().await;
         sessions.get(id).map(|s| s.nudges.clone()).unwrap_or_default()
-    }
-
-    /// Reads the carryover flag and resets it to false. False when unknown.
-    pub async fn take_plan_carryover(&self, id: &SessionId) -> bool {
-        let mut sessions = self.sessions.write().await;
-        match sessions.get_mut(id) {
-            Some(session) => {
-                let v = session.plan_carryover;
-                session.plan_carryover = false;
-                v
-            }
-            None => false,
-        }
     }
 
     /// Lists all sessions persisted to disk for this manager's project.
@@ -2247,15 +2222,18 @@ steps:
         let mgr = SessionManager::new();
         let id = mgr.create_session("t".to_string()).await.id;
 
-        let plan = mgr
+        let result = mgr
             .apply_plan_op(
                 &id,
                 crate::plan::PlanOp::Add { content: "step one".into(), order: None },
             )
             .await
             .unwrap();
-        assert_eq!(plan.len(), 1);
-        assert_eq!(plan[0].content, "step one");
+        let added = match result {
+            crate::plan::PlanOpResult::Item(item) => item,
+            crate::plan::PlanOpResult::List(_) => panic!("Add must return a single Item"),
+        };
+        assert_eq!(added.content, "step one");
         assert!(mgr.has_open_plan_items(&id).await);
 
         mgr.apply_plan_op(&id, crate::plan::PlanOp::Close { id: 1 }).await.unwrap();
@@ -2274,16 +2252,6 @@ steps:
         let id = mgr.create_session("t".to_string()).await.id;
         let err = mgr.apply_plan_op(&id, crate::plan::PlanOp::Close { id: 99 }).await.unwrap_err();
         assert!(matches!(err, CoreError::PlanError(_)));
-    }
-
-    #[tokio::test]
-    async fn plan_carryover_take_resets_flag() {
-        let mgr = SessionManager::new();
-        let id = mgr.create_session("t".to_string()).await.id;
-        mgr.set_plan_carryover(&id, true).await;
-        assert!(mgr.take_plan_carryover(&id).await);
-        // Second take returns false — flag was reset.
-        assert!(!mgr.take_plan_carryover(&id).await);
     }
 
     #[tokio::test]
