@@ -32,8 +32,8 @@ use drift_tools::{
     AgentTool, CommandTool, DirectoryCreateTool, DirectoryListTool, FileAppendTool, FileCopyTool,
     FileDeleteTool, FileEditTool, FileExistsTool, FileGlobTool, FileGrepTool, FileInfoTool,
     FileMoveTool, FileReadTool, FileSearchTool, FileWriteTool, McpClientManager, McpServersConfig,
-    ReportFindingsTool, ScriptExecTool, ShellExecTool, SkillTool, ToolRegistry, WebCrawlTool,
-    WebDownloadTool, WebFetchTool,
+    MediaReadTool, ReportFindingsTool, ScriptExecTool, ShellExecTool, SkillTool, ToolRegistry,
+    WebCrawlTool, WebDownloadTool, WebFetchTool,
 };
 use std::error::Error;
 use std::sync::Arc;
@@ -446,6 +446,7 @@ pub(crate) fn build_tool_registry(
     tool_registry.register("file_read", FileReadTool);
     tool_registry.register("file_search", FileSearchTool);
     tool_registry.register("file_write", FileWriteTool);
+    tool_registry.register("media_read", MediaReadTool);
     tool_registry.register("script_exec", ScriptExecTool);
     tool_registry.register("shell_exec", ShellExecTool);
     tool_registry
@@ -1322,6 +1323,7 @@ mod tests {
             "file_read",
             "file_search",
             "file_write",
+            "media_read",
             "report_findings",
             "script_exec",
             "shell_exec",

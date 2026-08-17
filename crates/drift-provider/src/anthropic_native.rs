@@ -30,6 +30,7 @@ pub(crate) fn billing_header() -> String {
 pub(crate) fn set_cache_control(block: &mut NativeRequestBlock, cc: &CacheControl) {
     match block {
         NativeRequestBlock::Text { cache_control, .. }
+        | NativeRequestBlock::Image { cache_control, .. }
         | NativeRequestBlock::ToolUse { cache_control, .. }
         | NativeRequestBlock::ToolResult { cache_control, .. } => {
             *cache_control = Some(cc.clone());
@@ -265,15 +266,27 @@ impl AnthropicNativeClient {
                     system = Some(blocks);
                 }
                 aisdk::core::messages::Message::User(u) => {
+                    // Images (if any) come first, text last -- matching the
+                    // ordering Anthropic's own vision docs use and the same
+                    // convention applied in aisdk's generic Anthropic
+                    // conversion.
+                    let mut blocks: Vec<NativeRequestBlock> = u
+                        .media
+                        .iter()
+                        .filter(|m| m.is_image())
+                        .map(|m| NativeRequestBlock::Image {
+                            source: NativeImageSource::base64(m.mime_type.clone(), m.data.clone()),
+                            cache_control: None,
+                        })
+                        .collect();
                     if !u.content.is_empty() {
-                        push_or_merge_native_blocks(
-                            &mut native_messages,
-                            "user",
-                            vec![NativeRequestBlock::Text {
-                                text: u.content.clone(),
-                                cache_control: None,
-                            }],
-                        );
+                        blocks.push(NativeRequestBlock::Text {
+                            text: u.content.clone(),
+                            cache_control: None,
+                        });
+                    }
+                    if !blocks.is_empty() {
+                        push_or_merge_native_blocks(&mut native_messages, "user", blocks);
                     }
                 }
                 aisdk::core::messages::Message::Assistant(a) => {
@@ -292,9 +305,28 @@ impl AnthropicNativeClient {
                     } else {
                         t.tool.id.clone()
                     };
-                    let (content, is_error) = match &t.output {
+                    let (text, is_error) = match &t.output {
                         Ok(v) => (serde_json::to_string(v).unwrap_or_default(), false),
                         Err(e) => (format!("Error: {e}"), true),
+                    };
+                    // A vision-capable tool (e.g. `media_read`) sets `media`
+                    // on its result so the image is embedded as a native
+                    // block inside this `tool_result`, alongside the
+                    // existing JSON text.
+                    let image_blocks: Vec<NativeToolResultBlock> = t
+                        .media
+                        .iter()
+                        .filter(|m| m.is_image())
+                        .map(|m| NativeToolResultBlock::Image {
+                            source: NativeImageSource::base64(m.mime_type.clone(), m.data.clone()),
+                        })
+                        .collect();
+                    let content = if image_blocks.is_empty() {
+                        NativeToolResultContent::Text(text)
+                    } else {
+                        let mut blocks = vec![NativeToolResultBlock::Text { text }];
+                        blocks.extend(image_blocks);
+                        NativeToolResultContent::Blocks(blocks)
                     };
                     push_or_merge_native_blocks(
                         &mut native_messages,
@@ -1141,6 +1173,14 @@ pub(crate) enum NativeRequestBlock {
         #[serde(skip_serializing_if = "Option::is_none")]
         cache_control: Option<CacheControl>,
     },
+    /// Inline base64 image content, e.g. from `UserMessage::media` or a
+    /// vision-capable tool's `ToolResultInfo::media`.
+    #[serde(rename = "image")]
+    Image {
+        source: NativeImageSource,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cache_control: Option<CacheControl>,
+    },
     #[serde(rename = "tool_use")]
     ToolUse {
         id: String,
@@ -1152,11 +1192,55 @@ pub(crate) enum NativeRequestBlock {
     #[serde(rename = "tool_result")]
     ToolResult {
         tool_use_id: String,
-        content: String,
+        content: NativeToolResultContent,
         is_error: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         cache_control: Option<CacheControl>,
     },
+}
+
+/// A `tool_result` block's `content`: plain text (the common case) or a list
+/// of text/image blocks, letting a vision-capable tool (e.g. `media_read`)
+/// embed an image directly in its result.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(untagged)]
+pub(crate) enum NativeToolResultContent {
+    Text(String),
+    Blocks(Vec<NativeToolResultBlock>),
+}
+
+impl From<String> for NativeToolResultContent {
+    fn from(value: String) -> Self {
+        Self::Text(value)
+    }
+}
+
+/// A single block inside a `tool_result`'s `content` array. Narrower than
+/// [`NativeRequestBlock`] -- Anthropic's `tool_result.content` only accepts
+/// `text`/`image`, not nested `tool_result`/`tool_use` blocks.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(tag = "type")]
+pub(crate) enum NativeToolResultBlock {
+    #[serde(rename = "text")]
+    Text { text: String },
+    #[serde(rename = "image")]
+    Image { source: NativeImageSource },
+}
+
+/// A base64-encoded image source, mirroring Anthropic's `image` content
+/// block shape: `{"type": "base64", "media_type": "...", "data": "..."}`.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub(crate) struct NativeImageSource {
+    #[serde(rename = "type")]
+    pub source_type: String,
+    pub media_type: String,
+    pub data: String,
+}
+
+impl NativeImageSource {
+    pub fn base64(media_type: impl Into<String>, data: impl Into<String>) -> Self {
+        Self { source_type: "base64".to_string(), media_type: media_type.into(), data: data.into() }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -1623,6 +1707,7 @@ mod tests {
             Message::Tool(ToolResultInfo {
                 tool: ToolDetails { name: "read".into(), id: "call-9".into() },
                 output: Ok(serde_json::json!({"content": "file body"})),
+                ..Default::default()
             }),
         ];
 
@@ -1633,6 +1718,55 @@ mod tests {
         let blocks = json.as_array().expect("tool result content is a block array");
         assert_eq!(blocks[0]["type"], "tool_result");
         assert_eq!(blocks[0]["tool_use_id"], "call-9");
+    }
+
+    #[test]
+    fn build_request_user_message_with_image_media_emits_image_then_text_blocks() {
+        use aisdk::core::messages::{MediaContent, Message, UserMessage};
+
+        let client = make_client();
+        let messages: Messages = vec![Message::User(UserMessage::with_media(
+            "what is this?",
+            vec![MediaContent::new("aGVsbG8=", "image/png")],
+        ))];
+
+        let request = client.build_request(&messages, None, false, None, None);
+        let user_msg = &request.messages[0];
+        let json = serde_json::to_value(&user_msg.content).expect("content serializes");
+        let blocks = json.as_array().expect("block array");
+        assert_eq!(blocks.len(), 2, "image block + text block");
+        assert_eq!(blocks[0]["type"], "image");
+        assert_eq!(blocks[0]["source"]["type"], "base64");
+        assert_eq!(blocks[0]["source"]["media_type"], "image/png");
+        assert_eq!(blocks[0]["source"]["data"], "aGVsbG8=");
+        assert_eq!(blocks[1]["type"], "text");
+        assert_eq!(blocks[1]["text"], "what is this?");
+    }
+
+    #[test]
+    fn build_request_tool_result_with_image_media_embeds_image_block() {
+        use aisdk::core::messages::MediaContent;
+        use aisdk::core::messages::Message;
+        use aisdk::core::tools::{ToolDetails, ToolResultInfo};
+
+        let client = make_client();
+        let messages: Messages = vec![Message::Tool(ToolResultInfo {
+            tool: ToolDetails { name: "media_read".into(), id: "call-1".into() },
+            output: Ok(serde_json::json!({"path": "photo.png"})),
+            media: vec![MediaContent::new("aW1hZ2U=", "image/jpeg")],
+        })];
+
+        let request = client.build_request(&messages, None, false, None, None);
+        let user_msg = &request.messages[0];
+        let json = serde_json::to_value(&user_msg.content).expect("content serializes");
+        let blocks = json.as_array().expect("block array");
+        assert_eq!(blocks[0]["type"], "tool_result");
+        let inner = blocks[0]["content"].as_array().expect("tool_result content is a block array");
+        assert_eq!(inner.len(), 2, "text block + image block");
+        assert_eq!(inner[0]["type"], "text");
+        assert_eq!(inner[1]["type"], "image");
+        assert_eq!(inner[1]["source"]["media_type"], "image/jpeg");
+        assert_eq!(inner[1]["source"]["data"], "aW1hZ2U=");
     }
 
     #[test]
@@ -1806,6 +1940,7 @@ mod tests {
             Message::Tool(ToolResultInfo {
                 tool: ToolDetails { name: "search".into(), id: String::new() },
                 output: Ok(serde_json::json!("done")),
+                ..Default::default()
             }),
         ];
 

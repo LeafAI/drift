@@ -2647,6 +2647,7 @@ mod tests {
         let result = ToolResultInfo {
             tool: ToolDetails { name: "search".into(), id: "call-1".into() },
             output: Ok(serde_json::json!({ "hits": 3 })),
+            ..Default::default()
         };
 
         let chunks = vec![
