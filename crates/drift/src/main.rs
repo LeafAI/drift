@@ -543,15 +543,16 @@ async fn run_acp(args: AcpArgs) -> Result<(), Box<dyn Error>> {
     let stream = args.stream || cfg.stream;
 
     // Apply profiles before building the provider client (env vars must be set
-    // before reqwest::ClientBuilder reads them).
+    // before reqwest::ClientBuilder reads them). The provider's own
+    // `profiles:` list applies by default; CLI `--profiles` are merged after
+    // it and win on field collisions.
+    let provider_name = cfg.resolve_provider(args.provider.as_deref());
     let (profile_http_proxy, profile_https_proxy, profile_env) =
-        cfg.resolve_profiles(&args.profiles)?;
+        cfg.resolve_provider_profiles(&provider_name, &args.profiles)?;
     for (k, v) in &profile_env {
         // SAFETY: called early in startup before any threads read these vars.
         unsafe { std::env::set_var(k, v) };
     }
-
-    let provider_name = cfg.resolve_provider(args.provider.as_deref());
     let provider_type = cfg
         .providers
         .get(&provider_name)
