@@ -218,6 +218,14 @@ pub struct ProviderConfig {
     #[serde(default)]
     pub anthropic_beta: Option<String>,
 
+    /// Named profiles applied by default whenever this provider is selected.
+    /// Merged left-to-right before any CLI `--profiles` (which are appended
+    /// after these and therefore win on field collisions). Each name must
+    /// exist in the top-level `profiles:` map — an unknown name is a startup
+    /// error, same as an unknown `--profiles` name.
+    #[serde(default)]
+    pub profiles: Vec<String>,
+
     /// Per-provider compaction policy overrides. Any field left unset here
     /// inherits the corresponding value from the global `compaction:` block
     /// (see [`DriftConfig::resolve_compaction`]).
@@ -590,6 +598,24 @@ impl DriftConfig {
             merged_env.extend(p.env.clone());
         }
         Ok((http_proxy, https_proxy, merged_env))
+    }
+
+    /// Resolves the profiles to apply for `provider`: the provider's own
+    /// `profiles:` list (its defaults, applied first) followed by any CLI
+    /// `--profiles` names. Since [`resolve_profiles`](Self::resolve_profiles)
+    /// merges left-to-right with later entries winning on field collisions,
+    /// an explicit `--profiles` flag always overrides the provider's
+    /// defaults. Validation of the names themselves happens in
+    /// `resolve_profiles` (unknown name → startup error).
+    pub fn resolve_provider_profiles(
+        &self,
+        provider: &str,
+        cli_profiles: &[String],
+    ) -> Result<ResolvedProfiles, String> {
+        let mut names: Vec<String> =
+            self.providers.get(provider).map(|p| p.profiles.clone()).unwrap_or_default();
+        names.extend(cli_profiles.iter().cloned());
+        self.resolve_profiles(&names)
     }
 }
 
@@ -1061,5 +1087,95 @@ profiles:
     fn test_no_profiles_section_defaults_to_empty_map() {
         let cfg = DriftConfig::default();
         assert!(cfg.profiles.is_empty());
+    }
+
+    #[test]
+    fn test_provider_config_parses_profiles_list() {
+        let yaml = r#"
+providers:
+  deepseek:
+    model: "deepseek-chat"
+    profiles: [cn]
+profiles:
+  cn:
+    http_proxy: "http://127.0.0.1:7890"
+"#;
+        let cfg: DriftConfig = serde_yaml::from_str(yaml).unwrap();
+        assert_eq!(cfg.providers["deepseek"].profiles, vec!["cn".to_string()]);
+    }
+
+    #[test]
+    fn test_provider_config_profiles_defaults_to_empty() {
+        let yaml = "providers:\n  openai:\n    model: \"gpt-4\"\n";
+        let cfg: DriftConfig = serde_yaml::from_str(yaml).unwrap();
+        assert!(cfg.providers["openai"].profiles.is_empty());
+    }
+
+    #[test]
+    fn test_resolve_provider_profiles_applies_provider_default() {
+        let yaml = r#"
+providers:
+  deepseek:
+    profiles: [cn]
+profiles:
+  cn:
+    http_proxy: "http://127.0.0.1:7890"
+    env:
+      NO_PROXY: "localhost"
+"#;
+        let cfg: DriftConfig = serde_yaml::from_str(yaml).unwrap();
+        let (hp, hsp, env) =
+            cfg.resolve_provider_profiles("deepseek", &[]).expect("should resolve");
+        assert_eq!(hp.as_deref(), Some("http://127.0.0.1:7890"));
+        assert!(hsp.is_none());
+        assert_eq!(env.get("NO_PROXY").map(|s| s.as_str()), Some("localhost"));
+    }
+
+    #[test]
+    fn test_resolve_provider_profiles_cli_overrides_provider_default() {
+        // CLI --profiles are merged after the provider's own list, so they
+        // win on field collisions (left-to-right merge semantics).
+        let yaml = r#"
+providers:
+  deepseek:
+    profiles: [cn]
+profiles:
+  cn:
+    http_proxy: "http://cn:1111"
+    env:
+      KEY: "from-cn"
+      CN_ONLY: "kept"
+  direct:
+    http_proxy: "http://direct:2222"
+    env:
+      KEY: "from-direct"
+"#;
+        let cfg: DriftConfig = serde_yaml::from_str(yaml).unwrap();
+        let (hp, _hsp, env) =
+            cfg.resolve_provider_profiles("deepseek", &["direct".into()]).expect("should resolve");
+        assert_eq!(hp.as_deref(), Some("http://direct:2222"));
+        assert_eq!(env.get("KEY").map(|s| s.as_str()), Some("from-direct"));
+        // Non-colliding fields from the provider's default profile survive.
+        assert_eq!(env.get("CN_ONLY").map(|s| s.as_str()), Some("kept"));
+    }
+
+    #[test]
+    fn test_resolve_provider_profiles_unknown_provider_default_errors() {
+        let yaml = "providers:\n  broken:\n    profiles: [missing]\n";
+        let cfg: DriftConfig = serde_yaml::from_str(yaml).unwrap();
+        let err = cfg.resolve_provider_profiles("broken", &[]).expect_err("should fail");
+        assert!(err.contains("missing"), "got: {err}");
+    }
+
+    #[test]
+    fn test_resolve_provider_profiles_unknown_provider_has_no_defaults() {
+        // A provider absent from the config (e.g. a bare type name like
+        // `openai` passed via --provider) contributes no default profiles;
+        // CLI --profiles still apply.
+        let yaml = "profiles:\n  cn:\n    http_proxy: \"http://127.0.0.1:7890\"\n";
+        let cfg: DriftConfig = serde_yaml::from_str(yaml).unwrap();
+        let (hp, _hsp, _env) =
+            cfg.resolve_provider_profiles("openai", &["cn".into()]).expect("should resolve");
+        assert_eq!(hp.as_deref(), Some("http://127.0.0.1:7890"));
     }
 }
