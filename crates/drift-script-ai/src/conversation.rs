@@ -335,8 +335,10 @@ impl Conversation {
                 return self.send_with_history(tools, was_compacted).await;
             }
             DriftValue::String(s) => {
-                let msgs =
-                    vec![Message::User(aisdk::core::UserMessage { content: s.as_ref().clone() })];
+                let msgs = vec![Message::User(aisdk::core::UserMessage {
+                    content: s.as_ref().clone(),
+                    media: Vec::new(),
+                })];
                 let mut msg_obj = HashMap::new();
                 msg_obj
                     .insert("role".to_string(), DriftValue::String(Arc::new("user".to_string())));
@@ -863,8 +865,10 @@ impl Conversation {
                 "system" => messages.push(Message::System(aisdk::core::SystemMessage {
                     content: msg.content.clone(),
                 })),
-                "user" => messages
-                    .push(Message::User(aisdk::core::UserMessage { content: msg.content.clone() })),
+                "user" => messages.push(Message::User(aisdk::core::UserMessage {
+                    content: msg.content.clone(),
+                    media: Vec::new(),
+                })),
                 "assistant" => {
                     if let Some(ref reasoning) = msg.reasoning_content {
                         // Emit ONE message with reasoning + text + all tool_calls.
@@ -920,6 +924,7 @@ impl Conversation {
                         id: msg.tool_call_id.clone().unwrap_or_default(),
                     },
                     output: Ok(serde_json::json!({"content": msg.content})),
+                    media: Vec::new(),
                 })),
                 _ => {}
             }

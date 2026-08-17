@@ -187,6 +187,7 @@ pub use tools::file_ops::{
     FileAppendTool, FileCopyTool, FileDeleteTool, FileEditTool, FileExistsTool, FileGlobTool,
     FileMoveTool,
 };
+pub use tools::media::MediaReadTool;
 pub use tools::plugin_tools::{AgentTool, CommandTool};
 pub use tools::script::ScriptExecTool;
 pub use tools::shell::ShellExecTool;

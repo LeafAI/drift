@@ -135,6 +135,7 @@ fn synthetic_result(msg: &Message, call_id: &str) -> Message {
         output: Ok(serde_json::Value::String(
             "(tool result missing from session history — the call was interrupted)".to_string(),
         )),
+        ..Default::default()
     })
 }
 
@@ -279,6 +280,7 @@ mod tests {
         Message::Tool(ToolResultInfo {
             tool: ToolDetails { name: name.to_string(), id: id.to_string() },
             output: Ok(serde_json::Value::String("ok".to_string())),
+            ..Default::default()
         })
     }
 

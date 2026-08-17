@@ -169,6 +169,15 @@ pub struct StoredToolCall {
 /// Serializable message for session persistence.
 ///
 /// Mirrors `aisdk::core::messages::Message` but with serde derives for JSON I/O.
+///
+/// Deliberately does NOT mirror `Message::User`'s/`ToolResultInfo`'s `media`
+/// field: an image/media attachment can be arbitrarily large (a screenshot
+/// easily runs to hundreds of KB of base64), and persisting it on every
+/// save would bloat `messages.json` for what is normally a one-turn,
+/// throwaway attachment. A restored session's `User`/`Tool` messages
+/// therefore always have empty media, even if the original turn carried an
+/// image -- the text/JSON description of what was attached (if the tool or
+/// prompt included one) survives; the pixels don't.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "role")]
 pub enum StoredMessage {
@@ -362,6 +371,11 @@ impl StoredMessage {
                         Some(msg) => Err(aisdk::error::Error::ToolCallError(msg.clone())),
                         None => Ok(output.clone()),
                     },
+                    // Media is never persisted (see the module doc on
+                    // `StoredMessage`) -- a restored tool result's media is
+                    // always empty, even if the original call attached an
+                    // image.
+                    media: Vec::new(),
                 })
             }
         }
@@ -1572,6 +1586,50 @@ mod tests {
     }
 
     #[test]
+    fn test_stored_message_user_media_is_never_persisted() {
+        let msg = Message::User(UserMessage::with_media(
+            "what is this?",
+            vec![aisdk::core::messages::MediaContent::new("aGVsbG8=", "image/png")],
+        ));
+        let stored = StoredMessage::from(&msg);
+
+        // The base64 payload must never reach the serialized YAML/JSON form.
+        let yaml = serde_yaml::to_string(&stored).unwrap();
+        assert!(!yaml.contains("aGVsbG8="), "media data leaked into persisted form: {yaml}");
+        assert!(!yaml.contains("media"), "media field leaked into persisted form: {yaml}");
+
+        let restored = stored.to_aisdk_message();
+        match restored {
+            Message::User(u) => {
+                assert_eq!(u.content, "what is this?", "text content still round-trips");
+                assert!(u.media.is_empty(), "a restored session's media must always be empty");
+            }
+            _ => panic!("Expected User message"),
+        }
+    }
+
+    #[test]
+    fn test_stored_message_tool_media_is_never_persisted() {
+        let mut result = ToolResultInfo::new("media_read");
+        result.tool = ToolDetails { name: "media_read".to_string(), id: "call-1".to_string() };
+        result.output = Ok(serde_json::json!({"path": "photo.png"}));
+        result.media = vec![aisdk::core::messages::MediaContent::new("aW1hZ2U=", "image/jpeg")];
+        let msg = Message::Tool(result);
+        let stored = StoredMessage::from(&msg);
+
+        let yaml = serde_yaml::to_string(&stored).unwrap();
+        assert!(!yaml.contains("aW1hZ2U="), "media data leaked into persisted form: {yaml}");
+
+        let restored = stored.to_aisdk_message();
+        match restored {
+            Message::Tool(t) => {
+                assert!(t.media.is_empty(), "a restored tool result's media must always be empty");
+            }
+            _ => panic!("Expected Tool message"),
+        }
+    }
+
+    #[test]
     fn test_stored_message_assistant_text_roundtrip() {
         let msg = Message::Assistant(AssistantMessage::new(
             LanguageModelResponseContentType::Text("response".to_string()),
@@ -1625,6 +1683,7 @@ mod tests {
         let msg = Message::Tool(ToolResultInfo {
             tool: ToolDetails { name: "file_read".to_string(), id: "call-1".to_string() },
             output: Ok(serde_json::json!({"content": "file content"})),
+            ..Default::default()
         });
         let stored = StoredMessage::from(&msg);
         let restored = stored.to_aisdk_message();
@@ -1644,6 +1703,7 @@ mod tests {
         let msg = Message::Tool(ToolResultInfo {
             tool: ToolDetails { name: "file_write".to_string(), id: "call-9".to_string() },
             output: Err(aisdk::error::Error::ToolCallError("Permission denied".to_string())),
+            ..Default::default()
         });
         let stored = StoredMessage::from(&msg);
         match &stored {
@@ -1708,6 +1768,7 @@ mod tests {
             Message::Tool(ToolResultInfo {
                 tool: ToolDetails { name: "get_weather".to_string(), id: "call-xyz".to_string() },
                 output: Ok(serde_json::json!({"temp": "72F"})),
+                ..Default::default()
             }),
         ];
 

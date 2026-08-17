@@ -264,6 +264,29 @@ fn extract_text_from_prompt(blocks: &[ContentBlock]) -> String {
         .join("\n")
 }
 
+/// Extracts media attachments (images, audio) from a list of ContentBlocks,
+/// for a client that pastes/attaches a file directly into a `session/prompt`
+/// (e.g. a screenshot) rather than the model reading one via a tool. Only
+/// `ContentBlock::Image`/`Audio` carry inline base64 data ACP-side;
+/// `ResourceLink`/`Resource` (references to content the agent would have to
+/// fetch separately) are out of scope for this pass.
+fn extract_media_from_prompt(blocks: &[ContentBlock]) -> Vec<aisdk::core::messages::MediaContent> {
+    blocks
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Image(img) => Some(aisdk::core::messages::MediaContent::new(
+                img.data.clone(),
+                img.mime_type.clone(),
+            )),
+            ContentBlock::Audio(audio) => Some(aisdk::core::messages::MediaContent::new(
+                audio.data.clone(),
+                audio.mime_type.clone(),
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
 /// Builds a compact project layout tree of the current directory for the
 /// system prompt, so the LLM knows the file structure without probing.
 pub(crate) fn project_layout() -> String {
@@ -458,6 +481,125 @@ async fn run_post_tool_use_hook(
         }),
     };
     ToolResult { content, ..result }
+}
+
+/// Builds the JSON payload sent to `SessionStart`/`SessionEnd`/
+/// `UserPromptSubmit`/`Stop` hooks: the common fields every event carries.
+/// These four events have no matcher concept (unlike `PreToolUse`/
+/// `PostToolUse`'s tool name), so `run_hooks` is always called for them with
+/// an empty matcher target, and per-event extra fields are merged in by the
+/// caller via `extra`.
+fn lifecycle_hook_input(
+    session_id: &DriftSessionId,
+    cwd: &std::path::Path,
+    event: HookEvent,
+    extra: serde_json::Value,
+) -> serde_json::Value {
+    let mut input = serde_json::json!({
+        "session_id": session_id.0,
+        "cwd": cwd.to_string_lossy(),
+        "hook_event_name": event.as_str(),
+    });
+    if let (Some(obj), Some(extra_obj)) = (input.as_object_mut(), extra.as_object()) {
+        obj.extend(extra_obj.clone());
+    }
+    input
+}
+
+/// Fires `SessionStart` hooks for `session_id`, best-effort: failures and
+/// non-`None` decisions are logged but never block session creation/restore
+/// (unlike `PreToolUse`, there is no tool call here to deny -- a session
+/// simply starting is not an action a hook can veto in v1).
+async fn run_session_start_hook(
+    hooks: &drift_tools::hooks_config::HooksConfig,
+    session_id: &DriftSessionId,
+    source: &str,
+) {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    let input = lifecycle_hook_input(
+        session_id,
+        &cwd,
+        HookEvent::SessionStart,
+        serde_json::json!({ "source": source }),
+    );
+    let outcome = run_hooks(hooks, HookEvent::SessionStart, "", &input).await;
+    if !matches!(outcome.decision, HookDecision::None) {
+        tracing::debug!(
+            "SessionStart hook returned {:?} for session {} (source={}); \
+             SessionStart decisions are informational only in v1",
+            outcome.decision,
+            session_id.0,
+            source
+        );
+    }
+}
+
+/// Fires `SessionEnd` hooks for `session_id`, best-effort: same
+/// no-veto-power rationale as [`run_session_start_hook`] -- a session is
+/// already closing by the time this runs.
+async fn run_session_end_hook(
+    hooks: &drift_tools::hooks_config::HooksConfig,
+    session_id: &DriftSessionId,
+    reason: &str,
+) {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    let input = lifecycle_hook_input(
+        session_id,
+        &cwd,
+        HookEvent::SessionEnd,
+        serde_json::json!({ "reason": reason }),
+    );
+    run_hooks(hooks, HookEvent::SessionEnd, "", &input).await;
+}
+
+/// Fires `UserPromptSubmit` hooks before a prompt is added to the session's
+/// history. Unlike `SessionStart`/`SessionEnd`, this *can* veto: a `Deny`
+/// decision blocks the turn from ever starting (mirrors `PreToolUse`'s
+/// blocking contract, applied to the user's message instead of a tool
+/// call), returning the hook's reason as the turn's reply text. Any
+/// `additional_context` is appended to the prompt text before it is used,
+/// so hooks can inject context (e.g. current git branch, active ticket)
+/// without the model needing to call a tool for it.
+async fn run_user_prompt_submit_hook(
+    hooks: &drift_tools::hooks_config::HooksConfig,
+    session_id: &DriftSessionId,
+    cwd: &std::path::Path,
+    prompt: &str,
+) -> Result<String, String> {
+    let input = lifecycle_hook_input(
+        session_id,
+        cwd,
+        HookEvent::UserPromptSubmit,
+        serde_json::json!({ "prompt": prompt }),
+    );
+    let outcome = run_hooks(hooks, HookEvent::UserPromptSubmit, "", &input).await;
+    if let HookDecision::Deny { reason } = outcome.decision {
+        return Err(format!("prompt blocked by a user-prompt-submit hook: \"{reason}\""));
+    }
+    if outcome.additional_context.is_empty() {
+        return Ok(prompt.to_string());
+    }
+    let extra = outcome.additional_context.join("\n");
+    Ok(format!("{prompt}\n\n[hook context]\n{extra}"))
+}
+
+/// Fires `Stop` hooks when a turn would otherwise end (no more tool calls
+/// queued). A `Deny` decision (mirrors Claude Code's exit-2/`block`
+/// contract) means "don't stop yet": the caller should keep the turn going
+/// by re-querying with the hook's reason as a fresh user message, the same
+/// continuation mechanism `/nudge plan-not-empty` uses. Returns `Some(reason)`
+/// to continue, `None` to let the turn end normally.
+async fn run_stop_hook(
+    hooks: &drift_tools::hooks_config::HooksConfig,
+    session_id: &DriftSessionId,
+) -> Option<String> {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    let input = lifecycle_hook_input(session_id, &cwd, HookEvent::Stop, serde_json::json!({}));
+    let outcome = run_hooks(hooks, HookEvent::Stop, "", &input).await;
+    match outcome.decision {
+        HookDecision::Deny { reason } => Some(reason),
+        _ => None,
+    }
 }
 
 /// Builds a `_meta` map carrying the tool's raw name under `toolName`. ACP's
@@ -701,8 +843,25 @@ impl ToolResultSpill {
     /// returning the (possibly rewritten) result. Write failures degrade to
     /// keeping the original content inline: losing the output is worse than
     /// an oversized message.
+    ///
+    /// A top-level `media` array (the convention `media_read` and any other
+    /// vision-capable tool use — see `Self::extract_tool_media`) is excluded
+    /// from both the size check and the spilled file: it's about to be
+    /// lifted onto `ToolResultInfo::media` and sent as a native image
+    /// content block, not read back as JSON text, so counting its base64
+    /// bulk against the inline budget would spill (and destroy) the image
+    /// on every real photo — undermining the whole point of attaching one.
     fn apply(&self, result: ToolResult) -> ToolResult {
-        let serialized = match serde_json::to_string(&result.content) {
+        let (measured, media) = match &result.content {
+            serde_json::Value::Object(obj) if obj.contains_key("media") => {
+                let mut rest = obj.clone();
+                let media = rest.remove("media");
+                (serde_json::Value::Object(rest), media)
+            }
+            other => (other.clone(), None),
+        };
+
+        let serialized = match serde_json::to_string(&measured) {
             Ok(s) => s,
             Err(_) => return result,
         };
@@ -718,7 +877,7 @@ impl ToolResultSpill {
             ),
         };
         let path = self.outputs_dir.join(file_name);
-        let body = match &result.content {
+        let body = match &measured {
             serde_json::Value::String(s) => s.clone(),
             other => serde_json::to_string_pretty(other).unwrap_or(serialized),
         };
@@ -739,7 +898,16 @@ impl ToolResultSpill {
             format_with_thousands_separators(byte_count),
             path.display()
         );
-        ToolResult { content: serde_json::Value::String(pointer), ..result }
+        // The pointer replaces only the measured (non-media) text; a
+        // `media` array, if present, survives untouched so the image is
+        // still delivered.
+        let content = match media {
+            Some(media) => {
+                serde_json::json!({ "note": pointer, "media": media })
+            }
+            None => serde_json::Value::String(pointer),
+        };
+        ToolResult { content, ..result }
     }
 }
 
@@ -1297,7 +1465,10 @@ impl AcpServer {
         // Pass tool docs to the provider for separate cached system block.
         let mut provider = state.provider.lock().await;
         provider.set_tool_documentation(tool_docs);
+        drop(provider);
         info!("Creating new session: {}", session.id.0);
+
+        run_session_start_hook(&state.hooks, &DriftSessionId(session.id.0.clone()), "new").await;
 
         let acp_session_id: SessionId = session.id.0.clone().into();
         let _ = responder.respond(NewSessionResponse::new(acp_session_id.clone()));
@@ -1328,6 +1499,7 @@ impl AcpServer {
             // system message here so a resumed session is never sent without
             // one.
             Self::ensure_system_message(state, &session_id).await;
+            run_session_start_hook(&state.hooks, &session_id, "resume").await;
             return;
         }
 
@@ -1345,6 +1517,7 @@ impl AcpServer {
         state.memory.new_session(&cwd, raw_id).await;
 
         Self::ensure_system_message(state, &session_id).await;
+        run_session_start_hook(&state.hooks, &session_id, "new").await;
     }
 
     /// Injects the active agent's system prompt (with layered memory) into
@@ -1470,6 +1643,7 @@ impl AcpServer {
         responder: agent_client_protocol::Responder<CloseSessionResponse>,
     ) {
         let session_id = DriftSessionId(req.session_id.0.to_string());
+        run_session_end_hook(&state.hooks, &session_id, "close").await;
         if let Err(e) = state.session_manager.close_session(&session_id).await {
             tracing::warn!("Failed to close session {}: {}", session_id.0, e);
         }
@@ -1680,6 +1854,13 @@ impl AcpServer {
         // through (or, with no `description`, ends the turn immediately
         // after switching — there is nothing to run yet).
         let raw_prompt_text = extract_text_from_prompt(&req.prompt);
+        // Client-attached media (e.g. a pasted screenshot): collected once,
+        // up front, and carried through to the real user message below
+        // regardless of which text-resolution branch (plain prompt vs.
+        // `/skill:`/`/cmd:`/`/agent:`) ends up supplying the final prompt
+        // text — an attached image is part of the turn's input either way,
+        // not tied to which text path produced the accompanying words.
+        let prompt_media = extract_media_from_prompt(&req.prompt);
         let mut plugin_prompt_override: Option<String> = None;
         if let Some(parsed) = crate::plugin_invoke::parse(&raw_prompt_text) {
             match parsed.and_then(|inv| crate::plugin_invoke::resolve(&inv)) {
@@ -1803,6 +1984,31 @@ impl AcpServer {
         // plain prompt (or a failed/absent invocation, already handled above)
         // uses the raw text as before.
         let user_text = plugin_prompt_override.unwrap_or(raw_prompt_text);
+
+        // UserPromptSubmit hooks: run before the prompt becomes part of the
+        // conversation. A `deny` decision blocks the turn from ever starting,
+        // ending it immediately with the hook's reason as the reply (mirrors
+        // a slash-command usage error above -- no LLM call, no history
+        // mutation). `additional_context` is folded into the prompt text on
+        // success, so hooks can inject context without a tool call.
+        let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        let user_text =
+            match run_user_prompt_submit_hook(&state.hooks, &session_id, &cwd, &user_text).await {
+                Ok(text) => text,
+                Err(reason) => {
+                    let notification = SessionNotification::new(
+                        req.session_id.clone(),
+                        SessionUpdate::AgentMessageChunk(ContentChunk::new(
+                            create_text_content_block(reason),
+                        )),
+                    );
+                    if let Err(e) = connection.send_notification(notification) {
+                        error!("Failed to send user-prompt-submit hook denial reply: {}", e);
+                    }
+                    let _ = responder.respond(PromptResponse::new(StopReason::EndTurn));
+                    return;
+                }
+            };
 
         // Set up ACP session context so scripts can use acp.send() / acp.receive()
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1990,11 +2196,15 @@ impl AcpServer {
         // message prefill. The conversation must end with a user message."
         // Inside the guard, this message is guaranteed to be the history's
         // tail when generation begins.
-        if let Err(e) = state
-            .session_manager
-            .add_message(&session_id, Message::User(user_text.clone().into()))
-            .await
-        {
+        let user_message = if prompt_media.is_empty() {
+            Message::User(user_text.clone().into())
+        } else {
+            Message::User(aisdk::core::messages::UserMessage::with_media(
+                user_text.clone(),
+                prompt_media.clone(),
+            ))
+        };
+        if let Err(e) = state.session_manager.add_message(&session_id, user_message).await {
             tracing::warn!("Failed to add message for session {}: {}", session_id.0, e);
         }
 
@@ -2450,6 +2660,20 @@ impl AcpServer {
                         )
                         .await?;
                     continue; // re-query the LLM, once
+                }
+
+                // `Stop` hooks: the turn is about to end with no more tool
+                // calls queued and no nudge configured to keep it going. A
+                // hook `deny` (Claude Code's exit-2/`block` contract) means
+                // "don't stop yet" -- reuse the same nudge-continuation
+                // mechanism as `/nudge plan-not-empty` to re-query with the
+                // hook's reason as a fresh user message, rather than ending.
+                if let Some(reason) = run_stop_hook(&state.hooks, session_id).await {
+                    state
+                        .session_manager
+                        .add_message(session_id, Message::User(reason.into()))
+                        .await?;
+                    continue; // re-query the LLM per the hook's request
                 }
 
                 // A response with no text, no reasoning, no tool calls AND no
@@ -4049,6 +4273,16 @@ impl AcpServer {
     }
 
     /// Creates an aisdk Tool message from our ToolResult.
+    ///
+    /// A successful result whose JSON output carries a top-level `media`
+    /// array (the convention `media_read` and any future vision-capable
+    /// tool use — see `drift_tools::tools::media::MediaReadTool`) is split:
+    /// `media` is lifted into `ToolResultInfo::media` so provider
+    /// conversions embed it as a native image content block, and the field
+    /// is removed from the JSON `output` sent alongside it -- otherwise the
+    /// same base64 payload would be duplicated in both the text and image
+    /// parts of the `tool_result`, wasting tokens on a copy the model never
+    /// reads as text.
     fn create_tool_message(result: &ToolResult) -> Message {
         let mut tool_info = AisdkToolResultInfo::new(&result.name);
         if let Some(id) = &result.id {
@@ -4056,10 +4290,44 @@ impl AcpServer {
         }
         if result.is_error {
             tool_info.output(serde_json::json!({ "error": result.content }));
-        } else {
-            tool_info.output(result.content.clone());
+            return Message::Tool(tool_info);
         }
+
+        let mut content = result.content.clone();
+        if let Some(media) = Self::extract_tool_media(&mut content) {
+            tool_info.media(media);
+        }
+        tool_info.output(content);
         Message::Tool(tool_info)
+    }
+
+    /// Removes and converts a top-level `media: [{data, mime_type}, ...]`
+    /// array from `content` in place, returning the converted attachments
+    /// (or `None` when absent/malformed — a tool result without this exact
+    /// shape is left completely untouched, `content` included).
+    fn extract_tool_media(
+        content: &mut serde_json::Value,
+    ) -> Option<Vec<aisdk::core::messages::MediaContent>> {
+        let obj = content.as_object_mut()?;
+        let raw = obj.remove("media")?;
+        let media: Vec<aisdk::core::messages::MediaContent> = raw
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| {
+                let data = entry.get("data")?.as_str()?;
+                let mime_type = entry.get("mime_type")?.as_str()?;
+                Some(aisdk::core::messages::MediaContent::new(data, mime_type))
+            })
+            .collect();
+        if media.is_empty() {
+            // Nothing usable was extracted (not an array, or every entry was
+            // malformed): put `media` back rather than silently dropping the
+            // field the caller might still want to see as plain JSON text.
+            obj.insert("media".to_string(), raw);
+            return None;
+        }
+        Some(media)
     }
 
     /// Builds and sends a per-turn `SessionUpdate::UsageUpdate` notification.
@@ -5276,6 +5544,7 @@ impl AcpServer {
         let mut extended_messages = messages.clone();
         extended_messages.push(Message::User(aisdk::core::UserMessage {
             content: goal_check_prompt.to_string(),
+            media: Vec::new(),
         }));
 
         let response = {
@@ -6359,6 +6628,49 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_extract_media_from_prompt_empty_for_text_only_blocks() {
+        let blocks = vec![create_text_content_block("just text".to_string())];
+        let media = extract_media_from_prompt(&blocks);
+        assert!(media.is_empty());
+    }
+
+    #[test]
+    fn test_extract_media_from_prompt_collects_image_blocks() {
+        use agent_client_protocol::schema::v1::ImageContent;
+        let blocks = vec![
+            create_text_content_block("what is this?".to_string()),
+            ContentBlock::Image(ImageContent::new("aGVsbG8=", "image/png")),
+        ];
+        let media = extract_media_from_prompt(&blocks);
+        assert_eq!(media.len(), 1);
+        assert_eq!(media[0].data, "aGVsbG8=");
+        assert_eq!(media[0].mime_type, "image/png");
+    }
+
+    #[test]
+    fn test_extract_media_from_prompt_collects_multiple_images_in_order() {
+        use agent_client_protocol::schema::v1::ImageContent;
+        let blocks = vec![
+            ContentBlock::Image(ImageContent::new("aW1hZ2Ux", "image/png")),
+            ContentBlock::Image(ImageContent::new("aW1hZ2Uy", "image/jpeg")),
+        ];
+        let media = extract_media_from_prompt(&blocks);
+        assert_eq!(media.len(), 2);
+        assert_eq!(media[0].mime_type, "image/png");
+        assert_eq!(media[1].mime_type, "image/jpeg");
+    }
+
+    #[test]
+    fn test_extract_media_from_prompt_collects_audio_blocks() {
+        use agent_client_protocol::schema::v1::AudioContent;
+        let blocks = vec![ContentBlock::Audio(AudioContent::new("YXVkaW8=", "audio/wav"))];
+        let media = extract_media_from_prompt(&blocks);
+        assert_eq!(media.len(), 1);
+        assert_eq!(media[0].data, "YXVkaW8=");
+        assert_eq!(media[0].mime_type, "audio/wav");
+    }
+
     // ========================================================================
     // Tool Calling Tests
     // ========================================================================
@@ -6523,6 +6835,83 @@ mod tests {
             Message::Tool(info) => {
                 assert_eq!(info.tool.name, "shell_exec");
                 assert!(info.tool.id.is_empty());
+            }
+            _ => panic!("Expected Tool message"),
+        }
+    }
+
+    #[test]
+    fn test_create_tool_message_lifts_media_field_and_strips_it_from_output() {
+        let tool_result = ToolResult {
+            name: "media_read".to_string(),
+            content: serde_json::json!({
+                "path": "photo.png",
+                "mime_type": "image/png",
+                "bytes": 67,
+                "media": [{ "data": "aGVsbG8=", "mime_type": "image/png" }],
+            }),
+            is_error: false,
+            id: Some("call-media".to_string()),
+        };
+
+        let message = AcpServer::create_tool_message(&tool_result);
+
+        match message {
+            Message::Tool(info) => {
+                assert_eq!(info.media.len(), 1, "media must be lifted onto ToolResultInfo::media");
+                assert_eq!(info.media[0].data, "aGVsbG8=");
+                assert_eq!(info.media[0].mime_type, "image/png");
+
+                let output = info.output.expect("successful result");
+                assert!(
+                    output.get("media").is_none(),
+                    "media must be stripped from output once lifted: {output}"
+                );
+                assert_eq!(output["path"], "photo.png", "other output fields survive: {output}");
+            }
+            _ => panic!("Expected Tool message"),
+        }
+    }
+
+    #[test]
+    fn test_create_tool_message_without_media_field_is_unaffected() {
+        let tool_result = ToolResult {
+            name: "file_read".to_string(),
+            content: serde_json::json!({ "content": "hello world" }),
+            is_error: false,
+            id: Some("call-123".to_string()),
+        };
+
+        let message = AcpServer::create_tool_message(&tool_result);
+
+        match message {
+            Message::Tool(info) => {
+                assert!(info.media.is_empty());
+                assert_eq!(info.output.unwrap(), serde_json::json!({ "content": "hello world" }));
+            }
+            _ => panic!("Expected Tool message"),
+        }
+    }
+
+    #[test]
+    fn test_create_tool_message_malformed_media_field_is_left_untouched() {
+        let tool_result = ToolResult {
+            name: "weird_tool".to_string(),
+            content: serde_json::json!({ "media": "not-an-array" }),
+            is_error: false,
+            id: Some("call-789".to_string()),
+        };
+
+        let message = AcpServer::create_tool_message(&tool_result);
+
+        match message {
+            Message::Tool(info) => {
+                assert!(info.media.is_empty(), "malformed media must not be lifted");
+                assert_eq!(
+                    info.output.unwrap(),
+                    serde_json::json!({ "media": "not-an-array" }),
+                    "malformed media field must be preserved verbatim in output"
+                );
             }
             _ => panic!("Expected Tool message"),
         }
@@ -9691,6 +10080,63 @@ steps:
         assert!(text.contains(&saved.display().to_string()), "got: {text}");
         assert!(text.contains("file_read"), "pointer tells the agent how to read it back");
         assert_eq!(std::fs::read_to_string(&saved).unwrap(), "x".repeat(20_000));
+    }
+
+    #[test]
+    fn spill_excludes_media_from_the_size_check_and_preserves_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let outputs = dir.path().join("outputs");
+        // A budget the non-media JSON fits comfortably under, but the huge
+        // `data` payload (if counted) would blow through by three orders of
+        // magnitude -- proving `media` is excluded from the size check.
+        let spill = spill_policy(&outputs, 256);
+        let huge_media_data = "A".repeat(50_000);
+        let result = ToolResult {
+            name: "media_read".to_string(),
+            content: json!({
+                "path": "photo.png",
+                "bytes": 50_000,
+                "media": [{ "data": huge_media_data.clone(), "mime_type": "image/png" }],
+            }),
+            is_error: false,
+            id: Some("call-media".to_string()),
+        };
+
+        let spilled = spill.apply(result);
+
+        // The measured (non-media) JSON is small, so nothing should spill
+        // at all: the original content survives untouched, media included.
+        assert_eq!(spilled.content["path"], "photo.png");
+        assert_eq!(spilled.content["media"][0]["data"], huge_media_data);
+        assert!(!outputs.exists(), "nothing should have spilled to disk");
+    }
+
+    #[test]
+    fn spill_still_spills_the_text_half_when_media_is_present_and_text_is_huge() {
+        let dir = tempfile::tempdir().unwrap();
+        let outputs = dir.path().join("outputs");
+        let spill = spill_policy(&outputs, 64);
+        let media_data = "B".repeat(200);
+        let result = ToolResult {
+            name: "media_read".to_string(),
+            content: json!({
+                "huge_unrelated_field": "x".repeat(10_000),
+                "media": [{ "data": media_data.clone(), "mime_type": "image/png" }],
+            }),
+            is_error: false,
+            id: Some("call-media-2".to_string()),
+        };
+
+        let spilled = spill.apply(result);
+
+        // Text half spilled to a pointer note, but media survives inline.
+        assert_eq!(spilled.content["media"][0]["data"], media_data, "media must not be spilled");
+        let note = spilled.content["note"].as_str().expect("spilled note text");
+        assert!(note.contains("Tool output too large"), "got: {note}");
+        assert!(
+            outputs.join("call_call-media-2.log").exists(),
+            "the oversized non-media text must still spill to disk"
+        );
     }
 
     #[tokio::test]

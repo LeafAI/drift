@@ -30,6 +30,8 @@ url = { workspace = true }
 scraper = { workspace = true }
 htmd = { workspace = true }
 headless_chrome = { version = "1", features = ["fetch"] }
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 
 [dev-dependencies]
 tempfile = "3"

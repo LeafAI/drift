@@ -477,6 +477,7 @@ impl LlmBinding {
                         });
                         let user_msg = Message::User(aisdk::core::UserMessage {
                             content: prompt.as_ref().clone(),
+                            media: Vec::new(),
                         });
                         (vec![system_msg, user_msg], Some(schema_str))
                     }
@@ -487,6 +488,7 @@ impl LlmBinding {
                         });
                         let user_msg = Message::User(aisdk::core::UserMessage {
                             content: prompt.as_ref().clone(),
+                            media: Vec::new(),
                         });
                         (vec![system_msg, user_msg], None)
                     }
@@ -585,6 +587,7 @@ impl LlmBinding {
                     Some(DriftValue::String(s)) => {
                         vec![Message::User(aisdk::core::UserMessage {
                             content: s.as_ref().clone(),
+                            media: Vec::new(),
                         })]
                     }
                     _ => {
@@ -731,7 +734,10 @@ pub fn build_messages(arr: &[DriftValue]) -> Messages {
                     "system" => {
                         messages.push(Message::System(aisdk::core::SystemMessage { content }))
                     }
-                    "user" => messages.push(Message::User(aisdk::core::UserMessage { content })),
+                    "user" => messages.push(Message::User(aisdk::core::UserMessage {
+                        content,
+                        media: Vec::new(),
+                    })),
                     "assistant" => {
                         if let Some(DriftValue::String(reasoning)) = obj.get("reasoning_content") {
                             // Emit ONE message with reasoning + text + all tool_calls.
@@ -856,6 +862,7 @@ pub fn build_messages(arr: &[DriftValue]) -> Messages {
                         messages.push(Message::Tool(ToolResultInfo {
                             tool: ToolDetails { name: tool_name, id: tool_call_id },
                             output: Ok(serde_json::json!({"content": content})),
+                            media: Vec::new(),
                         }));
                     }
                     _ => {}

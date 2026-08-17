@@ -33,6 +33,7 @@ fn truncate_for_log(data: &str, max: usize) -> &str {
 fn set_cache_control(block: &mut AnthropicCompatRequestBlock, cc: &CacheControl) {
     match block {
         AnthropicCompatRequestBlock::Text { cache_control, .. }
+        | AnthropicCompatRequestBlock::Image { cache_control, .. }
         | AnthropicCompatRequestBlock::ToolUse { cache_control, .. }
         | AnthropicCompatRequestBlock::ToolResult { cache_control, .. } => {
             *cache_control = Some(cc.clone());
@@ -600,19 +601,36 @@ impl AnthropicCompatClient {
                 }
                 aisdk::core::messages::Message::User(u) => {
                     if flatten {
+                        // Flattened (legacy plain-text) endpoints have no
+                        // content-block contract to embed an image into --
+                        // media is silently dropped on this path, matching
+                        // `flatten`'s existing text-only nature.
                         anthropic_messages.push(AnthropicCompatMessage {
                             role: "user".to_string(),
                             content: AnthropicCompatMessageContent::Text(u.content.clone()),
                         });
-                    } else if !u.content.is_empty() {
-                        push_or_merge_blocks(
-                            &mut anthropic_messages,
-                            "user",
-                            vec![AnthropicCompatRequestBlock::Text {
+                    } else {
+                        let mut blocks: Vec<AnthropicCompatRequestBlock> = u
+                            .media
+                            .iter()
+                            .filter(|m| m.is_image())
+                            .map(|m| AnthropicCompatRequestBlock::Image {
+                                source: AnthropicCompatImageSource::base64(
+                                    m.mime_type.clone(),
+                                    m.data.clone(),
+                                ),
+                                cache_control: None,
+                            })
+                            .collect();
+                        if !u.content.is_empty() {
+                            blocks.push(AnthropicCompatRequestBlock::Text {
                                 text: u.content.clone(),
                                 cache_control: None,
-                            }],
-                        );
+                            });
+                        }
+                        if !blocks.is_empty() {
+                            push_or_merge_blocks(&mut anthropic_messages, "user", blocks);
+                        }
                     }
                 }
                 aisdk::core::messages::Message::Assistant(a) => {
@@ -666,9 +684,27 @@ impl AnthropicCompatClient {
                         } else {
                             t.tool.id.clone()
                         };
-                        let (content, is_error) = match &t.output {
+                        let (text, is_error) = match &t.output {
                             Ok(v) => (serde_json::to_string(v).unwrap_or_default(), false),
                             Err(e) => (format!("Error: {e}"), true),
+                        };
+                        let image_blocks: Vec<AnthropicCompatToolResultBlock> = t
+                            .media
+                            .iter()
+                            .filter(|m| m.is_image())
+                            .map(|m| AnthropicCompatToolResultBlock::Image {
+                                source: AnthropicCompatImageSource::base64(
+                                    m.mime_type.clone(),
+                                    m.data.clone(),
+                                ),
+                            })
+                            .collect();
+                        let content = if image_blocks.is_empty() {
+                            AnthropicCompatToolResultContent::Text(text)
+                        } else {
+                            let mut blocks = vec![AnthropicCompatToolResultBlock::Text { text }];
+                            blocks.extend(image_blocks);
+                            AnthropicCompatToolResultContent::Blocks(blocks)
                         };
                         push_or_merge_blocks(
                             &mut anthropic_messages,
@@ -1101,14 +1137,23 @@ enum AnthropicCompatMessageContent {
 }
 
 /// Native Anthropic request content block. Only the variants drift emits are
-/// modeled: `text` and `tool_use` on assistant turns, `tool_result` on user
-/// turns.
+/// modeled: `text` and `tool_use` on assistant turns, `image` on user turns
+/// (media attachments) and inside `tool_result` (vision-capable tool
+/// results), `tool_result` on user turns.
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(tag = "type")]
 enum AnthropicCompatRequestBlock {
     #[serde(rename = "text")]
     Text {
         text: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cache_control: Option<CacheControl>,
+    },
+    /// Inline base64 image content, from `UserMessage::media` or a
+    /// vision-capable tool's `ToolResultInfo::media`.
+    #[serde(rename = "image")]
+    Image {
+        source: AnthropicCompatImageSource,
         #[serde(skip_serializing_if = "Option::is_none")]
         cache_control: Option<CacheControl>,
     },
@@ -1123,11 +1168,55 @@ enum AnthropicCompatRequestBlock {
     #[serde(rename = "tool_result")]
     ToolResult {
         tool_use_id: String,
-        content: String,
+        content: AnthropicCompatToolResultContent,
         is_error: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         cache_control: Option<CacheControl>,
     },
+}
+
+/// A `tool_result` block's `content`: plain text (the common case) or a
+/// list of text/image blocks, letting a vision-capable tool result embed an
+/// image alongside its text.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(untagged)]
+enum AnthropicCompatToolResultContent {
+    Text(String),
+    Blocks(Vec<AnthropicCompatToolResultBlock>),
+}
+
+impl From<String> for AnthropicCompatToolResultContent {
+    fn from(value: String) -> Self {
+        Self::Text(value)
+    }
+}
+
+/// A single block inside a `tool_result`'s `content` array. Narrower than
+/// [`AnthropicCompatRequestBlock`] -- `tool_result.content` only accepts
+/// `text`/`image`, not nested `tool_use`/`tool_result` blocks.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(tag = "type")]
+enum AnthropicCompatToolResultBlock {
+    #[serde(rename = "text")]
+    Text { text: String },
+    #[serde(rename = "image")]
+    Image { source: AnthropicCompatImageSource },
+}
+
+/// A base64-encoded image source, mirroring Anthropic's `image` content
+/// block shape: `{"type": "base64", "media_type": "...", "data": "..."}`.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+struct AnthropicCompatImageSource {
+    #[serde(rename = "type")]
+    source_type: String,
+    media_type: String,
+    data: String,
+}
+
+impl AnthropicCompatImageSource {
+    fn base64(media_type: impl Into<String>, data: impl Into<String>) -> Self {
+        Self { source_type: "base64".to_string(), media_type: media_type.into(), data: data.into() }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -1818,10 +1907,12 @@ event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
             Message::Tool(ToolResultInfo {
                 tool: ToolDetails { name: "read".into(), id: "call-9".into() },
                 output: Ok(serde_json::json!({"content": "file body"})),
+                ..Default::default()
             }),
             Message::Tool(ToolResultInfo {
                 tool: ToolDetails { name: "read".into(), id: "call-9".into() },
                 output: Err(aisdk::error::Error::ToolCallError("permission denied".into())),
+                ..Default::default()
             }),
         ];
 
@@ -1850,6 +1941,49 @@ event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
                 },
             ])
         );
+    }
+
+    #[test]
+    fn native_user_message_with_image_media_emits_image_then_text_blocks() {
+        use aisdk::core::messages::{MediaContent, UserMessage};
+        let client = native_client();
+        let messages: Messages = vec![Message::User(UserMessage::with_media(
+            "what is this?",
+            vec![MediaContent::new("aGVsbG8=", "image/png")],
+        ))];
+
+        let request = client.build_request(&messages, None, false, None, None);
+        let blocks = content_json(&request.messages[0]);
+        let arr = blocks.as_array().expect("block array");
+        assert_eq!(arr.len(), 2, "image block + text block");
+        assert_eq!(arr[0]["type"], "image");
+        assert_eq!(arr[0]["source"]["type"], "base64");
+        assert_eq!(arr[0]["source"]["media_type"], "image/png");
+        assert_eq!(arr[0]["source"]["data"], "aGVsbG8=");
+        assert_eq!(arr[1]["type"], "text");
+        assert_eq!(arr[1]["text"], "what is this?");
+    }
+
+    #[test]
+    fn native_tool_result_with_image_media_embeds_image_block() {
+        use aisdk::core::messages::MediaContent;
+        let client = native_client();
+        let messages: Messages = vec![Message::Tool(ToolResultInfo {
+            tool: ToolDetails { name: "media_read".into(), id: "call-1".into() },
+            output: Ok(serde_json::json!({"path": "photo.png"})),
+            media: vec![MediaContent::new("aW1hZ2U=", "image/jpeg")],
+        })];
+
+        let request = client.build_request(&messages, None, false, None, None);
+        let blocks = content_json(&request.messages[0]);
+        let arr = blocks.as_array().expect("block array");
+        assert_eq!(arr[0]["type"], "tool_result");
+        let inner = arr[0]["content"].as_array().expect("tool_result content is a block array");
+        assert_eq!(inner.len(), 2, "text block + image block");
+        assert_eq!(inner[0]["type"], "text");
+        assert_eq!(inner[1]["type"], "image");
+        assert_eq!(inner[1]["source"]["media_type"], "image/jpeg");
+        assert_eq!(inner[1]["source"]["data"], "aW1hZ2U=");
     }
 
     #[test]
@@ -1927,6 +2061,7 @@ event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
             Message::Tool(ToolResultInfo {
                 tool: ToolDetails { name: "search".into(), id: String::new() },
                 output: Ok(serde_json::json!("done")),
+                ..Default::default()
             }),
         ];
 
@@ -1953,6 +2088,7 @@ event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
             Message::Tool(ToolResultInfo {
                 tool: ToolDetails { name: "read".into(), id: "call-1".into() },
                 output: Ok(serde_json::json!({"content": "hello"})),
+                ..Default::default()
             }),
             Message::Assistant(AssistantMessage::new(C::Text("It contains hello.".into()), None)),
         ];
@@ -2005,6 +2141,7 @@ event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
             Message::Tool(ToolResultInfo {
                 tool: ToolDetails { name: "get_weather".into(), id: "call-1".into() },
                 output: Ok(serde_json::json!({"temp": 18})),
+                ..Default::default()
             }),
         ];
 
@@ -2049,6 +2186,7 @@ event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
             Message::Tool(ToolResultInfo {
                 tool: ToolDetails { name: "search".into(), id: "toolu_01".into() },
                 output: Ok(serde_json::json!("3 hits")),
+                ..Default::default()
             }),
         ];
 
