@@ -193,6 +193,36 @@ pub fn cap_media_content(
     }
 }
 
+/// Validates a `media` entry (`{data, mime_type}`) reported by *any* tool
+/// result -- not just `media_read` -- before it's allowed to become a
+/// native image content block sent to the provider. This is the last line
+/// of defense against a tool (a bug in `media_read`, a misbehaving MCP
+/// tool, a script) claiming an `image/*` mime type for bytes that aren't
+/// actually a decodable image: forwarding those unmodified gets the whole
+/// request opaquely rejected at call time ("Could not process image")
+/// instead of being caught at the point the bad data was produced.
+///
+/// Returns `Some((data, mime_type))` -- re-encoded/capped exactly as
+/// [`cap_media_content`] would -- for a genuinely decodable image, or a
+/// non-image MIME type unchanged (audio isn't validated the same way,
+/// since no image-decode check applies to it). Returns `None` for an
+/// `image/*` mime type whose bytes don't actually decode as an image,
+/// meaning the caller should drop the entry entirely rather than forward
+/// it.
+pub fn validate_and_cap_tool_media(
+    data_base64: &str,
+    mime_type: &str,
+    max_bytes: usize,
+    max_dimension_px: u32,
+) -> Option<(String, String)> {
+    if !mime_type.starts_with("image/") {
+        return Some((data_base64.to_string(), mime_type.to_string()));
+    }
+    let bytes = BASE64.decode(data_base64).ok()?;
+    image::load_from_memory(&bytes).ok()?;
+    Some(cap_media_content(data_base64, mime_type, max_bytes, max_dimension_px))
+}
+
 /// Reads a binary media file (image) from disk and returns it base64-encoded
 /// with its MIME type, for the model to view directly rather than only
 /// reading a text description of it.
@@ -324,6 +354,36 @@ impl Tool for MediaReadTool {
         })?;
         let original_bytes = bytes.len();
 
+        if !mime_type.starts_with("image/") {
+            return Err(Box::new(ToolError::ExecutionError(format!(
+                "media_read only supports images today (mime_type '{}' is not image/*); \
+                 pass an explicit image/* 'mime_type' if {} really is an image, or use \
+                 file_read for a text file",
+                mime_type,
+                path.display()
+            ))));
+        }
+
+        // Decode unconditionally -- not just on the oversized/re-encode
+        // path -- so a file whose bytes aren't actually a valid image (e.g.
+        // a spilled tool-output .log file mistakenly pointed at this tool,
+        // or a wrong 'mime_type' override) is rejected here with a clear
+        // error instead of being base64-encoded and forwarded to the
+        // provider as bogus "image" data, which fails opaquely at request
+        // time ("Could not process image") instead of at the point the
+        // mistake was actually made.
+        let img = image::load_from_memory(&bytes).map_err(|e| {
+            ToolError::ExecutionError(format!(
+                "{} ({} bytes, mime_type '{}') could not be decoded as an image: {}. \
+                 If this isn't actually an image (e.g. a text or log file), use file_read \
+                 instead.",
+                path.display(),
+                original_bytes,
+                mime_type,
+                e
+            ))
+        })?;
+
         // A well-compressed image can be under the byte budget yet still
         // exceed the dimension cap (e.g. a large screenshot), so dimensions
         // must be checked even when the byte size alone would pass. And a
@@ -331,40 +391,14 @@ impl Tool for MediaReadTool {
         // ACCEPTED_PROVIDER_MIME_TYPES) must be re-encoded regardless of
         // size/dimensions, since forwarding it unmodified gets the whole
         // request rejected rather than merely downscaled.
-        let needs_reencode = mime_type.starts_with("image/")
-            && (!ACCEPTED_PROVIDER_MIME_TYPES.contains(&mime_type.as_str())
-                || image::load_from_memory(&bytes)
-                    .ok()
-                    .map(|img| {
-                        let (w, h) = img.dimensions();
-                        w.max(h) > max_dimension_px
-                    })
-                    .unwrap_or(false));
+        let (dim_w, dim_h) = img.dimensions();
+        let needs_reencode = !ACCEPTED_PROVIDER_MIME_TYPES.contains(&mime_type.as_str())
+            || dim_w.max(dim_h) > max_dimension_px;
 
         let (final_bytes, final_mime, downscaled) =
             if original_bytes <= max_bytes && !needs_reencode {
                 (bytes, mime_type.clone(), false)
-            } else if !mime_type.starts_with("image/") {
-                return Err(Box::new(ToolError::ExecutionError(format!(
-                    "{} is {} bytes, over the {}-byte budget, and downscaling is only supported \
-                     for images (mime_type '{}' is not image/*); raise 'max_bytes' instead",
-                    path.display(),
-                    original_bytes,
-                    max_bytes,
-                    mime_type
-                ))));
             } else {
-                let img = image::load_from_memory(&bytes).map_err(|e| {
-                    ToolError::ExecutionError(format!(
-                        "{} is {} bytes, over the {}-byte budget or {}-px dimension cap, and \
-                         could not be decoded for downscaling: {}",
-                        path.display(),
-                        original_bytes,
-                        max_bytes,
-                        max_dimension_px,
-                        e
-                    ))
-                })?;
                 let (b, m, _w, _h) = downscale_to_budget(img, max_bytes, max_dimension_px)?;
                 (b, m.to_string(), true)
             };
@@ -706,6 +740,71 @@ mod tests {
     }
 
     #[test]
+    fn test_validate_and_cap_tool_media_drops_undecodable_image_bytes() {
+        // Regression test: an image/* mime type claimed for bytes that
+        // aren't actually a decodable image (e.g. a tool bug forwarding
+        // plain text as "media") must be rejected here rather than
+        // forwarded to the provider.
+        let data = base64::engine::general_purpose::STANDARD.encode(b"not an image at all");
+        let result = validate_and_cap_tool_media(
+            &data,
+            "image/png",
+            DEFAULT_MAX_BYTES,
+            DEFAULT_MAX_DIMENSION_PX,
+        );
+        assert!(result.is_none(), "undecodable image bytes must be dropped, not forwarded");
+    }
+
+    #[test]
+    fn test_validate_and_cap_tool_media_passes_through_a_genuine_image() {
+        let png = make_solid_png(50, 50, [1, 2, 3]);
+        let data = base64::engine::general_purpose::STANDARD.encode(&png);
+        let (out_data, out_mime) = validate_and_cap_tool_media(
+            &data,
+            "image/png",
+            DEFAULT_MAX_BYTES,
+            DEFAULT_MAX_DIMENSION_PX,
+        )
+        .expect("a genuine, within-limits image must be accepted");
+        assert_eq!(out_data, data);
+        assert_eq!(out_mime, "image/png");
+    }
+
+    #[test]
+    fn test_validate_and_cap_tool_media_reencodes_an_unaccepted_mime_type() {
+        let png = make_solid_png(50, 50, [1, 2, 3]);
+        let data = base64::engine::general_purpose::STANDARD.encode(&png);
+        let (out_data, out_mime) = validate_and_cap_tool_media(
+            &data,
+            "image/bmp",
+            DEFAULT_MAX_BYTES,
+            DEFAULT_MAX_DIMENSION_PX,
+        )
+        .expect(
+            "a genuine image with an unaccepted mime type must still be re-encoded, not dropped",
+        );
+        assert!(ACCEPTED_PROVIDER_MIME_TYPES.contains(&out_mime.as_str()));
+        let decoded = base64::engine::general_purpose::STANDARD.decode(&out_data).unwrap();
+        assert!(image::load_from_memory(&decoded).is_ok());
+    }
+
+    #[test]
+    fn test_validate_and_cap_tool_media_passes_through_non_image_mime_types_unchecked() {
+        // Audio isn't decode-validated the same way images are -- only the
+        // image/* branch has a decoder to check against.
+        let data = base64::engine::general_purpose::STANDARD.encode(b"not real audio either");
+        let (out_data, out_mime) = validate_and_cap_tool_media(
+            &data,
+            "audio/wav",
+            DEFAULT_MAX_BYTES,
+            DEFAULT_MAX_DIMENSION_PX,
+        )
+        .expect("non-image mime types are passed through without decode validation");
+        assert_eq!(out_data, data);
+        assert_eq!(out_mime, "audio/wav");
+    }
+
+    #[test]
     fn test_downscale_to_budget_impossible_budget_errors_clearly() {
         // Exercises `downscale_to_budget` directly with a budget far below
         // what even a 16x16 (its minimum-shrink floor) noise image can hit
@@ -728,7 +827,7 @@ mod tests {
     }
 
     #[test]
-    fn test_media_read_non_image_over_budget_errors_without_attempting_decode() {
+    fn test_media_read_non_image_mime_type_is_rejected_unconditionally() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("archive.bin");
         std::fs::write(&path, vec![0u8; 10_000]).unwrap();
@@ -740,6 +839,26 @@ mod tests {
             "max_bytes": MIN_MAX_BYTES,
         });
         let err = tool.execute(&input, &SessionContext::test()).unwrap_err();
-        assert!(err.to_string().contains("only supported for images"), "got: {err}");
+        assert!(err.to_string().contains("only supports images"), "got: {err}");
+    }
+
+    #[test]
+    fn test_media_read_non_image_bytes_mislabeled_as_image_are_rejected() {
+        // Regression test: a spilled tool-output .log file (plain text)
+        // pointed at media_read with an explicit -- and wrong -- image/png
+        // override must be rejected here, not base64-encoded and forwarded
+        // to the provider as bogus image data (which previously failed
+        // opaquely at request time with "Could not process image").
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("call_toolu_fake.log");
+        std::fs::write(&path, b"this is plain text tool output, not an image").unwrap();
+
+        let tool = MediaReadTool;
+        let input = serde_json::json!({
+            "path": path.to_str().unwrap(),
+            "mime_type": "image/png",
+        });
+        let err = tool.execute(&input, &SessionContext::test()).unwrap_err();
+        assert!(err.to_string().contains("could not be decoded as an image"), "got: {err}");
     }
 }
