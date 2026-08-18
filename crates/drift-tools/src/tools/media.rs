@@ -54,6 +54,16 @@ const MIN_MAX_BYTES: usize = 4 * 1024;
 /// whether it happens to already be under the byte budget.
 pub const DEFAULT_MAX_DIMENSION_PX: u32 = 2000;
 
+/// MIME types Anthropic's (and, in practice, every other supported vision
+/// provider's) image content blocks accept. A source image whose MIME type
+/// isn't one of these -- e.g. `image/bmp`, `image/svg+xml`, `image/heic`,
+/// or simply an incorrect guess -- must be re-encoded to PNG/JPEG *even if*
+/// it's already within the byte/dimension budget, since forwarding it
+/// unmodified gets the whole request rejected outright rather than merely
+/// downscaled.
+const ACCEPTED_PROVIDER_MIME_TYPES: &[&str] =
+    &["image/jpeg", "image/png", "image/gif", "image/webp"];
+
 /// Guesses a MIME type from a file's extension. Returns `None` for an
 /// unrecognized or missing extension, so the caller can fall back to an
 /// explicit `mime_type` input or a clear error rather than guessing wrong.
@@ -143,11 +153,12 @@ fn downscale_to_budget(
     )))
 }
 
-/// Applies the same byte-size and pixel-dimension caps `MediaReadTool` uses
-/// to a base64-encoded image that arrived by some other path (e.g. a
-/// client-attached image pasted directly into an ACP `session/prompt`,
-/// rather than the model reading a file via this tool). Non-image MIME
-/// types are returned unchanged, since downscaling only applies to images.
+/// Applies the same byte-size, pixel-dimension, and accepted-MIME-type
+/// caps `MediaReadTool` uses to a base64-encoded image that arrived by some
+/// other path (e.g. a client-attached image pasted directly into an ACP
+/// `session/prompt`, rather than the model reading a file via this tool).
+/// Non-image MIME types are returned unchanged, since downscaling/
+/// re-encoding only applies to images.
 ///
 /// Returns the (possibly re-encoded) base64 data and MIME type. Decode
 /// failures are treated as "leave it alone" rather than an error -- the
@@ -170,7 +181,8 @@ pub fn cap_media_content(
         return (data_base64.to_string(), mime_type.to_string());
     };
     let (w, h) = img.dimensions();
-    if bytes.len() <= max_bytes && w.max(h) <= max_dimension_px {
+    let accepted_mime = ACCEPTED_PROVIDER_MIME_TYPES.contains(&mime_type);
+    if bytes.len() <= max_bytes && w.max(h) <= max_dimension_px && accepted_mime {
         return (data_base64.to_string(), mime_type.to_string());
     }
     match downscale_to_budget(img, max_bytes, max_dimension_px) {
@@ -314,18 +326,23 @@ impl Tool for MediaReadTool {
 
         // A well-compressed image can be under the byte budget yet still
         // exceed the dimension cap (e.g. a large screenshot), so dimensions
-        // must be checked even when the byte size alone would pass.
-        let exceeds_dimension_cap = mime_type.starts_with("image/")
-            && image::load_from_memory(&bytes)
-                .ok()
-                .map(|img| {
-                    let (w, h) = img.dimensions();
-                    w.max(h) > max_dimension_px
-                })
-                .unwrap_or(false);
+        // must be checked even when the byte size alone would pass. And a
+        // MIME type the provider doesn't accept (anything outside
+        // ACCEPTED_PROVIDER_MIME_TYPES) must be re-encoded regardless of
+        // size/dimensions, since forwarding it unmodified gets the whole
+        // request rejected rather than merely downscaled.
+        let needs_reencode = mime_type.starts_with("image/")
+            && (!ACCEPTED_PROVIDER_MIME_TYPES.contains(&mime_type.as_str())
+                || image::load_from_memory(&bytes)
+                    .ok()
+                    .map(|img| {
+                        let (w, h) = img.dimensions();
+                        w.max(h) > max_dimension_px
+                    })
+                    .unwrap_or(false));
 
         let (final_bytes, final_mime, downscaled) =
-            if original_bytes <= max_bytes && !exceeds_dimension_cap {
+            if original_bytes <= max_bytes && !needs_reencode {
                 (bytes, mime_type.clone(), false)
             } else if !mime_type.starts_with("image/") {
                 return Err(Box::new(ToolError::ExecutionError(format!(
@@ -631,6 +648,61 @@ mod tests {
             cap_media_content(&data, "audio/wav", DEFAULT_MAX_BYTES, DEFAULT_MAX_DIMENSION_PX);
         assert_eq!(out_data, data);
         assert_eq!(out_mime, "audio/wav");
+    }
+
+    #[test]
+    fn test_media_read_unaccepted_image_mime_type_is_reencoded_even_within_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        // Small, well within any byte/dimension budget -- only the MIME
+        // type (deliberately not one of the four Anthropic accepts) should
+        // trigger re-encoding.
+        let png = make_solid_png(50, 50, [10, 20, 30]);
+        let path = dir.path().join("photo.dat");
+        std::fs::write(&path, &png).unwrap();
+
+        let tool = MediaReadTool;
+        let input = serde_json::json!({
+            "path": path.to_str().unwrap(),
+            "mime_type": "image/bmp",
+        });
+        let result = tool.execute(&input, &SessionContext::test()).unwrap();
+
+        assert_eq!(result["downscaled"], true, "unaccepted mime type must trigger re-encode");
+        let final_mime = result["mime_type"].as_str().unwrap();
+        assert!(
+            ACCEPTED_PROVIDER_MIME_TYPES.contains(&final_mime),
+            "re-encoded mime type must be provider-accepted: {final_mime}"
+        );
+        let media = result["media"].as_array().unwrap();
+        assert_eq!(media[0]["mime_type"], final_mime);
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(media[0]["data"].as_str().unwrap())
+            .unwrap();
+        assert!(image::load_from_memory(&decoded).is_ok());
+    }
+
+    #[test]
+    fn test_cap_media_content_reencodes_an_unaccepted_mime_type() {
+        let png = make_solid_png(50, 50, [1, 2, 3]);
+        let data = base64::engine::general_purpose::STANDARD.encode(&png);
+        let (out_data, out_mime) =
+            cap_media_content(&data, "image/bmp", DEFAULT_MAX_BYTES, DEFAULT_MAX_DIMENSION_PX);
+        assert!(
+            ACCEPTED_PROVIDER_MIME_TYPES.contains(&out_mime.as_str()),
+            "must re-encode to a provider-accepted mime type: {out_mime}"
+        );
+        let decoded = base64::engine::general_purpose::STANDARD.decode(&out_data).unwrap();
+        assert!(image::load_from_memory(&decoded).is_ok());
+    }
+
+    #[test]
+    fn test_cap_media_content_leaves_an_accepted_mime_type_within_limits_untouched() {
+        let png = make_solid_png(50, 50, [1, 2, 3]);
+        let data = base64::engine::general_purpose::STANDARD.encode(&png);
+        let (out_data, out_mime) =
+            cap_media_content(&data, "image/png", DEFAULT_MAX_BYTES, DEFAULT_MAX_DIMENSION_PX);
+        assert_eq!(out_data, data);
+        assert_eq!(out_mime, "image/png");
     }
 
     #[test]
