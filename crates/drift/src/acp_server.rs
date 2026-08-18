@@ -270,14 +270,27 @@ fn extract_text_from_prompt(blocks: &[ContentBlock]) -> String {
 /// `ContentBlock::Image`/`Audio` carry inline base64 data ACP-side;
 /// `ResourceLink`/`Resource` (references to content the agent would have to
 /// fetch separately) are out of scope for this pass.
+///
+/// Images are capped to the same byte-size and pixel-dimension limits
+/// `media_read` applies (see `drift_tools::cap_media_content`) -- unlike a
+/// model-invoked tool call, a client attachment never passes through that
+/// tool at all, so without this an oversized/overwide screenshot pasted
+/// directly into a prompt reaches the provider unmodified and can be
+/// rejected outright (e.g. Anthropic's 2000px-per-dimension cap on
+/// multi-image requests).
 fn extract_media_from_prompt(blocks: &[ContentBlock]) -> Vec<aisdk::core::messages::MediaContent> {
     blocks
         .iter()
         .filter_map(|block| match block {
-            ContentBlock::Image(img) => Some(aisdk::core::messages::MediaContent::new(
-                img.data.clone(),
-                img.mime_type.clone(),
-            )),
+            ContentBlock::Image(img) => {
+                let (data, mime_type) = drift_tools::cap_media_content(
+                    &img.data,
+                    &img.mime_type,
+                    drift_tools::DEFAULT_MAX_BYTES,
+                    drift_tools::DEFAULT_MAX_DIMENSION_PX,
+                );
+                Some(aisdk::core::messages::MediaContent::new(data, mime_type))
+            }
             ContentBlock::Audio(audio) => Some(aisdk::core::messages::MediaContent::new(
                 audio.data.clone(),
                 audio.mime_type.clone(),

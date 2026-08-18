@@ -38,12 +38,21 @@ const KNOWN_IMAGE_EXTENSIONS: &[(&str, &str)] = &[
 /// `max_bytes` is not given. Anthropic's Messages API rejects images over
 /// 5 MB; OpenAI's limit is higher, so 5 MB is the tighter, safer default
 /// that works unmodified against either.
-const DEFAULT_MAX_BYTES: usize = 5 * 1024 * 1024;
+pub const DEFAULT_MAX_BYTES: usize = 5 * 1024 * 1024;
 
 /// Hard floor callers can't go under via `max_bytes` — a budget smaller
 /// than this can't fit even a heavily downscaled, still-useful image, and
 /// almost certainly indicates a mistaken input (e.g. bytes vs. kilobytes).
 const MIN_MAX_BYTES: usize = 4 * 1024;
+
+/// Default maximum pixel dimension (width or height) for an image sent to
+/// a provider, used when `max_dimension_px` is not given. Anthropic
+/// rejects *any* image dimension over 2000px once a request carries
+/// multiple images (a single-image request tolerates far larger); since a
+/// tool call has no visibility into how many other images end up in the
+/// same turn, every image is capped to this by default regardless of
+/// whether it happens to already be under the byte budget.
+pub const DEFAULT_MAX_DIMENSION_PX: u32 = 2000;
 
 /// Guesses a MIME type from a file's extension. Returns `None` for an
 /// unrecognized or missing extension, so the caller can fall back to an
@@ -81,7 +90,14 @@ fn encode_image(
 
 /// Downscales `img` in successive passes (progressively smaller dimensions,
 /// and for JPEG, progressively lower quality) until its encoded size fits
-/// within `max_bytes`. Returns the final bytes, MIME type, and dimensions.
+/// within `max_bytes` *and* neither dimension exceeds `max_dimension_px`.
+/// Returns the final bytes, MIME type, and dimensions.
+///
+/// The initial scale is chosen to satisfy the dimension cap outright (e.g.
+/// Anthropic rejects any image dimension over 2000px on a multi-image
+/// request) so a large-but-well-compressed image that's already under the
+/// byte budget still gets shrunk instead of sailing through unchanged; the
+/// byte-budget loop then continues shrinking from there if needed.
 ///
 /// Bounded to a handful of attempts: an image that still won't fit after
 /// shrinking to a fraction of its original size and heavily compressing is
@@ -90,11 +106,17 @@ fn encode_image(
 fn downscale_to_budget(
     img: DynamicImage,
     max_bytes: usize,
+    max_dimension_px: u32,
 ) -> Result<(Vec<u8>, &'static str, u32, u32), ToolError> {
     const MAX_ATTEMPTS: u32 = 8;
-    let mut scale: f32 = 1.0;
-    let mut quality: u8 = 85;
     let (orig_w, orig_h) = img.dimensions();
+    let longest_side = orig_w.max(orig_h).max(1);
+    let mut scale: f32 = if longest_side > max_dimension_px {
+        max_dimension_px as f32 / longest_side as f32
+    } else {
+        1.0
+    };
+    let mut quality: u8 = 85;
 
     for _attempt in 0..MAX_ATTEMPTS {
         let resized = if scale < 1.0 {
@@ -119,6 +141,44 @@ fn downscale_to_budget(
         ((orig_w as f32) * scale.max(0.05)) as u32,
         ((orig_h as f32) * scale.max(0.05)) as u32,
     )))
+}
+
+/// Applies the same byte-size and pixel-dimension caps `MediaReadTool` uses
+/// to a base64-encoded image that arrived by some other path (e.g. a
+/// client-attached image pasted directly into an ACP `session/prompt`,
+/// rather than the model reading a file via this tool). Non-image MIME
+/// types are returned unchanged, since downscaling only applies to images.
+///
+/// Returns the (possibly re-encoded) base64 data and MIME type. Decode
+/// failures are treated as "leave it alone" rather than an error -- the
+/// original bytes are still forwarded as-is, since a provider rejecting an
+/// undecodable attachment gives a clearer signal than this silently
+/// dropping the attachment.
+pub fn cap_media_content(
+    data_base64: &str,
+    mime_type: &str,
+    max_bytes: usize,
+    max_dimension_px: u32,
+) -> (String, String) {
+    if !mime_type.starts_with("image/") {
+        return (data_base64.to_string(), mime_type.to_string());
+    }
+    let Ok(bytes) = BASE64.decode(data_base64) else {
+        return (data_base64.to_string(), mime_type.to_string());
+    };
+    let Ok(img) = image::load_from_memory(&bytes) else {
+        return (data_base64.to_string(), mime_type.to_string());
+    };
+    let (w, h) = img.dimensions();
+    if bytes.len() <= max_bytes && w.max(h) <= max_dimension_px {
+        return (data_base64.to_string(), mime_type.to_string());
+    }
+    match downscale_to_budget(img, max_bytes, max_dimension_px) {
+        Ok((final_bytes, final_mime, _w, _h)) => {
+            (BASE64.encode(&final_bytes), final_mime.to_string())
+        }
+        Err(_) => (data_base64.to_string(), mime_type.to_string()),
+    }
 }
 
 /// Reads a binary media file (image) from disk and returns it base64-encoded
@@ -171,6 +231,16 @@ impl Tool for MediaReadTool {
                         truncated or rejected -- raise this for a case that needs more \
                         visual detail, or lower it to save context/tokens on a large image \
                         where only a rough look is needed."
+                },
+                "max_dimension_px": {
+                    "type": "integer",
+                    "description": "Maximum width or height, in pixels, of the image actually \
+                        sent to the model. Defaults to 2000, since Anthropic rejects any \
+                        image dimension over 2000px once a request carries multiple images \
+                        (a single-image request tolerates far larger) -- applied even to an \
+                        image that's already under 'max_bytes', since a large but \
+                        well-compressed image can still exceed this. Raise it only if you \
+                        know the target provider/request will stay single-image."
                 }
             },
             "required": ["path"],
@@ -230,37 +300,57 @@ impl Tool for MediaReadTool {
                 n
             }
         };
+        let max_dimension_px = match input.get("max_dimension_px") {
+            None => DEFAULT_MAX_DIMENSION_PX,
+            Some(v) => v.as_u64().ok_or_else(|| {
+                ToolError::InvalidInput("'max_dimension_px' must be a positive integer".into())
+            })? as u32,
+        };
 
         let bytes = std::fs::read(path).map_err(|e| {
             ToolError::ExecutionError(format!("failed to read {}: {}", path.display(), e))
         })?;
         let original_bytes = bytes.len();
 
-        let (final_bytes, final_mime, downscaled) = if original_bytes <= max_bytes {
-            (bytes, mime_type.clone(), false)
-        } else if !mime_type.starts_with("image/") {
-            return Err(Box::new(ToolError::ExecutionError(format!(
-                "{} is {} bytes, over the {}-byte budget, and downscaling is only supported \
-                 for images (mime_type '{}' is not image/*); raise 'max_bytes' instead",
-                path.display(),
-                original_bytes,
-                max_bytes,
-                mime_type
-            ))));
-        } else {
-            let img = image::load_from_memory(&bytes).map_err(|e| {
-                ToolError::ExecutionError(format!(
-                    "{} is {} bytes, over the {}-byte budget, and could not be decoded for \
-                     downscaling: {}",
+        // A well-compressed image can be under the byte budget yet still
+        // exceed the dimension cap (e.g. a large screenshot), so dimensions
+        // must be checked even when the byte size alone would pass.
+        let exceeds_dimension_cap = mime_type.starts_with("image/")
+            && image::load_from_memory(&bytes)
+                .ok()
+                .map(|img| {
+                    let (w, h) = img.dimensions();
+                    w.max(h) > max_dimension_px
+                })
+                .unwrap_or(false);
+
+        let (final_bytes, final_mime, downscaled) =
+            if original_bytes <= max_bytes && !exceeds_dimension_cap {
+                (bytes, mime_type.clone(), false)
+            } else if !mime_type.starts_with("image/") {
+                return Err(Box::new(ToolError::ExecutionError(format!(
+                    "{} is {} bytes, over the {}-byte budget, and downscaling is only supported \
+                     for images (mime_type '{}' is not image/*); raise 'max_bytes' instead",
                     path.display(),
                     original_bytes,
                     max_bytes,
-                    e
-                ))
-            })?;
-            let (b, m, _w, _h) = downscale_to_budget(img, max_bytes)?;
-            (b, m.to_string(), true)
-        };
+                    mime_type
+                ))));
+            } else {
+                let img = image::load_from_memory(&bytes).map_err(|e| {
+                    ToolError::ExecutionError(format!(
+                        "{} is {} bytes, over the {}-byte budget or {}-px dimension cap, and \
+                         could not be decoded for downscaling: {}",
+                        path.display(),
+                        original_bytes,
+                        max_bytes,
+                        max_dimension_px,
+                        e
+                    ))
+                })?;
+                let (b, m, _w, _h) = downscale_to_budget(img, max_bytes, max_dimension_px)?;
+                (b, m.to_string(), true)
+            };
 
         let data = BASE64.encode(&final_bytes);
 
@@ -469,6 +559,81 @@ mod tests {
     }
 
     #[test]
+    fn test_media_read_under_byte_budget_but_over_dimension_cap_is_still_downscaled() {
+        let dir = tempfile::tempdir().unwrap();
+        // A large solid-color PNG: solid color keeps the encoded size tiny
+        // (well under any byte budget) despite huge pixel dimensions, so
+        // this can only be caught by the dimension check, not the byte one.
+        let png = make_solid_png(3000, 100, [50, 60, 70]);
+        let path = dir.path().join("wide.png");
+        std::fs::write(&path, &png).unwrap();
+        assert!(png.len() < DEFAULT_MAX_BYTES, "fixture must stay under the byte budget");
+
+        let tool = MediaReadTool;
+        let input = serde_json::json!({
+            "path": path.to_str().unwrap(),
+            "max_dimension_px": 2000,
+        });
+        let result = tool.execute(&input, &SessionContext::test()).unwrap();
+
+        assert_eq!(result["downscaled"], true, "over dimension cap must downscale: {result}");
+        let media = result["media"].as_array().unwrap();
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(media[0]["data"].as_str().unwrap())
+            .unwrap();
+        let decoded_img = image::load_from_memory(&decoded).unwrap();
+        let (w, h) = decoded_img.dimensions();
+        assert!(w.max(h) <= 2000, "downscaled image must respect the dimension cap: {w}x{h}");
+    }
+
+    #[test]
+    fn test_media_read_under_both_budgets_is_not_downscaled() {
+        let dir = tempfile::tempdir().unwrap();
+        let png = make_solid_png(1000, 100, [50, 60, 70]);
+        let path = dir.path().join("wide_ok.png");
+        std::fs::write(&path, &png).unwrap();
+
+        let tool = MediaReadTool;
+        let input = serde_json::json!({
+            "path": path.to_str().unwrap(),
+            "max_dimension_px": 2000,
+        });
+        let result = tool.execute(&input, &SessionContext::test()).unwrap();
+        assert_eq!(result["downscaled"], false);
+    }
+
+    #[test]
+    fn test_cap_media_content_shrinks_an_oversized_dimension() {
+        let png = make_solid_png(3000, 100, [1, 2, 3]);
+        let data = base64::engine::general_purpose::STANDARD.encode(&png);
+        let (out_data, out_mime) = cap_media_content(&data, "image/png", DEFAULT_MAX_BYTES, 2000);
+        let decoded = base64::engine::general_purpose::STANDARD.decode(&out_data).unwrap();
+        let img = image::load_from_memory(&decoded).unwrap();
+        let (w, h) = img.dimensions();
+        assert!(w.max(h) <= 2000, "must respect the dimension cap: {w}x{h}");
+        assert!(out_mime.starts_with("image/"));
+    }
+
+    #[test]
+    fn test_cap_media_content_leaves_a_within_limits_image_untouched() {
+        let png = make_solid_png(200, 100, [1, 2, 3]);
+        let data = base64::engine::general_purpose::STANDARD.encode(&png);
+        let (out_data, out_mime) =
+            cap_media_content(&data, "image/png", DEFAULT_MAX_BYTES, DEFAULT_MAX_DIMENSION_PX);
+        assert_eq!(out_data, data);
+        assert_eq!(out_mime, "image/png");
+    }
+
+    #[test]
+    fn test_cap_media_content_ignores_non_image_mime_types() {
+        let data = base64::engine::general_purpose::STANDARD.encode(vec![0u8; 100]);
+        let (out_data, out_mime) =
+            cap_media_content(&data, "audio/wav", DEFAULT_MAX_BYTES, DEFAULT_MAX_DIMENSION_PX);
+        assert_eq!(out_data, data);
+        assert_eq!(out_mime, "audio/wav");
+    }
+
+    #[test]
     fn test_downscale_to_budget_impossible_budget_errors_clearly() {
         // Exercises `downscale_to_budget` directly with a budget far below
         // what even a 16x16 (its minimum-shrink floor) noise image can hit
@@ -476,7 +641,7 @@ mod tests {
         // itself, since its own `MIN_MAX_BYTES` input floor (4 KiB) is
         // already big enough for any real image once fully downscaled.
         let img = image::load_from_memory(&make_noise_png(400, 400)).unwrap();
-        let err = downscale_to_budget(img, 32).unwrap_err();
+        let err = downscale_to_budget(img, 32, DEFAULT_MAX_DIMENSION_PX).unwrap_err();
         assert!(err.to_string().contains("could not downscale"), "got: {err}");
     }
 
