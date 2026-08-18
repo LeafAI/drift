@@ -9,7 +9,7 @@ use crate::chat_prompt::{
     map_question_answer, read_line_blocking,
 };
 use crate::config;
-use crate::{AcpArgs, auto_connect_mcp_servers, build_tool_registry, derive_project_name};
+use crate::{AcpArgs, build_tool_registry, derive_project_name};
 use aisdk::core::messages::Message;
 use drift_core::{SessionId as DriftSessionId, SessionManager};
 use drift_provider::DriftProviderConfig;
@@ -112,7 +112,6 @@ async fn build_chat_state(args: &AcpArgs) -> Result<ServerState, Box<dyn Error>>
     let compaction = cfg.resolve_compaction(&provider_name);
 
     let mcp_client_manager = McpClientManager::new();
-    auto_connect_mcp_servers(&mcp_client_manager).await;
 
     let permission_runtime =
         PermissionRuntime::new(cfg.permission_mode(), cfg.classify_permission_set());
@@ -140,6 +139,12 @@ async fn build_chat_state(args: &AcpArgs) -> Result<ServerState, Box<dyn Error>>
         hooks_config,
     )
     .map_err(|e| format!("Failed to build chat session state: {}", e))?;
+
+    // Connect configured MCP servers now and keep `mcp.yaml` under watch so
+    // runtime edits reconcile into this chat session (same behavior as
+    // `drift acp`). The poller task is detached and owns only an `Arc` of the
+    // manager, so dropping `server` right after does not stop it.
+    server.start_mcp_config_polling().await;
 
     Ok(server.into_state())
 }
