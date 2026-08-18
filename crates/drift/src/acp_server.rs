@@ -660,21 +660,34 @@ fn send_tool_call_completed(
     let _ = sink.send(notification);
 }
 
-/// Interval between MCP config file polls for runtime reconciliation.
-const MCP_CONFIG_POLL_INTERVAL: Duration = Duration::from_secs(5);
+/// Pause after each pass through the MCP connecting queue before the next
+/// pass — also the idle sleep while the queue is empty. Doubles as the
+/// config-file mtime check cadence.
+const MCP_QUEUE_PAUSE: Duration = Duration::from_secs(1);
+
+/// Maximum time a single MCP server connect attempt may take before it is
+/// abandoned and the server stays on the connecting queue. Applies to both
+/// reconcile-time connects and queue retries.
+const MCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Reconcile state owned by the MCP config polling task.
 ///
 /// Tracks the last-seen modification times of the project and global config
-/// files (for a cheap early-out) and the set of config-sourced servers this
-/// poller currently manages. ACP-session-provided servers are never recorded
-/// here, so reconciliation never disconnects them.
+/// files (for a cheap early-out), the set of config-sourced servers this
+/// poller currently manages, and the "connecting queue" of servers whose
+/// last connect attempt failed. ACP-session-provided servers are never
+/// recorded here, so reconciliation never disconnects them.
 #[derive(Default)]
 struct McpConfigWatch {
     loaded: bool,
     project_mtime: Option<SystemTime>,
     global_mtime: Option<SystemTime>,
+    /// Servers currently connected by this poller (name → connected config).
     managed: HashMap<String, McpServerConfig>,
+    /// Connecting queue: servers whose last connect failed, retried one at a
+    /// time on each pass of the poll loop until they connect (moved to
+    /// `managed`) or their config is removed/changed/disabled (dropped).
+    pending: HashMap<String, McpServerConfig>,
 }
 
 fn file_mtime(path: &std::path::Path) -> Option<SystemTime> {
@@ -708,7 +721,9 @@ pub(crate) fn format_token_count(n: u64) -> String {
 /// that were removed, disabled, or changed. Only servers previously connected
 /// by this function (tracked in `watch.managed`) are eligible for
 /// disconnection — ACP-session servers are left untouched. An mtime early-out
-/// skips the reload entirely when neither config file has changed.
+/// skips the config reload when neither file has changed; retrying the
+/// connecting queue is the caller's job (see `start_mcp_config_polling`'s
+/// loop and [`retry_pending_mcp_servers`]).
 async fn reconcile_mcp_config(
     manager: &Arc<dyn McpClientProvider + Send + Sync>,
     watch: &mut McpConfigWatch,
@@ -737,9 +752,40 @@ async fn reconcile_mcp_config(
     watch.global_mtime = global_mtime;
 }
 
+/// Connect one MCP server via the transport its config names, abandoning
+/// the attempt after [`MCP_CONNECT_TIMEOUT`] — a hung server must not stall
+/// the connecting queue's sequential pass for the other queued servers.
+async fn connect_mcp_server(
+    manager: &Arc<dyn McpClientProvider + Send + Sync>,
+    config: &McpServerConfig,
+) -> Result<(), drift_tools::McpError> {
+    let name = config.name.clone();
+    let connect = match config.transport {
+        McpTransport::Http => {
+            let url = config.url.clone().unwrap_or_default();
+            manager.connect_http(name.clone(), url, config.auth_header.clone())
+        }
+        McpTransport::Stdio => {
+            manager.connect_stdio(name.clone(), config.command.clone(), config.args.clone())
+        }
+    };
+    match tokio::time::timeout(MCP_CONNECT_TIMEOUT, connect).await {
+        Ok(result) => result,
+        Err(_) => Err(drift_tools::McpError::ClientError(format!(
+            "connect to '{name}' timed out after {}s",
+            MCP_CONNECT_TIMEOUT.as_secs()
+        ))),
+    }
+}
+
 /// Apply a desired set of MCP server configs against the currently-managed
 /// set, connecting new/changed servers and disconnecting removed/disabled/
 /// changed ones. Pure of filesystem IO so it can be tested directly.
+///
+/// A server whose connect fails is pushed onto the connecting queue
+/// (`watch.pending`) and retried every tick by [`retry_pending_mcp_servers`];
+/// it leaves the queue when a retry succeeds (moved to `watch.managed`) or
+/// when a later config removes, disables, or changes it.
 async fn apply_mcp_reconcile(
     manager: &Arc<dyn McpClientProvider + Send + Sync>,
     watch: &mut McpConfigWatch,
@@ -767,30 +813,61 @@ async fn apply_mcp_reconcile(
         watch.managed.remove(name);
     }
 
+    // Purge queue entries whose config disappeared or changed: the connect
+    // loop below re-queues them under the new config if still desired.
+    watch
+        .pending
+        .retain(|name, prev| desired_map.get(name).map(|cur| cur == prev).unwrap_or(false));
+
     for (name, config) in &desired_map {
-        let needs_connect = watch.managed.get(name).map(|prev| prev != config).unwrap_or(true);
-        if !needs_connect {
+        if watch.managed.get(name) == Some(config) {
             continue;
         }
-        let result = match config.transport {
-            McpTransport::Http => {
-                let url = config.url.clone().unwrap_or_default();
-                manager.connect_http(name.clone(), url, config.auth_header.clone()).await
+        match connect_mcp_server(manager, config).await {
+            Ok(()) => {
+                info!("Connected MCP server '{}' from config", name);
+                watch.managed.insert(name.clone(), config.clone());
+                watch.pending.remove(name);
             }
-            McpTransport::Stdio => {
-                manager
-                    .connect_stdio(name.clone(), config.command.clone(), config.args.clone())
-                    .await
+            Err(drift_tools::McpError::DuplicateServer(_)) => {
+                // Connected outside this poller (e.g. by an ACP session):
+                // track as managed, no retry needed.
+                watch.managed.insert(name.clone(), config.clone());
+                watch.pending.remove(name);
             }
-        };
-        match result {
-            Ok(()) => info!("Connected MCP server '{}' from config", name),
-            Err(drift_tools::McpError::DuplicateServer(_)) => {}
-            Err(e) => warn!("Failed to connect MCP server '{}': {}", name, e),
+            Err(e) => {
+                warn!("Failed to connect MCP server '{}': {} (queued for retry)", name, e);
+                watch.pending.insert(name.clone(), config.clone());
+            }
         }
-        // Record the attempted config regardless of outcome so a failing server
-        // is only retried when its config actually changes (avoids per-tick spam).
-        watch.managed.insert(name.clone(), config.clone());
+    }
+}
+
+/// Retry every server in the connecting queue (`watch.pending`): a
+/// successful connect moves the entry to `watch.managed` (removing it from
+/// the queue); a failure leaves it queued for the next tick. No-op when the
+/// queue is empty, so a steady state costs nothing per tick.
+async fn retry_pending_mcp_servers(
+    manager: &Arc<dyn McpClientProvider + Send + Sync>,
+    watch: &mut McpConfigWatch,
+) {
+    if watch.pending.is_empty() {
+        return;
+    }
+    let queued: Vec<McpServerConfig> = watch.pending.values().cloned().collect();
+    for config in queued {
+        match connect_mcp_server(manager, &config).await {
+            Ok(()) => {
+                info!("Connected MCP server '{}' from config (retry)", config.name);
+                watch.managed.insert(config.name.clone(), config.clone());
+                watch.pending.remove(&config.name);
+            }
+            Err(drift_tools::McpError::DuplicateServer(_)) => {
+                watch.managed.insert(config.name.clone(), config.clone());
+                watch.pending.remove(&config.name);
+            }
+            Err(_) => {}
+        }
     }
 }
 
@@ -1389,22 +1466,27 @@ impl AcpServer {
         }
     }
 
-    /// Connect MCP servers from config and start a background poller that
-    /// reconciles connected servers whenever the config files change.
+    /// Connect MCP servers from config and start a background loop that
+    /// reconciles connected servers whenever the config files change and
+    /// retries servers whose connect failed.
     ///
     /// Performs one synchronous reconcile (the startup connect) before
-    /// spawning the polling task, so configured servers are available by the
-    /// time this returns.
+    /// spawning the loop, so configured servers are available by the time
+    /// this returns. Each pass through the loop: reload the config when a
+    /// file's mtime changed (cheap `stat` otherwise), then work the
+    /// connecting queue strictly one server at a time — no concurrent
+    /// retries — with each connect bounded by [`MCP_CONNECT_TIMEOUT`]. After
+    /// every pass (including when the queue is empty) the loop pauses for
+    /// [`MCP_QUEUE_PAUSE`] before the next one.
     pub async fn start_mcp_config_polling(&self) {
         let manager = Arc::clone(&self.state.mcp_client_manager);
         let mut watch = McpConfigWatch::default();
         reconcile_mcp_config(&manager, &mut watch).await;
         tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(MCP_CONFIG_POLL_INTERVAL);
-            ticker.tick().await;
             loop {
-                ticker.tick().await;
                 reconcile_mcp_config(&manager, &mut watch).await;
+                retry_pending_mcp_servers(&manager, &mut watch).await;
+                tokio::time::sleep(MCP_QUEUE_PAUSE).await;
             }
         });
     }
@@ -9386,6 +9468,13 @@ steps:
         stdio_connects: std::sync::Mutex<Vec<(String, String, Vec<String>)>>,
         http_connects: std::sync::Mutex<Vec<(String, String, Option<String>)>>,
         disconnects: std::sync::Mutex<Vec<String>>,
+        /// Names whose connect attempts fail with `ClientError`, for
+        /// exercising the connecting-queue retry path. Tests mutate this set
+        /// between reconcile calls to simulate a server coming up.
+        failing: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+        /// Names whose connect attempts never complete, for exercising the
+        /// per-server connect timeout.
+        hanging: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     }
 
     impl RecordingMcpClient {
@@ -9395,7 +9484,25 @@ steps:
                 stdio_connects: std::sync::Mutex::new(Vec::new()),
                 http_connects: std::sync::Mutex::new(Vec::new()),
                 disconnects: std::sync::Mutex::new(Vec::new()),
+                failing: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+                hanging: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             }
+        }
+
+        fn connect_outcome(
+            &self,
+            name: &str,
+        ) -> Pin<Box<dyn Future<Output = Result<(), drift_tools::McpError>> + Send + 'static>>
+        {
+            if self.hanging.lock().unwrap().contains(name) {
+                return Box::pin(std::future::pending());
+            }
+            let outcome = if self.failing.lock().unwrap().contains(name) {
+                Err(drift_tools::McpError::ClientError(format!("{name} unavailable")))
+            } else {
+                Ok(())
+            };
+            Box::pin(async move { outcome })
         }
     }
 
@@ -9428,8 +9535,8 @@ steps:
             command: String,
             args: Vec<String>,
         ) -> Pin<Box<dyn Future<Output = Result<(), drift_tools::McpError>> + Send + 'a>> {
-            self.stdio_connects.lock().unwrap().push((name, command, args));
-            Box::pin(async move { Ok(()) })
+            self.stdio_connects.lock().unwrap().push((name.clone(), command, args));
+            self.connect_outcome(&name)
         }
 
         fn connect_http<'a>(
@@ -9438,8 +9545,8 @@ steps:
             url: String,
             auth_header: Option<String>,
         ) -> Pin<Box<dyn Future<Output = Result<(), drift_tools::McpError>> + Send + 'a>> {
-            self.http_connects.lock().unwrap().push((name, url, auth_header));
-            Box::pin(async move { Ok(()) })
+            self.http_connects.lock().unwrap().push((name.clone(), url, auth_header));
+            self.connect_outcome(&name)
         }
 
         fn disconnect<'a>(
@@ -10709,6 +10816,78 @@ steps:
         apply_mcp_reconcile(&manager, &mut watch, vec![disabled]).await;
 
         assert_eq!(mock.disconnects.lock().unwrap().clone(), vec!["fs".to_string()]);
+        assert!(!watch.managed.contains_key("fs"));
+    }
+
+    #[tokio::test]
+    async fn failed_connect_is_queued_and_retried_until_it_connects() {
+        // A server that fails to connect must land on the connecting queue
+        // (not `managed`) and be picked up by a later retry pass once it
+        // becomes available — without any config change.
+        let mock = Arc::new(RecordingMcpClient::new(Vec::new()));
+        mock.failing.lock().unwrap().insert("fs".to_string());
+        let manager = Arc::clone(&mock) as Arc<dyn McpClientProvider + Send + Sync>;
+        let mut watch = McpConfigWatch::default();
+
+        apply_mcp_reconcile(&manager, &mut watch, vec![stdio_config("fs", "/bin/fs")]).await;
+        assert!(watch.pending.contains_key("fs"), "failed connect must be queued");
+        assert!(!watch.managed.contains_key("fs"), "failed connect must not be managed");
+
+        // Retry passes keep failing while the server is unavailable.
+        retry_pending_mcp_servers(&manager, &mut watch).await;
+        assert!(watch.pending.contains_key("fs"));
+        assert!(!watch.managed.contains_key("fs"));
+
+        // The server comes up: the next retry pass connects it and removes
+        // it from the queue.
+        mock.failing.lock().unwrap().remove("fs");
+        retry_pending_mcp_servers(&manager, &mut watch).await;
+        assert!(!watch.pending.contains_key("fs"), "connected server must leave the queue");
+        assert!(watch.managed.contains_key("fs"));
+        assert_eq!(
+            mock.stdio_connects.lock().unwrap().len(),
+            3,
+            "one reconcile attempt + two retry passes"
+        );
+    }
+
+    #[tokio::test]
+    async fn queued_server_is_dropped_when_removed_from_config() {
+        let mock = Arc::new(RecordingMcpClient::new(Vec::new()));
+        mock.failing.lock().unwrap().insert("fs".to_string());
+        let manager = Arc::clone(&mock) as Arc<dyn McpClientProvider + Send + Sync>;
+        let mut watch = McpConfigWatch::default();
+
+        apply_mcp_reconcile(&manager, &mut watch, vec![stdio_config("fs", "/bin/fs")]).await;
+        assert!(watch.pending.contains_key("fs"));
+
+        // Server removed from config while queued: dropped from the queue,
+        // never retried again.
+        apply_mcp_reconcile(&manager, &mut watch, vec![]).await;
+        assert!(!watch.pending.contains_key("fs"));
+        retry_pending_mcp_servers(&manager, &mut watch).await;
+        assert_eq!(mock.stdio_connects.lock().unwrap().len(), 1, "no retry after removal");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn hanging_connect_times_out_and_stays_queued() {
+        // A connect that never completes must be abandoned after
+        // MCP_CONNECT_TIMEOUT and stay on the queue — with paused time the
+        // timeout fires immediately, so this asserts the timeout wiring
+        // without waiting 5 real seconds.
+        let mock = Arc::new(RecordingMcpClient::new(Vec::new()));
+        mock.hanging.lock().unwrap().insert("fs".to_string());
+        let manager = Arc::clone(&mock) as Arc<dyn McpClientProvider + Send + Sync>;
+        let mut watch = McpConfigWatch::default();
+
+        apply_mcp_reconcile(&manager, &mut watch, vec![stdio_config("fs", "/bin/fs")]).await;
+        assert!(watch.pending.contains_key("fs"), "timed-out connect must stay queued");
+        assert!(!watch.managed.contains_key("fs"));
+
+        // Same for the sequential retry pass: it must complete (not hang)
+        // and leave the server queued.
+        retry_pending_mcp_servers(&manager, &mut watch).await;
+        assert!(watch.pending.contains_key("fs"));
         assert!(!watch.managed.contains_key("fs"));
     }
 
