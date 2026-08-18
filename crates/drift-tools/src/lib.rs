@@ -74,6 +74,39 @@ pub(crate) fn fs_write_perm(input: &serde_json::Value, field: &str) -> Vec<Permi
 /// `drift_core::background_task::ProgressHandle`).
 pub type ProgressSink<'a> = &'a (dyn Fn(serde_json::Value) + Send + Sync);
 
+/// The generic `timeout_secs` property injected into a tool's schema by
+/// [`Tool::schema_with_timeout`] when the tool doesn't already declare one
+/// of its own. Public (not just used by the `Tool` trait default) so
+/// callers building a schema for something that isn't a `drift_tools::Tool`
+/// -- e.g. `drift-provider`'s MCP tool schemas, which also go through the
+/// same `timeout_secs`-reading outer wrapper (`AcpServer::
+/// effective_tool_timeout`) despite living outside the registry -- can
+/// apply the identical injection.
+pub fn inject_generic_timeout_secs(mut schema: schemars::Schema) -> schemars::Schema {
+    let Some(obj) = schema.as_object_mut() else { return schema };
+    let has_properties_object = obj.get("properties").map(|p| p.is_object()).unwrap_or(false);
+    if !has_properties_object {
+        obj.insert("properties".to_string(), serde_json::json!({}));
+    }
+    let Some(props) = obj.get_mut("properties").and_then(|p| p.as_object_mut()) else {
+        return schema;
+    };
+    if !props.contains_key("timeout_secs") {
+        props.insert(
+            "timeout_secs".to_string(),
+            serde_json::json!({
+                "type": "integer",
+                "minimum": 1,
+                "description": "Optional wall-clock timeout in seconds for this call. \
+                    Raises (never lowers) the tool-calling loop's default per-call budget \
+                    when set higher than it -- use this for a call expected to run longer \
+                    than the default."
+            }),
+        );
+    }
+    schema
+}
+
 pub trait Tool: Sync + Send {
     fn name(&self) -> &str;
     fn description(&self) -> &str;
@@ -87,6 +120,26 @@ pub trait Tool: Sync + Send {
         }))
         .unwrap_or_else(|_| serde_json::from_value(serde_json::json!(true)).unwrap())
     }
+
+    /// [`parameters_schema`](Self::parameters_schema) with an optional
+    /// `timeout_secs` property injected, so every tool -- not just ones
+    /// that declare it themselves (`shell_exec`) -- advertises to the model
+    /// that it can ask the ACP tool-calling loop's outer wrapper for a
+    /// longer-than-default budget. See `AcpServer::effective_tool_timeout`
+    /// (drift/acp_server.rs), which already reads `timeout_secs` generically
+    /// off *any* tool call's arguments -- this only makes that capability
+    /// discoverable in the schema every tool actually sends to the model.
+    ///
+    /// A tool that already declares its own `timeout_secs` property (with a
+    /// tool-specific description, e.g. `shell_exec`'s "the command is
+    /// killed if it exceeds this") is left untouched: this only adds the
+    /// generic property when the tool's own schema doesn't already have
+    /// one, so a tool's more specific documentation is never clobbered by
+    /// the generic wording.
+    fn schema_with_timeout(&self) -> schemars::Schema {
+        inject_generic_timeout_secs(self.parameters_schema())
+    }
+
     fn required_permissions(&self, _input: &serde_json::Value) -> Vec<Permission> {
         Vec::new()
     }
@@ -329,7 +382,7 @@ impl ToolRegistry {
             if let Some(tool) = self.get(name) {
                 doc.push_str(&format!("### {}\n", tool.name()));
                 doc.push_str(&format!("{}\n\n", tool.description()));
-                let schema = tool.parameters_schema();
+                let schema = tool.schema_with_timeout();
                 if let Some(props) =
                     schema.as_object().and_then(|s| s.get("properties")).and_then(|p| p.as_object())
                 {
@@ -598,6 +651,69 @@ mod tests {
         let input = serde_json::json!({"dest": "/data/./sub/./file.txt"});
         let perms = fs_write_perm(&input, "dest");
         assert_eq!(perms, vec![Permission::FsWrite("/data/sub/file.txt".to_string())]);
+    }
+
+    struct NoTimeoutTool;
+    impl Tool for NoTimeoutTool {
+        fn name(&self) -> &str {
+            "no_timeout_tool"
+        }
+        fn description(&self) -> &str {
+            "a tool with no timeout_secs of its own"
+        }
+        fn parameters_schema(&self) -> schemars::Schema {
+            serde_json::from_value(serde_json::json!({
+                "type": "object",
+                "properties": { "path": { "type": "string" } },
+                "required": ["path"],
+                "additionalProperties": false
+            }))
+            .unwrap()
+        }
+        fn execute(
+            &self,
+            _input: &serde_json::Value,
+            _ctx: &SessionContext,
+        ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+            Ok(serde_json::json!({}))
+        }
+    }
+
+    #[test]
+    fn schema_with_timeout_injects_timeout_secs_for_a_tool_without_its_own() {
+        let schema = NoTimeoutTool.schema_with_timeout();
+        let props = schema.as_object().unwrap().get("properties").unwrap().as_object().unwrap();
+        assert!(props.contains_key("path"), "existing properties must survive: {schema:?}");
+        assert!(props.contains_key("timeout_secs"), "timeout_secs must be injected: {schema:?}");
+        assert_eq!(props["timeout_secs"]["type"], "integer");
+        // Not required: adding it must not force every call to specify it.
+        let required = schema.as_object().unwrap().get("required").unwrap().as_array().unwrap();
+        assert!(!required.iter().any(|v| v == "timeout_secs"));
+    }
+
+    #[test]
+    fn schema_with_timeout_leaves_a_tool_s_own_timeout_secs_untouched() {
+        // shell_exec already declares timeout_secs with its own,
+        // tool-specific description; injection must not clobber it.
+        let schema = crate::tools::shell::ShellExecTool.schema_with_timeout();
+        let props = schema.as_object().unwrap().get("properties").unwrap().as_object().unwrap();
+        let desc = props["timeout_secs"]["description"].as_str().unwrap();
+        assert!(
+            desc.contains("120"),
+            "shell_exec's own timeout_secs description must survive, got: {desc}"
+        );
+    }
+
+    #[test]
+    fn inject_generic_timeout_secs_handles_a_schema_with_no_properties_object() {
+        // A schema with no `properties` at all (e.g. the trait's own
+        // default `{"type": "object", "additionalProperties": true}`) must
+        // not panic and must still gain a usable timeout_secs property.
+        let schema: schemars::Schema =
+            serde_json::from_value(serde_json::json!({ "type": "object" })).unwrap();
+        let result = inject_generic_timeout_secs(schema);
+        let props = result.as_object().unwrap().get("properties").unwrap().as_object().unwrap();
+        assert!(props.contains_key("timeout_secs"));
     }
 
     #[test]

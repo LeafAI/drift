@@ -290,7 +290,10 @@ pub fn drift_tool_to_aisdk_tool<T: drift_tools::Tool + 'static>(
 ) -> aisdk::core::tools::Tool {
     let name = drift_tool.name().to_string();
     let description = drift_tool.description().to_string();
-    let input_schema = drift_tool.parameters_schema();
+    // `schema_with_timeout`, not `parameters_schema` directly: every tool
+    // advertises the generic `timeout_secs` override to the model, not just
+    // the ones (currently only `shell_exec`) that declare it themselves.
+    let input_schema = drift_tool.schema_with_timeout();
 
     create_aisdk_tool(name, description, input_schema, move |input| {
         drift_tool.execute(&input, &ctx).map(|v| v.to_string()).map_err(|e| e.to_string())
@@ -320,7 +323,11 @@ pub fn create_filtered_tool_list_from_registry(
         if let Some(tool) = registry.get(&tool_name) {
             let name = tool.name().to_string();
             let description = tool.description().to_string();
-            let input_schema = tool.parameters_schema();
+            // `schema_with_timeout`, not `parameters_schema` directly: every
+            // tool advertises the generic `timeout_secs` override to the
+            // model, not just the ones (currently only `shell_exec`) that
+            // declare it themselves.
+            let input_schema = tool.schema_with_timeout();
 
             let tool_name_clone = tool_name.clone();
             let registry_arc = std::sync::Arc::clone(registry);
@@ -354,6 +361,11 @@ pub fn create_mcp_aisdk_tool(
     let description = info.description.unwrap_or_default();
     let input_schema: schemars::Schema = serde_json::from_value(info.input_schema)
         .unwrap_or_else(|_| serde_json::from_value(serde_json::json!({"type": "object"})).unwrap());
+    // MCP calls go through the same `timeout_secs`-reading outer wrapper
+    // (`AcpServer::effective_tool_timeout`) as registry tools despite living
+    // outside `ToolRegistry`, so they get the same generic override
+    // advertised in their schema.
+    let input_schema = drift_tools::inject_generic_timeout_secs(input_schema);
 
     let tool_name = name.clone();
     aisdk::core::tools::Tool {
@@ -2597,6 +2609,11 @@ mod tests {
         assert_eq!(tool.description, "Read a file");
         let schema_json = serde_json::to_value(&tool.input_schema).unwrap();
         assert_eq!(schema_json["type"], "object");
+        assert_eq!(schema_json["properties"]["path"]["type"], "string");
+        assert_eq!(
+            schema_json["properties"]["timeout_secs"]["type"], "integer",
+            "MCP tool schemas must also advertise the generic timeout_secs override: {schema_json}"
+        );
 
         let out = tool
             .execute

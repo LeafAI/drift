@@ -137,6 +137,7 @@ async fn build_chat_state(args: &AcpArgs) -> Result<ServerState, Box<dyn Error>>
         memory_binding,
         cfg.resolved_tool_result_max_inline_bytes(),
         hooks_config,
+        std::time::Duration::from_secs(cfg.resolved_tool_timeout_secs()),
     )
     .map_err(|e| format!("Failed to build chat session state: {}", e))?;
 
