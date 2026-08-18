@@ -189,6 +189,7 @@ pub use tools::file_ops::{
 };
 pub use tools::media::{
     DEFAULT_MAX_BYTES, DEFAULT_MAX_DIMENSION_PX, MediaReadTool, cap_media_content,
+    validate_and_cap_tool_media,
 };
 pub use tools::plugin_tools::{AgentTool, CommandTool};
 pub use tools::script::ScriptExecTool;

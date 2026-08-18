@@ -15,7 +15,10 @@ pub use file_ops::{
     FileAppendTool, FileCopyTool, FileDeleteTool, FileEditTool, FileExistsTool, FileGlobTool,
     FileMoveTool,
 };
-pub use media::{DEFAULT_MAX_BYTES, DEFAULT_MAX_DIMENSION_PX, MediaReadTool, cap_media_content};
+pub use media::{
+    DEFAULT_MAX_BYTES, DEFAULT_MAX_DIMENSION_PX, MediaReadTool, cap_media_content,
+    validate_and_cap_tool_media,
+};
 pub use plugin_tools::{AgentTool, CommandTool};
 pub use script::ScriptExecTool;
 pub use shell::ShellExecTool;

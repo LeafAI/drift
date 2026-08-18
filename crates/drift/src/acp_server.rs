@@ -4400,6 +4400,18 @@ impl AcpServer {
     /// array from `content` in place, returning the converted attachments
     /// (or `None` when absent/malformed — a tool result without this exact
     /// shape is left completely untouched, `content` included).
+    ///
+    /// This is the last line of defense before an entry becomes a native
+    /// image content block sent to the provider: any tool -- not just
+    /// `media_read` -- could in principle report `media` for bytes that
+    /// aren't actually a decodable image (a bug, a misbehaving MCP tool, a
+    /// script). `drift_tools::validate_and_cap_tool_media` decodes and caps
+    /// each entry the same way `media_read` itself does; an entry that
+    /// fails to decode as an image is dropped rather than forwarded, since
+    /// sending it anyway would fail opaquely at request time ("Could not
+    /// process image") instead of being caught here, and would keep
+    /// failing on every subsequent turn for as long as it stays in the
+    /// session's in-memory history.
     fn extract_tool_media(
         content: &mut serde_json::Value,
     ) -> Option<Vec<aisdk::core::messages::MediaContent>> {
@@ -4412,13 +4424,20 @@ impl AcpServer {
             .filter_map(|entry| {
                 let data = entry.get("data")?.as_str()?;
                 let mime_type = entry.get("mime_type")?.as_str()?;
+                let (data, mime_type) = drift_tools::validate_and_cap_tool_media(
+                    data,
+                    mime_type,
+                    drift_tools::DEFAULT_MAX_BYTES,
+                    drift_tools::DEFAULT_MAX_DIMENSION_PX,
+                )?;
                 Some(aisdk::core::messages::MediaContent::new(data, mime_type))
             })
             .collect();
         if media.is_empty() {
             // Nothing usable was extracted (not an array, or every entry was
-            // malformed): put `media` back rather than silently dropping the
-            // field the caller might still want to see as plain JSON text.
+            // malformed/undecodable): put `media` back rather than silently
+            // dropping the field the caller might still want to see as
+            // plain JSON text.
             obj.insert("media".to_string(), raw);
             return None;
         }
@@ -6935,6 +6954,13 @@ mod tests {
         }
     }
 
+    /// A real, decodable 1x1 PNG's base64, base64-encoded again via
+    /// `media_read`'s own encoding step -- used wherever a test needs
+    /// `extract_tool_media`'s decode-and-validate step to actually accept
+    /// the entry (unlike a placeholder like `"hello"`'s base64, which isn't
+    /// valid image bytes and would now be dropped as undecodable).
+    const TEST_TINY_PNG_BASE64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR4nGMAAQAABQABDQottAAAAABJRU5ErkJggg==";
+
     #[test]
     fn test_create_tool_message_lifts_media_field_and_strips_it_from_output() {
         let tool_result = ToolResult {
@@ -6943,7 +6969,7 @@ mod tests {
                 "path": "photo.png",
                 "mime_type": "image/png",
                 "bytes": 67,
-                "media": [{ "data": "aGVsbG8=", "mime_type": "image/png" }],
+                "media": [{ "data": TEST_TINY_PNG_BASE64, "mime_type": "image/png" }],
             }),
             is_error: false,
             id: Some("call-media".to_string()),
@@ -6954,7 +6980,7 @@ mod tests {
         match message {
             Message::Tool(info) => {
                 assert_eq!(info.media.len(), 1, "media must be lifted onto ToolResultInfo::media");
-                assert_eq!(info.media[0].data, "aGVsbG8=");
+                assert_eq!(info.media[0].data, TEST_TINY_PNG_BASE64);
                 assert_eq!(info.media[0].mime_type, "image/png");
 
                 let output = info.output.expect("successful result");
@@ -6963,6 +6989,36 @@ mod tests {
                     "media must be stripped from output once lifted: {output}"
                 );
                 assert_eq!(output["path"], "photo.png", "other output fields survive: {output}");
+            }
+            _ => panic!("Expected Tool message"),
+        }
+    }
+
+    #[test]
+    fn test_create_tool_message_drops_media_that_does_not_decode_as_an_image() {
+        // A tool (bug, misbehaving MCP tool, script) claiming image/png for
+        // bytes that aren't actually a decodable image must have that entry
+        // dropped, not forwarded to the provider as bogus image data.
+        let tool_result = ToolResult {
+            name: "buggy_tool".to_string(),
+            content: serde_json::json!({
+                "note": "oops",
+                "media": [{ "data": "bm90IGFuIGltYWdl", "mime_type": "image/png" }],
+            }),
+            is_error: false,
+            id: Some("call-bad-media".to_string()),
+        };
+
+        let message = AcpServer::create_tool_message(&tool_result);
+
+        match message {
+            Message::Tool(info) => {
+                assert!(info.media.is_empty(), "undecodable media must not be lifted");
+                let output = info.output.expect("successful result");
+                assert_eq!(
+                    output["media"][0]["mime_type"], "image/png",
+                    "the malformed media field is preserved verbatim in output: {output}"
+                );
             }
             _ => panic!("Expected Tool message"),
         }
