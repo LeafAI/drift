@@ -1368,6 +1368,7 @@ mod tests {
                 memory: MemoryBinding::empty(),
                 tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
                 hooks: Default::default(),
+                default_tool_timeout: std::time::Duration::from_secs(30),
             };
             (state, DriftSessionId("cancel-test".to_string()))
         }
@@ -1429,6 +1430,7 @@ mod tests {
                 memory: MemoryBinding::empty(),
                 tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
                 hooks: Default::default(),
+                default_tool_timeout: std::time::Duration::from_secs(30),
             };
             (state, sid)
         }
@@ -1596,6 +1598,7 @@ mod tests {
                 memory,
                 tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
                 hooks: Default::default(),
+                default_tool_timeout: std::time::Duration::from_secs(30),
             };
             (state, sid)
         }

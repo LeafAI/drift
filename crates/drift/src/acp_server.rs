@@ -250,6 +250,12 @@ pub struct ServerState {
     /// Empty (no-op) when neither `hooks.yaml` file exists or configures
     /// any events -- hooks are purely opt-in.
     pub hooks: drift_tools::hooks_config::HooksConfig,
+    /// Default wall-clock timeout applied to every tool/MCP call in the ACP
+    /// tool-calling loop (`config.rs`'s `tool_timeout_seconds`, default 30s).
+    /// This is a floor, not a hard cap -- see
+    /// [`AcpServer::effective_tool_timeout`] for how a call's own requested
+    /// timeout (e.g. `shell_exec`'s `timeout_secs`) can extend it.
+    pub default_tool_timeout: Duration,
 }
 
 /// Extracts text content from a list of ContentBlocks.
@@ -1104,6 +1110,7 @@ impl AcpServer {
         memory: MemoryBinding,
         tool_result_max_inline_bytes: usize,
         hooks: drift_tools::hooks_config::HooksConfig,
+        default_tool_timeout: Duration,
     ) -> AcpServerResult<Self> {
         let context_window = provider_config.context_window.unwrap_or(0) as u64;
         let model = provider_config.model.clone();
@@ -1130,6 +1137,7 @@ impl AcpServer {
             memory,
             tool_result_max_inline_bytes,
             hooks,
+            default_tool_timeout,
         };
 
         Ok(Self { state })
@@ -2930,6 +2938,7 @@ impl AcpServer {
                         Some(&spill),
                         ctx.clone(),
                         &state.hooks,
+                        state.default_tool_timeout,
                     )
                     .await
                 };
@@ -2968,6 +2977,7 @@ impl AcpServer {
                         Some(&spill),
                         ctx.clone(),
                         &state.hooks,
+                        state.default_tool_timeout,
                     )
                     .await;
                     for (idx, result) in fallback_indices.into_iter().zip(fallback) {
@@ -2996,6 +3006,7 @@ impl AcpServer {
                     Some(&spill),
                     ctx.clone(),
                     &state.hooks,
+                    state.default_tool_timeout,
                 )
                 .await
             };
@@ -3946,8 +3957,20 @@ impl AcpServer {
         ask: Option<&AskResolution<'_>>,
         session_context: SessionContext,
     ) -> Vec<ToolResult> {
-        Self::execute_tool_calls_inner(registry, None, tool_calls, ask, None, session_context, None)
-            .await
+        // 1s rather than the real default (30s, or whatever `tool_timeout_seconds`
+        // configures): this test-only wrapper is also used by the hang/timeout
+        // test, which needs the timeout to fire quickly.
+        Self::execute_tool_calls_inner(
+            registry,
+            None,
+            tool_calls,
+            ask,
+            None,
+            session_context,
+            None,
+            Duration::from_secs(1),
+        )
+        .await
     }
 
     /// Builds a [`SessionContext`] from server state and a session id.
@@ -3975,6 +3998,11 @@ impl AcpServer {
     /// executed through the MCP client manager instead of failing with
     /// "Tool not found". Used by the workflow agent-turn loop, which exposes
     /// MCP tools to the model via [`Self::build_llm_tool_list`].
+    ///
+    /// `default_timeout` is the per-call wall-clock budget applied when a
+    /// call doesn't request a longer one of its own -- see
+    /// [`Self::execute_tool_calls_inner`]'s doc for how a call's own
+    /// `timeout_secs`-shaped argument can extend it.
     async fn execute_tool_calls_with_mcp(
         registry: &Arc<ToolRegistry>,
         mcp: &Arc<dyn McpClientProvider + Send + Sync>,
@@ -3982,6 +4010,7 @@ impl AcpServer {
         ask: Option<&AskResolution<'_>>,
         spill: Option<&ToolResultSpill>,
         session_context: SessionContext,
+        default_timeout: Duration,
     ) -> Vec<ToolResult> {
         Self::execute_tool_calls_inner(
             registry,
@@ -3991,6 +4020,7 @@ impl AcpServer {
             spill,
             session_context,
             None,
+            default_timeout,
         )
         .await
     }
@@ -4000,6 +4030,7 @@ impl AcpServer {
     /// `hooks` configures any for the matching tool name. Used by the main
     /// ACP prompt-turn loop; the workflow agent-turn loop and tests use the
     /// hookless wrappers above.
+    #[allow(clippy::too_many_arguments)]
     async fn execute_tool_calls_with_hooks(
         registry: &Arc<ToolRegistry>,
         mcp: &Arc<dyn McpClientProvider + Send + Sync>,
@@ -4008,6 +4039,7 @@ impl AcpServer {
         spill: Option<&ToolResultSpill>,
         session_context: SessionContext,
         hooks: &drift_tools::hooks_config::HooksConfig,
+        default_timeout: Duration,
     ) -> Vec<ToolResult> {
         Self::execute_tool_calls_inner(
             registry,
@@ -4017,10 +4049,32 @@ impl AcpServer {
             spill,
             session_context,
             Some(hooks),
+            default_timeout,
         )
         .await
     }
 
+    /// Wall-clock budget applied to a single tool/MCP call: the larger of
+    /// `default_timeout` and any `timeout_secs`-shaped integer the call's
+    /// own arguments request (e.g. `shell_exec`'s `timeout_secs`, default
+    /// 120s). Without this, the outer per-call wrapper (`default_timeout`,
+    /// 30s unless configured otherwise via `tool_timeout_seconds`) would
+    /// silently truncate a tool's own longer, explicitly-requested timeout
+    /// -- a `shell_exec` call asking for `timeout_secs: 120` would still be
+    /// killed at 30s by this wrapper before its own timeout ever had a
+    /// chance to fire. Tools with no such argument (most built-ins, all MCP
+    /// tools) are unaffected and simply get `default_timeout`.
+    fn effective_tool_timeout(
+        default_timeout: Duration,
+        tool_args: &serde_json::Value,
+    ) -> Duration {
+        match tool_args.get("timeout_secs").and_then(|v| v.as_u64()) {
+            Some(requested) => Duration::from_secs(requested).max(default_timeout),
+            None => default_timeout,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn execute_tool_calls_inner(
         registry: &Arc<ToolRegistry>,
         mcp: Option<&Arc<dyn McpClientProvider + Send + Sync>>,
@@ -4029,12 +4083,8 @@ impl AcpServer {
         spill: Option<&ToolResultSpill>,
         session_context: SessionContext,
         hooks: Option<&drift_tools::hooks_config::HooksConfig>,
+        default_timeout: Duration,
     ) -> Vec<ToolResult> {
-        #[cfg(not(test))]
-        const DEFAULT_TOOL_TIMEOUT_SECS: u64 = 30;
-        #[cfg(test)]
-        const DEFAULT_TOOL_TIMEOUT_SECS: u64 = 1;
-
         // Phase 1: authorization plan, in input order. `PreToolUse` hooks run
         // first (a hook `deny` takes priority over the ask-mode prompt -- the
         // model never even sees a permission prompt for a call a hook has
@@ -4153,6 +4203,7 @@ impl AcpServer {
             let tool_id = tool_call.id.clone();
             let session_ctx = session_context.clone();
             let hooks_owned = hooks.cloned();
+            let call_timeout = Self::effective_tool_timeout(default_timeout, &tool_args);
 
             let handle = tokio::spawn(async move {
                 let tool_name_inner = tool_name.clone();
@@ -4165,7 +4216,7 @@ impl AcpServer {
                     registry_arc.get(&tool_name_inner).is_none() && tool_name_inner.contains("__")
                 }) {
                     let mcp_result = tokio::time::timeout(
-                        tokio::time::Duration::from_secs(DEFAULT_TOOL_TIMEOUT_SECS),
+                        call_timeout,
                         mcp.execute_tool(&tool_name_inner, tool_args.clone()),
                     )
                     .await;
@@ -4184,7 +4235,7 @@ impl AcpServer {
                         },
                         Err(_timeout) => ToolResult {
                             name: tool_name_inner.clone(),
-                            content: serde_json::json!({ "error": format!("Tool execution timed out after {} seconds", DEFAULT_TOOL_TIMEOUT_SECS) }),
+                            content: serde_json::json!({ "error": format!("Tool execution timed out after {} seconds", call_timeout.as_secs()) }),
                             is_error: true,
                             id: tool_id_inner.clone(),
                         },
@@ -4196,7 +4247,7 @@ impl AcpServer {
                     let tool_args_blocking = tool_args.clone();
                     let session_ctx_blocking = session_ctx.clone();
                     let result = tokio::time::timeout(
-                        tokio::time::Duration::from_secs(DEFAULT_TOOL_TIMEOUT_SECS),
+                        call_timeout,
                         tokio::task::spawn_blocking(move || {
                             if registry_for_blocking.get(&tool_name_blocking).is_none() {
                                 return ToolResult {
@@ -4234,7 +4285,7 @@ impl AcpServer {
                         },
                         Err(_timeout) => ToolResult {
                             name: tool_name_inner.clone(),
-                            content: serde_json::json!({ "error": format!("Tool execution timed out after {} seconds", DEFAULT_TOOL_TIMEOUT_SECS) }),
+                            content: serde_json::json!({ "error": format!("Tool execution timed out after {} seconds", call_timeout.as_secs()) }),
                             is_error: true,
                             id: tool_id_inner.clone(),
                         },
@@ -5368,6 +5419,7 @@ impl AcpServer {
                 ask.as_ref(),
                 Some(&spill),
                 ctx.clone(),
+                state.default_tool_timeout,
             )
             .await;
 
@@ -5907,6 +5959,7 @@ mod tests {
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            default_tool_timeout: Duration::from_secs(30),
         };
 
         let err = AcpServer::run_tool_calling_loop(state, &sid, None, None, None, None)
@@ -5974,6 +6027,7 @@ mod tests {
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            default_tool_timeout: Duration::from_secs(30),
         };
 
         let out =
@@ -6050,6 +6104,7 @@ mod tests {
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            default_tool_timeout: Duration::from_secs(30),
         };
 
         let n = AcpServer::compact_once(&state, &sid, 2, &None).await.unwrap();
@@ -6133,6 +6188,7 @@ mod tests {
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            default_tool_timeout: Duration::from_secs(30),
         };
 
         let compact_sid = sid.clone();
@@ -6210,6 +6266,7 @@ mod tests {
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            default_tool_timeout: Duration::from_secs(30),
         };
 
         let res = AcpServer::run_tool_calling_loop(state, &sid, None, None, None, None).await;
@@ -6262,6 +6319,7 @@ mod tests {
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            default_tool_timeout: Duration::from_secs(30),
         };
         (state, sid)
     }
@@ -6613,6 +6671,7 @@ mod tests {
             MemoryBinding::empty(),
             crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             Default::default(),
+            Duration::from_secs(30),
         )
         .unwrap();
         assert!(server.list_tools().is_empty());
@@ -6641,6 +6700,7 @@ mod tests {
             MemoryBinding::empty(),
             crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             Default::default(),
+            Duration::from_secs(30),
         )
         .unwrap();
         let tools = server.list_tools();
@@ -6670,6 +6730,7 @@ mod tests {
             MemoryBinding::empty(),
             crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             Default::default(),
+            Duration::from_secs(30),
         )
         .unwrap();
         let state = server.state();
@@ -7428,6 +7489,114 @@ mod tests {
         assert!(results[0].content["error"].as_str().unwrap().contains("timed out"));
     }
 
+    #[test]
+    fn effective_tool_timeout_uses_default_when_call_requests_none() {
+        let timeout = AcpServer::effective_tool_timeout(
+            Duration::from_secs(30),
+            &serde_json::json!({ "command": "echo hi" }),
+        );
+        assert_eq!(timeout, Duration::from_secs(30));
+    }
+
+    #[test]
+    fn effective_tool_timeout_extends_past_the_default_when_the_call_requests_longer() {
+        // A call requesting more than the outer default (e.g. shell_exec's
+        // own timeout_secs, default 120s) must not be truncated by the
+        // outer wrapper's shorter default.
+        let timeout = AcpServer::effective_tool_timeout(
+            Duration::from_secs(30),
+            &serde_json::json!({ "command": "sleep 60", "timeout_secs": 120 }),
+        );
+        assert_eq!(timeout, Duration::from_secs(120));
+    }
+
+    #[test]
+    fn effective_tool_timeout_never_shrinks_below_the_default() {
+        // A call requesting a *shorter* timeout than the outer default must
+        // still get at least the default -- this floor, not cap, semantics
+        // keeps the outer wrapper's protection intact for calls that ask
+        // for an unreasonably short timeout of their own.
+        let timeout = AcpServer::effective_tool_timeout(
+            Duration::from_secs(30),
+            &serde_json::json!({ "command": "echo hi", "timeout_secs": 5 }),
+        );
+        assert_eq!(timeout, Duration::from_secs(30));
+    }
+
+    #[test]
+    fn effective_tool_timeout_ignores_a_non_numeric_timeout_secs() {
+        let timeout = AcpServer::effective_tool_timeout(
+            Duration::from_secs(30),
+            &serde_json::json!({ "timeout_secs": "not-a-number" }),
+        );
+        assert_eq!(timeout, Duration::from_secs(30));
+    }
+
+    #[tokio::test]
+    async fn a_tool_s_own_longer_timeout_secs_is_not_truncated_by_the_outer_default() {
+        // Regression test for the outer per-call wrapper silently truncating
+        // a tool's own longer, explicitly-requested timeout: a call whose
+        // own `timeout_secs` asks for more time than the outer default must
+        // actually get that much time, not be killed at the shorter default.
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct SlowTool {
+            started: Arc<AtomicBool>,
+        }
+
+        impl DriftTool for SlowTool {
+            fn name(&self) -> &str {
+                "slow_tool"
+            }
+
+            fn description(&self) -> &str {
+                "Sleeps longer than the outer default timeout but within its own timeout_secs"
+            }
+
+            fn execute(
+                &self,
+                _input: &Value,
+                _ctx: &SessionContext,
+            ) -> Result<Value, Box<dyn Error + Send + Sync>> {
+                self.started.store(true, Ordering::SeqCst);
+                // Longer than the 1s outer default used below, but within
+                // the call's own requested 5s timeout_secs.
+                std::thread::sleep(std::time::Duration::from_millis(1500));
+                Ok(serde_json::json!({ "done": true }))
+            }
+        }
+
+        let started = Arc::new(AtomicBool::new(false));
+        let mut registry = ToolRegistry::new();
+        registry.register("slow_tool", SlowTool { started: started.clone() });
+        let registry = Arc::new(registry);
+
+        let tool_calls = vec![ToolCall {
+            name: "slow_tool".to_string(),
+            arguments: serde_json::json!({ "timeout_secs": 5 }),
+            id: Some("call-slow-1".to_string()),
+        }];
+
+        // The outer default (1s) alone would kill this call before it
+        // finishes; the call's own timeout_secs (5s) must let it complete.
+        let results = AcpServer::execute_tool_calls_inner(
+            &registry,
+            None,
+            &tool_calls,
+            None,
+            None,
+            SessionContext::test(),
+            None,
+            Duration::from_secs(1),
+        )
+        .await;
+
+        assert_eq!(results.len(), 1);
+        assert!(started.load(Ordering::SeqCst), "the tool must have started running");
+        assert!(!results[0].is_error, "the call must succeed, not time out: {:?}", results[0]);
+        assert_eq!(results[0].content, serde_json::json!({ "done": true }));
+    }
+
     // ========================================================================
     // Tool Registry Filtering Tests
     // ========================================================================
@@ -7553,6 +7722,7 @@ mod tests {
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            default_tool_timeout: Duration::from_secs(30),
         };
 
         let session_id = DriftSessionId("eval-test-session".to_string());
@@ -7611,6 +7781,7 @@ mod tests {
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            default_tool_timeout: Duration::from_secs(30),
         };
 
         let session_id = DriftSessionId("eval-test-not-met".to_string());
@@ -7669,6 +7840,7 @@ mod tests {
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            default_tool_timeout: Duration::from_secs(30),
         };
 
         let session_id = DriftSessionId("eval-custom-prompt".to_string());
@@ -7730,6 +7902,7 @@ mod tests {
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            default_tool_timeout: Duration::from_secs(30),
         };
 
         let session_id = DriftSessionId("eval-no-tool-calls-true".to_string());
@@ -7790,6 +7963,7 @@ mod tests {
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            default_tool_timeout: Duration::from_secs(30),
         };
 
         let session_id = DriftSessionId("eval-no-tool-calls-false".to_string());
@@ -7880,6 +8054,7 @@ mod tests {
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            default_tool_timeout: Duration::from_secs(30),
         };
 
         let yaml = r#"
@@ -8002,6 +8177,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            default_tool_timeout: Duration::from_secs(30),
         };
 
         // Verify the session has the workflow
@@ -8047,6 +8223,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            default_tool_timeout: Duration::from_secs(30),
         }
     }
 
@@ -8076,6 +8253,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            default_tool_timeout: Duration::from_secs(30),
         };
         AcpServer::ensure_session(&state, "sess-inject").await;
         let msgs =
@@ -8128,6 +8306,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            default_tool_timeout: Duration::from_secs(30),
         };
         AcpServer::ensure_session(&state, "sess-wf-inject").await;
         let msgs = session_manager
@@ -8318,6 +8497,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            default_tool_timeout: Duration::from_secs(30),
         };
 
         let yaml = r#"
@@ -8426,6 +8606,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            default_tool_timeout: Duration::from_secs(30),
         };
 
         let yaml = r#"
@@ -8550,6 +8731,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            default_tool_timeout: Duration::from_secs(30),
         };
 
         let session_id = DriftSessionId("globals-tools-test".to_string());
@@ -8628,6 +8810,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            default_tool_timeout: Duration::from_secs(30),
         };
 
         let session_id = DriftSessionId("globals-max-iter-test".to_string());
@@ -8709,6 +8892,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            default_tool_timeout: Duration::from_secs(30),
         };
 
         let session_id = DriftSessionId("execute-step-globals-test".to_string());
@@ -8785,6 +8969,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            default_tool_timeout: Duration::from_secs(30),
         };
 
         let session_id = DriftSessionId("init-adds-messages".to_string());
@@ -8841,6 +9026,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            default_tool_timeout: Duration::from_secs(30),
         };
 
         let session_id = DriftSessionId("init-custom-system-prompt".to_string());
@@ -9526,6 +9712,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            default_tool_timeout: Duration::from_secs(30),
         }
     }
 
@@ -9660,6 +9847,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            default_tool_timeout: Duration::from_secs(30),
         };
 
         let tool_list = AcpServer::build_llm_tool_list(&state, None, SessionContext::test()).await;
@@ -9710,6 +9898,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            default_tool_timeout: Duration::from_secs(30),
         }
     }
 
@@ -10176,6 +10365,7 @@ steps:
             Some(&ask),
             None,
             SessionContext::test(),
+            Duration::from_secs(1),
         )
         .await;
         assert!(!r[0].is_error, "MCP call must succeed: {:?}", r[0].content);
@@ -10241,6 +10431,7 @@ steps:
             Some(&spill),
             SessionContext::test(),
             None,
+            Duration::from_secs(1),
         )
         .await;
 
@@ -10336,6 +10527,7 @@ steps:
             Some(&spill),
             SessionContext::test(),
             None,
+            Duration::from_secs(1),
         )
         .await;
 
@@ -10367,6 +10559,7 @@ steps:
             Some(&spill),
             SessionContext::test(),
             None,
+            Duration::from_secs(1),
         )
         .await;
 
@@ -10400,6 +10593,7 @@ steps:
             Some(&spill),
             SessionContext::test(),
             None,
+            Duration::from_secs(1),
         )
         .await;
 
@@ -10443,6 +10637,7 @@ steps:
             None,
             Some(&spill),
             SessionContext::test(),
+            Duration::from_secs(1),
         )
         .await;
 
@@ -10467,6 +10662,7 @@ steps:
             Some(&spill),
             SessionContext::test(),
             None,
+            Duration::from_secs(1),
         )
         .await;
 
@@ -10535,6 +10731,7 @@ steps:
             None,
             SessionContext::test(),
             Some(&hooks),
+            Duration::from_secs(1),
         )
         .await;
 
@@ -10566,6 +10763,7 @@ steps:
             None,
             SessionContext::test(),
             Some(&hooks),
+            Duration::from_secs(1),
         )
         .await;
 
@@ -10601,6 +10799,7 @@ steps:
             None,
             SessionContext::test(),
             Some(&hooks),
+            Duration::from_secs(1),
         )
         .await;
 
@@ -10637,6 +10836,7 @@ steps:
             None,
             SessionContext::test(),
             Some(&hooks),
+            Duration::from_secs(1),
         )
         .await;
 
@@ -10693,6 +10893,7 @@ steps:
             None,
             SessionContext::test(),
             Some(&hooks),
+            Duration::from_secs(1),
         )
         .await;
 
@@ -10781,6 +10982,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            default_tool_timeout: Duration::from_secs(30),
         };
 
         let stdio = McpServer::Stdio(
@@ -11156,6 +11358,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            default_tool_timeout: Duration::from_secs(30),
         };
 
         let session_id = DriftSessionId("parent-session".to_string());
@@ -11208,6 +11411,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            default_tool_timeout: Duration::from_secs(30),
         };
 
         let session_id = DriftSessionId("parent-cleanup".to_string());
@@ -11252,6 +11456,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            default_tool_timeout: Duration::from_secs(30),
         };
 
         let step = drift_core::workflow::Step {
@@ -11295,6 +11500,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            default_tool_timeout: Duration::from_secs(30),
         };
 
         let session_id = DriftSessionId("parent-session-error".to_string());
@@ -11341,6 +11547,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            default_tool_timeout: Duration::from_secs(30),
         };
 
         let session_id = DriftSessionId("parent-session-timeout".to_string());
@@ -11403,6 +11610,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            default_tool_timeout: Duration::from_secs(30),
         };
 
         let session_id = DriftSessionId("parent-session-empty".to_string());
@@ -11454,6 +11662,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            default_tool_timeout: Duration::from_secs(30),
         };
 
         let session_id = DriftSessionId("parent-session-sys".to_string());
@@ -11506,6 +11715,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            default_tool_timeout: Duration::from_secs(30),
         };
 
         let session_id = DriftSessionId("parent-session-default-timeout".to_string());
@@ -11560,6 +11770,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            default_tool_timeout: Duration::from_secs(30),
         };
 
         let session_id = DriftSessionId("parent-session-tools".to_string());
@@ -11611,6 +11822,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            default_tool_timeout: Duration::from_secs(30),
         };
 
         let session_id = DriftSessionId("parent-session-whitespace".to_string());
@@ -11657,6 +11869,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            default_tool_timeout: Duration::from_secs(30),
         };
 
         // Verify session does NOT exist before pre-restore
@@ -11691,6 +11904,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            default_tool_timeout: Duration::from_secs(30),
         };
 
         // Should not panic or create any sessions
@@ -11719,6 +11933,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            default_tool_timeout: Duration::from_secs(30),
         };
 
         // Create session in memory first
@@ -11762,6 +11977,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            default_tool_timeout: Duration::from_secs(30),
         };
 
         let sid = DriftSessionId("never-created".to_string());
@@ -11796,6 +12012,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            default_tool_timeout: Duration::from_secs(30),
         };
 
         state.session_manager.create_session_with_id("live-session", "Existing".to_string()).await;
@@ -11825,6 +12042,7 @@ steps:
             MemoryBinding::empty(),
             crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             Default::default(),
+            Duration::from_secs(30),
         )
         .unwrap();
         assert_eq!(server.state().preload_session_id, Some("my-session".to_string()));
@@ -11852,6 +12070,7 @@ steps:
             MemoryBinding::empty(),
             crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             Default::default(),
+            Duration::from_secs(30),
         )
         .unwrap();
         assert_eq!(server.state().preload_session_id, None);
@@ -11935,6 +12154,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            default_tool_timeout: Duration::from_secs(30),
         };
 
         let session_id = DriftSessionId("capture-test".to_string());
@@ -12012,6 +12232,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            default_tool_timeout: Duration::from_secs(30),
         };
         let session_id = DriftSessionId("usage-test".to_string());
         state.session_manager.create_session_with_id(&session_id.0, "t".to_string()).await;
@@ -12088,6 +12309,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            default_tool_timeout: Duration::from_secs(30),
         };
 
         let token = CancelToken::default();
@@ -12152,6 +12374,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            default_tool_timeout: Duration::from_secs(30),
         };
         let session_id = DriftSessionId("cancel-mid-turn".to_string());
         session_manager.create_session_with_id(&session_id.0, "t".to_string()).await;
@@ -12234,6 +12457,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            default_tool_timeout: Duration::from_secs(30),
         };
         let session_id = DriftSessionId("toolcall-notif-test".to_string());
         state.session_manager.create_session_with_id(&session_id.0, "t".to_string()).await;
@@ -12308,6 +12532,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            default_tool_timeout: Duration::from_secs(30),
         };
         let session_id = DriftSessionId("usage-size-test".to_string());
         state.session_manager.create_session_with_id(&session_id.0, "t".to_string()).await;
@@ -12385,6 +12610,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            default_tool_timeout: Duration::from_secs(30),
         };
         let session_id = DriftSessionId("usage-size-unset-test".to_string());
         state.session_manager.create_session_with_id(&session_id.0, "t".to_string()).await;
@@ -12863,6 +13089,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            default_tool_timeout: Duration::from_secs(30),
         };
 
         let start = std::time::Instant::now();
@@ -12919,6 +13146,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            default_tool_timeout: Duration::from_secs(30),
         };
 
         let start = std::time::Instant::now();
@@ -12994,6 +13222,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            default_tool_timeout: Duration::from_secs(30),
         };
 
         let user_prompter: Option<Arc<dyn drift_tools::UserPrompter>> =
@@ -13045,6 +13274,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            default_tool_timeout: Duration::from_secs(30),
         };
 
         let user_prompter: Option<Arc<dyn drift_tools::UserPrompter>> =
@@ -13111,6 +13341,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            default_tool_timeout: Duration::from_secs(30),
         };
 
         let start = std::time::Instant::now();
@@ -13174,6 +13405,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            default_tool_timeout: Duration::from_secs(30),
         };
 
         // A millisecond-scale delay in place of the real [60, 86400]s range so
@@ -13279,6 +13511,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            default_tool_timeout: Duration::from_secs(30),
         };
 
         let wakeup = ScheduledWakeup {
@@ -13365,6 +13598,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            default_tool_timeout: Duration::from_secs(30),
         };
 
         // Simulate a pending session/prompt: token registered, guard free.
@@ -13439,6 +13673,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            default_tool_timeout: Duration::from_secs(30),
         };
 
         let result =
@@ -13494,6 +13729,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            default_tool_timeout: Duration::from_secs(30),
         };
 
         let (task_id, cancel_token, _progress) = session_manager
@@ -13565,6 +13801,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            default_tool_timeout: Duration::from_secs(30),
         };
 
         let (task_id, cancel_token, _progress) = session_manager
@@ -13663,6 +13900,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            default_tool_timeout: Duration::from_secs(30),
         };
         let session_id = DriftSessionId("ask-loop-test".to_string());
         state.session_manager.create_session_with_id(&session_id.0, "t".to_string()).await;
@@ -13757,6 +13995,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            default_tool_timeout: Duration::from_secs(30),
         };
         let session_id = DriftSessionId("ask-mcp-reuse-test".to_string());
         state.session_manager.create_session_with_id(&session_id.0, "t".to_string()).await;
@@ -13860,6 +14099,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            default_tool_timeout: Duration::from_secs(30),
         };
 
         let yaml = r#"
@@ -14021,6 +14261,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            default_tool_timeout: Duration::from_secs(30),
         };
 
         let out =
@@ -14083,6 +14324,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            default_tool_timeout: Duration::from_secs(30),
         };
 
         // A single queued response and no panic: the turn ends immediately,
@@ -14151,6 +14393,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            default_tool_timeout: Duration::from_secs(30),
         };
 
         // The second queued response ends the turn; if drift nudged more than
@@ -14257,6 +14500,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            default_tool_timeout: Duration::from_secs(30),
         };
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -14335,6 +14579,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            default_tool_timeout: Duration::from_secs(30),
         };
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -14436,6 +14681,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            default_tool_timeout: Duration::from_secs(30),
         };
 
         let started = tokio::time::Instant::now();
@@ -14504,6 +14750,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            default_tool_timeout: Duration::from_secs(30),
         }
     }
 
@@ -14766,6 +15013,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            default_tool_timeout: Duration::from_secs(30),
         };
 
         let out =
@@ -14927,6 +15175,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            default_tool_timeout: Duration::from_secs(30),
         };
 
         let out =

@@ -13,6 +13,14 @@ const CONFIG_FILE: &str = "config.yaml";
 /// the session's `outputs/` directory and replaced by a metadata pointer.
 pub const DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES: usize = 16 * 1024;
 
+/// Default wall-clock timeout, in seconds, for a single tool/MCP call —
+/// used when neither `tool_timeout_seconds` (this config) nor the call's own
+/// `timeout_secs` argument (e.g. `shell_exec`'s) is set. Applied as a floor,
+/// not a hard cap: a tool that requests a longer timeout of its own (via a
+/// `timeout_secs`-shaped argument) gets that longer duration instead of
+/// being truncated to this default -- see `AcpServer::effective_tool_timeout`.
+pub const DEFAULT_TOOL_TIMEOUT_SECS: u64 = 30;
+
 /// Result of merging one or more `--profiles`: `(http_proxy, https_proxy, merged_env)`.
 pub type ResolvedProfiles = (Option<String>, Option<String>, HashMap<String, String>);
 
@@ -84,6 +92,20 @@ pub struct DriftConfig {
     /// [`DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES`].
     #[serde(default)]
     pub tool_result_max_inline_bytes: Option<usize>,
+
+    /// Wall-clock timeout, in seconds, applied to every tool/MCP call in the
+    /// ACP tool-calling loop. `None` (default) uses
+    /// [`DEFAULT_TOOL_TIMEOUT_SECS`] (30s).
+    ///
+    /// This is a *floor*, not a hard cap: if the call itself requests a
+    /// longer timeout via its own `timeout_secs`-shaped argument (e.g.
+    /// `shell_exec`'s `timeout_secs`, default 120s), the larger of the two
+    /// values is used, so a tool's own timeout is never silently truncated
+    /// by this outer wrapper. Raise this only when a call needs longer than
+    /// 30s *and* has no `timeout_secs` argument of its own to ask for it
+    /// directly (e.g. an MCP tool, or a built-in with no such parameter).
+    #[serde(default)]
+    pub tool_timeout_seconds: Option<u64>,
 
     /// Global default compaction policy. Each provider may sparsely override
     /// any subset of these fields via its own `compaction:` block
@@ -503,6 +525,12 @@ impl DriftConfig {
         self.tool_result_max_inline_bytes.unwrap_or(DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES)
     }
 
+    /// The effective default tool-call timeout in seconds, applying
+    /// [`DEFAULT_TOOL_TIMEOUT_SECS`] when unconfigured.
+    pub fn resolved_tool_timeout_secs(&self) -> u64 {
+        self.tool_timeout_seconds.unwrap_or(DEFAULT_TOOL_TIMEOUT_SECS)
+    }
+
     /// Resolves the effective compaction policy for `provider_key`: the
     /// global `compaction:` defaults, with any field the provider's own
     /// `compaction:` block sets explicitly taking priority. A provider with
@@ -697,6 +725,14 @@ providers:
             parse("tool_result_max_inline_bytes: 100").resolved_tool_result_max_inline_bytes(),
             100
         );
+    }
+
+    #[test]
+    fn tool_timeout_seconds_defaults_to_30() {
+        assert_eq!(DriftConfig::default().tool_timeout_seconds, None);
+        assert_eq!(DriftConfig::default().resolved_tool_timeout_secs(), DEFAULT_TOOL_TIMEOUT_SECS);
+        assert_eq!(parse("{}").resolved_tool_timeout_secs(), 30);
+        assert_eq!(parse("tool_timeout_seconds: 90").resolved_tool_timeout_secs(), 90);
     }
 
     #[test]
