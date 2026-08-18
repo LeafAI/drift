@@ -14,6 +14,11 @@ use tokio::sync::Mutex;
 
 type InterpretResult = Result<DriftValue, drift_script::RuntimeError>;
 
+// `RuntimeError` is defined in the external `drift-script` crate (not part
+// of this workspace), so its size can't be reduced here; this is a thin
+// test helper, not a hot path, so boxing the error isn't worth the
+// call-site noise it would add throughout this file.
+#[allow(clippy::result_large_err)]
 async fn run_script_with_ai(source: &str, ai: &DriftScriptAi) -> InterpretResult {
     let stmts = ScriptParser::new().parse(source).expect("parse failed");
     let mut interp = Interpreter::new();

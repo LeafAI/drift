@@ -72,10 +72,22 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for SessionLogMakeWriter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
     use tracing_subscriber::fmt::MakeWriter;
+
+    // `CURRENT`/`FALLBACK` are process-global statics, so any two tests in
+    // this module that mutate them race under cargo's default parallel test
+    // execution -- e.g. `routes_to_active_session_log` setting `CURRENT` to
+    // `Some(..)` while `falls_back_when_no_session_active` is between its
+    // own `set_session_log(None)` and its read-back would make
+    // `active_path()` resolve to the *other* test's session path instead of
+    // the fallback. Every test that touches `CURRENT`/`FALLBACK` must hold
+    // this lock for its whole body to keep them from interleaving.
+    static GLOBAL_STATE_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn falls_back_when_no_session_active() {
+        let _guard = GLOBAL_STATE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let dir = std::env::temp_dir().join(format!("drift-log-test-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let fallback = dir.join("drift.log");
@@ -92,6 +104,7 @@ mod tests {
 
     #[test]
     fn routes_to_active_session_log() {
+        let _guard = GLOBAL_STATE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let dir = std::env::temp_dir().join(format!("drift-log-sess-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let session_log = dir.join("session").join("drift.log");

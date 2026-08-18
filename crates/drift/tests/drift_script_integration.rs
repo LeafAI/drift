@@ -15,12 +15,18 @@ use tempfile::TempDir;
 
 type InterpretResult = Result<DriftValue, RuntimeError>;
 
+// `RuntimeError` is defined in the external `drift-script` crate (not part
+// of this workspace), so its size can't be reduced here; these are thin
+// test helpers, not a hot path, so boxing the error isn't worth the
+// call-site noise it would add throughout this file.
+#[allow(clippy::result_large_err)]
 async fn run_script(source: &str) -> InterpretResult {
     let stmts = ScriptParser::new().parse(source).expect("parse failed");
     let mut interp = Interpreter::new();
     interp.evaluate(&stmts).await
 }
 
+#[allow(clippy::result_large_err)]
 async fn run_script_with_stdlib(source: &str) -> InterpretResult {
     let stmts = ScriptParser::new().parse(source).expect("parse failed");
     let mut interp = Interpreter::new();
