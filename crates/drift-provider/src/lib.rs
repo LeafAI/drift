@@ -91,13 +91,11 @@ const CONTEXT_OVERFLOW_PHRASES: &[&str] = &[
     "prompt is too long",
     "reduce the length",
     "string too long",
+    "maximum size",
+    "request_too_large",
+    "exceeds the maximum",
 ];
 
-/// Returns true when `err` represents a provider rejection caused by the
-/// request context being too long. Matches both the structured aisdk
-/// `ApiError` shape and the anthropic-compatible client's formatted string,
-/// requiring both a 400/413-class status signal and a context-length phrase
-/// so unrelated 4xx errors are not misclassified.
 /// Extracts the HTTP status code carried by a provider error. `Some` only for
 /// failures backed by an actual HTTP response (aisdk `ApiError` and the
 /// anthropic-compatible client's structured rejection); transport, config,
@@ -116,7 +114,26 @@ pub fn is_rate_limited(err: &DriftProviderError) -> bool {
     http_status(err) == Some(reqwest::StatusCode::TOO_MANY_REQUESTS)
 }
 
+/// Returns true when `err` represents a provider rejection caused by the
+/// request being too large for the provider to accept -- either the
+/// request's total byte size (HTTP 413, e.g. Anthropic's
+/// `request_too_large`) or its token count (typically HTTP 400 with a
+/// context-length phrase, e.g. OpenAI's `context_length_exceeded`).
+/// Compaction (shrinking the conversation history and retrying) is a
+/// reasonable recovery for both: an oversized byte payload is most often
+/// caused by the same accumulated history that also drives up token count,
+/// even though the provider's stated reason differs.
+///
+/// A 413 is treated as unambiguous on the status code alone -- unlike 400,
+/// which providers use for many unrelated client errors (bad API key,
+/// malformed JSON, invalid parameters), a 413 by definition means "this
+/// request is too large", so no phrase match is required. A 400 still
+/// requires one of `CONTEXT_OVERFLOW_PHRASES` to avoid misclassifying an
+/// unrelated 400 as recoverable via compaction.
 pub fn is_context_overflow(err: &DriftProviderError) -> bool {
+    if http_status(err) == Some(reqwest::StatusCode::PAYLOAD_TOO_LARGE) {
+        return true;
+    }
     let text = err.to_string().to_lowercase();
     let has_status = text.contains("400")
         || text.contains("413")
@@ -1755,6 +1772,32 @@ mod tests {
     fn context_overflow_false_for_unrelated_errors() {
         assert!(!is_context_overflow(&DriftProviderError::ProviderNotFound("x".into())));
         assert!(!is_context_overflow(&DriftProviderError::MissingConfigField("api_key".into())));
+    }
+
+    #[test]
+    fn context_overflow_detects_a_413_regardless_of_message_wording() {
+        // Regression test: a genuine 413 whose message doesn't match any of
+        // CONTEXT_OVERFLOW_PHRASES (Anthropic's real wording here, "Request
+        // exceeds the maximum size", previously fell through both the
+        // status-text check -- which also required a phrase -- and the
+        // phrase list, so this recoverable-via-compaction error was never
+        // classified as one). A 413 status code alone is unambiguous.
+        let err = DriftProviderError::AiSdkError(aisdk::error::Error::ApiError {
+            details: "{\"error\":{\"type\":\"request_too_large\",\"message\":\"Request exceeds \
+                       the maximum size\"}}"
+                .to_string(),
+            status_code: Some(reqwest::StatusCode::PAYLOAD_TOO_LARGE),
+        });
+        assert!(is_context_overflow(&err));
+    }
+
+    #[test]
+    fn context_overflow_413_detected_even_with_an_empty_message() {
+        let err = DriftProviderError::AiSdkError(aisdk::error::Error::ApiError {
+            details: String::new(),
+            status_code: Some(reqwest::StatusCode::PAYLOAD_TOO_LARGE),
+        });
+        assert!(is_context_overflow(&err), "413 status alone must be sufficient");
     }
 
     // ========================================================================
