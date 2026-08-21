@@ -4054,22 +4054,29 @@ impl AcpServer {
         .await
     }
 
-    /// Wall-clock budget applied to a single tool/MCP call: the larger of
-    /// `default_timeout` and any `timeout_secs`-shaped integer the call's
-    /// own arguments request (e.g. `shell_exec`'s `timeout_secs`, default
-    /// 120s). Without this, the outer per-call wrapper (`default_timeout`,
-    /// 30s unless configured otherwise via `tool_timeout_seconds`) would
-    /// silently truncate a tool's own longer, explicitly-requested timeout
-    /// -- a `shell_exec` call asking for `timeout_secs: 120` would still be
-    /// killed at 30s by this wrapper before its own timeout ever had a
-    /// chance to fire. Tools with no such argument (most built-ins, all MCP
-    /// tools) are unaffected and simply get `default_timeout`.
+    /// Wall-clock budget applied to a single tool/MCP call: the call's own
+    /// explicitly-requested `timeout_secs` argument takes priority over
+    /// `default_timeout` in *either* direction -- longer or shorter -- and
+    /// `default_timeout` only applies when the call doesn't specify one at
+    /// all.
+    ///
+    /// Previously this took `max(default_timeout, requested)`, which meant
+    /// a caller explicitly asking for a *shorter* timeout than the outer
+    /// default (e.g. an agent requesting `timeout_secs: 15` against a 30s
+    /// default) had its request silently overridden back up to 30s -- the
+    /// opposite of what an explicit per-call timeout is for. The caller's
+    /// own request must win outright: it is honored as given, whether
+    /// that's shorter (so a call meant to fail fast still does) or longer
+    /// (so e.g. `shell_exec`'s own `timeout_secs`, default 120s, is never
+    /// truncated by a shorter outer default). Tools with no such argument
+    /// (most built-ins, all MCP tools) are unaffected and simply get
+    /// `default_timeout`.
     fn effective_tool_timeout(
         default_timeout: Duration,
         tool_args: &serde_json::Value,
     ) -> Duration {
         match tool_args.get("timeout_secs").and_then(|v| v.as_u64()) {
-            Some(requested) => Duration::from_secs(requested).max(default_timeout),
+            Some(requested) => Duration::from_secs(requested),
             None => default_timeout,
         }
     }
@@ -7511,16 +7518,17 @@ mod tests {
     }
 
     #[test]
-    fn effective_tool_timeout_never_shrinks_below_the_default() {
-        // A call requesting a *shorter* timeout than the outer default must
-        // still get at least the default -- this floor, not cap, semantics
-        // keeps the outer wrapper's protection intact for calls that ask
-        // for an unreasonably short timeout of their own.
+    fn effective_tool_timeout_honors_a_shorter_request_than_the_default() {
+        // A call explicitly requesting a *shorter* timeout than the outer
+        // default must get exactly that shorter timeout, not have it
+        // silently overridden back up to the default -- an explicit
+        // per-call timeout_secs always takes priority over the default,
+        // whether it asks for more time or less.
         let timeout = AcpServer::effective_tool_timeout(
             Duration::from_secs(30),
             &serde_json::json!({ "command": "echo hi", "timeout_secs": 5 }),
         );
-        assert_eq!(timeout, Duration::from_secs(30));
+        assert_eq!(timeout, Duration::from_secs(5));
     }
 
     #[test]
@@ -7595,6 +7603,84 @@ mod tests {
         assert!(started.load(Ordering::SeqCst), "the tool must have started running");
         assert!(!results[0].is_error, "the call must succeed, not time out: {:?}", results[0]);
         assert_eq!(results[0].content, serde_json::json!({ "done": true }));
+    }
+
+    #[tokio::test]
+    async fn a_tool_s_own_shorter_timeout_secs_is_honored_not_overridden_by_the_default() {
+        // Regression test for the reported bug: an agent explicitly
+        // requesting a shorter timeout_secs than the outer default (e.g.
+        // 15s against a 30s default) must have that shorter timeout
+        // actually enforced, not silently stretched back up to the outer
+        // default. Here a 1s outer default and an explicit 200ms
+        // timeout_secs must kill a tool that runs for 1.5s well before the
+        // outer default's own 1s would have.
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct SlowTool {
+            started: Arc<AtomicBool>,
+        }
+
+        impl DriftTool for SlowTool {
+            fn name(&self) -> &str {
+                "slow_tool"
+            }
+
+            fn description(&self) -> &str {
+                "Sleeps longer than its own short timeout_secs"
+            }
+
+            fn execute(
+                &self,
+                _input: &Value,
+                _ctx: &SessionContext,
+            ) -> Result<Value, Box<dyn Error + Send + Sync>> {
+                self.started.store(true, Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(1500));
+                Ok(serde_json::json!({ "done": true }))
+            }
+        }
+
+        let started = Arc::new(AtomicBool::new(false));
+        let mut registry = ToolRegistry::new();
+        registry.register("slow_tool", SlowTool { started: started.clone() });
+        let registry = Arc::new(registry);
+
+        let tool_calls = vec![ToolCall {
+            name: "slow_tool".to_string(),
+            arguments: serde_json::json!({ "timeout_secs": 1 }),
+            id: Some("call-slow-2".to_string()),
+        }];
+
+        let start = std::time::Instant::now();
+        let results = AcpServer::execute_tool_calls_inner(
+            &registry,
+            None,
+            &tool_calls,
+            None,
+            None,
+            SessionContext::test(),
+            None,
+            Duration::from_secs(30),
+        )
+        .await;
+        let elapsed = start.elapsed();
+
+        assert_eq!(results.len(), 1);
+        assert!(
+            results[0].is_error,
+            "the call's own shorter timeout_secs must fire, not the 30s default: {:?}",
+            results[0]
+        );
+        assert!(
+            results[0].content["error"].as_str().unwrap().contains("timed out"),
+            "got: {:?}",
+            results[0]
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "must time out at ~1s per the call's own timeout_secs, not wait for the 30s \
+             default (took {elapsed:?})"
+        );
     }
 
     // ========================================================================
