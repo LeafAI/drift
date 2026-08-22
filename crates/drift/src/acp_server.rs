@@ -21,8 +21,8 @@ use agent_client_protocol::schema::v1::{
     ToolCallId, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind as AcpToolKind,
 };
 use agent_client_protocol::{
-    Agent, ByteStreams, Client, ConnectionTo, Dispatch, Error as AcpError, on_receive_notification,
-    on_receive_request,
+    Agent, ByteStreams, Client, ConnectTo, ConnectionTo, Dispatch, Error as AcpError,
+    on_receive_notification, on_receive_request,
 };
 use aisdk::core::language_model::LanguageModelResponseContentType;
 use aisdk::core::messages::Message;
@@ -120,17 +120,40 @@ async fn remove_cancel_token_if_same(
 /// Registry of cancellation tokens keyed by ACP session id.
 type CancelRegistry = Arc<Mutex<HashMap<String, CancelToken>>>;
 
+/// Identifies one physical ACP connection (one WebSocket socket, or the
+/// single stdio connection for the process's lifetime), independent of the
+/// `ConnectionTo<Client>` handle itself (which exposes no equality/identity
+/// operation). Compared with [`Arc::ptr_eq`], mirroring
+/// [`CancelToken::same_token`]'s pattern for the analogous "is this still
+/// the same logical thing" check on [`CancelRegistry`].
+///
+/// Under the stdio transport there is exactly one connection for the whole
+/// process, so its epoch is created once and never needs to be checked --
+/// the process exits when it closes. Under the WebSocket transport
+/// (`acp_ws`), a fresh epoch is created per accepted TCP connection so its
+/// registry entries can be identified and removed when that connection
+/// closes, without disturbing entries a newer connection may have since
+/// inserted for the same session id (see [`AcpServer::remove_connections_for_epoch`]).
+pub(crate) type ConnectionEpoch = Arc<()>;
+
 /// Registry of live ACP connections keyed by session id, so a background
 /// task started from outside the request-handler scope (currently just
 /// `schedule_wakeup`'s deferred re-prompt) can still push session updates —
 /// and, if the turn errors, an error notification — to the right client once
 /// it fires. Entries are inserted on every `session/prompt` (last connection
-/// wins if a client somehow opens a second one for the same session id) and
-/// are intentionally never removed: an ACP session has no explicit
-/// "disconnected" signal short of the whole process exiting, and a stale
-/// entry is harmless — sending on a closed connection is a no-op failure the
-/// wakeup task already treats as "give up silently".
-type ConnectionRegistry = Arc<Mutex<HashMap<String, ConnectionTo<Client>>>>;
+/// wins if a client somehow opens a second one for the same session id).
+///
+/// Each entry is paired with the [`ConnectionEpoch`] of the connection that
+/// inserted it. Under stdio, entries are intentionally never removed: an ACP
+/// session has no explicit "disconnected" signal short of the whole process
+/// exiting, and a stale entry is harmless there — sending on a closed
+/// connection is a no-op failure the wakeup task already treats as "give up
+/// silently". Under WebSocket, where the process stays alive across many
+/// connections, `acp_ws` removes a connection's entries via
+/// [`AcpServer::remove_connections_for_epoch`] once that connection closes,
+/// so a long-lived process doesn't accumulate one zombie `ConnectionTo`
+/// handle per session ever prompted.
+type ConnectionRegistry = Arc<Mutex<HashMap<String, (ConnectionEpoch, ConnectionTo<Client>)>>>;
 
 /// A resolved permission/user prompter pair for one turn, built once per
 /// `session/prompt` (or `schedule_wakeup` re-entry) and threaded through
@@ -1183,6 +1206,46 @@ impl AcpServer {
 
         Self::pre_restore_session(&state).await;
 
+        // One epoch for the process's single stdio connection; never cleaned
+        // up (see [`ConnectionRegistry`]'s doc comment) since the process
+        // exits when this connection ends.
+        let epoch: ConnectionEpoch = Arc::new(());
+
+        Self::agent_component(state, epoch)
+            // Use tokio's blocking stdout/stdin rather than ACP's Stdio (which
+            // wraps stdout in `blocking::Unblock` → O_NONBLOCK). When the pipe
+            // buffer fills because the peer isn't reading fast enough, a
+            // non-blocking write fails with EAGAIN (os error 35), which
+            // propagates through the transport task and kills the JSON-RPC
+            // server.  tokio's stdout handles backpressure by blocking in
+            // `spawn_blocking` instead — the process stays alive and recovers
+            // once the peer catches up.
+            .connect_to(ByteStreams::new(
+                tokio::io::stdout().compat_write(),
+                tokio::io::stdin().compat(),
+            ))
+            .await
+            .map_err(AcpServerError::ProtocolError)?;
+
+        info!("Drift ACP server shutdown complete.");
+        Ok(())
+    }
+
+    /// Builds the fully wired ACP agent component (all request/notification/
+    /// dispatch handlers registered) without binding it to a transport.
+    ///
+    /// Shared by the stdio transport ([`run`](Self::run)) and the WebSocket
+    /// transport ([`run_ws`](Self::run_ws) in `acp_ws`): each transport
+    /// connects the returned component to its own byte/line streams.
+    ///
+    /// `epoch` identifies this specific connection in [`ConnectionRegistry`]
+    /// entries it inserts, so a WebSocket connection's entries can later be
+    /// distinguished from a different connection's for the same session id
+    /// (see [`Self::remove_connections_for_epoch`]).
+    pub(crate) fn agent_component(
+        state: ServerState,
+        epoch: ConnectionEpoch,
+    ) -> impl ConnectTo<Client> + 'static {
         let state_init = state.clone();
         let state_session = state.clone();
         let state_load = state.clone();
@@ -1194,6 +1257,7 @@ impl AcpServer {
         let state_auth = state.clone();
         let state_prompt = state.clone();
         let state_cancel = state.clone();
+        let epoch_prompt = epoch.clone();
 
         Agent
             .builder()
@@ -1298,6 +1362,7 @@ impl AcpServer {
             .on_receive_request(
                 move |prompt: PromptRequest, responder, connection: ConnectionTo<Client>| {
                     let state = state_prompt.clone();
+                    let epoch = epoch_prompt.clone();
                     async move {
                         // Offload prompt processing to a spawned task so the
                         // dispatch loop stays free to receive `session/cancel`
@@ -1313,11 +1378,12 @@ impl AcpServer {
                             // task, so an uncaught panic — or a returned Err —
                             // shuts down the whole server.
                             use futures::FutureExt;
-                            let handled = std::panic::AssertUnwindSafe(
-                                Self::handle_prompt_request(state, prompt, responder, spawn_conn),
-                            )
-                            .catch_unwind()
-                            .await;
+                            let handled =
+                                std::panic::AssertUnwindSafe(Self::handle_prompt_request(
+                                    state, prompt, responder, spawn_conn, epoch,
+                                ))
+                                .catch_unwind()
+                                .await;
                             if let Err(payload) = handled {
                                 error!(
                                     "prompt handler panicked: {}",
@@ -1370,23 +1436,46 @@ impl AcpServer {
                 },
                 agent_client_protocol::on_receive_dispatch!(),
             )
-            // Use tokio's blocking stdout/stdin rather than ACP's Stdio (which
-            // wraps stdout in `blocking::Unblock` → O_NONBLOCK). When the pipe
-            // buffer fills because the peer isn't reading fast enough, a
-            // non-blocking write fails with EAGAIN (os error 35), which
-            // propagates through the transport task and kills the JSON-RPC
-            // server.  tokio's stdout handles backpressure by blocking in
-            // `spawn_blocking` instead — the process stays alive and recovers
-            // once the peer catches up.
-            .connect_to(ByteStreams::new(
-                tokio::io::stdout().compat_write(),
-                tokio::io::stdin().compat(),
-            ))
-            .await
-            .map_err(AcpServerError::ProtocolError)?;
+    }
 
-        info!("Drift ACP server shutdown complete.");
-        Ok(())
+    /// Removes every [`ConnectionRegistry`] entry tagged with `epoch`.
+    ///
+    /// Called by `acp_ws` when a WebSocket connection closes, so a
+    /// long-lived process doesn't accumulate one zombie `ConnectionTo`
+    /// handle per session ever prompted over that connection (see
+    /// [`ConnectionRegistry`]'s doc comment). Only removes entries still
+    /// tagged with this exact epoch: a newer connection may have already
+    /// overwritten the entry for the same session id (e.g. a client
+    /// reconnecting and resuming the same session), and that newer entry
+    /// must survive this cleanup of the old connection.
+    pub(crate) async fn remove_connections_for_epoch(state: &ServerState, epoch: &ConnectionEpoch) {
+        let mut map = state.connections.lock().await;
+        let before = map.len();
+        map.retain(|_, (entry_epoch, _)| !Arc::ptr_eq(entry_epoch, epoch));
+        let removed = before - map.len();
+        if removed > 0 {
+            debug!(
+                "Removed {removed} connection registry entr{} for a closed connection ({} remaining)",
+                if removed == 1 { "y" } else { "ies" },
+                map.len()
+            );
+        }
+    }
+
+    /// Runs the ACP server with the WebSocket transport, listening on `addr`.
+    ///
+    /// See the `acp_ws` module for the transport implementation.
+    pub async fn run_ws(
+        self,
+        addr: std::net::SocketAddr,
+        secret: Option<String>,
+    ) -> AcpServerResult<()> {
+        info!("Starting Drift ACP server (WebSocket transport on {addr})...");
+
+        let state = self.state.clone();
+        Self::pre_restore_session(&state).await;
+
+        crate::acp_ws::serve(addr, secret, state).await
     }
 
     /// Handles initialize request.
@@ -1848,6 +1937,7 @@ impl AcpServer {
         req: PromptRequest,
         responder: agent_client_protocol::Responder<PromptResponse>,
         connection: ConnectionTo<Client>,
+        epoch: ConnectionEpoch,
     ) {
         let raw_id: String = req.session_id.0.to_string();
         debug!("Received prompt request for session: {}", raw_id);
@@ -1856,8 +1946,12 @@ impl AcpServer {
 
         // Remember this connection for the session so a background task
         // started outside this handler's scope (schedule_wakeup's deferred
-        // re-prompt) can still reach the client once it fires.
-        state.connections.lock().await.insert(raw_id.clone(), connection.clone());
+        // re-prompt) can still reach the client once it fires. Tagged with
+        // this connection's epoch so `acp_ws` can remove exactly its own
+        // entries once the WebSocket connection closes, without disturbing
+        // one a newer connection may have since inserted for the same
+        // session id (see [`ConnectionRegistry`]'s doc comment).
+        state.connections.lock().await.insert(raw_id.clone(), (epoch, connection.clone()));
 
         // Wire up the session-scope memory path unconditionally, before the
         // session-exists branch below: `MemoryBinding`'s session-scope
@@ -3614,7 +3708,8 @@ impl AcpServer {
             // without ever asking. If the client has disconnected, there is
             // nothing to prompt against anyway — the loop proceeds without a
             // prompter (gaps deny, same fail-safe behavior as before).
-            let wakeup_connection = state.connections.lock().await.get(&session_id.0).cloned();
+            let wakeup_connection =
+                state.connections.lock().await.get(&session_id.0).map(|(_, conn)| conn.clone());
             let (prompter, user_prompter): TurnPrompters = match &wakeup_connection {
                 Some(conn) if Self::wakeup_should_prompt(state.permissions.mode) => (
                     Some(Arc::new(crate::acp_permission::AcpPermissionPrompter::new(
@@ -3709,7 +3804,8 @@ impl AcpServer {
                 }
             };
 
-            let connection = state.connections.lock().await.get(&session_id.0).cloned();
+            let connection =
+                state.connections.lock().await.get(&session_id.0).map(|(_, conn)| conn.clone());
             let Some(connection) = connection else {
                 tracing::warn!(
                     "schedule_wakeup: no live connection for session {}; \
@@ -3930,7 +4026,9 @@ impl AcpServer {
 
             // Lightweight, immediate notification for a human watching the
             // client — independent of whether/when the model is next queried.
-            if let Some(connection) = state.connections.lock().await.get(&session_id.0).cloned() {
+            let connection =
+                state.connections.lock().await.get(&session_id.0).map(|(_, conn)| conn.clone());
+            if let Some(connection) = connection {
                 let notification = SessionNotification::new(
                     SessionId::new(session_id.0.clone()),
                     SessionUpdate::AgentThoughtChunk(ContentChunk::new(create_text_content_block(
