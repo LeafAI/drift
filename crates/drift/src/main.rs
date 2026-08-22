@@ -5,6 +5,7 @@
 
 pub mod acp_permission;
 pub mod acp_server;
+pub mod acp_ws;
 pub mod agents;
 pub mod chat;
 pub mod chat_color;
@@ -292,6 +293,19 @@ pub(crate) struct AcpArgs {
     /// Merged left-to-right; later profiles win on field collisions.
     #[arg(long = "profiles", short = 'P', value_delimiter = ',')]
     profiles: Vec<String>,
+
+    /// Listen address for the WebSocket transport (e.g. 127.0.0.1:8700).
+    /// When set, `drift acp` serves ACP over WebSocket on this address
+    /// instead of stdio: each JSON-RPC message is one WS text frame.
+    /// When omitted, behavior is unchanged (stdio transport).
+    #[arg(long, value_name = "ADDR")]
+    listen: Option<std::net::SocketAddr>,
+
+    /// Shared secret for the WebSocket transport. When set, clients must
+    /// connect with `?token=<value>` in the URL query or the upgrade is
+    /// rejected with HTTP 401. When omitted, no authentication is required.
+    #[arg(long, value_name = "SECRET", requires = "listen")]
+    listen_secret: Option<String>,
 }
 
 #[derive(Parser, Debug)]
@@ -685,9 +699,19 @@ async fn run_acp(args: AcpArgs) -> Result<(), Box<dyn Error>> {
 
     server.start_mcp_config_polling().await;
 
-    tracing::info!("ACP server created, starting stdio transport...");
-
-    server.run().await.map_err(|e| format!("Server error: {}", e))?;
+    match args.listen {
+        Some(addr) => {
+            tracing::info!("ACP server created, starting WebSocket transport on {}...", addr);
+            server
+                .run_ws(addr, args.listen_secret.clone())
+                .await
+                .map_err(|e| format!("Server error: {}", e))?;
+        }
+        None => {
+            tracing::info!("ACP server created, starting stdio transport...");
+            server.run().await.map_err(|e| format!("Server error: {}", e))?;
+        }
+    }
 
     Ok(())
 }
