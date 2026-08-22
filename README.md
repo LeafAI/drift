@@ -149,6 +149,17 @@ Runs the ACP agent server for JSON-RPC communication over stdio.
 Shares the same options as `drift chat` (minus the terminal-specific features).
 This is the default mode when stdin is not a terminal.
 
+Pass `--listen <ADDR>` to serve ACP over WebSocket instead of stdio: each
+JSON-RPC message travels as one WS text frame, so browser clients can connect
+directly. Add `--listen-secret <SECRET>` to require `?token=<SECRET>` in the
+connection URL (an unauthenticated `GET /status` health endpoint is always
+available).
+
+```bash
+drift acp --listen 127.0.0.1:8700 --listen-secret mysecret
+# client connects to ws://127.0.0.1:8700/acp?token=mysecret
+```
+
 ### `drift run` — Drift Script Runner
 
 Executes a `.drift` script file with full AI bindings (ACP, LLM, MCP,
