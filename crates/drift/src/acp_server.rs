@@ -7,12 +7,12 @@ use crate::acp_permission::PermissionRuntime;
 use crate::config::CompactionConfig;
 use agent_client_protocol::schema::v1::{
     AgentCapabilities, AuthenticateRequest, AuthenticateResponse, AvailableCommandsUpdate,
-    CloseSessionRequest, CloseSessionResponse, ContentBlock, ContentChunk, InitializeRequest,
-    InitializeResponse, ListSessionsRequest, ListSessionsResponse, LoadSessionRequest,
-    LoadSessionResponse, McpServer, NewSessionRequest, NewSessionResponse, PromptRequest,
-    PromptResponse, ResumeSessionRequest, ResumeSessionResponse, SessionCapabilities,
-    SessionCloseCapabilities, SessionId, SessionInfo, SessionListCapabilities, SessionNotification,
-    SessionResumeCapabilities, SessionUpdate, SetSessionConfigOptionRequest,
+    ClientCapabilities, CloseSessionRequest, CloseSessionResponse, ContentBlock, ContentChunk,
+    InitializeRequest, InitializeResponse, ListSessionsRequest, ListSessionsResponse,
+    LoadSessionRequest, LoadSessionResponse, McpServer, NewSessionRequest, NewSessionResponse,
+    PromptRequest, PromptResponse, ResumeSessionRequest, ResumeSessionResponse,
+    SessionCapabilities, SessionCloseCapabilities, SessionId, SessionInfo, SessionListCapabilities,
+    SessionNotification, SessionResumeCapabilities, SessionUpdate, SetSessionConfigOptionRequest,
     SetSessionConfigOptionResponse, SetSessionModeRequest, SetSessionModeResponse, StopReason,
     TextContent, UsageUpdate,
 };
@@ -162,6 +162,16 @@ type ConnectionRegistry = Arc<Mutex<HashMap<String, (ConnectionEpoch, Connection
 type TurnPrompters =
     (Option<Arc<dyn drift_tools::PermissionPrompter>>, Option<Arc<dyn drift_tools::UserPrompter>>);
 
+/// One client-side tool selected for the model's tool list by
+/// [`AcpServer::plan_client_tools`]: the model-facing name/description/schema
+/// plus the ACP wire method the invoker sends when the model calls it.
+struct PlannedClientTool {
+    tool_name: String,
+    description: String,
+    schema: schemars::Schema,
+    wire_method: String,
+}
+
 /// Errors that can occur in the ACP server.
 #[derive(Error, Debug)]
 pub enum AcpServerError {
@@ -279,6 +289,19 @@ pub struct ServerState {
     /// [`AcpServer::effective_tool_timeout`] for how a call's own requested
     /// timeout (e.g. `shell_exec`'s `timeout_secs`) can extend it.
     pub default_tool_timeout: Duration,
+    /// The connected client's advertised capabilities, captured from the
+    /// `initialize` request. Gates which canonical client-side tools
+    /// (`fs_read_text_file`, `fs_write_text_file`, `terminal_*`) are
+    /// surfaced to the model -- only those whose capability the client
+    /// advertised, so the model never wastes a call on a request the client
+    /// would reject. `None` until an `initialize` arrives (e.g. chat mode,
+    /// or tests) -- treated as "no client-side capabilities".
+    pub client_capabilities: Arc<tokio::sync::RwLock<Option<ClientCapabilities>>>,
+    /// Arbitrary client-defined extension tools declared in the
+    /// `initialize` request's `_meta.clientTools` array (names all start
+    /// with `_`, ACP's extension-method namespace). Surfaced to the model
+    /// alongside the canonical client tools and invoked via `ExtRequest`.
+    pub client_ext_tools: Arc<tokio::sync::RwLock<Vec<drift_tools::ClientExtTool>>>,
 }
 
 /// Extracts text content from a list of ContentBlocks.
@@ -1161,6 +1184,8 @@ impl AcpServer {
             tool_result_max_inline_bytes,
             hooks,
             default_tool_timeout,
+            client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
+            client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
         };
 
         Ok(Self { state })
@@ -1485,6 +1510,21 @@ impl AcpServer {
         responder: agent_client_protocol::Responder<InitializeResponse>,
     ) {
         info!("Received initialize request");
+
+        // Capture the client's advertised capabilities and any declared
+        // extension tools: together they decide which client-side tools
+        // (canonical fs_*/terminal_* plus `_`-prefixed extension tools) are
+        // surfaced to the model in `build_llm_tool_list`.
+        *state.client_capabilities.write().await = Some(req.client_capabilities.clone());
+        let ext_tools = drift_tools::parse_client_ext_tools(req.meta.as_ref());
+        if !ext_tools.is_empty() {
+            info!(
+                "Client declared {} extension tool(s): {}",
+                ext_tools.len(),
+                ext_tools.iter().map(|t| t.name.as_str()).collect::<Vec<_>>().join(", ")
+            );
+        }
+        *state.client_ext_tools.write().await = ext_tools;
         let session_capabilities = SessionCapabilities::new()
             .list(SessionListCapabilities::new())
             .resume(SessionResumeCapabilities::new())
@@ -2980,6 +3020,11 @@ impl AcpServer {
                 .collect();
 
             let ctx = Self::make_session_context(&state, session_id).await;
+            // Client-side tool invoker for this session (None when no live
+            // connection is registered -- chat mode or tests), threaded into
+            // the execution paths below so registry-miss client-tool names
+            // route to the connected ACP client.
+            let turn_client_invoker = Self::client_tool_invoker(&state, &session_id.0).await;
 
             let ask_owned = match (&prompter, state.permissions.mode) {
                 (Some(p), crate::config::PermissionMode::Ask) => {
@@ -3033,6 +3078,7 @@ impl AcpServer {
                         ctx.clone(),
                         &state.hooks,
                         state.default_tool_timeout,
+                        turn_client_invoker.clone(),
                     )
                     .await
                 };
@@ -3072,6 +3118,7 @@ impl AcpServer {
                         ctx.clone(),
                         &state.hooks,
                         state.default_tool_timeout,
+                        turn_client_invoker.clone(),
                     )
                     .await;
                     for (idx, result) in fallback_indices.into_iter().zip(fallback) {
@@ -3101,6 +3148,7 @@ impl AcpServer {
                     ctx.clone(),
                     &state.hooks,
                     state.default_tool_timeout,
+                    turn_client_invoker.clone(),
                 )
                 .await
             };
@@ -4067,6 +4115,7 @@ impl AcpServer {
             session_context,
             None,
             Duration::from_secs(1),
+            None,
         )
         .await
     }
@@ -4101,6 +4150,7 @@ impl AcpServer {
     /// call doesn't request a longer one of its own -- see
     /// [`Self::execute_tool_calls_inner`]'s doc for how a call's own
     /// `timeout_secs`-shaped argument can extend it.
+    #[allow(clippy::too_many_arguments)]
     async fn execute_tool_calls_with_mcp(
         registry: &Arc<ToolRegistry>,
         mcp: &Arc<dyn McpClientProvider + Send + Sync>,
@@ -4109,6 +4159,7 @@ impl AcpServer {
         spill: Option<&ToolResultSpill>,
         session_context: SessionContext,
         default_timeout: Duration,
+        client_invoker: Option<Arc<dyn drift_tools::ClientToolInvoker>>,
     ) -> Vec<ToolResult> {
         Self::execute_tool_calls_inner(
             registry,
@@ -4119,6 +4170,7 @@ impl AcpServer {
             session_context,
             None,
             default_timeout,
+            client_invoker,
         )
         .await
     }
@@ -4138,6 +4190,7 @@ impl AcpServer {
         session_context: SessionContext,
         hooks: &drift_tools::hooks_config::HooksConfig,
         default_timeout: Duration,
+        client_invoker: Option<Arc<dyn drift_tools::ClientToolInvoker>>,
     ) -> Vec<ToolResult> {
         Self::execute_tool_calls_inner(
             registry,
@@ -4148,6 +4201,7 @@ impl AcpServer {
             session_context,
             Some(hooks),
             default_timeout,
+            client_invoker,
         )
         .await
     }
@@ -4179,6 +4233,21 @@ impl AcpServer {
         }
     }
 
+    /// Resolves a registry-miss tool name to the client-side wire method it
+    /// invokes, or `None` when the name isn't a client tool. Canonical
+    /// catalog names map to their spec methods; `_`-prefixed names are
+    /// extension methods invoked verbatim (ACP's extension namespace, which
+    /// no built-in or MCP tool name uses).
+    fn client_tool_wire_method(name: &str) -> Option<String> {
+        if let Some(tool) = drift_tools::canonical_client_tool(name) {
+            return Some(tool.wire_method.to_string());
+        }
+        if name.starts_with('_') {
+            return Some(name.to_string());
+        }
+        None
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn execute_tool_calls_inner(
         registry: &Arc<ToolRegistry>,
@@ -4189,6 +4258,7 @@ impl AcpServer {
         session_context: SessionContext,
         hooks: Option<&drift_tools::hooks_config::HooksConfig>,
         default_timeout: Duration,
+        client_invoker: Option<Arc<dyn drift_tools::ClientToolInvoker>>,
     ) -> Vec<ToolResult> {
         // Phase 1: authorization plan, in input order. `PreToolUse` hooks run
         // first (a hook `deny` takes priority over the ask-mode prompt -- the
@@ -4309,15 +4379,53 @@ impl AcpServer {
             let session_ctx = session_context.clone();
             let hooks_owned = hooks.cloned();
             let call_timeout = Self::effective_tool_timeout(default_timeout, &tool_args);
+            let client_invoker_opt = client_invoker.clone();
 
             let handle = tokio::spawn(async move {
                 let tool_name_inner = tool_name.clone();
                 let tool_id_inner = tool_id.clone();
 
+                // Client-side tools (canonical fs_*/terminal_* names or the
+                // `_` extension namespace) execute on the connected ACP
+                // client via the invoker, never on the agent host. Consulted
+                // only on a registry miss -- built-in tools always win a
+                // name collision -- mirroring the MCP routing rule below.
+                let client_route = if registry_arc.get(&tool_name_inner).is_none() {
+                    Self::client_tool_wire_method(&tool_name_inner).zip(client_invoker_opt)
+                } else {
+                    None
+                };
+
                 // MCP tools (`server__tool`) live outside the registry: when an
                 // MCP client manager is available, route them there instead of
                 // failing with "Tool not found".
-                let tool_result = if let Some(mcp) = mcp_opt.filter(|_| {
+                let tool_result = if let Some((wire_method, invoker)) = client_route {
+                    let result = tokio::time::timeout(
+                        call_timeout,
+                        invoker.invoke(&wire_method, tool_args.clone()),
+                    )
+                    .await;
+                    match result {
+                        Ok(Ok(content)) => ToolResult {
+                            name: tool_name_inner.clone(),
+                            content,
+                            is_error: false,
+                            id: tool_id_inner.clone(),
+                        },
+                        Ok(Err(e)) => ToolResult {
+                            name: tool_name_inner.clone(),
+                            content: serde_json::json!({ "error": e }),
+                            is_error: true,
+                            id: tool_id_inner.clone(),
+                        },
+                        Err(_timeout) => ToolResult {
+                            name: tool_name_inner.clone(),
+                            content: serde_json::json!({ "error": format!("Client-side tool call timed out after {} seconds", call_timeout.as_secs()) }),
+                            is_error: true,
+                            id: tool_id_inner.clone(),
+                        },
+                    }
+                } else if let Some(mcp) = mcp_opt.filter(|_| {
                     registry_arc.get(&tool_name_inner).is_none() && tool_name_inner.contains("__")
                 }) {
                     let mcp_result = tokio::time::timeout(
@@ -4673,11 +4781,88 @@ impl AcpServer {
     /// registry tools, MCP tools (namespaced `server__tool`), and the special
     /// tools alike, so a filter matching nothing yields an empty list. MCP
     /// listing failures are logged and skipped rather than aborting the turn.
+    /// Decides which client-side tools to surface to the model: canonical
+    /// spec tools whose gating capability the client advertised, plus every
+    /// declared `_`-prefixed extension tool -- minus any name shadowed by a
+    /// built-in registry entry (built-ins always win a collision, matching
+    /// the routing rule in `execute_tool_calls_inner`) and any name excluded
+    /// by `filter`. Pure function of its inputs so gating is unit-testable
+    /// without a live connection.
+    fn plan_client_tools(
+        caps: Option<&ClientCapabilities>,
+        ext_tools: &[drift_tools::ClientExtTool],
+        registry: &ToolRegistry,
+        filter: Option<&[String]>,
+    ) -> Vec<PlannedClientTool> {
+        let mut planned = Vec::new();
+        if let Some(caps) = caps {
+            for tool in drift_tools::CANONICAL_CLIENT_TOOLS {
+                let enabled = match tool.gate {
+                    drift_tools::ClientCapabilityGate::FsReadTextFile => caps.fs.read_text_file,
+                    drift_tools::ClientCapabilityGate::FsWriteTextFile => caps.fs.write_text_file,
+                    drift_tools::ClientCapabilityGate::Terminal => caps.terminal,
+                };
+                if !enabled
+                    || registry.get(tool.tool_name).is_some()
+                    || filter.is_some_and(|names| !names.iter().any(|n| n == tool.tool_name))
+                {
+                    continue;
+                }
+                let schema: schemars::Schema = serde_json::from_value(
+                    drift_tools::canonical_client_tool_schema(tool.tool_name)
+                        .expect("every canonical client tool has a schema"),
+                )
+                .expect("canonical client tool schemas are valid");
+                planned.push(PlannedClientTool {
+                    tool_name: tool.tool_name.to_string(),
+                    description: tool.description.to_string(),
+                    schema,
+                    wire_method: tool.wire_method.to_string(),
+                });
+            }
+        }
+        for ext in ext_tools {
+            if registry.get(&ext.name).is_some()
+                || filter.is_some_and(|names| !names.iter().any(|n| n == &ext.name))
+            {
+                continue;
+            }
+            let schema: schemars::Schema = serde_json::from_value(ext.input_schema.clone())
+                .unwrap_or_else(|_| {
+                    serde_json::from_value(serde_json::json!({"type": "object"})).unwrap()
+                });
+            planned.push(PlannedClientTool {
+                tool_name: ext.name.clone(),
+                description: format!("[client-side tool] {}", ext.description),
+                schema,
+                wire_method: ext.name.clone(),
+            });
+        }
+        planned
+    }
+
+    /// Builds a [`drift_tools::ClientToolInvoker`] over the session's live
+    /// ACP connection, or `None` when the session has no registered
+    /// connection (chat mode, tests, or before its first `session/prompt`).
+    /// Client-side tools are only surfaced/executable when this is `Some`.
+    async fn client_tool_invoker(
+        state: &ServerState,
+        session_id: &str,
+    ) -> Option<Arc<dyn drift_tools::ClientToolInvoker>> {
+        let connections = state.connections.lock().await;
+        let (_epoch, connection) = connections.get(session_id)?;
+        Some(Arc::new(crate::client_tool_invoker::AcpClientToolInvoker::new(
+            session_id.to_string(),
+            connection.clone(),
+        )))
+    }
+
     async fn build_llm_tool_list(
         state: &ServerState,
         filter: Option<&[String]>,
         session_context: SessionContext,
     ) -> aisdk::core::tools::ToolList {
+        let session_id_for_client_tools = session_context.session_id.0.clone();
         let mut tool_list =
             create_filtered_tool_list_from_registry(&state.tool_registry, filter, session_context);
         match state.mcp_client_manager.list_tools_with_schema().await {
@@ -4694,6 +4879,30 @@ impl AcpServer {
             }
             Err(e) => {
                 tracing::warn!("Failed to list MCP tools for LLM tool list: {}", e);
+            }
+        }
+        // Client-side tools: canonical spec methods gated on the client's
+        // advertised capabilities, plus any `_`-prefixed extension tools the
+        // client declared in initialize's `_meta.clientTools`. Both execute
+        // on the connected ACP client -- never on the agent host -- via a
+        // real ClientToolInvoker over the session's live connection, exactly
+        // mirroring how MCP tools carry a live async execute. No connection
+        // for this session (chat mode, tests, or pre-first-prompt) means no
+        // client tools: they'd have nowhere to run.
+        let client_invoker = Self::client_tool_invoker(state, &session_id_for_client_tools).await;
+        if let Some(invoker) = client_invoker {
+            let caps = state.client_capabilities.read().await.clone();
+            let ext_tools = state.client_ext_tools.read().await.clone();
+            for spec in
+                Self::plan_client_tools(caps.as_ref(), &ext_tools, &state.tool_registry, filter)
+            {
+                tool_list.add_tool(drift_provider::create_client_aisdk_tool(
+                    spec.tool_name,
+                    spec.description,
+                    spec.schema,
+                    spec.wire_method,
+                    Arc::clone(&invoker),
+                ));
             }
         }
         // Schema-only special tools: surfaced to the LLM but intercepted in the
@@ -5525,6 +5734,7 @@ impl AcpServer {
                 Some(&spill),
                 ctx.clone(),
                 state.default_tool_timeout,
+                Self::client_tool_invoker(state, &session_id.0).await,
             )
             .await;
 
@@ -6065,6 +6275,8 @@ mod tests {
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             default_tool_timeout: Duration::from_secs(30),
+            client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
+            client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
         };
 
         let err = AcpServer::run_tool_calling_loop(state, &sid, None, None, None, None)
@@ -6133,6 +6345,8 @@ mod tests {
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             default_tool_timeout: Duration::from_secs(30),
+            client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
+            client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
         };
 
         let out =
@@ -6210,6 +6424,8 @@ mod tests {
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             default_tool_timeout: Duration::from_secs(30),
+            client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
+            client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
         };
 
         let n = AcpServer::compact_once(&state, &sid, 2, &None).await.unwrap();
@@ -6294,6 +6510,8 @@ mod tests {
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             default_tool_timeout: Duration::from_secs(30),
+            client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
+            client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
         };
 
         let compact_sid = sid.clone();
@@ -6372,6 +6590,8 @@ mod tests {
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             default_tool_timeout: Duration::from_secs(30),
+            client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
+            client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
         };
 
         let res = AcpServer::run_tool_calling_loop(state, &sid, None, None, None, None).await;
@@ -6425,6 +6645,8 @@ mod tests {
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             default_tool_timeout: Duration::from_secs(30),
+            client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
+            client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
         };
         (state, sid)
     }
@@ -7694,6 +7916,7 @@ mod tests {
             SessionContext::test(),
             None,
             Duration::from_secs(1),
+            None,
         )
         .await;
 
@@ -7759,6 +7982,7 @@ mod tests {
             SessionContext::test(),
             None,
             Duration::from_secs(30),
+            None,
         )
         .await;
         let elapsed = start.elapsed();
@@ -7907,6 +8131,8 @@ mod tests {
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             default_tool_timeout: Duration::from_secs(30),
+            client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
+            client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
         };
 
         let session_id = DriftSessionId("eval-test-session".to_string());
@@ -7966,6 +8192,8 @@ mod tests {
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             default_tool_timeout: Duration::from_secs(30),
+            client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
+            client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
         };
 
         let session_id = DriftSessionId("eval-test-not-met".to_string());
@@ -8025,6 +8253,8 @@ mod tests {
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             default_tool_timeout: Duration::from_secs(30),
+            client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
+            client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
         };
 
         let session_id = DriftSessionId("eval-custom-prompt".to_string());
@@ -8087,6 +8317,8 @@ mod tests {
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             default_tool_timeout: Duration::from_secs(30),
+            client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
+            client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
         };
 
         let session_id = DriftSessionId("eval-no-tool-calls-true".to_string());
@@ -8148,6 +8380,8 @@ mod tests {
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             default_tool_timeout: Duration::from_secs(30),
+            client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
+            client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
         };
 
         let session_id = DriftSessionId("eval-no-tool-calls-false".to_string());
@@ -8239,6 +8473,8 @@ mod tests {
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             default_tool_timeout: Duration::from_secs(30),
+            client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
+            client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
         };
 
         let yaml = r#"
@@ -8362,6 +8598,8 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             default_tool_timeout: Duration::from_secs(30),
+            client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
+            client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
         };
 
         // Verify the session has the workflow
@@ -8408,6 +8646,8 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             default_tool_timeout: Duration::from_secs(30),
+            client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
+            client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
         }
     }
 
@@ -8438,6 +8678,8 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             default_tool_timeout: Duration::from_secs(30),
+            client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
+            client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
         };
         AcpServer::ensure_session(&state, "sess-inject").await;
         let msgs =
@@ -8491,6 +8733,8 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             default_tool_timeout: Duration::from_secs(30),
+            client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
+            client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
         };
         AcpServer::ensure_session(&state, "sess-wf-inject").await;
         let msgs = session_manager
@@ -8682,6 +8926,8 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             default_tool_timeout: Duration::from_secs(30),
+            client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
+            client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
         };
 
         let yaml = r#"
@@ -8791,6 +9037,8 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             default_tool_timeout: Duration::from_secs(30),
+            client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
+            client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
         };
 
         let yaml = r#"
@@ -8916,6 +9164,8 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             default_tool_timeout: Duration::from_secs(30),
+            client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
+            client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
         };
 
         let session_id = DriftSessionId("globals-tools-test".to_string());
@@ -8995,6 +9245,8 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             default_tool_timeout: Duration::from_secs(30),
+            client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
+            client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
         };
 
         let session_id = DriftSessionId("globals-max-iter-test".to_string());
@@ -9077,6 +9329,8 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             default_tool_timeout: Duration::from_secs(30),
+            client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
+            client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
         };
 
         let session_id = DriftSessionId("execute-step-globals-test".to_string());
@@ -9154,6 +9408,8 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             default_tool_timeout: Duration::from_secs(30),
+            client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
+            client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
         };
 
         let session_id = DriftSessionId("init-adds-messages".to_string());
@@ -9211,6 +9467,8 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             default_tool_timeout: Duration::from_secs(30),
+            client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
+            client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
         };
 
         let session_id = DriftSessionId("init-custom-system-prompt".to_string());
@@ -9897,6 +10155,8 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             default_tool_timeout: Duration::from_secs(30),
+            client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
+            client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
         }
     }
 
@@ -10032,6 +10292,8 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             default_tool_timeout: Duration::from_secs(30),
+            client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
+            client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
         };
 
         let tool_list = AcpServer::build_llm_tool_list(&state, None, SessionContext::test()).await;
@@ -10083,6 +10345,8 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             default_tool_timeout: Duration::from_secs(30),
+            client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
+            client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
         }
     }
 
@@ -10550,6 +10814,7 @@ steps:
             None,
             SessionContext::test(),
             Duration::from_secs(1),
+            None,
         )
         .await;
         assert!(!r[0].is_error, "MCP call must succeed: {:?}", r[0].content);
@@ -10560,6 +10825,268 @@ steps:
             0,
             "no permission prompt for MCP tools"
         );
+    }
+
+    // ========================================================================
+    // Client-side tool tests (capability gating + routing)
+    // ========================================================================
+
+    use agent_client_protocol::schema::v1::FileSystemCapabilities;
+
+    fn caps(read: bool, write: bool, terminal: bool) -> ClientCapabilities {
+        ClientCapabilities::new()
+            .fs(FileSystemCapabilities::new().read_text_file(read).write_text_file(write))
+            .terminal(terminal)
+    }
+
+    fn planned_names(
+        caps_val: Option<&ClientCapabilities>,
+        ext: &[drift_tools::ClientExtTool],
+        registry: &ToolRegistry,
+        filter: Option<&[String]>,
+    ) -> Vec<String> {
+        AcpServer::plan_client_tools(caps_val, ext, registry, filter)
+            .into_iter()
+            .map(|t| t.tool_name)
+            .collect()
+    }
+
+    #[test]
+    fn client_tools_absent_without_capabilities() {
+        let registry = ToolRegistry::new();
+        assert!(planned_names(None, &[], &registry, None).is_empty());
+        let none = caps(false, false, false);
+        assert!(planned_names(Some(&none), &[], &registry, None).is_empty());
+    }
+
+    #[test]
+    fn client_tools_gated_per_capability() {
+        let registry = ToolRegistry::new();
+
+        let read_only = caps(true, false, false);
+        let names = planned_names(Some(&read_only), &[], &registry, None);
+        assert_eq!(names, vec!["fs_read_text_file"]);
+
+        let write_only = caps(false, true, false);
+        let names = planned_names(Some(&write_only), &[], &registry, None);
+        assert_eq!(names, vec!["fs_write_text_file"]);
+
+        let terminal_only = caps(false, false, true);
+        let names = planned_names(Some(&terminal_only), &[], &registry, None);
+        assert_eq!(
+            names,
+            vec![
+                "terminal_create",
+                "terminal_output",
+                "terminal_wait_for_exit",
+                "terminal_kill",
+                "terminal_release"
+            ]
+        );
+
+        let all = caps(true, true, true);
+        assert_eq!(planned_names(Some(&all), &[], &registry, None).len(), 7);
+    }
+
+    #[test]
+    fn client_ext_tools_included_and_wire_method_is_the_name() {
+        let registry = ToolRegistry::new();
+        let ext = vec![drift_tools::ClientExtTool {
+            name: "_screenshot".to_string(),
+            description: "take a screenshot".to_string(),
+            input_schema: serde_json::json!({"type": "object", "properties": {}}),
+        }];
+        let planned =
+            AcpServer::plan_client_tools(Some(&caps(false, false, false)), &ext, &registry, None);
+        assert_eq!(planned.len(), 1);
+        assert_eq!(planned[0].tool_name, "_screenshot");
+        assert_eq!(planned[0].wire_method, "_screenshot");
+        assert!(planned[0].description.contains("client-side"));
+    }
+
+    #[test]
+    fn client_tools_shadowed_by_registry_names_are_dropped() {
+        // Built-in registry tools always win a name collision: a client
+        // tool with the same name must not be advertised at all.
+        let mut registry = ToolRegistry::new();
+        registry.register("fs_read_text_file", MockTool);
+        let all = caps(true, true, false);
+        let names = planned_names(Some(&all), &[], &registry, None);
+        assert_eq!(names, vec!["fs_write_text_file"], "shadowed name dropped: {names:?}");
+    }
+
+    #[test]
+    fn client_tools_respect_the_step_filter() {
+        let registry = ToolRegistry::new();
+        let all = caps(true, true, true);
+        let filter = vec!["fs_read_text_file".to_string()];
+        let names = planned_names(Some(&all), &[], &registry, Some(&filter));
+        assert_eq!(names, vec!["fs_read_text_file"]);
+    }
+
+    #[test]
+    fn client_tool_wire_method_maps_catalog_and_ext_names_only() {
+        assert_eq!(
+            AcpServer::client_tool_wire_method("fs_read_text_file").as_deref(),
+            Some("fs/read_text_file")
+        );
+        assert_eq!(
+            AcpServer::client_tool_wire_method("terminal_wait_for_exit").as_deref(),
+            Some("terminal/wait_for_exit")
+        );
+        assert_eq!(
+            AcpServer::client_tool_wire_method("_custom_tool").as_deref(),
+            Some("_custom_tool")
+        );
+        assert_eq!(AcpServer::client_tool_wire_method("file_read"), None);
+        assert_eq!(AcpServer::client_tool_wire_method("srv__tool"), None);
+    }
+
+    /// A mock invoker recording invocations, standing in for a live client.
+    struct MockClientInvoker {
+        calls: std::sync::Mutex<Vec<(String, Value)>>,
+        reply: Result<Value, String>,
+    }
+
+    impl drift_tools::ClientToolInvoker for MockClientInvoker {
+        fn invoke(
+            &self,
+            wire_method: &str,
+            params: Value,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, String>> + Send + '_>>
+        {
+            self.calls.lock().unwrap().push((wire_method.to_string(), params));
+            let reply = self.reply.clone();
+            Box::pin(async move { reply })
+        }
+    }
+
+    #[tokio::test]
+    async fn client_tool_call_routes_to_the_invoker_on_registry_miss() {
+        let registry = Arc::new(ToolRegistry::new());
+        let invoker = Arc::new(MockClientInvoker {
+            calls: std::sync::Mutex::new(Vec::new()),
+            reply: Ok(json!({"content": "file text from client"})),
+        });
+        let calls = vec![ToolCall {
+            name: "fs_read_text_file".to_string(),
+            arguments: json!({"path": "/w/main.rs"}),
+            id: Some("c1".to_string()),
+        }];
+        let results = AcpServer::execute_tool_calls_inner(
+            &registry,
+            None,
+            &calls,
+            None,
+            None,
+            SessionContext::test(),
+            None,
+            Duration::from_secs(1),
+            Some(invoker.clone() as Arc<dyn drift_tools::ClientToolInvoker>),
+        )
+        .await;
+
+        assert_eq!(results.len(), 1);
+        assert!(!results[0].is_error, "client call must succeed: {:?}", results[0]);
+        assert_eq!(results[0].content, json!({"content": "file text from client"}));
+        let recorded = invoker.calls.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].0, "fs/read_text_file", "tool name mapped to wire method");
+        assert_eq!(recorded[0].1["path"], "/w/main.rs");
+    }
+
+    #[tokio::test]
+    async fn client_tool_error_reply_becomes_an_error_result() {
+        let registry = Arc::new(ToolRegistry::new());
+        let invoker = Arc::new(MockClientInvoker {
+            calls: std::sync::Mutex::new(Vec::new()),
+            reply: Err("client rejected fs/write_text_file: permission denied".to_string()),
+        });
+        let calls = vec![ToolCall {
+            name: "fs_write_text_file".to_string(),
+            arguments: json!({"path": "/w/out.txt", "content": "hi"}),
+            id: Some("c2".to_string()),
+        }];
+        let results = AcpServer::execute_tool_calls_inner(
+            &registry,
+            None,
+            &calls,
+            None,
+            None,
+            SessionContext::test(),
+            None,
+            Duration::from_secs(1),
+            Some(invoker as Arc<dyn drift_tools::ClientToolInvoker>),
+        )
+        .await;
+        assert!(results[0].is_error);
+        assert!(
+            results[0].content["error"].as_str().unwrap().contains("permission denied"),
+            "client's error must reach the model: {:?}",
+            results[0]
+        );
+    }
+
+    #[tokio::test]
+    async fn client_tool_name_without_invoker_still_fails_as_not_found() {
+        // No live connection (chat mode / tests): a client-tool name must
+        // fall through to the normal not-found path, not panic or hang.
+        let registry = Arc::new(ToolRegistry::new());
+        let calls = vec![ToolCall {
+            name: "fs_read_text_file".to_string(),
+            arguments: json!({"path": "/w/main.rs"}),
+            id: Some("c3".to_string()),
+        }];
+        let results = AcpServer::execute_tool_calls_inner(
+            &registry,
+            None,
+            &calls,
+            None,
+            None,
+            SessionContext::test(),
+            None,
+            Duration::from_secs(1),
+            None,
+        )
+        .await;
+        assert!(results[0].is_error);
+        assert!(
+            results[0].content["error"].as_str().unwrap().contains("Tool not found"),
+            "got: {:?}",
+            results[0]
+        );
+    }
+
+    #[tokio::test]
+    async fn registry_tool_shadows_a_client_tool_name_in_routing() {
+        // Even with an invoker present, a registry hit must win: the
+        // built-in executes and the invoker is never consulted.
+        let mut registry = ToolRegistry::new();
+        registry.register("fs_read_text_file", MockTool);
+        let registry = Arc::new(registry);
+        let invoker = Arc::new(MockClientInvoker {
+            calls: std::sync::Mutex::new(Vec::new()),
+            reply: Ok(json!({"from": "client"})),
+        });
+        let calls = vec![ToolCall {
+            name: "fs_read_text_file".to_string(),
+            arguments: json!({}),
+            id: Some("c4".to_string()),
+        }];
+        let results = AcpServer::execute_tool_calls_inner(
+            &registry,
+            None,
+            &calls,
+            None,
+            None,
+            SessionContext::test(),
+            None,
+            Duration::from_secs(1),
+            Some(invoker.clone() as Arc<dyn drift_tools::ClientToolInvoker>),
+        )
+        .await;
+        assert!(!results[0].is_error);
+        assert!(invoker.calls.lock().unwrap().is_empty(), "invoker must not be consulted");
     }
 
     // ========================================================================
@@ -10616,6 +11143,7 @@ steps:
             SessionContext::test(),
             None,
             Duration::from_secs(1),
+            None,
         )
         .await;
 
@@ -10712,6 +11240,7 @@ steps:
             SessionContext::test(),
             None,
             Duration::from_secs(1),
+            None,
         )
         .await;
 
@@ -10744,6 +11273,7 @@ steps:
             SessionContext::test(),
             None,
             Duration::from_secs(1),
+            None,
         )
         .await;
 
@@ -10778,6 +11308,7 @@ steps:
             SessionContext::test(),
             None,
             Duration::from_secs(1),
+            None,
         )
         .await;
 
@@ -10822,6 +11353,7 @@ steps:
             Some(&spill),
             SessionContext::test(),
             Duration::from_secs(1),
+            None,
         )
         .await;
 
@@ -10847,6 +11379,7 @@ steps:
             SessionContext::test(),
             None,
             Duration::from_secs(1),
+            None,
         )
         .await;
 
@@ -10916,6 +11449,7 @@ steps:
             SessionContext::test(),
             Some(&hooks),
             Duration::from_secs(1),
+            None,
         )
         .await;
 
@@ -10948,6 +11482,7 @@ steps:
             SessionContext::test(),
             Some(&hooks),
             Duration::from_secs(1),
+            None,
         )
         .await;
 
@@ -10984,6 +11519,7 @@ steps:
             SessionContext::test(),
             Some(&hooks),
             Duration::from_secs(1),
+            None,
         )
         .await;
 
@@ -11021,6 +11557,7 @@ steps:
             SessionContext::test(),
             Some(&hooks),
             Duration::from_secs(1),
+            None,
         )
         .await;
 
@@ -11078,6 +11615,7 @@ steps:
             SessionContext::test(),
             Some(&hooks),
             Duration::from_secs(1),
+            None,
         )
         .await;
 
@@ -11167,6 +11705,8 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             default_tool_timeout: Duration::from_secs(30),
+            client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
+            client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
         };
 
         let stdio = McpServer::Stdio(
@@ -11543,6 +12083,8 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             default_tool_timeout: Duration::from_secs(30),
+            client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
+            client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
         };
 
         let session_id = DriftSessionId("parent-session".to_string());
@@ -11596,6 +12138,8 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             default_tool_timeout: Duration::from_secs(30),
+            client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
+            client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
         };
 
         let session_id = DriftSessionId("parent-cleanup".to_string());
@@ -11641,6 +12185,8 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             default_tool_timeout: Duration::from_secs(30),
+            client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
+            client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
         };
 
         let step = drift_core::workflow::Step {
@@ -11685,6 +12231,8 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             default_tool_timeout: Duration::from_secs(30),
+            client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
+            client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
         };
 
         let session_id = DriftSessionId("parent-session-error".to_string());
@@ -11732,6 +12280,8 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             default_tool_timeout: Duration::from_secs(30),
+            client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
+            client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
         };
 
         let session_id = DriftSessionId("parent-session-timeout".to_string());
@@ -11795,6 +12345,8 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             default_tool_timeout: Duration::from_secs(30),
+            client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
+            client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
         };
 
         let session_id = DriftSessionId("parent-session-empty".to_string());
@@ -11847,6 +12399,8 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             default_tool_timeout: Duration::from_secs(30),
+            client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
+            client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
         };
 
         let session_id = DriftSessionId("parent-session-sys".to_string());
@@ -11900,6 +12454,8 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             default_tool_timeout: Duration::from_secs(30),
+            client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
+            client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
         };
 
         let session_id = DriftSessionId("parent-session-default-timeout".to_string());
@@ -11955,6 +12511,8 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             default_tool_timeout: Duration::from_secs(30),
+            client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
+            client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
         };
 
         let session_id = DriftSessionId("parent-session-tools".to_string());
@@ -12007,6 +12565,8 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             default_tool_timeout: Duration::from_secs(30),
+            client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
+            client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
         };
 
         let session_id = DriftSessionId("parent-session-whitespace".to_string());
@@ -12054,6 +12614,8 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             default_tool_timeout: Duration::from_secs(30),
+            client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
+            client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
         };
 
         // Verify session does NOT exist before pre-restore
@@ -12089,6 +12651,8 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             default_tool_timeout: Duration::from_secs(30),
+            client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
+            client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
         };
 
         // Should not panic or create any sessions
@@ -12118,6 +12682,8 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             default_tool_timeout: Duration::from_secs(30),
+            client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
+            client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
         };
 
         // Create session in memory first
@@ -12162,6 +12728,8 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             default_tool_timeout: Duration::from_secs(30),
+            client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
+            client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
         };
 
         let sid = DriftSessionId("never-created".to_string());
@@ -12197,6 +12765,8 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             default_tool_timeout: Duration::from_secs(30),
+            client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
+            client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
         };
 
         state.session_manager.create_session_with_id("live-session", "Existing".to_string()).await;
@@ -12339,6 +12909,8 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             default_tool_timeout: Duration::from_secs(30),
+            client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
+            client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
         };
 
         let session_id = DriftSessionId("capture-test".to_string());
@@ -12417,6 +12989,8 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             default_tool_timeout: Duration::from_secs(30),
+            client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
+            client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
         };
         let session_id = DriftSessionId("usage-test".to_string());
         state.session_manager.create_session_with_id(&session_id.0, "t".to_string()).await;
@@ -12494,6 +13068,8 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             default_tool_timeout: Duration::from_secs(30),
+            client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
+            client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
         };
 
         let token = CancelToken::default();
@@ -12559,6 +13135,8 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             default_tool_timeout: Duration::from_secs(30),
+            client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
+            client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
         };
         let session_id = DriftSessionId("cancel-mid-turn".to_string());
         session_manager.create_session_with_id(&session_id.0, "t".to_string()).await;
@@ -12642,6 +13220,8 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             default_tool_timeout: Duration::from_secs(30),
+            client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
+            client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
         };
         let session_id = DriftSessionId("toolcall-notif-test".to_string());
         state.session_manager.create_session_with_id(&session_id.0, "t".to_string()).await;
@@ -12717,6 +13297,8 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             default_tool_timeout: Duration::from_secs(30),
+            client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
+            client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
         };
         let session_id = DriftSessionId("usage-size-test".to_string());
         state.session_manager.create_session_with_id(&session_id.0, "t".to_string()).await;
@@ -12795,6 +13377,8 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             default_tool_timeout: Duration::from_secs(30),
+            client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
+            client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
         };
         let session_id = DriftSessionId("usage-size-unset-test".to_string());
         state.session_manager.create_session_with_id(&session_id.0, "t".to_string()).await;
@@ -13274,6 +13858,8 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             default_tool_timeout: Duration::from_secs(30),
+            client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
+            client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
         };
 
         let start = std::time::Instant::now();
@@ -13331,6 +13917,8 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             default_tool_timeout: Duration::from_secs(30),
+            client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
+            client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
         };
 
         let start = std::time::Instant::now();
@@ -13407,6 +13995,8 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             default_tool_timeout: Duration::from_secs(30),
+            client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
+            client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
         };
 
         let user_prompter: Option<Arc<dyn drift_tools::UserPrompter>> =
@@ -13459,6 +14049,8 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             default_tool_timeout: Duration::from_secs(30),
+            client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
+            client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
         };
 
         let user_prompter: Option<Arc<dyn drift_tools::UserPrompter>> =
@@ -13526,6 +14118,8 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             default_tool_timeout: Duration::from_secs(30),
+            client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
+            client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
         };
 
         let start = std::time::Instant::now();
@@ -13590,6 +14184,8 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             default_tool_timeout: Duration::from_secs(30),
+            client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
+            client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
         };
 
         // A millisecond-scale delay in place of the real [60, 86400]s range so
@@ -13696,6 +14292,8 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             default_tool_timeout: Duration::from_secs(30),
+            client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
+            client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
         };
 
         let wakeup = ScheduledWakeup {
@@ -13783,6 +14381,8 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             default_tool_timeout: Duration::from_secs(30),
+            client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
+            client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
         };
 
         // Simulate a pending session/prompt: token registered, guard free.
@@ -13858,6 +14458,8 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             default_tool_timeout: Duration::from_secs(30),
+            client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
+            client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
         };
 
         let result =
@@ -13914,6 +14516,8 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             default_tool_timeout: Duration::from_secs(30),
+            client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
+            client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
         };
 
         let (task_id, cancel_token, _progress) = session_manager
@@ -13986,6 +14590,8 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             default_tool_timeout: Duration::from_secs(30),
+            client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
+            client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
         };
 
         let (task_id, cancel_token, _progress) = session_manager
@@ -14085,6 +14691,8 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             default_tool_timeout: Duration::from_secs(30),
+            client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
+            client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
         };
         let session_id = DriftSessionId("ask-loop-test".to_string());
         state.session_manager.create_session_with_id(&session_id.0, "t".to_string()).await;
@@ -14180,6 +14788,8 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             default_tool_timeout: Duration::from_secs(30),
+            client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
+            client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
         };
         let session_id = DriftSessionId("ask-mcp-reuse-test".to_string());
         state.session_manager.create_session_with_id(&session_id.0, "t".to_string()).await;
@@ -14284,6 +14894,8 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             default_tool_timeout: Duration::from_secs(30),
+            client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
+            client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
         };
 
         let yaml = r#"
@@ -14446,6 +15058,8 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             default_tool_timeout: Duration::from_secs(30),
+            client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
+            client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
         };
 
         let out =
@@ -14509,6 +15123,8 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             default_tool_timeout: Duration::from_secs(30),
+            client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
+            client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
         };
 
         // A single queued response and no panic: the turn ends immediately,
@@ -14578,6 +15194,8 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             default_tool_timeout: Duration::from_secs(30),
+            client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
+            client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
         };
 
         // The second queued response ends the turn; if drift nudged more than
@@ -14685,6 +15303,8 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             default_tool_timeout: Duration::from_secs(30),
+            client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
+            client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
         };
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -14764,6 +15384,8 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             default_tool_timeout: Duration::from_secs(30),
+            client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
+            client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
         };
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -14866,6 +15488,8 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             default_tool_timeout: Duration::from_secs(30),
+            client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
+            client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
         };
 
         let started = tokio::time::Instant::now();
@@ -14935,6 +15559,8 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             default_tool_timeout: Duration::from_secs(30),
+            client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
+            client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
         }
     }
 
@@ -15198,6 +15824,8 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             default_tool_timeout: Duration::from_secs(30),
+            client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
+            client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
         };
 
         let out =
@@ -15360,6 +15988,8 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             default_tool_timeout: Duration::from_secs(30),
+            client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
+            client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
         };
 
         let out =

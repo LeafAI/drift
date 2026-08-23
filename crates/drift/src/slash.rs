@@ -1369,6 +1369,8 @@ mod tests {
                 tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
                 hooks: Default::default(),
                 default_tool_timeout: std::time::Duration::from_secs(30),
+                client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
+                client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             };
             (state, DriftSessionId("cancel-test".to_string()))
         }
@@ -1431,6 +1433,8 @@ mod tests {
                 tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
                 hooks: Default::default(),
                 default_tool_timeout: std::time::Duration::from_secs(30),
+                client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
+                client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             };
             (state, sid)
         }
@@ -1599,6 +1603,8 @@ mod tests {
                 tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
                 hooks: Default::default(),
                 default_tool_timeout: std::time::Duration::from_secs(30),
+                client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
+                client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             };
             (state, sid)
         }

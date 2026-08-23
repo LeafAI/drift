@@ -12,6 +12,7 @@ pub mod chat_color;
 pub mod chat_prompt;
 pub mod chat_render;
 pub mod claude_import;
+pub mod client_tool_invoker;
 pub mod config;
 pub mod debug_proxy;
 pub mod log_writer;
