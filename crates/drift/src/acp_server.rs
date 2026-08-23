@@ -575,7 +575,7 @@ fn lifecycle_hook_input(
 /// non-`None` decisions are logged but never block session creation/restore
 /// (unlike `PreToolUse`, there is no tool call here to deny -- a session
 /// simply starting is not an action a hook can veto in v1).
-async fn run_session_start_hook(
+pub(crate) async fn run_session_start_hook(
     hooks: &drift_tools::hooks_config::HooksConfig,
     session_id: &DriftSessionId,
     source: &str,
@@ -602,7 +602,7 @@ async fn run_session_start_hook(
 /// Fires `SessionEnd` hooks for `session_id`, best-effort: same
 /// no-veto-power rationale as [`run_session_start_hook`] -- a session is
 /// already closing by the time this runs.
-async fn run_session_end_hook(
+pub(crate) async fn run_session_end_hook(
     hooks: &drift_tools::hooks_config::HooksConfig,
     session_id: &DriftSessionId,
     reason: &str,
@@ -625,7 +625,7 @@ async fn run_session_end_hook(
 /// `additional_context` is appended to the prompt text before it is used,
 /// so hooks can inject context (e.g. current git branch, active ticket)
 /// without the model needing to call a tool for it.
-async fn run_user_prompt_submit_hook(
+pub(crate) async fn run_user_prompt_submit_hook(
     hooks: &drift_tools::hooks_config::HooksConfig,
     session_id: &DriftSessionId,
     cwd: &std::path::Path,
@@ -5123,6 +5123,35 @@ impl AcpServer {
         }
 
         let summarized_count = plan.summarize.len();
+
+        // `PreCompact` hooks: informational (no veto in v1, mirroring
+        // SessionStart -- compaction is drift's own resource management, not
+        // an action a hook can meaningfully block without risking a stuck
+        // context-overflow recovery loop). Fired before the summarization
+        // call so a hook can e.g. snapshot the full pre-compaction history.
+        {
+            let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+            let input = lifecycle_hook_input(
+                session_id,
+                &cwd,
+                HookEvent::PreCompact,
+                serde_json::json!({
+                    "message_count": messages.len(),
+                    "summarize_count": summarized_count,
+                    "keep_recent": keep,
+                }),
+            );
+            let outcome = run_hooks(&state.hooks, HookEvent::PreCompact, "", &input).await;
+            if !matches!(outcome.decision, HookDecision::None) {
+                tracing::debug!(
+                    "PreCompact hook returned {:?} for session {}; PreCompact decisions \
+                     are informational only in v1",
+                    outcome.decision,
+                    session_id.0
+                );
+            }
+        }
+
         let summary_prompt =
             Self::build_summary_prompt(&plan.summarize, state.compaction.summary_style);
         let summary_text = {
@@ -5189,6 +5218,26 @@ impl AcpServer {
             tracing::warn!("Failed to record compaction event for session {}: {}", session_id.0, e);
         }
         Self::emit_compaction_notice(session_id, summarized_count, usage_sink).await;
+
+        // `PostCompact` hooks: fired after the compacted history has been
+        // applied and persisted, so a hook observes the final state (e.g.
+        // for metrics or an external audit log). Best-effort like every
+        // post-hoc event: there is nothing left to block.
+        {
+            let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+            let new_count =
+                state.session_manager.message_count(session_id).await.unwrap_or_default();
+            let input = lifecycle_hook_input(
+                session_id,
+                &cwd,
+                HookEvent::PostCompact,
+                serde_json::json!({
+                    "summarized_count": summarized_count,
+                    "message_count": new_count,
+                }),
+            );
+            run_hooks(&state.hooks, HookEvent::PostCompact, "", &input).await;
+        }
         Ok(summarized_count)
     }
 
@@ -11625,6 +11674,185 @@ steps:
         assert!(
             !msg.contains("should never appear"),
             "PostToolUse hook must not run for a call PreToolUse already denied: {msg}"
+        );
+    }
+
+    // ========================================================================
+    // Lifecycle hook tests (SessionStart/SessionEnd/UserPromptSubmit/Stop,
+    // PreCompact/PostCompact)
+    // ========================================================================
+
+    #[tokio::test]
+    async fn user_prompt_submit_hook_deny_blocks_the_prompt() {
+        // exit 2 -> blocking deny; stderr is the reason.
+        let hooks = hooks_config_for(
+            "UserPromptSubmit",
+            None,
+            "cat >/dev/null; echo 'not allowed here' >&2; exit 2",
+        );
+        let sid = DriftSessionId("upsh-deny".to_string());
+        let cwd = std::env::current_dir().unwrap();
+        let result = run_user_prompt_submit_hook(&hooks, &sid, &cwd, "do something").await;
+        let reason = result.expect_err("deny must block the prompt");
+        assert!(reason.contains("not allowed here"), "hook's reason surfaces: {reason}");
+    }
+
+    #[tokio::test]
+    async fn user_prompt_submit_hook_appends_additional_context() {
+        let hooks = hooks_config_for(
+            "UserPromptSubmit",
+            None,
+            r#"cat >/dev/null; echo '{"additional_context": "on branch main"}'"#,
+        );
+        let sid = DriftSessionId("upsh-ctx".to_string());
+        let cwd = std::env::current_dir().unwrap();
+        let result = run_user_prompt_submit_hook(&hooks, &sid, &cwd, "do something").await.unwrap();
+        assert!(result.starts_with("do something"), "original prompt kept: {result}");
+        assert!(result.contains("on branch main"), "hook context appended: {result}");
+    }
+
+    #[tokio::test]
+    async fn user_prompt_submit_hook_passthrough_when_unconfigured() {
+        let hooks = drift_tools::hooks_config::HooksConfig::default();
+        let sid = DriftSessionId("upsh-pass".to_string());
+        let cwd = std::env::current_dir().unwrap();
+        let result = run_user_prompt_submit_hook(&hooks, &sid, &cwd, "hello").await.unwrap();
+        assert_eq!(result, "hello", "no hooks -> prompt unchanged");
+    }
+
+    #[tokio::test]
+    async fn stop_hook_deny_reason_continues_the_turn() {
+        let hooks = hooks_config_for(
+            "Stop",
+            None,
+            "cat >/dev/null; echo 'plan item 3 still open' >&2; exit 2",
+        );
+        let sid = DriftSessionId("stop-continue".to_string());
+        let reason = run_stop_hook(&hooks, &sid).await;
+        assert_eq!(reason.as_deref(), Some("plan item 3 still open"));
+    }
+
+    #[tokio::test]
+    async fn stop_hook_none_lets_the_turn_end() {
+        let hooks = hooks_config_for("Stop", None, "cat >/dev/null; exit 0");
+        let sid = DriftSessionId("stop-end".to_string());
+        assert_eq!(run_stop_hook(&hooks, &sid).await, None);
+        // Unconfigured behaves the same.
+        let empty = drift_tools::hooks_config::HooksConfig::default();
+        assert_eq!(run_stop_hook(&empty, &sid).await, None);
+    }
+
+    #[tokio::test]
+    async fn session_start_and_end_hooks_receive_the_lifecycle_payload() {
+        // Both hooks write their stdin (the event payload) to a file; assert
+        // the common fields and the per-event extras arrive as documented.
+        let dir = tempfile::tempdir().unwrap();
+        let start_out = dir.path().join("start.json");
+        let end_out = dir.path().join("end.json");
+        let start_hooks =
+            hooks_config_for("SessionStart", None, &format!("cat > {}", start_out.display()));
+        let end_hooks =
+            hooks_config_for("SessionEnd", None, &format!("cat > {}", end_out.display()));
+        let sid = DriftSessionId("lifecycle-payload".to_string());
+
+        run_session_start_hook(&start_hooks, &sid, "new").await;
+        let start_payload: Value =
+            serde_json::from_str(&std::fs::read_to_string(&start_out).unwrap()).unwrap();
+        assert_eq!(start_payload["hook_event_name"], "SessionStart");
+        assert_eq!(start_payload["session_id"], "lifecycle-payload");
+        assert_eq!(start_payload["source"], "new");
+        assert!(start_payload["cwd"].is_string());
+
+        run_session_end_hook(&end_hooks, &sid, "close").await;
+        let end_payload: Value =
+            serde_json::from_str(&std::fs::read_to_string(&end_out).unwrap()).unwrap();
+        assert_eq!(end_payload["hook_event_name"], "SessionEnd");
+        assert_eq!(end_payload["reason"], "close");
+    }
+
+    #[tokio::test]
+    async fn pre_and_post_compact_hooks_fire_around_compaction() {
+        // A provider whose only reply is the summary text used by compact_once.
+        let provider = MockProvider::new(vec![text_only_response("summary of earlier messages")]);
+        let session_manager = SessionManager::new();
+        let session = session_manager.create_session("t".to_string()).await;
+        let sid = session.id.clone();
+        for i in 0..6 {
+            session_manager
+                .add_message(&sid, Message::User(format!("message {i}").into()))
+                .await
+                .unwrap();
+            session_manager
+                .add_message(&sid, Message::Assistant(format!("reply {i}").into()))
+                .await
+                .unwrap();
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let pre_out = dir.path().join("pre.json");
+        let post_out = dir.path().join("post.json");
+        let mut hooks_map = HashMap::new();
+        hooks_map.insert(
+            "PreCompact".to_string(),
+            vec![drift_tools::hooks_config::MatcherGroup {
+                matcher: None,
+                hooks: vec![drift_tools::hooks_config::HookHandler {
+                    command: format!("cat > {}", pre_out.display()),
+                    timeout: None,
+                }],
+            }],
+        );
+        hooks_map.insert(
+            "PostCompact".to_string(),
+            vec![drift_tools::hooks_config::MatcherGroup {
+                matcher: None,
+                hooks: vec![drift_tools::hooks_config::HookHandler {
+                    command: format!("cat > {}", post_out.display()),
+                    timeout: None,
+                }],
+            }],
+        );
+
+        let state = ServerState {
+            provider: Arc::new(Mutex::new(provider)) as Arc<Mutex<dyn TextGenerator>>,
+            tool_registry: Arc::new(ToolRegistry::new()),
+            mcp_client_manager: Arc::new(McpClientManager::new()),
+            session_manager: session_manager.clone(),
+            acp_binding: AcpBinding::with_shared(Arc::new(session_manager.clone())),
+            workflow_definition: None,
+            preload_session_id: None,
+            stream: false,
+            compaction: CompactionConfig::default(),
+            context_window: 0,
+            cancellations: Default::default(),
+            connections: Default::default(),
+            turn_timeout: None,
+            model: String::new(),
+            permissions: Default::default(),
+            system_prompt: String::new(),
+            memory: MemoryBinding::empty(),
+            tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+            hooks: drift_tools::hooks_config::HooksConfig { hooks: hooks_map },
+            default_tool_timeout: Duration::from_secs(30),
+            client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
+            client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+        };
+
+        let summarized = AcpServer::compact_once(&state, &sid, 2, &None).await.unwrap();
+        assert!(summarized > 0, "compaction must actually summarize");
+
+        let pre: Value = serde_json::from_str(&std::fs::read_to_string(&pre_out).unwrap()).unwrap();
+        assert_eq!(pre["hook_event_name"], "PreCompact");
+        assert_eq!(pre["summarize_count"].as_u64().unwrap() as usize, summarized);
+        assert!(pre["message_count"].as_u64().unwrap() >= 12);
+
+        let post: Value =
+            serde_json::from_str(&std::fs::read_to_string(&post_out).unwrap()).unwrap();
+        assert_eq!(post["hook_event_name"], "PostCompact");
+        assert_eq!(post["summarized_count"].as_u64().unwrap() as usize, summarized);
+        assert!(
+            post["message_count"].as_u64().unwrap() < 12 + 1,
+            "post-compaction count reflects the shrunk history: {post}"
         );
     }
 

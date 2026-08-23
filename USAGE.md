@@ -442,6 +442,49 @@ providers:
       auto_compact: false # and proactive compaction
 ```
 
+## Hooks
+
+User-defined shell commands that run at lifecycle points, configured in
+`.drift/hooks.yaml` (project) and `~/.drift/hooks.yaml` (global); both are
+loaded and merged at startup, project entries first. Each event maps to a
+list of matcher groups; each group runs its `hooks` commands in parallel
+when the matcher matches (matchers apply to the tool name for
+`PreToolUse`/`PostToolUse` and are ignored for lifecycle events).
+
+```yaml
+# .drift/hooks.yaml
+hooks:
+  PreToolUse:
+    - matcher: "shell_exec"        # literal, "a|b" list, or /regex/
+      hooks:
+        - command: "my-audit-check.sh"   # receives event JSON on stdin
+          timeout: 10                    # seconds; default 20
+  UserPromptSubmit:
+    - hooks:
+        - command: "inject-git-context.sh"
+  Stop:
+    - hooks:
+        - command: "check-plan-complete.sh"
+```
+
+Each hook receives the event payload as JSON on stdin (`session_id`, `cwd`,
+`hook_event_name`, plus per-event fields) and reports back via exit code
+and/or a JSON object on stdout:
+
+| Event | Fires | Can block? | Extras in payload / effect |
+|---|---|---|---|
+| `PreToolUse` | before each tool call | yes — exit 2 or `{"decision":"deny"}` denies the call; `{"updated_input":{...}}` rewrites its arguments | `tool_name`, `tool_input`, `tool_use_id` |
+| `PostToolUse` | after each tool call | no | `tool_response`, `is_error`; `{"additional_context":"..."}` is appended to the result the model sees |
+| `UserPromptSubmit` | before a prompt enters history | yes — a deny blocks the turn, the hook's reason is the reply | `prompt`; `additional_context` is appended to the prompt |
+| `Stop` | when a turn would end | "don't stop": exit 2's reason is re-queried as a fresh user message | — |
+| `SessionStart` / `SessionEnd` | session created/resumed / closed | no (informational) | `source` (`new`/`resume`) / `reason` (`close`/`exit`) |
+| `PreCompact` / `PostCompact` | around history compaction | no (informational) | `message_count`, `summarize_count`/`summarized_count`, `keep_recent` |
+
+All events fire in both ACP mode (`drift acp`) and terminal chat mode
+(`drift chat`). Hook failures and timeouts are logged and treated as
+non-blocking (`Stop`/deny contracts excepted); a hook that hangs is killed
+at its timeout.
+
 ## Workflows
 
 Workflows are YAML files that define multi-step agent loops. Each step has a type, configuration, and transition rules that route to the next step.

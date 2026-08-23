@@ -174,12 +174,18 @@ pub(crate) async fn run_chat(args: AcpArgs) -> Result<(), Box<dyn Error>> {
 
     if !state.session_manager.session_exists(&session_id).await {
         let restored = state.session_manager.restore_session(&session_id).await;
-        if restored.is_none() {
+        let source = if restored.is_none() {
             state
                 .session_manager
                 .create_session_with_id(&session_id_str, "Chat Session".to_string())
                 .await;
-        }
+            "new"
+        } else {
+            "resume"
+        };
+        crate::acp_server::run_session_start_hook(&state.hooks, &session_id, source).await;
+    } else {
+        crate::acp_server::run_session_start_hook(&state.hooks, &session_id, "resume").await;
     }
 
     // Route tracing output to the session's drift.log (same as ACP mode).
@@ -366,6 +372,28 @@ pub(crate) async fn run_chat(args: AcpArgs) -> Result<(), Box<dyn Error>> {
             }
             continue;
         }
+
+        // UserPromptSubmit hooks: same contract as ACP mode -- a `deny`
+        // blocks the turn before the prompt enters history (the hook's
+        // reason is printed instead), and any additional_context is folded
+        // into the prompt text.
+        let effective_text = match crate::acp_server::run_user_prompt_submit_hook(
+            &state.hooks,
+            &session_id,
+            &cwd,
+            &effective_text,
+        )
+        .await
+        {
+            Ok(text) => text,
+            Err(reason) => {
+                println!(
+                    "{}",
+                    crate::chat_color::red(crate::chat_color::stderr_supports_color(), &reason)
+                );
+                continue;
+            }
+        };
 
         if let Err(e) = state
             .session_manager
@@ -643,6 +671,10 @@ pub(crate) async fn run_chat(args: AcpArgs) -> Result<(), Box<dyn Error>> {
             }
         }
     }
+
+    // SessionEnd hooks: the REPL is exiting (exit/quit/Ctrl-D), the chat-mode
+    // equivalent of ACP's `session/close`.
+    crate::acp_server::run_session_end_hook(&state.hooks, &session_id, "exit").await;
 
     Ok(())
 }
