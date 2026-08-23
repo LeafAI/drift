@@ -215,6 +215,7 @@ pub struct ToolOutput {
     pub error: Option<String>,
 }
 
+pub mod client_tools;
 pub mod hooks_config;
 pub mod hooks_engine;
 pub mod mcp_client;
@@ -224,6 +225,10 @@ pub mod plugin_content;
 pub mod plugins_config;
 pub mod tools;
 pub mod user_prompt;
+pub use client_tools::{
+    CANONICAL_CLIENT_TOOLS, CanonicalClientTool, ClientCapabilityGate, ClientExtTool,
+    ClientToolInvoker, canonical_client_tool, canonical_client_tool_schema, parse_client_ext_tools,
+};
 pub use mcp_client::{McpClientManager, McpClientProvider, McpError, McpToolInfo};
 pub use mcp_config::{
     McpConfigError, McpConfigSource, McpServerConfig, McpServerWithSource, McpServersConfig,

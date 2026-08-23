@@ -403,6 +403,40 @@ pub fn create_mcp_aisdk_tool(
     }
 }
 
+/// Builds an aisdk Tool that invokes a client-side ACP tool through the
+/// given [`drift_tools::ClientToolInvoker`], mirroring
+/// [`create_mcp_aisdk_tool`]'s role for MCP tools. `wire_method` is the ACP
+/// method actually sent (`fs/read_text_file`, `terminal/create`, or a
+/// `_`-prefixed extension method); `tool_name` is the model-facing name.
+/// Providers that pre-execute tools inline run the real client round-trip
+/// through this execute; providers that return unexecuted tool calls are
+/// instead routed by the tool-calling loop, which recognizes client-tool
+/// names on a registry miss.
+pub fn create_client_aisdk_tool(
+    tool_name: String,
+    description: String,
+    input_schema: schemars::Schema,
+    wire_method: String,
+    invoker: Arc<dyn drift_tools::ClientToolInvoker>,
+) -> aisdk::core::tools::Tool {
+    aisdk::core::tools::Tool {
+        name: tool_name,
+        description,
+        input_schema,
+        execute: ToolExecute::from_async(move |_ctx, input| {
+            let invoker = Arc::clone(&invoker);
+            let wire_method = wire_method.clone();
+            async move {
+                invoker
+                    .invoke(&wire_method, input)
+                    .await
+                    .map(|v| v.to_string())
+                    .map_err(AiSdkError::ToolCallError)
+            }
+        }),
+    }
+}
+
 // ============================================================================
 // Section: TextGenerator Trait
 // ============================================================================
