@@ -1371,6 +1371,7 @@ mod tests {
                 default_tool_timeout: std::time::Duration::from_secs(30),
                 client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
                 client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+                active_wakeups: Default::default(),
             };
             (state, DriftSessionId("cancel-test".to_string()))
         }
@@ -1435,6 +1436,7 @@ mod tests {
                 default_tool_timeout: std::time::Duration::from_secs(30),
                 client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
                 client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+                active_wakeups: Default::default(),
             };
             (state, sid)
         }
@@ -1605,6 +1607,7 @@ mod tests {
                 default_tool_timeout: std::time::Duration::from_secs(30),
                 client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
                 client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+                active_wakeups: Default::default(),
             };
             (state, sid)
         }

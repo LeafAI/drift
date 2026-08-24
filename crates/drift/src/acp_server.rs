@@ -302,6 +302,11 @@ pub struct ServerState {
     /// with `_`, ACP's extension-method namespace). Surfaced to the model
     /// alongside the canonical client tools and invoked via `ExtRequest`.
     pub client_ext_tools: Arc<tokio::sync::RwLock<Vec<drift_tools::ClientExtTool>>>,
+    /// Live recurring `schedule_wakeup` chains per session, so a repeated
+    /// recurring call with the same interval merges into the existing chain
+    /// (unioning prompts when they differ) instead of stacking a parallel
+    /// infinite chain. See [`ActiveRecurringWakeup`].
+    pub(crate) active_wakeups: ActiveWakeupRegistry,
 }
 
 /// Extracts text content from a list of ContentBlocks.
@@ -1091,6 +1096,26 @@ struct ScheduledWakeup {
     prompt: String,
     recurring: bool,
     interval: WakeupInterval,
+    /// For a recurring wakeup registered in [`ActiveWakeupRegistry`]: the
+    /// live union of prompts merged into this chain. Each firing reads the
+    /// current contents (joined with blank lines), so a later merge takes
+    /// effect on the very next firing. `None` for one-shot wakeups and in
+    /// tests -- `prompt` is used directly.
+    shared_prompts: Option<Arc<std::sync::RwLock<Vec<String>>>>,
+}
+
+impl ScheduledWakeup {
+    /// The prompt text for the next firing: the merged union when this is a
+    /// deduplicated recurring chain, else the original single prompt.
+    fn effective_prompt(&self) -> String {
+        match &self.shared_prompts {
+            Some(cell) => {
+                let prompts = cell.read().unwrap_or_else(|p| p.into_inner());
+                if prompts.is_empty() { self.prompt.clone() } else { prompts.join("\n\n") }
+            }
+            None => self.prompt.clone(),
+        }
+    }
 }
 
 /// How a recurring `ScheduledWakeup` computes its *next* firing once the
@@ -1136,6 +1161,35 @@ impl ScheduledWakeup {
 struct WakeupTaskRegistration {
     task_id: String,
     cancel_token: tokio_util::sync::CancellationToken,
+}
+
+/// One live recurring wakeup chain, tracked so a repeated
+/// `schedule_wakeup(recurring)` call for the same session with the same
+/// interval merges into the existing chain instead of spawning a parallel
+/// duplicate. A model driving an autonomous loop tends to re-call
+/// `schedule_wakeup` every turn; without dedup each call stacks another
+/// infinite chain, multiplying wakeups.
+///
+/// `prompts` is shared with the running chain: each firing reads the
+/// current union of prompts (joined when several were merged), so a merge
+/// takes effect on the very next firing without restarting the chain.
+#[derive(Clone)]
+pub(crate) struct ActiveRecurringWakeup {
+    task_id: String,
+    delay_seconds: f64,
+    prompts: Arc<std::sync::RwLock<Vec<String>>>,
+    cancel_token: tokio_util::sync::CancellationToken,
+}
+
+/// Registry of live recurring wakeup chains, keyed by session id.
+pub(crate) type ActiveWakeupRegistry = Arc<Mutex<HashMap<String, Vec<ActiveRecurringWakeup>>>>;
+
+/// Two recurring intervals are "the same" for dedup purposes when they
+/// differ by under a second: `delay_seconds` derived from `wakeup_at` is
+/// fractional, and a model re-issuing "every 15 minutes" a moment later
+/// computes a target milliseconds off the original.
+fn same_wakeup_interval(a: f64, b: f64) -> bool {
+    (a - b).abs() < 1.0
 }
 
 impl AcpServer {
@@ -1186,6 +1240,7 @@ impl AcpServer {
             default_tool_timeout,
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            active_wakeups: Default::default(),
         };
 
         Ok(Self { state })
@@ -3407,7 +3462,50 @@ impl AcpServer {
             }
             n if n == drift_tools::SCHEDULE_WAKEUP_TOOL_NAME => {
                 match Self::parse_schedule_wakeup(&tc.arguments) {
-                    Ok(req) => {
+                    Ok(mut req) => {
+                        // Dedup recurring chains: a model driving an
+                        // autonomous loop tends to re-call schedule_wakeup
+                        // every turn. A recurring request for this session
+                        // with the same interval as an already-running chain
+                        // merges into it -- its prompt is unioned into the
+                        // chain's shared prompt list (skipped if identical)
+                        // -- instead of stacking a parallel infinite chain
+                        // that would multiply wakeups.
+                        if req.recurring {
+                            let mut active = state.active_wakeups.lock().await;
+                            let chains = active.entry(session_id.0.clone()).or_default();
+                            chains.retain(|c| !c.cancel_token.is_cancelled());
+                            if let Some(existing) = chains
+                                .iter()
+                                .find(|c| same_wakeup_interval(c.delay_seconds, req.delay_seconds))
+                            {
+                                let merged = {
+                                    let mut prompts =
+                                        existing.prompts.write().unwrap_or_else(|p| p.into_inner());
+                                    if !prompts.contains(&req.prompt) {
+                                        prompts.push(req.prompt.clone());
+                                    }
+                                    prompts.len()
+                                };
+                                return ToolResult {
+                                    name: tc.name.clone(),
+                                    content: serde_json::json!({
+                                        "scheduled": true,
+                                        "merged_into_existing": true,
+                                        "delay_seconds": existing.delay_seconds,
+                                        "task_id": existing.task_id,
+                                        "merged_prompt_count": merged,
+                                        "note": "A recurring wakeup with this interval is already \
+                                            running for this session; your prompt was merged into \
+                                            it instead of scheduling a duplicate chain. Cancel \
+                                            with /task cancel <task_id>.",
+                                    }),
+                                    is_error: false,
+                                    id: tc.id.clone(),
+                                };
+                            }
+                        }
+
                         let description = format!(
                             "wakeup in {}s ({}): {}",
                             req.delay_seconds,
@@ -3418,6 +3516,23 @@ impl AcpServer {
                             .session_manager
                             .register_background_task(session_id, "schedule_wakeup", description)
                             .await;
+                        if req.recurring {
+                            let prompts =
+                                Arc::new(std::sync::RwLock::new(vec![req.prompt.clone()]));
+                            req.shared_prompts = Some(Arc::clone(&prompts));
+                            state
+                                .active_wakeups
+                                .lock()
+                                .await
+                                .entry(session_id.0.clone())
+                                .or_default()
+                                .push(ActiveRecurringWakeup {
+                                    task_id: task_id.clone(),
+                                    delay_seconds: req.delay_seconds,
+                                    prompts,
+                                    cancel_token: cancel_token.clone(),
+                                });
+                        }
                         Self::spawn_scheduled_wakeup(
                             state.clone(),
                             session_id.clone(),
@@ -3580,7 +3695,14 @@ impl AcpServer {
             .ok_or("prompt is required and must be a non-empty string")?
             .to_string();
         let recurring = args.get("recurring").and_then(|v| v.as_bool()).unwrap_or(false);
-        Ok(ScheduledWakeup { delay_seconds, reason, prompt, recurring, interval })
+        Ok(ScheduledWakeup {
+            delay_seconds,
+            reason,
+            prompt,
+            recurring,
+            interval,
+            shared_prompts: None,
+        })
     }
 
     /// True when a `schedule_wakeup` re-entry should build a live permission
@@ -3722,9 +3844,13 @@ impl AcpServer {
                 return;
             }
 
+            // `effective_prompt` (not `req.prompt`): a deduplicated recurring
+            // chain injects the live union of every prompt merged into it,
+            // read fresh at each firing so a merge that happened since the
+            // last tick takes effect now.
             if let Err(e) = state
                 .session_manager
-                .add_message(&session_id, Message::User(req.prompt.clone().into()))
+                .add_message(&session_id, Message::User(req.effective_prompt().into()))
                 .await
             {
                 tracing::warn!(
@@ -3942,6 +4068,12 @@ impl AcpServer {
     /// status; a no-op when the wakeup was spawned without a registration
     /// (tests) or the entry is already gone (e.g. removed by
     /// `/task cancel`, whose own removal wins over this late completion).
+    ///
+    /// Also deregisters the chain from [`ServerState::active_wakeups`]: this
+    /// is the single terminal point for a wakeup chain (a recurring one only
+    /// reaches here when it stops recurring), so a later
+    /// `schedule_wakeup(recurring)` with the same interval starts a fresh
+    /// chain rather than merging into a dead one.
     async fn complete_wakeup_task(
         state: &ServerState,
         session_id: &DriftSessionId,
@@ -3950,6 +4082,15 @@ impl AcpServer {
         summary: String,
     ) {
         let Some(reg) = registration else { return };
+        {
+            let mut active = state.active_wakeups.lock().await;
+            if let Some(chains) = active.get_mut(&session_id.0) {
+                chains.retain(|c| c.task_id != reg.task_id);
+                if chains.is_empty() {
+                    active.remove(&session_id.0);
+                }
+            }
+        }
         state
             .session_manager
             .complete_background_task(session_id, &reg.task_id, status, Some(summary))
@@ -6326,6 +6467,7 @@ mod tests {
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            active_wakeups: Default::default(),
         };
 
         let err = AcpServer::run_tool_calling_loop(state, &sid, None, None, None, None)
@@ -6396,6 +6538,7 @@ mod tests {
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            active_wakeups: Default::default(),
         };
 
         let out =
@@ -6475,6 +6618,7 @@ mod tests {
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            active_wakeups: Default::default(),
         };
 
         let n = AcpServer::compact_once(&state, &sid, 2, &None).await.unwrap();
@@ -6561,6 +6705,7 @@ mod tests {
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            active_wakeups: Default::default(),
         };
 
         let compact_sid = sid.clone();
@@ -6641,6 +6786,7 @@ mod tests {
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            active_wakeups: Default::default(),
         };
 
         let res = AcpServer::run_tool_calling_loop(state, &sid, None, None, None, None).await;
@@ -6696,6 +6842,7 @@ mod tests {
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            active_wakeups: Default::default(),
         };
         (state, sid)
     }
@@ -8182,6 +8329,7 @@ mod tests {
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            active_wakeups: Default::default(),
         };
 
         let session_id = DriftSessionId("eval-test-session".to_string());
@@ -8243,6 +8391,7 @@ mod tests {
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            active_wakeups: Default::default(),
         };
 
         let session_id = DriftSessionId("eval-test-not-met".to_string());
@@ -8304,6 +8453,7 @@ mod tests {
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            active_wakeups: Default::default(),
         };
 
         let session_id = DriftSessionId("eval-custom-prompt".to_string());
@@ -8368,6 +8518,7 @@ mod tests {
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            active_wakeups: Default::default(),
         };
 
         let session_id = DriftSessionId("eval-no-tool-calls-true".to_string());
@@ -8431,6 +8582,7 @@ mod tests {
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            active_wakeups: Default::default(),
         };
 
         let session_id = DriftSessionId("eval-no-tool-calls-false".to_string());
@@ -8524,6 +8676,7 @@ mod tests {
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            active_wakeups: Default::default(),
         };
 
         let yaml = r#"
@@ -8649,6 +8802,7 @@ steps:
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            active_wakeups: Default::default(),
         };
 
         // Verify the session has the workflow
@@ -8697,6 +8851,7 @@ steps:
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            active_wakeups: Default::default(),
         }
     }
 
@@ -8729,6 +8884,7 @@ steps:
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            active_wakeups: Default::default(),
         };
         AcpServer::ensure_session(&state, "sess-inject").await;
         let msgs =
@@ -8784,6 +8940,7 @@ steps:
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            active_wakeups: Default::default(),
         };
         AcpServer::ensure_session(&state, "sess-wf-inject").await;
         let msgs = session_manager
@@ -8977,6 +9134,7 @@ steps:
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            active_wakeups: Default::default(),
         };
 
         let yaml = r#"
@@ -9088,6 +9246,7 @@ steps:
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            active_wakeups: Default::default(),
         };
 
         let yaml = r#"
@@ -9215,6 +9374,7 @@ steps:
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            active_wakeups: Default::default(),
         };
 
         let session_id = DriftSessionId("globals-tools-test".to_string());
@@ -9296,6 +9456,7 @@ steps:
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            active_wakeups: Default::default(),
         };
 
         let session_id = DriftSessionId("globals-max-iter-test".to_string());
@@ -9380,6 +9541,7 @@ steps:
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            active_wakeups: Default::default(),
         };
 
         let session_id = DriftSessionId("execute-step-globals-test".to_string());
@@ -9459,6 +9621,7 @@ steps:
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            active_wakeups: Default::default(),
         };
 
         let session_id = DriftSessionId("init-adds-messages".to_string());
@@ -9518,6 +9681,7 @@ steps:
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            active_wakeups: Default::default(),
         };
 
         let session_id = DriftSessionId("init-custom-system-prompt".to_string());
@@ -10206,6 +10370,7 @@ steps:
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            active_wakeups: Default::default(),
         }
     }
 
@@ -10343,6 +10508,7 @@ steps:
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            active_wakeups: Default::default(),
         };
 
         let tool_list = AcpServer::build_llm_tool_list(&state, None, SessionContext::test()).await;
@@ -10396,6 +10562,7 @@ steps:
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            active_wakeups: Default::default(),
         }
     }
 
@@ -11836,6 +12003,7 @@ steps:
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            active_wakeups: Default::default(),
         };
 
         let summarized = AcpServer::compact_once(&state, &sid, 2, &None).await.unwrap();
@@ -11935,6 +12103,7 @@ steps:
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            active_wakeups: Default::default(),
         };
 
         let stdio = McpServer::Stdio(
@@ -12313,6 +12482,7 @@ steps:
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            active_wakeups: Default::default(),
         };
 
         let session_id = DriftSessionId("parent-session".to_string());
@@ -12368,6 +12538,7 @@ steps:
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            active_wakeups: Default::default(),
         };
 
         let session_id = DriftSessionId("parent-cleanup".to_string());
@@ -12415,6 +12586,7 @@ steps:
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            active_wakeups: Default::default(),
         };
 
         let step = drift_core::workflow::Step {
@@ -12461,6 +12633,7 @@ steps:
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            active_wakeups: Default::default(),
         };
 
         let session_id = DriftSessionId("parent-session-error".to_string());
@@ -12510,6 +12683,7 @@ steps:
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            active_wakeups: Default::default(),
         };
 
         let session_id = DriftSessionId("parent-session-timeout".to_string());
@@ -12575,6 +12749,7 @@ steps:
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            active_wakeups: Default::default(),
         };
 
         let session_id = DriftSessionId("parent-session-empty".to_string());
@@ -12629,6 +12804,7 @@ steps:
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            active_wakeups: Default::default(),
         };
 
         let session_id = DriftSessionId("parent-session-sys".to_string());
@@ -12684,6 +12860,7 @@ steps:
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            active_wakeups: Default::default(),
         };
 
         let session_id = DriftSessionId("parent-session-default-timeout".to_string());
@@ -12741,6 +12918,7 @@ steps:
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            active_wakeups: Default::default(),
         };
 
         let session_id = DriftSessionId("parent-session-tools".to_string());
@@ -12795,6 +12973,7 @@ steps:
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            active_wakeups: Default::default(),
         };
 
         let session_id = DriftSessionId("parent-session-whitespace".to_string());
@@ -12844,6 +13023,7 @@ steps:
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            active_wakeups: Default::default(),
         };
 
         // Verify session does NOT exist before pre-restore
@@ -12881,6 +13061,7 @@ steps:
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            active_wakeups: Default::default(),
         };
 
         // Should not panic or create any sessions
@@ -12912,6 +13093,7 @@ steps:
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            active_wakeups: Default::default(),
         };
 
         // Create session in memory first
@@ -12958,6 +13140,7 @@ steps:
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            active_wakeups: Default::default(),
         };
 
         let sid = DriftSessionId("never-created".to_string());
@@ -12995,6 +13178,7 @@ steps:
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            active_wakeups: Default::default(),
         };
 
         state.session_manager.create_session_with_id("live-session", "Existing".to_string()).await;
@@ -13139,6 +13323,7 @@ steps:
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            active_wakeups: Default::default(),
         };
 
         let session_id = DriftSessionId("capture-test".to_string());
@@ -13219,6 +13404,7 @@ steps:
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            active_wakeups: Default::default(),
         };
         let session_id = DriftSessionId("usage-test".to_string());
         state.session_manager.create_session_with_id(&session_id.0, "t".to_string()).await;
@@ -13298,6 +13484,7 @@ steps:
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            active_wakeups: Default::default(),
         };
 
         let token = CancelToken::default();
@@ -13365,6 +13552,7 @@ steps:
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            active_wakeups: Default::default(),
         };
         let session_id = DriftSessionId("cancel-mid-turn".to_string());
         session_manager.create_session_with_id(&session_id.0, "t".to_string()).await;
@@ -13450,6 +13638,7 @@ steps:
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            active_wakeups: Default::default(),
         };
         let session_id = DriftSessionId("toolcall-notif-test".to_string());
         state.session_manager.create_session_with_id(&session_id.0, "t".to_string()).await;
@@ -13527,6 +13716,7 @@ steps:
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            active_wakeups: Default::default(),
         };
         let session_id = DriftSessionId("usage-size-test".to_string());
         state.session_manager.create_session_with_id(&session_id.0, "t".to_string()).await;
@@ -13607,6 +13797,7 @@ steps:
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            active_wakeups: Default::default(),
         };
         let session_id = DriftSessionId("usage-size-unset-test".to_string());
         state.session_manager.create_session_with_id(&session_id.0, "t".to_string()).await;
@@ -14088,6 +14279,7 @@ steps:
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            active_wakeups: Default::default(),
         };
 
         let start = std::time::Instant::now();
@@ -14147,6 +14339,7 @@ steps:
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            active_wakeups: Default::default(),
         };
 
         let start = std::time::Instant::now();
@@ -14225,6 +14418,7 @@ steps:
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            active_wakeups: Default::default(),
         };
 
         let user_prompter: Option<Arc<dyn drift_tools::UserPrompter>> =
@@ -14279,6 +14473,7 @@ steps:
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            active_wakeups: Default::default(),
         };
 
         let user_prompter: Option<Arc<dyn drift_tools::UserPrompter>> =
@@ -14348,6 +14543,7 @@ steps:
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            active_wakeups: Default::default(),
         };
 
         let start = std::time::Instant::now();
@@ -14414,6 +14610,7 @@ steps:
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            active_wakeups: Default::default(),
         };
 
         // A millisecond-scale delay in place of the real [60, 86400]s range so
@@ -14425,6 +14622,7 @@ steps:
             prompt: "the scheduled wakeup prompt".to_string(),
             recurring: false,
             interval: WakeupInterval::Delay,
+            shared_prompts: None,
         };
         AcpServer::spawn_scheduled_wakeup(state.clone(), session_id.clone(), wakeup, None);
 
@@ -14522,6 +14720,7 @@ steps:
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            active_wakeups: Default::default(),
         };
 
         let wakeup = ScheduledWakeup {
@@ -14530,6 +14729,7 @@ steps:
             prompt: "stalling wakeup prompt".to_string(),
             recurring: false,
             interval: WakeupInterval::Delay,
+            shared_prompts: None,
         };
         AcpServer::spawn_scheduled_wakeup(state.clone(), session_id.clone(), wakeup, None);
 
@@ -14611,6 +14811,7 @@ steps:
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            active_wakeups: Default::default(),
         };
 
         // Simulate a pending session/prompt: token registered, guard free.
@@ -14623,6 +14824,7 @@ steps:
             prompt: "wakeup that must yield".to_string(),
             recurring: false,
             interval: WakeupInterval::Delay,
+            shared_prompts: None,
         };
         AcpServer::spawn_scheduled_wakeup(state.clone(), session_id.clone(), wakeup, None);
 
@@ -14688,6 +14890,7 @@ steps:
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            active_wakeups: Default::default(),
         };
 
         let result =
@@ -14708,6 +14911,249 @@ steps:
         // `/task cancel <id>` must succeed against the registered wakeup.
         session_manager.cancel_background_task(&session.id, &task_id).await.unwrap();
         assert!(session_manager.list_background_tasks(&session.id).await.is_empty());
+    }
+
+    /// Builds a bare `ServerState` for the wakeup-dedup tests (long delays
+    /// only, so nothing actually fires during the test).
+    async fn wakeup_dedup_state() -> (ServerState, SessionManager, DriftSessionId) {
+        let provider: Arc<tokio::sync::Mutex<dyn TextGenerator>> =
+            Arc::new(tokio::sync::Mutex::new(MockProvider::new(vec![])));
+        let session_manager = make_session_manager();
+        let session = session_manager.create_session("t".to_string()).await;
+        let sid = session.id.clone();
+        let state = ServerState {
+            provider,
+            tool_registry: Arc::new(ToolRegistry::new()),
+            mcp_client_manager: Arc::new(McpClientManager::new()),
+            session_manager: session_manager.clone(),
+            acp_binding: AcpBinding::with_shared(Arc::new(session_manager.clone())),
+            workflow_definition: None,
+            preload_session_id: None,
+            stream: false,
+            compaction: CompactionConfig::default(),
+            context_window: 0,
+            cancellations: Default::default(),
+            connections: Default::default(),
+            turn_timeout: None,
+            model: String::new(),
+            permissions: Default::default(),
+            system_prompt: String::new(),
+            memory: MemoryBinding::empty(),
+            tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+            hooks: Default::default(),
+            default_tool_timeout: Duration::from_secs(30),
+            client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
+            client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            active_wakeups: Default::default(),
+        };
+        (state, session_manager, sid)
+    }
+
+    fn wakeup_call(
+        id: &str,
+        delay: f64,
+        prompt: &str,
+        recurring: bool,
+    ) -> drift_provider::ToolCall {
+        drift_provider::ToolCall {
+            id: Some(id.into()),
+            name: drift_tools::SCHEDULE_WAKEUP_TOOL_NAME.to_string(),
+            arguments: serde_json::json!({
+                "delay_seconds": delay,
+                "reason": "loop pacing",
+                "prompt": prompt,
+                "recurring": recurring
+            }),
+        }
+    }
+
+    #[tokio::test]
+    async fn recurring_wakeups_with_the_same_interval_merge_into_one_chain() {
+        // The bug this guards: a model re-calling schedule_wakeup every turn
+        // stacked a new infinite chain each time, multiplying wakeups.
+        let (state, session_manager, sid) = wakeup_dedup_state().await;
+
+        let first = AcpServer::execute_special_tool(
+            &state,
+            &sid,
+            &None,
+            &None,
+            None,
+            &wakeup_call("c1", 900.0, "check the queue", true),
+        )
+        .await;
+        assert!(!first.is_error);
+        let task_id = first.content["task_id"].as_str().unwrap().to_string();
+        assert!(first.content["merged_into_existing"].is_null(), "first call is not a merge");
+
+        // Same interval, different prompt -> merges, no new task.
+        let second = AcpServer::execute_special_tool(
+            &state,
+            &sid,
+            &None,
+            &None,
+            None,
+            &wakeup_call("c2", 900.0, "also check CI", true),
+        )
+        .await;
+        assert!(!second.is_error);
+        assert_eq!(second.content["merged_into_existing"], true);
+        assert_eq!(second.content["task_id"], task_id, "merged into the same chain");
+        assert_eq!(second.content["merged_prompt_count"], 2);
+
+        let tasks = session_manager.list_background_tasks(&sid).await;
+        assert_eq!(tasks.len(), 1, "only one chain must exist: {tasks:?}");
+
+        // The union is what the chain will inject next.
+        let active = state.active_wakeups.lock().await;
+        let chain = &active.get(&sid.0).unwrap()[0];
+        let prompts = chain.prompts.read().unwrap().clone();
+        assert_eq!(prompts, vec!["check the queue".to_string(), "also check CI".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn merging_an_identical_prompt_does_not_duplicate_it() {
+        let (state, _sm, sid) = wakeup_dedup_state().await;
+        for id in ["c1", "c2", "c3"] {
+            let r = AcpServer::execute_special_tool(
+                &state,
+                &sid,
+                &None,
+                &None,
+                None,
+                &wakeup_call(id, 900.0, "same prompt every turn", true),
+            )
+            .await;
+            assert!(!r.is_error);
+        }
+        let active = state.active_wakeups.lock().await;
+        let chain = &active.get(&sid.0).unwrap()[0];
+        assert_eq!(
+            chain.prompts.read().unwrap().len(),
+            1,
+            "an identical prompt must not be appended again"
+        );
+    }
+
+    #[tokio::test]
+    async fn different_intervals_and_one_shot_wakeups_are_not_merged() {
+        let (state, session_manager, sid) = wakeup_dedup_state().await;
+        // Recurring, 900s.
+        let a = AcpServer::execute_special_tool(
+            &state,
+            &sid,
+            &None,
+            &None,
+            None,
+            &wakeup_call("c1", 900.0, "p1", true),
+        )
+        .await;
+        // Recurring, different interval -> its own chain.
+        let b = AcpServer::execute_special_tool(
+            &state,
+            &sid,
+            &None,
+            &None,
+            None,
+            &wakeup_call("c2", 1800.0, "p2", true),
+        )
+        .await;
+        // One-shot at the same interval as `a` -> never merged (a one-shot
+        // is a distinct, finite intent).
+        let c = AcpServer::execute_special_tool(
+            &state,
+            &sid,
+            &None,
+            &None,
+            None,
+            &wakeup_call("c3", 900.0, "p3", false),
+        )
+        .await;
+
+        for r in [&a, &b, &c] {
+            assert!(!r.is_error);
+            assert!(r.content["merged_into_existing"].is_null(), "no merge expected: {r:?}");
+        }
+        assert_eq!(
+            session_manager.list_background_tasks(&sid).await.len(),
+            3,
+            "three independent tasks"
+        );
+        let active = state.active_wakeups.lock().await;
+        assert_eq!(
+            active.get(&sid.0).unwrap().len(),
+            2,
+            "only the two recurring chains are tracked for dedup"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_chain_is_not_merged_into() {
+        let (state, session_manager, sid) = wakeup_dedup_state().await;
+        let first = AcpServer::execute_special_tool(
+            &state,
+            &sid,
+            &None,
+            &None,
+            None,
+            &wakeup_call("c1", 900.0, "p1", true),
+        )
+        .await;
+        let first_task = first.content["task_id"].as_str().unwrap().to_string();
+        session_manager.cancel_background_task(&sid, &first_task).await.unwrap();
+
+        // A new recurring call at the same interval must start a fresh chain
+        // rather than merging into the dead one.
+        let second = AcpServer::execute_special_tool(
+            &state,
+            &sid,
+            &None,
+            &None,
+            None,
+            &wakeup_call("c2", 900.0, "p2", true),
+        )
+        .await;
+        assert!(
+            second.content["merged_into_existing"].is_null(),
+            "must not merge into a cancelled chain"
+        );
+        assert_ne!(second.content["task_id"].as_str().unwrap(), first_task);
+    }
+
+    #[test]
+    fn same_wakeup_interval_tolerates_sub_second_drift() {
+        assert!(same_wakeup_interval(900.0, 900.0));
+        assert!(same_wakeup_interval(900.0, 900.4), "sub-second drift is the same interval");
+        assert!(!same_wakeup_interval(900.0, 901.5));
+        assert!(!same_wakeup_interval(900.0, 1800.0));
+    }
+
+    #[test]
+    fn effective_prompt_joins_merged_prompts_and_falls_back_to_the_single_one() {
+        let base = ScheduledWakeup {
+            delay_seconds: 900.0,
+            reason: "r".into(),
+            prompt: "only".into(),
+            recurring: true,
+            interval: WakeupInterval::Delay,
+            shared_prompts: None,
+        };
+        assert_eq!(base.effective_prompt(), "only", "no shared cell -> the single prompt");
+
+        let merged = ScheduledWakeup {
+            shared_prompts: Some(Arc::new(std::sync::RwLock::new(vec![
+                "first".to_string(),
+                "second".to_string(),
+            ]))),
+            ..base.clone()
+        };
+        assert_eq!(merged.effective_prompt(), "first\n\nsecond");
+
+        let empty = ScheduledWakeup {
+            shared_prompts: Some(Arc::new(std::sync::RwLock::new(Vec::new()))),
+            ..base
+        };
+        assert_eq!(empty.effective_prompt(), "only", "empty cell falls back to the original");
     }
 
     #[tokio::test]
@@ -14746,6 +15192,7 @@ steps:
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            active_wakeups: Default::default(),
         };
 
         let (task_id, cancel_token, _progress) = session_manager
@@ -14757,6 +15204,7 @@ steps:
             prompt: "cancelled wakeup prompt".to_string(),
             recurring: true,
             interval: WakeupInterval::Delay,
+            shared_prompts: None,
         };
         AcpServer::spawn_scheduled_wakeup(
             state.clone(),
@@ -14820,6 +15268,7 @@ steps:
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            active_wakeups: Default::default(),
         };
 
         let (task_id, cancel_token, _progress) = session_manager
@@ -14831,6 +15280,7 @@ steps:
             prompt: "one-shot wakeup prompt".to_string(),
             recurring: false,
             interval: WakeupInterval::Delay,
+            shared_prompts: None,
         };
         AcpServer::spawn_scheduled_wakeup(
             state.clone(),
@@ -14921,6 +15371,7 @@ steps:
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            active_wakeups: Default::default(),
         };
         let session_id = DriftSessionId("ask-loop-test".to_string());
         state.session_manager.create_session_with_id(&session_id.0, "t".to_string()).await;
@@ -15018,6 +15469,7 @@ steps:
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            active_wakeups: Default::default(),
         };
         let session_id = DriftSessionId("ask-mcp-reuse-test".to_string());
         state.session_manager.create_session_with_id(&session_id.0, "t".to_string()).await;
@@ -15124,6 +15576,7 @@ steps:
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            active_wakeups: Default::default(),
         };
 
         let yaml = r#"
@@ -15288,6 +15741,7 @@ steps:
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            active_wakeups: Default::default(),
         };
 
         let out =
@@ -15353,6 +15807,7 @@ steps:
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            active_wakeups: Default::default(),
         };
 
         // A single queued response and no panic: the turn ends immediately,
@@ -15424,6 +15879,7 @@ steps:
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            active_wakeups: Default::default(),
         };
 
         // The second queued response ends the turn; if drift nudged more than
@@ -15533,6 +15989,7 @@ steps:
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            active_wakeups: Default::default(),
         };
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -15614,6 +16071,7 @@ steps:
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            active_wakeups: Default::default(),
         };
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -15718,6 +16176,7 @@ steps:
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            active_wakeups: Default::default(),
         };
 
         let started = tokio::time::Instant::now();
@@ -15789,6 +16248,7 @@ steps:
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            active_wakeups: Default::default(),
         }
     }
 
@@ -16054,6 +16514,7 @@ steps:
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            active_wakeups: Default::default(),
         };
 
         let out =
@@ -16218,6 +16679,7 @@ steps:
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            active_wakeups: Default::default(),
         };
 
         let out =

@@ -578,7 +578,14 @@ pub fn schedule_wakeup_tool_description() -> &'static str {
      between the previous firing and now), so the cadence doesn't drift \
      later by however long each turn took to run. Returns a `task_id`: the \
      wakeup is listed under `/task` and the user can stop it (including a \
-     recurring chain) with `/task cancel <task_id>`."
+     recurring chain) with `/task cancel <task_id>`.\n\
+     A recurring wakeup for this session whose interval matches one that is \
+     already running does NOT start a second chain: your prompt is merged \
+     into the existing one (the result reports \
+     `merged_into_existing: true`), and every prompt merged into a chain is \
+     injected together when it next fires. So re-calling this each turn to \
+     \"keep the loop alive\" is harmless -- it will not multiply wakeups -- \
+     but it is also unnecessary: one recurring call keeps ticking on its own."
 }
 
 pub fn schedule_wakeup_tool_schema() -> serde_json::Value {
