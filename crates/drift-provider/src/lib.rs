@@ -114,6 +114,45 @@ pub fn is_rate_limited(err: &DriftProviderError) -> bool {
     http_status(err) == Some(reqwest::StatusCode::TOO_MANY_REQUESTS)
 }
 
+/// Returns true when `err` looks like a *transient* provider failure worth
+/// retrying as-is: the same request, unchanged, has a real chance of
+/// succeeding on a second attempt.
+///
+/// Judged strictly by HTTP status, never by message text:
+///
+/// - `502`/`503`/`504` — gateway/overload rejections, retryable by
+///   definition.
+/// - `408` — the provider timed out reading the request.
+/// - `409` — a transient conflict (e.g. a concurrent-request limit).
+/// - `400` **only when it interrupted an in-flight stream** — an SSE
+///   endpoint that accepted the request and then failed mid-stream with a
+///   bodyless 400 (observed from DeepSeek) is reporting an internal
+///   hiccup, not a malformed request: a genuinely invalid request is
+///   rejected before any stream is established. A plain (non-streaming)
+///   400 stays permanent, since that *is* the malformed-request signal.
+///
+/// `429` is deliberately excluded: it has its own dedicated backoff path
+/// (`is_rate_limited` + the opt-in `{429}` nudge), which retries with a
+/// delay rather than immediately.
+pub fn is_transient(err: &DriftProviderError) -> bool {
+    let Some(status) = http_status(err) else {
+        return false;
+    };
+    if matches!(
+        status,
+        reqwest::StatusCode::REQUEST_TIMEOUT
+            | reqwest::StatusCode::CONFLICT
+            | reqwest::StatusCode::BAD_GATEWAY
+            | reqwest::StatusCode::SERVICE_UNAVAILABLE
+            | reqwest::StatusCode::GATEWAY_TIMEOUT
+    ) {
+        return true;
+    }
+    // A mid-stream 400 (see doc above). `drain_stream` is the only place
+    // that tags a failure this way, so the marker is unambiguous.
+    status == reqwest::StatusCode::BAD_REQUEST && err.to_string().contains("streaming failed:")
+}
+
 /// Returns true when `err` represents a provider rejection caused by the
 /// request being too large for the provider to accept -- either the
 /// request's total byte size (HTTP 413, e.g. Anthropic's
@@ -1501,7 +1540,7 @@ impl DriftProvider {
         let mut reasoning = String::new();
         let mut tool_calls: Vec<ToolCall> = Vec::new();
         let mut tool_results: Vec<ToolResult> = Vec::new();
-        let mut failure: Option<String> = None;
+        let mut failure: Option<(String, Option<reqwest::StatusCode>)> = None;
 
         while let Some(chunk) = stream.next().await {
             match chunk {
@@ -1532,15 +1571,30 @@ impl DriftProvider {
                         id: Some(info.tool.id),
                     });
                 }
-                LanguageModelStreamChunkType::Failed(e) => {
-                    failure = Some(e);
+                LanguageModelStreamChunkType::Failed { message, status_code } => {
+                    failure = Some((message, status_code));
                 }
                 _ => {}
             }
         }
 
-        if let Some(e) = failure {
-            return Err(DriftProviderError::InitializationError(format!("streaming failed: {e}")));
+        // Preserve the failure's HTTP status (when it had one) as a
+        // structured `ApiError` rather than flattening it into a plain
+        // string: `http_status`/`is_rate_limited`/`is_transient` all key off
+        // the structured variant, so a stringified mid-stream rejection
+        // (e.g. DeepSeek's occasional bodyless 400 on the SSE endpoint) was
+        // previously invisible to every retry path and surfaced to the user
+        // as a hard turn failure.
+        if let Some((message, status_code)) = failure {
+            return Err(match status_code {
+                Some(status) => DriftProviderError::AiSdkError(AiSdkError::ApiError {
+                    details: format!("streaming failed: {message}"),
+                    status_code: Some(status),
+                }),
+                None => {
+                    DriftProviderError::InitializationError(format!("streaming failed: {message}"))
+                }
+            });
         }
 
         Ok(GenerateResponse {
@@ -1638,7 +1692,7 @@ impl DriftProvider {
             LanguageModelStreamChunkType::ToolCallEnd(_) => {
                 Ok(serde_json::json!({ "type": "tool_call_end" }).to_string())
             }
-            LanguageModelStreamChunkType::Failed(_) => {
+            LanguageModelStreamChunkType::Failed { .. } => {
                 Ok(serde_json::json!({ "type": "failed_chunk" }).to_string())
             }
             LanguageModelStreamChunkType::Incomplete(_) => {
@@ -1800,6 +1854,61 @@ mod tests {
             "API error: 400 Bad Request - {\"error\":{\"message\":\"prompt is too long: 250000 tokens\"}}".to_string(),
         );
         assert!(is_context_overflow(&err));
+    }
+
+    #[test]
+    fn transient_detects_gateway_and_timeout_statuses() {
+        for status in [
+            reqwest::StatusCode::REQUEST_TIMEOUT,
+            reqwest::StatusCode::CONFLICT,
+            reqwest::StatusCode::BAD_GATEWAY,
+            reqwest::StatusCode::SERVICE_UNAVAILABLE,
+            reqwest::StatusCode::GATEWAY_TIMEOUT,
+        ] {
+            let err = DriftProviderError::AiSdkError(aisdk::error::Error::ApiError {
+                details: String::new(),
+                status_code: Some(status),
+            });
+            assert!(is_transient(&err), "{status} must be transient");
+        }
+    }
+
+    #[test]
+    fn transient_detects_a_bodyless_mid_stream_400() {
+        // Regression: DeepSeek occasionally fails an already-established SSE
+        // stream with a bodyless 400. It reached the user as a hard turn
+        // failure because no retry path recognized it.
+        let err = DriftProviderError::AiSdkError(aisdk::error::Error::ApiError {
+            details: "streaming failed: Invalid status code: 400 Bad Request".to_string(),
+            status_code: Some(reqwest::StatusCode::BAD_REQUEST),
+        });
+        assert!(is_transient(&err));
+    }
+
+    #[test]
+    fn transient_excludes_a_plain_400_and_429() {
+        // A non-streaming 400 is the malformed-request signal: permanent.
+        let plain_400 = DriftProviderError::AiSdkError(aisdk::error::Error::ApiError {
+            details: "invalid tool schema".to_string(),
+            status_code: Some(reqwest::StatusCode::BAD_REQUEST),
+        });
+        assert!(!is_transient(&plain_400));
+
+        // 429 has its own dedicated backoff path, not this one.
+        let rate_limited = DriftProviderError::AiSdkError(aisdk::error::Error::ApiError {
+            details: "slow down".to_string(),
+            status_code: Some(reqwest::StatusCode::TOO_MANY_REQUESTS),
+        });
+        assert!(!is_transient(&rate_limited));
+        assert!(is_rate_limited(&rate_limited));
+    }
+
+    #[test]
+    fn transient_false_for_errors_without_a_status() {
+        assert!(!is_transient(&DriftProviderError::ProviderNotFound("x".into())));
+        assert!(!is_transient(&DriftProviderError::InitializationError(
+            "streaming failed: connection reset".into()
+        )));
     }
 
     #[test]

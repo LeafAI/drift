@@ -400,6 +400,19 @@ pub(crate) fn rate_limit_backoff(consecutive: u32) -> Duration {
     Duration::from_secs(secs)
 }
 
+/// Backoff before an automatic transient-failure retry: 250ms, 500ms, then
+/// 1s (base 2, capped at 1s). `consecutive` is the number of consecutive
+/// transient failures so far, starting at 1.
+///
+/// Much shorter than [`rate_limit_backoff`] on purpose: a 429 means "you
+/// are sending too fast", so waiting is the remedy, whereas a transient
+/// 5xx/mid-stream-400 is a one-off hiccup where the only cost of waiting
+/// is user-visible latency.
+pub(crate) fn transient_backoff(consecutive: u32) -> Duration {
+    let millis = 250u64.saturating_mul(2u64.saturating_pow(consecutive.saturating_sub(1)));
+    Duration::from_millis(millis.min(1000))
+}
+
 /// Maps a provider tool name to an ACP [`ToolKind`](AcpToolKind) so clients can
 /// pick an appropriate icon. Falls back to `Other` for unrecognized names.
 pub(crate) fn map_tool_kind(name: &str) -> AcpToolKind {
@@ -2688,6 +2701,14 @@ impl AcpServer {
         // Consecutive HTTP 429 rejections, reset by any completed generation.
         // Drives the exponential backoff of the opt-in `{429}` nudge.
         let mut consecutive_rate_limits: u32 = 0;
+        // Consecutive transient provider failures (5xx/408/409, and the
+        // bodyless mid-stream 400 some providers emit), reset by any
+        // completed generation. Unlike 429 these are retried automatically
+        // with no configuration: the request is unchanged and a retry
+        // normally just works. Bounded so a persistently failing provider
+        // still surfaces its error rather than spinning forever.
+        let mut consecutive_transients: u32 = 0;
+        const MAX_TRANSIENT_RETRIES: u32 = 3;
         // Opt-in (`/nudge plan-not-empty-once`) one-shot plan continuation:
         // disabled unless the user explicitly configures it. When enabled,
         // fires at most once per turn so a model genuinely waiting on the
@@ -2819,9 +2840,46 @@ impl AcpServer {
             // exponentially (1s, 2s, then a 4s cap), re-sends the configured
             // prompt, and re-queries. Any completed generation resets the
             // backoff counter.
+            // Transient provider failures (gateway/overload rejections, and
+            // the bodyless mid-stream 400 DeepSeek occasionally returns) are
+            // retried in place with a short backoff before any other error
+            // handling sees them: the same request unchanged usually
+            // succeeds, so the user never needs to type "continue" to
+            // recover a turn that failed for reasons unrelated to its
+            // content. Bounded so a persistently broken provider still
+            // surfaces its error instead of spinning.
+            let result = match result {
+                Err(AcpServerError::ProviderError(ref pe))
+                    if drift_provider::is_transient(pe)
+                        && consecutive_transients < MAX_TRANSIENT_RETRIES =>
+                {
+                    consecutive_transients += 1;
+                    let backoff = transient_backoff(consecutive_transients);
+                    tracing::warn!(
+                        "Transient provider failure for session {} ({}/{}), retrying in {:?}: {}",
+                        session_id.0,
+                        consecutive_transients,
+                        MAX_TRANSIENT_RETRIES,
+                        backoff,
+                        pe
+                    );
+                    tokio::time::sleep(backoff).await;
+                    continue; // re-query with the identical history
+                }
+                other => other,
+            };
+
+            // HTTP 429 (rate limited / overloaded) handling. The 429 detail is
+            // always surfaced to the user — nudge or not — because the raw
+            // error would otherwise only show up as a generic turn failure.
+            // Retrying is opt-in via `/nudge {429} <prompt>`: drift backs off
+            // exponentially (1s, 2s, then a 4s cap), re-sends the configured
+            // prompt, and re-queries. Any completed generation resets the
+            // backoff counter.
             let response = match result {
                 Ok(resp) => {
                     consecutive_rate_limits = 0;
+                    consecutive_transients = 0;
                     resp
                 }
                 Err(err) => {
@@ -15909,6 +15967,69 @@ steps:
         assert_eq!(rate_limit_backoff(3), Duration::from_secs(4));
         assert_eq!(rate_limit_backoff(4), Duration::from_secs(4));
         assert_eq!(rate_limit_backoff(100), Duration::from_secs(4));
+    }
+
+    #[test]
+    fn transient_backoff_is_base2_capped_at_1s() {
+        assert_eq!(transient_backoff(1), Duration::from_millis(250));
+        assert_eq!(transient_backoff(2), Duration::from_millis(500));
+        assert_eq!(transient_backoff(3), Duration::from_millis(1000));
+        assert_eq!(transient_backoff(4), Duration::from_millis(1000));
+        assert_eq!(transient_backoff(100), Duration::from_millis(1000));
+    }
+
+    #[tokio::test]
+    async fn transient_provider_failure_is_retried_and_the_turn_recovers() {
+        // The reported bug: a bodyless mid-stream 400 ended the turn and the
+        // user had to type "continue". It must now be retried automatically
+        // with the identical history, and the turn completes normally.
+        let transient = DriftProviderError::AiSdkError(aisdk::error::Error::ApiError {
+            details: "streaming failed: Invalid status code: 400 Bad Request".to_string(),
+            status_code: Some(reqwest::StatusCode::BAD_REQUEST),
+        });
+        let provider = QueueProvider {
+            results: std::sync::Mutex::new(
+                vec![Err(transient), Ok(text_only_response("recovered without user intervention"))]
+                    .into(),
+            ),
+        };
+        let state = make_state_with_parts(
+            Arc::new(Mutex::new(provider)) as Arc<Mutex<dyn TextGenerator>>,
+            Arc::new(ToolRegistry::new()),
+            Arc::new(McpClientManager::new()),
+        );
+        let sid = session_with_user_message(&state, "transient-retry").await;
+
+        let out = AcpServer::run_tool_calling_loop(state, &sid, None, None, None, None)
+            .await
+            .expect("transient failure must be retried, not surfaced");
+        assert_eq!(out, "recovered without user intervention");
+    }
+
+    #[tokio::test]
+    async fn a_permanent_provider_error_is_not_retried() {
+        // A plain (non-streaming) 400 is the malformed-request signal: it
+        // must surface immediately rather than burning retries.
+        let permanent = DriftProviderError::AiSdkError(aisdk::error::Error::ApiError {
+            details: "invalid tool schema".to_string(),
+            status_code: Some(reqwest::StatusCode::BAD_REQUEST),
+        });
+        let provider = QueueProvider {
+            results: std::sync::Mutex::new(
+                vec![Err(permanent), Ok(text_only_response("should never be reached"))].into(),
+            ),
+        };
+        let state = make_state_with_parts(
+            Arc::new(Mutex::new(provider)) as Arc<Mutex<dyn TextGenerator>>,
+            Arc::new(ToolRegistry::new()),
+            Arc::new(McpClientManager::new()),
+        );
+        let sid = session_with_user_message(&state, "permanent-no-retry").await;
+
+        let err = AcpServer::run_tool_calling_loop(state, &sid, None, None, None, None)
+            .await
+            .expect_err("a permanent 400 must not be retried");
+        assert!(err.to_string().contains("invalid tool schema"), "got: {err}");
     }
 
     #[tokio::test]
