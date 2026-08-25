@@ -10,7 +10,7 @@ serde = { version = "1", features = ["derive"] }
 serde_yaml = { version = "0.9" }
 serde_json = { version = "1" }
 agent-client-protocol = { git = "https://github.com/LeafAI/rust-sdk.git", package = "agent-client-protocol" }
-aisdk = { git = "https://github.com/LeafAI/aisdk.git" }
+aisdk = { git = "https://github.com/LeafAI/aisdk.git", rev = "53892cd" }
 thiserror = { version = "1" }
 tracing = { version = "0.1" }
 tracing-subscriber = { version = "0.3" }
