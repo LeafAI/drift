@@ -360,6 +360,67 @@ fn write_anthropic_compat_config(home: &std::path::Path, base_url: &str) {
     std::fs::write(dir.join("config.yaml"), yaml).unwrap();
 }
 
+/// Writes a config file declaring a `deepseek` provider (not
+/// `openai-compatible`) -- `type: deepseek` is what makes
+/// `DriftProviderConfig.provider_type == "deepseek"`, which is the signal
+/// `DriftProviderConfig::default_requires_reasoning_content` keys off when
+/// `requires_reasoning_content` isn't set explicitly. The Deepseek client is
+/// itself an OpenAI-chat-completions-shaped provider, so it still POSTs to
+/// `{base_url}/chat/completions` like the plain `openai-compatible` mock.
+fn write_deepseek_config(home: &std::path::Path, base_url: &str) {
+    let dir = home.join(".drift");
+    std::fs::create_dir_all(&dir).unwrap();
+    let yaml = format!(
+        "default_provider: mock\n\
+         providers:\n\
+        \x20 mock:\n\
+        \x20   type: deepseek\n\
+        \x20   model: deepseek-chat\n\
+        \x20   api_key: test-key\n\
+        \x20   base_url: {base_url}\n"
+    );
+    std::fs::write(dir.join("config.yaml"), yaml).unwrap();
+}
+
+/// Writes an `openai-compatible` config (not DeepSeek) with an explicit
+/// `requires_reasoning_content: true` override, proving the setting is
+/// user-configurable independent of `provider_type`.
+fn write_openai_compat_forced_reasoning_content_config(home: &std::path::Path, base_url: &str) {
+    let dir = home.join(".drift");
+    std::fs::create_dir_all(&dir).unwrap();
+    let yaml = format!(
+        "default_provider: mock\n\
+         providers:\n\
+        \x20 mock:\n\
+        \x20   type: openai-compatible\n\
+        \x20   model: gpt-4o-mini\n\
+        \x20   api_key: test-key\n\
+        \x20   base_url: {base_url}\n\
+        \x20   requires_reasoning_content: true\n"
+    );
+    std::fs::write(dir.join("config.yaml"), yaml).unwrap();
+}
+
+/// Writes a `deepseek` provider config with an explicit
+/// `requires_reasoning_content: false` override, proving a config can
+/// opt *out* of the DeepSeek default when desired (e.g. a future API
+/// relaxing the requirement).
+fn write_deepseek_config_with_reasoning_content_disabled(home: &std::path::Path, base_url: &str) {
+    let dir = home.join(".drift");
+    std::fs::create_dir_all(&dir).unwrap();
+    let yaml = format!(
+        "default_provider: mock\n\
+         providers:\n\
+        \x20 mock:\n\
+        \x20   type: deepseek\n\
+        \x20   model: deepseek-chat\n\
+        \x20   api_key: test-key\n\
+        \x20   base_url: {base_url}\n\
+        \x20   requires_reasoning_content: false\n"
+    );
+    std::fs::write(dir.join("config.yaml"), yaml).unwrap();
+}
+
 /// Writes an `openai-compatible` config with `stream_include_usage: true`,
 /// opting the streaming path into injecting `stream_options.include_usage`.
 fn write_openai_compat_usage_config(home: &std::path::Path, base_url: &str) {
@@ -633,6 +694,237 @@ async fn acp_binary_drives_multi_cycle_tool_calling_loop() {
 
     drop(stdin);
     let _ = child.kill().await;
+}
+
+/// End-to-end regression test for the DeepSeek thinking-mode 400: "The
+/// reasoning_content in the thinking mode must be passed back to the API."
+///
+/// Session `20260824205923` hit this deterministically -- a turn whose tool
+/// call produced genuinely no reasoning got persisted using the lean
+/// `ToolCall`-only message shape (no `reasoning_content` field at all), and
+/// every later request replaying that turn was rejected by DeepSeek's API.
+///
+/// This drives the real binary through a full two-cycle tool-calling loop
+/// against a `type: deepseek` provider, with cycle 1's mock response
+/// carrying a tool call and NO `reasoning_content` (mirroring the exact
+/// wire shape that triggered the incident). It then inspects the *raw wire
+/// body* of cycle 2's outgoing request -- the one that replays cycle 1's
+/// assistant turn -- and asserts it explicitly carries a `reasoning_content`
+/// key (empty string is fine; DeepSeek only rejects its total absence).
+/// Without the fix this key is missing entirely, which is exactly what
+/// caused the incident.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_binary_deepseek_replays_reasoning_content_even_when_a_turn_had_none() {
+    let mock = MockServer::start().await;
+    // Cycle 2 (replaying cycle 1's tool call + result): plain text reply,
+    // ends the turn. Matched by the fed-back tool_call id.
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .and(body_string_contains("call_ds_1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(chat_completion_body(MOCK_REPLY)))
+        .with_priority(1)
+        .mount(&mock)
+        .await;
+    // Cycle 1: a tool call with no `reasoning_content` field in the response
+    // at all -- `chat_completion_body`/`tool_call_completion_body` never set
+    // it, matching a turn that genuinely produced no reasoning.
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(tool_call_completion_body(
+            "call_ds_1",
+            "file_exists",
+            "{\"path\":\".\"}",
+        )))
+        .mount(&mock)
+        .await;
+
+    let home = TempDir::new().unwrap();
+    write_deepseek_config(home.path(), &mock.uri());
+
+    let mut child = spawn_drift(home.path());
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+
+    send(&mut stdin, 1, "initialize", json!({ "protocolVersion": 1, "clientCapabilities": {} }))
+        .await;
+    let _: Value = read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(1))).then(|| v.get("result").cloned())?
+    })
+    .await;
+
+    let cwd = home.path().to_str().expect("temp path is utf-8");
+    send(&mut stdin, 2, "session/new", json!({ "cwd": cwd, "mcpServers": [] })).await;
+    let session_result: Value = read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(2))).then(|| v.get("result").cloned())?
+    })
+    .await;
+    let session_id = session_result["sessionId"].as_str().expect("sessionId").to_string();
+
+    send(
+        &mut stdin,
+        3,
+        "session/prompt",
+        json!({ "sessionId": session_id, "prompt": [{ "type": "text", "text": "check a file" }] }),
+    )
+    .await;
+
+    let mut saw_reply = false;
+    let mut saw_stop = false;
+    while !(saw_reply && saw_stop) {
+        let (reply, stop): (bool, bool) = read_until(&mut reader, |v, raw| {
+            let reply = raw.contains(MOCK_REPLY);
+            let stop = v.get("id") == Some(&json!(3)) && v.get("result").is_some();
+            if v.get("id") == Some(&json!(3)) {
+                assert!(
+                    v.get("error").is_none(),
+                    "session/prompt failed: {}",
+                    v.get("error").map(|e| e.to_string()).unwrap_or_default()
+                );
+            }
+            (reply || stop).then_some((reply, stop))
+        })
+        .await;
+        saw_reply |= reply;
+        saw_stop |= stop;
+    }
+    assert!(saw_reply, "cycle-2 reply should be streamed back");
+    assert!(saw_stop, "session/prompt should return a PromptResponse");
+
+    let requests = mock.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 2, "must call the LLM twice (tool call -> result -> final)");
+
+    // The decisive assertion: cycle 2's outgoing request replays cycle 1's
+    // assistant turn. Its wire body must carry `reasoning_content` on that
+    // assistant message -- even as an empty string -- never omit it, or
+    // DeepSeek's real API rejects the request with the thinking-mode 400.
+    let second_body = String::from_utf8_lossy(&requests[1].body);
+    assert!(
+        second_body.contains("\"reasoning_content\":\"\""),
+        "the replayed assistant tool-call turn must carry an explicit (possibly \
+         empty) reasoning_content field for a thinking-mode provider like DeepSeek; \
+         body: {second_body}"
+    );
+    assert!(
+        second_body.contains("file_exists"),
+        "second request must also carry the fed-back tool result; body: {second_body}"
+    );
+
+    drop(stdin);
+    let _ = child.kill().await;
+}
+
+/// Shared driver for the `requires_reasoning_content` config-override e2e
+/// tests below: writes `config_writer`'s config, drives one full two-cycle
+/// tool-calling turn (tool call with no reasoning -> fed-back result ->
+/// final reply), and returns whether cycle 2's outgoing request explicitly
+/// carries `reasoning_content` on the replayed assistant turn.
+async fn deepseek_style_turn_carries_reasoning_content(
+    config_writer: impl FnOnce(&std::path::Path, &str),
+) -> bool {
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .and(body_string_contains("call_rrc_1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(chat_completion_body(MOCK_REPLY)))
+        .with_priority(1)
+        .mount(&mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(tool_call_completion_body(
+            "call_rrc_1",
+            "file_exists",
+            "{\"path\":\".\"}",
+        )))
+        .mount(&mock)
+        .await;
+
+    let home = TempDir::new().unwrap();
+    config_writer(home.path(), &mock.uri());
+
+    let mut child = spawn_drift(home.path());
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+
+    send(&mut stdin, 1, "initialize", json!({ "protocolVersion": 1, "clientCapabilities": {} }))
+        .await;
+    let _: Value = read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(1))).then(|| v.get("result").cloned())?
+    })
+    .await;
+
+    let cwd = home.path().to_str().expect("temp path is utf-8");
+    send(&mut stdin, 2, "session/new", json!({ "cwd": cwd, "mcpServers": [] })).await;
+    let session_result: Value = read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(2))).then(|| v.get("result").cloned())?
+    })
+    .await;
+    let session_id = session_result["sessionId"].as_str().expect("sessionId").to_string();
+
+    send(
+        &mut stdin,
+        3,
+        "session/prompt",
+        json!({ "sessionId": session_id, "prompt": [{ "type": "text", "text": "check a file" }] }),
+    )
+    .await;
+
+    let mut saw_reply = false;
+    let mut saw_stop = false;
+    while !(saw_reply && saw_stop) {
+        let (reply, stop): (bool, bool) = read_until(&mut reader, |v, raw| {
+            let reply = raw.contains(MOCK_REPLY);
+            let stop = v.get("id") == Some(&json!(3)) && v.get("result").is_some();
+            (reply || stop).then_some((reply, stop))
+        })
+        .await;
+        saw_reply |= reply;
+        saw_stop |= stop;
+    }
+    assert!(saw_reply && saw_stop, "turn must complete");
+
+    let requests = mock.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 2, "must call the LLM twice (tool call -> result -> final)");
+    let second_body = String::from_utf8_lossy(&requests[1].body).to_string();
+
+    drop(stdin);
+    let _ = child.kill().await;
+
+    second_body.contains("\"reasoning_content\":\"\"")
+}
+
+/// `requires_reasoning_content: true` on an `openai-compatible` provider
+/// (whose `provider_type` default is `false`) must force the field to be
+/// present anyway -- proving the setting is user-configurable independent of
+/// `provider_type`, not just a DeepSeek-only hardcoded heuristic.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_binary_requires_reasoning_content_true_override_forces_the_field_on_non_deepseek() {
+    let carries_field = deepseek_style_turn_carries_reasoning_content(
+        write_openai_compat_forced_reasoning_content_config,
+    )
+    .await;
+    assert!(
+        carries_field,
+        "requires_reasoning_content: true must force reasoning_content onto an \
+         openai-compatible provider's replayed assistant turn"
+    );
+}
+
+/// `requires_reasoning_content: false` on a `deepseek` provider (whose
+/// `provider_type` default is `true`) must disable the field, restoring the
+/// lean `ToolCall`-only message shape -- proving the override works in both
+/// directions.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_binary_requires_reasoning_content_false_override_disables_it_on_deepseek() {
+    let carries_field = deepseek_style_turn_carries_reasoning_content(
+        write_deepseek_config_with_reasoning_content_disabled,
+    )
+    .await;
+    assert!(
+        !carries_field,
+        "requires_reasoning_content: false must disable the forced reasoning_content \
+         field even on a deepseek provider"
+    );
 }
 
 /// Regression test: `handle_prompt_request` (the real `session/prompt` entry
