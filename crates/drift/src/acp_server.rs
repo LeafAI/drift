@@ -283,6 +283,24 @@ pub struct ServerState {
     /// Empty (no-op) when neither `hooks.yaml` file exists or configures
     /// any events -- hooks are purely opt-in.
     pub hooks: drift_tools::hooks_config::HooksConfig,
+    /// True for a provider whose thinking mode requires every replayed
+    /// assistant message to carry a `reasoning_content` field -- even an
+    /// empty one -- not just the turns that actually produced reasoning.
+    /// Snapshotted at server construction from
+    /// `DriftProviderConfig::effective_requires_reasoning_content()` --
+    /// defaults to true only for DeepSeek (`provider_type` containing
+    /// `"deepseek"`), but is configurable per-provider via
+    /// `requires_reasoning_content:` in `config.yaml` (or
+    /// `DriftProviderConfig::with_requires_reasoning_content` when building
+    /// programmatically), in either direction. See
+    /// [`AcpServer::create_assistant_tool_call_messages`]'s doc for why this
+    /// exists: a turn with no reasoning still needs the field present, or
+    /// DeepSeek rejects any later request replaying that turn with
+    /// `400 "The reasoning_content in the thinking mode must be passed
+    /// back to the API"` -- deterministically, on every retry, since the
+    /// message stays malformed in history until compacted away or the
+    /// session ends.
+    pub requires_reasoning_content_field: bool,
     /// Default wall-clock timeout applied to every tool/MCP call in the ACP
     /// tool-calling loop (`config.rs`'s `tool_timeout_seconds`, default 30s).
     /// This is a floor, not a hard cap -- see
@@ -1227,6 +1245,8 @@ impl AcpServer {
     ) -> AcpServerResult<Self> {
         let context_window = provider_config.context_window.unwrap_or(0) as u64;
         let model = provider_config.model.clone();
+        let requires_reasoning_content_field =
+            provider_config.effective_requires_reasoning_content();
         let provider = DriftProvider::new(provider_config)?;
         let acp_binding = AcpBinding::with_shared(Arc::new(session_manager.clone()));
 
@@ -1250,6 +1270,7 @@ impl AcpServer {
             memory,
             tool_result_max_inline_bytes,
             hooks,
+            requires_reasoning_content_field,
             default_tool_timeout,
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -3347,6 +3368,7 @@ impl AcpServer {
                 &response.text,
                 &response.tool_calls,
                 response.reasoning_content.as_deref(),
+                state.requires_reasoning_content_field,
             );
             turn_messages.extend(tool_results.iter().map(Self::create_tool_message));
             state.session_manager.add_messages(session_id, turn_messages).await?;
@@ -4746,14 +4768,26 @@ impl AcpServer {
     /// 400.
     ///
     /// Shapes emitted (see the inline comments for the API-compat rationale):
-    /// - no reasoning, ≤1 call: optional text message + one `ToolCall`
+    /// - no reasoning, ≤1 call, and the provider doesn't require the
+    ///   `reasoning_content` field: optional text message + one `ToolCall`
     ///   message (unchanged simple path),
-    /// - reasoning present, or ≥2 parallel calls: exactly ONE
-    ///   `ReasonedResponse` message carrying reasoning + text + all calls.
+    /// - reasoning present, ≥2 parallel calls, or `requires_reasoning_content`
+    ///   is set: exactly ONE `ReasonedResponse` message carrying reasoning +
+    ///   text + all calls.
+    ///
+    /// `requires_reasoning_content` is true for providers whose thinking
+    /// mode (e.g. DeepSeek) rejects a replayed assistant message that omits
+    /// `reasoning_content` entirely -- even on a turn that produced none --
+    /// with a deterministic 400 on every later request built from that
+    /// history. Forcing the `ReasonedResponse` shape (with `reasoning: ""`)
+    /// for such providers keeps the field present regardless of whether this
+    /// particular turn reasoned. See
+    /// [`ServerState::requires_reasoning_content_field`].
     fn create_assistant_tool_call_messages(
         text: &str,
         tool_calls: &[ToolCall],
         reasoning_content: Option<&str>,
+        requires_reasoning_content: bool,
     ) -> Vec<Message> {
         // Builds a ToolCallInfo, defaulting non-object arguments to `{}`:
         // MCP tools can produce null inputs (e.g. contexts__status with no
@@ -4770,20 +4804,25 @@ impl AcpServer {
         };
 
         let has_reasoning = reasoning_content.is_some_and(|r| !r.is_empty());
+        // The simple, reasoning-less shapes below serialize with no
+        // `reasoning_content` field at all. A thinking-mode provider treats
+        // that as malformed regardless of whether this turn reasoned, so
+        // such providers always take the `ReasonedResponse` branch instead.
+        let use_simple_shape = !has_reasoning && !requires_reasoning_content;
 
         // A single plain tool call stays the simple `ToolCall` variant; text
         // (when present) precedes it as its own message. Anthropic-side
         // conversion merges consecutive same-role messages into blocks, and
         // OpenAI-side accepts assistant text directly before a tool-call
         // assistant message.
-        if !has_reasoning && tool_calls.len() == 1 && text.is_empty() {
+        if use_simple_shape && tool_calls.len() == 1 && text.is_empty() {
             return vec![Message::Assistant(aisdk::core::AssistantMessage {
                 content: LanguageModelResponseContentType::ToolCall(to_info(&tool_calls[0])),
                 usage: None,
             })];
         }
 
-        if !has_reasoning && tool_calls.len() <= 1 {
+        if use_simple_shape && tool_calls.len() <= 1 {
             // Text plus at most one call: text message, then the call.
             let mut messages = Vec::with_capacity(2);
             if !text.is_empty() {
@@ -6007,6 +6046,7 @@ impl AcpServer {
                 &response.text,
                 &response.tool_calls,
                 response.reasoning_content.as_deref(),
+                state.requires_reasoning_content_field,
             );
             turn_messages.extend(tool_results.iter().map(Self::create_tool_message));
             state.session_manager.add_messages(session_id, turn_messages).await?;
@@ -6522,6 +6562,7 @@ mod tests {
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            requires_reasoning_content_field: false,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -6593,6 +6634,7 @@ mod tests {
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            requires_reasoning_content_field: false,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -6673,6 +6715,7 @@ mod tests {
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            requires_reasoning_content_field: false,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -6760,6 +6803,7 @@ mod tests {
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            requires_reasoning_content_field: false,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -6841,6 +6885,7 @@ mod tests {
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            requires_reasoning_content_field: false,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -6897,6 +6942,7 @@ mod tests {
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            requires_reasoning_content_field: false,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -7081,7 +7127,7 @@ mod tests {
             id: Some("call-abc".to_string()),
         }];
         let messages =
-            AcpServer::create_assistant_tool_call_messages("Let me check.", &calls, None);
+            AcpServer::create_assistant_tool_call_messages("Let me check.", &calls, None, false);
 
         // One text message + one tool-call message.
         assert_eq!(messages.len(), 2);
@@ -7106,7 +7152,7 @@ mod tests {
             arguments: serde_json::json!({}),
             id: Some("call-1".to_string()),
         }];
-        let messages = AcpServer::create_assistant_tool_call_messages("", &calls, None);
+        let messages = AcpServer::create_assistant_tool_call_messages("", &calls, None, false);
         // Empty text must not produce a stray empty assistant text message.
         assert_eq!(messages.len(), 1);
     }
@@ -7131,7 +7177,7 @@ mod tests {
                 id: Some("call-b".to_string()),
             },
         ];
-        let messages = AcpServer::create_assistant_tool_call_messages("", &calls, None);
+        let messages = AcpServer::create_assistant_tool_call_messages("", &calls, None, false);
         assert_eq!(messages.len(), 1, "parallel calls must be one message");
         match &messages[0] {
             Message::Assistant(a) => match &a.content {
@@ -7168,7 +7214,7 @@ mod tests {
             },
         ];
         let messages =
-            AcpServer::create_assistant_tool_call_messages("checking both", &calls, None);
+            AcpServer::create_assistant_tool_call_messages("checking both", &calls, None, false);
         assert_eq!(messages.len(), 1);
         match &messages[0] {
             Message::Assistant(a) => match &a.content {
@@ -7195,6 +7241,7 @@ mod tests {
             "Let me search.",
             &calls,
             Some("The user wants jvm files, so I will glob."),
+            false,
         );
 
         // Reasoning collapses text + tool calls into a single assistant message.
@@ -7218,6 +7265,68 @@ mod tests {
             _ => panic!("expected an assistant message"),
         }
     }
+
+    #[test]
+    fn requires_reasoning_content_forces_reasoned_response_even_without_reasoning() {
+        // DeepSeek's thinking mode rejects a replayed assistant message that
+        // omits `reasoning_content` entirely, even on a turn that produced
+        // none. When `requires_reasoning_content` is set, a single call with
+        // no reasoning must still collapse into a `ReasonedResponse` (which
+        // always serializes the field, empty or not) rather than the plain
+        // `ToolCall` shape.
+        let calls = vec![ToolCall {
+            name: "get_weather".to_string(),
+            arguments: serde_json::json!({ "city": "NYC" }),
+            id: Some("call-dr1".to_string()),
+        }];
+        let messages = AcpServer::create_assistant_tool_call_messages("", &calls, None, true);
+
+        assert_eq!(messages.len(), 1, "must collapse into one ReasonedResponse message");
+        match &messages[0] {
+            Message::Assistant(a) => match &a.content {
+                LanguageModelResponseContentType::ReasonedResponse {
+                    reasoning,
+                    tool_calls,
+                    ..
+                } => {
+                    assert_eq!(reasoning, "", "reasoning field must be present (empty)");
+                    assert_eq!(tool_calls.len(), 1);
+                    assert_eq!(tool_calls[0].tool.id, "call-dr1");
+                }
+                other => panic!("expected ReasonedResponse, got {other:?}"),
+            },
+            _ => panic!("expected an assistant message"),
+        }
+    }
+
+    #[test]
+    fn requires_reasoning_content_false_keeps_the_simple_shape() {
+        // Sanity check that the flag is opt-in: providers that don't require
+        // the field keep the existing lean ToolCall-only shape.
+        let calls = vec![ToolCall {
+            name: "get_weather".to_string(),
+            arguments: serde_json::json!({ "city": "NYC" }),
+            id: Some("call-dr2".to_string()),
+        }];
+        let messages = AcpServer::create_assistant_tool_call_messages("", &calls, None, false);
+
+        assert_eq!(messages.len(), 1);
+        match &messages[0] {
+            Message::Assistant(a) => match &a.content {
+                LanguageModelResponseContentType::ToolCall(info) => {
+                    assert_eq!(info.tool.id, "call-dr2");
+                }
+                other => panic!("expected plain ToolCall, got {other:?}"),
+            },
+            _ => panic!("expected an assistant message"),
+        }
+    }
+
+    // Coverage for "does 'deepseek' default to requiring reasoning_content"
+    // now lives in drift-provider's
+    // `default_requires_reasoning_content_is_true_only_for_deepseek_variants`
+    // and `effective_requires_reasoning_content_*` tests, next to
+    // `DriftProviderConfig` itself.
 
     #[tokio::test]
     async fn test_session_manager_add_and_get_messages() {
@@ -8384,6 +8493,7 @@ mod tests {
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            requires_reasoning_content_field: false,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -8446,6 +8556,7 @@ mod tests {
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            requires_reasoning_content_field: false,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -8508,6 +8619,7 @@ mod tests {
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            requires_reasoning_content_field: false,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -8573,6 +8685,7 @@ mod tests {
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            requires_reasoning_content_field: false,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -8637,6 +8750,7 @@ mod tests {
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            requires_reasoning_content_field: false,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -8731,6 +8845,7 @@ mod tests {
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            requires_reasoning_content_field: false,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -8857,6 +8972,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            requires_reasoning_content_field: false,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -8906,6 +9022,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            requires_reasoning_content_field: false,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -8939,6 +9056,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            requires_reasoning_content_field: false,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -8995,6 +9113,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            requires_reasoning_content_field: false,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -9189,6 +9308,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            requires_reasoning_content_field: false,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -9301,6 +9421,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            requires_reasoning_content_field: false,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -9429,6 +9550,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            requires_reasoning_content_field: false,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -9511,6 +9633,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            requires_reasoning_content_field: false,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -9596,6 +9719,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            requires_reasoning_content_field: false,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -9676,6 +9800,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            requires_reasoning_content_field: false,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -9736,6 +9861,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            requires_reasoning_content_field: false,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -10425,6 +10551,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            requires_reasoning_content_field: false,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -10563,6 +10690,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            requires_reasoning_content_field: false,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -10617,6 +10745,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            requires_reasoning_content_field: false,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -12058,6 +12187,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: drift_tools::hooks_config::HooksConfig { hooks: hooks_map },
+            requires_reasoning_content_field: false,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -12158,6 +12288,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            requires_reasoning_content_field: false,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -12537,6 +12668,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            requires_reasoning_content_field: false,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -12593,6 +12725,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            requires_reasoning_content_field: false,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -12641,6 +12774,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            requires_reasoning_content_field: false,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -12688,6 +12822,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            requires_reasoning_content_field: false,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -12738,6 +12873,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            requires_reasoning_content_field: false,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -12804,6 +12940,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            requires_reasoning_content_field: false,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -12859,6 +12996,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            requires_reasoning_content_field: false,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -12915,6 +13053,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            requires_reasoning_content_field: false,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -12973,6 +13112,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            requires_reasoning_content_field: false,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -13028,6 +13168,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            requires_reasoning_content_field: false,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -13078,6 +13219,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            requires_reasoning_content_field: false,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -13116,6 +13258,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            requires_reasoning_content_field: false,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -13148,6 +13291,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            requires_reasoning_content_field: false,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -13195,6 +13339,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            requires_reasoning_content_field: false,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -13233,6 +13378,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            requires_reasoning_content_field: false,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -13378,6 +13524,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            requires_reasoning_content_field: false,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -13459,6 +13606,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            requires_reasoning_content_field: false,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -13539,6 +13687,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            requires_reasoning_content_field: false,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -13607,6 +13756,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            requires_reasoning_content_field: false,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -13693,6 +13843,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            requires_reasoning_content_field: false,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -13771,6 +13922,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            requires_reasoning_content_field: false,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -13852,6 +14004,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            requires_reasoning_content_field: false,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -14334,6 +14487,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            requires_reasoning_content_field: false,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -14394,6 +14548,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            requires_reasoning_content_field: false,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -14473,6 +14628,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            requires_reasoning_content_field: false,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -14528,6 +14684,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            requires_reasoning_content_field: false,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -14598,6 +14755,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            requires_reasoning_content_field: false,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -14665,6 +14823,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            requires_reasoning_content_field: false,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -14775,6 +14934,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            requires_reasoning_content_field: false,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -14866,6 +15026,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            requires_reasoning_content_field: false,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -14945,6 +15106,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            requires_reasoning_content_field: false,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -14999,6 +15161,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            requires_reasoning_content_field: false,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -15247,6 +15410,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            requires_reasoning_content_field: false,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -15323,6 +15487,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            requires_reasoning_content_field: false,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -15426,6 +15591,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            requires_reasoning_content_field: false,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -15524,6 +15690,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            requires_reasoning_content_field: false,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -15631,6 +15798,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            requires_reasoning_content_field: false,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -15796,6 +15964,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            requires_reasoning_content_field: false,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -15862,6 +16031,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            requires_reasoning_content_field: false,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -15934,6 +16104,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            requires_reasoning_content_field: false,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -16107,6 +16278,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            requires_reasoning_content_field: false,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -16189,6 +16361,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            requires_reasoning_content_field: false,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -16294,6 +16467,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            requires_reasoning_content_field: false,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -16366,6 +16540,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            requires_reasoning_content_field: false,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -16632,6 +16807,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            requires_reasoning_content_field: false,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -16797,6 +16973,7 @@ steps:
             memory: MemoryBinding::empty(),
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
+            requires_reasoning_content_field: false,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),

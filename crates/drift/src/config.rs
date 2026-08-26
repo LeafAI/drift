@@ -253,6 +253,18 @@ pub struct ProviderConfig {
     /// (see [`DriftConfig::resolve_compaction`]).
     #[serde(default)]
     pub compaction: CompactionOverride,
+
+    /// Whether this provider's "thinking mode" requires every replayed
+    /// assistant message to carry a `reasoning_content` field, even an empty
+    /// one, rather than omitting it on a turn that produced no reasoning.
+    /// `None` (the default) uses the built-in default -- true only for
+    /// DeepSeek -- via
+    /// `DriftProviderConfig::default_requires_reasoning_content`. Set
+    /// explicitly to override that default for a specific provider entry,
+    /// e.g. a DeepSeek-compatible proxy configured with a different `type`,
+    /// or to disable it if a future DeepSeek API relaxes the requirement.
+    #[serde(default)]
+    pub requires_reasoning_content: Option<bool>,
 }
 
 impl ProviderConfig {
@@ -855,6 +867,33 @@ providers:
             cfg.resolve_base_url("deepseek", None).as_deref(),
             Some("https://api.deepseek.com")
         );
+    }
+
+    #[test]
+    fn test_requires_reasoning_content_unset_by_default() {
+        let yaml = r#"
+providers:
+  deepseek:
+    model: deepseek-chat
+"#;
+        let cfg = parse(yaml);
+        assert_eq!(cfg.providers["deepseek"].requires_reasoning_content, None);
+    }
+
+    #[test]
+    fn test_requires_reasoning_content_parses_explicit_override() {
+        let yaml = r#"
+providers:
+  openai:
+    model: gpt-4o
+    requires_reasoning_content: true
+  deepseek:
+    model: deepseek-chat
+    requires_reasoning_content: false
+"#;
+        let cfg = parse(yaml);
+        assert_eq!(cfg.providers["openai"].requires_reasoning_content, Some(true));
+        assert_eq!(cfg.providers["deepseek"].requires_reasoning_content, Some(false));
     }
 
     #[test]

@@ -797,6 +797,19 @@ pub struct DriftProviderConfig {
     /// `provider_type: "anthropic"` with `auth_type: "bearer"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anthropic_beta: Option<String>,
+
+    /// Whether this provider's "thinking mode" requires every replayed
+    /// assistant message to carry a `reasoning_content` field, even an empty
+    /// one, rather than omitting it on a turn that produced no reasoning.
+    /// `None` (the default) falls back to
+    /// [`DriftProviderConfig::default_requires_reasoning_content`], which is
+    /// true only for DeepSeek. Set explicitly (`Some(true)`/`Some(false)`) to
+    /// override that default for a specific provider/model -- e.g. to enable
+    /// it for a DeepSeek-compatible proxy under a different `provider_type`,
+    /// or to disable it if a future DeepSeek API relaxes the requirement.
+    /// See [`DriftProviderConfig::effective_requires_reasoning_content`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requires_reasoning_content: Option<bool>,
 }
 
 impl DriftProviderConfig {
@@ -817,6 +830,7 @@ impl DriftProviderConfig {
             tls_skip_verify: false,
             auth_type: None,
             anthropic_beta: None,
+            requires_reasoning_content: None,
         }
     }
 
@@ -888,6 +902,38 @@ impl DriftProviderConfig {
     pub fn with_anthropic_beta(mut self, beta: impl Into<String>) -> Self {
         self.anthropic_beta = Some(beta.into());
         self
+    }
+
+    /// Explicitly overrides whether this provider requires every replayed
+    /// assistant message to carry a `reasoning_content` field. See
+    /// [`Self::requires_reasoning_content`] and
+    /// [`Self::effective_requires_reasoning_content`].
+    pub fn with_requires_reasoning_content(mut self, enabled: bool) -> Self {
+        self.requires_reasoning_content = Some(enabled);
+        self
+    }
+
+    /// The built-in default for [`Self::effective_requires_reasoning_content`]
+    /// when a config leaves `requires_reasoning_content` unset: true only for
+    /// DeepSeek (case-insensitive substring match on `provider_type`, so
+    /// `"deepseek"`, `"DeepSeek"`, and custom labels like
+    /// `"my-deepseek-proxy"` all match), since that's the only provider
+    /// family known to reject a replayed assistant message that omits the
+    /// field entirely -- with a deterministic 400 ("The reasoning_content in
+    /// the thinking mode must be passed back to the API") on every request
+    /// built from history containing such a turn.
+    pub fn default_requires_reasoning_content(provider_type: &str) -> bool {
+        provider_type.to_ascii_lowercase().contains("deepseek")
+    }
+
+    /// Whether this config's provider requires every replayed assistant
+    /// message to carry a `reasoning_content` field, even an empty one, on a
+    /// turn that produced no reasoning. An explicit
+    /// `requires_reasoning_content` always wins (in either direction); when
+    /// unset, falls back to [`Self::default_requires_reasoning_content`].
+    pub fn effective_requires_reasoning_content(&self) -> bool {
+        self.requires_reasoning_content
+            .unwrap_or_else(|| Self::default_requires_reasoning_content(&self.provider_type))
     }
 
     /// The output-token budget to send with a request. An explicit
@@ -2293,6 +2339,44 @@ mod tests {
         let config = DriftProviderConfig::new("Deepseek", "deepseek-chat").with_api_key("test-key");
         let result = DriftProvider::new(config);
         assert!(result.is_ok());
+    }
+
+    // ========================================================================
+    // requires_reasoning_content Tests
+    // ========================================================================
+
+    #[test]
+    fn default_requires_reasoning_content_is_true_only_for_deepseek_variants() {
+        assert!(DriftProviderConfig::default_requires_reasoning_content("deepseek"));
+        assert!(DriftProviderConfig::default_requires_reasoning_content("DeepSeek"));
+        assert!(DriftProviderConfig::default_requires_reasoning_content("deepseek-chat"));
+        assert!(DriftProviderConfig::default_requires_reasoning_content("my-deepseek-proxy"));
+        assert!(!DriftProviderConfig::default_requires_reasoning_content("anthropic"));
+        assert!(!DriftProviderConfig::default_requires_reasoning_content("openai"));
+        assert!(!DriftProviderConfig::default_requires_reasoning_content("openai-compatible"));
+        assert!(!DriftProviderConfig::default_requires_reasoning_content(""));
+    }
+
+    #[test]
+    fn effective_requires_reasoning_content_falls_back_to_the_default_when_unset() {
+        let deepseek = DriftProviderConfig::new("deepseek", "deepseek-chat");
+        assert!(deepseek.effective_requires_reasoning_content());
+
+        let openai = DriftProviderConfig::new("openai", "gpt-4o");
+        assert!(!openai.effective_requires_reasoning_content());
+    }
+
+    #[test]
+    fn effective_requires_reasoning_content_explicit_override_always_wins() {
+        // Force-enable on a provider whose default is false.
+        let forced_on =
+            DriftProviderConfig::new("openai", "gpt-4o").with_requires_reasoning_content(true);
+        assert!(forced_on.effective_requires_reasoning_content());
+
+        // Force-disable on DeepSeek, whose default is true.
+        let forced_off = DriftProviderConfig::new("deepseek", "deepseek-chat")
+            .with_requires_reasoning_content(false);
+        assert!(!forced_off.effective_requires_reasoning_content());
     }
 
     // ========================================================================

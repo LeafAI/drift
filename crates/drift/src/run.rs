@@ -386,6 +386,10 @@ pub async fn run_script(args: RunArgs) -> Result<(), Box<dyn std::error::Error>>
     if let Some(beta) = cfg.providers.get(&provider_name).and_then(|p| p.anthropic_beta.clone()) {
         provider_builder = provider_builder.with_anthropic_beta(beta);
     }
+    if let Some(rrc) = cfg.providers.get(&provider_name).and_then(|p| p.requires_reasoning_content)
+    {
+        provider_builder = provider_builder.with_requires_reasoning_content(rrc);
+    }
     if let Some(ref url) = profile_http_proxy {
         provider_builder = provider_builder.with_http_proxy(url);
     }
