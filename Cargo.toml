@@ -2,6 +2,11 @@
 members = ["crates/*"]
 resolver = "3"
 
+[profile.release]
+strip = true
+lto = true
+codegen-units = 1
+
 [workspace.dependencies]
 clap = { version = "4", features = ["derive"] }
 tokio = { version = "1", features = ["full"] }
