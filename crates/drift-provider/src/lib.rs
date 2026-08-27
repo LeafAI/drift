@@ -517,6 +517,91 @@ pub trait TextGenerator: Send + Sync {
     /// Sets tool documentation for providers that support separate cached
     /// system blocks (e.g. Anthropic native). Default is a no-op.
     fn set_tool_documentation(&mut self, _docs: String) {}
+
+    /// Replaces the underlying provider when this generator is a
+    /// hot-swappable wrapper ([`HotSwapProvider`]); all other implementors
+    /// return an error. Used by ACP `provider/set` to switch providers at
+    /// runtime without restarting the process. Default: not swappable.
+    fn swap(&self, _next: SharedProvider) -> DriftProviderResult<()> {
+        Err(DriftProviderError::InvalidConfig("provider is not hot-swappable".into()))
+    }
+}
+
+/// A shared, mutex-guarded provider handle — the shape `ServerState.provider`
+/// and every turn's call site already use.
+pub type SharedProvider = Arc<Mutex<dyn TextGenerator>>;
+
+/// A [`TextGenerator`] wrapper whose inner provider can be replaced at
+/// runtime (ACP `provider/set`). Turn code locks the outer
+/// `Arc<Mutex<dyn TextGenerator>>` as usual and generates through the
+/// wrapper, which delegates to the *current* inner provider; a swap simply
+/// stores a new inner handle — in-flight generations are unaffected (they
+/// hold their own `Arc` clone of the previous provider).
+pub struct HotSwapProvider {
+    inner: std::sync::RwLock<SharedProvider>,
+}
+
+impl HotSwapProvider {
+    /// Wraps `provider` as the initial inner provider.
+    pub fn new(provider: SharedProvider) -> Self {
+        Self { inner: std::sync::RwLock::new(provider) }
+    }
+
+    /// Clones the current inner provider handle.
+    fn current(&self) -> SharedProvider {
+        self.inner.read().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
+    }
+}
+
+impl fmt::Debug for HotSwapProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HotSwapProvider").finish_non_exhaustive()
+    }
+}
+
+#[async_trait::async_trait]
+impl TextGenerator for HotSwapProvider {
+    async fn generate_text(&mut self, messages: Messages) -> DriftProviderResult<GenerateResponse> {
+        let provider = self.current();
+        provider.lock().await.generate_text(messages).await
+    }
+
+    async fn generate_text_with_tools(
+        &mut self,
+        messages: Messages,
+        tools: Option<ToolList>,
+    ) -> DriftProviderResult<GenerateResponse> {
+        let provider = self.current();
+        provider.lock().await.generate_text_with_tools(messages, tools).await
+    }
+
+    async fn generate_text_with_tools_streaming(
+        &mut self,
+        messages: Messages,
+        tools: Option<ToolList>,
+        sink: tokio::sync::mpsc::UnboundedSender<StreamDelta>,
+    ) -> DriftProviderResult<GenerateResponse> {
+        let provider = self.current();
+        provider.lock().await.generate_text_with_tools_streaming(messages, tools, sink).await
+    }
+
+    fn set_tool_documentation(&mut self, docs: String) {
+        let provider = self.current();
+        // Sync trait method over an async mutex. Every drift call site holds
+        // the outer provider mutex when calling this, which guarantees the
+        // inner lock is uncontended (generations also run under the outer
+        // guard), so a plain block_on neither panics on a current-thread
+        // runtime nor actually waits.
+        futures::executor::block_on(async {
+            provider.lock().await.set_tool_documentation(docs);
+        });
+    }
+
+    fn swap(&self, next: SharedProvider) -> DriftProviderResult<()> {
+        let mut guard = self.inner.write().unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = next;
+        Ok(())
+    }
 }
 
 #[async_trait::async_trait]
@@ -810,6 +895,13 @@ pub struct DriftProviderConfig {
     /// See [`DriftProviderConfig::effective_requires_reasoning_content`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requires_reasoning_content: Option<bool>,
+
+    /// Extra HTTP headers merged into every request the provider sends.
+    /// Independent of the auth header (which the provider still sets from
+    /// `api_key`/`auth_type`); forwarded verbatim — the provider layer does
+    /// not interpret them.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub custom_headers: HashMap<String, String>,
 }
 
 impl DriftProviderConfig {
@@ -831,6 +923,7 @@ impl DriftProviderConfig {
             auth_type: None,
             anthropic_beta: None,
             requires_reasoning_content: None,
+            custom_headers: HashMap::new(),
         }
     }
 
@@ -901,6 +994,12 @@ impl DriftProviderConfig {
     /// Sets the Anthropic-Beta header value (Anthropic OAuth provider only).
     pub fn with_anthropic_beta(mut self, beta: impl Into<String>) -> Self {
         self.anthropic_beta = Some(beta.into());
+        self
+    }
+
+    /// Sets extra HTTP headers merged into every request the provider sends.
+    pub fn with_custom_headers(mut self, headers: HashMap<String, String>) -> Self {
+        self.custom_headers = headers;
         self
     }
 
@@ -1064,6 +1163,10 @@ impl DriftProvider {
             builder = builder.base_url(base_url);
         }
 
+        if !config.custom_headers.is_empty() {
+            builder = builder.headers(config.custom_headers.clone());
+        }
+
         let inner = builder.build()?;
         Ok(ProviderEnum::OpenAI(inner))
     }
@@ -1078,6 +1181,10 @@ impl DriftProvider {
 
         if let Some(base_url) = &config.base_url {
             builder = builder.base_url(base_url);
+        }
+
+        if !config.custom_headers.is_empty() {
+            builder = builder.headers(config.custom_headers.clone());
         }
 
         let inner = builder.build()?;
@@ -1110,6 +1217,9 @@ impl DriftProvider {
         if config.tls_skip_verify {
             client = client.with_tls_skip_verify(true);
         }
+        if !config.custom_headers.is_empty() {
+            client = client.with_custom_headers(config.custom_headers.clone());
+        }
         Ok(ProviderEnum::AnthropicNative(client))
     }
 
@@ -1121,6 +1231,10 @@ impl DriftProvider {
 
         if let Some(base_url) = &config.base_url {
             builder = builder.base_url(base_url);
+        }
+
+        if !config.custom_headers.is_empty() {
+            builder = builder.headers(config.custom_headers.clone());
         }
 
         let inner = builder.build()?;
@@ -1155,6 +1269,12 @@ impl DriftProvider {
             .api_key(api_key)
             .base_url(base_url);
 
+        let builder = if config.custom_headers.is_empty() {
+            builder
+        } else {
+            builder.headers(config.custom_headers.clone())
+        };
+
         let inner = builder.build()?;
         Ok(ProviderEnum::OpenAICompatible(inner))
     }
@@ -1184,6 +1304,9 @@ impl DriftProvider {
         }
         if let Some(ref auth_type) = config.auth_type {
             client = client.with_auth_type(auth_type.clone());
+        }
+        if !config.custom_headers.is_empty() {
+            client = client.with_custom_headers(config.custom_headers.clone());
         }
         Ok(ProviderEnum::AnthropicCompatible(client))
     }
@@ -1862,6 +1985,102 @@ impl ProviderClient {
 mod tests {
     use super::*;
     use drift_core::SessionContext;
+
+    // ========================================================================
+    // HotSwapProvider Tests
+    // ========================================================================
+
+    fn mock_shared(text: &str) -> SharedProvider {
+        let mock = MockProvider::new(vec![GenerateResponse {
+            text: text.to_string(),
+            tool_calls: vec![],
+            is_finished: true,
+            ..Default::default()
+        }]);
+        Arc::new(Mutex::new(mock))
+    }
+
+    #[tokio::test]
+    async fn hot_swap_delegates_to_current_provider() {
+        let mut wrapper = HotSwapProvider::new(mock_shared("first"));
+        let resp = wrapper.generate_text(Messages::new()).await.unwrap();
+        assert_eq!(resp.text, "first");
+    }
+
+    #[tokio::test]
+    async fn hot_swap_replaces_provider_for_next_generation() {
+        let mut wrapper = HotSwapProvider::new(mock_shared("before"));
+        wrapper.swap(mock_shared("after")).unwrap();
+        let resp = wrapper.generate_text(Messages::new()).await.unwrap();
+        assert_eq!(resp.text, "after");
+    }
+
+    #[tokio::test]
+    async fn hot_swap_keeps_prior_handle_usable() {
+        // An in-flight turn holds its own Arc clone of the previous provider:
+        // swapping must not invalidate it.
+        let before = mock_shared("before");
+        let wrapper = HotSwapProvider::new(before.clone());
+        wrapper.swap(mock_shared("after")).unwrap();
+        let resp = before.lock().await.generate_text(Messages::new()).await.unwrap();
+        assert_eq!(resp.text, "before");
+    }
+
+    #[test]
+    fn plain_provider_is_not_swappable() {
+        let mock = MockProvider::new(vec![]);
+        assert!(mock.swap(mock_shared("x")).is_err());
+    }
+
+    // ========================================================================
+    // custom_headers Tests
+    // ========================================================================
+
+    #[test]
+    fn with_custom_headers_roundtrips_into_config() {
+        let headers = HashMap::from([
+            ("X-Agent-Id".to_string(), "agent-1".to_string()),
+            ("X-Custom".to_string(), "deepseek".to_string()),
+        ]);
+        let config = DriftProviderConfig::new("deepseek", "deepseek-chat")
+            .with_api_key("sk-test")
+            .with_custom_headers(headers.clone());
+        assert_eq!(config.custom_headers, headers);
+        // Serde round-trip keeps the map (and skips it when empty).
+        let json = serde_json::to_string(&config).unwrap();
+        let back: DriftProviderConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.custom_headers, headers);
+        let empty = DriftProviderConfig::new("deepseek", "deepseek-chat");
+        assert!(!serde_json::to_string(&empty).unwrap().contains("custom_headers"));
+    }
+
+    #[test]
+    fn custom_headers_reach_anthropic_compat_client() {
+        let headers = HashMap::from([("X-Agent-Id".to_string(), "agent-1".to_string())]);
+        let config = DriftProviderConfig::new("anthropic-compatible", "claude-x")
+            .with_api_key("sk-test")
+            .with_base_url("https://api.example.com")
+            .with_custom_headers(headers.clone());
+        let provider = DriftProvider::new(config).unwrap();
+        let ProviderEnum::AnthropicCompatible(client) = &provider.provider else {
+            panic!("expected anthropic-compatible provider");
+        };
+        assert_eq!(client.custom_headers, headers);
+    }
+
+    #[test]
+    fn custom_headers_reach_anthropic_native_client() {
+        let headers = HashMap::from([("X-Agent-Id".to_string(), "agent-1".to_string())]);
+        let config = DriftProviderConfig::new("anthropic", "claude-x")
+            .with_api_key("sk-test")
+            .with_auth_type("bearer")
+            .with_custom_headers(headers.clone());
+        let provider = DriftProvider::new(config).unwrap();
+        let ProviderEnum::AnthropicNative(client) = &provider.provider else {
+            panic!("expected anthropic native provider");
+        };
+        assert_eq!(client.custom_headers, headers);
+    }
 
     // ========================================================================
     // is_context_overflow Tests

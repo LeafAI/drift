@@ -66,6 +66,8 @@ pub(crate) struct AnthropicNativeClient {
     /// Skip TLS certificate verification (for transparent MITM proxy).
     pub tls_skip_verify: bool,
     pub anthropic_beta: String,
+    /// Extra HTTP headers merged into every request.
+    pub custom_headers: std::collections::HashMap<String, String>,
     session_id: String,
     /// Prepended as the first (uncached) system block for OAuth identity check.
     pub system_identity: Option<String>,
@@ -120,6 +122,7 @@ impl AnthropicNativeClient {
             https_proxy: None,
             tls_skip_verify: false,
             anthropic_beta: beta,
+            custom_headers: std::collections::HashMap::new(),
             session_id: uuid::Uuid::new_v4().to_string(),
             system_identity: Some(Self::CLAUDE_CODE_IDENTITY.to_string()),
             tool_documentation: None,
@@ -143,6 +146,14 @@ impl AnthropicNativeClient {
 
     pub fn with_anthropic_beta(mut self, beta: String) -> Self {
         self.anthropic_beta = beta;
+        self
+    }
+
+    pub fn with_custom_headers(
+        mut self,
+        headers: std::collections::HashMap<String, String>,
+    ) -> Self {
+        self.custom_headers = headers;
         self
     }
 
@@ -184,7 +195,8 @@ impl AnthropicNativeClient {
     }
 
     fn add_headers(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        req.header("Authorization", format!("Bearer {}", self.api_key))
+        let req = req
+            .header("Authorization", format!("Bearer {}", self.api_key))
             .header("Anthropic-Beta", &self.anthropic_beta)
             .header("anthropic-version", "2023-06-01")
             .header("X-Client-Request-Id", uuid::Uuid::new_v4().to_string())
@@ -201,7 +213,8 @@ impl AnthropicNativeClient {
             .header("X-Stainless-Lang", "js")
             .header("X-Stainless-Package-Version", "0.94.0")
             .header("Accept", "application/json")
-            .header("X-Stainless-Runtime", "node")
+            .header("X-Stainless-Runtime", "node");
+        self.custom_headers.iter().fold(req, |r, (k, v)| r.header(k, v))
     }
 
     // ------------------------------------------------------------------
