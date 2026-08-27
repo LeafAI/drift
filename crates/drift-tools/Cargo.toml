@@ -5,8 +5,8 @@ edition = "2024"
 
 [dependencies]
 drift-core = { path = "../drift-core" }
-drift-script = { git = "https://github.com/LeafAI/drift-dsl.git", rev = "679d149130ca0f014b0386aff00863baec6141c8" }
-drift-script-stdlib = { git = "https://github.com/LeafAI/drift-dsl.git", rev = "679d149130ca0f014b0386aff00863baec6141c8" }
+drift-script = { git = "https://github.com/LeafAI/drift-dsl.git", rev = "7bdb13205fda1b944c141bbd913ba5fd17f0c681" }
+drift-script-stdlib = { git = "https://github.com/LeafAI/drift-dsl.git", rev = "7bdb13205fda1b944c141bbd913ba5fd17f0c681" }
 agent-client-protocol = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -29,9 +29,19 @@ async-trait = "0.1"
 url = { workspace = true }
 scraper = { workspace = true }
 htmd = { workspace = true }
-headless_chrome = { version = "1", features = ["fetch"] }
+headless_chrome = { version = "1", features = ["fetch"], optional = true }
 base64 = "0.22"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+
+[features]
+default = ["headless-browser"]
+# `web_fetch`'s `headless: true` mode, which launches a real Chrome/Chromium
+# process via CDP (`headless_chrome`) to render JavaScript-heavy pages. Pulls
+# in a real browser-automation dependency and only makes sense where a
+# Chrome/Chromium binary can plausibly be launched as a subprocess -- not on
+# platforms whose sandbox forbids that (e.g. iOS), so it's a separate,
+# default-on feature rather than baked into the crate unconditionally.
+headless-browser = ["dep:headless_chrome"]
 
 [dev-dependencies]
 tempfile = "3"

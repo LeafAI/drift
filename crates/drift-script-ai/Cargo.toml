@@ -6,10 +6,10 @@ description = "AI primitive bindings for Drift Script"
 license = "Apache-2.0"
 
 [dependencies]
-drift-script = { git = "https://github.com/LeafAI/drift-dsl.git", rev = "679d149130ca0f014b0386aff00863baec6141c8" }
+drift-script = { git = "https://github.com/LeafAI/drift-dsl.git", rev = "7bdb13205fda1b944c141bbd913ba5fd17f0c681" }
 drift-core = { path = "../drift-core" }
 drift-provider = { path = "../drift-provider" }
-drift-tools = { path = "../drift-tools" }
+drift-tools = { path = "../drift-tools", default-features = false }
 agent-client-protocol = { workspace = true }
 aisdk = { workspace = true, features = ["openai", "anthropic", "deepseek", "llama", "openaicompatible"] }
 tokio = { workspace = true }

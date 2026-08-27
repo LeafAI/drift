@@ -1288,6 +1288,7 @@ impl AcpServer {
     /// Consumes the server, returning its inner state. Lets chat mode reuse
     /// `AcpServer::new`'s setup (provider/tool-registry construction, error
     /// handling) without going through ACP's stdio transport.
+    #[cfg(feature = "chat")]
     pub(crate) fn into_state(self) -> ServerState {
         self.state
     }
