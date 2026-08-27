@@ -1,0 +1,409 @@
+//! ACP `provider/set` extension method.
+//!
+//! Implements runtime provider switching without restarting the process:
+//! the client sends `provider/set` with a full provider configuration
+//! (type, model, credential, optional auth type / base URL / custom
+//! headers); the server rebuilds the provider and swaps it into the
+//! shared [`ServerState`] so subsequent `session/prompt` turns use it.
+//!
+//! drift is a pure agent: it has no notion of gateways, approved hosts, or
+//! any specific upstream. `provider_type` only selects the wire protocol
+//! (OpenAI / Anthropic / ... chat format); `base_url` is the exact target
+//! address, supplied by the caller and used verbatim. When `base_url` is
+//! omitted the aisdk built-in default for the provider type is used (types
+//! without an aisdk default require an explicit `base_url`). Correctness
+//! and trustworthiness of the URL are the caller's responsibility; drift
+//! only rejects malformed (non-absolute, non-http(s)) URLs.
+//!
+//! drift is likewise a dumb pipe for custom headers: whatever the caller
+//! puts in `headers` is forwarded verbatim on every request to the base
+//! URL.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use agent_client_protocol::{Dispatch, Error as AcpError, UntypedMessage};
+use drift_provider::{DriftProvider, DriftProviderConfig, SharedProvider};
+use serde::Deserialize;
+use tokio::sync::Mutex;
+use tracing::{info, warn};
+
+use crate::acp_server::ServerState;
+
+/// The ACP extension method this module handles.
+pub(crate) const PROVIDER_SET_METHOD: &str = "provider/set";
+
+/// Parameters of an ACP `provider/set` request.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ProviderSetParams {
+    /// Provider type: anthropic / openai / deepseek / zhipu / openrouter /
+    /// agnes (or any drift-native provider type).
+    pub provider_type: String,
+    /// Model identifier (e.g. "deepseek-chat").
+    pub model: String,
+    /// Full credential, carried verbatim into the provider's auth header.
+    pub api_key: String,
+    /// "api-key" (default, `x-api-key`) or "bearer" (`Authorization`).
+    #[serde(default)]
+    pub auth_type: Option<String>,
+    /// Custom upstream URL. Used verbatim as the request target; must be
+    /// an absolute http(s) URL. When omitted, the aisdk built-in default
+    /// for the provider type is used (types without a built-in default
+    /// require an explicit value).
+    #[serde(default)]
+    pub base_url: Option<String>,
+    /// Optional custom HTTP headers forwarded verbatim on every request to
+    /// `base_url`. drift does not interpret them.
+    #[serde(default)]
+    pub headers: Option<HashMap<String, String>>,
+}
+
+/// Errors produced while applying a `provider/set` request.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ProviderSetError {
+    /// The base URL is malformed (unparseable, or non-HTTP(S) scheme).
+    #[error("base_url '{0}' is invalid: must be an absolute http(s) URL")]
+    InvalidBaseUrl(String),
+
+    /// A custom header name or value is not a legal HTTP header.
+    #[error("headers entry '{name}' is invalid: {reason}")]
+    InvalidHeader { name: String, reason: String },
+
+    /// The provider type is not supported by drift.
+    #[error("provider type '{0}' is not supported by provider/set")]
+    UnsupportedProviderType(String),
+
+    /// Building the new provider failed.
+    #[error("failed to build provider: {0}")]
+    Build(#[from] drift_provider::DriftProviderError),
+}
+
+/// Parses and validates the base URL of a `provider/set` request.
+///
+/// drift is a pure passthrough: any absolute http(s) URL is accepted and
+/// used verbatim as the request target. Correctness of the URL (which
+/// upstream or intermediary it points at) is the caller's responsibility.
+/// Only malformed input — unparseable URLs, non-http(s) schemes, or URLs
+/// without a host — is rejected. Without a `base_url`, `None` is returned
+/// and the provider's aisdk built-in default endpoint applies.
+fn validated_base_url(params: &ProviderSetParams) -> Result<Option<String>, ProviderSetError> {
+    let Some(url) = &params.base_url else {
+        return Ok(None);
+    };
+    let parsed =
+        reqwest::Url::parse(url).map_err(|_| ProviderSetError::InvalidBaseUrl(url.clone()))?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return Err(ProviderSetError::InvalidBaseUrl(url.clone()));
+    }
+    Ok(Some(url.clone()))
+}
+
+/// Validates caller-provided custom headers: every name must be a legal
+/// HTTP header name and every value a legal HTTP header value (in
+/// particular, no CR/LF, so a header value cannot smuggle extra headers).
+fn validated_headers(
+    headers: &HashMap<String, String>,
+) -> Result<HashMap<String, String>, ProviderSetError> {
+    let mut out = HashMap::with_capacity(headers.len());
+    for (name, value) in headers {
+        let name = name.trim();
+        reqwest::header::HeaderName::from_bytes(name.as_bytes()).map_err(|e| {
+            ProviderSetError::InvalidHeader { name: name.to_string(), reason: e.to_string() }
+        })?;
+        reqwest::header::HeaderValue::from_str(value).map_err(|e| {
+            ProviderSetError::InvalidHeader { name: name.to_string(), reason: e.to_string() }
+        })?;
+        out.insert(name.to_string(), value.clone());
+    }
+    Ok(out)
+}
+
+/// Maps a `provider/set` provider type to the drift-native provider type
+/// used to construct the [`DriftProvider`]. Types without a native drift
+/// implementation are built on the OpenAI-compatible wire format.
+fn effective_provider_type(provider_type: &str) -> Result<&'static str, ProviderSetError> {
+    match provider_type {
+        "anthropic" => Ok("anthropic"),
+        "openai" => Ok("openai"),
+        "deepseek" => Ok("deepseek"),
+        "zhipu" | "openrouter" | "agnes" => Ok("openai-compatible"),
+        other => Err(ProviderSetError::UnsupportedProviderType(other.to_string())),
+    }
+}
+
+/// Builds the provider configuration for a `provider/set` request:
+/// validated base URL, credential, auth type, and the caller's custom
+/// headers (validated, then forwarded verbatim on every request).
+fn build_provider_config(
+    params: &ProviderSetParams,
+) -> Result<DriftProviderConfig, ProviderSetError> {
+    let provider_type = params.provider_type.to_lowercase();
+    let drift_type = effective_provider_type(&provider_type)?;
+    let base_url = validated_base_url(params)?;
+
+    let mut config = DriftProviderConfig::new(drift_type, params.model.clone())
+        .with_api_key(params.api_key.clone());
+    if let Some(url) = base_url {
+        config = config.with_base_url(url);
+    }
+    if let Some(auth_type) = &params.auth_type {
+        config = config.with_auth_type(auth_type.clone());
+    }
+    if let Some(headers) = &params.headers {
+        let headers = validated_headers(headers)?;
+        if !headers.is_empty() {
+            config = config.with_custom_headers(headers);
+        }
+    }
+    Ok(config)
+}
+
+/// Applies a `provider/set` request to the shared server state: builds the
+/// new provider and atomically swaps it into the hot-swappable provider
+/// wrapper installed in `state.provider` at server construction, so the next
+/// `session/prompt` generation uses it. The previous provider is replaced as
+/// a whole (immutable swap, no in-place mutation).
+async fn apply_provider_set(
+    state: &ServerState,
+    params: &ProviderSetParams,
+) -> Result<(), ProviderSetError> {
+    let config = build_provider_config(params)?;
+    let provider = DriftProvider::new(config)?;
+    let next: SharedProvider = Arc::new(Mutex::new(provider));
+    state.provider.lock().await.swap(next)?;
+    info!(
+        provider_type = %params.provider_type,
+        model = %params.model,
+        custom_header_count = params.headers.as_ref().map_or(0, HashMap::len),
+        "provider/set: provider switched"
+    );
+    Ok(())
+}
+
+/// Handles one raw JSON-RPC dispatch for the `provider/set` extension
+/// method. Returns `true` when the dispatch was a `provider/set` request
+/// (handled, response sent); `false` for anything else (caller falls back
+/// to its default behavior). Notifications and responses are never
+/// consumed here.
+pub(crate) async fn handle_dispatch(state: &ServerState, message: Dispatch) -> bool {
+    let Dispatch::Request(request, responder) = message else {
+        return false;
+    };
+    if request.method() != PROVIDER_SET_METHOD {
+        return false;
+    }
+    let result = handle_request(state, request).await;
+    if let Err(e) = responder.respond_with_result(result) {
+        warn!("provider/set: failed to send response: {e}");
+    }
+    true
+}
+
+/// Parses params and applies the switch, producing the JSON-RPC result.
+pub(crate) async fn handle_request(
+    state: &ServerState,
+    request: UntypedMessage,
+) -> Result<serde_json::Value, AcpError> {
+    let params: ProviderSetParams = serde_json::from_value(request.params)
+        .map_err(|e| AcpError::invalid_params().data(e.to_string()))?;
+    if params.provider_type.trim().is_empty()
+        || params.model.trim().is_empty()
+        || params.api_key.trim().is_empty()
+    {
+        return Err(AcpError::invalid_params()
+            .data("providerType, model and apiKey must be non-empty strings".to_string()));
+    }
+    apply_provider_set(state, &params)
+        .await
+        .map_err(|e| AcpError::invalid_params().data(e.to_string()))?;
+    Ok(serde_json::json!({
+        "ok": true,
+        "providerType": params.provider_type,
+        "model": params.model,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn params(
+        base_url: Option<&str>,
+        headers: Option<HashMap<String, String>>,
+    ) -> ProviderSetParams {
+        ProviderSetParams {
+            provider_type: "deepseek".to_string(),
+            model: "deepseek-chat".to_string(),
+            api_key: "sk-test".to_string(),
+            auth_type: None,
+            base_url: base_url.map(String::from),
+            headers,
+        }
+    }
+
+    #[test]
+    fn parses_camel_case_params() {
+        let value = serde_json::json!({
+            "providerType": "deepseek",
+            "model": "deepseek-v4-flash",
+            "apiKey": "sk-abc",
+            "authType": "bearer",
+            "baseUrl": "https://api.deepseek.com",
+            "headers": {
+                "X-Agent-Id": "lesson-planner",
+                "X-Custom": "y",
+            },
+        });
+        let p: ProviderSetParams = serde_json::from_value(value).unwrap();
+        assert_eq!(p.provider_type, "deepseek");
+        assert_eq!(p.model, "deepseek-v4-flash");
+        assert_eq!(p.api_key, "sk-abc");
+        assert_eq!(p.auth_type.as_deref(), Some("bearer"));
+        assert_eq!(p.base_url.as_deref(), Some("https://api.deepseek.com"));
+        let headers = p.headers.expect("headers must parse");
+        assert_eq!(headers.get("X-Agent-Id").map(String::as_str), Some("lesson-planner"));
+        assert_eq!(headers.get("X-Custom").map(String::as_str), Some("y"));
+    }
+
+    #[test]
+    fn optional_fields_default_to_none() {
+        let value = serde_json::json!({
+            "providerType": "openai",
+            "model": "gpt-4o",
+            "apiKey": "sk-abc",
+        });
+        let p: ProviderSetParams = serde_json::from_value(value).unwrap();
+        assert!(p.auth_type.is_none());
+        assert!(p.base_url.is_none());
+        assert!(p.headers.is_none());
+    }
+
+    #[test]
+    fn any_absolute_http_url_passes() {
+        // drift is a pure passthrough: any absolute http(s) URL is accepted
+        // verbatim, regardless of provider type — official upstreams,
+        // intermediaries, loopback, anything.
+        for (ty, url) in [
+            ("anthropic", "https://api.anthropic.com/v1"),
+            ("openai", "https://api.openai.com/v1"),
+            ("deepseek", "https://api.deepseek.com"),
+            ("zhipu", "https://open.bigmodel.cn/api/paas/v4"),
+            ("openrouter", "https://openrouter.ai/api/v1"),
+            ("deepseek", "https://gateway.example.com/llm"),
+            ("openai", "https://api.deepseek.com"),
+            ("deepseek", "http://127.0.0.1:8787/v1"),
+            ("deepseek", "http://localhost:8787/v1"),
+            ("deepseek", "http://[::1]:8787/v1"),
+        ] {
+            let p = ProviderSetParams { provider_type: ty.to_string(), ..params(Some(url), None) };
+            assert_eq!(validated_base_url(&p).unwrap().as_deref(), Some(url), "type {ty}");
+        }
+    }
+
+    #[test]
+    fn non_http_scheme_is_rejected() {
+        let p = params(Some("file:///etc/passwd"), None);
+        assert!(matches!(validated_base_url(&p), Err(ProviderSetError::InvalidBaseUrl(_))));
+    }
+
+    #[test]
+    fn malformed_url_is_rejected() {
+        let p = params(Some("not a url"), None);
+        assert!(matches!(validated_base_url(&p), Err(ProviderSetError::InvalidBaseUrl(_))));
+    }
+
+    #[test]
+    fn missing_base_url_uses_builtin_default() {
+        // Without a base_url, drift supplies none and the provider type's
+        // aisdk built-in default applies. Types built on the
+        // OpenAI-compatible wire format (zhipu/openrouter/agnes) have no
+        // built-in default, so they require an explicit base_url at
+        // provider-build time.
+        for ty in ["deepseek", "anthropic", "openai", "zhipu", "openrouter", "agnes"] {
+            let p = ProviderSetParams { provider_type: ty.to_string(), ..params(None, None) };
+            assert!(validated_base_url(&p).unwrap().is_none(), "type {ty}");
+        }
+    }
+
+    #[test]
+    fn unknown_provider_type_is_rejected() {
+        let p = ProviderSetParams { provider_type: "acme-llm".into(), ..params(None, None) };
+        assert!(matches!(
+            build_provider_config(&p),
+            Err(ProviderSetError::UnsupportedProviderType(_))
+        ));
+    }
+
+    #[test]
+    fn headers_are_forwarded_verbatim() {
+        // Whatever the caller supplies lands in custom_headers unchanged,
+        // alongside whatever base_url the caller chose.
+        let headers = HashMap::from([
+            ("X-Agent-Id".to_string(), "lesson-planner".to_string()),
+            ("X-Custom".to_string(), "y".to_string()),
+        ]);
+        let p = params(Some("https://gateway.example.com/llm"), Some(headers.clone()));
+        let config = build_provider_config(&p).unwrap();
+        assert_eq!(config.custom_headers, headers);
+        assert_eq!(config.base_url.as_deref(), Some("https://gateway.example.com/llm"));
+    }
+
+    #[test]
+    fn no_headers_means_no_custom_headers() {
+        let direct = build_provider_config(&params(None, None)).unwrap();
+        assert!(direct.custom_headers.is_empty());
+        // An explicitly empty map is equivalent to no headers.
+        let empty = build_provider_config(&params(None, Some(HashMap::new()))).unwrap();
+        assert!(empty.custom_headers.is_empty());
+    }
+
+    #[test]
+    fn headers_do_not_affect_base_url_validation() {
+        // Supplying headers neither restricts nor relaxes base_url
+        // handling: any absolute http(s) URL is accepted with headers too.
+        let headers = HashMap::from([("X-Agent-Id".to_string(), "lesson-planner".to_string())]);
+        let p = params(Some("http://anything.example.com"), Some(headers));
+        let config = build_provider_config(&p).unwrap();
+        assert_eq!(config.base_url.as_deref(), Some("http://anything.example.com"));
+    }
+
+    #[test]
+    fn illegal_header_is_rejected() {
+        let headers = HashMap::from([("X-Bad".to_string(), "ok\r\nInjected: evil".to_string())]);
+        let p = params(None, Some(headers));
+        assert!(matches!(build_provider_config(&p), Err(ProviderSetError::InvalidHeader { .. })));
+        let headers = HashMap::from([("not a header name".to_string(), "v".to_string())]);
+        let p = params(None, Some(headers));
+        assert!(matches!(build_provider_config(&p), Err(ProviderSetError::InvalidHeader { .. })));
+    }
+
+    #[test]
+    fn auth_type_is_propagated() {
+        let p = ProviderSetParams { auth_type: Some("bearer".into()), ..params(None, None) };
+        let config = build_provider_config(&p).unwrap();
+        assert_eq!(config.auth_type.as_deref(), Some("bearer"));
+    }
+
+    #[test]
+    fn mapped_types_build_openai_compatible_config() {
+        // Types without a native drift implementation are built on the
+        // OpenAI-compatible wire format; the caller's base_url is passed
+        // through verbatim (drift supplies no default of its own).
+        let p = ProviderSetParams {
+            provider_type: "openrouter".into(),
+            ..params(Some("https://openrouter.ai/api/v1"), None)
+        };
+        let config = build_provider_config(&p).unwrap();
+        assert_eq!(config.provider_type, "openai-compatible");
+        assert_eq!(config.base_url.as_deref(), Some("https://openrouter.ai/api/v1"));
+
+        // Without a base_url the config carries none; provider construction
+        // then fails with drift-provider's existing missing-base_url error.
+        let p = ProviderSetParams { provider_type: "openrouter".into(), ..params(None, None) };
+        let config = build_provider_config(&p).unwrap();
+        assert_eq!(config.provider_type, "openai-compatible");
+        assert!(config.base_url.is_none());
+        assert!(DriftProvider::new(config).is_err());
+    }
+}
