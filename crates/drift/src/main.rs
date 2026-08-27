@@ -19,6 +19,7 @@ pub mod log_writer;
 pub mod memory_tools;
 pub mod plugin_invoke;
 pub mod plugin_manager;
+pub mod provider_set;
 pub mod run;
 pub mod slash;
 

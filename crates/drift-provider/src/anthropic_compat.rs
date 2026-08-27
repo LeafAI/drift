@@ -179,6 +179,8 @@ pub(crate) struct AnthropicCompatClient {
     /// Authentication type: "api-key" (default) sends `x-api-key` header,
     /// "bearer" sends `Authorization: Bearer <token>` (for OAuth tokens).
     pub auth_type: Option<String>,
+    /// Extra HTTP headers merged into every request.
+    pub custom_headers: std::collections::HashMap<String, String>,
     /// Tool documentation injected as a separate cached system block.
     pub tool_documentation: Option<String>,
 }
@@ -193,6 +195,7 @@ impl AnthropicCompatClient {
             http_proxy: None,
             https_proxy: None,
             auth_type: None,
+            custom_headers: std::collections::HashMap::new(),
             tool_documentation: None,
         }
     }
@@ -221,14 +224,24 @@ impl AnthropicCompatClient {
         self
     }
 
+    pub fn with_custom_headers(
+        mut self,
+        headers: std::collections::HashMap<String, String>,
+    ) -> Self {
+        self.custom_headers = headers;
+        self
+    }
+
     /// Applies the appropriate auth headers based on `auth_type`:
     /// "bearer" → `Authorization: Bearer <token>`, else → `x-api-key`.
+    /// Custom headers are merged after the auth header.
     fn add_auth_headers(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        match self.auth_type.as_deref() {
+        let req = match self.auth_type.as_deref() {
             Some("bearer") => req.header("Authorization", format!("Bearer {}", self.api_key)),
             _ => req.header("x-api-key", &self.api_key),
         }
-        .header("anthropic-version", "2023-06-01")
+        .header("anthropic-version", "2023-06-01");
+        self.custom_headers.iter().fold(req, |r, (k, v)| r.header(k, v))
     }
 
     /// Builds a reqwest::Client with proxy configuration from profile fields.
