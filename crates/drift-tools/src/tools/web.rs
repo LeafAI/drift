@@ -30,6 +30,7 @@ const READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// finally expired and its `Browser` guard dropped. Staying comfortably
 /// under the outer timeout means `fetch_headless` always reaches its own
 /// `Browser` drop (killing the child Chrome process) before that can happen.
+#[cfg(feature = "headless-browser")]
 const HEADLESS_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Extra settle delay after `Tab::wait_until_navigated` returns, before
@@ -40,6 +41,7 @@ const HEADLESS_TIMEOUT: Duration = Duration::from_secs(20);
 /// into the DOM by JavaScript. A fixed delay is a blunt fix, but there is no
 /// generic "the page is done rendering" signal to wait on instead (no known
 /// selector, no network-idle event exposed by this crate).
+#[cfg(feature = "headless-browser")]
 const HEADLESS_SETTLE_DELAY: Duration = Duration::from_millis(1500);
 
 /// Default User-Agent sent by a headless fetch when the caller doesn't
@@ -53,6 +55,7 @@ const HEADLESS_SETTLE_DELAY: Duration = Duration::from_millis(1500);
 /// suppressed). Since the whole point of `headless: true` is emulating a
 /// real user's browser, defaulting away from the dead-giveaway UA serves
 /// that goal directly rather than being a deception added on top of it.
+#[cfg(feature = "headless-browser")]
 const DEFAULT_HEADLESS_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) \
      AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36";
 
@@ -97,6 +100,10 @@ fn http_agent(block_private: bool, proxy: Option<&str>) -> Result<ureq::Agent, T
 /// `None` falls back to `DEFAULT_HEADLESS_USER_AGENT`, since stock headless
 /// Chrome's own default (`HeadlessChrome/<version>`) undermines the very
 /// purpose of `headless: true` -- see that constant's doc for why.
+///
+/// Only compiled when the `headless-browser` Cargo feature is enabled (the
+/// default); see [`fetch_headless_unsupported`] for the fallback build.
+#[cfg(feature = "headless-browser")]
 fn fetch_headless(
     url: &str,
     proxy: Option<&str>,
@@ -170,6 +177,24 @@ fn fetch_headless(
     drop(browser);
 
     result
+}
+
+/// Stand-in for [`fetch_headless`] when the `headless-browser` feature is
+/// disabled: `web_fetch`'s `headless: true` mode has no meaning without the
+/// `headless_chrome` dependency (there is no browser to launch), so this
+/// reports that plainly instead of silently falling back to a plain fetch
+/// (which would surprise a caller who explicitly asked for JS rendering).
+#[cfg(not(feature = "headless-browser"))]
+fn fetch_headless(
+    _url: &str,
+    _proxy: Option<&str>,
+    _user_agent: Option<&str>,
+) -> Result<String, ToolError> {
+    Err(ToolError::ExecutionError(
+        "headless: true requires the 'headless-browser' feature, which this build of drift \
+         was compiled without (no headless_chrome/browser-automation support included)"
+            .to_string(),
+    ))
 }
 
 /// Extracts `(host, port)` from a URL without a URL-parser dependency.
@@ -1094,6 +1119,7 @@ mod tests {
     /// misreport it as a leak. Held for the duration of each headless test,
     /// not just the `fetch_headless` call, so the snapshot is guaranteed
     /// clean of any other test's browser too.
+    #[cfg(feature = "headless-browser")]
     fn headless_test_lock() -> std::sync::MutexGuard<'static, ()> {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1288,6 +1314,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "headless-browser")]
     fn test_web_fetch_headless_custom_user_agent_is_applied() {
         let _guard = headless_test_lock();
         // httpbin's /user-agent endpoint echoes back the request's UA header
@@ -1328,6 +1355,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "headless-browser")]
     fn test_web_fetch_headless_loads_a_real_page() {
         let _guard = headless_test_lock();
         // Requires a system Chrome/Chromium (or network access to download
@@ -1354,6 +1382,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "headless-browser")]
     fn test_web_fetch_headless_waits_for_client_side_hydration() {
         let _guard = headless_test_lock();
         // Regression test: jiqizhixin.com's homepage server-renders its nav
@@ -1382,6 +1411,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "headless-browser")]
     fn test_web_fetch_headless_does_not_leak_the_chrome_process() {
         let _guard = headless_test_lock();
         // Regression guard for the tool-call-timeout leak scenario analyzed

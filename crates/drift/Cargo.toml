@@ -33,9 +33,9 @@ tokio-util = { workspace = true }
 futures = "0.3"
 drift-core = { path = "../drift-core" }
 drift-provider = { path = "../drift-provider" }
-drift-tools = { path = "../drift-tools" }
-drift-script = { git = "https://github.com/LeafAI/drift-dsl.git", rev = "679d149130ca0f014b0386aff00863baec6141c8" }
-drift-script-stdlib = { git = "https://github.com/LeafAI/drift-dsl.git", rev = "679d149130ca0f014b0386aff00863baec6141c8" }
+drift-tools = { path = "../drift-tools", default-features = false }
+drift-script = { git = "https://github.com/LeafAI/drift-dsl.git", rev = "7bdb13205fda1b944c141bbd913ba5fd17f0c681" }
+drift-script-stdlib = { git = "https://github.com/LeafAI/drift-dsl.git", rev = "7bdb13205fda1b944c141bbd913ba5fd17f0c681" }
 drift-script-ai = { path = "../drift-script-ai" }
 drift-script-signing = { path = "../drift-script-signing" }
 agent-client-protocol = { workspace = true, features = ["unstable_end_turn_token_usage"] }
@@ -49,13 +49,27 @@ uuid = { version = "1", features = ["v4"] }
 schemars = "1.2"
 chrono = { version = "0.4", features = ["serde"] }
 dirs = "5"
-reqwest = { version = "0.12", features = ["json"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 glob = "0.3"
 serde_yaml = { workspace = true }
 async-trait = "0.1"
-rustyline = { workspace = true }
+rustyline = { workspace = true, optional = true }
 tokio-tungstenite = "0.30.0"
 constant_time_eq = "0.5.0"
+
+[features]
+default = ["chat", "headless-browser"]
+# Interactive terminal chat mode (`drift chat`, and the default dispatch
+# when stdin is a terminal): a REPL built on `rustyline` for line editing.
+# Meaningless without a real TTY, so it's a separate, default-on feature --
+# a build embedded in something other than a terminal (e.g. driven purely
+# over ACP, or on a platform with no interactive terminal concept) can drop
+# it and the `rustyline` dependency it pulls in.
+chat = ["dep:rustyline"]
+# `web_fetch`'s `headless: true` mode (launches a real Chrome/Chromium via
+# `drift-tools`'s `headless_chrome` dependency). See that crate's own
+# `headless-browser` feature doc for the rationale; this just forwards it.
+headless-browser = ["drift-tools/headless-browser"]
 
 [dev-dependencies]
 wiremock = "0.6"

@@ -3440,6 +3440,7 @@ async fn acp_session_flag_does_not_create_when_not_on_disk() {
 /// (TTY detection is exercised by the CLI-parsing unit test in main.rs, not
 /// here — a piped-stdin e2e test can't fake being a real terminal).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg(feature = "chat")]
 async fn chat_binary_runs_one_turn_and_exits() {
     let mock = MockServer::start().await;
     Mock::given(method("POST"))
@@ -3486,6 +3487,7 @@ async fn chat_binary_runs_one_turn_and_exits() {
 /// confirms the second process's welcome banner reports more than just the
 /// bare system-prompt message and replays the first process's turn.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg(feature = "chat")]
 async fn chat_session_persists_and_resume_shows_history() {
     let mock = MockServer::start().await;
     Mock::given(method("POST"))
@@ -3582,6 +3584,7 @@ async fn chat_session_persists_and_resume_shows_history() {
 /// test proves the deltas were forwarded and concatenated, not just that the
 /// final response text was printed once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg(feature = "chat")]
 async fn chat_binary_streams_deltas_without_buffering_full_reply() {
     let mock = MockServer::start().await;
     Mock::given(method("POST"))
@@ -3628,6 +3631,7 @@ async fn chat_binary_streams_deltas_without_buffering_full_reply() {
 /// renderer used to explicitly suppress `UsageUpdate` as "opt-in verbosity"
 /// that was never actually wired to an opt-in flag, so it just never showed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg(feature = "chat")]
 async fn chat_binary_prints_context_usage_after_turn() {
     let mock = MockServer::start().await;
     Mock::given(method("POST"))
@@ -3674,6 +3678,7 @@ async fn chat_binary_prints_context_usage_after_turn() {
 /// line always starts its own line, never appended directly after streamed
 /// reply text.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg(feature = "chat")]
 async fn chat_binary_separates_streamed_reply_from_usage_line() {
     let mock = MockServer::start().await;
     Mock::given(method("POST"))
@@ -3734,6 +3739,7 @@ async fn chat_binary_separates_streamed_reply_from_usage_line() {
 /// a tool call's permission prompt — that reordering is expected and is not
 /// what this test checks; only that it can never produce a glued line).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg(feature = "chat")]
 async fn chat_binary_never_glues_permission_prompt_to_other_output() {
     let mock = MockServer::start().await;
 

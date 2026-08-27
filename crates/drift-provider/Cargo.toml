@@ -12,11 +12,11 @@ schemars = { workspace = true }
 thiserror = { workspace = true }
 futures = "0.3"
 async-trait = "0.1"
-reqwest = { version = "0.12", features = ["json", "stream"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
 bytes = "1"
 tracing = { workspace = true }
 drift-core = { path = "../drift-core" }
-drift-tools = { path = "../drift-tools" }
+drift-tools = { path = "../drift-tools", default-features = false }
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]

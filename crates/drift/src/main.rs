@@ -7,10 +7,15 @@ pub mod acp_permission;
 pub mod acp_server;
 pub mod acp_ws;
 pub mod agents;
+#[cfg(feature = "chat")]
 pub mod chat;
+#[cfg(feature = "chat")]
 pub mod chat_color;
+#[cfg(feature = "chat")]
 pub mod chat_prompt;
+#[cfg(feature = "chat")]
 pub mod chat_render;
+#[cfg(feature = "chat")]
 pub mod claude_import;
 pub mod client_tool_invoker;
 pub mod config;
@@ -77,6 +82,7 @@ enum Commands {
     Acp(AcpArgs),
 
     /// Run an interactive terminal chat session (default when stdin is a terminal)
+    #[cfg(feature = "chat")]
     Chat(AcpArgs),
 
     /// Manage and run agent loops
@@ -375,6 +381,7 @@ async fn run_main() -> Result<(), Box<dyn Error>> {
     let common_args = cli.common_args;
     match cli.command {
         Some(Commands::Acp(args)) => run_acp(args).await,
+        #[cfg(feature = "chat")]
         Some(Commands::Chat(args)) => run_chat(args).await,
         Some(Commands::Loops(args)) => run_loops(args).await,
         Some(Commands::Mcp(args)) => run_mcp(args).await,
@@ -395,12 +402,23 @@ async fn run_main() -> Result<(), Box<dyn Error>> {
     }
 }
 
-/// True when stdin is a real terminal (a human is typing), false when it's
-/// piped (an ACP client is speaking JSON-RPC). Isolated in its own function
-/// so the dispatch logic in `run_main` stays a simple boolean branch.
+/// True when stdin is a real terminal (a human is typing) *and* this build
+/// includes the `chat` feature, false otherwise (piped stdin, an ACP client
+/// speaking JSON-RPC, or a build with chat mode compiled out entirely).
+/// Isolated in its own function so the dispatch logic in `run_main` stays a
+/// simple boolean branch.
+#[cfg(feature = "chat")]
 fn should_use_chat_mode() -> bool {
     use std::io::IsTerminal;
     std::io::stdin().is_terminal()
+}
+
+/// Without the `chat` feature there is no interactive REPL to fall back to
+/// even on a real terminal, so bare `drift` (and a terminal-attached `drift`
+/// with no subcommand) always runs ACP mode.
+#[cfg(not(feature = "chat"))]
+fn should_use_chat_mode() -> bool {
+    false
 }
 
 fn derive_project_name() -> String {
@@ -414,6 +432,10 @@ fn derive_project_name() -> String {
 /// session id to resume (i.e. what `--session` would have carried). Must run
 /// *after* any `--cwd` change so the session lands in the right project
 /// folder. A `None` input passes `session` through untouched.
+///
+/// Only used by chat mode (`--claude` is rejected outright in ACP mode --
+/// see `run_acp`), so this is gated with the `chat` feature.
+#[cfg(feature = "chat")]
 pub(crate) fn resolve_claude_migration(
     claude: Option<&str>,
     session: Option<String>,
@@ -722,8 +744,24 @@ async fn run_acp(args: AcpArgs) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+#[cfg(feature = "chat")]
 async fn run_chat(args: AcpArgs) -> Result<(), Box<dyn Error>> {
     chat::run_chat(args).await
+}
+
+/// Stand-in for [`run_chat`] when the `chat` feature is disabled: this
+/// build has no interactive REPL compiled in, so report that plainly.
+/// `should_use_chat_mode` never returns true in this build, so this is only
+/// reachable via the explicit `chat` subcommand -- which itself doesn't
+/// exist without this feature (see `Commands::Chat`'s own `#[cfg]`) -- so in
+/// practice this is unreachable, kept only so `run_main`'s single dispatch
+/// match doesn't need a second `#[cfg]`-gated arm.
+#[cfg(not(feature = "chat"))]
+#[allow(dead_code)]
+async fn run_chat(_args: AcpArgs) -> Result<(), Box<dyn Error>> {
+    Err("interactive chat mode requires the 'chat' feature, which this build of drift \
+         was compiled without"
+        .into())
 }
 
 async fn run_loops(args: LoopsArgs) -> Result<(), Box<dyn Error>> {
@@ -1327,6 +1365,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "chat")]
     fn parses_chat_subcommand_with_provider_and_model() {
         let cli = super::Cli::parse_from(["drift", "chat", "-p", "agnes", "-m", "agnes-2.0-flash"]);
         match cli.command {
