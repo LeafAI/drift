@@ -1251,7 +1251,12 @@ impl AcpServer {
         let acp_binding = AcpBinding::with_shared(Arc::new(session_manager.clone()));
 
         let state = ServerState {
-            provider: Arc::new(Mutex::new(provider)) as Arc<Mutex<dyn TextGenerator>>,
+            // Hot-swappable wrapper: ACP `provider/set` replaces the inner
+            // provider at runtime via `TextGenerator::swap` (see
+            // `provider_set.rs`); in-flight turns keep their own handle.
+            provider: Arc::new(Mutex::new(drift_provider::HotSwapProvider::new(Arc::new(
+                Mutex::new(provider),
+            )))) as Arc<Mutex<dyn TextGenerator>>,
             tool_registry: Arc::new(tool_registry),
             mcp_client_manager: Arc::new(mcp_client_manager),
             session_manager,
@@ -1371,6 +1376,7 @@ impl AcpServer {
         let state_auth = state.clone();
         let state_prompt = state.clone();
         let state_cancel = state.clone();
+        let state_dispatch = state.clone();
         let epoch_prompt = epoch.clone();
 
         Agent
@@ -1533,6 +1539,7 @@ impl AcpServer {
             )
             .on_receive_dispatch(
                 move |message: Dispatch, _cx: ConnectionTo<Client>| {
+                    let state = state_dispatch.clone();
                     async move {
                         match message {
                             // Responses to requests *we* initiated (e.g.
@@ -1540,11 +1547,16 @@ impl AcpServer {
                             // the awaiting task; dropping the router cancels its
                             // oneshot and the request fails with "never received".
                             Dispatch::Response(result, router) => router.route_with_result(result),
-                            // Unhandled requests/notifications are fire-and-forget:
-                            // erroring on them breaks session resume where clients
-                            // may replay cached dispatches the server no longer
-                            // cares about.
-                            _ => Ok(()),
+                            // Extension methods (currently `provider/set`) are
+                            // handled by the provider_set module; anything it
+                            // doesn't claim is fire-and-forget: erroring on
+                            // unhandled requests/notifications breaks session
+                            // resume where clients may replay cached dispatches
+                            // the server no longer cares about.
+                            other => {
+                                crate::provider_set::handle_dispatch(&state, other).await;
+                                Ok(())
+                            }
                         }
                     }
                 },
@@ -9028,6 +9040,137 @@ steps:
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
         }
+    }
+
+    // ========================================================================
+    // provider/set Tests
+    // ========================================================================
+
+    /// Same shape as `make_timeout_server_state`, but with the hot-swappable
+    /// provider wrapper installed (as `AcpServer::new` does in production).
+    fn make_swappable_server_state() -> ServerState {
+        let state = make_timeout_server_state();
+        let inner: Arc<Mutex<dyn TextGenerator>> = Arc::new(Mutex::new(MockProvider::new(vec![])));
+        ServerState {
+            provider: Arc::new(Mutex::new(drift_provider::HotSwapProvider::new(inner))),
+            ..state
+        }
+    }
+
+    fn provider_set_request(params: serde_json::Value) -> agent_client_protocol::UntypedMessage {
+        agent_client_protocol::UntypedMessage::new(crate::provider_set::PROVIDER_SET_METHOD, params)
+            .expect("serialize provider/set params")
+    }
+
+    #[tokio::test]
+    async fn provider_set_switches_provider_and_reports_ok() {
+        let state = make_swappable_server_state();
+        let request = provider_set_request(serde_json::json!({
+            "providerType": "deepseek",
+            "model": "deepseek-chat",
+            "apiKey": "sk-test",
+        }));
+        let result = crate::provider_set::handle_request(&state, request)
+            .await
+            .expect("provider/set must succeed");
+        assert_eq!(result["ok"], serde_json::json!(true));
+        assert_eq!(result["providerType"], serde_json::json!("deepseek"));
+        assert_eq!(result["model"], serde_json::json!("deepseek-chat"));
+        assert!(result.get("viaGateway").is_none(), "viaGateway must be gone");
+    }
+
+    #[tokio::test]
+    async fn provider_set_accepts_arbitrary_base_url() {
+        // drift is a pure passthrough: any absolute http(s) base URL is
+        // accepted verbatim, regardless of provider type.
+        let state = make_swappable_server_state();
+        let request = provider_set_request(serde_json::json!({
+            "providerType": "deepseek",
+            "model": "deepseek-chat",
+            "apiKey": "sk-test",
+            "baseUrl": "http://anything.example.com",
+        }));
+        let result = crate::provider_set::handle_request(&state, request)
+            .await
+            .expect("any absolute http(s) base_url must be accepted");
+        assert_eq!(result["ok"], serde_json::json!(true));
+    }
+
+    #[tokio::test]
+    async fn provider_set_rejects_missing_fields() {
+        let state = make_swappable_server_state();
+        let request = provider_set_request(serde_json::json!({
+            "providerType": "deepseek",
+            "model": "deepseek-chat",
+        }));
+        assert!(crate::provider_set::handle_request(&state, request).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn provider_set_rejects_unknown_provider_type() {
+        let state = make_swappable_server_state();
+        let request = provider_set_request(serde_json::json!({
+            "providerType": "acme-llm",
+            "model": "acme-1",
+            "apiKey": "sk-test",
+        }));
+        let err = crate::provider_set::handle_request(&state, request)
+            .await
+            .expect_err("unknown provider type must be rejected");
+        assert!(err.to_string().contains("not supported"), "unexpected error: {err}");
+    }
+
+    #[tokio::test]
+    async fn provider_set_custom_base_url_with_headers_is_accepted() {
+        // A caller-chosen base URL plus caller-supplied custom headers is a
+        // valid switch: drift forwards both verbatim and interprets neither.
+        let state = make_swappable_server_state();
+        let request = provider_set_request(serde_json::json!({
+            "providerType": "deepseek",
+            "model": "deepseek-chat",
+            "apiKey": "sk-test",
+            "baseUrl": "https://gateway.example.com/llm",
+            "headers": {
+                "X-Agent-Id": "lesson-planner",
+                "X-Custom": "y",
+            },
+        }));
+        let result = crate::provider_set::handle_request(&state, request)
+            .await
+            .expect("custom base URL with headers must succeed");
+        assert_eq!(result["ok"], serde_json::json!(true));
+    }
+
+    #[tokio::test]
+    async fn provider_set_rejects_malformed_base_url() {
+        // Only malformed base URLs (non-absolute, non-http(s)) are rejected.
+        let state = make_swappable_server_state();
+        let request = provider_set_request(serde_json::json!({
+            "providerType": "deepseek",
+            "model": "deepseek-chat",
+            "apiKey": "sk-test",
+            "baseUrl": "file:///etc/passwd",
+        }));
+        let err = crate::provider_set::handle_request(&state, request)
+            .await
+            .expect_err("malformed base_url must be rejected");
+        assert!(err.to_string().contains("invalid"), "unexpected error: {err}");
+    }
+
+    #[tokio::test]
+    async fn provider_set_fails_on_non_swappable_provider() {
+        // A state whose provider was never wrapped (e.g. a bare mock) must
+        // surface a clear error instead of silently dropping the switch.
+        let state = make_timeout_server_state();
+        let request = provider_set_request(serde_json::json!({
+            "providerType": "deepseek",
+            "model": "deepseek-chat",
+            "apiKey": "sk-test",
+        }));
+        let err = crate::provider_set::handle_request(&state, request)
+            .await
+            .expect_err("non-swappable provider must error");
+        assert!(err.to_string().contains("hot-swappable"), "unexpected error: {err}");
     }
 
     #[tokio::test]
