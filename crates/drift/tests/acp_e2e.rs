@@ -573,6 +573,246 @@ async fn acp_binary_initialize_new_session_and_prompt() {
     let _ = child.kill().await;
 }
 
+/// Proves `session/set_config_option` with `configId: "system_prompt"` -- the
+/// spec-standard ACP mechanism this drift build recognizes for replacing a
+/// session's live system prompt (there is no dedicated ACP method for this;
+/// see `AcpServer::SYSTEM_PROMPT_CONFIG_ID`'s doc for why this generic
+/// mechanism was chosen) -- actually takes effect: the *next* prompt turn's
+/// outgoing LLM request must carry the new prompt text, not the original one
+/// baked in at `session/new`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_binary_set_config_option_system_prompt_takes_effect_on_next_turn() {
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(chat_completion_body(MOCK_REPLY)))
+        .mount(&mock)
+        .await;
+
+    let home = TempDir::new().unwrap();
+    write_config(home.path(), &mock.uri());
+
+    let mut child = spawn_drift(home.path());
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+
+    send(&mut stdin, 1, "initialize", json!({ "protocolVersion": 1, "clientCapabilities": {} }))
+        .await;
+    let _: Value = read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(1))).then(|| v.get("result").cloned())?
+    })
+    .await;
+
+    let cwd = home.path().to_str().expect("temp path is utf-8");
+    send(&mut stdin, 2, "session/new", json!({ "cwd": cwd, "mcpServers": [] })).await;
+    let session_result: Value = read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(2))).then(|| v.get("result").cloned())?
+    })
+    .await;
+    let session_id = session_result["sessionId"].as_str().expect("sessionId").to_string();
+
+    // session/set_config_option: configId "system_prompt", a plain string
+    // value (no "type" field -- the spec's default ValueId shape).
+    let marker = "DRIFT_TEST_CUSTOM_SYSTEM_PROMPT_9f3a";
+    send(
+        &mut stdin,
+        3,
+        "session/set_config_option",
+        json!({ "sessionId": session_id, "configId": "system_prompt", "value": marker }),
+    )
+    .await;
+    let set_result: Value = read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(3))).then(|| v.get("result").cloned())?
+    })
+    .await;
+    assert!(set_result.is_object(), "set_config_option must return an object result");
+
+    // session/prompt: drives a turn, whose outgoing request should now carry
+    // the replaced system prompt instead of the default one baked in at
+    // session/new.
+    send(
+        &mut stdin,
+        4,
+        "session/prompt",
+        json!({ "sessionId": session_id, "prompt": [{ "type": "text", "text": "Hello" }] }),
+    )
+    .await;
+    let mut saw_reply = false;
+    let mut saw_stop = false;
+    while !(saw_reply && saw_stop) {
+        let (reply, stop): (bool, bool) = read_until(&mut reader, |v, raw| {
+            let reply = raw.contains(MOCK_REPLY);
+            let stop = v.get("id") == Some(&json!(4)) && v.get("result").is_some();
+            (reply || stop).then_some((reply, stop))
+        })
+        .await;
+        saw_reply |= reply;
+        saw_stop |= stop;
+    }
+    assert!(saw_reply && saw_stop, "the turn after set_config_option must still complete");
+
+    let requests = mock.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1, "only the session/prompt turn calls the LLM");
+    let body = String::from_utf8_lossy(&requests[0].body);
+    assert!(
+        body.contains(marker),
+        "the outgoing request must carry the replaced system prompt; body: {body}"
+    );
+
+    drop(stdin);
+    let _ = child.kill().await;
+}
+
+/// Proves `initialize`'s response advertises the `system_prompt`
+/// `session/set_config_option` id in `_meta.configOptions`, so a
+/// drift-aware client can discover it without prior knowledge (there is no
+/// formal v1 `SessionConfigOption` list on `InitializeResponse` itself --
+/// see `AcpServer::advertised_config_options_meta`'s doc for why `_meta` is
+/// used here instead).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_binary_initialize_advertises_system_prompt_config_option() {
+    let mock = MockServer::start().await;
+    let home = TempDir::new().unwrap();
+    write_config(home.path(), &mock.uri());
+
+    let mut child = spawn_drift(home.path());
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+
+    send(&mut stdin, 1, "initialize", json!({ "protocolVersion": 1, "clientCapabilities": {} }))
+        .await;
+    let init_result: Value = read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(1))).then(|| v.get("result").cloned())?
+    })
+    .await;
+
+    let config_options = init_result["_meta"]["configOptions"]
+        .as_array()
+        .expect("_meta.configOptions must be an array");
+    let system_prompt_entry = config_options
+        .iter()
+        .find(|e| e["id"] == "system_prompt")
+        .expect("system_prompt config id must be advertised");
+    assert_eq!(system_prompt_entry["type"], "string");
+
+    drop(stdin);
+    let _ = child.kill().await;
+}
+
+/// Proves the model can update the session's title itself by calling the
+/// `session_info_update` special tool: drives a real two-cycle turn where
+/// cycle 1's mocked response calls `session_info_update` with a title, and
+/// asserts (a) a `session/update` notification with `sessionUpdate:
+/// "session_info_update"` and the new title is sent to the client, and (b)
+/// the title is durably persisted -- a fresh `session/list` call (a new
+/// connection, simulating a client reconnect) reports it too, not just the
+/// live notification.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_binary_model_can_update_session_title_via_session_info_update() {
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .and(body_string_contains("call_siu_1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(chat_completion_body(MOCK_REPLY)))
+        .with_priority(1)
+        .mount(&mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(tool_call_completion_body(
+            "call_siu_1",
+            "session_info_update",
+            "{\"title\":\"Investigate flaky login test\"}",
+        )))
+        .mount(&mock)
+        .await;
+
+    // Persistence must be enabled for the title to survive across the
+    // session/list call below, which asks a *second*, freshly spawned
+    // process (a different persisted store lookup) rather than the same
+    // in-memory session.
+    let home = TempDir::new().unwrap();
+    write_config(home.path(), &mock.uri());
+
+    let mut child = spawn_drift_persistent(home.path());
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+
+    send(&mut stdin, 1, "initialize", json!({ "protocolVersion": 1, "clientCapabilities": {} }))
+        .await;
+    let _: Value = read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(1))).then(|| v.get("result").cloned())?
+    })
+    .await;
+
+    let cwd = home.path().to_str().expect("temp path is utf-8");
+    send(&mut stdin, 2, "session/new", json!({ "cwd": cwd, "mcpServers": [] })).await;
+    let session_result: Value = read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(2))).then(|| v.get("result").cloned())?
+    })
+    .await;
+    let session_id = session_result["sessionId"].as_str().expect("sessionId").to_string();
+
+    send(
+        &mut stdin,
+        3,
+        "session/prompt",
+        json!({ "sessionId": session_id, "prompt": [{ "type": "text", "text": "help me debug this" }] }),
+    )
+    .await;
+
+    // Watch for the session_info_update notification and the final stop in
+    // whichever order they arrive.
+    let mut saw_info_update = false;
+    let mut saw_stop = false;
+    while !(saw_info_update && saw_stop) {
+        let (info_update, stop): (bool, bool) = read_until(&mut reader, |v, _raw| {
+            let info_update = v.get("method") == Some(&json!("session/update"))
+                && v["params"]["update"]["sessionUpdate"] == json!("session_info_update");
+            let stop = v.get("id") == Some(&json!(3)) && v.get("result").is_some();
+            (info_update || stop).then_some((info_update, stop))
+        })
+        .await;
+        saw_info_update |= info_update;
+        saw_stop |= stop;
+    }
+    assert!(saw_info_update, "a session_info_update notification must be sent to the client");
+    assert!(saw_stop, "the turn must still complete normally");
+
+    drop(stdin);
+    let _ = child.kill().await;
+
+    // Persistence check: a fresh process's session/list must report the new
+    // title, proving it was actually written to disk metadata, not just
+    // announced live over the notification channel.
+    let mut child2 = spawn_drift_persistent(home.path());
+    let mut stdin2 = child2.stdin.take().expect("stdin");
+    let mut reader2 = BufReader::new(child2.stdout.take().expect("stdout"));
+    send(&mut stdin2, 1, "initialize", json!({ "protocolVersion": 1, "clientCapabilities": {} }))
+        .await;
+    let _: Value = read_until(&mut reader2, |v, _| {
+        (v.get("id") == Some(&json!(1))).then(|| v.get("result").cloned())?
+    })
+    .await;
+    send(&mut stdin2, 2, "session/list", json!({})).await;
+    let list_result: Value = read_until(&mut reader2, |v, _| {
+        (v.get("id") == Some(&json!(2))).then(|| v.get("result").cloned())?
+    })
+    .await;
+    let sessions = list_result["sessions"].as_array().expect("sessions array");
+    let entry = sessions
+        .iter()
+        .find(|s| s["sessionId"] == session_id)
+        .expect("the session must still be listed");
+    assert_eq!(
+        entry["title"], "Investigate flaky login test",
+        "the persisted title must reflect the session_info_update call"
+    );
+
+    drop(stdin2);
+    let _ = child2.kill().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn acp_binary_drives_multi_cycle_tool_calling_loop() {
     // 1. Deterministic mock LLM that answers the SAME endpoint differently

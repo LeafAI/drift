@@ -866,6 +866,24 @@ impl SessionManager {
         Ok(())
     }
 
+    /// Sets the session's human-readable title (`SessionMetadata.name`) in
+    /// persistent metadata, so it survives a restart and is reflected on the
+    /// next `session/list`. The in-memory `Session.name` is deliberately left
+    /// untouched: `session/list` (`list_persisted_sessions`) always reads
+    /// straight from disk metadata rather than the in-memory session, so
+    /// keeping both in sync would add state with no observable effect. A
+    /// session with no persistent store (e.g. `--no-session-persistence`)
+    /// silently no-ops, matching every other `set_session_*` setter here.
+    pub async fn set_session_title(&self, id: &SessionId, title: String) -> Result<(), CoreError> {
+        let sessions = self.sessions.read().await;
+        let session = sessions.get(id).ok_or_else(|| CoreError::SessionNotFound(id.0.clone()))?;
+        if let Some(ref store) = session.store {
+            let metadata = store.load_metadata()?;
+            store.write_metadata(&SessionMetadata { name: title, ..metadata })?;
+        }
+        Ok(())
+    }
+
     /// Sets a configuration option for the session in persistent metadata.
     pub async fn set_session_config_option(
         &self,
@@ -1986,6 +2004,48 @@ steps:
         let content = std::fs::read_to_string(&metadata_path).unwrap();
         assert!(content.contains("temperature"));
         assert!(content.contains("0.7"));
+    }
+
+    #[tokio::test]
+    async fn test_set_session_title() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager =
+            SessionManager::with_persistence(dir.path().to_path_buf(), "test-project".to_string());
+
+        let session = manager.create_session("ACP Session".to_string()).await;
+
+        manager.set_session_title(&session.id, "Fix the login bug".to_string()).await.unwrap();
+
+        let session_dir = dir.path().join("sessions").join("test-project").join(&session.id.0);
+        let metadata_path = session_dir.join("metadata.json");
+        let content = std::fs::read_to_string(&metadata_path).unwrap();
+        assert!(content.contains("Fix the login bug"));
+        // The old placeholder title must actually be replaced, not merely
+        // appended alongside it.
+        assert!(!content.contains("\"name\":\"ACP Session\""));
+    }
+
+    #[tokio::test]
+    async fn test_set_session_title_reflected_in_list_persisted_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager =
+            SessionManager::with_persistence(dir.path().to_path_buf(), "test-project".to_string());
+
+        let session =
+            manager.create_session_with_id("title-list-test", "ACP Session".to_string()).await;
+        manager.set_session_title(&session.id, "Renamed Title".to_string()).await.unwrap();
+
+        let listed = manager.list_persisted_sessions().await.unwrap();
+        let entry = listed.iter().find(|m| m.id == "title-list-test").expect("session listed");
+        assert_eq!(entry.name, "Renamed Title");
+    }
+
+    #[tokio::test]
+    async fn test_set_session_title_without_persistence() {
+        let manager = SessionManager::new();
+        let session = manager.create_session("No Persist Title".to_string()).await;
+        let result = manager.set_session_title(&session.id, "New Title".to_string()).await;
+        assert!(result.is_ok());
     }
 
     #[tokio::test]

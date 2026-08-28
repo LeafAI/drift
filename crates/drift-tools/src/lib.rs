@@ -481,20 +481,28 @@ pub const COMPACT_TOOL_NAME: &str = "compact";
 pub const SCHEDULE_WAKEUP_TOOL_NAME: &str = "schedule_wakeup";
 /// Tool name surfaced to the LLM for the background website-crawl tool.
 pub const WEB_CRAWL_TOOL_NAME: &str = "web_crawl";
+/// Tool name surfaced to the LLM for the session-metadata-update tool.
+/// Named after ACP's own `SessionInfoUpdate` type (the `session/update`
+/// notification variant this tool ultimately triggers), not `session_update`
+/// (too easily confused with the generic `session/update` notification
+/// method itself, which covers far more than metadata).
+pub const SESSION_INFO_UPDATE_TOOL_NAME: &str = "session_info_update";
 
 /// True for tools intercepted in the loop rather than run through the normal
 /// synchronous `ToolRegistry` dispatch path. Most of these (`ask_user`,
-/// `plan`, `compact`, `schedule_wakeup`) are schema-only and have no
-/// `ToolRegistry` entry at all. `web_crawl` is the exception: it stays
-/// registered in the `ToolRegistry` as before (so its normal permission
-/// checks and schema still apply), but is intercepted here so its actual
-/// execution can be spawned in the background instead of blocking the turn.
+/// `plan`, `compact`, `schedule_wakeup`, `session_info_update`) are
+/// schema-only and have no `ToolRegistry` entry at all. `web_crawl` is the
+/// exception: it stays registered in the `ToolRegistry` as before (so its
+/// normal permission checks and schema still apply), but is intercepted here
+/// so its actual execution can be spawned in the background instead of
+/// blocking the turn.
 pub fn is_special_tool(name: &str) -> bool {
     name == ASK_USER_TOOL_NAME
         || name == PLAN_TOOL_NAME
         || name == COMPACT_TOOL_NAME
         || name == SCHEDULE_WAKEUP_TOOL_NAME
         || name == WEB_CRAWL_TOOL_NAME
+        || name == SESSION_INFO_UPDATE_TOOL_NAME
 }
 
 pub fn compact_tool_description() -> &'static str {
@@ -614,6 +622,28 @@ pub fn schedule_wakeup_tool_schema() -> serde_json::Value {
             }
         },
         "required": ["reason", "prompt"],
+        "additionalProperties": false
+    })
+}
+
+pub fn session_info_update_tool_description() -> &'static str {
+    "Update this session's metadata visible to the client -- currently its \
+     title. Call this once you understand what the session/task is about \
+     (e.g. after reading the user's first request), so the client can show \
+     a meaningful session name instead of a generic placeholder. Safe to \
+     call again later if the focus of the session changes significantly. \
+     Omit a field to leave it unchanged."
+}
+
+pub fn session_info_update_tool_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "properties": {
+            "title": {
+                "type": "string",
+                "description": "Short human-readable title summarizing this session, e.g. \"Fix login redirect bug\". Keep it concise (a few words to a short phrase)."
+            }
+        },
         "additionalProperties": false
     })
 }
