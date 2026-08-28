@@ -11,10 +11,10 @@ use agent_client_protocol::schema::v1::{
     InitializeRequest, InitializeResponse, ListSessionsRequest, ListSessionsResponse,
     LoadSessionRequest, LoadSessionResponse, McpServer, NewSessionRequest, NewSessionResponse,
     PromptRequest, PromptResponse, ResumeSessionRequest, ResumeSessionResponse,
-    SessionCapabilities, SessionCloseCapabilities, SessionId, SessionInfo, SessionListCapabilities,
-    SessionNotification, SessionResumeCapabilities, SessionUpdate, SetSessionConfigOptionRequest,
-    SetSessionConfigOptionResponse, SetSessionModeRequest, SetSessionModeResponse, StopReason,
-    TextContent, UsageUpdate,
+    SessionCapabilities, SessionCloseCapabilities, SessionId, SessionInfo, SessionInfoUpdate,
+    SessionListCapabilities, SessionNotification, SessionResumeCapabilities, SessionUpdate,
+    SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, SetSessionModeRequest,
+    SetSessionModeResponse, StopReason, TextContent, UsageUpdate,
 };
 use agent_client_protocol::schema::v1::{
     CancelNotification, Content as AcpContent, ToolCall as AcpToolCall, ToolCallContent,
@@ -757,6 +757,24 @@ fn send_tool_call_completed(
     let notification = SessionNotification::new(
         SessionId::new(session_id.0.clone()),
         SessionUpdate::ToolCallUpdate(update),
+    );
+    let _ = sink.send(notification);
+}
+
+/// Emits a `session_info_update` session update reporting a new title for
+/// `session_id`, in response to the `session_info_update` tool. No-op when no
+/// notification sink is wired (e.g. a workflow step with no live ACP
+/// connection) -- the persisted metadata write in the caller still applies
+/// either way, so the title is not lost, just not announced live.
+fn send_session_info_update(
+    session_id: &DriftSessionId,
+    title: &str,
+    sink: &Option<tokio::sync::mpsc::UnboundedSender<SessionNotification>>,
+) {
+    let Some(sink) = sink else { return };
+    let notification = SessionNotification::new(
+        SessionId::new(session_id.0.clone()),
+        SessionUpdate::SessionInfoUpdate(SessionInfoUpdate::new().title(title.to_string())),
     );
     let _ = sink.send(notification);
 }
@@ -1645,6 +1663,18 @@ impl AcpServer {
                 tool_names.into_iter().map(serde_json::Value::String).collect(),
             ),
         );
+        // Advertises drift-specific `session/set_config_option` config ids
+        // this build recognizes -- currently just `system_prompt` (see
+        // `Self::SYSTEM_PROMPT_CONFIG_ID`'s doc). Not a formal v1
+        // `SessionConfigOption` list (that type's `SessionConfigKind` only
+        // has `select`/`boolean` shapes, no freeform text, and the field
+        // only exists on `NewSessionResponse`/`LoadSessionResponse`/
+        // `ResumeSessionResponse` in this schema version anyway, not
+        // `InitializeResponse`) -- surfaced here, once, via the same `_meta`
+        // extensibility mechanism already used for `model`/`tools` above, so
+        // a drift-aware client can discover it without per-session
+        // boilerplate.
+        meta.insert("configOptions".to_string(), Self::advertised_config_options_meta());
 
         let _ = responder.respond(
             InitializeResponse::new(req.protocol_version)
@@ -1655,6 +1685,21 @@ impl AcpServer {
                 )
                 .meta(meta),
         );
+    }
+
+    /// Describes drift-specific `session/set_config_option` config ids for
+    /// `_meta.configOptions` in `initialize`'s response. Each entry mirrors
+    /// the shape of a v1 `SessionConfigOption` closely enough to be
+    /// recognizable (`id`/`name`/`description`/`type`) without literally
+    /// being one, since that type has no freeform-text variant.
+    fn advertised_config_options_meta() -> serde_json::Value {
+        serde_json::json!([{
+            "id": Self::SYSTEM_PROMPT_CONFIG_ID,
+            "name": "System prompt",
+            "description": "Replaces this session's active system prompt. Set via \
+                session/set_config_option with a plain string value (no 'type' field).",
+            "type": "string",
+        }])
     }
 
     /// Sorted tool names for the initialize `_meta.tools` list: built-in
@@ -2026,7 +2071,23 @@ impl AcpServer {
         let _ = responder.respond(SetSessionModeResponse::new());
     }
 
-    /// Handles session/set_config_option — updates a config value in persistent metadata.
+    /// Drift-specific `session/set_config_option` config id: replaces the
+    /// session's active system prompt (the same operation `/agent:` mid-session
+    /// switching performs) with the request's freeform string value. Not part
+    /// of the ACP spec's own vocabulary -- `config_id` is an opaque agent-defined
+    /// string -- but reuses the spec-standard `session/set_config_option`
+    /// request rather than a custom extension method, so any ACP client can
+    /// invoke it once it knows the id (advertised out of band, e.g. in the
+    /// agent's own docs, since v1's `SessionConfigKind` has no freeform-text
+    /// option shape to formally advertise it as a discoverable config option).
+    const SYSTEM_PROMPT_CONFIG_ID: &str = "system_prompt";
+
+    /// Handles session/set_config_option — updates a config value in persistent
+    /// metadata, with one special case: `config_id: "system_prompt"` replaces
+    /// the session's live active system prompt (see
+    /// [`Self::SYSTEM_PROMPT_CONFIG_ID`]) instead of being stored as an opaque
+    /// metadata key/value pair, since a system prompt needs to actually take
+    /// effect on the next turn, not just be recorded.
     async fn handle_set_config_option(
         state: ServerState,
         req: SetSessionConfigOptionRequest,
@@ -2042,12 +2103,25 @@ impl AcpServer {
             .map(ToString::to_string)
             .or_else(|| req.value.as_bool().map(|b| b.to_string()))
             .unwrap_or_default();
-        info!("Setting config option for session {}: {} = {}", session_id.0, config_id, value);
 
-        if let Err(e) =
-            state.session_manager.set_session_config_option(&session_id, &config_id, &value).await
-        {
-            tracing::warn!("Failed to set config option for session {}: {}", session_id.0, e);
+        if config_id == Self::SYSTEM_PROMPT_CONFIG_ID {
+            info!("Switching system prompt for session {} via set_config_option", session_id.0);
+            if let Err(e) = Self::switch_session_system_prompt(&state, &session_id, &value).await {
+                tracing::warn!(
+                    "Failed to switch system prompt for session {}: {}",
+                    session_id.0,
+                    e
+                );
+            }
+        } else {
+            info!("Setting config option for session {}: {} = {}", session_id.0, config_id, value);
+            if let Err(e) = state
+                .session_manager
+                .set_session_config_option(&session_id, &config_id, &value)
+                .await
+            {
+                tracing::warn!("Failed to set config option for session {}: {}", session_id.0, e);
+            }
         }
         // Return empty config list: we store arbitrary key-value pairs in metadata
         // but have no predefined config schema to populate SessionConfigOption structs.
@@ -3725,6 +3799,34 @@ impl AcpServer {
                     id: tc.id.clone(),
                 }
             }
+            n if n == drift_tools::SESSION_INFO_UPDATE_TOOL_NAME => {
+                let title = tc.arguments.get("title").and_then(|v| v.as_str());
+                let Some(title) = title else {
+                    // Nothing to update -- every field is optional, but an
+                    // empty call is still a no-op the model should learn
+                    // from rather than silently succeed at doing nothing.
+                    return err_result(
+                        "session_info_update requires at least one field (e.g. 'title')"
+                            .to_string(),
+                    );
+                };
+                if let Err(e) =
+                    state.session_manager.set_session_title(session_id, title.to_string()).await
+                {
+                    tracing::warn!(
+                        "Failed to persist session title for session {}: {}",
+                        session_id.0,
+                        e
+                    );
+                }
+                send_session_info_update(session_id, title, usage_sink);
+                ToolResult {
+                    name: tc.name.clone(),
+                    content: serde_json::json!({ "updated": ["title"] }),
+                    is_error: false,
+                    id: tc.id.clone(),
+                }
+            }
             _ => err_result(format!("not a special tool: {}", tc.name)),
         }
     }
@@ -5203,6 +5305,19 @@ impl AcpServer {
                 drift_tools::SCHEDULE_WAKEUP_TOOL_NAME.to_string(),
                 drift_tools::schedule_wakeup_tool_description().to_string(),
                 schedule_wakeup_schema,
+                |_input| Ok(serde_json::json!({ "note": "intercepted" }).to_string()),
+            ));
+        }
+        if filter.is_none_or(|names| {
+            names.iter().any(|n| n == drift_tools::SESSION_INFO_UPDATE_TOOL_NAME)
+        }) {
+            let session_info_update_schema: schemars::Schema =
+                serde_json::from_value(drift_tools::session_info_update_tool_schema())
+                    .expect("session_info_update schema is valid");
+            tool_list.add_tool(drift_provider::create_aisdk_tool(
+                drift_tools::SESSION_INFO_UPDATE_TOOL_NAME.to_string(),
+                drift_tools::session_info_update_tool_description().to_string(),
+                session_info_update_schema,
                 |_input| Ok(serde_json::json!({ "note": "intercepted" }).to_string()),
             ));
         }
@@ -12404,6 +12519,18 @@ steps:
         assert_eq!(names, sorted, "names sorted");
     }
 
+    #[test]
+    fn advertised_config_options_meta_documents_the_system_prompt_config_id() {
+        let meta = AcpServer::advertised_config_options_meta();
+        let entries = meta.as_array().expect("configOptions must be a JSON array");
+        let system_prompt =
+            entries.iter().find(|e| e["id"] == AcpServer::SYSTEM_PROMPT_CONFIG_ID).expect(
+                "the system_prompt config id must be advertised in initialize's _meta.configOptions",
+            );
+        assert_eq!(system_prompt["type"], "string");
+        assert!(system_prompt["description"].as_str().unwrap().contains("set_config_option"));
+    }
+
     #[tokio::test]
     async fn connect_acp_mcp_servers_connects_stdio_and_http_skips_others() {
         use agent_client_protocol::schema::v1::{HttpHeader, McpServerHttp, McpServerStdio};
@@ -14848,6 +14975,132 @@ steps:
         assert!(!result.is_error, "ask_user must succeed: {:?}", result.content);
         assert_eq!(result.content["answer"], "Fast");
         assert!(result.content["extra"].is_null());
+    }
+
+    // ========================================================================
+    // session_info_update special-tool tests
+    // ========================================================================
+
+    /// Builds a minimal [`ServerState`] backed by a persisted
+    /// [`SessionManager`] (unlike most test states here, which use an
+    /// in-memory-only manager) so `set_session_title`'s metadata write has
+    /// somewhere to actually land, and creates one session in it.
+    async fn make_state_with_persisted_session(
+        dir: &std::path::Path,
+    ) -> (ServerState, drift_core::Session) {
+        let session_manager = SessionManager::with_persistence(
+            dir.to_path_buf(),
+            "session-info-update-test".to_string(),
+        );
+        let session = session_manager.create_session("ACP Session".to_string()).await;
+        let provider: Arc<tokio::sync::Mutex<dyn TextGenerator>> =
+            Arc::new(tokio::sync::Mutex::new(MockProvider::new(vec![])));
+        let state = ServerState {
+            provider,
+            tool_registry: Arc::new(ToolRegistry::new()),
+            mcp_client_manager: Arc::new(McpClientManager::new()),
+            session_manager: session_manager.clone(),
+            acp_binding: AcpBinding::with_shared(Arc::new(session_manager.clone())),
+            workflow_definition: None,
+            preload_session_id: None,
+            stream: false,
+            compaction: CompactionConfig::default(),
+            context_window: 0,
+            cancellations: Default::default(),
+            connections: Default::default(),
+            turn_timeout: None,
+            model: String::new(),
+            permissions: Default::default(),
+            system_prompt: String::new(),
+            memory: MemoryBinding::empty(),
+            tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+            hooks: Default::default(),
+            requires_reasoning_content_field: false,
+            default_tool_timeout: Duration::from_secs(30),
+            client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
+            client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            active_wakeups: Default::default(),
+        };
+        (state, session)
+    }
+
+    #[tokio::test]
+    async fn session_info_update_persists_title_and_notifies_the_client() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, session) = make_state_with_persisted_session(dir.path()).await;
+
+        let tc = drift_provider::ToolCall {
+            id: Some("call-1".into()),
+            name: drift_tools::SESSION_INFO_UPDATE_TOOL_NAME.to_string(),
+            arguments: serde_json::json!({ "title": "Fix the login bug" }),
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<SessionNotification>();
+
+        let result =
+            AcpServer::execute_special_tool(&state, &session.id, &None, &Some(tx), None, &tc).await;
+
+        assert!(!result.is_error, "session_info_update must succeed: {:?}", result.content);
+        assert_eq!(result.content["updated"], serde_json::json!(["title"]));
+
+        // Persisted metadata actually changed.
+        let listed = state.session_manager.list_persisted_sessions().await.unwrap();
+        let entry = listed.iter().find(|m| m.id == session.id.0).expect("session listed");
+        assert_eq!(entry.name, "Fix the login bug");
+
+        // The client was notified live via SessionInfoUpdate, not just on a
+        // later session/list.
+        let notification = rx.try_recv().expect("a SessionInfoUpdate notification must be sent");
+        match notification.update {
+            SessionUpdate::SessionInfoUpdate(update) => {
+                assert_eq!(
+                    update.title,
+                    agent_client_protocol::schema::MaybeUndefined::Value(
+                        "Fix the login bug".to_string()
+                    )
+                );
+            }
+            other => panic!("expected SessionInfoUpdate, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn session_info_update_requires_at_least_one_field() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, session) = make_state_with_persisted_session(dir.path()).await;
+
+        let tc = drift_provider::ToolCall {
+            id: Some("call-1".into()),
+            name: drift_tools::SESSION_INFO_UPDATE_TOOL_NAME.to_string(),
+            arguments: serde_json::json!({}),
+        };
+
+        let result =
+            AcpServer::execute_special_tool(&state, &session.id, &None, &None, None, &tc).await;
+
+        assert!(result.is_error, "an empty session_info_update call must be a structured error");
+    }
+
+    #[tokio::test]
+    async fn session_info_update_without_a_sink_still_persists_the_title() {
+        // No live notification channel wired (e.g. a workflow step with no
+        // ACP connection) -- send_session_info_update must no-op cleanly,
+        // but the persisted metadata write must still happen.
+        let dir = tempfile::tempdir().unwrap();
+        let (state, session) = make_state_with_persisted_session(dir.path()).await;
+
+        let tc = drift_provider::ToolCall {
+            id: Some("call-1".into()),
+            name: drift_tools::SESSION_INFO_UPDATE_TOOL_NAME.to_string(),
+            arguments: serde_json::json!({ "title": "Background task title" }),
+        };
+
+        let result =
+            AcpServer::execute_special_tool(&state, &session.id, &None, &None, None, &tc).await;
+
+        assert!(!result.is_error, "must succeed even with no notification sink: {result:?}");
+        let listed = state.session_manager.list_persisted_sessions().await.unwrap();
+        let entry = listed.iter().find(|m| m.id == session.id.0).expect("session listed");
+        assert_eq!(entry.name, "Background task title");
     }
 
     // ========================================================================
