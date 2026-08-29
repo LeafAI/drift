@@ -224,14 +224,22 @@ impl UserPrompter for AcpUserPrompter {
 pub type SessionOverlay = Arc<Mutex<SessionPermissionOverlay>>;
 /// Map of session id -> overlay handle.
 pub type SessionOverlays = Arc<Mutex<HashMap<String, SessionOverlay>>>;
+/// Map of session id -> a `session/set_mode`-installed permission mode
+/// override, taking priority over [`PermissionRuntime::mode`] for that
+/// session only. In-memory only, mirroring [`SessionOverlays`] -- a session
+/// resumed in a fresh process reverts to the configured default mode.
+pub type SessionModeOverrides = Arc<Mutex<HashMap<String, PermissionMode>>>;
 
-/// Per-server permission runtime: the enforcement mode, the gap-classification
-/// base policy, and the per-session overlays.
+/// Per-server permission runtime: the default enforcement mode (from
+/// `config.yaml`, applied to a session that never called `session/set_mode`),
+/// the gap-classification base policy, the per-session overlays, and the
+/// per-session mode overrides `session/set_mode` installs.
 #[derive(Clone)]
 pub struct PermissionRuntime {
     pub mode: PermissionMode,
     pub base: PermissionSet,
     pub overlays: SessionOverlays,
+    pub mode_overrides: SessionModeOverrides,
 }
 
 impl Default for PermissionRuntime {
@@ -240,13 +248,19 @@ impl Default for PermissionRuntime {
             mode: PermissionMode::Enforce,
             base: PermissionSet::new(),
             overlays: Arc::new(Mutex::new(HashMap::new())),
+            mode_overrides: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 }
 
 impl PermissionRuntime {
     pub fn new(mode: PermissionMode, base: PermissionSet) -> Self {
-        Self { mode, base, overlays: Arc::new(Mutex::new(HashMap::new())) }
+        Self {
+            mode,
+            base,
+            overlays: Arc::new(Mutex::new(HashMap::new())),
+            mode_overrides: Arc::new(Mutex::new(HashMap::new())),
+        }
     }
 
     /// Returns the overlay for `session_id`, creating an empty one on first use.
@@ -257,9 +271,27 @@ impl PermissionRuntime {
             .clone()
     }
 
-    /// Drops a session's overlay (called on session close).
+    /// The permission mode actually in effect for `session_id`: its
+    /// `session/set_mode` override if one was installed, otherwise the
+    /// server-wide configured default (`self.mode`). Every call site that
+    /// used to read `state.permissions.mode` directly should read this
+    /// instead, so `session/set_mode` genuinely changes enforcement rather
+    /// than only updating a cosmetic label.
+    pub async fn effective_mode(&self, session_id: &str) -> PermissionMode {
+        self.mode_overrides.lock().await.get(session_id).copied().unwrap_or(self.mode)
+    }
+
+    /// Installs a `session/set_mode` override for `session_id`, taking
+    /// priority over the configured default for the rest of the session (or
+    /// until overridden again). In-memory only -- see [`SessionModeOverrides`].
+    pub async fn set_mode_override(&self, session_id: &str, mode: PermissionMode) {
+        self.mode_overrides.lock().await.insert(session_id.to_string(), mode);
+    }
+
+    /// Drops a session's overlay and mode override (called on session close).
     pub async fn remove(&self, session_id: &str) {
         self.overlays.lock().await.remove(session_id);
+        self.mode_overrides.lock().await.remove(session_id);
     }
 }
 
@@ -372,5 +404,45 @@ mod tests {
         // After removal a fresh overlay has no state.
         let a3 = rt.overlay_for("s1").await;
         assert!(a3.lock().await.granted.is_empty());
+    }
+
+    // ========================================================================
+    // per-session permission-mode override tests
+    // ========================================================================
+
+    #[tokio::test]
+    async fn effective_mode_falls_back_to_the_configured_default_with_no_override() {
+        let rt = PermissionRuntime::new(PermissionMode::Enforce, PermissionSet::new());
+        assert_eq!(rt.effective_mode("s1").await, PermissionMode::Enforce);
+    }
+
+    #[tokio::test]
+    async fn set_mode_override_takes_priority_over_the_configured_default() {
+        let rt = PermissionRuntime::new(PermissionMode::Enforce, PermissionSet::new());
+        rt.set_mode_override("s1", PermissionMode::Plan).await;
+        assert_eq!(rt.effective_mode("s1").await, PermissionMode::Plan);
+        // A different, unrelated session is unaffected.
+        assert_eq!(rt.effective_mode("s2").await, PermissionMode::Enforce);
+    }
+
+    #[tokio::test]
+    async fn set_mode_override_can_be_changed_again() {
+        let rt = PermissionRuntime::new(PermissionMode::Enforce, PermissionSet::new());
+        rt.set_mode_override("s1", PermissionMode::Bypass).await;
+        assert_eq!(rt.effective_mode("s1").await, PermissionMode::Bypass);
+        rt.set_mode_override("s1", PermissionMode::Ask).await;
+        assert_eq!(rt.effective_mode("s1").await, PermissionMode::Ask);
+    }
+
+    #[tokio::test]
+    async fn remove_clears_the_mode_override_too() {
+        let rt = PermissionRuntime::new(PermissionMode::Enforce, PermissionSet::new());
+        rt.set_mode_override("s1", PermissionMode::Plan).await;
+        rt.remove("s1").await;
+        assert_eq!(
+            rt.effective_mode("s1").await,
+            PermissionMode::Enforce,
+            "removing a session must revert it to the configured default mode"
+        );
     }
 }

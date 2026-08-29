@@ -142,7 +142,7 @@ pub struct DriftConfig {
 ///   on the client's actual answer; drift auto-resolves the gap as allowed
 ///   itself. Distinguishes "hidden" (`Bypass`) from "shown but not gating"
 ///   (`AutoApprove`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PermissionMode {
     #[default]
@@ -190,6 +190,81 @@ impl PermissionMode {
     pub fn auto_approves(self) -> bool {
         self == Self::AutoApprove
     }
+
+    /// The stable identifier this mode is exchanged as over ACP
+    /// (`session/set_mode`'s `modeId`, and the `id` field of each
+    /// `SessionMode` this build advertises in `SessionModeState`). Matches
+    /// the same snake_case spelling `config.yaml`'s `permissions.mode`
+    /// already uses, so a client and a config file agree on one vocabulary.
+    pub fn wire_id(self) -> &'static str {
+        match self {
+            Self::Enforce => "enforce",
+            Self::Ask => "ask",
+            Self::Bypass => "bypass",
+            Self::Plan => "plan",
+            Self::AutoApprove => "auto_approve",
+        }
+    }
+
+    /// Parses a `session/set_mode` `modeId` string back into a
+    /// [`PermissionMode`]. `None` for anything outside the five ids
+    /// [`Self::wire_id`] produces -- callers reject an unknown id rather
+    /// than silently falling back to a default, so a client typo doesn't
+    /// masquerade as a real mode switch.
+    pub fn from_wire_id(id: &str) -> Option<Self> {
+        match id {
+            "enforce" => Some(Self::Enforce),
+            "ask" => Some(Self::Ask),
+            "bypass" => Some(Self::Bypass),
+            "plan" => Some(Self::Plan),
+            "auto_approve" => Some(Self::AutoApprove),
+            _ => None,
+        }
+    }
+
+    /// Human-readable name for this mode, for the `name` field of the
+    /// `SessionMode` this build advertises in `SessionModeState`.
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Enforce => "Enforce",
+            Self::Ask => "Ask",
+            Self::Bypass => "Bypass",
+            Self::Plan => "Plan",
+            Self::AutoApprove => "Auto-approve",
+        }
+    }
+
+    /// One-sentence description for the `SessionMode` this build advertises
+    /// in `SessionModeState`, shown by clients that render mode pickers.
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Enforce => "A permission matching neither allow nor deny is denied outright.",
+            Self::Ask => {
+                "A permission gap prompts the client interactively via \
+                 session/request_permission."
+            }
+            Self::Bypass => {
+                "Every permission check is skipped entirely; nothing is ever denied \
+                 or prompted."
+            }
+            Self::Plan => {
+                "Read/inspect proceeds uninterrupted; any mutating action is denied \
+                 outright, never prompted."
+            }
+            Self::AutoApprove => {
+                "A permission gap still notifies the client via \
+                 session/request_permission, but the call proceeds without waiting \
+                 for a reply."
+            }
+        }
+    }
+
+    /// All five modes, in the fixed order they are advertised in
+    /// `SessionModeState.available_modes` -- least to most permissive by
+    /// intent, not alphabetical, so a client rendering them in this order
+    /// presents a sensible progression.
+    pub const ALL: [PermissionMode; 5] =
+        [Self::Enforce, Self::Ask, Self::Plan, Self::AutoApprove, Self::Bypass];
 }
 
 /// Allow/deny rules for the tool permission system. Patterns use the same
@@ -1148,6 +1223,47 @@ permissions:
         for m in [Enforce, Ask, Bypass, Plan] {
             assert!(!m.auto_approves(), "{m:?} must not auto-approve");
         }
+    }
+
+    #[test]
+    fn test_permission_mode_wire_id_roundtrips_for_every_variant() {
+        for mode in PermissionMode::ALL {
+            let id = mode.wire_id();
+            assert_eq!(
+                PermissionMode::from_wire_id(id),
+                Some(mode),
+                "wire_id/from_wire_id must round-trip for {mode:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_permission_mode_wire_id_matches_config_yaml_spelling() {
+        // wire_id must be the exact string config.yaml's `permissions.mode`
+        // already accepts (snake_case), so a client and a config file agree
+        // on one vocabulary -- verified by actually parsing each wire_id as
+        // a config value, not just eyeballing the match arms.
+        for mode in PermissionMode::ALL {
+            let yaml = format!("permissions:\n  mode: {}\n", mode.wire_id());
+            let cfg: DriftConfig = serde_yaml::from_str(&yaml).unwrap();
+            assert_eq!(cfg.permission_mode(), mode, "wire_id {:?} must parse back", mode.wire_id());
+        }
+    }
+
+    #[test]
+    fn test_permission_mode_from_wire_id_rejects_unknown_ids() {
+        assert_eq!(PermissionMode::from_wire_id("bogus"), None);
+        assert_eq!(PermissionMode::from_wire_id(""), None);
+        assert_eq!(PermissionMode::from_wire_id("Enforce"), None, "must be case-sensitive");
+    }
+
+    #[test]
+    fn test_permission_mode_all_lists_every_variant_exactly_once() {
+        let mut seen = std::collections::HashSet::new();
+        for mode in PermissionMode::ALL {
+            assert!(seen.insert(mode), "{mode:?} appears more than once in PermissionMode::ALL");
+        }
+        assert_eq!(seen.len(), 5, "PermissionMode::ALL must list all five variants");
     }
 
     #[test]

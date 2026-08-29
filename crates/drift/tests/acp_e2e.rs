@@ -4699,6 +4699,207 @@ async fn acp_binary_plan_mode_auto_allows_a_non_mutating_call_without_prompting(
     let _ = child.kill().await;
 }
 
+/// Proves `session/new` advertises all five drift permission modes via the
+/// spec-standard `modes` field (`SessionModeState`), with `currentModeId`
+/// reflecting the configured default -- so a client can discover and render
+/// a real mode picker instead of drift silently supporting modes no client
+/// can see or switch between.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_binary_session_new_advertises_all_permission_modes() {
+    let mock = MockServer::start().await;
+    let home = TempDir::new().unwrap();
+    write_config_with_permission_mode(home.path(), &mock.uri(), "ask");
+
+    let mut child = spawn_drift(home.path());
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+
+    send(&mut stdin, 1, "initialize", json!({ "protocolVersion": 1, "clientCapabilities": {} }))
+        .await;
+    let _: Value = read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(1))).then(|| v.get("result").cloned())?
+    })
+    .await;
+
+    let cwd = home.path().to_str().expect("temp path is utf-8");
+    send(&mut stdin, 2, "session/new", json!({ "cwd": cwd, "mcpServers": [] })).await;
+    let session_result: Value = read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(2))).then(|| v.get("result").cloned())?
+    })
+    .await;
+
+    let modes = session_result.get("modes").expect("session/new must advertise `modes`");
+    assert_eq!(
+        modes["currentModeId"].as_str(),
+        Some("ask"),
+        "currentModeId must reflect the configured default mode"
+    );
+    let available = modes["availableModes"].as_array().expect("availableModes must be an array");
+    assert_eq!(available.len(), 5, "all five drift permission modes must be advertised");
+    let ids: Vec<&str> = available.iter().filter_map(|m| m["id"].as_str()).collect();
+    for expected in ["enforce", "ask", "bypass", "plan", "auto_approve"] {
+        assert!(ids.contains(&expected), "{expected} missing from advertised modes: {ids:?}");
+    }
+    for mode in available {
+        assert!(
+            mode["description"].as_str().is_some_and(|d| !d.is_empty()),
+            "mode {mode:?} must carry a non-empty description for a client mode picker"
+        );
+    }
+
+    drop(stdin);
+    let _ = child.kill().await;
+}
+
+/// Proves `session/set_mode` with an unknown mode id is rejected with a
+/// JSON-RPC error rather than silently accepted or crashing the connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_binary_set_session_mode_rejects_an_unknown_mode_id() {
+    let mock = MockServer::start().await;
+    let home = TempDir::new().unwrap();
+    write_config_with_permission_mode(home.path(), &mock.uri(), "ask");
+
+    let mut child = spawn_drift(home.path());
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+
+    send(&mut stdin, 1, "initialize", json!({ "protocolVersion": 1, "clientCapabilities": {} }))
+        .await;
+    let _: Value = read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(1))).then(|| v.get("result").cloned())?
+    })
+    .await;
+
+    let cwd = home.path().to_str().expect("temp path is utf-8");
+    send(&mut stdin, 2, "session/new", json!({ "cwd": cwd, "mcpServers": [] })).await;
+    let session_result: Value = read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(2))).then(|| v.get("result").cloned())?
+    })
+    .await;
+    let session_id = session_result["sessionId"].as_str().expect("sessionId").to_string();
+
+    send(
+        &mut stdin,
+        3,
+        "session/set_mode",
+        json!({ "sessionId": session_id, "modeId": "not_a_real_mode" }),
+    )
+    .await;
+    let response: Value =
+        read_until(&mut reader, |v, _| (v.get("id") == Some(&json!(3))).then(|| v.clone())).await;
+    let error = response.get("error").expect("an unknown mode id must produce a JSON-RPC error");
+    assert_eq!(error["code"].as_i64(), Some(-32602));
+    let message = error["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("not_a_real_mode"),
+        "the error message should name the offending mode id: {message}"
+    );
+
+    drop(stdin);
+    let _ = child.kill().await;
+}
+
+/// Proves `session/set_mode` actually changes runtime enforcement, not just
+/// a persisted display label: switching a session to `"plan"` mid-session
+/// causes a subsequent mutating tool call (`shell_exec`) on *that session* to
+/// be denied without any `session/request_permission` round-trip -- exactly
+/// as if the session had been started with `permissions.mode: plan` -- even
+/// though the server-wide configured default remains `ask`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_binary_set_session_mode_actually_changes_enforcement() {
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .and(body_string_contains("call_setmode_1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(chat_completion_body(MOCK_REPLY)))
+        .with_priority(1)
+        .mount(&mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(tool_call_completion_body(
+            "call_setmode_1",
+            "shell_exec",
+            "{\"command\":\"echo should_not_run_after_set_mode\"}",
+        )))
+        .mount(&mock)
+        .await;
+
+    let home = TempDir::new().unwrap();
+    // Server-wide default stays "ask"; the per-session override to "plan"
+    // is what must actually change enforcement.
+    write_config_with_permission_mode(home.path(), &mock.uri(), "ask");
+
+    let mut child = spawn_drift(home.path());
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+
+    send(&mut stdin, 1, "initialize", json!({ "protocolVersion": 1, "clientCapabilities": {} }))
+        .await;
+    let _: Value = read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(1))).then(|| v.get("result").cloned())?
+    })
+    .await;
+
+    let cwd = home.path().to_str().expect("temp path is utf-8");
+    send(&mut stdin, 2, "session/new", json!({ "cwd": cwd, "mcpServers": [] })).await;
+    let session_result: Value = read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(2))).then(|| v.get("result").cloned())?
+    })
+    .await;
+    let session_id = session_result["sessionId"].as_str().expect("sessionId").to_string();
+
+    send(&mut stdin, 3, "session/set_mode", json!({ "sessionId": session_id, "modeId": "plan" }))
+        .await;
+    let set_mode_result: Value =
+        read_until(&mut reader, |v, _| (v.get("id") == Some(&json!(3))).then(|| v.clone())).await;
+    assert!(
+        set_mode_result.get("result").is_some(),
+        "session/set_mode with a valid mode id must succeed: {set_mode_result}"
+    );
+
+    send(
+        &mut stdin,
+        4,
+        "session/prompt",
+        json!({ "sessionId": session_id, "prompt": [{ "type": "text", "text": "run it" }] }),
+    )
+    .await;
+
+    let mut saw_reply = false;
+    let mut saw_stop = false;
+    while !(saw_reply && saw_stop) {
+        let (reply, stop): (bool, bool) = read_until(&mut reader, |v, raw| {
+            if v.get("method").and_then(|m| m.as_str()) == Some("session/request_permission") {
+                panic!(
+                    "a session switched to plan mode via session/set_mode must never prompt \
+                     for a mutating permission: {v}"
+                );
+            }
+            let reply = raw.contains(MOCK_REPLY);
+            let stop = v.get("id") == Some(&json!(4)) && v.get("result").is_some();
+            (reply || stop).then_some((reply, stop))
+        })
+        .await;
+        saw_reply |= reply;
+        saw_stop |= stop;
+    }
+    assert!(saw_reply && saw_stop, "the turn must complete even though the tool call was denied");
+
+    let requests = mock.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 2, "must call the LLM twice (tool call -> denial -> final)");
+    let second_body = String::from_utf8_lossy(&requests[1].body);
+    assert!(
+        second_body.contains("permission denied") && second_body.contains("blocked in plan mode"),
+        "the fed-back tool result must be plan mode's denial, proving session/set_mode actually \
+         changed runtime enforcement for this session (not just a persisted label); \
+         body: {second_body}"
+    );
+
+    drop(stdin);
+    let _ = child.kill().await;
+}
+
 /// Proves `permissions.mode: auto_approve` still sends a real
 /// `session/request_permission` (the client can see/log it), but the turn
 /// does not wait for a reply -- the tool call executes immediately and the

@@ -422,6 +422,28 @@ permissions:
 | `plan` | allow (read-only) / deny (mutating) | no | -- |
 | `auto_approve` | allow | yes | no |
 
+#### Switching modes per session
+
+`permissions.mode` in `config.yaml` is only the **default** applied to a
+session that hasn't been told otherwise. A connected ACP client can switch an
+individual session to any of the five modes at runtime with the
+spec-standard `session/set_mode` request:
+
+```json
+{"method": "session/set_mode", "params": {"sessionId": "...", "modeId": "plan"}}
+```
+
+- The override applies only to that session; the configured default and
+  every other session are unaffected.
+- It actually changes enforcement for subsequent tool calls in that
+  session -- it is not just a persisted display label.
+- An unknown `modeId` is rejected with a JSON-RPC `-32602` error rather than
+  silently accepted.
+- `session/new`, `session/load`, and `session/resume` all advertise the full
+  set of five modes and the session's current effective mode via the
+  standard `modes` (`SessionModeState`) response field, so a client can
+  render a real mode picker instead of hard-coding drift's mode ids.
+
 ### Context compaction
 
 Drift keeps a conversation within the model's context window two ways: a
