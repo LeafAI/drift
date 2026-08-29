@@ -188,6 +188,29 @@ fn write_ask_config(home: &std::path::Path, base_url: &str) {
     std::fs::write(dir.join("config.yaml"), yaml).unwrap();
 }
 
+/// Writes an `openai-compatible` config with `permissions.mode: <mode>` and
+/// empty allow/deny lists, so every required permission is a gap under the
+/// four modes that actually consult the classifier (`ask`/`plan`/
+/// `auto_approve`/`enforce`); `bypass` never reaches the classifier at all.
+fn write_config_with_permission_mode(home: &std::path::Path, base_url: &str, mode: &str) {
+    let dir = home.join(".drift");
+    std::fs::create_dir_all(&dir).unwrap();
+    let yaml = format!(
+        "default_provider: mock\n\
+         providers:\n\
+        \x20 mock:\n\
+        \x20   type: openai-compatible\n\
+        \x20   model: gpt-4o-mini\n\
+        \x20   api_key: test-key\n\
+        \x20   base_url: {base_url}\n\
+         permissions:\n\
+        \x20 mode: {mode}\n\
+        \x20 allow: []\n\
+        \x20 deny: []\n"
+    );
+    std::fs::write(dir.join("config.yaml"), yaml).unwrap();
+}
+
 /// Writes a minimal workflow at `$HOME/.drift/loops/<name>/loop.yaml`: an
 /// `initialize` step, a single `agent_turn`, then an `evaluate` whose
 /// `max_iterations: 0` makes it terminate on first reach (iteration_count 0 >= 0)
@@ -4394,6 +4417,382 @@ async fn acp_binary_skill_invocation_unknown_plugin_errors_without_calling_llm()
 
     let requests = mock.received_requests().await.unwrap();
     assert!(requests.is_empty(), "an unresolved plugin invocation must never reach the LLM");
+
+    drop(stdin);
+    let _ = child.kill().await;
+}
+
+// ============================================================================
+// bypass / plan / auto_approve permission mode tests
+// ============================================================================
+
+/// Proves `permissions.mode: bypass` never sends a `session/request_permission`
+/// at all -- a mutating call (`shell_exec`) whose permission would otherwise be
+/// a gap under `ask`/`plan`/`auto_approve` just executes silently.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_binary_bypass_mode_never_prompts_and_executes_directly() {
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .and(body_string_contains("call_bypass_1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(chat_completion_body(MOCK_REPLY)))
+        .with_priority(1)
+        .mount(&mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(tool_call_completion_body(
+            "call_bypass_1",
+            "shell_exec",
+            "{\"command\":\"echo BYPASS_E2E_MARKER_2a7c\"}",
+        )))
+        .mount(&mock)
+        .await;
+
+    let home = TempDir::new().unwrap();
+    write_config_with_permission_mode(home.path(), &mock.uri(), "bypass");
+
+    let mut child = spawn_drift(home.path());
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+
+    send(&mut stdin, 1, "initialize", json!({ "protocolVersion": 1, "clientCapabilities": {} }))
+        .await;
+    let _: Value = read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(1))).then(|| v.get("result").cloned())?
+    })
+    .await;
+
+    let cwd = home.path().to_str().expect("temp path is utf-8");
+    send(&mut stdin, 2, "session/new", json!({ "cwd": cwd, "mcpServers": [] })).await;
+    let session_result: Value = read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(2))).then(|| v.get("result").cloned())?
+    })
+    .await;
+    let session_id = session_result["sessionId"].as_str().expect("sessionId").to_string();
+
+    send(
+        &mut stdin,
+        3,
+        "session/prompt",
+        json!({ "sessionId": session_id, "prompt": [{ "type": "text", "text": "run it" }] }),
+    )
+    .await;
+
+    // Must never see a request_permission; must see the turn complete.
+    let mut saw_reply = false;
+    let mut saw_stop = false;
+    while !(saw_reply && saw_stop) {
+        let (reply, stop): (bool, bool) = read_until(&mut reader, |v, raw| {
+            if v.get("method").and_then(|m| m.as_str()) == Some("session/request_permission") {
+                panic!("bypass mode must never send session/request_permission: {v}");
+            }
+            let reply = raw.contains(MOCK_REPLY);
+            let stop = v.get("id") == Some(&json!(3)) && v.get("result").is_some();
+            (reply || stop).then_some((reply, stop))
+        })
+        .await;
+        saw_reply |= reply;
+        saw_stop |= stop;
+    }
+    assert!(saw_reply && saw_stop, "the turn must complete without any permission prompt");
+
+    let requests = mock.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 2, "must call the LLM twice (tool call -> result -> final)");
+    let second_body = String::from_utf8_lossy(&requests[1].body);
+    assert!(
+        second_body.contains("BYPASS_E2E_MARKER_2a7c"),
+        "the shell command must have actually executed under bypass mode; body: {second_body}"
+    );
+
+    drop(stdin);
+    let _ = child.kill().await;
+}
+
+/// Proves `permissions.mode: plan` denies a mutating call (`shell_exec`)
+/// outright -- no `session/request_permission` is sent for it -- while still
+/// prompting for a non-mutating gap (`web_fetch` / `http:fetch`) exactly as
+/// `ask` mode would.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_binary_plan_mode_denies_mutating_call_without_prompting() {
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .and(body_string_contains("call_plan_1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(chat_completion_body(MOCK_REPLY)))
+        .with_priority(1)
+        .mount(&mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(tool_call_completion_body(
+            "call_plan_1",
+            "shell_exec",
+            "{\"command\":\"echo should_not_run\"}",
+        )))
+        .mount(&mock)
+        .await;
+
+    let home = TempDir::new().unwrap();
+    write_config_with_permission_mode(home.path(), &mock.uri(), "plan");
+
+    let mut child = spawn_drift(home.path());
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+
+    send(&mut stdin, 1, "initialize", json!({ "protocolVersion": 1, "clientCapabilities": {} }))
+        .await;
+    let _: Value = read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(1))).then(|| v.get("result").cloned())?
+    })
+    .await;
+
+    let cwd = home.path().to_str().expect("temp path is utf-8");
+    send(&mut stdin, 2, "session/new", json!({ "cwd": cwd, "mcpServers": [] })).await;
+    let session_result: Value = read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(2))).then(|| v.get("result").cloned())?
+    })
+    .await;
+    let session_id = session_result["sessionId"].as_str().expect("sessionId").to_string();
+
+    send(
+        &mut stdin,
+        3,
+        "session/prompt",
+        json!({ "sessionId": session_id, "prompt": [{ "type": "text", "text": "run it" }] }),
+    )
+    .await;
+
+    // Must never see a request_permission for the mutating call; the turn
+    // must still complete (the model is fed back a denial, then replies).
+    let mut saw_reply = false;
+    let mut saw_stop = false;
+    while !(saw_reply && saw_stop) {
+        let (reply, stop): (bool, bool) = read_until(&mut reader, |v, raw| {
+            if v.get("method").and_then(|m| m.as_str()) == Some("session/request_permission") {
+                panic!("plan mode must never prompt for a mutating permission: {v}");
+            }
+            let reply = raw.contains(MOCK_REPLY);
+            let stop = v.get("id") == Some(&json!(3)) && v.get("result").is_some();
+            (reply || stop).then_some((reply, stop))
+        })
+        .await;
+        saw_reply |= reply;
+        saw_stop |= stop;
+    }
+    assert!(saw_reply && saw_stop, "the turn must complete even though the tool call was denied");
+
+    let requests = mock.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 2, "must call the LLM twice (tool call -> denial -> final)");
+    let second_body = String::from_utf8_lossy(&requests[1].body);
+    // Note: `second_body` legitimately contains the literal text
+    // "should_not_run" regardless of whether the command executed, since
+    // the replayed assistant tool-call message carries the *arguments*
+    // ({"command":"echo should_not_run"}) as part of conversation history --
+    // that's the request the model made, not the command's output. The
+    // actual proof the shell command never ran is the fed-back *tool
+    // result* itself: it must be the plan-mode denial message, not any
+    // shell output (echo would produce exactly "should_not_run\n" with no
+    // other framing, which the denial message never does).
+    assert!(
+        second_body.contains("permission denied") && second_body.contains("blocked in plan mode"),
+        "the fed-back tool result must be plan mode's structured denial message, not command \
+         output (the tool result's own content is itself JSON-encoded as a string, so its \
+         quotes appear backslash-escaped in the outer request body -- checking for these \
+         phrases rather than a literal `\"error\":` avoids that double-encoding trap); \
+         body: {second_body}"
+    );
+
+    drop(stdin);
+    let _ = child.kill().await;
+}
+
+/// Proves `permissions.mode: plan` auto-allows a *non-mutating* gap
+/// (`file_read`, requiring `fs:read`) without ever sending a
+/// `session/request_permission` -- unlike `ask` mode, where the identical
+/// gap would prompt (see `acp_binary_ask_mode_requests_permission_and_grants_over_stdio`).
+/// Plan mode's whole point is letting the model investigate freely with zero
+/// interruption; only mutations should ever be gated.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_binary_plan_mode_auto_allows_a_non_mutating_call_without_prompting() {
+    const PLAN_READ_MARKER: &str = "PLAN_MODE_E2E_READ_MARKER_6d21";
+
+    let home = TempDir::new().unwrap();
+    let plan_file = home.path().join("plan_e2e.txt");
+    std::fs::write(&plan_file, format!("{PLAN_READ_MARKER}\n")).unwrap();
+    let plan_file_path = plan_file.to_str().expect("temp path is utf-8").to_string();
+    let arguments = json!({ "path": plan_file_path, "start_line": 1, "end_line": 1 }).to_string();
+
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .and(body_string_contains("call_plan_read_1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(chat_completion_body(MOCK_REPLY)))
+        .with_priority(1)
+        .mount(&mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(tool_call_completion_body(
+            "call_plan_read_1",
+            "file_read",
+            &arguments,
+        )))
+        .mount(&mock)
+        .await;
+
+    write_config_with_permission_mode(home.path(), &mock.uri(), "plan");
+
+    let mut child = spawn_drift(home.path());
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+
+    send(&mut stdin, 1, "initialize", json!({ "protocolVersion": 1, "clientCapabilities": {} }))
+        .await;
+    let _: Value = read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(1))).then(|| v.get("result").cloned())?
+    })
+    .await;
+
+    let cwd = home.path().to_str().expect("temp path is utf-8");
+    send(&mut stdin, 2, "session/new", json!({ "cwd": cwd, "mcpServers": [] })).await;
+    let session_result: Value = read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(2))).then(|| v.get("result").cloned())?
+    })
+    .await;
+    let session_id = session_result["sessionId"].as_str().expect("sessionId").to_string();
+
+    send(
+        &mut stdin,
+        3,
+        "session/prompt",
+        json!({ "sessionId": session_id, "prompt": [{ "type": "text", "text": "read it" }] }),
+    )
+    .await;
+
+    let mut saw_reply = false;
+    let mut saw_stop = false;
+    while !(saw_reply && saw_stop) {
+        let (reply, stop): (bool, bool) = read_until(&mut reader, |v, raw| {
+            if v.get("method").and_then(|m| m.as_str()) == Some("session/request_permission") {
+                panic!("plan mode must never prompt for a non-mutating gap: {v}");
+            }
+            let reply = raw.contains(MOCK_REPLY);
+            let stop = v.get("id") == Some(&json!(3)) && v.get("result").is_some();
+            (reply || stop).then_some((reply, stop))
+        })
+        .await;
+        saw_reply |= reply;
+        saw_stop |= stop;
+    }
+    assert!(saw_reply && saw_stop, "the turn must complete without any permission prompt");
+
+    let requests = mock.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 2, "must call the LLM twice (tool call -> result -> final)");
+    let second_body = String::from_utf8_lossy(&requests[1].body);
+    assert!(
+        second_body.contains(PLAN_READ_MARKER),
+        "file_read must have actually executed and fed its content back; body: {second_body}"
+    );
+
+    drop(stdin);
+    let _ = child.kill().await;
+}
+
+/// Proves `permissions.mode: auto_approve` still sends a real
+/// `session/request_permission` (the client can see/log it), but the turn
+/// does not wait for a reply -- the tool call executes immediately and the
+/// turn completes, even though this test's client-side harness never answers
+/// the permission request at all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_binary_auto_approve_mode_prompts_but_does_not_block_on_the_reply() {
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .and(body_string_contains("call_auto_1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(chat_completion_body(MOCK_REPLY)))
+        .with_priority(1)
+        .mount(&mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(tool_call_completion_body(
+            "call_auto_1",
+            "shell_exec",
+            "{\"command\":\"echo AUTO_APPROVE_E2E_MARKER_91bd\"}",
+        )))
+        .mount(&mock)
+        .await;
+
+    let home = TempDir::new().unwrap();
+    write_config_with_permission_mode(home.path(), &mock.uri(), "auto_approve");
+
+    let mut child = spawn_drift(home.path());
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+
+    send(&mut stdin, 1, "initialize", json!({ "protocolVersion": 1, "clientCapabilities": {} }))
+        .await;
+    let _: Value = read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(1))).then(|| v.get("result").cloned())?
+    })
+    .await;
+
+    let cwd = home.path().to_str().expect("temp path is utf-8");
+    send(&mut stdin, 2, "session/new", json!({ "cwd": cwd, "mcpServers": [] })).await;
+    let session_result: Value = read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(2))).then(|| v.get("result").cloned())?
+    })
+    .await;
+    let session_id = session_result["sessionId"].as_str().expect("sessionId").to_string();
+
+    send(
+        &mut stdin,
+        3,
+        "session/prompt",
+        json!({ "sessionId": session_id, "prompt": [{ "type": "text", "text": "run it" }] }),
+    )
+    .await;
+
+    // The client (this test harness) never answers the request_permission it
+    // will receive -- if the turn still completes and the tool still ran,
+    // auto_approve genuinely didn't block on it. Track whether the request
+    // was actually sent, so a false-positive "just never prompted" pass
+    // (indistinguishable from bypass) is ruled out.
+    let mut saw_request_permission = false;
+    let mut saw_reply = false;
+    let mut saw_stop = false;
+    while !(saw_reply && saw_stop) {
+        let (is_permission_req, reply, stop): (bool, bool, bool) =
+            read_until(&mut reader, |v, raw| {
+                let is_permission_req =
+                    v.get("method").and_then(|m| m.as_str()) == Some("session/request_permission");
+                let reply = raw.contains(MOCK_REPLY);
+                let stop = v.get("id") == Some(&json!(3)) && v.get("result").is_some();
+                (is_permission_req || reply || stop).then_some((is_permission_req, reply, stop))
+            })
+            .await;
+        saw_request_permission |= is_permission_req;
+        saw_reply |= reply;
+        saw_stop |= stop;
+    }
+    assert!(
+        saw_request_permission,
+        "auto_approve must still send a real session/request_permission to the client"
+    );
+    assert!(
+        saw_reply && saw_stop,
+        "the turn must complete without ever waiting for the unanswered permission request"
+    );
+
+    let requests = mock.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 2, "must call the LLM twice (tool call -> result -> final)");
+    let second_body = String::from_utf8_lossy(&requests[1].body);
+    assert!(
+        second_body.contains("AUTO_APPROVE_E2E_MARKER_91bd"),
+        "the shell command must have actually executed despite no reply to the prompt; \
+         body: {second_body}"
+    );
 
     drop(stdin);
     let _ = child.kill().await;

@@ -384,6 +384,44 @@ permissions:
   `--stream` mode, a client lacking the capability, a transport error, or a
   cancelled prompt. Ask mode never silently grants.
 
+#### Bypass, plan, and auto-approve modes
+
+Three further modes cover the rest of the space between "always deny a gap"
+(`enforce`) and "always interactively ask" (`ask`):
+
+```yaml
+permissions:
+  mode: bypass        # or: plan | auto_approve
+```
+
+- **`bypass`**: skips permission classification entirely -- not even `allow`/
+  `deny` patterns are consulted, every call is silently allowed, and
+  `session/request_permission` is never sent. Highest risk; intended for
+  fully-trusted sandboxes/CI, not for a session a human is watching.
+- **`plan`**: lets the model read/inspect freely with **zero interruption** --
+  a non-mutating gap (`fs:read`, `http:fetch`, ...) auto-allows without ever
+  prompting -- while any *mutating* permission (writing files, running shell
+  commands, connecting an MCP server, spawning a sub-agent session) is denied
+  outright, also without prompting. An explicit `allow`/`deny` pattern is
+  still honored either way; only a genuine gap (matches neither list)
+  auto-resolves this way. Mirrors the "plan mode" behavior of tools like
+  Claude Code: nothing gates the model until it tries to actually change
+  something.
+- **`auto_approve`**: behaves like `ask` in that a real
+  `session/request_permission` is still sent -- the client can show or log it
+  -- but the tool call does **not** wait for the client's answer; drift
+  auto-resolves the gap as allowed itself and moves on. This is what
+  distinguishes it from `bypass`: the client is still told what happened, it
+  just isn't asked to gate on it.
+
+| Mode | Gap resolves to | Client ever prompted? | Blocks on the client's answer? |
+|---|---|---|---|
+| `enforce` | deny | no | -- |
+| `ask` | interactive | yes | yes |
+| `bypass` | allow | no | -- |
+| `plan` | allow (read-only) / deny (mutating) | no | -- |
+| `auto_approve` | allow | yes | no |
+
 ### Context compaction
 
 Drift keeps a conversation within the model's context window two ways: a

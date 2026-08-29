@@ -119,12 +119,77 @@ pub struct DriftConfig {
 /// behavior: a permission matching neither allow nor deny is denied. `Ask`
 /// turns such gaps into an interactive `session/request_permission` on the ACP
 /// path (gaps deny when no interactive client is available).
+///
+/// `Bypass`, `Plan`, and `AutoApprove` are three further modes, distinct from
+/// each other in whether a permission check runs at all and whether the
+/// client ever sees a request:
+/// - `Bypass`: skips permission classification entirely (not even `allow`/
+///   `deny` patterns are consulted) -- every call is silently allowed, no
+///   `session/request_permission` is ever sent. Highest risk; intended for
+///   fully-trusted sandboxes/CI, mirroring tools like Claude Code's "bypass
+///   permissions" mode.
+/// - `Plan`: the model reads/inspects with **zero interruption** -- a
+///   non-mutating gap ([`drift_core::permissions::Permission::is_mutating`]
+///   is `false`) auto-allows without ever prompting -- while any mutating
+///   permission is denied outright, also without prompting. An explicit
+///   `allow`/`deny` pattern is still honored either way; only a genuine gap
+///   (matches neither list) auto-resolves this way. No
+///   `session/request_permission` is ever sent under `Plan` -- mirrors
+///   tools like Claude Code's Plan Mode, where nothing gates the model
+///   until it tries to actually change something.
+/// - `AutoApprove`: like `Ask` -- a real `session/request_permission` is
+///   sent so the client can show/log it -- but the tool call does not block
+///   on the client's actual answer; drift auto-resolves the gap as allowed
+///   itself. Distinguishes "hidden" (`Bypass`) from "shown but not gating"
+///   (`AutoApprove`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub enum PermissionMode {
     #[default]
     Enforce,
     Ask,
+    Bypass,
+    Plan,
+    AutoApprove,
+}
+
+impl PermissionMode {
+    /// True for `Bypass`: permission classification is skipped entirely (not
+    /// even `allow`/`deny` patterns are consulted) -- every call is silently
+    /// allowed, and `session/request_permission` is never sent. Callers must
+    /// check this *before* doing any other permission-mode-based branching,
+    /// since a `Bypass` session should never even build a prompter.
+    pub fn skips_permission_checks(self) -> bool {
+        self == Self::Bypass
+    }
+
+    /// True for `Ask`, `Plan`, and `AutoApprove`: a permission gap resolves
+    /// through the `AskResolution`/overlay machinery rather than collapsing
+    /// straight to deny (`Enforce`'s behavior). Despite the name, this does
+    /// *not* mean the client is necessarily shown a prompt for every gap --
+    /// `Plan` routes through this same machinery but auto-resolves every
+    /// gap itself (see [`Self::blocks_mutations`]) without ever actually
+    /// prompting. `Bypass` is deliberately excluded -- it never reaches gap
+    /// resolution at all, see [`Self::skips_permission_checks`].
+    pub fn wants_interactive_prompter(self) -> bool {
+        matches!(self, Self::Ask | Self::Plan | Self::AutoApprove)
+    }
+
+    /// True for `Plan`: a mutating permission
+    /// ([`drift_core::permissions::Permission::is_mutating`]) is denied
+    /// before ever reaching the overlay/base policy/prompter, and a
+    /// non-mutating gap auto-allows without ever reaching the prompter
+    /// either -- see [`Self`]'s doc for `Plan`'s full behavior.
+    pub fn blocks_mutations(self) -> bool {
+        self == Self::Plan
+    }
+
+    /// True for `AutoApprove`: the real prompter is still invoked (so the
+    /// client sees/logs the request), but the tool call does not block on
+    /// its answer -- see `drift_tools::AutoApprovingPrompter`.
+    pub fn auto_approves(self) -> bool {
+        self == Self::AutoApprove
+    }
 }
 
 /// Allow/deny rules for the tool permission system. Patterns use the same
@@ -1037,6 +1102,52 @@ permissions:
             serde_yaml::from_str("permissions:\n  mode: ask\n  allow:\n    - \"fs:read:/p/*\"\n")
                 .unwrap();
         assert_eq!(cfg.permission_mode(), PermissionMode::Ask);
+    }
+
+    #[test]
+    fn test_permission_mode_bypass_plan_auto_approve_parse() {
+        let cfg: DriftConfig = serde_yaml::from_str("permissions:\n  mode: bypass\n").unwrap();
+        assert_eq!(cfg.permission_mode(), PermissionMode::Bypass);
+
+        let cfg: DriftConfig = serde_yaml::from_str("permissions:\n  mode: plan\n").unwrap();
+        assert_eq!(cfg.permission_mode(), PermissionMode::Plan);
+
+        // snake_case on the wire, not camelCase or PascalCase.
+        let cfg: DriftConfig =
+            serde_yaml::from_str("permissions:\n  mode: auto_approve\n").unwrap();
+        assert_eq!(cfg.permission_mode(), PermissionMode::AutoApprove);
+    }
+
+    #[test]
+    fn test_permission_mode_predicate_methods() {
+        use PermissionMode::*;
+
+        // skips_permission_checks: true only for Bypass.
+        assert!(Bypass.skips_permission_checks());
+        for m in [Enforce, Ask, Plan, AutoApprove] {
+            assert!(!m.skips_permission_checks(), "{m:?} must not skip checks");
+        }
+
+        // wants_interactive_prompter: Ask, Plan, AutoApprove -- not Enforce
+        // or Bypass.
+        for m in [Ask, Plan, AutoApprove] {
+            assert!(m.wants_interactive_prompter(), "{m:?} must want a prompter");
+        }
+        for m in [Enforce, Bypass] {
+            assert!(!m.wants_interactive_prompter(), "{m:?} must not want a prompter");
+        }
+
+        // blocks_mutations: true only for Plan.
+        assert!(Plan.blocks_mutations());
+        for m in [Enforce, Ask, Bypass, AutoApprove] {
+            assert!(!m.blocks_mutations(), "{m:?} must not block mutations");
+        }
+
+        // auto_approves: true only for AutoApprove.
+        assert!(AutoApprove.auto_approves());
+        for m in [Enforce, Ask, Bypass, Plan] {
+            assert!(!m.auto_approves(), "{m:?} must not auto-approve");
+        }
     }
 
     #[test]

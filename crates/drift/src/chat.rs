@@ -253,7 +253,7 @@ pub(crate) async fn run_chat(args: AcpArgs) -> Result<(), Box<dyn Error>> {
     }
 
     let mut editor = rustyline::DefaultEditor::new()?;
-    let ask_mode = state.permissions.mode == crate::config::PermissionMode::Ask;
+    let ask_mode = state.permissions.mode.wants_interactive_prompter();
 
     // Ctrl-C's job in chat mode, in priority order: if a `!<command>` escape
     // is executing, Ctrl-C terminates it outright; otherwise, if a turn is in
@@ -426,7 +426,12 @@ pub(crate) async fn run_chat(args: AcpArgs) -> Result<(), Box<dyn Error>> {
         };
 
         let prompter: Option<Arc<dyn drift_tools::PermissionPrompter>> = if ask_mode {
-            Some(Arc::new(TerminalPermissionPrompter::new(prompt_tx.clone())))
+            let terminal_prompter = Arc::new(TerminalPermissionPrompter::new(prompt_tx.clone()));
+            if state.permissions.mode.auto_approves() {
+                Some(Arc::new(drift_tools::AutoApprovingPrompter::new(terminal_prompter)))
+            } else {
+                Some(terminal_prompter)
+            }
         } else {
             None
         };

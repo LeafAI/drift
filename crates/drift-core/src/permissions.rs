@@ -51,6 +51,26 @@ impl Permission {
         let self_str = self.to_pattern_string();
         pattern_matches(&self_str, pattern)
     }
+
+    /// True for permissions that can change state outside the conversation
+    /// (files, shell, MCP server connections, sub-agent sessions). False for
+    /// read-only/inspection permissions. Used by `plan` permission mode to
+    /// block mutations while still letting the model investigate freely.
+    ///
+    /// `McpConnect` is treated as mutating even though connecting itself is
+    /// inert: once connected, the server's own tools are not individually
+    /// gated by this permission model, so the connection is the actual
+    /// capability boundary. `AcpCreate` (spawning a sub-agent session) is
+    /// mutating for the same reason -- a spawned session can do anything.
+    pub fn is_mutating(&self) -> bool {
+        matches!(
+            self,
+            Permission::FsWrite(_)
+                | Permission::ShellExec(_)
+                | Permission::McpConnect(_)
+                | Permission::AcpCreate
+        )
+    }
 }
 
 impl fmt::Display for Permission {
@@ -383,6 +403,19 @@ mod tests {
         );
         assert_eq!(Permission::AcpCreate.to_pattern_string(), "acp:create");
         assert_eq!(Permission::LlmChat.to_pattern_string(), "llm:chat");
+    }
+
+    #[test]
+    fn test_is_mutating_covers_every_variant() {
+        // Mutating: can change state outside the conversation.
+        assert!(Permission::FsWrite("/x".to_string()).is_mutating());
+        assert!(Permission::ShellExec("git".to_string()).is_mutating());
+        assert!(Permission::McpConnect("server1".to_string()).is_mutating());
+        assert!(Permission::AcpCreate.is_mutating());
+        // Non-mutating: read-only/inspection.
+        assert!(!Permission::FsRead("/x".to_string()).is_mutating());
+        assert!(!Permission::HttpFetch("https://example.com".to_string()).is_mutating());
+        assert!(!Permission::LlmChat.is_mutating());
     }
 
     #[test]
