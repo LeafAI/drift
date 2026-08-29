@@ -12,9 +12,10 @@ use agent_client_protocol::schema::v1::{
     LoadSessionRequest, LoadSessionResponse, McpServer, NewSessionRequest, NewSessionResponse,
     PromptRequest, PromptResponse, ResumeSessionRequest, ResumeSessionResponse,
     SessionCapabilities, SessionCloseCapabilities, SessionId, SessionInfo, SessionInfoUpdate,
-    SessionListCapabilities, SessionNotification, SessionResumeCapabilities, SessionUpdate,
-    SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, SetSessionModeRequest,
-    SetSessionModeResponse, StopReason, TextContent, UsageUpdate,
+    SessionListCapabilities, SessionMode, SessionModeState, SessionNotification,
+    SessionResumeCapabilities, SessionUpdate, SetSessionConfigOptionRequest,
+    SetSessionConfigOptionResponse, SetSessionModeRequest, SetSessionModeResponse, StopReason,
+    TextContent, UsageUpdate,
 };
 use agent_client_protocol::schema::v1::{
     CancelNotification, Content as AcpContent, ToolCall as AcpToolCall, ToolCallContent,
@@ -1710,6 +1711,26 @@ impl AcpServer {
         }])
     }
 
+    /// Builds the [`SessionModeState`] advertised for `session_id` in
+    /// `session/new`, `session/load`, and `session/resume` responses:
+    /// `current_mode_id` is the session's actually-effective permission mode
+    /// (its `session/set_mode` override if one was installed, otherwise the
+    /// server-wide configured default -- see
+    /// [`crate::acp_permission::PermissionRuntime::effective_mode`]), and
+    /// `available_modes` lists all five drift permission modes with their
+    /// human-readable name/description, so a client can render a real mode
+    /// picker and switch via the spec-standard `session/set_mode` -- which
+    /// `handle_set_session_mode` actually honors, not just records as a
+    /// label.
+    async fn build_session_mode_state(state: &ServerState, session_id: &str) -> SessionModeState {
+        let current = state.permissions.effective_mode(session_id).await;
+        let available = crate::config::PermissionMode::ALL
+            .iter()
+            .map(|m| SessionMode::new(m.wire_id(), m.display_name()).description(m.description()))
+            .collect();
+        SessionModeState::new(current.wire_id(), available)
+    }
+
     /// Sorted tool names for the initialize `_meta.tools` list: built-in
     /// registry tools plus the `server__tool` names of currently-connected
     /// MCP servers. MCP listing failures are logged and skipped.
@@ -1851,8 +1872,10 @@ impl AcpServer {
 
         run_session_start_hook(&state.hooks, &DriftSessionId(session.id.0.clone()), "new").await;
 
+        let mode_state = Self::build_session_mode_state(&state, &session.id.0).await;
         let acp_session_id: SessionId = session.id.0.clone().into();
-        let _ = responder.respond(NewSessionResponse::new(acp_session_id.clone()));
+        let _ = responder
+            .respond(NewSessionResponse::new(acp_session_id.clone()).modes(Some(mode_state)));
         Self::advertise_commands(&connection, acp_session_id);
     }
 
@@ -2008,7 +2031,8 @@ impl AcpServer {
             return;
         }
 
-        let _ = responder.respond(LoadSessionResponse::new());
+        let mode_state = Self::build_session_mode_state(&state, &raw_id).await;
+        let _ = responder.respond(LoadSessionResponse::new().modes(Some(mode_state)));
         Self::advertise_commands(&connection, req.session_id.clone());
     }
 
@@ -2032,7 +2056,8 @@ impl AcpServer {
         let raw_id: String = req.session_id.0.to_string();
         info!("Resuming session: {}", raw_id);
         Self::ensure_session(&state, &raw_id).await;
-        let _ = responder.respond(ResumeSessionResponse::new());
+        let mode_state = Self::build_session_mode_state(&state, &raw_id).await;
+        let _ = responder.respond(ResumeSessionResponse::new().modes(Some(mode_state)));
         Self::advertise_commands(&connection, req.session_id.clone());
     }
 
@@ -2074,20 +2099,55 @@ impl AcpServer {
         let _ = responder.respond(ListSessionsResponse::new(sessions));
     }
 
-    /// Handles session/set_mode — updates the mode in persistent metadata.
+    /// Handles session/set_mode — updates drift's actual permission-mode
+    /// enforcement for this session (via a `PermissionRuntime` override, see
+    /// [`crate::acp_permission::PermissionRuntime::set_mode_override`]), not
+    /// just a persisted label. `mode_id` must be one of the five ids
+    /// [`crate::config::PermissionMode::wire_id`] produces
+    /// (`enforce`/`ask`/`bypass`/`plan`/`auto_approve`) -- an unknown id is
+    /// rejected with a JSON-RPC error rather than silently accepted as an
+    /// inert string, since a client that got `Ok` back for a typo'd id
+    /// would reasonably believe the mode actually changed.
     async fn handle_set_session_mode(
         state: ServerState,
         req: SetSessionModeRequest,
         responder: agent_client_protocol::Responder<SetSessionModeResponse>,
     ) {
         let raw_id: String = req.session_id.0.to_string();
+        let mode_id = req.mode_id.0.to_string();
+
+        let Some(mode) = crate::config::PermissionMode::from_wire_id(&mode_id) else {
+            let known = crate::config::PermissionMode::ALL
+                .iter()
+                .map(|m| m.wire_id())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let _ = responder.respond_with_error(AcpError::new(
+                -32602,
+                format!("unknown permission mode '{mode_id}'; known modes: {known}"),
+            ));
+            return;
+        };
+
         Self::ensure_session(&state, &raw_id).await;
         let session_id = DriftSessionId(raw_id);
-        let mode = req.mode_id.0.to_string();
-        info!("Setting mode for session {}: {}", session_id.0, mode);
+        info!("Setting permission mode for session {}: {}", session_id.0, mode_id);
 
-        if let Err(e) = state.session_manager.set_session_mode(&session_id, mode).await {
-            tracing::warn!("Failed to set mode for session {}: {}", session_id.0, e);
+        // The in-memory override is what actually changes enforcement (see
+        // `PermissionRuntime::effective_mode`, consulted by every
+        // `resolve_permission`/`AskResolution` call site instead of the
+        // server-wide default). Persisting the label to session metadata
+        // too is purely informational (surfaced by `session/list` and
+        // similar) -- it does not by itself drive any behavior, so a
+        // failure there is logged and swallowed rather than failing the
+        // request.
+        state.permissions.set_mode_override(&session_id.0, mode).await;
+        if let Err(e) = state.session_manager.set_session_mode(&session_id, mode_id).await {
+            tracing::warn!(
+                "Failed to persist permission mode label for session {}: {}",
+                session_id.0,
+                e
+            );
         }
         let _ = responder.respond(SetSessionModeResponse::new());
     }
@@ -2675,10 +2735,11 @@ impl AcpServer {
             tracing::warn!("Failed to record user event for session {}: {}", session_id.0, e);
         }
 
+        let effective_permission_mode = state.permissions.effective_mode(&raw_id).await;
         let prompter: Option<Arc<dyn drift_tools::PermissionPrompter>> =
-            if state.permissions.mode.wants_interactive_prompter() {
+            if effective_permission_mode.wants_interactive_prompter() {
                 Some(Self::build_permission_prompter(
-                    state.permissions.mode,
+                    effective_permission_mode,
                     raw_id.clone(),
                     connection.clone(),
                 ))
@@ -3287,8 +3348,9 @@ impl AcpServer {
             // route to the connected ACP client.
             let turn_client_invoker = Self::client_tool_invoker(&state, &session_id.0).await;
 
+            let turn_permission_mode = state.permissions.effective_mode(&session_id.0).await;
             let ask_owned = match &prompter {
-                Some(p) if state.permissions.mode.wants_interactive_prompter() => {
+                Some(p) if turn_permission_mode.wants_interactive_prompter() => {
                     let overlay = state.permissions.overlay_for(&session_id.0).await;
                     Some((Arc::clone(p), overlay))
                 }
@@ -3303,7 +3365,7 @@ impl AcpServer {
                 base: &state.permissions.base,
                 prompter: p.as_ref(),
                 overlay: overlay.clone(),
-                plan_mode: state.permissions.mode.blocks_mutations(),
+                plan_mode: turn_permission_mode.blocks_mutations(),
             });
             // Ask mode must prompt for every permission gap regardless of
             // streaming. aisdk pre-executes tools inline via the *enforce*
@@ -4142,10 +4204,11 @@ impl AcpServer {
             // prompter (gaps deny, same fail-safe behavior as before).
             let wakeup_connection =
                 state.connections.lock().await.get(&session_id.0).map(|(_, conn)| conn.clone());
+            let wakeup_permission_mode = state.permissions.effective_mode(&session_id.0).await;
             let (prompter, user_prompter): TurnPrompters = match &wakeup_connection {
-                Some(conn) if Self::wakeup_should_prompt(state.permissions.mode) => (
+                Some(conn) if Self::wakeup_should_prompt(wakeup_permission_mode) => (
                     Some(Self::build_permission_prompter(
-                        state.permissions.mode,
+                        wakeup_permission_mode,
                         session_id.0.clone(),
                         conn.clone(),
                     )),
@@ -4164,7 +4227,7 @@ impl AcpServer {
                 // it is never actually invoked in this mode (mutations deny
                 // outright, non-mutating gaps auto-allow), so its own
                 // fail-safe-deny behavior never comes into play here.
-                None if state.permissions.mode.blocks_mutations() => {
+                None if wakeup_permission_mode.blocks_mutations() => {
                     (Some(Arc::new(drift_tools::NullPermissionPrompter) as Arc<_>), None)
                 }
                 _ => (None, None),
@@ -6207,8 +6270,9 @@ impl AcpServer {
                     .ok();
             }
 
+            let agent_turn_permission_mode = state.permissions.effective_mode(&session_id.0).await;
             let ask_owned = match &prompter {
-                Some(p) if state.permissions.mode.wants_interactive_prompter() => {
+                Some(p) if agent_turn_permission_mode.wants_interactive_prompter() => {
                     let overlay = state.permissions.overlay_for(&session_id.0).await;
                     Some((Arc::clone(p), overlay))
                 }
@@ -6218,7 +6282,7 @@ impl AcpServer {
                 base: &state.permissions.base,
                 prompter: p.as_ref(),
                 overlay: overlay.clone(),
-                plan_mode: state.permissions.mode.blocks_mutations(),
+                plan_mode: agent_turn_permission_mode.blocks_mutations(),
             });
             let tool_results = Self::execute_tool_calls_with_mcp(
                 &state.tool_registry,
@@ -12671,6 +12735,60 @@ steps:
             "the advertised description must document the blank-value revert-to-default \
              behavior, so a client can discover it without reading drift's source: {description}"
         );
+    }
+
+    // ========================================================================
+    // session/set_mode broadcast (SessionModeState) tests
+    // ========================================================================
+
+    #[tokio::test]
+    async fn build_session_mode_state_lists_all_five_modes_and_reports_the_default() {
+        let mut state = make_timeout_server_state();
+        state.permissions = crate::acp_permission::PermissionRuntime::new(
+            crate::config::PermissionMode::Enforce,
+            drift_core::permissions::PermissionSet::new(),
+        );
+
+        let mode_state = AcpServer::build_session_mode_state(&state, "sess-modes-1").await;
+        assert_eq!(mode_state.current_mode_id.0.as_ref(), "enforce");
+        assert_eq!(mode_state.available_modes.len(), 5, "all five modes must be advertised");
+        let ids: Vec<&str> = mode_state.available_modes.iter().map(|m| m.id.0.as_ref()).collect();
+        for expected in ["enforce", "ask", "bypass", "plan", "auto_approve"] {
+            assert!(ids.contains(&expected), "{expected} missing from advertised modes: {ids:?}");
+        }
+        // Every advertised mode must carry a non-empty description so a
+        // client rendering a mode picker has something to show.
+        for mode in &mode_state.available_modes {
+            assert!(
+                mode.description.as_deref().is_some_and(|d| !d.is_empty()),
+                "mode {} must have a description",
+                mode.id.0
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn build_session_mode_state_reports_a_session_specific_override() {
+        let mut state = make_timeout_server_state();
+        state.permissions = crate::acp_permission::PermissionRuntime::new(
+            crate::config::PermissionMode::Enforce,
+            drift_core::permissions::PermissionSet::new(),
+        );
+        state
+            .permissions
+            .set_mode_override("sess-modes-2", crate::config::PermissionMode::Plan)
+            .await;
+
+        let mode_state = AcpServer::build_session_mode_state(&state, "sess-modes-2").await;
+        assert_eq!(
+            mode_state.current_mode_id.0.as_ref(),
+            "plan",
+            "current_mode_id must reflect the session's override, not the server default"
+        );
+
+        // A different session with no override still reports the default.
+        let other = AcpServer::build_session_mode_state(&state, "sess-modes-other").await;
+        assert_eq!(other.current_mode_id.0.as_ref(), "enforce");
     }
 
     #[tokio::test]
