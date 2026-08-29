@@ -262,6 +262,14 @@ mod tests {
                 "{} prompt must reference the ask_user tool",
                 a.name
             );
+            // Both built-ins must instruct the model to set a proper session
+            // title early, via the session_info_update tool, rather than
+            // leaving the client stuck with a generic placeholder name.
+            assert!(
+                a.system_prompt.contains("session_info_update"),
+                "{} prompt must instruct the model to call session_info_update",
+                a.name
+            );
         }
         let coding = builtins.iter().find(|a| a.name == "coding").unwrap();
         assert!(coding.system_prompt.contains("file_edit"), "coding must reference drift tools");

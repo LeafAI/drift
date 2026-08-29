@@ -357,19 +357,34 @@ pub fn drift_tool_to_aisdk_tool<T: drift_tools::Tool + 'static>(
 }
 
 /// Creates a ToolList from drift-tools ToolRegistry.
+///
+/// `bypass` must reflect the *session's* actually-effective permission mode
+/// (`PermissionMode::skips_permission_checks()`), not just the server-wide
+/// configured default -- this is the pass aisdk itself makes inline (before
+/// the caller's own gap-resolution loop ever sees the call), so a session
+/// switched to `bypass` via `session/set_mode` genuinely skips checks here
+/// too, rather than still being denied by the registry's static,
+/// process-startup-time policy. See `AcpServer::build_llm_tool_list`'s call
+/// site for how the flag is derived.
 pub fn create_tool_list_from_registry(
     registry: &std::sync::Arc<drift_tools::ToolRegistry>,
     ctx: drift_core::SessionContext,
+    bypass: bool,
 ) -> ToolList {
-    create_filtered_tool_list_from_registry(registry, None, ctx)
+    create_filtered_tool_list_from_registry(registry, None, ctx, bypass)
 }
 
 /// Creates a ToolList from drift-tools ToolRegistry with optional name filtering.
 /// If filter is None, all tools are included. If filter is Some, only tools with names in the filter are included.
+///
+/// See [`create_tool_list_from_registry`]'s doc for what `bypass` means and
+/// why it must be session-derived rather than the registry's own static
+/// policy.
 pub fn create_filtered_tool_list_from_registry(
     registry: &std::sync::Arc<drift_tools::ToolRegistry>,
     filter: Option<&[String]>,
     ctx: drift_core::SessionContext,
+    bypass: bool,
 ) -> ToolList {
     let mut tools = Vec::new();
     for tool_name in registry.list() {
@@ -393,8 +408,17 @@ pub fn create_filtered_tool_list_from_registry(
                 if registry_arc.get(&tool_name_clone).is_none() {
                     return Err(format!("Tool not found: {}", tool_name_clone));
                 }
+                // `bypass`: enforce against an explicit allow-everything set
+                // instead of falling through to the registry's own static
+                // policy (`execute_checked`'s `None` path), so a session
+                // whose *effective* mode is `bypass` -- even if that differs
+                // from the server-wide default the registry was built with
+                // -- genuinely skips every check here, matching what
+                // `PermissionMode::skips_permission_checks` promises.
+                let check_set = bypass
+                    .then(|| drift_core::permissions::PermissionSet::from_allowed_patterns(["*"]));
                 registry_arc
-                    .execute_checked(&tool_name_clone, &input, &ctx_clone)
+                    .execute_checked_with(&tool_name_clone, &input, check_set.as_ref(), &ctx_clone)
                     .map(|v| v.to_string())
                     .map_err(|e| e.to_string())
             });
@@ -2688,10 +2712,73 @@ mod tests {
         use std::sync::Arc;
 
         let registry = Arc::new(ToolRegistry::new());
-        let tool_list = create_tool_list_from_registry(&registry, SessionContext::test());
+        let tool_list = create_tool_list_from_registry(&registry, SessionContext::test(), false);
 
         let tools = tool_list.tools.lock().unwrap();
         assert!(tools.is_empty());
+    }
+
+    /// Proves the `bypass` flag actually overrides the registry's own static
+    /// permission set at aisdk's inline pre-execution call site -- the exact
+    /// gap that let a session whose *effective* mode was `bypass` (via
+    /// `session/set_mode`) still get denied here, because this function
+    /// used to always fall through to `execute_checked`'s registry-static
+    /// policy regardless of the session's actual mode.
+    #[test]
+    fn test_create_tool_list_from_registry_bypass_flag_overrides_denial() {
+        use drift_core::permissions::{Permission, PermissionSet};
+        use drift_tools::ToolRegistry;
+        use std::sync::Arc;
+
+        struct DeniedTool;
+        impl drift_tools::Tool for DeniedTool {
+            fn name(&self) -> &str {
+                "denied_tool"
+            }
+            fn description(&self) -> &str {
+                "A tool the registry's static policy always denies"
+            }
+            fn required_permissions(&self, _input: &serde_json::Value) -> Vec<Permission> {
+                vec![Permission::ShellExec("echo hi".to_string())]
+            }
+            fn execute(
+                &self,
+                _input: &serde_json::Value,
+                _ctx: &SessionContext,
+            ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+                Ok(serde_json::json!({ "ran": true }))
+            }
+        }
+
+        let mut registry = ToolRegistry::new();
+        registry.register("denied_tool", DeniedTool);
+        // A static policy with no allow patterns at all: `denied_tool`'s
+        // required permission matches nothing, so it always denies when
+        // `execute_checked`'s registry-static path is consulted.
+        registry.set_permissions(PermissionSet::new());
+        let registry = Arc::new(registry);
+
+        let call = |bypass: bool| -> Result<String, String> {
+            let tool_list =
+                create_tool_list_from_registry(&registry, SessionContext::test(), bypass);
+            let tools = tool_list.tools.lock().unwrap();
+            let tool = tools.iter().find(|t| t.name == "denied_tool").unwrap();
+            futures::executor::block_on(
+                tool.execute
+                    .call(aisdk::core::tools::ToolContext::default(), serde_json::json!({})),
+            )
+            .map_err(|e| e.to_string())
+        };
+
+        assert!(
+            call(false).is_err(),
+            "without the bypass flag, the registry's static policy must still deny"
+        );
+        assert!(
+            call(true).is_ok(),
+            "with the bypass flag, the call must be allowed regardless of the registry's \
+             static policy"
+        );
     }
 
     #[test]
@@ -2738,7 +2825,7 @@ mod tests {
         registry.register("tool2", TestTool2);
         let registry = Arc::new(registry);
 
-        let tool_list = create_tool_list_from_registry(&registry, SessionContext::test());
+        let tool_list = create_tool_list_from_registry(&registry, SessionContext::test(), false);
         let tools = tool_list.tools.lock().unwrap();
 
         assert_eq!(tools.len(), 2);
@@ -2816,7 +2903,7 @@ mod tests {
         let registry = Arc::new(registry);
 
         let tool_list =
-            create_filtered_tool_list_from_registry(&registry, None, SessionContext::test());
+            create_filtered_tool_list_from_registry(&registry, None, SessionContext::test(), false);
         let tools = tool_list.tools.lock().unwrap();
 
         assert_eq!(tools.len(), 2);
@@ -2889,6 +2976,7 @@ mod tests {
             &registry,
             Some(&filter),
             SessionContext::test(),
+            false,
         );
         let tools = tool_list.tools.lock().unwrap();
 
@@ -2930,6 +3018,7 @@ mod tests {
             &registry,
             Some(&filter),
             SessionContext::test(),
+            false,
         );
         let tools = tool_list.tools.lock().unwrap();
 
@@ -2967,6 +3056,7 @@ mod tests {
             &registry,
             Some(&filter),
             SessionContext::test(),
+            false,
         );
         let tools = tool_list.tools.lock().unwrap();
 

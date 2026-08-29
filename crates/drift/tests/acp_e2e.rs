@@ -4900,6 +4900,127 @@ async fn acp_binary_set_session_mode_actually_changes_enforcement() {
     let _ = child.kill().await;
 }
 
+/// Regression test for a real bug: `session/set_mode` switching a session
+/// to `bypass` made `effective_mode` correctly report `"bypass"`, but two
+/// other enforcement layers still consulted the registry's *static*,
+/// process-startup-time permission set (built from the server-wide
+/// `enforce` default) instead of the session's effective mode -- aisdk's
+/// own inline tool pre-execution pass, and `execute_tool_calls_inner`'s
+/// registry-static fallback taken whenever there is no interactive
+/// prompter (true for both `enforce` and `bypass`). The result was
+/// `shell_exec`/`file_write`/etc. still failing with "Permission denied:
+/// ... not in allowed set" even though the session had switched to bypass.
+/// This drives the real binary through exactly that sequence and asserts
+/// the shell command actually ran.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_binary_set_session_mode_to_bypass_actually_skips_registry_static_denial() {
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .and(body_string_contains("call_bypass_setmode_1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(chat_completion_body(MOCK_REPLY)))
+        .with_priority(1)
+        .mount(&mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(tool_call_completion_body(
+            "call_bypass_setmode_1",
+            "shell_exec",
+            "{\"command\":\"echo BYPASS_SETMODE_E2E_MARKER_7f31\"}",
+        )))
+        .mount(&mock)
+        .await;
+
+    let home = TempDir::new().unwrap();
+    // Server-wide default is "ask" with an empty allow list: `permission_mode()
+    // == Ask` builds the registry's static policy via `classify_permission_set`
+    // (no `*` injection, unlike `enforce`'s deny-list-only `permission_set`),
+    // so every permission is a genuine gap there -- the registry's static
+    // check denies everything unless the session's effective mode overrides
+    // it. This reproduces the exact condition the real bug needed: a
+    // restrictive static policy plus a session-level bypass override.
+    write_config_with_permission_mode(home.path(), &mock.uri(), "ask");
+
+    let mut child = spawn_drift(home.path());
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+
+    send(&mut stdin, 1, "initialize", json!({ "protocolVersion": 1, "clientCapabilities": {} }))
+        .await;
+    let _: Value = read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(1))).then(|| v.get("result").cloned())?
+    })
+    .await;
+
+    let cwd = home.path().to_str().expect("temp path is utf-8");
+    send(&mut stdin, 2, "session/new", json!({ "cwd": cwd, "mcpServers": [] })).await;
+    let session_result: Value = read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(2))).then(|| v.get("result").cloned())?
+    })
+    .await;
+    let session_id = session_result["sessionId"].as_str().expect("sessionId").to_string();
+
+    send(&mut stdin, 3, "session/set_mode", json!({ "sessionId": session_id, "modeId": "bypass" }))
+        .await;
+    let set_mode_result: Value =
+        read_until(&mut reader, |v, _| (v.get("id") == Some(&json!(3))).then(|| v.clone())).await;
+    assert!(
+        set_mode_result.get("result").is_some(),
+        "session/set_mode with a valid mode id must succeed: {set_mode_result}"
+    );
+
+    send(
+        &mut stdin,
+        4,
+        "session/prompt",
+        json!({ "sessionId": session_id, "prompt": [{ "type": "text", "text": "run it" }] }),
+    )
+    .await;
+
+    let mut saw_reply = false;
+    let mut saw_stop = false;
+    while !(saw_reply && saw_stop) {
+        let (reply, stop): (bool, bool) = read_until(&mut reader, |v, raw| {
+            if v.get("method").and_then(|m| m.as_str()) == Some("session/request_permission") {
+                panic!(
+                    "a session switched to bypass mode via session/set_mode must never prompt: {v}"
+                );
+            }
+            let reply = raw.contains(MOCK_REPLY);
+            let stop = v.get("id") == Some(&json!(4)) && v.get("result").is_some();
+            (reply || stop).then_some((reply, stop))
+        })
+        .await;
+        saw_reply |= reply;
+        saw_stop |= stop;
+    }
+    assert!(saw_reply && saw_stop, "the turn must complete with the tool call actually allowed");
+
+    let requests = mock.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 2, "must call the LLM twice (tool call -> result -> final)");
+    let second_body = String::from_utf8_lossy(&requests[1].body);
+    // Check for the specific permission-check error phrases (from
+    // `PermissionError::Denied`'s two variants), not the bare substring
+    // "permission denied" -- that phrase legitimately also appears
+    // verbatim inside drift's own system prompt (troubleshooting-guide
+    // text), which every request body carries regardless of outcome.
+    assert!(
+        !second_body.contains("not in allowed set") && !second_body.contains("denied by pattern"),
+        "the shell command must not have been denied after switching to bypass via \
+         session/set_mode, even though the server-wide default is enforce with no \
+         allow patterns; body: {second_body}"
+    );
+    assert!(
+        second_body.contains("BYPASS_SETMODE_E2E_MARKER_7f31"),
+        "the shell command must have actually executed and fed its output back; \
+         body: {second_body}"
+    );
+
+    drop(stdin);
+    let _ = child.kill().await;
+}
+
 /// Proves `permissions.mode: auto_approve` still sends a real
 /// `session/request_permission` (the client can see/log it), but the turn
 /// does not wait for a reply -- the tool call executes immediately and the
