@@ -663,6 +663,154 @@ async fn acp_binary_set_config_option_system_prompt_takes_effect_on_next_turn() 
     let _ = child.kill().await;
 }
 
+/// Proves an empty/blank `system_prompt` value in `session/set_config_option`
+/// clears a previously-set custom override and reverts the session to the
+/// built-in default prompt -- not a literal empty system message -- by
+/// diffing the outgoing LLM request bodies of three consecutive turns: (1)
+/// the baseline default prompt, (2) after setting a custom marker prompt,
+/// (3) after clearing it with an empty value. Turn 3's body must match turn
+/// 1's system-prompt content and must NOT contain the turn-2 marker.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_binary_set_config_option_blank_system_prompt_reverts_to_the_builtin_default() {
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(chat_completion_body(MOCK_REPLY)))
+        .mount(&mock)
+        .await;
+
+    let home = TempDir::new().unwrap();
+    write_config(home.path(), &mock.uri());
+
+    let mut child = spawn_drift(home.path());
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+
+    send(&mut stdin, 1, "initialize", json!({ "protocolVersion": 1, "clientCapabilities": {} }))
+        .await;
+    let _: Value = read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(1))).then(|| v.get("result").cloned())?
+    })
+    .await;
+
+    let cwd = home.path().to_str().expect("temp path is utf-8");
+    send(&mut stdin, 2, "session/new", json!({ "cwd": cwd, "mcpServers": [] })).await;
+    let session_result: Value = read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(2))).then(|| v.get("result").cloned())?
+    })
+    .await;
+    let session_id = session_result["sessionId"].as_str().expect("sessionId").to_string();
+
+    // Helper: drive one session/prompt turn to completion, returning its
+    // outgoing request body. Each turn uses a fresh mock-request id filter
+    // since the mock has no per-call distinguishing marker of its own.
+    async fn run_turn_and_capture_body(
+        stdin: &mut ChildStdin,
+        reader: &mut BufReader<ChildStdout>,
+        mock: &MockServer,
+        session_id: &str,
+        request_id: i64,
+    ) -> String {
+        let before = mock.received_requests().await.unwrap().len();
+        send(
+            stdin,
+            request_id,
+            "session/prompt",
+            json!({ "sessionId": session_id, "prompt": [{ "type": "text", "text": "Hello" }] }),
+        )
+        .await;
+        let mut saw_reply = false;
+        let mut saw_stop = false;
+        while !(saw_reply && saw_stop) {
+            let (reply, stop): (bool, bool) = read_until(reader, |v, raw| {
+                let reply = raw.contains(MOCK_REPLY);
+                let stop = v.get("id") == Some(&json!(request_id)) && v.get("result").is_some();
+                (reply || stop).then_some((reply, stop))
+            })
+            .await;
+            saw_reply |= reply;
+            saw_stop |= stop;
+        }
+        assert!(saw_reply && saw_stop, "turn {request_id} must complete");
+        let requests = mock.received_requests().await.unwrap();
+        assert_eq!(requests.len(), before + 1, "exactly one new request for turn {request_id}");
+        String::from_utf8_lossy(&requests[before].body).to_string()
+    }
+
+    // Turn 1: baseline, default prompt (nothing set yet).
+    let baseline_body =
+        run_turn_and_capture_body(&mut stdin, &mut reader, &mock, &session_id, 3).await;
+
+    // Set a custom override.
+    let marker = "DRIFT_TEST_REVERT_MARKER_4c1e";
+    send(
+        &mut stdin,
+        4,
+        "session/set_config_option",
+        json!({ "sessionId": session_id, "configId": "system_prompt", "value": marker }),
+    )
+    .await;
+    let _: Value = read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(4))).then(|| v.get("result").cloned())?
+    })
+    .await;
+
+    // Turn 2: must carry the custom override.
+    let override_body =
+        run_turn_and_capture_body(&mut stdin, &mut reader, &mock, &session_id, 5).await;
+    assert!(
+        override_body.contains(marker),
+        "turn 2 must carry the custom override; body: {override_body}"
+    );
+
+    // Clear it with an empty string value.
+    send(
+        &mut stdin,
+        6,
+        "session/set_config_option",
+        json!({ "sessionId": session_id, "configId": "system_prompt", "value": "" }),
+    )
+    .await;
+    let _: Value = read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(6))).then(|| v.get("result").cloned())?
+    })
+    .await;
+
+    // Turn 3: must revert to the built-in default -- matching turn 1's
+    // system-prompt content, and no longer carrying the turn-2 marker.
+    let reverted_body =
+        run_turn_and_capture_body(&mut stdin, &mut reader, &mock, &session_id, 7).await;
+    assert!(
+        !reverted_body.contains(marker),
+        "turn 3 must no longer carry the cleared override; body: {reverted_body}"
+    );
+
+    // Extract just the system message content from each request body to
+    // compare, since the rest of the request (accumulating history) differs
+    // between turns.
+    fn system_content(body: &str) -> String {
+        let parsed: Value = serde_json::from_str(body).expect("valid JSON request body");
+        parsed["messages"]
+            .as_array()
+            .expect("messages array")
+            .iter()
+            .find(|m| m["role"] == "system")
+            .expect("a system message must be present")["content"]
+            .as_str()
+            .expect("system content is a string")
+            .to_string()
+    }
+    assert_eq!(
+        system_content(&reverted_body),
+        system_content(&baseline_body),
+        "reverting a blank system_prompt must reproduce exactly the built-in default, \
+         not some other or empty prompt"
+    );
+
+    drop(stdin);
+    let _ = child.kill().await;
+}
+
 /// Proves `initialize`'s response advertises the `system_prompt`
 /// `session/set_config_option` id in `_meta.configOptions`, so a
 /// drift-aware client can discover it without prior knowledge (there is no
@@ -694,6 +842,12 @@ async fn acp_binary_initialize_advertises_system_prompt_config_option() {
         .find(|e| e["id"] == "system_prompt")
         .expect("system_prompt config id must be advertised");
     assert_eq!(system_prompt_entry["type"], "string");
+    let description = system_prompt_entry["description"].as_str().unwrap();
+    assert!(
+        description.contains("empty") && description.contains("default"),
+        "the client-visible description must document that a blank value reverts to the \
+         built-in default prompt, not just that the option exists: {description}"
+    );
 
     drop(stdin);
     let _ = child.kill().await;
