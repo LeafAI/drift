@@ -3349,6 +3349,7 @@ impl AcpServer {
             let turn_client_invoker = Self::client_tool_invoker(&state, &session_id.0).await;
 
             let turn_permission_mode = state.permissions.effective_mode(&session_id.0).await;
+            let turn_bypass = turn_permission_mode.skips_permission_checks();
             let ask_owned = match &prompter {
                 Some(p) if turn_permission_mode.wants_interactive_prompter() => {
                     let overlay = state.permissions.overlay_for(&session_id.0).await;
@@ -3398,6 +3399,7 @@ impl AcpServer {
                         &state.mcp_client_manager,
                         &gap_calls,
                         Some(ask),
+                        turn_bypass,
                         Some(&spill),
                         ctx.clone(),
                         &state.hooks,
@@ -3438,6 +3440,7 @@ impl AcpServer {
                         &state.mcp_client_manager,
                         &fallback_calls,
                         None,
+                        turn_bypass,
                         Some(&spill),
                         ctx.clone(),
                         &state.hooks,
@@ -3468,6 +3471,7 @@ impl AcpServer {
                     &state.mcp_client_manager,
                     &normal_calls,
                     None,
+                    turn_bypass,
                     Some(&spill),
                     ctx.clone(),
                     &state.hooks,
@@ -3869,6 +3873,22 @@ impl AcpServer {
                         }
                     }
                     Some(eff)
+                } else if state
+                    .permissions
+                    .effective_mode(&session_id.0)
+                    .await
+                    .skips_permission_checks()
+                {
+                    // `ask` is `None` here for two different reasons: plain
+                    // `enforce` mode (no live prompter at all, in which case
+                    // falling through to `execute_checked_with_progress`'s
+                    // own registry-static policy inside `spawn_web_crawl` is
+                    // correct and intentional) and a session whose
+                    // *effective* mode is `bypass` (in which case that same
+                    // fallback would wrongly enforce against a policy that
+                    // predates any later `session/set_mode` switch). An
+                    // explicit allow-everything set distinguishes the two.
+                    Some(PermissionSet::from_allowed_patterns(["*"]))
                 } else {
                     None
                 };
@@ -4587,6 +4607,7 @@ impl AcpServer {
             None,
             tool_calls,
             ask,
+            false,
             None,
             session_context,
             None,
@@ -4626,12 +4647,23 @@ impl AcpServer {
     /// call doesn't request a longer one of its own -- see
     /// [`Self::execute_tool_calls_inner`]'s doc for how a call's own
     /// `timeout_secs`-shaped argument can extend it.
+    ///
+    /// `bypass` must reflect the *session's* actually-effective permission
+    /// mode ([`crate::config::PermissionMode::skips_permission_checks`]),
+    /// not just the server-wide configured default -- passed through to
+    /// [`Self::execute_tool_calls_inner`]'s registry-static fallback path
+    /// (taken whenever `ask` is `None`, which is always true outside
+    /// `wants_interactive_prompter` modes, i.e. `Enforce` and `Bypass`
+    /// alike) so a session switched to `bypass` via `session/set_mode`
+    /// genuinely skips checks here, instead of still being enforced against
+    /// the registry's static, process-startup-time policy.
     #[allow(clippy::too_many_arguments)]
     async fn execute_tool_calls_with_mcp(
         registry: &Arc<ToolRegistry>,
         mcp: &Arc<dyn McpClientProvider + Send + Sync>,
         tool_calls: &[ToolCall],
         ask: Option<&AskResolution<'_>>,
+        bypass: bool,
         spill: Option<&ToolResultSpill>,
         session_context: SessionContext,
         default_timeout: Duration,
@@ -4642,6 +4674,7 @@ impl AcpServer {
             Some(mcp),
             tool_calls,
             ask,
+            bypass,
             spill,
             session_context,
             None,
@@ -4655,13 +4688,15 @@ impl AcpServer {
     /// `PreToolUse`/`PostToolUse` command hooks around each call when
     /// `hooks` configures any for the matching tool name. Used by the main
     /// ACP prompt-turn loop; the workflow agent-turn loop and tests use the
-    /// hookless wrappers above.
+    /// hookless wrappers above. See [`Self::execute_tool_calls_with_mcp`]'s
+    /// doc for what `bypass` means.
     #[allow(clippy::too_many_arguments)]
     async fn execute_tool_calls_with_hooks(
         registry: &Arc<ToolRegistry>,
         mcp: &Arc<dyn McpClientProvider + Send + Sync>,
         tool_calls: &[ToolCall],
         ask: Option<&AskResolution<'_>>,
+        bypass: bool,
         spill: Option<&ToolResultSpill>,
         session_context: SessionContext,
         hooks: &drift_tools::hooks_config::HooksConfig,
@@ -4673,6 +4708,7 @@ impl AcpServer {
             Some(mcp),
             tool_calls,
             ask,
+            bypass,
             spill,
             session_context,
             Some(hooks),
@@ -4724,12 +4760,20 @@ impl AcpServer {
         None
     }
 
+    /// `bypass` (see [`Self::execute_tool_calls_with_mcp`]'s doc) governs the
+    /// registry-static fallback path taken when `ask` is `None`: `true`
+    /// authorizes every call against an explicit allow-everything set rather
+    /// than falling through to the registry's own static policy, so a
+    /// session whose effective mode is `Bypass` is never denied by a stale
+    /// process-startup-time policy that doesn't know about a later
+    /// `session/set_mode` switch.
     #[allow(clippy::too_many_arguments)]
     async fn execute_tool_calls_inner(
         registry: &Arc<ToolRegistry>,
         mcp: Option<&Arc<dyn McpClientProvider + Send + Sync>>,
         tool_calls: &[ToolCall],
         ask: Option<&AskResolution<'_>>,
+        bypass: bool,
         spill: Option<&ToolResultSpill>,
         session_context: SessionContext,
         hooks: Option<&drift_tools::hooks_config::HooksConfig>,
@@ -4784,6 +4828,14 @@ impl AcpServer {
             effective_args.push(args.clone());
 
             match ask {
+                None if bypass => {
+                    // Explicit allow-everything check_set, not `None`
+                    // (which would fall through to the registry's own
+                    // static policy) -- see this function's doc for why
+                    // that policy can be stale relative to the session's
+                    // actual `session/set_mode`-effective mode.
+                    plan.push(Plan::Run(Some(PermissionSet::from_allowed_patterns(["*"]))));
+                }
                 None => plan.push(Plan::Run(None)),
                 Some(ask) => {
                     let call = PromptedCall {
@@ -5357,8 +5409,23 @@ impl AcpServer {
         session_context: SessionContext,
     ) -> aisdk::core::tools::ToolList {
         let session_id_for_client_tools = session_context.session_id.0.clone();
-        let mut tool_list =
-            create_filtered_tool_list_from_registry(&state.tool_registry, filter, session_context);
+        // This session's *actually effective* mode (its `session/set_mode`
+        // override if one was installed, else the server-wide default) --
+        // not `state.permissions.mode`, which is only ever the latter and
+        // would leave a session bypassed via `session/set_mode` still
+        // enforced against the registry's static, process-startup-time
+        // policy here. See `create_filtered_tool_list_from_registry`'s doc.
+        let bypass = state
+            .permissions
+            .effective_mode(&session_id_for_client_tools)
+            .await
+            .skips_permission_checks();
+        let mut tool_list = create_filtered_tool_list_from_registry(
+            &state.tool_registry,
+            filter,
+            session_context,
+            bypass,
+        );
         match state.mcp_client_manager.list_tools_with_schema().await {
             Ok(mcp_tools) => {
                 for info in mcp_tools {
@@ -6289,6 +6356,7 @@ impl AcpServer {
                 &state.mcp_client_manager,
                 &response.tool_calls,
                 ask.as_ref(),
+                agent_turn_permission_mode.skips_permission_checks(),
                 Some(&spill),
                 ctx.clone(),
                 state.default_tool_timeout,
@@ -8546,6 +8614,7 @@ mod tests {
             None,
             &tool_calls,
             None,
+            false,
             None,
             SessionContext::test(),
             None,
@@ -8558,6 +8627,92 @@ mod tests {
         assert!(started.load(Ordering::SeqCst), "the tool must have started running");
         assert!(!results[0].is_error, "the call must succeed, not time out: {:?}", results[0]);
         assert_eq!(results[0].content, serde_json::json!({ "done": true }));
+    }
+
+    /// Regression test: `execute_tool_calls_inner`'s registry-static
+    /// fallback (taken when `ask` is `None`, i.e. no interactive prompter --
+    /// true for both `Enforce` and `Bypass`) must consult an explicit
+    /// allow-everything set when `bypass` is `true`, not fall through to
+    /// the registry's own configured policy -- which reflects only the
+    /// server-wide default at process startup and has no way to know a
+    /// session later switched to `bypass` via `session/set_mode`.
+    #[tokio::test]
+    async fn bypass_flag_authorizes_a_call_the_registry_s_static_policy_would_deny() {
+        struct DeniedTool;
+        impl DriftTool for DeniedTool {
+            fn name(&self) -> &str {
+                "denied_tool"
+            }
+            fn description(&self) -> &str {
+                "requires a permission the registry's static policy always denies"
+            }
+            fn required_permissions(
+                &self,
+                _input: &Value,
+            ) -> Vec<drift_core::permissions::Permission> {
+                vec![drift_core::permissions::Permission::ShellExec("echo hi".to_string())]
+            }
+            fn execute(
+                &self,
+                _input: &Value,
+                _ctx: &SessionContext,
+            ) -> Result<Value, Box<dyn Error + Send + Sync>> {
+                Ok(serde_json::json!({ "ran": true }))
+            }
+        }
+
+        let mut registry = ToolRegistry::new();
+        registry.register("denied_tool", DeniedTool);
+        // No allow patterns at all: the registry's own static policy denies
+        // every permissioned call when consulted directly.
+        registry.set_permissions(drift_core::permissions::PermissionSet::new());
+        let registry = Arc::new(registry);
+
+        let calls = vec![ToolCall {
+            name: "denied_tool".to_string(),
+            arguments: json!({}),
+            id: Some("c1".to_string()),
+        }];
+
+        let denied = AcpServer::execute_tool_calls_inner(
+            &registry,
+            None,
+            &calls,
+            None,
+            false,
+            None,
+            SessionContext::test(),
+            None,
+            Duration::from_secs(1),
+            None,
+        )
+        .await;
+        assert!(
+            denied[0].is_error,
+            "without the bypass flag, the registry's static policy must still deny: {:?}",
+            denied[0]
+        );
+
+        let allowed = AcpServer::execute_tool_calls_inner(
+            &registry,
+            None,
+            &calls,
+            None,
+            true,
+            None,
+            SessionContext::test(),
+            None,
+            Duration::from_secs(1),
+            None,
+        )
+        .await;
+        assert!(
+            !allowed[0].is_error,
+            "with the bypass flag, the call must be authorized regardless of the registry's \
+             static policy: {:?}",
+            allowed[0]
+        );
+        assert_eq!(allowed[0].content, json!({ "ran": true }));
     }
 
     #[tokio::test]
@@ -8612,6 +8767,7 @@ mod tests {
             None,
             &tool_calls,
             None,
+            false,
             None,
             SessionContext::test(),
             None,
@@ -8707,6 +8863,7 @@ mod tests {
             &registry,
             Some(filter.as_slice()),
             SessionContext::test(),
+            false,
         );
         let tools = tool_list.tools.lock().unwrap();
 
@@ -8723,7 +8880,7 @@ mod tests {
         registry.register("tool_a", MockTool);
         let registry = Arc::new(registry);
 
-        let tool_list = create_tool_list_from_registry(&registry, SessionContext::test());
+        let tool_list = create_tool_list_from_registry(&registry, SessionContext::test(), false);
         let tools = tool_list.tools.lock().unwrap();
         assert_eq!(tools.len(), 1);
     }
@@ -11673,6 +11830,7 @@ steps:
             &mcp,
             &calls,
             Some(&ask),
+            false,
             None,
             SessionContext::test(),
             Duration::from_secs(1),
@@ -11840,6 +11998,7 @@ steps:
             None,
             &calls,
             None,
+            false,
             None,
             SessionContext::test(),
             None,
@@ -11874,6 +12033,7 @@ steps:
             None,
             &calls,
             None,
+            false,
             None,
             SessionContext::test(),
             None,
@@ -11904,6 +12064,7 @@ steps:
             None,
             &calls,
             None,
+            false,
             None,
             SessionContext::test(),
             None,
@@ -11940,6 +12101,7 @@ steps:
             None,
             &calls,
             None,
+            false,
             None,
             SessionContext::test(),
             None,
@@ -12001,6 +12163,7 @@ steps:
             None,
             &[big_call(Some("call-1"))],
             None,
+            false,
             Some(&spill),
             SessionContext::test(),
             None,
@@ -12098,6 +12261,7 @@ steps:
             None,
             &calls,
             None,
+            false,
             Some(&spill),
             SessionContext::test(),
             None,
@@ -12131,6 +12295,7 @@ steps:
             None,
             &calls,
             None,
+            false,
             Some(&spill),
             SessionContext::test(),
             None,
@@ -12166,6 +12331,7 @@ steps:
             None,
             &[big_call(Some("call-1"))],
             None,
+            false,
             Some(&spill),
             SessionContext::test(),
             None,
@@ -12212,6 +12378,7 @@ steps:
             &mcp,
             &calls,
             None,
+            false,
             Some(&spill),
             SessionContext::test(),
             Duration::from_secs(1),
@@ -12237,6 +12404,7 @@ steps:
             None,
             &[big_call(None), big_call(None)],
             None,
+            false,
             Some(&spill),
             SessionContext::test(),
             None,
@@ -12307,6 +12475,7 @@ steps:
             None,
             &calls,
             None,
+            false,
             None,
             SessionContext::test(),
             Some(&hooks),
@@ -12340,6 +12509,7 @@ steps:
             None,
             &calls,
             None,
+            false,
             None,
             SessionContext::test(),
             Some(&hooks),
@@ -12377,6 +12547,7 @@ steps:
             None,
             &calls,
             None,
+            false,
             None,
             SessionContext::test(),
             Some(&hooks),
@@ -12415,6 +12586,7 @@ steps:
             None,
             &calls,
             None,
+            false,
             None,
             SessionContext::test(),
             Some(&hooks),
@@ -12473,6 +12645,7 @@ steps:
             None,
             &calls,
             None,
+            false,
             None,
             SessionContext::test(),
             Some(&hooks),
