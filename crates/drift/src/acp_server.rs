@@ -43,7 +43,7 @@ use drift_tools::hooks_config::HookEvent;
 use drift_tools::hooks_engine::{HookDecision, run_hooks};
 use drift_tools::{
     McpClientManager, McpClientProvider, McpServerConfig, McpServersConfig, McpTransport,
-    PromptedCall, ResolvedPermission, ToolRegistry, resolve_permission,
+    PromptedCall, ResolvedPermission, ToolRegistry,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -1002,6 +1002,11 @@ pub(crate) struct AskResolution<'a> {
     pub base: &'a PermissionSet,
     pub prompter: &'a dyn drift_tools::PermissionPrompter,
     pub overlay: crate::acp_permission::SessionOverlay,
+    /// `true` under `PermissionMode::Plan`: a mutating permission is denied
+    /// before ever reaching the overlay/base policy/prompter, and a
+    /// non-mutating gap auto-allows without ever prompting. See
+    /// [`drift_tools::resolve_permission_with_mode`].
+    pub plan_mode: bool,
 }
 
 /// Policy for spilling oversized tool results to disk: a result whose
@@ -2671,11 +2676,12 @@ impl AcpServer {
         }
 
         let prompter: Option<Arc<dyn drift_tools::PermissionPrompter>> =
-            if state.permissions.mode == crate::config::PermissionMode::Ask {
-                Some(Arc::new(crate::acp_permission::AcpPermissionPrompter::new(
+            if state.permissions.mode.wants_interactive_prompter() {
+                Some(Self::build_permission_prompter(
+                    state.permissions.mode,
                     raw_id.clone(),
                     connection.clone(),
-                )))
+                ))
             } else {
                 None
             };
@@ -3281,8 +3287,8 @@ impl AcpServer {
             // route to the connected ACP client.
             let turn_client_invoker = Self::client_tool_invoker(&state, &session_id.0).await;
 
-            let ask_owned = match (&prompter, state.permissions.mode) {
-                (Some(p), crate::config::PermissionMode::Ask) => {
+            let ask_owned = match &prompter {
+                Some(p) if state.permissions.mode.wants_interactive_prompter() => {
                     let overlay = state.permissions.overlay_for(&session_id.0).await;
                     Some((Arc::clone(p), overlay))
                 }
@@ -3297,6 +3303,7 @@ impl AcpServer {
                 base: &state.permissions.base,
                 prompter: p.as_ref(),
                 overlay: overlay.clone(),
+                plan_mode: state.permissions.mode.blocks_mutations(),
             });
             // Ask mode must prompt for every permission gap regardless of
             // streaming. aisdk pre-executes tools inline via the *enforce*
@@ -3779,12 +3786,13 @@ impl AcpServer {
                             name: tc.name.clone(),
                             input: tc.arguments.clone(),
                         };
-                        match resolve_permission(
+                        match drift_tools::resolve_permission_with_mode(
                             ask.base,
                             ask.overlay.as_ref(),
                             ask.prompter,
                             &call,
                             perm,
+                            ask.plan_mode,
                         )
                         .await
                         {
@@ -3941,7 +3949,28 @@ impl AcpServer {
     /// `handle_prompt_request`). Extracted as a pure, unit-testable function
     /// so the gating logic is covered without needing a live ACP connection.
     fn wakeup_should_prompt(mode: crate::config::PermissionMode) -> bool {
-        mode == crate::config::PermissionMode::Ask
+        mode.wants_interactive_prompter()
+    }
+
+    /// Builds the live [`drift_tools::PermissionPrompter`] for `session_id`
+    /// over `connection`, wrapped in [`drift_tools::AutoApprovingPrompter`]
+    /// when `mode` is `AutoApprove` -- the real `session/request_permission`
+    /// is still sent to the client either way (so it can show/log the
+    /// request), but under `AutoApprove` the tool call never waits for the
+    /// client's actual answer. Shared by every prompter construction site
+    /// (`handle_prompt_request`, `schedule_wakeup` re-entry, chat mode) so
+    /// they can't drift out of sync on how `AutoApprove` is applied.
+    fn build_permission_prompter(
+        mode: crate::config::PermissionMode,
+        session_id: String,
+        connection: ConnectionTo<Client>,
+    ) -> Arc<dyn drift_tools::PermissionPrompter> {
+        let base = crate::acp_permission::AcpPermissionPrompter::new(session_id, connection);
+        if mode.auto_approves() {
+            Arc::new(drift_tools::AutoApprovingPrompter::new(Arc::new(base)))
+        } else {
+            Arc::new(base)
+        }
     }
 
     /// Spawns the background task that actually makes `schedule_wakeup` work:
@@ -4115,15 +4144,29 @@ impl AcpServer {
                 state.connections.lock().await.get(&session_id.0).map(|(_, conn)| conn.clone());
             let (prompter, user_prompter): TurnPrompters = match &wakeup_connection {
                 Some(conn) if Self::wakeup_should_prompt(state.permissions.mode) => (
-                    Some(Arc::new(crate::acp_permission::AcpPermissionPrompter::new(
+                    Some(Self::build_permission_prompter(
+                        state.permissions.mode,
                         session_id.0.clone(),
                         conn.clone(),
-                    ))),
+                    )),
                     Some(Arc::new(crate::acp_permission::AcpUserPrompter::new(
                         session_id.0.clone(),
                         conn.clone(),
                     ))),
                 ),
+                // No live connection, but `plan` mode's mutation block must
+                // still apply -- falling through to `(None, None)` here
+                // would route the call through the tool registry's static
+                // permission set instead, which has no concept of
+                // `plan_mode` and could let an explicitly `allow`ed mutating
+                // permission through. A `NullPermissionPrompter` keeps the
+                // call on the `AskResolution`/`plan_mode` path regardless;
+                // it is never actually invoked in this mode (mutations deny
+                // outright, non-mutating gaps auto-allow), so its own
+                // fail-safe-deny behavior never comes into play here.
+                None if state.permissions.mode.blocks_mutations() => {
+                    (Some(Arc::new(drift_tools::NullPermissionPrompter) as Arc<_>), None)
+                }
                 _ => (None, None),
             };
 
@@ -4691,12 +4734,13 @@ impl AcpServer {
                     let mut deny_reason: Option<String> = None;
                     let mut deny_always = false;
                     for perm in &required {
-                        match resolve_permission(
+                        match drift_tools::resolve_permission_with_mode(
                             ask.base,
                             ask.overlay.as_ref(),
                             ask.prompter,
                             &call,
                             perm,
+                            ask.plan_mode,
                         )
                         .await
                         {
@@ -6163,8 +6207,8 @@ impl AcpServer {
                     .ok();
             }
 
-            let ask_owned = match (&prompter, state.permissions.mode) {
-                (Some(p), crate::config::PermissionMode::Ask) => {
+            let ask_owned = match &prompter {
+                Some(p) if state.permissions.mode.wants_interactive_prompter() => {
                     let overlay = state.permissions.overlay_for(&session_id.0).await;
                     Some((Arc::clone(p), overlay))
                 }
@@ -6174,6 +6218,7 @@ impl AcpServer {
                 base: &state.permissions.base,
                 prompter: p.as_ref(),
                 overlay: overlay.clone(),
+                plan_mode: state.permissions.mode.blocks_mutations(),
             });
             let tool_results = Self::execute_tool_calls_with_mcp(
                 &state.tool_registry,
@@ -11549,7 +11594,7 @@ steps:
         let overlay = std::sync::Arc::new(tokio::sync::Mutex::new(
             drift_tools::SessionPermissionOverlay::default(),
         ));
-        let ask = AskResolution { base: &base, prompter: &prompter, overlay };
+        let ask = AskResolution { base: &base, prompter: &prompter, overlay, plan_mode: false };
 
         let (mcp, executed) =
             ExecutingMcpClient::new(vec![mcp_tool_info("contexts__status")], json!({"ok": true}));
@@ -14473,7 +14518,12 @@ steps:
         let overlay = std::sync::Arc::new(tokio::sync::Mutex::new(
             drift_tools::SessionPermissionOverlay::default(),
         ));
-        let ask = AskResolution { base: &base, prompter: &prompter, overlay: overlay.clone() };
+        let ask = AskResolution {
+            base: &base,
+            prompter: &prompter,
+            overlay: overlay.clone(),
+            plan_mode: false,
+        };
 
         let calls = vec![read_call()];
         let r1 =
@@ -14501,7 +14551,12 @@ steps:
         let overlay = std::sync::Arc::new(tokio::sync::Mutex::new(
             drift_tools::SessionPermissionOverlay::default(),
         ));
-        let ask = AskResolution { base: &base, prompter: &prompter, overlay: overlay.clone() };
+        let ask = AskResolution {
+            base: &base,
+            prompter: &prompter,
+            overlay: overlay.clone(),
+            plan_mode: false,
+        };
 
         let calls = vec![read_call()];
         let _ =
@@ -14540,7 +14595,7 @@ steps:
         let overlay = std::sync::Arc::new(tokio::sync::Mutex::new(
             drift_tools::SessionPermissionOverlay::default(),
         ));
-        let ask = AskResolution { base: &base, prompter: &prompter, overlay };
+        let ask = AskResolution { base: &base, prompter: &prompter, overlay, plan_mode: false };
 
         let calls = vec![read_call()];
         let r =
@@ -14565,8 +14620,12 @@ steps:
         let once_overlay = std::sync::Arc::new(tokio::sync::Mutex::new(
             drift_tools::SessionPermissionOverlay::default(),
         ));
-        let once_ask =
-            AskResolution { base: &base, prompter: &once_prompter, overlay: once_overlay };
+        let once_ask = AskResolution {
+            base: &base,
+            prompter: &once_prompter,
+            overlay: once_overlay,
+            plan_mode: false,
+        };
         let once_result = AcpServer::execute_tool_calls(
             &registry,
             &[read_call()],
@@ -14594,8 +14653,12 @@ steps:
         let always_overlay = std::sync::Arc::new(tokio::sync::Mutex::new(
             drift_tools::SessionPermissionOverlay::default(),
         ));
-        let always_ask =
-            AskResolution { base: &base, prompter: &always_prompter, overlay: always_overlay };
+        let always_ask = AskResolution {
+            base: &base,
+            prompter: &always_prompter,
+            overlay: always_overlay,
+            plan_mode: false,
+        };
         let always_result = AcpServer::execute_tool_calls(
             &registry,
             &[read_call()],
@@ -14807,14 +14870,20 @@ steps:
     }
 
     #[test]
-    fn wakeup_should_prompt_only_under_ask_mode() {
+    fn wakeup_should_prompt_matches_wants_interactive_prompter() {
         // Regression test for the bug where `spawn_scheduled_wakeup` hardcoded
-        // `prompter: None`, silently downgrading `PermissionMode::Ask` to a
-        // deny-every-gap enforce policy for any tool call made during a
-        // scheduled-wakeup re-entry. The gating condition must match the
-        // foreground `session/prompt` path exactly: prompt only in `Ask` mode.
-        assert!(AcpServer::wakeup_should_prompt(crate::config::PermissionMode::Ask));
-        assert!(!AcpServer::wakeup_should_prompt(crate::config::PermissionMode::Enforce));
+        // `prompter: None`, silently downgrading an interactive permission
+        // mode to a deny-every-gap enforce policy for any tool call made
+        // during a scheduled-wakeup re-entry. The gating condition must match
+        // the foreground `session/prompt` path exactly: prompt in every mode
+        // that wants an interactive prompter (`Ask`, `Plan`, `AutoApprove`),
+        // never in `Enforce` or `Bypass`.
+        use crate::config::PermissionMode;
+        assert!(AcpServer::wakeup_should_prompt(PermissionMode::Ask));
+        assert!(AcpServer::wakeup_should_prompt(PermissionMode::Plan));
+        assert!(AcpServer::wakeup_should_prompt(PermissionMode::AutoApprove));
+        assert!(!AcpServer::wakeup_should_prompt(PermissionMode::Enforce));
+        assert!(!AcpServer::wakeup_should_prompt(PermissionMode::Bypass));
     }
 
     #[tokio::test]

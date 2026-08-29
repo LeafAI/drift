@@ -496,9 +496,18 @@ pub(crate) fn build_tool_registry(
     tool_registry.register("skill", SkillTool);
     tool_registry.register("command", CommandTool);
     tool_registry.register("agent", AgentTool);
-    let perms = match cfg.permission_mode() {
-        config::PermissionMode::Ask => cfg.classify_permission_set(),
-        config::PermissionMode::Enforce => cfg.permission_set(),
+    let mode = cfg.permission_mode();
+    let perms = if mode.skips_permission_checks() {
+        // Bypass: the registry's own static check must also never deny --
+        // background/detached paths that call `execute_checked` directly
+        // (bypassing the ask-aware `AskResolution` flow entirely) still go
+        // through this set, so it has to be genuinely allow-everything, not
+        // just "whatever the gap-classification base would resolve to".
+        drift_core::permissions::PermissionSet::from_allowed_patterns(["*"])
+    } else if mode.wants_interactive_prompter() {
+        cfg.classify_permission_set()
+    } else {
+        cfg.permission_set()
     };
     tool_registry.set_permissions(perms);
     tool_registry.set_canonicalize_paths(cfg.security.canonicalize_symlinks);

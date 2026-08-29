@@ -235,8 +235,9 @@ pub use mcp_config::{
     McpTransport,
 };
 pub use permission_prompt::{
-    PermissionPrompter, PromptDecision, PromptedCall, ResolvedPermission, SessionPermissionOverlay,
-    resolve_permission,
+    AutoApprovingPrompter, NullPermissionPrompter, PLAN_MODE_DENY_REASON, PermissionPrompter,
+    PromptDecision, PromptedCall, ResolvedPermission, SessionPermissionOverlay, resolve_permission,
+    resolve_permission_with_mode,
 };
 pub use tools::claude::{ReportFindingsTool, SkillTool};
 pub use tools::directory::{DirectoryCreateTool, DirectoryListTool};
