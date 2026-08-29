@@ -1697,7 +1697,10 @@ impl AcpServer {
             "id": Self::SYSTEM_PROMPT_CONFIG_ID,
             "name": "System prompt",
             "description": "Replaces this session's active system prompt. Set via \
-                session/set_config_option with a plain string value (no 'type' field).",
+                session/set_config_option with a plain string value (no 'type' field). \
+                An empty or blank string reverts to the built-in default system prompt \
+                (the same one a fresh session/new would inject), rather than clearing it \
+                to an empty prompt.",
             "type": "string",
         }])
     }
@@ -1825,14 +1828,8 @@ impl AcpServer {
         state.memory.new_session(&cwd, &session.id.0).await;
 
         // Inject the active agent's system prompt with layered memory.
-        let memory_text = state.memory.as_layered_prompt().await;
         let tool_docs = state.tool_registry.generate_tool_documentation();
-        let layout = project_layout();
-        let full_system_prompt = format!(
-            "{}\n\n{layout}{}",
-            state.system_prompt,
-            if memory_text.is_empty() { String::new() } else { format!("\n\n{memory_text}") },
-        );
+        let full_system_prompt = Self::build_default_system_prompt(&state).await;
         state
             .session_manager
             .add_message(
@@ -1965,6 +1962,25 @@ impl AcpServer {
         state.session_manager.switch_system_prompt(session_id, new_prompt).await
     }
 
+    /// Builds the full default system prompt injected for a brand-new
+    /// session: the active agent's base `system_prompt`, the project
+    /// layout, and (when present) the layered memory prompt. This is the
+    /// canonical "built-in" prompt an empty/blank
+    /// `session/set_config_option` `system_prompt` value reverts to (see
+    /// [`Self::SYSTEM_PROMPT_CONFIG_ID`]'s handling in
+    /// [`Self::handle_set_config_option`]), so clearing a custom override
+    /// restores exactly what a fresh `session/new` would have produced,
+    /// not an empty string.
+    async fn build_default_system_prompt(state: &ServerState) -> String {
+        let memory_text = state.memory.as_layered_prompt().await;
+        let layout = project_layout();
+        format!(
+            "{}\n\n{layout}{}",
+            state.system_prompt,
+            if memory_text.is_empty() { String::new() } else { format!("\n\n{memory_text}") },
+        )
+    }
+
     /// Handles session load request — restores an *existing* session from disk.
     ///
     /// Per ACP `session/load` semantics, the session must already exist; an
@@ -2087,7 +2103,14 @@ impl AcpServer {
     /// the session's live active system prompt (see
     /// [`Self::SYSTEM_PROMPT_CONFIG_ID`]) instead of being stored as an opaque
     /// metadata key/value pair, since a system prompt needs to actually take
-    /// effect on the next turn, not just be recorded.
+    /// effect on the next turn, not just be recorded. A blank/whitespace-only
+    /// value is treated as "clear the override": the session reverts to the
+    /// built-in default prompt ([`Self::build_default_system_prompt`]) rather
+    /// than being left with a literal empty system message -- ACP's
+    /// `SetSessionConfigOptionRequest.value` is a required, non-nullable
+    /// field (a spec-compliant `null` can't reach this code at all), so an
+    /// empty string is the only "no override" shape a client can actually
+    /// send.
     async fn handle_set_config_option(
         state: ServerState,
         req: SetSessionConfigOptionRequest,
@@ -2105,8 +2128,19 @@ impl AcpServer {
             .unwrap_or_default();
 
         if config_id == Self::SYSTEM_PROMPT_CONFIG_ID {
-            info!("Switching system prompt for session {} via set_config_option", session_id.0);
-            if let Err(e) = Self::switch_session_system_prompt(&state, &session_id, &value).await {
+            let effective_prompt = if value.trim().is_empty() {
+                info!(
+                    "Reverting session {} to the built-in system prompt (blank value)",
+                    session_id.0
+                );
+                Self::build_default_system_prompt(&state).await
+            } else {
+                info!("Switching system prompt for session {} via set_config_option", session_id.0);
+                value
+            };
+            if let Err(e) =
+                Self::switch_session_system_prompt(&state, &session_id, &effective_prompt).await
+            {
                 tracing::warn!(
                     "Failed to switch system prompt for session {}: {}",
                     session_id.0,
@@ -9331,6 +9365,63 @@ steps:
     }
 
     #[tokio::test]
+    async fn build_default_system_prompt_matches_what_a_fresh_session_gets() {
+        // The revert-to-default path (a blank `system_prompt` value in
+        // session/set_config_option) must reproduce exactly what
+        // handle_new_session injects for a brand-new session -- not some
+        // other, looser composition -- so "clearing an override" and "never
+        // having set one" are indistinguishable to the model.
+        let mock = MockProvider::new(vec![]);
+        let provider: Arc<tokio::sync::Mutex<dyn TextGenerator>> =
+            Arc::new(tokio::sync::Mutex::new(mock));
+        let session_manager = make_session_manager();
+        let state = ServerState {
+            provider,
+            tool_registry: Arc::new(ToolRegistry::new()),
+            mcp_client_manager: Arc::new(McpClientManager::new()),
+            session_manager: session_manager.clone(),
+            acp_binding: make_acp_binding(),
+            workflow_definition: None,
+            preload_session_id: None,
+            stream: false,
+            compaction: CompactionConfig::default(),
+            context_window: 0,
+            cancellations: Default::default(),
+            connections: Default::default(),
+            turn_timeout: None,
+            model: String::new(),
+            permissions: Default::default(),
+            system_prompt: "BUILTIN-BASE-PROMPT".to_string(),
+            memory: MemoryBinding::empty(),
+            tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+            hooks: Default::default(),
+            requires_reasoning_content_field: false,
+            default_tool_timeout: Duration::from_secs(30),
+            client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
+            client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            active_wakeups: Default::default(),
+        };
+
+        let default_prompt = AcpServer::build_default_system_prompt(&state).await;
+        assert!(default_prompt.contains("BUILTIN-BASE-PROMPT"));
+        assert!(!default_prompt.trim().is_empty());
+
+        // Simulate the empty-value revert: switch a session onto some
+        // custom override, then revert it, and confirm the message content
+        // matches build_default_system_prompt's output exactly (this is
+        // what handle_set_config_option does internally for a blank value).
+        let session = session_manager.create_session("t".to_string()).await;
+        session_manager.switch_system_prompt(&session.id, "CUSTOM OVERRIDE").await.unwrap();
+        session_manager.switch_system_prompt(&session.id, &default_prompt).await.unwrap();
+
+        let msgs = session_manager.get_messages(&session.id).await.unwrap();
+        match &msgs[0] {
+            Message::System(s) => assert_eq!(s.content.to_string(), default_prompt),
+            other => panic!("expected first message to be System, got {:?}", other),
+        }
+    }
+
+    #[tokio::test]
     async fn ensure_session_injects_active_system_prompt_workflow_branch() {
         let yaml = r#"
 name: inject_workflow_test
@@ -12528,7 +12619,13 @@ steps:
                 "the system_prompt config id must be advertised in initialize's _meta.configOptions",
             );
         assert_eq!(system_prompt["type"], "string");
-        assert!(system_prompt["description"].as_str().unwrap().contains("set_config_option"));
+        let description = system_prompt["description"].as_str().unwrap();
+        assert!(description.contains("set_config_option"));
+        assert!(
+            description.contains("empty") && description.contains("default"),
+            "the advertised description must document the blank-value revert-to-default \
+             behavior, so a client can discover it without reading drift's source: {description}"
+        );
     }
 
     #[tokio::test]
