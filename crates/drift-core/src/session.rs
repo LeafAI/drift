@@ -406,6 +406,12 @@ impl SessionManager {
         sessions.values().cloned().collect()
     }
 
+    /// Removes a session from the IN-MEMORY map only. Errors if the session
+    /// isn't currently in memory. Does **not** touch anything on disk --
+    /// used for ephemeral sessions that were never meant to be persisted at
+    /// all (e.g. a workflow's scratch sub-session), not for permanently
+    /// deleting a session a user asked to remove. See
+    /// [`delete_persisted_session`](Self::delete_persisted_session) for that.
     pub async fn delete_session(&self, id: &SessionId) -> Result<(), CoreError> {
         let mut sessions = self.sessions.write().await;
         sessions
@@ -414,6 +420,53 @@ impl SessionManager {
                 info!("Deleted session: {}", id.0);
             })
             .ok_or_else(|| CoreError::SessionNotFound(id.0.clone()))
+    }
+
+    /// Permanently deletes a session: removes it from the in-memory map (if
+    /// present -- unlike [`delete_session`](Self::delete_session), it is
+    /// not an error for the session to be absent from memory, since
+    /// `session/delete` is expected to work on a session known only via
+    /// `session/list`, which reads straight from disk without loading
+    /// sessions into memory) and removes its entire on-disk directory
+    /// (`~/.drift/sessions/<project>/<id>/` -- metadata, messages,
+    /// trajectory, plan, io log, everything). This is what actually
+    /// distinguishes it from [`close_session`](Self::close_session), which
+    /// deliberately leaves the session restorable on disk.
+    ///
+    /// Returns `Err(CoreError::SessionNotFound)` if the session exists in
+    /// neither memory nor on disk (persistence not configured also counts
+    /// as "not found" here, since there is nothing to have deleted). The
+    /// directory is only ever removed if it is confirmed to exist first --
+    /// this deliberately avoids `SessionStore::new`'s side effect of
+    /// `create_dir_all`ing a session directory that doesn't exist yet,
+    /// which would otherwise let a delete of a nonexistent id silently
+    /// fabricate an empty directory instead of erroring.
+    pub async fn delete_persisted_session(&self, id: &SessionId) -> Result<(), CoreError> {
+        let in_memory = self.sessions.write().await.remove(id).is_some();
+
+        let on_disk = if let Some(config) = self.persistence.as_ref() {
+            let session_dir =
+                config.base_dir.join("sessions").join(&config.project_name).join(&id.0);
+            if session_dir.exists() {
+                std::fs::remove_dir_all(&session_dir).map_err(|e| {
+                    CoreError::MemoryError(format!(
+                        "Failed to delete session directory {:?}: {}",
+                        session_dir, e
+                    ))
+                })?;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        if !in_memory && !on_disk {
+            return Err(CoreError::SessionNotFound(id.0.clone()));
+        }
+        info!("Permanently deleted session: {} (in_memory={in_memory}, on_disk={on_disk})", id.0);
+        Ok(())
     }
 
     pub async fn session_exists(&self, id: &SessionId) -> bool {
@@ -2287,6 +2340,117 @@ steps:
         let listed = manager.list_persisted_sessions().await.unwrap();
         let entry = listed.iter().find(|m| m.id == "title-list-test").expect("session listed");
         assert_eq!(entry.name, "Renamed Title");
+    }
+
+    // ========================================================================
+    // delete_persisted_session tests (session/delete)
+    // ========================================================================
+
+    #[tokio::test]
+    async fn delete_persisted_session_removes_the_session_directory_from_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager =
+            SessionManager::with_persistence(dir.path().to_path_buf(), "test-project".to_string());
+        let session =
+            manager.create_session_with_id("delete-disk-test", "Session".to_string()).await;
+        manager.add_message(&session.id, Message::User("hi".into())).await.unwrap();
+
+        let session_dir = dir.path().join("sessions").join("test-project").join(&session.id.0);
+        assert!(session_dir.exists(), "the session directory must exist before deletion");
+
+        manager.delete_persisted_session(&session.id).await.unwrap();
+
+        assert!(
+            !session_dir.exists(),
+            "the entire session directory must be removed, not just marked closed"
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_persisted_session_removes_the_in_memory_entry_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager =
+            SessionManager::with_persistence(dir.path().to_path_buf(), "test-project".to_string());
+        let session =
+            manager.create_session_with_id("delete-mem-test", "Session".to_string()).await;
+        assert!(manager.session_exists(&session.id).await);
+
+        manager.delete_persisted_session(&session.id).await.unwrap();
+
+        assert!(!manager.session_exists(&session.id).await);
+    }
+
+    #[tokio::test]
+    async fn delete_persisted_session_works_for_a_session_known_only_on_disk() {
+        // The realistic session/delete scenario: a session known only via
+        // session/list (never loaded into memory in this process) must
+        // still be deletable -- unlike delete_session, which errors for
+        // exactly this case.
+        let dir = tempfile::tempdir().unwrap();
+        let session_id;
+        {
+            let manager = SessionManager::with_persistence(
+                dir.path().to_path_buf(),
+                "test-project".to_string(),
+            );
+            let session =
+                manager.create_session_with_id("disk-only-test", "Session".to_string()).await;
+            session_id = session.id.clone();
+        } // manager (and its in-memory map) dropped here; only disk state remains.
+
+        let manager =
+            SessionManager::with_persistence(dir.path().to_path_buf(), "test-project".to_string());
+        assert!(
+            !manager.session_exists(&session_id).await,
+            "sanity check: the session must not be in memory in this fresh manager"
+        );
+
+        manager.delete_persisted_session(&session_id).await.unwrap();
+
+        let session_dir = dir.path().join("sessions").join("test-project").join(&session_id.0);
+        assert!(!session_dir.exists());
+    }
+
+    #[tokio::test]
+    async fn delete_persisted_session_errors_for_an_unknown_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager =
+            SessionManager::with_persistence(dir.path().to_path_buf(), "test-project".to_string());
+
+        let result =
+            manager.delete_persisted_session(&SessionId("no-such-session".to_string())).await;
+
+        assert!(result.is_err());
+        // Deleting a nonexistent session must never fabricate its
+        // directory as a side effect.
+        let session_dir = dir.path().join("sessions").join("test-project").join("no-such-session");
+        assert!(!session_dir.exists());
+    }
+
+    #[tokio::test]
+    async fn delete_persisted_session_without_persistence_errors_for_an_in_memory_only_session() {
+        // With no persistence configured, "on disk" can never be true, so
+        // the only way to succeed is via the in-memory removal.
+        let manager = SessionManager::new();
+        let session = manager.create_session("No Persist".to_string()).await;
+
+        manager.delete_persisted_session(&session.id).await.unwrap();
+        assert!(!manager.session_exists(&session.id).await);
+    }
+
+    #[tokio::test]
+    async fn delete_persisted_session_other_sessions_are_unaffected() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager =
+            SessionManager::with_persistence(dir.path().to_path_buf(), "test-project".to_string());
+        let session_a = manager.create_session_with_id("keep-a", "Session A".to_string()).await;
+        let session_b = manager.create_session_with_id("delete-b", "Session B".to_string()).await;
+
+        manager.delete_persisted_session(&session_b.id).await.unwrap();
+
+        assert!(manager.session_exists(&session_a.id).await);
+        let dir_a = dir.path().join("sessions").join("test-project").join(&session_a.id.0);
+        assert!(dir_a.exists(), "an unrelated session's directory must be untouched");
     }
 
     // ========================================================================
