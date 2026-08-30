@@ -41,6 +41,30 @@ pub struct SessionMetadata {
     pub cwd: Option<String>,
 }
 
+/// A persisted session's metadata plus derived, non-persisted fields
+/// [`SessionManager::list_persisted_session_entries`] computes on the fly
+/// from the session's other on-disk files (never itself persisted, so
+/// there is exactly one source of truth for each -- see
+/// [`SessionStore::last_activity_at`]'s doc for why `last_activity_at`
+/// specifically is derived rather than tracked as its own persisted field).
+#[derive(Debug, Clone)]
+pub struct SessionListEntry {
+    pub metadata: SessionMetadata,
+    /// The session's genuine last-activity timestamp (the mtime of its
+    /// `messages.json`), or `None` if unreadable.
+    pub last_activity_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// Total message count in the session's persisted history.
+    pub message_count: usize,
+    /// Timestamp of the most recent `Message::User` entry specifically (not
+    /// just the last message of any kind) -- kept field-for-field
+    /// consistent with `AcpServer::build_session_metadata_meta`'s
+    /// `lastUserMessageAt` (used by `session/load`/`session/resume`'s
+    /// `_meta`) so a client sees the same value here as it would after
+    /// actually loading the session. `None` for a session with no user
+    /// message yet.
+    pub last_user_message_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
 /// The lifecycle status of a session.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum SessionStatus {
@@ -627,6 +651,27 @@ impl SessionStore {
     /// Returns the session directory path.
     pub fn session_dir(&self) -> &Path {
         &self.session_dir
+    }
+
+    /// Returns the session's genuine last-activity timestamp: the mtime of
+    /// `messages.json`, which `save_messages` rewrites atomically on every
+    /// `add_message`/`add_messages` call (see that method's doc comment --
+    /// persisted immediately, not just at end-of-turn). This is a more
+    /// reliable "last activity" signal than tracking a separate persisted
+    /// field that could itself drift out of sync with the messages file --
+    /// there is exactly one write path to keep consistent with, the one
+    /// that already exists.
+    ///
+    /// Falls back to `metadata.json`'s own mtime for a session that has
+    /// metadata but no messages yet (freshly created, no turn run), and to
+    /// `None` if neither file's mtime is readable (e.g. a filesystem that
+    /// doesn't report mtimes, or a permissions issue) -- callers treat that
+    /// as "unknown", not as an error that should fail the whole request.
+    pub fn last_activity_at(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+        let mtime = |p: &Path| fs::metadata(p).ok()?.modified().ok();
+        mtime(&self.messages_path)
+            .or_else(|| mtime(&self.metadata_path))
+            .map(chrono::DateTime::<chrono::Utc>::from)
     }
 
     /// Exports the trajectory in the specified format.
