@@ -3803,8 +3803,12 @@ impl AcpServer {
                 let mut gap_calls: Vec<ToolCall> = Vec::new();
                 let mut gap_indices: Vec<usize> = Vec::new();
                 for (idx, tc) in normal_calls.iter().enumerate() {
-                    if Self::needs_ask_resolution(&state.tool_registry, &state.permissions.base, tc)
-                    {
+                    if Self::needs_ask_resolution(
+                        &state.tool_registry,
+                        &state.permissions.base,
+                        tc,
+                        &ctx,
+                    ) {
                         gap_indices.push(idx);
                         gap_calls.push(tc.clone());
                     }
@@ -3998,8 +4002,9 @@ impl AcpServer {
         registry: &Arc<ToolRegistry>,
         base: &PermissionSet,
         tool_call: &ToolCall,
+        ctx: &SessionContext,
     ) -> bool {
-        let required = registry.required_permissions(&tool_call.name, &tool_call.arguments);
+        let required = registry.required_permissions(&tool_call.name, &tool_call.arguments, ctx);
         if required.is_empty() {
             return false;
         }
@@ -4261,8 +4266,12 @@ impl AcpServer {
                 // policy + bypass semantics inside `spawn_web_crawl`, exactly
                 // as a normal tool call would be checked outside ask mode.
                 let effective_permissions = if let Some(ask) = ask {
-                    let required =
-                        state.tool_registry.required_permissions(&tc.name, &tc.arguments);
+                    let special_ctx = Self::make_session_context(state, session_id).await;
+                    let required = state.tool_registry.required_permissions(
+                        &tc.name,
+                        &tc.arguments,
+                        &special_ctx,
+                    );
                     let mut eff = PermissionSet::new();
                     for perm in &required {
                         let call = PromptedCall {
@@ -5274,7 +5283,8 @@ impl AcpServer {
                         name: tool_call.name.clone(),
                         input: args.clone(),
                     };
-                    let required = registry.required_permissions(&tool_call.name, &args);
+                    let required =
+                        registry.required_permissions(&tool_call.name, &args, &session_context);
                     let mut eff = PermissionSet::new();
                     let mut authorized = true;
                     let mut deny_reason: Option<String> = None;
@@ -9080,6 +9090,7 @@ mod tests {
             fn required_permissions(
                 &self,
                 _input: &Value,
+                _ctx: &SessionContext,
             ) -> Vec<drift_core::permissions::Permission> {
                 vec![drift_core::permissions::Permission::ShellExec("echo hi".to_string())]
             }
@@ -15200,8 +15211,9 @@ steps:
         fn required_permissions(
             &self,
             input: &serde_json::Value,
+            ctx: &SessionContext,
         ) -> Vec<drift_core::permissions::Permission> {
-            drift_tools::fs_read_perm_for_test(input, "path")
+            drift_tools::fs_read_perm_for_test(input, "path", ctx)
         }
         fn execute(
             &self,

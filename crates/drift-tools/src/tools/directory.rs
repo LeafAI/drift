@@ -1,9 +1,8 @@
 //! Directory tools for the Drift AI agent.
 
-use crate::{Tool, ToolError, expand_tilde, fs_read_perm, fs_write_perm};
+use crate::{Tool, ToolError, fs_read_perm, fs_write_perm, resolve_path};
 use drift_core::SessionContext;
 use drift_core::permissions::Permission;
-use std::path::Path;
 
 /// Creates a directory (and parent directories if needed) at the given path.
 pub struct DirectoryCreateTool;
@@ -17,8 +16,12 @@ impl Tool for DirectoryCreateTool {
         "Creates a directory at the specified path. Creates parent directories if they don't exist (mkdir -p behavior)."
     }
 
-    fn required_permissions(&self, input: &serde_json::Value) -> Vec<Permission> {
-        fs_write_perm(input, "path")
+    fn required_permissions(
+        &self,
+        input: &serde_json::Value,
+        ctx: &SessionContext,
+    ) -> Vec<Permission> {
+        fs_write_perm(input, "path", ctx)
     }
 
     fn parameters_schema(&self) -> schemars::Schema {
@@ -39,14 +42,14 @@ impl Tool for DirectoryCreateTool {
     fn execute(
         &self,
         input: &serde_json::Value,
-        _ctx: &SessionContext,
+        ctx: &SessionContext,
     ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
         let path = input["path"]
             .as_str()
             .ok_or_else(|| ToolError::InvalidInput("missing 'path' field".into()))?;
 
-        let path = expand_tilde(path);
-        let path = Path::new(&path);
+        let path = resolve_path(ctx, path);
+        let path = path.as_path();
 
         if path.exists() {
             if path.is_dir() {
@@ -93,8 +96,12 @@ impl Tool for DirectoryListTool {
         "Lists the contents of a directory, returning file and subdirectory names."
     }
 
-    fn required_permissions(&self, input: &serde_json::Value) -> Vec<Permission> {
-        fs_read_perm(input, "path")
+    fn required_permissions(
+        &self,
+        input: &serde_json::Value,
+        ctx: &SessionContext,
+    ) -> Vec<Permission> {
+        fs_read_perm(input, "path", ctx)
     }
 
     fn parameters_schema(&self) -> schemars::Schema {
@@ -115,14 +122,14 @@ impl Tool for DirectoryListTool {
     fn execute(
         &self,
         input: &serde_json::Value,
-        _ctx: &SessionContext,
+        ctx: &SessionContext,
     ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
         let path = input["path"]
             .as_str()
             .ok_or_else(|| ToolError::InvalidInput("missing 'path' field".into()))?;
 
-        let path = expand_tilde(path);
-        let path = Path::new(&path);
+        let path = resolve_path(ctx, path);
+        let path = path.as_path();
         if !path.exists() {
             return Err(Box::new(ToolError::ExecutionError(format!(
                 "directory not found: {}",
@@ -214,6 +221,51 @@ mod tests {
         assert!(result["created"].as_bool().unwrap());
         assert!(nested_dir_path.exists());
         assert!(nested_dir_path.is_dir());
+    }
+
+    /// Builds a [`SessionContext`] with `cwd` set to `dir`, so a relative
+    /// path resolves against it rather than the process's own
+    /// `std::env::current_dir()` -- the two must differ for these tests to
+    /// actually prove anything.
+    fn ctx_with_cwd(dir: &std::path::Path) -> SessionContext {
+        SessionContext {
+            session_id: drift_core::SessionId("test-session".to_string()),
+            session_dir: dir.to_path_buf(),
+            cwd: dir.to_path_buf(),
+            session_manager: None,
+        }
+    }
+
+    #[test]
+    fn test_directory_create_relative_path_resolves_against_session_cwd() {
+        let dir = tempdir().unwrap();
+        let ctx = ctx_with_cwd(dir.path());
+
+        let input = serde_json::json!({"path": "relative_subdir"});
+        let result = DirectoryCreateTool.execute(&input, &ctx).unwrap();
+
+        assert!(result["created"].as_bool().unwrap());
+        assert!(
+            dir.path().join("relative_subdir").is_dir(),
+            "a relative path must be created under the session's own cwd, not the process cwd"
+        );
+    }
+
+    #[test]
+    fn test_directory_list_relative_path_resolves_against_session_cwd() {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join("a.txt"), "content").unwrap();
+        let ctx = ctx_with_cwd(dir.path());
+
+        let input = serde_json::json!({"path": "."});
+        let result = DirectoryListTool.execute(&input, &ctx).unwrap();
+
+        let files: Vec<&str> =
+            result["files"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+        assert!(
+            files.contains(&"a.txt"),
+            "a relative '.' path must list the session's own cwd, not the process cwd: {result:?}"
+        );
     }
 
     #[test]

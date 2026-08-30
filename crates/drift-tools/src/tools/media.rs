@@ -13,7 +13,7 @@
 //! automatically downscaled/re-encoded rather than truncated or rejected —
 //! see [`downscale_to_budget`].
 
-use crate::{Tool, ToolError, expand_tilde, fs_read_perm, normalize_path_lexically};
+use crate::{Tool, ToolError, fs_read_perm, resolve_path};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use drift_core::SessionContext;
@@ -243,8 +243,12 @@ impl Tool for MediaReadTool {
          large photos and screenshots work without a separate resize step."
     }
 
-    fn required_permissions(&self, input: &serde_json::Value) -> Vec<Permission> {
-        fs_read_perm(input, "path")
+    fn required_permissions(
+        &self,
+        input: &serde_json::Value,
+        ctx: &SessionContext,
+    ) -> Vec<Permission> {
+        fs_read_perm(input, "path", ctx)
     }
 
     fn parameters_schema(&self) -> schemars::Schema {
@@ -294,13 +298,13 @@ impl Tool for MediaReadTool {
     fn execute(
         &self,
         input: &serde_json::Value,
-        _ctx: &SessionContext,
+        ctx: &SessionContext,
     ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
         let path = input["path"]
             .as_str()
             .ok_or_else(|| ToolError::InvalidInput("missing 'path' field".into()))?;
-        let path = normalize_path_lexically(&expand_tilde(path));
-        let path = Path::new(&path);
+        let path = resolve_path(ctx, path);
+        let path = path.as_path();
 
         if !path.exists() {
             return Err(Box::new(ToolError::ExecutionError(format!(
@@ -554,7 +558,7 @@ mod tests {
     fn test_media_read_required_permissions_is_fs_read() {
         let tool = MediaReadTool;
         let input = serde_json::json!({ "path": "/tmp/x.png" });
-        let perms = tool.required_permissions(&input);
+        let perms = tool.required_permissions(&input, &SessionContext::test());
         assert_eq!(perms, vec![Permission::FsRead("/tmp/x.png".to_string())]);
     }
 

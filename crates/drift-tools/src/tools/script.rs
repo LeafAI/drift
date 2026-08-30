@@ -36,7 +36,11 @@ impl Tool for ScriptExecTool {
         .unwrap()
     }
 
-    fn required_permissions(&self, _input: &serde_json::Value) -> Vec<Permission> {
+    fn required_permissions(
+        &self,
+        _input: &serde_json::Value,
+        _ctx: &SessionContext,
+    ) -> Vec<Permission> {
         vec![Permission::ShellExec("drift_script_exec".to_string())]
     }
 
@@ -130,7 +134,8 @@ mod tests {
 
     #[test]
     fn test_script_exec_requires_shell_permission() {
-        let perms = ScriptExecTool.required_permissions(&serde_json::json!({"source": "1;"}));
+        let perms = ScriptExecTool
+            .required_permissions(&serde_json::json!({"source": "1;"}), &SessionContext::test());
         assert_eq!(perms.len(), 1);
         match &perms[0] {
             Permission::ShellExec(s) => assert_eq!(s, "drift_script_exec"),

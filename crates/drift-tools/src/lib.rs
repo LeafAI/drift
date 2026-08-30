@@ -40,26 +40,75 @@ pub(crate) fn expand_tilde(path: &str) -> String {
     path.to_string()
 }
 
-/// Builds an `FsRead` permission from a string `field` in `input`.
+/// Resolves a possibly-relative path string from tool input against the
+/// session's own working directory (`ctx.cwd`), the single canonical
+/// resolution every path-touching tool must apply -- both when actually
+/// touching the filesystem in `execute` and when classifying the
+/// permission it requires in `required_permissions` (see that trait
+/// method's doc for why the two must never disagree).
+///
+/// Order: `~` expansion first, then join with `ctx.cwd` *only* if the
+/// (tilde-expanded) path is not already absolute -- an absolute path is
+/// used exactly as given, matching a user/model's expectation that an
+/// absolute path always means the same location regardless of which
+/// session issued the call.
+///
+/// Returns the resolved [`std::path::PathBuf`]; callers needing a
+/// `Permission` string use [`resolve_path_string`] instead, which also
+/// applies [`normalize_path_lexically`] to the result.
+pub(crate) fn resolve_path(ctx: &SessionContext, path: &str) -> std::path::PathBuf {
+    let expanded = expand_tilde(path);
+    let expanded_path = std::path::Path::new(&expanded);
+    if expanded_path.is_absolute() {
+        expanded_path.to_path_buf()
+    } else {
+        ctx.cwd.join(expanded_path)
+    }
+}
+
+/// Like [`resolve_path`], but returns the lexically-normalized string form
+/// used to build a [`Permission`] -- resolving `.`/`..` segments the same
+/// way [`normalize_path_lexically`] already does for an absolute input, so
+/// a relative path escaping via `../` is classified against where it
+/// actually lands, not the literal (still session-cwd-relative) string.
+pub(crate) fn resolve_path_string(ctx: &SessionContext, path: &str) -> String {
+    normalize_path_lexically(&resolve_path(ctx, path).to_string_lossy())
+}
+
+/// Builds an `FsRead` permission from a string `field` in `input`, resolved
+/// against the session's own `ctx.cwd` (see [`resolve_path_string`]).
 /// Returns an empty vec when the field is absent so that malformed input
 /// still reaches `execute` (which produces the canonical input error).
-pub(crate) fn fs_read_perm(input: &serde_json::Value, field: &str) -> Vec<Permission> {
+pub(crate) fn fs_read_perm(
+    input: &serde_json::Value,
+    field: &str,
+    ctx: &SessionContext,
+) -> Vec<Permission> {
     match input.get(field).and_then(|v| v.as_str()) {
-        Some(p) => vec![Permission::FsRead(normalize_path_lexically(p))],
+        Some(p) => vec![Permission::FsRead(resolve_path_string(ctx, p))],
         None => Vec::new(),
     }
 }
 
 /// Public re-export of [`fs_read_perm`] for cross-crate tests.
 #[doc(hidden)]
-pub fn fs_read_perm_for_test(input: &serde_json::Value, field: &str) -> Vec<Permission> {
-    fs_read_perm(input, field)
+pub fn fs_read_perm_for_test(
+    input: &serde_json::Value,
+    field: &str,
+    ctx: &SessionContext,
+) -> Vec<Permission> {
+    fs_read_perm(input, field, ctx)
 }
 
-/// Builds an `FsWrite` permission from a string `field` in `input`.
-pub(crate) fn fs_write_perm(input: &serde_json::Value, field: &str) -> Vec<Permission> {
+/// Builds an `FsWrite` permission from a string `field` in `input`, resolved
+/// against the session's own `ctx.cwd` (see [`resolve_path_string`]).
+pub(crate) fn fs_write_perm(
+    input: &serde_json::Value,
+    field: &str,
+    ctx: &SessionContext,
+) -> Vec<Permission> {
     match input.get(field).and_then(|v| v.as_str()) {
-        Some(p) => vec![Permission::FsWrite(normalize_path_lexically(p))],
+        Some(p) => vec![Permission::FsWrite(resolve_path_string(ctx, p))],
         None => Vec::new(),
     }
 }
@@ -140,7 +189,27 @@ pub trait Tool: Sync + Send {
         inject_generic_timeout_secs(self.parameters_schema())
     }
 
-    fn required_permissions(&self, _input: &serde_json::Value) -> Vec<Permission> {
+    /// Returns the permissions this call would require, for ask-mode gap
+    /// classification *before* `execute` runs.
+    ///
+    /// `ctx` is available so a tool whose input carries a relative path
+    /// (most filesystem tools' `path`, `shell_exec`'s optional `cwd`, etc.)
+    /// can classify the permission for the path it will *actually* touch --
+    /// resolved against `ctx.cwd` (the session's own working directory,
+    /// never the agent process's shared `std::env::current_dir()`) -- the
+    /// same resolution `execute` itself must apply. Getting this wrong
+    /// doesn't just report the wrong directory: it means the permission
+    /// gap is classified against one path while the call actually reads or
+    /// writes a different one, in a multi-session process where sessions
+    /// have different `cwd`s.
+    ///
+    /// Default: no permissions required, `ctx` unused (matches tools with
+    /// no filesystem/exec footprint, e.g. `plan`/`ask_user`).
+    fn required_permissions(
+        &self,
+        _input: &serde_json::Value,
+        _ctx: &SessionContext,
+    ) -> Vec<Permission> {
         Vec::new()
     }
     fn execute(
@@ -365,15 +434,28 @@ impl ToolRegistry {
             Box::new(ToolError::ToolNotFound(name.to_string()))
                 as Box<dyn std::error::Error + Send + Sync>
         })?;
-        self.check_tool_permissions_with(name, input, check_set)
+        self.check_tool_permissions_with(name, input, check_set, ctx)
             .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
         tool.execute_with_progress(input, self.permissions.as_ref(), ctx, progress)
     }
 
     /// Returns the permissions a tool requires for `input`, or an empty vec when
     /// the tool is unknown. Drives ask-mode classification before execution.
-    pub fn required_permissions(&self, name: &str, input: &serde_json::Value) -> Vec<Permission> {
-        self.get(name).map(|t| t.required_permissions(input)).unwrap_or_default()
+    ///
+    /// `ctx` is required (not optional) because a relative path in `input`
+    /// (e.g. `file_read`'s `path`, `shell_exec`'s default `cwd`) must be
+    /// classified against the *session's* working directory
+    /// (`ctx.cwd`) -- not the agent process's own `std::env::current_dir()`,
+    /// which is shared across every session in one resident process. See
+    /// `Tool::required_permissions`'s own doc for the same rationale at the
+    /// per-tool level.
+    pub fn required_permissions(
+        &self,
+        name: &str,
+        input: &serde_json::Value,
+        ctx: &SessionContext,
+    ) -> Vec<Permission> {
+        self.get(name).map(|t| t.required_permissions(input, ctx)).unwrap_or_default()
     }
 
     /// Generates a markdown-formatted documentation string describing all
@@ -428,8 +510,9 @@ impl ToolRegistry {
         &self,
         name: &str,
         input: &serde_json::Value,
+        ctx: &SessionContext,
     ) -> Result<(), PermissionError> {
-        self.check_tool_permissions_with(name, input, None)
+        self.check_tool_permissions_with(name, input, None, ctx)
     }
 
     /// Core permission check. When `check_set` is `Some`, enforces strictly
@@ -441,12 +524,13 @@ impl ToolRegistry {
         name: &str,
         input: &serde_json::Value,
         check_set: Option<&PermissionSet>,
+        ctx: &SessionContext,
     ) -> Result<(), PermissionError> {
         let tool = self
             .get(name)
             .ok_or_else(|| PermissionError::Denied(format!("Tool not found: {}", name)))?;
 
-        let required_permissions = tool.required_permissions(input);
+        let required_permissions = tool.required_permissions(input, ctx);
         if required_permissions.is_empty() {
             return Ok(());
         }
@@ -679,7 +763,7 @@ mod tests {
     #[test]
     fn test_fs_perm_normalizes_traversal() {
         let input = serde_json::json!({"path": "/allowed/../etc/passwd"});
-        let perms = fs_read_perm(&input, "path");
+        let perms = fs_read_perm(&input, "path", &SessionContext::test());
         assert_eq!(perms, vec![Permission::FsRead("/etc/passwd".to_string())]);
 
         // An allow rule scoped to /allowed must NOT be defeated by the
@@ -692,7 +776,7 @@ mod tests {
     #[test]
     fn test_fs_perm_normalizes_dot_segments() {
         let input = serde_json::json!({"dest": "/data/./sub/./file.txt"});
-        let perms = fs_write_perm(&input, "dest");
+        let perms = fs_write_perm(&input, "dest", &SessionContext::test());
         assert_eq!(perms, vec![Permission::FsWrite("/data/sub/file.txt".to_string())]);
     }
 
@@ -907,7 +991,11 @@ mod tests {
         }
 
         registry.register("no_perm_tool", NoPermTool);
-        let result = registry.check_tool_permissions("no_perm_tool", &serde_json::json!({}));
+        let result = registry.check_tool_permissions(
+            "no_perm_tool",
+            &serde_json::json!({}),
+            &SessionContext::test(),
+        );
         assert!(result.is_ok());
     }
 
@@ -925,7 +1013,11 @@ mod tests {
             fn description(&self) -> &str {
                 "Reads files"
             }
-            fn required_permissions(&self, _input: &serde_json::Value) -> Vec<Permission> {
+            fn required_permissions(
+                &self,
+                _input: &serde_json::Value,
+                _ctx: &SessionContext,
+            ) -> Vec<Permission> {
                 vec![Permission::FsRead("/tmp/test".to_string())]
             }
             fn execute(
@@ -938,7 +1030,11 @@ mod tests {
         }
 
         registry.register("fs_read_tool", FsReadTool);
-        let result = registry.check_tool_permissions("fs_read_tool", &serde_json::json!({}));
+        let result = registry.check_tool_permissions(
+            "fs_read_tool",
+            &serde_json::json!({}),
+            &SessionContext::test(),
+        );
         assert!(result.is_ok(), "absent PermissionSet must allow-all: {:?}", result);
     }
 
@@ -954,7 +1050,11 @@ mod tests {
             fn description(&self) -> &str {
                 "Reads files"
             }
-            fn required_permissions(&self, _input: &serde_json::Value) -> Vec<Permission> {
+            fn required_permissions(
+                &self,
+                _input: &serde_json::Value,
+                _ctx: &SessionContext,
+            ) -> Vec<Permission> {
                 vec![Permission::FsRead("/tmp/test".to_string())]
             }
             fn execute(
@@ -971,7 +1071,11 @@ mod tests {
         registry.set_permissions(perms);
 
         registry.register("fs_read_tool", FsReadTool);
-        let result = registry.check_tool_permissions("fs_read_tool", &serde_json::json!({}));
+        let result = registry.check_tool_permissions(
+            "fs_read_tool",
+            &serde_json::json!({}),
+            &SessionContext::test(),
+        );
         assert!(result.is_ok());
     }
 
@@ -1008,8 +1112,12 @@ mod tests {
             fn description(&self) -> &str {
                 "reads the path field"
             }
-            fn required_permissions(&self, input: &serde_json::Value) -> Vec<Permission> {
-                fs_read_perm(input, "path")
+            fn required_permissions(
+                &self,
+                input: &serde_json::Value,
+                ctx: &SessionContext,
+            ) -> Vec<Permission> {
+                fs_read_perm(input, "path", ctx)
             }
             fn execute(
                 &self,
@@ -1036,7 +1144,9 @@ mod tests {
         // Default (lexical) mode: the escaping symlink passes because its
         // declared path is under the allowed prefix.
         assert!(
-            make_registry(false).check_tool_permissions("path_tool", &escaping_input).is_ok(),
+            make_registry(false)
+                .check_tool_permissions("path_tool", &escaping_input, &SessionContext::test())
+                .is_ok(),
             "lexical default must keep backward-compatible behavior"
         );
 
@@ -1044,11 +1154,15 @@ mod tests {
         // the allowed tree), while a symlink resolving inside the tree passes.
         let registry = make_registry(true);
         assert!(
-            registry.check_tool_permissions("path_tool", &escaping_input).is_err(),
+            registry
+                .check_tool_permissions("path_tool", &escaping_input, &SessionContext::test())
+                .is_err(),
             "canonicalize mode must reject a symlink resolving outside the allowed set"
         );
         assert!(
-            registry.check_tool_permissions("path_tool", &inside_input).is_ok(),
+            registry
+                .check_tool_permissions("path_tool", &inside_input, &SessionContext::test())
+                .is_ok(),
             "canonicalize mode must still allow a symlink resolving inside the allowed set"
         );
     }
@@ -1065,7 +1179,11 @@ mod tests {
             fn description(&self) -> &str {
                 "Reads files"
             }
-            fn required_permissions(&self, _input: &serde_json::Value) -> Vec<Permission> {
+            fn required_permissions(
+                &self,
+                _input: &serde_json::Value,
+                _ctx: &SessionContext,
+            ) -> Vec<Permission> {
                 vec![Permission::FsRead("/etc/passwd".to_string())]
             }
             fn execute(
@@ -1083,7 +1201,11 @@ mod tests {
         registry.set_permissions(perms);
 
         registry.register("fs_read_tool", FsReadTool);
-        let result = registry.check_tool_permissions("fs_read_tool", &serde_json::json!({}));
+        let result = registry.check_tool_permissions(
+            "fs_read_tool",
+            &serde_json::json!({}),
+            &SessionContext::test(),
+        );
         assert!(result.is_err());
     }
 
@@ -1099,7 +1221,11 @@ mod tests {
             fn description(&self) -> &str {
                 "Multiple permissions"
             }
-            fn required_permissions(&self, _input: &serde_json::Value) -> Vec<Permission> {
+            fn required_permissions(
+                &self,
+                _input: &serde_json::Value,
+                _ctx: &SessionContext,
+            ) -> Vec<Permission> {
                 vec![
                     Permission::FsRead("/tmp/file".to_string()),
                     Permission::HttpFetch("https://api.example.com".to_string()),
@@ -1120,7 +1246,11 @@ mod tests {
         registry.set_permissions(perms);
 
         registry.register("multi_perm_tool", MultiPermTool);
-        let result = registry.check_tool_permissions("multi_perm_tool", &serde_json::json!({}));
+        let result = registry.check_tool_permissions(
+            "multi_perm_tool",
+            &serde_json::json!({}),
+            &SessionContext::test(),
+        );
         assert!(result.is_ok());
     }
 
@@ -1136,7 +1266,11 @@ mod tests {
             fn description(&self) -> &str {
                 "Multiple permissions"
             }
-            fn required_permissions(&self, _input: &serde_json::Value) -> Vec<Permission> {
+            fn required_permissions(
+                &self,
+                _input: &serde_json::Value,
+                _ctx: &SessionContext,
+            ) -> Vec<Permission> {
                 vec![
                     Permission::FsRead("/tmp/file".to_string()),
                     Permission::HttpFetch("https://api.example.com".to_string()),
@@ -1157,7 +1291,11 @@ mod tests {
         registry.set_permissions(perms);
 
         registry.register("multi_perm_tool", MultiPermTool);
-        let result = registry.check_tool_permissions("multi_perm_tool", &serde_json::json!({}));
+        let result = registry.check_tool_permissions(
+            "multi_perm_tool",
+            &serde_json::json!({}),
+            &SessionContext::test(),
+        );
         assert!(result.is_err());
     }
 
@@ -1173,7 +1311,11 @@ mod tests {
             fn description(&self) -> &str {
                 "Shell commands"
             }
-            fn required_permissions(&self, _input: &serde_json::Value) -> Vec<Permission> {
+            fn required_permissions(
+                &self,
+                _input: &serde_json::Value,
+                _ctx: &SessionContext,
+            ) -> Vec<Permission> {
                 vec![Permission::ShellExec("git status".to_string())]
             }
             fn execute(
@@ -1190,7 +1332,11 @@ mod tests {
         registry.set_permissions(perms);
 
         registry.register("shell_tool", ShellTool);
-        let result = registry.check_tool_permissions("shell_tool", &serde_json::json!({}));
+        let result = registry.check_tool_permissions(
+            "shell_tool",
+            &serde_json::json!({}),
+            &SessionContext::test(),
+        );
         assert!(result.is_ok());
     }
 
@@ -1206,7 +1352,11 @@ mod tests {
             fn description(&self) -> &str {
                 "Reads files"
             }
-            fn required_permissions(&self, _input: &serde_json::Value) -> Vec<Permission> {
+            fn required_permissions(
+                &self,
+                _input: &serde_json::Value,
+                _ctx: &SessionContext,
+            ) -> Vec<Permission> {
                 vec![Permission::FsRead("/tmp/test".to_string())]
             }
             fn execute(
@@ -1222,14 +1372,22 @@ mod tests {
         registry.set_permissions(perms);
 
         registry.register("fs_read_tool", FsReadTool);
-        let result = registry.check_tool_permissions("fs_read_tool", &serde_json::json!({}));
+        let result = registry.check_tool_permissions(
+            "fs_read_tool",
+            &serde_json::json!({}),
+            &SessionContext::test(),
+        );
         assert!(result.is_err());
     }
 
     #[test]
     fn test_check_nonexistent_tool_permissions() {
         let registry = ToolRegistry::new();
-        let result = registry.check_tool_permissions("nonexistent", &serde_json::json!({}));
+        let result = registry.check_tool_permissions(
+            "nonexistent",
+            &serde_json::json!({}),
+            &SessionContext::test(),
+        );
         assert!(result.is_err());
     }
 
@@ -1245,7 +1403,11 @@ mod tests {
             fn description(&self) -> &str {
                 "LLM Chat"
             }
-            fn required_permissions(&self, _input: &serde_json::Value) -> Vec<Permission> {
+            fn required_permissions(
+                &self,
+                _input: &serde_json::Value,
+                _ctx: &SessionContext,
+            ) -> Vec<Permission> {
                 vec![Permission::LlmChat]
             }
             fn execute(
@@ -1262,7 +1424,11 @@ mod tests {
         registry.set_permissions(perms);
 
         registry.register("llm_tool", LlmChatTool);
-        let result = registry.check_tool_permissions("llm_tool", &serde_json::json!({}));
+        let result = registry.check_tool_permissions(
+            "llm_tool",
+            &serde_json::json!({}),
+            &SessionContext::test(),
+        );
         assert!(result.is_ok());
     }
 
@@ -1278,7 +1444,11 @@ mod tests {
             fn description(&self) -> &str {
                 "ACP Create"
             }
-            fn required_permissions(&self, _input: &serde_json::Value) -> Vec<Permission> {
+            fn required_permissions(
+                &self,
+                _input: &serde_json::Value,
+                _ctx: &SessionContext,
+            ) -> Vec<Permission> {
                 vec![Permission::AcpCreate]
             }
             fn execute(
@@ -1295,7 +1465,11 @@ mod tests {
         registry.set_permissions(perms);
 
         registry.register("acp_tool", AcpCreateTool);
-        let result = registry.check_tool_permissions("acp_tool", &serde_json::json!({}));
+        let result = registry.check_tool_permissions(
+            "acp_tool",
+            &serde_json::json!({}),
+            &SessionContext::test(),
+        );
         assert!(result.is_ok());
     }
 
@@ -1311,7 +1485,11 @@ mod tests {
             fn description(&self) -> &str {
                 "MCP Connect"
             }
-            fn required_permissions(&self, _input: &serde_json::Value) -> Vec<Permission> {
+            fn required_permissions(
+                &self,
+                _input: &serde_json::Value,
+                _ctx: &SessionContext,
+            ) -> Vec<Permission> {
                 vec![Permission::McpConnect("trusted-server".to_string())]
             }
             fn execute(
@@ -1328,7 +1506,11 @@ mod tests {
         registry.set_permissions(perms);
 
         registry.register("mcp_tool", McpConnectTool);
-        let result = registry.check_tool_permissions("mcp_tool", &serde_json::json!({}));
+        let result = registry.check_tool_permissions(
+            "mcp_tool",
+            &serde_json::json!({}),
+            &SessionContext::test(),
+        );
         assert!(result.is_ok());
     }
 
@@ -1344,7 +1526,11 @@ mod tests {
             fn description(&self) -> &str {
                 "Reads files"
             }
-            fn required_permissions(&self, _input: &serde_json::Value) -> Vec<Permission> {
+            fn required_permissions(
+                &self,
+                _input: &serde_json::Value,
+                _ctx: &SessionContext,
+            ) -> Vec<Permission> {
                 vec![Permission::FsRead("/tmp/test".to_string())]
             }
             fn execute(
@@ -1378,7 +1564,11 @@ mod tests {
             fn description(&self) -> &str {
                 "Reads files"
             }
-            fn required_permissions(&self, _input: &serde_json::Value) -> Vec<Permission> {
+            fn required_permissions(
+                &self,
+                _input: &serde_json::Value,
+                _ctx: &SessionContext,
+            ) -> Vec<Permission> {
                 vec![Permission::FsRead("/etc/passwd".to_string())]
             }
             fn execute(
@@ -1447,8 +1637,12 @@ mod tests {
             fn description(&self) -> &str {
                 "Reads files"
             }
-            fn required_permissions(&self, input: &serde_json::Value) -> Vec<Permission> {
-                fs_read_perm(input, "path")
+            fn required_permissions(
+                &self,
+                input: &serde_json::Value,
+                ctx: &SessionContext,
+            ) -> Vec<Permission> {
+                fs_read_perm(input, "path", ctx)
             }
             fn execute(
                 &self,
@@ -1459,11 +1653,12 @@ mod tests {
             }
         }
         registry.register("fs_read", FsReadTool);
+        let ctx = SessionContext::test();
         let perms =
-            registry.required_permissions("fs_read", &serde_json::json!({"path": "/tmp/a"}));
+            registry.required_permissions("fs_read", &serde_json::json!({"path": "/tmp/a"}), &ctx);
         assert_eq!(perms, vec![Permission::FsRead("/tmp/a".to_string())]);
         // Unknown tool -> empty (drives "no perms" authorization upstream).
-        assert!(registry.required_permissions("missing", &serde_json::json!({})).is_empty());
+        assert!(registry.required_permissions("missing", &serde_json::json!({}), &ctx).is_empty());
     }
 
     #[test]
@@ -1477,7 +1672,11 @@ mod tests {
             fn description(&self) -> &str {
                 "Reads files"
             }
-            fn required_permissions(&self, _input: &serde_json::Value) -> Vec<Permission> {
+            fn required_permissions(
+                &self,
+                _input: &serde_json::Value,
+                _ctx: &SessionContext,
+            ) -> Vec<Permission> {
                 vec![Permission::FsRead("/project/a.rs".to_string())]
             }
             fn execute(
@@ -1528,7 +1727,11 @@ mod tests {
             fn description(&self) -> &str {
                 "Reads files"
             }
-            fn required_permissions(&self, _input: &serde_json::Value) -> Vec<Permission> {
+            fn required_permissions(
+                &self,
+                _input: &serde_json::Value,
+                _ctx: &SessionContext,
+            ) -> Vec<Permission> {
                 vec![Permission::FsRead("/tmp/x".to_string())]
             }
             fn execute(
@@ -1560,7 +1763,11 @@ mod tests {
             fn description(&self) -> &str {
                 "Shell commands"
             }
-            fn required_permissions(&self, _input: &serde_json::Value) -> Vec<Permission> {
+            fn required_permissions(
+                &self,
+                _input: &serde_json::Value,
+                _ctx: &SessionContext,
+            ) -> Vec<Permission> {
                 vec![Permission::ShellExec("rm -rf /".to_string())]
             }
             fn execute(
@@ -1578,7 +1785,11 @@ mod tests {
         registry.set_permissions(perms);
 
         registry.register("shell_tool", ShellTool);
-        let result = registry.check_tool_permissions("shell_tool", &serde_json::json!({}));
+        let result = registry.check_tool_permissions(
+            "shell_tool",
+            &serde_json::json!({}),
+            &SessionContext::test(),
+        );
         assert!(result.is_err());
     }
 }

@@ -6114,3 +6114,169 @@ async fn acp_binary_set_session_mode_to_auto_approve_does_not_block_on_the_reply
     drop(stdin);
     let _ = child.kill().await;
 }
+
+// ============================================================================
+// per-session cwd isolation for built-in tool execution
+// ============================================================================
+
+/// Proves two sessions created with different `cwd`s each execute a
+/// relative-path tool call (`directory_list` with `path: "."`) against their
+/// *own* session cwd -- not the agent process's shared
+/// `std::env::current_dir()`, and not each other's. Uses `bypass` permission
+/// mode purely to keep the test focused on cwd resolution (no permission
+/// prompt round-trip to also drive).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_binary_two_sessions_with_different_cwds_list_their_own_directory() {
+    const MARKER_A: &str = "only_in_session_a.txt";
+    const MARKER_B: &str = "only_in_session_b.txt";
+
+    let session_a_dir = TempDir::new().unwrap();
+    std::fs::write(session_a_dir.path().join(MARKER_A), b"a").unwrap();
+    let session_a_cwd = session_a_dir.path().to_str().expect("temp path is utf-8").to_string();
+
+    let session_b_dir = TempDir::new().unwrap();
+    std::fs::write(session_b_dir.path().join(MARKER_B), b"b").unwrap();
+    let session_b_cwd = session_b_dir.path().to_str().expect("temp path is utf-8").to_string();
+
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .and(body_string_contains("call_cwd_a"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(chat_completion_body(MOCK_REPLY)))
+        .with_priority(1)
+        .mount(&mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .and(body_string_contains("call_cwd_b"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(chat_completion_body(MOCK_REPLY)))
+        .with_priority(1)
+        .mount(&mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .and(body_string_contains("session_a"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(tool_call_completion_body(
+            "call_cwd_a",
+            "directory_list",
+            "{\"path\":\".\"}",
+        )))
+        .mount(&mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .and(body_string_contains("session_b"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(tool_call_completion_body(
+            "call_cwd_b",
+            "directory_list",
+            "{\"path\":\".\"}",
+        )))
+        .mount(&mock)
+        .await;
+
+    let home = TempDir::new().unwrap();
+    write_config_with_permission_mode(home.path(), &mock.uri(), "bypass");
+
+    let mut child = spawn_drift(home.path());
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+
+    send(&mut stdin, 1, "initialize", json!({ "protocolVersion": 1, "clientCapabilities": {} }))
+        .await;
+    let _: Value = read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(1))).then(|| v.get("result").cloned())?
+    })
+    .await;
+
+    // Two sessions, each created with its own distinct cwd.
+    send(&mut stdin, 2, "session/new", json!({ "cwd": session_a_cwd, "mcpServers": [] })).await;
+    let session_a_result: Value = read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(2))).then(|| v.get("result").cloned())?
+    })
+    .await;
+    let session_a_id = session_a_result["sessionId"].as_str().expect("sessionId").to_string();
+
+    send(&mut stdin, 3, "session/new", json!({ "cwd": session_b_cwd, "mcpServers": [] })).await;
+    let session_b_result: Value = read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(3))).then(|| v.get("result").cloned())?
+    })
+    .await;
+    let session_b_id = session_b_result["sessionId"].as_str().expect("sessionId").to_string();
+
+    // Prompt session A: its own request body must be distinguishable from
+    // session B's (both mock matchers key off "session_a"/"session_b" text
+    // appearing in the prompt itself) so each gets routed to the right
+    // canned tool-call response.
+    send(
+        &mut stdin,
+        4,
+        "session/prompt",
+        json!({
+            "sessionId": session_a_id,
+            "prompt": [{ "type": "text", "text": "list session_a directory" }]
+        }),
+    )
+    .await;
+    let _: Value = read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(4))).then(|| v.get("result").cloned())?
+    })
+    .await;
+
+    send(
+        &mut stdin,
+        5,
+        "session/prompt",
+        json!({
+            "sessionId": session_b_id,
+            "prompt": [{ "type": "text", "text": "list session_b directory" }]
+        }),
+    )
+    .await;
+    let _: Value = read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(5))).then(|| v.get("result").cloned())?
+    })
+    .await;
+
+    let requests = mock.received_requests().await.unwrap();
+    // Each session makes 2 calls (tool-call -> result -> final): 4 total.
+    assert_eq!(requests.len(), 4, "each session's turn must call the LLM twice");
+
+    // The *second* request for each session is the one whose message
+    // history carries the fed-back tool result: it's identifiable by
+    // containing the call id (present in the replayed assistant
+    // `tool_calls` entry and the paired tool-result message), which the
+    // very first request (before any tool call happened) never contains.
+    let session_a_second_body = requests
+        .iter()
+        .map(|r| String::from_utf8_lossy(&r.body).to_string())
+        .find(|b| b.contains("call_cwd_a"))
+        .expect("session A's second request (with the fed-back tool result) must exist");
+    assert!(
+        session_a_second_body.contains(MARKER_A),
+        "session A's directory_list result must include its own marker file: {session_a_second_body}"
+    );
+    assert!(
+        !session_a_second_body.contains(MARKER_B),
+        "session A's directory_list result must NOT include session B's marker file \
+         (would indicate cwd leaked across sessions or fell back to the process cwd): \
+         {session_a_second_body}"
+    );
+
+    let session_b_second_body = requests
+        .iter()
+        .map(|r| String::from_utf8_lossy(&r.body).to_string())
+        .find(|b| b.contains("call_cwd_b"))
+        .expect("session B's second request (with the fed-back tool result) must exist");
+    assert!(
+        session_b_second_body.contains(MARKER_B),
+        "session B's directory_list result must include its own marker file: {session_b_second_body}"
+    );
+    assert!(
+        !session_b_second_body.contains(MARKER_A),
+        "session B's directory_list result must NOT include session A's marker file: \
+         {session_b_second_body}"
+    );
+
+    drop(stdin);
+    let _ = child.kill().await;
+}

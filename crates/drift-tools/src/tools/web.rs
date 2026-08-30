@@ -1,11 +1,10 @@
 //! Web tools for the Drift AI agent.
 
-use crate::{Tool, ToolError, expand_tilde, fs_write_perm};
+use crate::{Tool, ToolError, fs_write_perm, resolve_path};
 use drift_core::SessionContext;
 use drift_core::permissions::{Permission, PermissionSet};
 use std::io::Read;
 use std::net::{IpAddr, ToSocketAddrs};
-use std::path::Path;
 use std::time::Duration;
 
 /// Connect timeout for outbound HTTP requests.
@@ -319,7 +318,11 @@ impl Tool for WebFetchTool {
          doesn't return the content you need."
     }
 
-    fn required_permissions(&self, input: &serde_json::Value) -> Vec<Permission> {
+    fn required_permissions(
+        &self,
+        input: &serde_json::Value,
+        _ctx: &SessionContext,
+    ) -> Vec<Permission> {
         match input.get("url").and_then(|v| v.as_str()) {
             Some(url) => vec![Permission::HttpFetch(url.to_string())],
             None => Vec::new(),
@@ -444,12 +447,16 @@ impl Tool for WebDownloadTool {
         "Downloads content from a URL and saves it to a local file."
     }
 
-    fn required_permissions(&self, input: &serde_json::Value) -> Vec<Permission> {
+    fn required_permissions(
+        &self,
+        input: &serde_json::Value,
+        ctx: &SessionContext,
+    ) -> Vec<Permission> {
         let mut perms = match input.get("url").and_then(|v| v.as_str()) {
             Some(url) => vec![Permission::HttpFetch(url.to_string())],
             None => Vec::new(),
         };
-        perms.extend(fs_write_perm(input, "destination"));
+        perms.extend(fs_write_perm(input, "destination", ctx));
         perms
     }
 
@@ -475,7 +482,7 @@ impl Tool for WebDownloadTool {
     fn execute(
         &self,
         input: &serde_json::Value,
-        _ctx: &SessionContext,
+        ctx: &SessionContext,
     ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
         let url = input["url"]
             .as_str()
@@ -493,8 +500,8 @@ impl Tool for WebDownloadTool {
             return Err(Box::new(ToolError::InvalidInput("destination must not be empty".into())));
         }
 
-        let destination = expand_tilde(destination);
-        let dest_path = Path::new(&destination);
+        let destination = resolve_path(ctx, destination);
+        let dest_path = destination.as_path();
         if dest_path.is_dir() {
             return Err(Box::new(ToolError::ExecutionError(format!(
                 "destination path is a directory: {}",
@@ -811,12 +818,16 @@ impl Tool for WebCrawlTool {
          directory. Only use on content you have the right to fetch."
     }
 
-    fn required_permissions(&self, input: &serde_json::Value) -> Vec<Permission> {
+    fn required_permissions(
+        &self,
+        input: &serde_json::Value,
+        ctx: &SessionContext,
+    ) -> Vec<Permission> {
         let mut perms = match input.get("url").and_then(|v| v.as_str()) {
             Some(url) => vec![Permission::HttpFetch(url.to_string())],
             None => Vec::new(),
         };
-        perms.extend(fs_write_perm(input, "destination"));
+        perms.extend(fs_write_perm(input, "destination", ctx));
         perms
     }
 
@@ -866,19 +877,19 @@ impl Tool for WebCrawlTool {
     fn execute(
         &self,
         input: &serde_json::Value,
-        _ctx: &SessionContext,
+        ctx: &SessionContext,
     ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
-        self.crawl(input, None)
+        self.crawl(input, ctx, None)
     }
 
     fn execute_with_progress(
         &self,
         input: &serde_json::Value,
         _permissions: Option<&PermissionSet>,
-        _ctx: &SessionContext,
+        ctx: &SessionContext,
         progress: Option<crate::ProgressSink<'_>>,
     ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
-        self.crawl(input, progress)
+        self.crawl(input, ctx, progress)
     }
 }
 
@@ -892,6 +903,7 @@ impl WebCrawlTool {
     fn crawl(
         &self,
         input: &serde_json::Value,
+        ctx: &SessionContext,
         progress: Option<crate::ProgressSink<'_>>,
     ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
         let start_url_str = input["url"]
@@ -931,8 +943,7 @@ impl WebCrawlTool {
         let rate_limit_ms =
             input.get("rate_limit_ms").and_then(|v| v.as_u64()).unwrap_or(DEFAULT_RATE_LIMIT_MS);
 
-        let destination_expanded = expand_tilde(destination);
-        let dest_dir = Path::new(&destination_expanded).to_path_buf();
+        let dest_dir = resolve_path(ctx, destination);
         std::fs::create_dir_all(&dest_dir).map_err(|e| {
             ToolError::ExecutionError(format!(
                 "failed to create destination directory {}: {}",
@@ -1239,8 +1250,10 @@ mod tests {
 
     #[test]
     fn test_web_fetch_required_permissions_http_fetch() {
-        let perms = WebFetchTool::default()
-            .required_permissions(&serde_json::json!({"url": "https://example.com"}));
+        let perms = WebFetchTool::default().required_permissions(
+            &serde_json::json!({"url": "https://example.com"}),
+            &SessionContext::test(),
+        );
         assert_eq!(perms, vec![Permission::HttpFetch("https://example.com".to_string())]);
     }
 
@@ -1248,6 +1261,7 @@ mod tests {
     fn test_web_download_required_permissions_fetch_and_write() {
         let perms = WebDownloadTool::default().required_permissions(
             &serde_json::json!({"url": "https://example.com", "destination": "/tmp/x"}),
+            &SessionContext::test(),
         );
         assert!(perms.contains(&Permission::HttpFetch("https://example.com".to_string())));
         assert!(perms.contains(&Permission::FsWrite("/tmp/x".to_string())));
@@ -1810,10 +1824,13 @@ mod tests {
 
     #[test]
     fn test_web_crawl_required_permissions_fetch_and_write() {
-        let perms = WebCrawlTool::new(false).required_permissions(&serde_json::json!({
-            "url": "https://example.com",
-            "destination": "/tmp/crawl-out"
-        }));
+        let perms = WebCrawlTool::new(false).required_permissions(
+            &serde_json::json!({
+                "url": "https://example.com",
+                "destination": "/tmp/crawl-out"
+            }),
+            &SessionContext::test(),
+        );
         assert!(perms.contains(&Permission::HttpFetch("https://example.com".to_string())));
         assert!(perms.contains(&Permission::FsWrite("/tmp/crawl-out".to_string())));
     }
