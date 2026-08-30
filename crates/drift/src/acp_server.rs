@@ -8,14 +8,14 @@ use crate::config::CompactionConfig;
 use agent_client_protocol::schema::v1::{
     AgentCapabilities, AuthenticateRequest, AuthenticateResponse, AvailableCommandsUpdate,
     ClientCapabilities, CloseSessionRequest, CloseSessionResponse, ContentBlock, ContentChunk,
-    InitializeRequest, InitializeResponse, ListSessionsRequest, ListSessionsResponse,
-    LoadSessionRequest, LoadSessionResponse, McpServer, NewSessionRequest, NewSessionResponse,
-    PromptRequest, PromptResponse, ResumeSessionRequest, ResumeSessionResponse,
-    SessionCapabilities, SessionCloseCapabilities, SessionId, SessionInfo, SessionInfoUpdate,
-    SessionListCapabilities, SessionMode, SessionModeState, SessionNotification,
-    SessionResumeCapabilities, SessionUpdate, SetSessionConfigOptionRequest,
-    SetSessionConfigOptionResponse, SetSessionModeRequest, SetSessionModeResponse, StopReason,
-    TextContent, UsageUpdate,
+    DeleteSessionRequest, DeleteSessionResponse, InitializeRequest, InitializeResponse,
+    ListSessionsRequest, ListSessionsResponse, LoadSessionRequest, LoadSessionResponse, McpServer,
+    NewSessionRequest, NewSessionResponse, PromptRequest, PromptResponse, ResumeSessionRequest,
+    ResumeSessionResponse, SessionCapabilities, SessionCloseCapabilities,
+    SessionDeleteCapabilities, SessionId, SessionInfo, SessionInfoUpdate, SessionListCapabilities,
+    SessionMode, SessionModeState, SessionNotification, SessionResumeCapabilities, SessionUpdate,
+    SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, SetSessionModeRequest,
+    SetSessionModeResponse, StopReason, TextContent, UsageUpdate,
 };
 use agent_client_protocol::schema::v1::{
     CancelNotification, Content as AcpContent, ToolCall as AcpToolCall, ToolCallContent,
@@ -1396,6 +1396,7 @@ impl AcpServer {
         let state_resume = state.clone();
         let state_close = state.clone();
         let state_list = state.clone();
+        let state_delete = state.clone();
         let state_mode = state.clone();
         let state_config = state.clone();
         let state_auth = state.clone();
@@ -1469,6 +1470,16 @@ impl AcpServer {
                     let state = state_list.clone();
                     async move {
                         Self::handle_list_sessions(state, list_sessions, responder).await;
+                        Ok(())
+                    }
+                },
+                on_receive_request!(),
+            )
+            .on_receive_request(
+                move |delete_session: DeleteSessionRequest, responder, _connection| {
+                    let state = state_delete.clone();
+                    async move {
+                        Self::handle_delete_session(state, delete_session, responder).await;
                         Ok(())
                     }
                 },
@@ -1654,7 +1665,8 @@ impl AcpServer {
         let session_capabilities = SessionCapabilities::new()
             .list(SessionListCapabilities::new())
             .resume(SessionResumeCapabilities::new())
-            .close(SessionCloseCapabilities::new());
+            .close(SessionCloseCapabilities::new())
+            .delete(SessionDeleteCapabilities::new());
 
         // Surface the active model and available tool names to the client via
         // `_meta`. MCP tools connect per-session, so this reflects the tools
@@ -2370,7 +2382,6 @@ impl AcpServer {
         let _ = responder.respond(CloseSessionResponse::new());
     }
 
-    /// Handles session list request — returns sessions persisted on disk.
     /// Handles `session/list`.
     ///
     /// Three real bugs this fixes relative to the earlier implementation:
@@ -2469,6 +2480,41 @@ impl AcpServer {
             }
         };
         let _ = responder.respond(ListSessionsResponse::new(sessions));
+    }
+
+    /// Handles `session/delete` -- permanently deletes a session known via
+    /// `session/list` (per the spec: "Deletes an existing session from
+    /// `session/list`"). Unlike `session/close`, which deliberately leaves
+    /// a session restorable on disk, this removes it entirely: the
+    /// in-memory session (if any is currently loaded) and its whole
+    /// on-disk directory (metadata, messages, trajectory, plan, io log).
+    ///
+    /// Also clears any per-session permission overlay/mode override and
+    /// cancels an in-flight turn for this session first, exactly like
+    /// `session/close` does -- a session mid-turn should not be silently
+    /// deleted out from under a running generation.
+    async fn handle_delete_session(
+        state: ServerState,
+        req: DeleteSessionRequest,
+        responder: agent_client_protocol::Responder<DeleteSessionResponse>,
+    ) {
+        let session_id = DriftSessionId(req.session_id.0.to_string());
+        run_session_end_hook(&state.hooks, &session_id, "delete").await;
+        if let Some(token) = state.cancellations.lock().await.get(&session_id.0) {
+            token.cancel();
+        }
+        state.permissions.remove(&session_id.0).await;
+        match state.session_manager.delete_persisted_session(&session_id).await {
+            Ok(()) => {
+                let _ = responder.respond(DeleteSessionResponse::new());
+            }
+            Err(e) => {
+                let _ = responder.respond_with_error(AcpError::new(
+                    -32602,
+                    format!("session not found: {} ({e})", session_id.0),
+                ));
+            }
+        }
     }
 
     /// Handles session/set_mode — updates drift's actual permission-mode

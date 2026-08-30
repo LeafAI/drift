@@ -1206,6 +1206,129 @@ async fn acp_binary_session_list_reports_per_session_cwd_updated_at_and_meta() {
     let _ = child.kill().await;
 }
 
+/// Proves `session/delete` permanently removes a session -- both from a
+/// subsequent `session/list` and from disk entirely -- unlike
+/// `session/close`, which deliberately leaves a session restorable. Also
+/// proves deleting an unknown session id returns a JSON-RPC error rather
+/// than silently succeeding, and that deleting one session leaves an
+/// unrelated one untouched.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_binary_session_delete_removes_the_session_from_list_and_disk() {
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(chat_completion_body(MOCK_REPLY)))
+        .mount(&mock)
+        .await;
+
+    let home = TempDir::new().unwrap();
+    write_config(home.path(), &mock.uri());
+
+    let mut child = spawn_drift_persistent(home.path());
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+
+    send(&mut stdin, 1, "initialize", json!({ "protocolVersion": 1, "clientCapabilities": {} }))
+        .await;
+    let init_result: Value = read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(1))).then(|| v.get("result").cloned())?
+    })
+    .await;
+    assert!(
+        init_result["agentCapabilities"]["sessionCapabilities"]["delete"].is_object(),
+        "initialize must advertise sessionCapabilities.delete: {init_result}"
+    );
+
+    let cwd = home.path().to_str().expect("temp path is utf-8");
+    send(&mut stdin, 2, "session/new", json!({ "cwd": cwd, "mcpServers": [] })).await;
+    let session_to_keep_result: Value = read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(2))).then(|| v.get("result").cloned())?
+    })
+    .await;
+    let session_to_keep =
+        session_to_keep_result["sessionId"].as_str().expect("sessionId").to_string();
+
+    send(&mut stdin, 3, "session/new", json!({ "cwd": cwd, "mcpServers": [] })).await;
+    let session_to_delete_result: Value = read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(3))).then(|| v.get("result").cloned())?
+    })
+    .await;
+    let session_to_delete =
+        session_to_delete_result["sessionId"].as_str().expect("sessionId").to_string();
+
+    // Sanity check: both sessions are listed before deletion.
+    send(&mut stdin, 4, "session/list", json!({})).await;
+    let before: Value = read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(4))).then(|| v.get("result").cloned())?
+    })
+    .await;
+    let before_sessions = before["sessions"].as_array().unwrap();
+    assert!(before_sessions.iter().any(|s| s["sessionId"] == session_to_keep));
+    assert!(before_sessions.iter().any(|s| s["sessionId"] == session_to_delete));
+
+    // Delete one of them.
+    send(&mut stdin, 5, "session/delete", json!({ "sessionId": session_to_delete })).await;
+    let delete_result: Value = read_until(&mut reader, |v, _| {
+        if v.get("id") == Some(&json!(5)) {
+            assert!(v.get("error").is_none(), "session/delete failed: {v}");
+            return v.get("result").cloned();
+        }
+        None
+    })
+    .await;
+    assert!(delete_result.is_object(), "session/delete must return an (empty) result object");
+
+    // The deleted session must be gone from session/list, the kept one
+    // must remain.
+    send(&mut stdin, 6, "session/list", json!({})).await;
+    let after: Value = read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(6))).then(|| v.get("result").cloned())?
+    })
+    .await;
+    let after_sessions = after["sessions"].as_array().unwrap();
+    assert!(
+        !after_sessions.iter().any(|s| s["sessionId"] == session_to_delete),
+        "the deleted session must no longer be listed"
+    );
+    assert!(
+        after_sessions.iter().any(|s| s["sessionId"] == session_to_keep),
+        "an unrelated session must remain listed after another one is deleted"
+    );
+
+    // The deleted session's entire directory must be gone from disk, not
+    // just marked closed (unlike session/close).
+    assert!(
+        !session_dir_exists(home.path(), &session_to_delete),
+        "the deleted session's directory must be removed from disk"
+    );
+
+    // Deleting an already-deleted (now-unknown) session must error, not
+    // silently succeed.
+    send(&mut stdin, 7, "session/delete", json!({ "sessionId": session_to_delete })).await;
+    let redelete_result: Value =
+        read_until(&mut reader, |v, _| (v.get("id") == Some(&json!(7))).then(|| v.clone())).await;
+    assert!(
+        redelete_result.get("error").is_some(),
+        "deleting an unknown session id must return a JSON-RPC error: {redelete_result}"
+    );
+
+    drop(stdin);
+    let _ = child.kill().await;
+}
+
+/// Returns whether `session_id`'s directory still exists on disk under any
+/// project folder in `home`, mirroring [`read_trajectory`]/
+/// [`read_session_metadata`]'s own project-agnostic directory scan (the
+/// project name is derived from the test process's actual cwd, not `home`,
+/// so it can't be reconstructed directly -- scanning avoids needing to).
+fn session_dir_exists(home: &std::path::Path, session_id: &str) -> bool {
+    let sessions = home.join(".drift").join("sessions");
+    let Ok(read_dir) = std::fs::read_dir(&sessions) else {
+        return false;
+    };
+    read_dir.flatten().any(|proj| proj.path().join(session_id).is_dir())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn acp_binary_drives_multi_cycle_tool_calling_loop() {
     // 1. Deterministic mock LLM that answers the SAME endpoint differently
