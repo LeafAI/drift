@@ -1849,8 +1849,32 @@ impl AcpServer {
             state.session_manager.create_session("ACP Session".to_string()).await
         };
 
-        // Wire up the session-scope memory path.
-        let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        // Records this session's OWN working directory, exactly once, at
+        // creation -- the standard ACP `NewSessionRequest.cwd` field
+        // (previously accepted but silently ignored: every session was
+        // forced to share the single process-global
+        // `std::env::current_dir()` instead, which breaks down the moment
+        // two sessions in the same resident process want different working
+        // directories). `session/load`/`session/resume` must NEVER call
+        // `set_session_cwd` -- see those handlers' doc comments and
+        // `SessionManager::set_session_cwd`'s doc for why: this session's
+        // on-disk storage path is derived from the *creation-time* project
+        // directory, so relocating `cwd` later would desync the session
+        // from the directory its history actually belongs to. An empty
+        // path (a malformed/legacy client) falls back to the process cwd,
+        // preserving the old single-directory behavior exactly.
+        let cwd = if req.cwd.as_os_str().is_empty() {
+            std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
+        } else {
+            req.cwd.clone()
+        };
+        if let Err(e) = state
+            .session_manager
+            .set_session_cwd(&DriftSessionId(session.id.0.clone()), cwd.clone())
+            .await
+        {
+            tracing::warn!("Failed to persist cwd for new session {}: {}", session.id.0, e);
+        }
         state.memory.new_session(&cwd, &session.id.0).await;
 
         // Inject the active agent's system prompt with layered memory.
@@ -1916,7 +1940,13 @@ impl AcpServer {
             state.session_manager.create_session_with_id(raw_id, "ACP Session".to_string()).await;
         }
 
-        // Wire up the session-scope memory path.
+        // No explicit ACP `cwd` request is available on this
+        // create-if-absent path (reached from `session/prompt`,
+        // `set_mode`, `set_config_option` for a session id the client
+        // never actually ran `session/new` for) -- `Session.cwd` is
+        // deliberately left `None`, so `make_session_context` falls back
+        // to the process cwd, matching the historical single-directory
+        // behavior for this edge case.
         let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
         state.memory.new_session(&cwd, raw_id).await;
 
@@ -2015,6 +2045,17 @@ impl AcpServer {
     /// unknown ID is an error rather than an implicit create. (Create-if-absent
     /// behavior is reserved for `session/resume`, `session/prompt`, `set_mode`,
     /// and `set_config_option`, which call [`ensure_session`].)
+    ///
+    /// Deliberately never calls `SessionManager::set_session_cwd`, even
+    /// though `LoadSessionRequest` carries its own `cwd` field: a session's
+    /// working directory is fixed at `session/new` and its on-disk storage
+    /// path is derived from that *creation-time* project directory. A
+    /// client's `cwd` here is expected to already match the session's
+    /// original value; it is not a mechanism to relocate an existing
+    /// session, and honoring it as one would desync the session from the
+    /// directory its history actually belongs to without moving its
+    /// storage path to match. See
+    /// [`drift_core::session::SessionManager::set_session_cwd`]'s doc.
     async fn handle_load_session(
         state: ServerState,
         req: LoadSessionRequest,
@@ -2047,6 +2088,12 @@ impl AcpServer {
     }
 
     /// Handles session resume request — restores a session so execution can continue.
+    ///
+    /// Like `handle_load_session`, deliberately never calls
+    /// `SessionManager::set_session_cwd` even though `ResumeSessionRequest`
+    /// carries its own `cwd` field -- see that handler's doc comment for
+    /// why a session's working directory is fixed at `session/new` and
+    /// must never be changed on a later resume.
     async fn handle_resume_session(
         state: ServerState,
         req: ResumeSessionRequest,
@@ -4618,6 +4665,15 @@ impl AcpServer {
     }
 
     /// Builds a [`SessionContext`] from server state and a session id.
+    ///
+    /// `cwd` prefers the session's OWN working directory (`Session.cwd`,
+    /// set exactly once at `session/new` -- see that field's doc comment)
+    /// so two sessions coexisting in this one resident process can each
+    /// operate on a different directory. A session that never received an
+    /// explicit cwd (created before this existed, or a workflow/test
+    /// session) falls back to the process-global
+    /// `std::env::current_dir()`, preserving the old single-directory
+    /// behavior exactly.
     async fn make_session_context(
         state: &ServerState,
         session_id: &DriftSessionId,
@@ -4628,7 +4684,11 @@ impl AcpServer {
             .await
             .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
             .unwrap_or_else(|| std::path::PathBuf::from("."));
-        let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        let session_cwd =
+            state.session_manager.get_session(session_id).await.ok().and_then(|s| s.cwd);
+        let cwd = session_cwd.unwrap_or_else(|| {
+            std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
+        });
         SessionContext {
             session_id: session_id.clone(),
             session_dir,
@@ -15479,6 +15539,54 @@ steps:
             active_wakeups: Default::default(),
         };
         (state, session)
+    }
+
+    // ========================================================================
+    // Per-session cwd tests (make_session_context)
+    // ========================================================================
+
+    #[tokio::test]
+    async fn make_session_context_prefers_the_sessions_own_cwd_over_the_process_cwd() {
+        // Two sessions in the same resident drift process must each get
+        // their OWN cwd in the `SessionContext` their tool calls execute
+        // against, not the single process-global `std::env::current_dir()`.
+        let dir = tempfile::tempdir().unwrap();
+        let (state, session) = make_state_with_persisted_session(dir.path()).await;
+
+        let session_b = state.session_manager.create_session("Session B".to_string()).await;
+
+        state
+            .session_manager
+            .set_session_cwd(&session.id, std::path::PathBuf::from("/tmp/project-a"))
+            .await
+            .unwrap();
+        state
+            .session_manager
+            .set_session_cwd(&session_b.id, std::path::PathBuf::from("/tmp/project-b"))
+            .await
+            .unwrap();
+
+        let ctx_a = AcpServer::make_session_context(&state, &session.id).await;
+        let ctx_b = AcpServer::make_session_context(&state, &session_b.id).await;
+
+        assert_eq!(ctx_a.cwd, std::path::PathBuf::from("/tmp/project-a"));
+        assert_eq!(ctx_b.cwd, std::path::PathBuf::from("/tmp/project-b"));
+        assert_ne!(ctx_a.cwd, ctx_b.cwd, "each session's tool-call cwd is independent");
+    }
+
+    #[tokio::test]
+    async fn make_session_context_falls_back_to_process_cwd_when_session_has_none() {
+        // A session that never had `set_session_cwd` called (created before
+        // this existed, or a workflow/test session) must keep resolving to
+        // the process cwd, preserving the pre-existing single-directory
+        // behavior exactly.
+        let dir = tempfile::tempdir().unwrap();
+        let (state, session) = make_state_with_persisted_session(dir.path()).await;
+
+        let ctx = AcpServer::make_session_context(&state, &session.id).await;
+
+        let expected = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        assert_eq!(ctx.cwd, expected);
     }
 
     #[tokio::test]

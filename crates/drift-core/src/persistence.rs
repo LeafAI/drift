@@ -28,6 +28,17 @@ pub struct SessionMetadata {
     pub mode: Option<String>,
     #[serde(default)]
     pub config: HashMap<String, String>,
+    /// The working directory this session's tool calls operate relative to,
+    /// as it was when the session was first created via ACP `session/new`.
+    /// Set exactly once, at creation, and never overwritten afterward --
+    /// see `Session.cwd`'s doc comment (drift-core `session.rs`) for why
+    /// `session/load`/`session/resume` must never change it: this session's
+    /// on-disk storage path is derived from the *creation-time* project
+    /// directory, so relocating `cwd` later would silently orphan it from
+    /// its own history. `None` for a session persisted before this field
+    /// existed.
+    #[serde(default)]
+    pub cwd: Option<String>,
 }
 
 /// The lifecycle status of a session.
@@ -774,6 +785,7 @@ mod tests {
             project_name: "test-project".to_string(),
             mode: None,
             config: HashMap::new(),
+            cwd: None,
         }
     }
 
@@ -994,6 +1006,7 @@ mod tests {
             project_name: "test-project".to_string(),
             mode: None,
             config: HashMap::new(),
+            cwd: None,
         };
 
         store.write_metadata(&metadata).unwrap();
