@@ -3449,6 +3449,120 @@ fn read_trajectory(home: &std::path::Path, session_id: &str) -> String {
     panic!("trajectory.jsonl not found for session {session_id} under {sessions:?}");
 }
 
+/// Reads `metadata.json` for `session_id`, scanning project dirs the same way
+/// [`read_trajectory`] does.
+fn read_session_metadata(home: &std::path::Path, session_id: &str) -> Value {
+    let sessions = home.join(".drift").join("sessions");
+    for proj in std::fs::read_dir(&sessions).expect("sessions dir must exist").flatten() {
+        let candidate = proj.path().join(session_id).join("metadata.json");
+        if candidate.is_file() {
+            let content = std::fs::read_to_string(candidate).expect("read metadata.json");
+            return serde_json::from_str(&content).expect("metadata.json must be valid JSON");
+        }
+    }
+    panic!("metadata.json not found for session {session_id} under {sessions:?}");
+}
+
+/// Proves `cwd` is honored only on `session/new`, never on `session/load` or
+/// `session/resume`: a session's persisted `metadata.json` `cwd` field must
+/// stay exactly what it was at creation, even when a later `session/load`
+/// carries a *different* `cwd` in its own request. Session storage paths are
+/// derived from the creation-time project directory, so silently "moving" a
+/// session's cwd on load/resume would desync it from the directory its
+/// history actually belongs to.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_binary_session_load_and_resume_never_change_the_original_cwd() {
+    let mock = MockServer::start().await;
+    let home = TempDir::new().unwrap();
+    write_config(home.path(), &mock.uri());
+
+    let original_cwd = TempDir::new().unwrap();
+    let original_cwd_str =
+        original_cwd.path().to_str().expect("original cwd temp path is utf-8").to_string();
+    let different_cwd = TempDir::new().unwrap();
+    let different_cwd_str =
+        different_cwd.path().to_str().expect("different cwd temp path is utf-8").to_string();
+
+    let mut child = spawn_drift_persistent(home.path());
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+
+    send(&mut stdin, 1, "initialize", json!({ "protocolVersion": 1, "clientCapabilities": {} }))
+        .await;
+    let _: Value = read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(1))).then(|| v.get("result").cloned())?
+    })
+    .await;
+
+    // session/new with the original cwd -- this is the ONLY request that may
+    // ever set the session's cwd.
+    send(&mut stdin, 2, "session/new", json!({ "cwd": original_cwd_str, "mcpServers": [] })).await;
+    let session_result: Value = read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(2))).then(|| v.get("result").cloned())?
+    })
+    .await;
+    let session_id = session_result["sessionId"].as_str().expect("sessionId").to_string();
+
+    let metadata_after_new = read_session_metadata(home.path(), &session_id);
+    assert_eq!(
+        metadata_after_new["cwd"].as_str(),
+        Some(original_cwd_str.as_str()),
+        "session/new must record its own cwd in persisted metadata"
+    );
+
+    // session/load with a DIFFERENT cwd must not change the persisted value.
+    send(
+        &mut stdin,
+        3,
+        "session/load",
+        json!({ "sessionId": session_id, "cwd": different_cwd_str, "mcpServers": [] }),
+    )
+    .await;
+    let _: Value = read_until(&mut reader, |v, _| {
+        if v.get("id") == Some(&json!(3)) {
+            assert!(v.get("error").is_none(), "session/load must succeed: {v}");
+            return v.get("result").cloned();
+        }
+        None
+    })
+    .await;
+
+    let metadata_after_load = read_session_metadata(home.path(), &session_id);
+    assert_eq!(
+        metadata_after_load["cwd"].as_str(),
+        Some(original_cwd_str.as_str()),
+        "session/load must never overwrite the session's original cwd, even when its own \
+         request carries a different one"
+    );
+
+    // session/resume with yet another different cwd must also not change it.
+    send(
+        &mut stdin,
+        4,
+        "session/resume",
+        json!({ "sessionId": session_id, "cwd": different_cwd_str, "mcpServers": [] }),
+    )
+    .await;
+    let _: Value = read_until(&mut reader, |v, _| {
+        if v.get("id") == Some(&json!(4)) {
+            assert!(v.get("error").is_none(), "session/resume must succeed: {v}");
+            return v.get("result").cloned();
+        }
+        None
+    })
+    .await;
+
+    let metadata_after_resume = read_session_metadata(home.path(), &session_id);
+    assert_eq!(
+        metadata_after_resume["cwd"].as_str(),
+        Some(original_cwd_str.as_str()),
+        "session/resume must never overwrite the session's original cwd either"
+    );
+
+    drop(stdin);
+    let _ = child.kill().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn acp_compaction_records_trajectory_event() {
     // Per the compaction design (item 7): a `/compact` that folds messages must

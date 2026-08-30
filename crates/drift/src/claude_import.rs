@@ -526,6 +526,13 @@ pub(crate) fn import_claude_session(
             project_name: project_name.to_string(),
             mode: None,
             config: std::collections::HashMap::new(),
+            // This migration is itself the session's "creation" (there was
+            // no ACP `session/new` request to carry an explicit cwd): the
+            // process's current working directory at import time is the
+            // closest equivalent, matching `derive_project_name()`'s own
+            // use of the same directory to scope this migrated session's
+            // storage path in the first place.
+            cwd: std::env::current_dir().ok().map(|p| p.to_string_lossy().into_owned()),
         })
         .map_err(|e| format!("failed to write session metadata: {e}"))?;
 

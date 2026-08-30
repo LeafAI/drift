@@ -159,6 +159,20 @@ pub struct Session {
     pub last_context_tokens: u64,
     #[serde(skip)]
     pub plan: Vec<crate::plan::PlanItem>,
+    /// The working directory this session's tool calls operate relative to
+    /// (read by `SessionContext.cwd` at every tool call -- see drift's
+    /// `AcpServer::make_session_context`). Set exactly once, from the ACP
+    /// `session/new` request's own `cwd` field, at session creation --
+    /// see [`SessionManager::set_session_cwd`]'s doc for why `session/load`
+    /// and `session/resume` must never change it afterward: this session's
+    /// on-disk storage path is derived from the *creation-time* project
+    /// directory, so relocating `cwd` later would silently desync the
+    /// session from the directory its history actually belongs to. `None`
+    /// means "not yet set" (a session created before this field existed, or
+    /// a workflow/test session that never went through `session/new`) --
+    /// callers fall back to the process-wide `std::env::current_dir()`.
+    #[serde(skip)]
+    pub cwd: Option<PathBuf>,
     /// Auto-nudge settings for this session, at most one per condition
     /// (runtime-only, empty = disabled).
     #[serde(skip)]
@@ -191,6 +205,7 @@ impl Session {
             token_usage: SessionTokenUsage::default(),
             last_context_tokens: 0,
             plan: Vec::new(),
+            cwd: None,
             nudges: Vec::new(),
             io_logged_fingerprints: Vec::new(),
         }
@@ -214,6 +229,7 @@ impl Session {
             token_usage: SessionTokenUsage::default(),
             last_context_tokens: 0,
             plan: Vec::new(),
+            cwd: None,
             nudges: Vec::new(),
             io_logged_fingerprints: Vec::new(),
         }
@@ -316,6 +332,7 @@ impl SessionManager {
                 project_name: config.project_name.clone(),
                 mode: None,
                 config: HashMap::new(),
+                cwd: session.cwd.as_ref().map(|p| p.to_string_lossy().into_owned()),
             });
             session.store = Some(Arc::new(store));
         }
@@ -855,6 +872,39 @@ impl SessionManager {
         Ok(())
     }
 
+    /// Sets the session's own working directory: the IN-MEMORY `Session.cwd`
+    /// (what `SessionContext.cwd` actually reads on every tool call) AND,
+    /// when persistence is configured, the persisted `SessionMetadata.cwd`
+    /// (so a restored session recovers its own directory across a restart).
+    ///
+    /// **Callers must only ever call this at session creation** (ACP
+    /// `session/new`) -- never on `session/load`/`session/resume`. A
+    /// session's on-disk storage path (`~/.drift/sessions/<project>/<id>/`)
+    /// is derived from the *creation-time* project directory; changing
+    /// `cwd` later would silently desync the session from the directory
+    /// its history actually belongs to, even though its storage path never
+    /// moves. This is why there is no `set_session_cwd` call anywhere in
+    /// `handle_load_session`/`handle_resume_session` -- see those handlers'
+    /// doc comments in `acp_server.rs`.
+    pub async fn set_session_cwd(
+        &self,
+        id: &SessionId,
+        cwd: std::path::PathBuf,
+    ) -> Result<(), CoreError> {
+        let mut sessions = self.sessions.write().await;
+        let session =
+            sessions.get_mut(id).ok_or_else(|| CoreError::SessionNotFound(id.0.clone()))?;
+        session.cwd = Some(cwd.clone());
+        if let Some(ref store) = session.store {
+            let metadata = store.load_metadata()?;
+            store.write_metadata(&SessionMetadata {
+                cwd: Some(cwd.to_string_lossy().into_owned()),
+                ..metadata
+            })?;
+        }
+        Ok(())
+    }
+
     /// Sets the mode for the session in persistent metadata.
     pub async fn set_session_mode(&self, id: &SessionId, mode: String) -> Result<(), CoreError> {
         let sessions = self.sessions.read().await;
@@ -967,6 +1017,12 @@ impl SessionManager {
             token_usage: SessionTokenUsage::default(),
             last_context_tokens: 0,
             plan,
+            // Recovers the session's own working directory across a
+            // restart -- its *creation-time* value, persisted once by
+            // `set_session_cwd` at `session/new` and never overwritten
+            // since (see that method's doc comment for why). `None` for a
+            // session persisted before this field existed.
+            cwd: metadata.cwd.as_deref().map(std::path::PathBuf::from),
             nudges: Vec::new(),
             io_logged_fingerprints: Vec::new(),
         };
@@ -1989,6 +2045,147 @@ steps:
         assert!(content.contains("architect"));
     }
 
+    // ========================================================================
+    // Per-session cwd tests: cwd is set exactly once, at session/new
+    // (`set_session_cwd`), never on load/resume -- so the session's on-disk
+    // storage path (derived from the creation-time project directory) never
+    // desyncs from what its `cwd` claims across a restart.
+    // ========================================================================
+
+    #[tokio::test]
+    async fn test_set_session_cwd_updates_in_memory_session() {
+        let manager = SessionManager::new();
+        let session = manager.create_session("Cwd Test".to_string()).await;
+        assert_eq!(session.cwd, None, "a freshly created session has no cwd yet");
+
+        manager
+            .set_session_cwd(&session.id, std::path::PathBuf::from("/tmp/project-a"))
+            .await
+            .unwrap();
+
+        let updated = manager.get_session(&session.id).await.unwrap();
+        assert_eq!(updated.cwd, Some(std::path::PathBuf::from("/tmp/project-a")));
+    }
+
+    #[tokio::test]
+    async fn test_two_sessions_in_one_manager_keep_independent_cwds() {
+        // Two sessions coexisting in the same resident drift process (same
+        // SessionManager) must never share one cwd.
+        let manager = SessionManager::new();
+        let session_a = manager.create_session("Session A".to_string()).await;
+        let session_b = manager.create_session("Session B".to_string()).await;
+
+        manager
+            .set_session_cwd(&session_a.id, std::path::PathBuf::from("/tmp/project-a"))
+            .await
+            .unwrap();
+        manager
+            .set_session_cwd(&session_b.id, std::path::PathBuf::from("/tmp/project-b"))
+            .await
+            .unwrap();
+
+        let a = manager.get_session(&session_a.id).await.unwrap();
+        let b = manager.get_session(&session_b.id).await.unwrap();
+        assert_eq!(a.cwd, Some(std::path::PathBuf::from("/tmp/project-a")));
+        assert_eq!(b.cwd, Some(std::path::PathBuf::from("/tmp/project-b")));
+        assert_ne!(a.cwd, b.cwd, "each session's cwd is independent of the other's");
+    }
+
+    #[tokio::test]
+    async fn test_set_session_cwd_without_persistence() {
+        let manager = SessionManager::new();
+        let session = manager.create_session("No Persist Cwd".to_string()).await;
+        let result = manager.set_session_cwd(&session.id, std::path::PathBuf::from("/tmp/x")).await;
+        assert!(result.is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_set_session_cwd_unknown_session_errors() {
+        let manager = SessionManager::new();
+        let result = manager
+            .set_session_cwd(
+                &SessionId("no-such-session".to_string()),
+                std::path::PathBuf::from("/tmp"),
+            )
+            .await;
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_set_session_cwd_persists_to_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager =
+            SessionManager::with_persistence(dir.path().to_path_buf(), "test-project".to_string());
+
+        let session =
+            manager.create_session_with_id("cwd-persist-test", "Cwd Persist".to_string()).await;
+        manager
+            .set_session_cwd(&session.id, std::path::PathBuf::from("/tmp/persisted-cwd"))
+            .await
+            .unwrap();
+
+        let session_dir = dir.path().join("sessions").join("test-project").join(&session.id.0);
+        let metadata_path = session_dir.join("metadata.json");
+        let content = std::fs::read_to_string(&metadata_path).unwrap();
+        assert!(content.contains("/tmp/persisted-cwd"));
+    }
+
+    #[tokio::test]
+    async fn test_restore_session_recovers_the_creation_time_cwd() {
+        let dir = tempfile::tempdir().unwrap();
+        let session_id = SessionId("cwd-restore-test".to_string());
+
+        // Simulate a session persisted previously (as session/new would
+        // have done), with its cwd set exactly once at creation.
+        {
+            let manager = SessionManager::with_persistence(
+                dir.path().to_path_buf(),
+                "cwd-restore-project".to_string(),
+            );
+            manager.create_session_with_id(&session_id.0, "Cwd Restore".to_string()).await;
+            manager
+                .set_session_cwd(&session_id, std::path::PathBuf::from("/tmp/original-project"))
+                .await
+                .unwrap();
+        }
+
+        // Restore in a brand-new SessionManager (simulates a process restart).
+        let manager = SessionManager::with_persistence(
+            dir.path().to_path_buf(),
+            "cwd-restore-project".to_string(),
+        );
+        let restored = manager.restore_session(&session_id).await;
+        assert!(restored.is_some());
+        assert_eq!(
+            restored.unwrap().cwd,
+            Some(std::path::PathBuf::from("/tmp/original-project")),
+            "a restored session must recover its own creation-time cwd, unchanged"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_restore_session_without_a_persisted_cwd_has_none() {
+        // A session persisted before per-session cwd tracking existed (or
+        // one that simply never had `set_session_cwd` called) must restore
+        // with `cwd: None`, not a bogus/zeroed path -- the caller then
+        // falls back to the process cwd, exactly the pre-existing behavior.
+        let dir = tempfile::tempdir().unwrap();
+        let session_id = SessionId("no-cwd-restore-test".to_string());
+        {
+            let manager = SessionManager::with_persistence(
+                dir.path().to_path_buf(),
+                "no-cwd-project".to_string(),
+            );
+            manager.create_session_with_id(&session_id.0, "No Cwd".to_string()).await;
+        }
+        let manager = SessionManager::with_persistence(
+            dir.path().to_path_buf(),
+            "no-cwd-project".to_string(),
+        );
+        let restored = manager.restore_session(&session_id).await;
+        assert_eq!(restored.unwrap().cwd, None);
+    }
+
     #[tokio::test]
     async fn test_set_session_config_option() {
         let dir = tempfile::tempdir().unwrap();
@@ -2141,6 +2338,7 @@ steps:
                     project_name: "restore-project".to_string(),
                     mode: None,
                     config: HashMap::new(),
+                    cwd: None,
                 })
                 .unwrap();
             store
@@ -2191,6 +2389,7 @@ steps:
                     project_name: "ts-project".to_string(),
                     mode: None,
                     config: HashMap::new(),
+                    cwd: None,
                 })
                 .unwrap();
             store.save_messages(&[], &[], &[]).unwrap();
