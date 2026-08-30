@@ -2738,7 +2738,11 @@ mod tests {
             fn description(&self) -> &str {
                 "A tool the registry's static policy always denies"
             }
-            fn required_permissions(&self, _input: &serde_json::Value) -> Vec<Permission> {
+            fn required_permissions(
+                &self,
+                _input: &serde_json::Value,
+                _ctx: &SessionContext,
+            ) -> Vec<Permission> {
                 vec![Permission::ShellExec("echo hi".to_string())]
             }
             fn execute(

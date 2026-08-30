@@ -1,6 +1,6 @@
 //! File system tools for the Drift AI agent.
 
-use crate::{Tool, ToolError, expand_tilde, fs_read_perm, fs_write_perm, normalize_path_lexically};
+use crate::{Tool, ToolError, fs_read_perm, fs_write_perm, normalize_path_lexically, resolve_path};
 use drift_core::SessionContext;
 use drift_core::permissions::{Permission, PermissionSet};
 use grep_regex::RegexMatcher;
@@ -33,8 +33,12 @@ impl Tool for FileReadTool {
         "Reads a line range of a file. Both `start_line` and `end_line` (1-based, inclusive) are required to prevent context pollution."
     }
 
-    fn required_permissions(&self, input: &serde_json::Value) -> Vec<Permission> {
-        fs_read_perm(input, "path")
+    fn required_permissions(
+        &self,
+        input: &serde_json::Value,
+        ctx: &SessionContext,
+    ) -> Vec<Permission> {
+        fs_read_perm(input, "path", ctx)
     }
 
     fn parameters_schema(&self) -> schemars::Schema {
@@ -62,7 +66,7 @@ impl Tool for FileReadTool {
     fn execute(
         &self,
         input: &serde_json::Value,
-        _ctx: &SessionContext,
+        ctx: &SessionContext,
     ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
         let path = input["path"]
             .as_str()
@@ -85,8 +89,8 @@ impl Tool for FileReadTool {
             return Err(Box::new(ToolError::InvalidInput("start_line must be <= end_line".into())));
         }
 
-        let path = expand_tilde(path);
-        let path = Path::new(&path);
+        let path = resolve_path(ctx, path);
+        let path = path.as_path();
         if !path.exists() {
             return Err(Box::new(ToolError::ExecutionError(format!(
                 "file not found: {}",
@@ -132,8 +136,12 @@ impl Tool for FileWriteTool {
         "Writes content to a file. Creates parent directories if needed."
     }
 
-    fn required_permissions(&self, input: &serde_json::Value) -> Vec<Permission> {
-        fs_write_perm(input, "path")
+    fn required_permissions(
+        &self,
+        input: &serde_json::Value,
+        ctx: &SessionContext,
+    ) -> Vec<Permission> {
+        fs_write_perm(input, "path", ctx)
     }
 
     fn parameters_schema(&self) -> schemars::Schema {
@@ -158,7 +166,7 @@ impl Tool for FileWriteTool {
     fn execute(
         &self,
         input: &serde_json::Value,
-        _ctx: &SessionContext,
+        ctx: &SessionContext,
     ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
         let path = input["path"]
             .as_str()
@@ -168,8 +176,8 @@ impl Tool for FileWriteTool {
             .as_str()
             .ok_or_else(|| ToolError::InvalidInput("missing 'content' field".into()))?;
 
-        let path = expand_tilde(path);
-        let path = Path::new(&path);
+        let path = resolve_path(ctx, path);
+        let path = path.as_path();
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| {
                 ToolError::ExecutionError(format!(
@@ -205,8 +213,12 @@ impl Tool for FileSearchTool {
         "Searches for lines matching a regular expression pattern in a file."
     }
 
-    fn required_permissions(&self, input: &serde_json::Value) -> Vec<Permission> {
-        fs_read_perm(input, "path")
+    fn required_permissions(
+        &self,
+        input: &serde_json::Value,
+        ctx: &SessionContext,
+    ) -> Vec<Permission> {
+        fs_read_perm(input, "path", ctx)
     }
 
     fn parameters_schema(&self) -> schemars::Schema {
@@ -231,7 +243,7 @@ impl Tool for FileSearchTool {
     fn execute(
         &self,
         input: &serde_json::Value,
-        _ctx: &SessionContext,
+        ctx: &SessionContext,
     ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
         let path = input["path"]
             .as_str()
@@ -241,8 +253,8 @@ impl Tool for FileSearchTool {
             .as_str()
             .ok_or_else(|| ToolError::InvalidInput("missing 'pattern' field".into()))?;
 
-        let path = expand_tilde(path);
-        let path = Path::new(&path);
+        let path = resolve_path(ctx, path);
+        let path = path.as_path();
         if !path.exists() {
             return Err(Box::new(ToolError::ExecutionError(format!(
                 "file not found: {}",
@@ -313,8 +325,12 @@ impl Tool for FileInfoTool {
         "Gets metadata information about a file or directory."
     }
 
-    fn required_permissions(&self, input: &serde_json::Value) -> Vec<Permission> {
-        fs_read_perm(input, "path")
+    fn required_permissions(
+        &self,
+        input: &serde_json::Value,
+        ctx: &SessionContext,
+    ) -> Vec<Permission> {
+        fs_read_perm(input, "path", ctx)
     }
 
     fn parameters_schema(&self) -> schemars::Schema {
@@ -335,14 +351,14 @@ impl Tool for FileInfoTool {
     fn execute(
         &self,
         input: &serde_json::Value,
-        _ctx: &SessionContext,
+        ctx: &SessionContext,
     ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
         let path = input["path"]
             .as_str()
             .ok_or_else(|| ToolError::InvalidInput("missing 'path' field".into()))?;
 
-        let path = expand_tilde(path);
-        let path = Path::new(&path);
+        let path = resolve_path(ctx, path);
+        let path = path.as_path();
         if !path.exists() {
             return Err(Box::new(ToolError::ExecutionError(format!(
                 "file not found: {}",
@@ -387,8 +403,12 @@ impl Tool for FileGrepTool {
         "Recursively searches for lines matching a regular expression pattern in multiple files or directories. Respects .gitignore rules."
     }
 
-    fn required_permissions(&self, input: &serde_json::Value) -> Vec<Permission> {
-        fs_read_perm(input, "path")
+    fn required_permissions(
+        &self,
+        input: &serde_json::Value,
+        ctx: &SessionContext,
+    ) -> Vec<Permission> {
+        fs_read_perm(input, "path", ctx)
     }
 
     fn parameters_schema(&self) -> schemars::Schema {
@@ -413,16 +433,16 @@ impl Tool for FileGrepTool {
     fn execute(
         &self,
         input: &serde_json::Value,
-        _ctx: &SessionContext,
+        ctx: &SessionContext,
     ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
-        self.execute_with_permissions(input, None, _ctx)
+        self.execute_with_permissions(input, None, ctx)
     }
 
     fn execute_with_permissions(
         &self,
         input: &serde_json::Value,
         permissions: Option<&PermissionSet>,
-        _ctx: &SessionContext,
+        ctx: &SessionContext,
     ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
         let path = input["path"]
             .as_str()
@@ -432,8 +452,8 @@ impl Tool for FileGrepTool {
             .as_str()
             .ok_or_else(|| ToolError::InvalidInput("missing 'pattern' field".into()))?;
 
-        let path = expand_tilde(path);
-        let path = Path::new(&path);
+        let path = resolve_path(ctx, path);
+        let path = path.as_path();
         if !path.exists() {
             return Err(Box::new(ToolError::ExecutionError(format!(
                 "path not found: {}",
@@ -509,6 +529,7 @@ impl Tool for FileGrepTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::expand_tilde;
     use std::io::Write;
     use tempfile::{NamedTempFile, tempdir};
 
@@ -520,6 +541,45 @@ mod tests {
     #[test]
     fn test_file_write_tool_name() {
         assert_eq!(FileWriteTool.name(), "file_write");
+    }
+
+    /// Builds a [`SessionContext`] with `cwd` set to `dir`, so a relative
+    /// path resolves against it rather than the process's own
+    /// `std::env::current_dir()`.
+    fn ctx_with_cwd(dir: &std::path::Path) -> SessionContext {
+        SessionContext {
+            session_id: drift_core::SessionId("test-session".to_string()),
+            session_dir: dir.to_path_buf(),
+            cwd: dir.to_path_buf(),
+            session_manager: None,
+        }
+    }
+
+    #[test]
+    fn test_file_read_relative_path_resolves_against_session_cwd() {
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "hello from session cwd").unwrap();
+        let ctx = ctx_with_cwd(dir.path());
+
+        let input = serde_json::json!({"path": "a.txt", "start_line": 1, "end_line": 1});
+        let result = FileReadTool.execute(&input, &ctx).unwrap();
+
+        assert_eq!(result["content"].as_str().unwrap(), "hello from session cwd");
+    }
+
+    #[test]
+    fn test_file_write_relative_path_resolves_against_session_cwd() {
+        let dir = tempdir().unwrap();
+        let ctx = ctx_with_cwd(dir.path());
+
+        let input = serde_json::json!({"path": "out.txt", "content": "written"});
+        FileWriteTool.execute(&input, &ctx).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("out.txt")).unwrap(),
+            "written",
+            "a relative path must be written under the session's own cwd, not the process cwd"
+        );
     }
 
     #[test]

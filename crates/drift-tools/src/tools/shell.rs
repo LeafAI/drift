@@ -1,6 +1,6 @@
 //! Shell execution tool for the Drift AI agent.
 
-use crate::{Tool, ToolError, expand_tilde};
+use crate::{Tool, ToolError, resolve_path};
 use drift_core::SessionContext;
 use drift_core::permissions::Permission;
 use std::io::Read;
@@ -23,7 +23,11 @@ impl Tool for ShellExecTool {
         "Executes a shell command and returns stdout, stderr, and exit code."
     }
 
-    fn required_permissions(&self, input: &serde_json::Value) -> Vec<Permission> {
+    fn required_permissions(
+        &self,
+        input: &serde_json::Value,
+        _ctx: &SessionContext,
+    ) -> Vec<Permission> {
         match input.get("command").and_then(|v| v.as_str()) {
             Some(cmd) => vec![Permission::ShellExec(cmd.to_string())],
             None => Vec::new(),
@@ -57,7 +61,7 @@ impl Tool for ShellExecTool {
     fn execute(
         &self,
         input: &serde_json::Value,
-        _ctx: &SessionContext,
+        ctx: &SessionContext,
     ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
         let command = input["command"]
             .as_str()
@@ -85,12 +89,18 @@ impl Tool for ShellExecTool {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         if let Some(cwd) = input["cwd"].as_str() {
-            let cwd = expand_tilde(cwd);
-            cmd.current_dir(cwd);
-        } else if std::env::current_dir().is_err() {
-            // drift's own working directory was deleted or moved, so the child
-            // `sh` would inherit it and fail at init with a getcwd error. Fall
-            // back to a directory that exists so the command runs cleanly.
+            // An explicit "cwd" input is user/model intent: resolve it
+            // against the session's own cwd (never the process cwd) and set
+            // it as-is, even if invalid -- an invalid explicit cwd should
+            // surface as a command spawn error, not be silently ignored.
+            cmd.current_dir(resolve_path(ctx, cwd));
+        } else if ctx.cwd.is_dir() {
+            cmd.current_dir(&ctx.cwd);
+        } else {
+            // The session's own cwd was deleted, moved, or never existed, so
+            // the child `sh` would inherit it and fail at init with a getcwd
+            // error. Fall back to a directory that exists so the command
+            // runs cleanly.
             let fallback = dirs::home_dir()
                 .filter(|p| p.is_dir())
                 .unwrap_or_else(|| std::path::PathBuf::from("/"));
@@ -200,6 +210,29 @@ mod tests {
 
         assert_eq!(result["exit_code"].as_i64().unwrap(), 0);
         assert!(result["stdout"].as_str().unwrap().contains("hello"));
+    }
+
+    #[test]
+    fn test_shell_exec_no_cwd_input_runs_in_session_cwd() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("marker.txt"), "").unwrap();
+        let ctx = SessionContext {
+            session_id: drift_core::SessionId("test-session".to_string()),
+            session_dir: dir.path().to_path_buf(),
+            cwd: dir.path().to_path_buf(),
+            session_manager: None,
+        };
+
+        // No explicit "cwd" input: must run in the session's own cwd, not
+        // the agent process's std::env::current_dir().
+        let input = serde_json::json!({"command": "ls marker.txt"});
+        let result = ShellExecTool.execute(&input, &ctx).unwrap();
+
+        assert_eq!(
+            result["exit_code"].as_i64().unwrap(),
+            0,
+            "command must run in the session's own cwd where marker.txt exists: {result:?}"
+        );
     }
 
     #[test]
