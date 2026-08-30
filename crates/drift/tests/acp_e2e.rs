@@ -1015,6 +1015,197 @@ async fn acp_binary_model_can_update_session_title_via_session_info_update() {
     let _ = child2.kill().await;
 }
 
+/// Regression test for three real bugs in `session/list`:
+/// 1. Every listed session's `cwd` must be its OWN persisted cwd, not the
+///    process-wide `std::env::current_dir()` shared across all of them.
+/// 2. `updatedAt` must reflect genuine last activity (the messages file's
+///    mtime), not the session's `createdAt` (which never changes).
+/// 3. `ListSessionsRequest.cwd` must actually filter -- a session whose
+///    cwd doesn't match the requested one must be excluded.
+///
+/// Also proves the new per-session `_meta` (`messageCount`,
+/// `effectiveMode`) is present and correct.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_binary_session_list_reports_per_session_cwd_updated_at_and_meta() {
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(chat_completion_body(MOCK_REPLY)))
+        .mount(&mock)
+        .await;
+
+    let home = TempDir::new().unwrap();
+    write_config(home.path(), &mock.uri());
+
+    let project_a = TempDir::new().unwrap();
+    let project_a_cwd = project_a.path().to_str().expect("temp path is utf-8").to_string();
+    let project_b = TempDir::new().unwrap();
+    let project_b_cwd = project_b.path().to_str().expect("temp path is utf-8").to_string();
+
+    // --- Process 1: create two sessions under two different cwds. ---
+    let (session_a, session_b, created_at_a) = {
+        let mut child = spawn_drift_persistent(home.path());
+        let mut stdin = child.stdin.take().expect("stdin");
+        let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+
+        send(
+            &mut stdin,
+            1,
+            "initialize",
+            json!({ "protocolVersion": 1, "clientCapabilities": {} }),
+        )
+        .await;
+        let _: Value = read_until(&mut reader, |v, _| {
+            (v.get("id") == Some(&json!(1))).then(|| v.get("result").cloned())?
+        })
+        .await;
+
+        send(&mut stdin, 2, "session/new", json!({ "cwd": project_a_cwd, "mcpServers": [] })).await;
+        let session_a_result: Value = read_until(&mut reader, |v, _| {
+            (v.get("id") == Some(&json!(2))).then(|| v.get("result").cloned())?
+        })
+        .await;
+        let session_a = session_a_result["sessionId"].as_str().expect("sessionId").to_string();
+
+        send(&mut stdin, 3, "session/new", json!({ "cwd": project_b_cwd, "mcpServers": [] })).await;
+        let session_b_result: Value = read_until(&mut reader, |v, _| {
+            (v.get("id") == Some(&json!(3))).then(|| v.get("result").cloned())?
+        })
+        .await;
+        let session_b = session_b_result["sessionId"].as_str().expect("sessionId").to_string();
+
+        // Give session A some real activity (a message) so its updatedAt
+        // must differ from -- and be later than -- its createdAt; session B
+        // gets no prompt turn at all, so it stays at "just created".
+        send(
+            &mut stdin,
+            4,
+            "session/prompt",
+            json!({ "sessionId": session_a, "prompt": [{ "type": "text", "text": "Hello" }] }),
+        )
+        .await;
+        let _: bool = read_until(&mut reader, |v, _| {
+            if v.get("id") == Some(&json!(4)) {
+                assert!(v.get("error").is_none(), "session/prompt failed: {v}");
+                return v.get("result").is_some().then_some(true);
+            }
+            None
+        })
+        .await;
+
+        drop(stdin);
+        let _ = child.kill().await;
+        // The raw persisted createdAt string, read directly from
+        // metadata.json (the exact source `SessionMetadata.created_at`
+        // uses) -- comparing against this, not a re-derived timestamp
+        // from a different code path, avoids a representation mismatch
+        // (e.g. seconds-precision vs RFC3339-with-timezone) that would
+        // make the two look different even when the fix is correct.
+        let created_at_a = read_session_metadata(home.path(), &session_a)["created_at"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        (session_a, session_b, created_at_a)
+    };
+
+    // --- Process 2: fresh session/list must show the fixed cwd/updatedAt/_meta. ---
+    let mut child = spawn_drift_persistent(home.path());
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+
+    send(&mut stdin, 10, "initialize", json!({ "protocolVersion": 1, "clientCapabilities": {} }))
+        .await;
+    let _: Value = read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(10))).then(|| v.get("result").cloned())?
+    })
+    .await;
+
+    send(&mut stdin, 11, "session/list", json!({})).await;
+    let list_result: Value = read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(11))).then(|| v.get("result").cloned())?
+    })
+    .await;
+    let sessions = list_result["sessions"].as_array().expect("sessions array");
+
+    let entry_a =
+        sessions.iter().find(|s| s["sessionId"] == session_a).expect("session A must be listed");
+    let entry_b =
+        sessions.iter().find(|s| s["sessionId"] == session_b).expect("session B must be listed");
+
+    // Bug 1: each session's OWN cwd, not one shared process cwd.
+    assert_eq!(entry_a["cwd"], project_a_cwd, "session A must report its own cwd");
+    assert_eq!(entry_b["cwd"], project_b_cwd, "session B must report its own cwd");
+    assert_ne!(entry_a["cwd"], entry_b["cwd"], "sessions with different cwds must not collide");
+
+    // Bug 2: updatedAt must be genuine last-activity, later than createdAt,
+    // not simply equal to it.
+    let updated_at_a = entry_a["updatedAt"].as_str().expect("updatedAt must be a string");
+    assert_ne!(
+        updated_at_a, created_at_a,
+        "updatedAt must reflect actual last activity, not just equal createdAt"
+    );
+
+    // Bug 3: the cwd filter must actually exclude non-matching sessions.
+    send(&mut stdin, 12, "session/list", json!({ "cwd": project_a_cwd })).await;
+    let filtered_result: Value = read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(12))).then(|| v.get("result").cloned())?
+    })
+    .await;
+    let filtered_sessions = filtered_result["sessions"].as_array().expect("sessions array");
+    assert!(
+        filtered_sessions.iter().any(|s| s["sessionId"] == session_a),
+        "filtering by session A's own cwd must include session A"
+    );
+    assert!(
+        !filtered_sessions.iter().any(|s| s["sessionId"] == session_b),
+        "filtering by session A's cwd must exclude session B, whose cwd differs"
+    );
+
+    // _meta extension: messageCount and effectiveMode.
+    let meta_a = entry_a.get("_meta").expect("session A must include _meta");
+    assert_eq!(meta_a["messageCount"], serde_json::json!(3), "system + user + assistant");
+    assert_eq!(meta_a["effectiveMode"], serde_json::json!("enforce"));
+
+    // session/list's per-entry _meta must be field-for-field consistent
+    // with session/load's own _meta for the same session -- a client
+    // should see the same values in a list entry as it would after
+    // actually loading that session (tokenUsage is the one deliberate
+    // exception: it's runtime-only state with no truthful value for a
+    // session that isn't currently in memory, so session/list never
+    // reports it at all).
+    send(
+        &mut stdin,
+        13,
+        "session/load",
+        json!({ "sessionId": session_a, "cwd": project_a_cwd, "mcpServers": [] }),
+    )
+    .await;
+    let load_result: Value = read_until(&mut reader, |v, _| {
+        if v.get("id") == Some(&json!(13)) {
+            assert!(v.get("error").is_none(), "session/load failed: {v}");
+            return v.get("result").cloned();
+        }
+        None
+    })
+    .await;
+    let load_meta = load_result.get("_meta").expect("session/load must include _meta");
+
+    for field in ["createdAt", "messageCount", "lastUserMessageAt", "effectiveMode"] {
+        assert_eq!(
+            meta_a[field], load_meta[field],
+            "session/list's {field} must match session/load's {field} for the same session"
+        );
+    }
+    assert!(
+        meta_a.get("tokenUsage").is_none(),
+        "session/list must never report tokenUsage -- it's runtime-only state with no \
+         truthful value for a session not currently in memory"
+    );
+
+    drop(stdin);
+    let _ = child.kill().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn acp_binary_drives_multi_cycle_tool_calling_loop() {
     // 1. Deterministic mock LLM that answers the SAME endpoint differently

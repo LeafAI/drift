@@ -1759,12 +1759,24 @@ impl AcpServer {
         };
 
         meta.insert("title".to_string(), serde_json::Value::String(session.name.clone()));
-        meta.insert(
-            "createdAt".to_string(),
-            chrono::DateTime::from_timestamp(session.created_at as i64, 0)
-                .map(|dt| serde_json::Value::String(dt.to_rfc3339()))
-                .unwrap_or(serde_json::Value::Null),
-        );
+        // Read straight from persisted metadata (full RFC3339 precision),
+        // the same source `session/list` uses, rather than reconstructing
+        // from `Session.created_at`'s in-memory `u64` (whole seconds only)
+        // -- the two used to diverge for exactly this reason, breaking the
+        // "session/list must match session/load for the same session"
+        // guarantee. Falls back to the `u64` reconstruction only for a
+        // session with no persistent store at all (e.g.
+        // `--no-session-persistence`), where there is nothing else to read.
+        let created_at = match state
+            .session_manager
+            .get_persisted_metadata(&DriftSessionId(session_id.to_string()))
+            .await
+        {
+            Some(persisted) => Some(serde_json::Value::String(persisted.created_at)),
+            None => chrono::DateTime::from_timestamp(session.created_at as i64, 0)
+                .map(|dt| serde_json::Value::String(dt.to_rfc3339())),
+        };
+        meta.insert("createdAt".to_string(), created_at.unwrap_or(serde_json::Value::Null));
         if let Some(cwd) = &session.cwd {
             meta.insert(
                 "cwd".to_string(),
@@ -2359,20 +2371,98 @@ impl AcpServer {
     }
 
     /// Handles session list request — returns sessions persisted on disk.
+    /// Handles `session/list`.
+    ///
+    /// Three real bugs this fixes relative to the earlier implementation:
+    /// 1. Every listed session's `cwd` was the process-wide
+    ///    `std::env::current_dir()`, not that session's own persisted
+    ///    `cwd` -- directly contradicting per-session cwd tracking (see
+    ///    [`drift_core::session::SessionManager::set_session_cwd`]'s doc):
+    ///    every session appeared to share one directory.
+    /// 2. `updated_at` (spec doc: "ISO 8601 timestamp of last activity") was
+    ///    fed `created_at` -- a value that never changes after the session
+    ///    is first created, so it never actually reflected activity.
+    /// 3. `req.cwd` (the spec's own working-directory filter) was silently
+    ///    ignored entirely (the `_req` parameter name even flagged it as
+    ///    intentionally unused).
+    ///
+    /// Also attaches a per-session `_meta` via `SessionInfo::meta`, kept
+    /// field-for-field consistent with `session/load`/`session/resume`'s
+    /// `build_session_metadata_meta` wherever the same data is derivable
+    /// from disk (`createdAt`, `messageCount`, `lastUserMessageAt`,
+    /// `effectiveMode`) -- a client should see the same values in a list
+    /// entry as it would after actually loading that session. `tokenUsage`
+    /// is deliberately NOT included here: it is genuine runtime-only state
+    /// (`Session.token_usage`'s own doc: "not persisted; a restored session
+    /// re-accumulates from zero"), so a session not currently in memory has
+    /// no truthful value to report for it, unlike every other field here
+    /// which is either persisted directly or derivable from the persisted
+    /// message history.
     async fn handle_list_sessions(
         state: ServerState,
-        _req: ListSessionsRequest,
+        req: ListSessionsRequest,
         responder: agent_client_protocol::Responder<ListSessionsResponse>,
     ) {
-        let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-        let sessions = match state.session_manager.list_persisted_sessions().await {
-            Ok(metadatas) => metadatas
-                .into_iter()
-                .map(|m| {
-                    let session_id: SessionId = m.id.into();
-                    SessionInfo::new(session_id, cwd.clone()).title(m.name).updated_at(m.created_at)
-                })
-                .collect(),
+        let process_cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        let sessions = match state.session_manager.list_persisted_session_entries().await {
+            Ok(entries) => {
+                let mut infos = Vec::with_capacity(entries.len());
+                for entry in entries {
+                    // A session created before per-session cwd tracking
+                    // existed has no persisted cwd; the process cwd is the
+                    // same fallback `make_session_context` uses for such a
+                    // session's actual tool calls, so it's the least
+                    // surprising value to report here too.
+                    let session_cwd = entry
+                        .metadata
+                        .cwd
+                        .as_deref()
+                        .map(std::path::PathBuf::from)
+                        .unwrap_or_else(|| process_cwd.clone());
+
+                    if let Some(filter_cwd) = &req.cwd
+                        && &session_cwd != filter_cwd
+                    {
+                        continue;
+                    }
+
+                    let updated_at = entry
+                        .last_activity_at
+                        .map(|ts| ts.to_rfc3339())
+                        .unwrap_or_else(|| entry.metadata.created_at.clone());
+                    let effective_mode = state
+                        .permissions
+                        .effective_mode(&entry.metadata.id)
+                        .await
+                        .wire_id()
+                        .to_string();
+                    let mut meta = serde_json::Map::new();
+                    meta.insert(
+                        "createdAt".to_string(),
+                        serde_json::Value::String(entry.metadata.created_at.clone()),
+                    );
+                    meta.insert("messageCount".to_string(), serde_json::json!(entry.message_count));
+                    if let Some(ts) = entry.last_user_message_at {
+                        meta.insert(
+                            "lastUserMessageAt".to_string(),
+                            serde_json::Value::String(ts.to_rfc3339()),
+                        );
+                    }
+                    meta.insert(
+                        "effectiveMode".to_string(),
+                        serde_json::Value::String(effective_mode),
+                    );
+
+                    let session_id: SessionId = entry.metadata.id.into();
+                    infos.push(
+                        SessionInfo::new(session_id, session_cwd)
+                            .title(entry.metadata.name)
+                            .updated_at(updated_at)
+                            .meta(Some(meta)),
+                    );
+                }
+                infos
+            }
             Err(e) => {
                 tracing::warn!("Failed to list persisted sessions: {}", e);
                 Vec::new()
@@ -15864,6 +15954,28 @@ steps:
             "lastActivityAt must be reported when any message exists"
         );
         assert!(meta["tokenUsage"].is_object(), "tokenUsage must be a serialized object");
+    }
+
+    /// Regression test: `createdAt` must come from the same persisted
+    /// `SessionMetadata` `session/list` reads, not a reconstruction from
+    /// `Session.created_at`'s in-memory `u64` (whole-seconds precision) --
+    /// the two used to diverge (sub-second precision lost in the
+    /// reconstruction), breaking "session/list must match session/load for
+    /// the same session".
+    #[tokio::test]
+    async fn build_session_metadata_meta_created_at_matches_persisted_metadata_exactly() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, session) = make_state_with_persisted_session(dir.path()).await;
+
+        let meta = AcpServer::build_session_metadata_meta(&state, &session.id.0).await;
+        let persisted = state.session_manager.get_persisted_metadata(&session.id).await.unwrap();
+
+        assert_eq!(
+            meta["createdAt"],
+            serde_json::json!(persisted.created_at),
+            "build_session_metadata_meta's createdAt must exactly match the persisted \
+             SessionMetadata's created_at, not a lower-precision reconstruction"
+        );
     }
 
     #[tokio::test]

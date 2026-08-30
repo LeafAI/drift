@@ -12,7 +12,8 @@ use tracing::info;
 
 use crate::background_task::{BackgroundTaskInfo, BackgroundTaskStatus};
 use crate::persistence::{
-    ProviderIoEvent, SessionMetadata, SessionStatus, SessionStore, TrajectoryEvent,
+    ProviderIoEvent, SessionListEntry, SessionMetadata, SessionStatus, SessionStore,
+    TrajectoryEvent,
 };
 use crate::workflow::WorkflowDefinition;
 use crate::{CoreError, SessionId};
@@ -861,6 +862,23 @@ impl SessionManager {
         Ok(())
     }
 
+    /// Reads a session's persisted `SessionMetadata`, if persistence is
+    /// configured for it. Used to source fields that must stay
+    /// field-for-field consistent with `session/list`'s output (e.g.
+    /// `created_at`) from the same single source of truth -- the persisted
+    /// metadata file -- rather than a separately-tracked in-memory copy
+    /// that can drift out of sync with it (see `Session.created_at`'s
+    /// `u64`-seconds-precision vs `SessionMetadata.created_at`'s
+    /// full-precision RFC3339 string, which used to diverge for exactly
+    /// this reason). Returns `None` if the session doesn't exist, has no
+    /// persistent store, or its metadata can't be read.
+    pub async fn get_persisted_metadata(&self, id: &SessionId) -> Option<SessionMetadata> {
+        let sessions = self.sessions.read().await;
+        let session = sessions.get(id)?;
+        let store = session.store.as_ref()?;
+        store.load_metadata().ok()
+    }
+
     /// Sets the model name for the session in persistent metadata.
     pub async fn set_session_model(&self, id: &SessionId, model: String) -> Result<(), CoreError> {
         let sessions = self.sessions.read().await;
@@ -1138,19 +1156,53 @@ impl SessionManager {
     /// Reads metadata for each session directory. Returns an empty Vec when
     /// persistence is not configured or no sessions exist on disk.
     pub async fn list_persisted_sessions(&self) -> Result<Vec<SessionMetadata>, CoreError> {
+        Ok(self.list_persisted_session_entries().await?.into_iter().map(|e| e.metadata).collect())
+    }
+
+    /// Like [`list_persisted_sessions`](Self::list_persisted_sessions), but
+    /// additionally reports each session's own `cwd` (from its persisted
+    /// metadata, never the process-wide cwd -- see [`Self::set_session_cwd`]'s
+    /// doc for why a session's `cwd` is fixed at creation), genuine
+    /// last-activity timestamp (the mtime of its `messages.json`, not its
+    /// `created_at`), and message count. Used by `session/list`'s ACP
+    /// handler, which needs all of this and would otherwise have to re-open
+    /// every session's `SessionStore` a second time to get it.
+    pub async fn list_persisted_session_entries(&self) -> Result<Vec<SessionListEntry>, CoreError> {
         let Some(config) = self.persistence.as_ref() else {
             return Ok(Vec::new());
         };
 
         let ids = SessionStore::list_sessions(&config.base_dir, &config.project_name)?;
-        let mut metadatas = Vec::with_capacity(ids.len());
+        let mut entries = Vec::with_capacity(ids.len());
         for id in ids {
             let store = SessionStore::new(&config.base_dir, &config.project_name, &id)?;
-            if let Ok(metadata) = store.load_metadata() {
-                metadatas.push(metadata);
-            }
+            let Ok(metadata) = store.load_metadata() else {
+                continue;
+            };
+            let last_activity_at = store.last_activity_at();
+            let (messages, _compactable, times) =
+                store.load_messages().unwrap_or_else(|_| (Vec::new(), Vec::new(), Vec::new()));
+            let message_count = messages.len();
+            // Same derivation as `AcpServer::build_session_metadata_meta`'s
+            // `lastUserMessageAt` (session/load, session/resume): the most
+            // recent `Message::User` entry specifically, not just the last
+            // message of any kind -- kept consistent between the two so a
+            // client sees the same value in a list entry as it would after
+            // loading that same session.
+            let last_user_message_at = messages
+                .iter()
+                .zip(times.iter())
+                .rev()
+                .find(|(m, _)| matches!(m, Message::User(_)))
+                .map(|(_, ts)| *ts);
+            entries.push(SessionListEntry {
+                metadata,
+                last_activity_at,
+                message_count,
+                last_user_message_at,
+            });
         }
-        Ok(metadatas)
+        Ok(entries)
     }
 
     /// Closes a session: persists final state, marks it `Completed`, and
@@ -2235,6 +2287,135 @@ steps:
         let listed = manager.list_persisted_sessions().await.unwrap();
         let entry = listed.iter().find(|m| m.id == "title-list-test").expect("session listed");
         assert_eq!(entry.name, "Renamed Title");
+    }
+
+    // ========================================================================
+    // list_persisted_session_entries tests (session/list metadata)
+    // ========================================================================
+
+    #[tokio::test]
+    async fn list_persisted_session_entries_reports_each_sessions_own_cwd() {
+        // The bug this fixes: session/list must never report one shared
+        // (process-wide) cwd for every session -- each session's own
+        // persisted cwd must come through independently.
+        let dir = tempfile::tempdir().unwrap();
+        let manager =
+            SessionManager::with_persistence(dir.path().to_path_buf(), "test-project".to_string());
+
+        let session_a = manager.create_session_with_id("cwd-list-a", "Session A".to_string()).await;
+        let session_b = manager.create_session_with_id("cwd-list-b", "Session B".to_string()).await;
+        manager
+            .set_session_cwd(&session_a.id, std::path::PathBuf::from("/tmp/project-a"))
+            .await
+            .unwrap();
+        manager
+            .set_session_cwd(&session_b.id, std::path::PathBuf::from("/tmp/project-b"))
+            .await
+            .unwrap();
+
+        let entries = manager.list_persisted_session_entries().await.unwrap();
+        let a = entries.iter().find(|e| e.metadata.id == "cwd-list-a").expect("session a listed");
+        let b = entries.iter().find(|e| e.metadata.id == "cwd-list-b").expect("session b listed");
+        assert_eq!(a.metadata.cwd.as_deref(), Some("/tmp/project-a"));
+        assert_eq!(b.metadata.cwd.as_deref(), Some("/tmp/project-b"));
+    }
+
+    #[tokio::test]
+    async fn list_persisted_session_entries_reports_message_count_and_last_activity() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager =
+            SessionManager::with_persistence(dir.path().to_path_buf(), "test-project".to_string());
+
+        let session = manager.create_session_with_id("count-test", "Session".to_string()).await;
+        manager.add_message(&session.id, Message::User("hi".into())).await.unwrap();
+        manager
+            .add_message(&session.id, Message::Assistant("hello".to_string().into()))
+            .await
+            .unwrap();
+
+        let entries = manager.list_persisted_session_entries().await.unwrap();
+        let entry = entries.iter().find(|e| e.metadata.id == "count-test").expect("listed");
+        assert_eq!(entry.message_count, 2);
+        assert!(
+            entry.last_activity_at.is_some(),
+            "a session with persisted messages must report a last-activity timestamp"
+        );
+        assert!(
+            entry.last_user_message_at.is_some(),
+            "a session with a user message must report lastUserMessageAt"
+        );
+    }
+
+    #[tokio::test]
+    async fn list_persisted_session_entries_last_user_message_at_ignores_trailing_non_user_messages()
+     {
+        // Kept consistent with `AcpServer::build_session_metadata_meta`'s
+        // equivalent behavior (session/load, session/resume): the most
+        // recent message overall is the assistant's reply, not the user's,
+        // so last_user_message_at must still point at the earlier user
+        // turn, not the trailing assistant one.
+        let dir = tempfile::tempdir().unwrap();
+        let manager =
+            SessionManager::with_persistence(dir.path().to_path_buf(), "test-project".to_string());
+
+        let session = manager.create_session_with_id("trailing-test", "Session".to_string()).await;
+        manager.add_message(&session.id, Message::User("question".into())).await.unwrap();
+        manager
+            .add_message(&session.id, Message::Assistant("answer".to_string().into()))
+            .await
+            .unwrap();
+
+        let entries = manager.list_persisted_session_entries().await.unwrap();
+        let entry = entries.iter().find(|e| e.metadata.id == "trailing-test").expect("listed");
+        let session_times = manager.get_session(&session.id).await.unwrap().message_times.clone();
+
+        assert_eq!(
+            entry.last_user_message_at.unwrap().to_rfc3339(),
+            session_times[0].to_rfc3339(),
+            "last_user_message_at must be the user turn's own timestamp, not the assistant's"
+        );
+    }
+
+    #[tokio::test]
+    async fn list_persisted_session_entries_last_activity_advances_after_a_new_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager =
+            SessionManager::with_persistence(dir.path().to_path_buf(), "test-project".to_string());
+
+        let session = manager.create_session_with_id("advance-test", "Session".to_string()).await;
+        manager.add_message(&session.id, Message::User("first".into())).await.unwrap();
+        let first_entries = manager.list_persisted_session_entries().await.unwrap();
+        let first_activity = first_entries
+            .iter()
+            .find(|e| e.metadata.id == "advance-test")
+            .unwrap()
+            .last_activity_at
+            .unwrap();
+
+        // Sleep past filesystem mtime resolution before the second write so
+        // the two timestamps are guaranteed distinguishable.
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        manager.add_message(&session.id, Message::User("second".into())).await.unwrap();
+        let second_entries = manager.list_persisted_session_entries().await.unwrap();
+        let second_activity = second_entries
+            .iter()
+            .find(|e| e.metadata.id == "advance-test")
+            .unwrap()
+            .last_activity_at
+            .unwrap();
+
+        assert!(
+            second_activity > first_activity,
+            "last_activity_at must advance after a new message is persisted \
+             (first: {first_activity}, second: {second_activity})"
+        );
+    }
+
+    #[tokio::test]
+    async fn list_persisted_session_entries_without_persistence_is_empty() {
+        let manager = SessionManager::new();
+        let entries = manager.list_persisted_session_entries().await.unwrap();
+        assert!(entries.is_empty());
     }
 
     #[tokio::test]

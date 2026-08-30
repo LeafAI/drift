@@ -23,8 +23,8 @@ pub use memory::{MemoryEntry, MemoryManager};
 pub use observers::{LoggingObserver, StepContext, StepObserver};
 pub use permissions::{Permission, PermissionError, PermissionSet};
 pub use persistence::{
-    ExportFormat, ProviderIoEvent, SessionMetadata, SessionStatus, SessionStore, StoredMessage,
-    TrajectoryEvent,
+    ExportFormat, ProviderIoEvent, SessionListEntry, SessionMetadata, SessionStatus, SessionStore,
+    StoredMessage, TrajectoryEvent,
 };
 pub use plan::{PlanItem, PlanItemStatus, PlanOp};
 pub use session::{NudgeCondition, NudgeConfig, Session, SessionManager, SessionTokenUsage};
