@@ -1731,6 +1731,82 @@ impl AcpServer {
         SessionModeState::new(current.wire_id(), available)
     }
 
+    /// Builds a drift-specific `_meta` map describing `session_id`'s current
+    /// state, for `LoadSessionResponse`/`ResumeSessionResponse`'s `_meta`
+    /// field -- the same "advertise via the standard `_meta` extension
+    /// point" convention already used for `initialize`'s `_meta.model`/
+    /// `_meta.tools`/`_meta.configOptions` (see
+    /// [`Self::advertised_config_options_meta`]'s doc). Neither
+    /// `LoadSessionResponse` nor `ResumeSessionResponse` has a dedicated
+    /// spec field for any of this -- `session/list`'s [`SessionInfo`] comes
+    /// closest (`cwd`/`title`/`updatedAt`) but that shape only exists on
+    /// the list response, not load/resume -- so a client that wants this
+    /// on session restore has no other spec-compliant way to get it.
+    ///
+    /// `None` for a `session_id` that isn't currently in memory (should not
+    /// happen in practice: both call sites run this only after confirming
+    /// the session exists/was restored) -- an empty map in that case,
+    /// rather than failing the whole load/resume over a metadata nicety.
+    async fn build_session_metadata_meta(
+        state: &ServerState,
+        session_id: &str,
+    ) -> serde_json::Map<String, serde_json::Value> {
+        let mut meta = serde_json::Map::new();
+        let Ok(session) =
+            state.session_manager.get_session(&DriftSessionId(session_id.to_string())).await
+        else {
+            return meta;
+        };
+
+        meta.insert("title".to_string(), serde_json::Value::String(session.name.clone()));
+        meta.insert(
+            "createdAt".to_string(),
+            chrono::DateTime::from_timestamp(session.created_at as i64, 0)
+                .map(|dt| serde_json::Value::String(dt.to_rfc3339()))
+                .unwrap_or(serde_json::Value::Null),
+        );
+        if let Some(cwd) = &session.cwd {
+            meta.insert(
+                "cwd".to_string(),
+                serde_json::Value::String(cwd.to_string_lossy().into_owned()),
+            );
+        }
+        meta.insert("messageCount".to_string(), serde_json::json!(session.messages.len()));
+
+        // Timestamp of the most recent `Message::User` entry (the last
+        // genuine user turn, as opposed to the last message of any kind --
+        // an assistant reply or tool result would otherwise usually win and
+        // be a less useful "when did the user last actually say something"
+        // signal for a client's session picker).
+        let last_user_message_at = session
+            .messages
+            .iter()
+            .zip(session.message_times.iter())
+            .rev()
+            .find(|(m, _)| matches!(m, Message::User(_)))
+            .map(|(_, ts)| serde_json::Value::String(ts.to_rfc3339()));
+        if let Some(ts) = last_user_message_at {
+            meta.insert("lastUserMessageAt".to_string(), ts);
+        }
+        // Timestamp of the single most recent message of any kind --
+        // complements `lastUserMessageAt` with a plain "last activity at
+        // all" signal (e.g. a long-running assistant/tool turn still in
+        // flight when the client asks).
+        if let Some(ts) = session.message_times.last() {
+            meta.insert("lastActivityAt".to_string(), serde_json::Value::String(ts.to_rfc3339()));
+        }
+
+        meta.insert(
+            "effectiveMode".to_string(),
+            serde_json::Value::String(
+                state.permissions.effective_mode(session_id).await.wire_id().to_string(),
+            ),
+        );
+        meta.insert("tokenUsage".to_string(), serde_json::json!(session.token_usage));
+
+        meta
+    }
+
     /// Sorted tool names for the initialize `_meta.tools` list: built-in
     /// registry tools plus the `server__tool` names of currently-connected
     /// MCP servers. MCP listing failures are logged and skipped.
@@ -2221,7 +2297,9 @@ impl AcpServer {
         }
 
         let mode_state = Self::build_session_mode_state(&state, &raw_id).await;
-        let _ = responder.respond(LoadSessionResponse::new().modes(Some(mode_state)));
+        let meta = Self::build_session_metadata_meta(&state, &raw_id).await;
+        let _ =
+            responder.respond(LoadSessionResponse::new().modes(Some(mode_state)).meta(Some(meta)));
         Self::advertise_commands(&connection, req.session_id.clone());
 
         // Per ACP `session/load` semantics: stream the entire (not-yet-
@@ -2259,7 +2337,9 @@ impl AcpServer {
         info!("Resuming session: {}", raw_id);
         Self::ensure_session(&state, &raw_id).await;
         let mode_state = Self::build_session_mode_state(&state, &raw_id).await;
-        let _ = responder.respond(ResumeSessionResponse::new().modes(Some(mode_state)));
+        let meta = Self::build_session_metadata_meta(&state, &raw_id).await;
+        let _ = responder
+            .respond(ResumeSessionResponse::new().modes(Some(mode_state)).meta(Some(meta)));
         Self::advertise_commands(&connection, req.session_id.clone());
     }
 
@@ -15742,6 +15822,110 @@ steps:
 
         let expected = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
         assert_eq!(ctx.cwd, expected);
+    }
+
+    // ========================================================================
+    // build_session_metadata_meta tests (session/load, session/resume _meta)
+    // ========================================================================
+
+    #[tokio::test]
+    async fn build_session_metadata_meta_reports_cwd_title_and_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, session) = make_state_with_persisted_session(dir.path()).await;
+        state
+            .session_manager
+            .set_session_cwd(&session.id, std::path::PathBuf::from("/tmp/meta-test-project"))
+            .await
+            .unwrap();
+        state
+            .session_manager
+            .add_message(&session.id, Message::User("hello".into()))
+            .await
+            .unwrap();
+        state
+            .session_manager
+            .add_message(&session.id, Message::Assistant("hi there".to_string().into()))
+            .await
+            .unwrap();
+
+        let meta = AcpServer::build_session_metadata_meta(&state, &session.id.0).await;
+
+        assert_eq!(meta["title"], serde_json::json!("ACP Session"));
+        assert_eq!(meta["cwd"], serde_json::json!("/tmp/meta-test-project"));
+        assert_eq!(meta["messageCount"], serde_json::json!(2));
+        assert_eq!(meta["effectiveMode"], serde_json::json!("enforce"));
+        assert!(meta["createdAt"].is_string(), "createdAt must be a string timestamp");
+        assert!(
+            meta["lastUserMessageAt"].is_string(),
+            "lastUserMessageAt must be reported when a user message exists"
+        );
+        assert!(
+            meta["lastActivityAt"].is_string(),
+            "lastActivityAt must be reported when any message exists"
+        );
+        assert!(meta["tokenUsage"].is_object(), "tokenUsage must be a serialized object");
+    }
+
+    #[tokio::test]
+    async fn build_session_metadata_meta_last_user_message_at_ignores_trailing_non_user_messages() {
+        // The most recent message overall is the assistant's reply, not the
+        // user's -- lastUserMessageAt must still point at the user turn,
+        // while lastActivityAt reflects the truly last message (the reply).
+        let dir = tempfile::tempdir().unwrap();
+        let (state, session) = make_state_with_persisted_session(dir.path()).await;
+        state
+            .session_manager
+            .add_message(&session.id, Message::User("question".into()))
+            .await
+            .unwrap();
+        state
+            .session_manager
+            .add_message(&session.id, Message::Assistant("answer".to_string().into()))
+            .await
+            .unwrap();
+
+        let meta = AcpServer::build_session_metadata_meta(&state, &session.id.0).await;
+        let messages = state.session_manager.get_messages(&session.id).await.unwrap();
+        let times = state.session_manager.get_session(&session.id).await.unwrap().message_times;
+
+        // The user message is index 0 (created before the assistant reply),
+        // so its timestamp must be <= the last message's timestamp, and
+        // lastUserMessageAt must not equal the assistant's own timestamp
+        // when they differ.
+        assert_eq!(messages.len(), 2);
+        let user_ts = times[0].to_rfc3339();
+        let last_ts = times[1].to_rfc3339();
+        assert_eq!(meta["lastUserMessageAt"], serde_json::json!(user_ts));
+        assert_eq!(meta["lastActivityAt"], serde_json::json!(last_ts));
+    }
+
+    #[tokio::test]
+    async fn build_session_metadata_meta_omits_optional_fields_for_an_empty_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, session) = make_state_with_persisted_session(dir.path()).await;
+
+        let meta = AcpServer::build_session_metadata_meta(&state, &session.id.0).await;
+
+        assert_eq!(meta["messageCount"], serde_json::json!(0));
+        assert!(!meta.contains_key("cwd"), "no cwd was ever set, so it must be omitted entirely");
+        assert!(
+            !meta.contains_key("lastUserMessageAt"),
+            "no user message exists yet, so it must be omitted entirely"
+        );
+        assert!(
+            !meta.contains_key("lastActivityAt"),
+            "no messages exist yet, so it must be omitted entirely"
+        );
+    }
+
+    #[tokio::test]
+    async fn build_session_metadata_meta_returns_empty_map_for_an_unknown_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _session) = make_state_with_persisted_session(dir.path()).await;
+
+        let meta = AcpServer::build_session_metadata_meta(&state, "no-such-session").await;
+
+        assert!(meta.is_empty(), "an unknown session id must yield an empty map, not an error");
     }
 
     #[tokio::test]

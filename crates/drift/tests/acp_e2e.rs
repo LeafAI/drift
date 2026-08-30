@@ -4075,6 +4075,150 @@ async fn acp_binary_session_load_replays_the_full_conversation_history() {
     let _ = child.kill().await;
 }
 
+/// Proves `session/load` and `session/resume` both advertise drift-specific
+/// session metadata (cwd, title, message count, last-user-message
+/// timestamp, effective permission mode) via `_meta`, since neither
+/// `LoadSessionResponse` nor `ResumeSessionResponse` has a dedicated spec
+/// field for any of this.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_binary_session_load_and_resume_report_session_metadata_via_meta() {
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(chat_completion_body(MOCK_REPLY)))
+        .mount(&mock)
+        .await;
+
+    let home = TempDir::new().unwrap();
+    write_config(home.path(), &mock.uri());
+
+    let (session_id, project_cwd) = {
+        let mut child = spawn_drift_persistent(home.path());
+        let mut stdin = child.stdin.take().expect("stdin");
+        let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+
+        send(
+            &mut stdin,
+            1,
+            "initialize",
+            json!({ "protocolVersion": 1, "clientCapabilities": {} }),
+        )
+        .await;
+        let _: Value = read_until(&mut reader, |v, _| {
+            (v.get("id") == Some(&json!(1))).then(|| v.get("result").cloned())?
+        })
+        .await;
+
+        let project_cwd = home.path().to_str().expect("temp path is utf-8").to_string();
+        send(&mut stdin, 2, "session/new", json!({ "cwd": project_cwd, "mcpServers": [] })).await;
+        let session_result: Value = read_until(&mut reader, |v, _| {
+            (v.get("id") == Some(&json!(2))).then(|| v.get("result").cloned())?
+        })
+        .await;
+        let session_id = session_result["sessionId"].as_str().expect("sessionId").to_string();
+
+        send(
+            &mut stdin,
+            3,
+            "session/prompt",
+            json!({ "sessionId": session_id, "prompt": [{ "type": "text", "text": "Hello" }] }),
+        )
+        .await;
+        let _: bool = read_until(&mut reader, |v, _| {
+            if v.get("id") == Some(&json!(3)) {
+                assert!(v.get("error").is_none(), "session/prompt failed: {v}");
+                return v.get("result").is_some().then_some(true);
+            }
+            None
+        })
+        .await;
+
+        drop(stdin);
+        let _ = child.kill().await;
+        (session_id, project_cwd)
+    };
+
+    // --- session/load must report the metadata. ---
+    let mut child = spawn_drift_persistent(home.path());
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+
+    send(&mut stdin, 10, "initialize", json!({ "protocolVersion": 1, "clientCapabilities": {} }))
+        .await;
+    let _: Value = read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(10))).then(|| v.get("result").cloned())?
+    })
+    .await;
+
+    send(
+        &mut stdin,
+        11,
+        "session/load",
+        json!({ "sessionId": session_id, "cwd": project_cwd, "mcpServers": [] }),
+    )
+    .await;
+    let load_result: Value = read_until(&mut reader, |v, _| {
+        if v.get("id") == Some(&json!(11)) {
+            assert!(v.get("error").is_none(), "session/load failed: {v}");
+            return v.get("result").cloned();
+        }
+        None
+    })
+    .await;
+
+    let load_meta = load_result.get("_meta").expect("session/load must include _meta");
+    assert_eq!(load_meta["title"], serde_json::json!("ACP Session"));
+    assert_eq!(load_meta["cwd"], serde_json::json!(project_cwd));
+    assert_eq!(load_meta["messageCount"], serde_json::json!(3), "system + user + assistant");
+    assert_eq!(load_meta["effectiveMode"], serde_json::json!("enforce"));
+    assert!(load_meta["createdAt"].is_string());
+    assert!(
+        load_meta["lastUserMessageAt"].is_string(),
+        "lastUserMessageAt must be reported for a session with a user turn"
+    );
+    assert!(load_meta["lastActivityAt"].is_string());
+    assert!(load_meta["tokenUsage"].is_object());
+
+    drop(stdin);
+    let _ = child.kill().await;
+
+    // --- session/resume must also report the metadata. ---
+    let mut child = spawn_drift_persistent(home.path());
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+
+    send(&mut stdin, 20, "initialize", json!({ "protocolVersion": 1, "clientCapabilities": {} }))
+        .await;
+    let _: Value = read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(20))).then(|| v.get("result").cloned())?
+    })
+    .await;
+
+    send(
+        &mut stdin,
+        21,
+        "session/resume",
+        json!({ "sessionId": session_id, "cwd": project_cwd, "mcpServers": [] }),
+    )
+    .await;
+    let resume_result: Value = read_until(&mut reader, |v, _| {
+        if v.get("id") == Some(&json!(21)) {
+            assert!(v.get("error").is_none(), "session/resume failed: {v}");
+            return v.get("result").cloned();
+        }
+        None
+    })
+    .await;
+
+    let resume_meta = resume_result.get("_meta").expect("session/resume must include _meta");
+    assert_eq!(resume_meta["title"], serde_json::json!("ACP Session"));
+    assert_eq!(resume_meta["cwd"], serde_json::json!(project_cwd));
+    assert_eq!(resume_meta["messageCount"], serde_json::json!(3));
+
+    drop(stdin);
+    let _ = child.kill().await;
+}
+
 /// Proves `session/resume` does NOT replay history -- per ACP semantics,
 /// resume "resumes an existing session without returning previous messages
 /// (unlike session/load)". The in-memory session must still be usable (a
