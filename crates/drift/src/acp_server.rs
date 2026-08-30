@@ -1817,6 +1817,154 @@ impl AcpServer {
         });
     }
 
+    /// Streams `session_id`'s entire in-memory conversation history back to
+    /// the client via `session/update` notifications, per ACP `session/load`
+    /// semantics ("Stream the entire conversation history back to the client
+    /// via notifications" -- see the protocol docs linked on
+    /// [`LoadSessionRequest`]). Deliberately **not** called by
+    /// `handle_resume_session`: the spec explicitly distinguishes the two --
+    /// `session/resume` "resumes an existing session without returning
+    /// previous messages (unlike `session/load`)" -- so resume only restores
+    /// the in-memory `Session` (via [`Self::ensure_session`]) without ever
+    /// replaying it to the client.
+    ///
+    /// Replays whatever the in-memory history currently holds -- i.e. after
+    /// any compaction summaries have already collapsed older messages, but
+    /// including every message that has *not yet* been compacted away. A
+    /// message that was already dropped by a previous `/compact` is gone
+    /// from history entirely (that's the whole point of compaction) and so
+    /// is never replayed; this is not a gap in replay, it mirrors exactly
+    /// what a fresh generation request to the model would see.
+    ///
+    /// Renders each stored message through the same `StoredMessage`
+    /// conversion used for the on-disk JSONL format, so the mapping to ACP
+    /// update kinds is one single source of truth rather than duplicating
+    /// `aisdk::core::messages::Message` pattern matching here. Maps:
+    /// - `System`/`Developer` -> not replayed (an implementation detail the
+    ///   client never needs to see; the client already knows the agent has
+    ///   *a* system prompt without needing its exact text streamed back).
+    /// - `User` -> `UserMessageChunk`.
+    /// - Plain assistant text/reasoning -> `AgentMessageChunk`/
+    ///   `AgentThoughtChunk`.
+    /// - A tool call (`ToolCall`/`ReasonedToolCall`, one or more calls) ->
+    ///   one `ToolCall` update per call, `InProgress` (there is no
+    ///   after-the-fact "this call already finished" status distinct from
+    ///   its paired result, so the immediately following `Tool` message's
+    ///   `ToolCallUpdate` is what actually reports its outcome).
+    /// - `Tool` -> a `ToolCallUpdate` correlated by id, `Completed`/`Failed`.
+    ///
+    /// Best-effort throughout: a send failure for one message is logged and
+    /// replay continues with the rest, matching `advertise_commands`'s
+    /// failure handling immediately below.
+    async fn replay_session_history(
+        state: &ServerState,
+        session_id: &DriftSessionId,
+        connection: &ConnectionTo<Client>,
+    ) {
+        let messages = match state.session_manager.get_messages(session_id).await {
+            Ok(m) => m,
+            Err(e) => {
+                warn!("Failed to load messages to replay for session {}: {}", session_id.0, e);
+                return;
+            }
+        };
+
+        let acp_session_id: SessionId = session_id.0.clone().into();
+        let send = |update: SessionUpdate| {
+            let notification = SessionNotification::new(acp_session_id.clone(), update);
+            if let Err(e) = connection.send_notification(notification) {
+                warn!("Failed to replay a session/update for session {}: {}", session_id.0, e);
+            }
+        };
+
+        for message in &messages {
+            match StoredMessage::from(message) {
+                StoredMessage::System { .. } => {}
+                StoredMessage::User { content } => {
+                    send(SessionUpdate::UserMessageChunk(ContentChunk::new(
+                        create_text_content_block(content),
+                    )));
+                }
+                StoredMessage::Assistant { content, reasoning } => {
+                    if let Some(reasoning) = reasoning.filter(|r| !r.is_empty()) {
+                        send(SessionUpdate::AgentThoughtChunk(ContentChunk::new(
+                            create_text_content_block(reasoning),
+                        )));
+                    }
+                    if !content.is_empty() {
+                        send(SessionUpdate::AgentMessageChunk(ContentChunk::new(
+                            create_text_content_block(content),
+                        )));
+                    }
+                }
+                StoredMessage::ToolCall { tool_name, tool_call_id, input } => {
+                    send(Self::replay_tool_call_update(&tool_name, &tool_call_id, input));
+                }
+                StoredMessage::ReasonedToolCall { text, reasoning, tool_calls } => {
+                    if !reasoning.is_empty() {
+                        send(SessionUpdate::AgentThoughtChunk(ContentChunk::new(
+                            create_text_content_block(reasoning),
+                        )));
+                    }
+                    if !text.is_empty() {
+                        send(SessionUpdate::AgentMessageChunk(ContentChunk::new(
+                            create_text_content_block(text),
+                        )));
+                    }
+                    for call in tool_calls {
+                        send(Self::replay_tool_call_update(
+                            &call.tool_name,
+                            &call.tool_call_id,
+                            call.input,
+                        ));
+                    }
+                }
+                StoredMessage::Tool { tool_name, tool_call_id, output, error } => {
+                    let (status, content_value) = match error {
+                        Some(err_text) => {
+                            (ToolCallStatus::Failed, serde_json::json!({ "error": err_text }))
+                        }
+                        None => (ToolCallStatus::Completed, output),
+                    };
+                    let content = vec![ToolCallContent::Content(AcpContent::new(
+                        create_text_content_block(tool_result_text(&content_value)),
+                    ))];
+                    let fields = ToolCallUpdateFields::new()
+                        .status(status)
+                        .title(tool_name.clone())
+                        .content(content)
+                        .raw_output(content_value);
+                    let update = ToolCallUpdate::new(
+                        acp_tool_call_id(&Some(tool_call_id), &tool_name),
+                        fields,
+                    )
+                    .meta(tool_call_meta(&tool_name));
+                    send(SessionUpdate::ToolCallUpdate(update));
+                }
+            }
+        }
+    }
+
+    /// Builds the `ToolCall` (not `ToolCallUpdate`) session update announcing
+    /// a replayed tool call, shared by both `StoredMessage::ToolCall` and
+    /// `StoredMessage::ReasonedToolCall`'s per-call replay in
+    /// [`Self::replay_session_history`].
+    fn replay_tool_call_update(
+        tool_name: &str,
+        tool_call_id: &str,
+        input: serde_json::Value,
+    ) -> SessionUpdate {
+        let acp_call = AcpToolCall::new(
+            acp_tool_call_id(&Some(tool_call_id.to_string()), tool_name),
+            tool_name.to_string(),
+        )
+        .kind(map_tool_kind(tool_name))
+        .status(ToolCallStatus::InProgress)
+        .raw_input(input)
+        .meta(tool_call_meta(tool_name));
+        SessionUpdate::ToolCall(acp_call)
+    }
+
     /// Sends the advertised slash-command list to the client for `session_id`.
     /// Best-effort: a send failure is logged, never fatal.
     fn advertise_commands(connection: &ConnectionTo<Client>, session_id: SessionId) {
@@ -2075,6 +2223,13 @@ impl AcpServer {
         let mode_state = Self::build_session_mode_state(&state, &raw_id).await;
         let _ = responder.respond(LoadSessionResponse::new().modes(Some(mode_state)));
         Self::advertise_commands(&connection, req.session_id.clone());
+
+        // Per ACP `session/load` semantics: stream the entire (not-yet-
+        // compacted) conversation history back to the client via
+        // notifications. `session/resume` deliberately does not do this --
+        // see `replay_session_history`'s doc comment.
+        let session_id = DriftSessionId(raw_id);
+        Self::replay_session_history(&state, &session_id, &connection).await;
     }
 
     /// Returns whether a session with `raw_id` can be loaded: it is already in

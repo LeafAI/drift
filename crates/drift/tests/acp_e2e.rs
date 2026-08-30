@@ -132,6 +132,31 @@ where
     timeout(budget, fut).await.expect("timed out waiting for ACP message")
 }
 
+/// Drains whatever JSON-RPC lines are *immediately* available on `reader`
+/// without blocking for more, using a short per-line timeout so the absence
+/// of further output ends the drain rather than hanging. Used to check "did
+/// the server send anything else right after X" without needing to know in
+/// advance how many messages (if any) to expect.
+async fn drain_available_lines(reader: &mut BufReader<ChildStdout>) -> Vec<Value> {
+    let mut out = Vec::new();
+    loop {
+        let mut buf = String::new();
+        match timeout(Duration::from_millis(200), reader.read_line(&mut buf)).await {
+            Ok(Ok(0)) | Err(_) => break,
+            Ok(Ok(_)) => {
+                let trimmed = buf.trim();
+                if !trimmed.is_empty()
+                    && let Ok(v) = serde_json::from_str::<Value>(trimmed)
+                {
+                    out.push(v);
+                }
+            }
+            Ok(Err(_)) => break,
+        }
+    }
+    out
+}
+
 /// Writes an `openai-compatible` config whose `compaction` block keeps only the
 /// 2 most recent messages, so a short history (3 messages) still has something
 /// to summarize when a context-overflow rejection triggers reactive compaction.
@@ -3909,6 +3934,286 @@ async fn acp_cwd_flag_restores_session_from_different_directory() {
     let _ = child.kill().await;
 }
 
+/// Proves `session/load` streams the session's entire (not-yet-compacted)
+/// conversation history back to the client via `session/update`
+/// notifications, per ACP's `session/load` semantics -- a user message, a
+/// tool call, its result, and the final assistant reply must all be
+/// re-announced before `session/load` returns.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_binary_session_load_replays_the_full_conversation_history() {
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .and(body_string_contains("call_replay_1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(chat_completion_body(MOCK_REPLY)))
+        .with_priority(1)
+        .mount(&mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(tool_call_completion_body(
+            "call_replay_1",
+            "shell_exec",
+            "{\"command\":\"echo REPLAY_E2E_MARKER_9c2d\"}",
+        )))
+        .mount(&mock)
+        .await;
+
+    let home = TempDir::new().unwrap();
+    write_config(home.path(), &mock.uri());
+
+    let session_id = {
+        let mut child = spawn_drift_persistent(home.path());
+        let mut stdin = child.stdin.take().expect("stdin");
+        let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+
+        send(
+            &mut stdin,
+            1,
+            "initialize",
+            json!({ "protocolVersion": 1, "clientCapabilities": {} }),
+        )
+        .await;
+        let _: Value = read_until(&mut reader, |v, _| {
+            (v.get("id") == Some(&json!(1))).then(|| v.get("result").cloned())?
+        })
+        .await;
+
+        send(&mut stdin, 2, "session/new", json!({ "cwd": ".", "mcpServers": [] })).await;
+        let session_result: Value = read_until(&mut reader, |v, _| {
+            (v.get("id") == Some(&json!(2))).then(|| v.get("result").cloned())?
+        })
+        .await;
+        let session_id = session_result["sessionId"].as_str().expect("sessionId").to_string();
+
+        send(
+            &mut stdin,
+            3,
+            "session/prompt",
+            json!({ "sessionId": session_id, "prompt": [{ "type": "text", "text": "run it" }] }),
+        )
+        .await;
+        let _: bool = read_until(&mut reader, |v, _| {
+            if v.get("id") == Some(&json!(3)) {
+                assert!(v.get("error").is_none(), "session/prompt failed: {v}");
+                return v.get("result").is_some().then_some(true);
+            }
+            None
+        })
+        .await;
+
+        drop(stdin);
+        let _ = child.kill().await;
+        session_id
+    };
+
+    // Fresh process: session/load must replay the whole history.
+    let mut child = spawn_drift_persistent(home.path());
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+
+    send(&mut stdin, 10, "initialize", json!({ "protocolVersion": 1, "clientCapabilities": {} }))
+        .await;
+    let _: Value = read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(10))).then(|| v.get("result").cloned())?
+    })
+    .await;
+
+    send(
+        &mut stdin,
+        11,
+        "session/load",
+        json!({ "sessionId": session_id, "cwd": ".", "mcpServers": [] }),
+    )
+    .await;
+
+    // The JSON-RPC response for session/load (id 11) is sent *before* replay
+    // runs (see `handle_load_session`: respond, then advertise_commands,
+    // then `replay_session_history`) -- so it must not be used as the loop's
+    // stopping condition, or the notifications that follow it would never
+    // be read. Loop until every expected replay signal has been observed
+    // instead; `read_until`'s own internal timeout fails the test if any of
+    // them never arrives.
+    let mut saw_user_chunk = false;
+    let mut saw_tool_call = false;
+    let mut saw_tool_call_update = false;
+    let mut saw_agent_chunk = false;
+    while !(saw_user_chunk && saw_tool_call && saw_tool_call_update && saw_agent_chunk) {
+        let (user, tool_call, tool_update, agent): (bool, bool, bool, bool) =
+            read_until(&mut reader, |v, raw| {
+                if v.get("id") == Some(&json!(11)) {
+                    assert!(v.get("error").is_none(), "session/load failed: {v}");
+                    return None;
+                }
+                if v.get("method").and_then(|m| m.as_str()) == Some("session/update") {
+                    let kind = v["params"]["update"]["sessionUpdate"].as_str().unwrap_or("");
+                    return Some((
+                        kind == "user_message_chunk",
+                        kind == "tool_call" && raw.contains("shell_exec"),
+                        kind == "tool_call_update" && raw.contains("REPLAY_E2E_MARKER_9c2d"),
+                        kind == "agent_message_chunk" && raw.contains(MOCK_REPLY),
+                    ));
+                }
+                None
+            })
+            .await;
+        saw_user_chunk |= user;
+        saw_tool_call |= tool_call;
+        saw_tool_call_update |= tool_update;
+        saw_agent_chunk |= agent;
+    }
+
+    assert!(saw_user_chunk, "session/load must replay the original user_message_chunk");
+    assert!(saw_tool_call, "session/load must replay the tool_call for shell_exec");
+    assert!(
+        saw_tool_call_update,
+        "session/load must replay the tool_call_update carrying the shell command's output"
+    );
+    assert!(saw_agent_chunk, "session/load must replay the final agent_message_chunk");
+
+    drop(stdin);
+    let _ = child.kill().await;
+}
+
+/// Proves `session/resume` does NOT replay history -- per ACP semantics,
+/// resume "resumes an existing session without returning previous messages
+/// (unlike session/load)". The in-memory session must still be usable (a
+/// follow-up prompt succeeds and sees the prior context), but no
+/// `session/update` notification of any kind may be sent as part of the
+/// resume call itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_binary_session_resume_does_not_replay_history() {
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(chat_completion_body(MOCK_REPLY)))
+        .mount(&mock)
+        .await;
+
+    let home = TempDir::new().unwrap();
+    write_config(home.path(), &mock.uri());
+
+    let session_id = {
+        let mut child = spawn_drift_persistent(home.path());
+        let mut stdin = child.stdin.take().expect("stdin");
+        let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+
+        send(
+            &mut stdin,
+            1,
+            "initialize",
+            json!({ "protocolVersion": 1, "clientCapabilities": {} }),
+        )
+        .await;
+        let _: Value = read_until(&mut reader, |v, _| {
+            (v.get("id") == Some(&json!(1))).then(|| v.get("result").cloned())?
+        })
+        .await;
+
+        send(&mut stdin, 2, "session/new", json!({ "cwd": ".", "mcpServers": [] })).await;
+        let session_result: Value = read_until(&mut reader, |v, _| {
+            (v.get("id") == Some(&json!(2))).then(|| v.get("result").cloned())?
+        })
+        .await;
+        let session_id = session_result["sessionId"].as_str().expect("sessionId").to_string();
+
+        send(
+            &mut stdin,
+            3,
+            "session/prompt",
+            json!({ "sessionId": session_id, "prompt": [{ "type": "text", "text": "Hello" }] }),
+        )
+        .await;
+        let _: bool = read_until(&mut reader, |v, _| {
+            if v.get("id") == Some(&json!(3)) {
+                assert!(v.get("error").is_none(), "session/prompt failed: {v}");
+                return v.get("result").is_some().then_some(true);
+            }
+            None
+        })
+        .await;
+
+        drop(stdin);
+        let _ = child.kill().await;
+        session_id
+    };
+
+    let mut child = spawn_drift_persistent(home.path());
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+
+    send(&mut stdin, 10, "initialize", json!({ "protocolVersion": 1, "clientCapabilities": {} }))
+        .await;
+    let _: Value = read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(10))).then(|| v.get("result").cloned())?
+    })
+    .await;
+
+    send(
+        &mut stdin,
+        11,
+        "session/resume",
+        json!({ "sessionId": session_id, "cwd": ".", "mcpServers": [] }),
+    )
+    .await;
+
+    // Wait for the session/resume response first...
+    let _: Value = read_until(&mut reader, |v, _| {
+        if v.get("id") == Some(&json!(11)) {
+            assert!(v.get("error").is_none(), "session/resume failed: {v}");
+            return Some(v.clone());
+        }
+        None
+    })
+    .await;
+
+    // ...then, before doing anything else, drain and check whatever
+    // `handle_resume_session` sent right after that response (at minimum
+    // `advertise_commands`'s own notification -- `handle_load_session`'s
+    // equivalent history replay would land in this same spot were it
+    // wrongly present here too). `resume_extra` is deliberately checked
+    // before the follow-up session/prompt turn is even sent, so its own
+    // genuine live-streamed reply (which legitimately reuses the very same
+    // notification kinds) can never be mistaken for replay.
+    let resume_extra = drain_available_lines(&mut reader).await;
+    for v in &resume_extra {
+        if v.get("method").and_then(|m| m.as_str()) == Some("session/update") {
+            let kind = v["params"]["update"]["sessionUpdate"].as_str().unwrap_or("");
+            assert!(
+                !matches!(
+                    kind,
+                    "user_message_chunk"
+                        | "agent_message_chunk"
+                        | "agent_thought_chunk"
+                        | "tool_call"
+                        | "tool_call_update"
+                ),
+                "session/resume must never replay history via session/update: {v}"
+            );
+        }
+    }
+
+    // The in-memory session itself must still be genuinely usable afterward.
+    send(
+        &mut stdin,
+        12,
+        "session/prompt",
+        json!({ "sessionId": session_id, "prompt": [{ "type": "text", "text": "Continue" }] }),
+    )
+    .await;
+    let _: bool = read_until(&mut reader, |v, _| {
+        if v.get("id") == Some(&json!(12)) {
+            assert!(v.get("error").is_none(), "follow-up prompt after resume failed: {v}");
+            return v.get("result").is_some().then_some(true);
+        }
+        None
+    })
+    .await;
+
+    drop(stdin);
+    let _ = child.kill().await;
+}
+
 /// Proves `--session <id>` with no matching on-disk session does NOT silently
 /// create a fresh empty session — `session/load` for that id must error, and
 /// `session/new` must allocate a *different* id (the preloaded id is left
@@ -5226,6 +5531,124 @@ async fn acp_binary_auto_approve_mode_prompts_but_does_not_block_on_the_reply() 
     let second_body = String::from_utf8_lossy(&requests[1].body);
     assert!(
         second_body.contains("AUTO_APPROVE_E2E_MARKER_91bd"),
+        "the shell command must have actually executed despite no reply to the prompt; \
+         body: {second_body}"
+    );
+
+    drop(stdin);
+    let _ = child.kill().await;
+}
+
+/// Regression test: a session switched to `auto_approve` via
+/// `session/set_mode` (server-wide default stays `ask`) must behave exactly
+/// like a session started with `permissions.mode: auto_approve` -- a real
+/// `session/request_permission` is still sent, but the tool call must not
+/// wait for a reply. Mirrors
+/// `acp_binary_set_session_mode_to_bypass_actually_skips_registry_static_denial`'s
+/// pattern for the analogous `bypass` bug.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_binary_set_session_mode_to_auto_approve_does_not_block_on_the_reply() {
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .and(body_string_contains("call_auto_setmode_1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(chat_completion_body(MOCK_REPLY)))
+        .with_priority(1)
+        .mount(&mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(tool_call_completion_body(
+            "call_auto_setmode_1",
+            "shell_exec",
+            "{\"command\":\"echo AUTO_APPROVE_SETMODE_E2E_MARKER_5a2e\"}",
+        )))
+        .mount(&mock)
+        .await;
+
+    let home = TempDir::new().unwrap();
+    // Server-wide default stays "ask"; the per-session override to
+    // "auto_approve" is what must actually change enforcement.
+    write_config_with_permission_mode(home.path(), &mock.uri(), "ask");
+
+    let mut child = spawn_drift(home.path());
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+
+    send(&mut stdin, 1, "initialize", json!({ "protocolVersion": 1, "clientCapabilities": {} }))
+        .await;
+    let _: Value = read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(1))).then(|| v.get("result").cloned())?
+    })
+    .await;
+
+    let cwd = home.path().to_str().expect("temp path is utf-8");
+    send(&mut stdin, 2, "session/new", json!({ "cwd": cwd, "mcpServers": [] })).await;
+    let session_result: Value = read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(2))).then(|| v.get("result").cloned())?
+    })
+    .await;
+    let session_id = session_result["sessionId"].as_str().expect("sessionId").to_string();
+
+    send(
+        &mut stdin,
+        3,
+        "session/set_mode",
+        json!({ "sessionId": session_id, "modeId": "auto_approve" }),
+    )
+    .await;
+    let set_mode_result: Value =
+        read_until(&mut reader, |v, _| (v.get("id") == Some(&json!(3))).then(|| v.clone())).await;
+    assert!(
+        set_mode_result.get("result").is_some(),
+        "session/set_mode with a valid mode id must succeed: {set_mode_result}"
+    );
+
+    send(
+        &mut stdin,
+        4,
+        "session/prompt",
+        json!({ "sessionId": session_id, "prompt": [{ "type": "text", "text": "run it" }] }),
+    )
+    .await;
+
+    // The client (this test harness) never answers the request_permission it
+    // will receive -- if the turn still completes and the tool still ran,
+    // auto_approve genuinely didn't block on it, even when set via
+    // session/set_mode rather than the startup config default.
+    let mut saw_request_permission = false;
+    let mut saw_reply = false;
+    let mut saw_stop = false;
+    while !(saw_reply && saw_stop) {
+        let (is_permission_req, reply, stop): (bool, bool, bool) =
+            read_until(&mut reader, |v, raw| {
+                let is_permission_req =
+                    v.get("method").and_then(|m| m.as_str()) == Some("session/request_permission");
+                let reply = raw.contains(MOCK_REPLY);
+                let stop = v.get("id") == Some(&json!(4)) && v.get("result").is_some();
+                (is_permission_req || reply || stop).then_some((is_permission_req, reply, stop))
+            })
+            .await;
+        saw_request_permission |= is_permission_req;
+        saw_reply |= reply;
+        saw_stop |= stop;
+    }
+    assert!(
+        saw_request_permission,
+        "a session switched to auto_approve via session/set_mode must still send a real \
+         session/request_permission to the client"
+    );
+    assert!(
+        saw_reply && saw_stop,
+        "the turn must complete without ever waiting for the unanswered permission request, \
+         even when auto_approve was set via session/set_mode rather than the startup config"
+    );
+
+    let requests = mock.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 2, "must call the LLM twice (tool call -> result -> final)");
+    let second_body = String::from_utf8_lossy(&requests[1].body);
+    assert!(
+        second_body.contains("AUTO_APPROVE_SETMODE_E2E_MARKER_5a2e"),
         "the shell command must have actually executed despite no reply to the prompt; \
          body: {second_body}"
     );
