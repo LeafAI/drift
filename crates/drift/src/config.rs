@@ -338,6 +338,12 @@ pub struct ProviderConfig {
     /// Authentication type for this provider.
     /// - "api-key" (default): sends `x-api-key` header
     /// - "bearer": sends `Authorization: Bearer <token>` header (OAuth tokens)
+    ///
+    /// When omitted for an `anthropic`/`anthropic-compatible` provider, this
+    /// is auto-detected from `api_key`'s shape: a value prefixed
+    /// `sk-ant-oat` (Anthropic's OAuth access token prefix) selects
+    /// "bearer" automatically; any other value keeps "api-key". Set this
+    /// explicitly to override the detection in either direction.
     #[serde(default)]
     pub auth_type: Option<String>,
 

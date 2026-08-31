@@ -1,5 +1,31 @@
 # Anthropic Native Provider Reference
 
+## Auth Type: Automatic Detection
+
+`provider_type: anthropic` (and `anthropic-compatible`) support two auth
+schemes: `api-key` (`x-api-key` header, the default) and `bearer`
+(`Authorization: Bearer <token>`, required for OAuth access tokens).
+
+Setting `auth_type` explicitly in `~/.drift/config.yaml` always works and
+always wins. When `auth_type` is left unset, drift auto-detects it from the
+shape of `api_key`: a value prefixed `sk-ant-oat` (Anthropic's documented
+OAuth access token prefix, as issued by the Claude Code login flow /
+`claude setup-token`) selects `bearer` automatically; anything else (a
+standard `sk-ant-api...` key, or any other value) keeps the `api-key`
+default. This means:
+
+```yaml
+providers:
+  anthropic:
+    type: anthropic
+    model: claude-sonnet-4-5
+    api_key: sk-ant-oat01-...   # auth_type omitted -- auto-detected as bearer
+```
+
+works without also specifying `auth_type: bearer`. To force one scheme
+regardless of the key's shape (e.g. a non-Anthropic-issued bearer token, or
+to rule out detection while debugging), set `auth_type` explicitly.
+
 ## 429 Root Cause: HTTP/2 Required
 
 Sonnet-5 via OAuth bearer token requires **HTTP/2**. Requests over HTTP/1.1 return 429.
