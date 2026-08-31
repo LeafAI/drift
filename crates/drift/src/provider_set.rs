@@ -44,7 +44,11 @@ pub(crate) struct ProviderSetParams {
     pub model: String,
     /// Full credential, carried verbatim into the provider's auth header.
     pub api_key: String,
-    /// "api-key" (default, `x-api-key`) or "bearer" (`Authorization`).
+    /// "api-key" (default, `x-api-key`) or "bearer" (`Authorization`). When
+    /// omitted for an `anthropic`/`anthropic-compatible` provider_type, an
+    /// `api_key` shaped like an Anthropic OAuth access token (`sk-ant-oat...`)
+    /// auto-selects "bearer"; anything else keeps the "api-key" default. Set
+    /// this explicitly to override that detection in either direction.
     #[serde(default)]
     pub auth_type: Option<String>,
     /// Custom upstream URL. Used verbatim as the request target; must be

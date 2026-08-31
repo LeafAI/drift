@@ -832,6 +832,45 @@ pub(crate) fn anthropic_beta_for_model(model: &str) -> String {
     }
 }
 
+/// Anthropic OAuth access tokens (as issued by `claude setup-token` / the
+/// Claude Code login flow) are prefixed `sk-ant-oat`, distinct from a
+/// standard Anthropic API key's `sk-ant-api` prefix. Used to auto-detect
+/// `auth_type: bearer` when a config/caller omits `auth_type` entirely, so
+/// pasting an OAuth token into `api_key` "just works" without also having
+/// to know and set the separate `auth_type` field.
+///
+/// Deliberately narrow: only the documented, stable OAuth token prefix is
+/// treated as bearer-worthy. Anything else (a plain API key, a third-party
+/// compatible endpoint's own token shape, an empty string) defaults to the
+/// existing `x-api-key` behavior, matching prior behavior for every case
+/// that isn't an actual Claude Code OAuth token.
+pub(crate) const ANTHROPIC_OAUTH_TOKEN_PREFIX: &str = "sk-ant-oat";
+
+/// Returns `true` when `api_key` looks like an Anthropic OAuth access token
+/// (see [`ANTHROPIC_OAUTH_TOKEN_PREFIX`]) rather than a standard API key.
+pub(crate) fn looks_like_anthropic_oauth_token(api_key: &str) -> bool {
+    api_key.starts_with(ANTHROPIC_OAUTH_TOKEN_PREFIX)
+}
+
+/// Resolves the *effective* auth type for an Anthropic-family provider
+/// (`anthropic` and `anthropic-compatible`): an explicit `auth_type` always
+/// wins (including a value other than `"bearer"`, e.g. an explicit
+/// `"api-key"` used to force `x-api-key` even for a token that happens to
+/// look like an OAuth token). Only when `auth_type` is entirely unset does
+/// this fall back to [`looks_like_anthropic_oauth_token`], so existing
+/// configs that already set `auth_type` explicitly are completely
+/// unaffected by this detection.
+pub(crate) fn effective_anthropic_auth_type(
+    auth_type: Option<&str>,
+    api_key: &str,
+) -> Option<String> {
+    match auth_type {
+        Some(explicit) => Some(explicit.to_string()),
+        None if looks_like_anthropic_oauth_token(api_key) => Some("bearer".to_string()),
+        None => None,
+    }
+}
+
 /// Configuration for creating a DriftProvider instance.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DriftProviderConfig {
@@ -898,6 +937,14 @@ pub struct DriftProviderConfig {
 
     /// Authentication type: "api-key" (default) sends `x-api-key` header,
     /// "bearer" sends `Authorization: Bearer <token>` (for OAuth tokens).
+    ///
+    /// When left unset for an `anthropic`/`anthropic-compatible`
+    /// `provider_type`, this is auto-detected from `api_key`'s shape: a
+    /// value prefixed `sk-ant-oat` (Anthropic's documented OAuth access
+    /// token prefix) selects "bearer"; anything else keeps "api-key". Set
+    /// this field explicitly to override that detection in either
+    /// direction -- an explicit value here always wins. See
+    /// [`effective_anthropic_auth_type`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_type: Option<String>,
 
@@ -1009,7 +1056,9 @@ impl DriftProviderConfig {
         self
     }
 
-    /// Sets the authentication type ("api-key" or "bearer").
+    /// Sets the authentication type ("api-key" or "bearer") explicitly,
+    /// overriding the automatic detection described on
+    /// [`DriftProviderConfig::auth_type`].
     pub fn with_auth_type(mut self, auth_type: impl Into<String>) -> Self {
         self.auth_type = Some(auth_type.into());
         self
@@ -1159,7 +1208,18 @@ impl DriftProvider {
         let provider = match provider_type.as_str() {
             "openai" => Self::create_openai_provider(&config)?,
             "anthropic" => {
-                if config.auth_type.as_deref() == Some("bearer") {
+                // Detection reads only `config.api_key` (not an env-var
+                // fallback): `create_anthropic_native_provider` below
+                // requires `config.api_key` to be set directly regardless
+                // (it has no env fallback of its own), so basing the
+                // routing decision on anything detection couldn't actually
+                // route to would just trade one missing-field error for a
+                // more confusing one.
+                let effective_auth_type = effective_anthropic_auth_type(
+                    config.auth_type.as_deref(),
+                    config.api_key.as_deref().unwrap_or_default(),
+                );
+                if effective_auth_type.as_deref() == Some("bearer") {
                     Self::create_anthropic_native_provider(&config)?
                 } else {
                     Self::create_anthropic_provider(&config)?
@@ -1318,6 +1378,9 @@ impl DriftProvider {
             )
         })?;
 
+        let effective_auth_type =
+            effective_anthropic_auth_type(config.auth_type.as_deref(), &api_key);
+
         let mut client = AnthropicCompatClient::new(base_url, api_key, config.model.clone())
             .with_flatten_tool_messages(config.flatten_tool_messages);
         if let Some(ref url) = config.http_proxy {
@@ -1326,8 +1389,8 @@ impl DriftProvider {
         if let Some(ref url) = config.https_proxy {
             client = client.with_https_proxy(url.clone());
         }
-        if let Some(ref auth_type) = config.auth_type {
-            client = client.with_auth_type(auth_type.clone());
+        if let Some(auth_type) = effective_auth_type {
+            client = client.with_auth_type(auth_type);
         }
         if !config.custom_headers.is_empty() {
             client = client.with_custom_headers(config.custom_headers.clone());
@@ -2104,6 +2167,141 @@ mod tests {
             panic!("expected anthropic native provider");
         };
         assert_eq!(client.custom_headers, headers);
+    }
+
+    // ========================================================================
+    // Anthropic auth-type auto-detection tests
+    // ========================================================================
+
+    #[test]
+    fn looks_like_anthropic_oauth_token_recognizes_the_documented_prefix() {
+        assert!(looks_like_anthropic_oauth_token("sk-ant-oat01-abc123"));
+        assert!(!looks_like_anthropic_oauth_token("sk-ant-api03-abc123"));
+        assert!(!looks_like_anthropic_oauth_token(""));
+        assert!(!looks_like_anthropic_oauth_token("sk-proj-openai-key"));
+        // A prefix match is not enough on its own if it isn't anchored at
+        // the start -- a key that merely *contains* the OAuth prefix later
+        // in the string must not be treated as an OAuth token.
+        assert!(!looks_like_anthropic_oauth_token("something-sk-ant-oat01"));
+    }
+
+    #[test]
+    fn effective_anthropic_auth_type_detects_bearer_from_an_oauth_shaped_key_when_unset() {
+        assert_eq!(
+            effective_anthropic_auth_type(None, "sk-ant-oat01-abc123"),
+            Some("bearer".to_string())
+        );
+    }
+
+    #[test]
+    fn effective_anthropic_auth_type_defaults_to_none_for_a_plain_api_key_when_unset() {
+        // `None` here means "no override" -- the caller's own default
+        // (`x-api-key`) applies, exactly as before this feature existed.
+        assert_eq!(effective_anthropic_auth_type(None, "sk-ant-api03-abc123"), None);
+    }
+
+    #[test]
+    fn effective_anthropic_auth_type_explicit_value_always_wins_over_detection() {
+        // Explicit "api-key" against an OAuth-shaped token: the user's
+        // explicit choice must never be silently overridden by detection.
+        assert_eq!(
+            effective_anthropic_auth_type(Some("api-key"), "sk-ant-oat01-abc123"),
+            Some("api-key".to_string())
+        );
+        // Explicit "bearer" against a plain API key: also honored as given.
+        assert_eq!(
+            effective_anthropic_auth_type(Some("bearer"), "sk-ant-api03-abc123"),
+            Some("bearer".to_string())
+        );
+    }
+
+    #[test]
+    fn anthropic_provider_auto_detects_native_bearer_client_from_an_oauth_shaped_key() {
+        // No `auth_type` set at all -- detection alone must route this to
+        // the native (bearer) client based on the key's shape.
+        let config = DriftProviderConfig::new("anthropic", "claude-x")
+            .with_api_key("sk-ant-oat01-detect-me");
+        let provider = DriftProvider::new(config).unwrap();
+        assert!(
+            matches!(provider.provider, ProviderEnum::AnthropicNative(_)),
+            "an OAuth-shaped api_key with no auth_type must auto-select the native bearer client"
+        );
+    }
+
+    #[test]
+    fn anthropic_provider_still_defaults_to_the_regular_client_for_a_plain_api_key() {
+        let config =
+            DriftProviderConfig::new("anthropic", "claude-x").with_api_key("sk-ant-api03-plain");
+        let provider = DriftProvider::new(config).unwrap();
+        assert!(
+            matches!(provider.provider, ProviderEnum::Anthropic(_)),
+            "a plain (non-OAuth-shaped) api_key with no auth_type must keep using x-api-key"
+        );
+    }
+
+    #[test]
+    fn anthropic_provider_explicit_auth_type_overrides_detection_in_either_direction() {
+        // Explicit "api-key" against an OAuth-shaped token forces the
+        // regular (x-api-key) client despite the key's shape.
+        let config = DriftProviderConfig::new("anthropic", "claude-x")
+            .with_api_key("sk-ant-oat01-forced-api-key")
+            .with_auth_type("api-key");
+        let provider = DriftProvider::new(config).unwrap();
+        assert!(
+            matches!(provider.provider, ProviderEnum::Anthropic(_)),
+            "an explicit auth_type: api-key must override OAuth-shaped-key detection"
+        );
+
+        // Explicit "bearer" against a plain-looking key forces the native
+        // client despite the key's shape (pre-existing behavior, unchanged).
+        let config = DriftProviderConfig::new("anthropic", "claude-x")
+            .with_api_key("sk-ant-api03-forced-bearer")
+            .with_auth_type("bearer");
+        let provider = DriftProvider::new(config).unwrap();
+        assert!(
+            matches!(provider.provider, ProviderEnum::AnthropicNative(_)),
+            "an explicit auth_type: bearer must still route to the native client"
+        );
+    }
+
+    #[test]
+    fn anthropic_compatible_client_auto_detects_bearer_auth_from_an_oauth_shaped_key() {
+        let config = DriftProviderConfig::new("anthropic-compatible", "claude-x")
+            .with_api_key("sk-ant-oat01-compat-detect")
+            .with_base_url("https://api.example.com");
+        let provider = DriftProvider::new(config).unwrap();
+        let ProviderEnum::AnthropicCompatible(client) = &provider.provider else {
+            panic!("expected anthropic-compatible provider");
+        };
+        assert_eq!(client.auth_type.as_deref(), Some("bearer"));
+    }
+
+    #[test]
+    fn anthropic_compatible_client_defaults_to_no_auth_type_override_for_a_plain_key() {
+        let config = DriftProviderConfig::new("anthropic-compatible", "claude-x")
+            .with_api_key("sk-ant-api03-compat-plain")
+            .with_base_url("https://api.example.com");
+        let provider = DriftProvider::new(config).unwrap();
+        let ProviderEnum::AnthropicCompatible(client) = &provider.provider else {
+            panic!("expected anthropic-compatible provider");
+        };
+        assert_eq!(
+            client.auth_type, None,
+            "a plain api_key with no auth_type must leave auth_type unset (x-api-key default)"
+        );
+    }
+
+    #[test]
+    fn anthropic_compatible_client_explicit_auth_type_overrides_detection() {
+        let config = DriftProviderConfig::new("anthropic-compatible", "claude-x")
+            .with_api_key("sk-ant-oat01-compat-forced")
+            .with_base_url("https://api.example.com")
+            .with_auth_type("api-key");
+        let provider = DriftProvider::new(config).unwrap();
+        let ProviderEnum::AnthropicCompatible(client) = &provider.provider else {
+            panic!("expected anthropic-compatible provider");
+        };
+        assert_eq!(client.auth_type.as_deref(), Some("api-key"));
     }
 
     // ========================================================================
