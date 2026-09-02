@@ -287,7 +287,14 @@ The plan survives session restart.
 
 Typed as a prompt starting with `/`, these run against the session directly
 instead of going to the LLM: `/compact`, `/recent`, `/mark`/`/unmark`,
-`/memory`, `/nudge`, `/cancel`, `/task`, and `/help` (lists all of them).
+`/memory`, `/nudge`, `/cancel`, `/task`, `/plan`, `/metadata`, and `/help`
+(lists all of them).
+
+**`/metadata`** shows metadata for the current session -- title, cwd,
+created-at/last-activity/last-user-message timestamps, message count,
+effective permission mode, and token usage. Same data `session/load` and
+`session/resume` attach via `_meta`, just available mid-session too. JSON in
+ACP mode, a rendered Markdown key/value list in chat mode.
 
 **`/task`** manages background tasks — currently just `web_crawl` (see
 below), but any future async tool can register into the same table.

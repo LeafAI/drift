@@ -1756,10 +1756,14 @@ impl AcpServer {
     /// on session restore has no other spec-compliant way to get it.
     ///
     /// `None` for a `session_id` that isn't currently in memory (should not
-    /// happen in practice: both call sites run this only after confirming
-    /// the session exists/was restored) -- an empty map in that case,
-    /// rather than failing the whole load/resume over a metadata nicety.
-    async fn build_session_metadata_meta(
+    /// happen in practice: call sites run this only after confirming the
+    /// session exists/was restored) -- an empty map in that case, rather
+    /// than failing the whole load/resume over a metadata nicety.
+    ///
+    /// `pub(crate)`: also used by [`crate::slash`]'s `/metadata` command,
+    /// which surfaces this exact same data mid-session rather than only at
+    /// `session/load`/`session/resume` time.
+    pub(crate) async fn build_session_metadata_meta(
         state: &ServerState,
         session_id: &str,
     ) -> serde_json::Map<String, serde_json::Value> {
