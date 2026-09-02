@@ -76,6 +76,8 @@ pub enum SlashCommand {
     Task(TaskCommand),
     /// `/plan` — list every plan item (any status), full detail.
     Plan,
+    /// `/metadata` — show metadata for the current session.
+    Metadata,
 }
 
 /// How [`dispatch`]'s reply text should be shaped for the surface it's
@@ -229,6 +231,7 @@ pub fn parse_slash(text: &str) -> Option<Result<SlashCommand, String>> {
         "help" => Some(Ok(SlashCommand::Help)),
         "cancel" => Some(Ok(SlashCommand::Cancel)),
         "plan" => Some(Ok(SlashCommand::Plan)),
+        "metadata" => Some(Ok(SlashCommand::Metadata)),
         "task" => {
             let mut tokens = args.split_whitespace();
             match tokens.next() {
@@ -385,6 +388,11 @@ pub fn command_specs() -> Vec<AvailableCommand> {
             "plan",
             "List every plan item, any status. JSON in ACP mode, a rendered list in chat mode.",
         ),
+        AvailableCommand::new(
+            "metadata",
+            "Show metadata for the current session (cwd, timestamps, mode, token usage, ...). \
+             JSON in ACP mode, a rendered list in chat mode.",
+        ),
         // These three are handled by `crate::plugin_invoke`, not this module
         // (they run before `parse_slash` and, unlike every command above,
         // don't short-circuit the turn on success -- they rewrite the
@@ -423,7 +431,7 @@ pub fn command_specs() -> Vec<AvailableCommand> {
 const HELP_GROUPS: &[(&str, &[&str])] = &[
     ("Message Compaction", &["compact", "recent", "mark", "unmark"]),
     ("Memory Management", &["memory"]),
-    ("Workflow Control", &["nudge", "cancel", "task", "plan"]),
+    ("Workflow Control", &["nudge", "cancel", "task", "plan", "metadata"]),
     ("Plugins", &["skill:<plugin>:<skill>", "cmd:<plugin>:<command>", "agent:<plugin>:<agent>"]),
     ("General", &["help"]),
 ];
@@ -590,6 +598,61 @@ fn render_plan(items: &[drift_core::plan::PlanItem], format: SlashOutputFormat) 
     }
 }
 
+/// Renders `/metadata`'s reply from the same `_meta` map
+/// `session/load`/`session/resume` attach (see
+/// [`AcpServer::build_session_metadata_meta`]'s doc for the exact fields and
+/// why session/load reuses this too) -- so `/metadata` mid-session and a
+/// fresh `session/load` never disagree about what a session's metadata is.
+/// `format` decides the shape: [`SlashOutputFormat::Acp`] emits the map as
+/// raw JSON a programmatic client can parse directly; [`SlashOutputFormat::Chat`]
+/// renders a Markdown key/value list for a human to read in the terminal,
+/// with the JSON key names converted to `snake_case` labels and absent
+/// optional fields (`cwd`, `lastUserMessageAt`, `lastActivityAt`, when a
+/// session has no messages yet) simply omitted.
+fn render_metadata(
+    meta: &serde_json::Map<String, serde_json::Value>,
+    format: SlashOutputFormat,
+) -> String {
+    if meta.is_empty() {
+        return match format {
+            SlashOutputFormat::Acp => "{}".to_string(),
+            SlashOutputFormat::Chat => "No metadata available for this session.".to_string(),
+        };
+    }
+    match format {
+        SlashOutputFormat::Acp => serde_json::to_string(meta).unwrap_or_else(|_| "{}".to_string()),
+        SlashOutputFormat::Chat => {
+            // Fixed, human-meaningful order rather than the map's own
+            // (insertion) order -- title/timestamps first, counters and
+            // mode/usage last.
+            const FIELD_ORDER: &[(&str, &str)] = &[
+                ("title", "Title"),
+                ("cwd", "Cwd"),
+                ("createdAt", "Created at"),
+                ("lastUserMessageAt", "Last user message at"),
+                ("lastActivityAt", "Last activity at"),
+                ("messageCount", "Message count"),
+                ("effectiveMode", "Effective mode"),
+                ("tokenUsage", "Token usage"),
+            ];
+            let mut out = String::from("## Session Metadata\n\n");
+            for (key, label) in FIELD_ORDER {
+                let Some(value) = meta.get(*key) else { continue };
+                if value.is_null() {
+                    continue;
+                }
+                let rendered = match value {
+                    serde_json::Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                };
+                out.push_str(&format!("- **{label}**: {rendered}\n"));
+            }
+            out.pop(); // drop the trailing newline; callers println! the whole reply
+            out
+        }
+    }
+}
+
 /// Executes a slash command against the session, returning the reply text.
 /// `format` only affects commands whose payload is structured data (see
 /// [`SlashOutputFormat`]); every other command renders identically in both
@@ -719,6 +782,10 @@ pub async fn dispatch(
                 Err(e) => return format!("Failed to read plan: {e}"),
             };
             render_plan(&items, format)
+        }
+        SlashCommand::Metadata => {
+            let meta = AcpServer::build_session_metadata_meta(state, &session_id.0).await;
+            render_metadata(&meta, format)
         }
         SlashCommand::Memory(cmd) => {
             let (reply, changed) = dispatch_memory(&state.memory, cmd).await;
@@ -963,6 +1030,7 @@ mod tests {
         assert!(matches!(parse_slash("/cancel"), Some(Ok(SlashCommand::Cancel))));
         assert!(matches!(parse_slash("/cancel now"), Some(Ok(SlashCommand::Cancel))));
         assert!(matches!(parse_slash("/plan"), Some(Ok(SlashCommand::Plan))));
+        assert!(matches!(parse_slash("/metadata"), Some(Ok(SlashCommand::Metadata))));
     }
 
     #[test]
@@ -1048,6 +1116,7 @@ mod tests {
                 "cancel",
                 "task",
                 "plan",
+                "metadata",
                 "skill:<plugin>:<skill>",
                 "cmd:<plugin>:<command>",
                 "agent:<plugin>:<agent>"
@@ -1546,6 +1615,114 @@ mod tests {
             assert!(reply.contains("- [x] `1` write the tests"), "got: {reply}");
             // Must not be parseable as a bare JSON array -- it's rendered text.
             assert!(serde_json::from_str::<serde_json::Value>(&reply).is_err());
+        }
+    }
+
+    mod metadata {
+        use super::*;
+        use crate::config::CompactionConfig;
+        use aisdk::core::messages::Message as AiMessage;
+        use drift_core::SessionManager;
+        use drift_provider::{MockProvider, TextGenerator};
+        use drift_script_ai::AcpBinding;
+        use drift_tools::{McpClientManager, ToolRegistry};
+        use std::sync::Arc;
+        use tokio::sync::Mutex;
+
+        async fn test_state() -> (ServerState, DriftSessionId) {
+            let session_manager = SessionManager::new();
+            let session = session_manager.create_session("Metadata Test".to_string()).await;
+            let sid = session.id.clone();
+            let state = ServerState {
+                provider: Arc::new(Mutex::new(MockProvider::new(vec![])))
+                    as Arc<Mutex<dyn TextGenerator>>,
+                tool_registry: Arc::new(ToolRegistry::new()),
+                mcp_client_manager: Arc::new(McpClientManager::new()),
+                session_manager: session_manager.clone(),
+                acp_binding: AcpBinding::with_shared(Arc::new(session_manager)),
+                workflow_definition: None,
+                preload_session_id: None,
+                stream: false,
+                compaction: CompactionConfig::default(),
+                context_window: 0,
+                cancellations: Default::default(),
+                connections: Default::default(),
+                turn_timeout: None,
+                model: String::new(),
+                permissions: Default::default(),
+                system_prompt: String::new(),
+                memory: MemoryBinding::empty(),
+                tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+                hooks: Default::default(),
+                requires_reasoning_content_field: false,
+                default_tool_timeout: std::time::Duration::from_secs(30),
+                client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
+                client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+                active_wakeups: Default::default(),
+            };
+            (state, sid)
+        }
+
+        #[tokio::test]
+        async fn acp_format_returns_raw_json_matching_session_load_s_own_meta() {
+            let (state, sid) = test_state().await;
+            state.session_manager.add_message(&sid, AiMessage::User("hello".into())).await.unwrap();
+
+            let reply =
+                dispatch(&state, &sid, SlashCommand::Metadata, &None, SlashOutputFormat::Acp).await;
+
+            let parsed: serde_json::Value = serde_json::from_str(&reply).unwrap_or_else(|e| {
+                panic!("ACP /metadata reply must be valid JSON: {e}; got: {reply}")
+            });
+            assert_eq!(parsed["title"], "Metadata Test");
+            assert_eq!(parsed["messageCount"], 1);
+            assert!(parsed["createdAt"].is_string());
+            assert!(parsed["lastUserMessageAt"].is_string());
+            assert!(parsed["effectiveMode"].is_string());
+
+            // Must be exactly the same map `session/load`/`session/resume`
+            // attach via `_meta` -- /metadata is meant to surface identical
+            // data mid-session, not a divergent view of it.
+            let direct_meta = AcpServer::build_session_metadata_meta(&state, &sid.0).await;
+            assert_eq!(parsed, serde_json::Value::Object(direct_meta));
+        }
+
+        #[tokio::test]
+        async fn chat_format_renders_a_markdown_key_value_list() {
+            let (state, sid) = test_state().await;
+
+            let reply =
+                dispatch(&state, &sid, SlashCommand::Metadata, &None, SlashOutputFormat::Chat)
+                    .await;
+
+            assert!(reply.contains("## Session Metadata"), "got: {reply}");
+            assert!(reply.contains("**Title**: Metadata Test"), "got: {reply}");
+            assert!(reply.contains("**Message count**: 0"), "got: {reply}");
+            // A session with no messages yet has no lastUserMessageAt --
+            // must be omitted, not rendered as "null".
+            assert!(!reply.contains("Last user message at"), "got: {reply}");
+            // Must not be parseable as bare JSON -- it's rendered text.
+            assert!(serde_json::from_str::<serde_json::Value>(&reply).is_err());
+        }
+
+        #[tokio::test]
+        async fn metadata_reflects_the_session_s_own_cwd_when_set() {
+            let (state, sid) = test_state().await;
+            state
+                .session_manager
+                .set_session_cwd(&sid, std::path::PathBuf::from("/tmp/my-project"))
+                .await
+                .unwrap();
+
+            let acp =
+                dispatch(&state, &sid, SlashCommand::Metadata, &None, SlashOutputFormat::Acp).await;
+            let parsed: serde_json::Value = serde_json::from_str(&acp).unwrap();
+            assert_eq!(parsed["cwd"], "/tmp/my-project");
+
+            let chat =
+                dispatch(&state, &sid, SlashCommand::Metadata, &None, SlashOutputFormat::Chat)
+                    .await;
+            assert!(chat.contains("**Cwd**: /tmp/my-project"), "got: {chat}");
         }
     }
 

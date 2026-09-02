@@ -3605,6 +3605,53 @@ async fn acp_recent_command_lists_history_without_calling_llm() {
     let _ = child.kill().await;
 }
 
+/// Proves `/metadata` is a synthetic command (no LLM call) that returns a raw
+/// JSON object -- the same shape `session/load`'s own `_meta` attaches --
+/// describing the current session: title, cwd, timestamps, message count,
+/// effective permission mode, and token usage.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_metadata_command_reports_session_metadata_without_calling_llm() {
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(chat_completion_body(MOCK_REPLY)))
+        .mount(&mock)
+        .await;
+
+    let home = TempDir::new().unwrap();
+    write_config(home.path(), &mock.uri());
+
+    let mut child = spawn_drift(home.path());
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+
+    let cwd = home.path().to_str().expect("temp path is utf-8").to_string();
+    let session_id = init_and_session(&mut stdin, &mut reader, &cwd).await;
+
+    // Seed one real turn so metadata has a non-zero message count and a
+    // lastUserMessageAt timestamp to report.
+    seed_turn(&mut stdin, &mut reader, &session_id, 3, "hi there").await;
+    let before = mock.received_requests().await.unwrap().len();
+    assert!(before >= 1, "the seed turn must have called the LLM");
+
+    let (text, stop) = slash_turn(&mut stdin, &mut reader, &session_id, 4, "/metadata").await;
+    assert_eq!(stop, "end_turn", "/metadata must end the turn end_turn");
+
+    let after = mock.received_requests().await.unwrap().len();
+    assert_eq!(before, after, "/metadata must NOT issue any LLM request");
+
+    let parsed: Value = serde_json::from_str(&text)
+        .unwrap_or_else(|e| panic!("/metadata reply must be valid JSON: {e}; got: {text}"));
+    assert_eq!(parsed["cwd"], cwd);
+    assert!(parsed["messageCount"].as_u64().unwrap() >= 2, "got: {parsed}");
+    assert!(parsed["createdAt"].is_string(), "got: {parsed}");
+    assert!(parsed["lastUserMessageAt"].is_string(), "got: {parsed}");
+    assert!(parsed["effectiveMode"].is_string(), "got: {parsed}");
+
+    drop(stdin);
+    let _ = child.kill().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn acp_mark_then_compact_protects_message() {
     // `/mark` protects a message from `/compact`: after marking, that message
