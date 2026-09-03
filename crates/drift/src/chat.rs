@@ -231,13 +231,14 @@ pub(crate) async fn run_chat(args: AcpArgs) -> Result<(), Box<dyn Error>> {
 
     let history = state.session_manager.get_messages(&session_id).await.unwrap_or_default();
     let kept_history = render_kept_history(&history);
+    let current_model = state.model.read().await.clone();
     println!(
         "{}",
         crate::chat_color::bold(
             use_color,
             &format!(
                 "[🌊 {session_id_str} · model: {} · messages: {} — type 'exit' or Ctrl-D to quit.]",
-                state.model,
+                current_model,
                 kept_history.len()
             )
         )

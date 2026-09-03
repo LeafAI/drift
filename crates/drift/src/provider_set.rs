@@ -28,7 +28,7 @@ use serde::Deserialize;
 use tokio::sync::Mutex;
 use tracing::{info, warn};
 
-use crate::acp_server::ServerState;
+use crate::acp_server::{ServerState, mask_api_key_suffix};
 
 /// The ACP extension method this module handles.
 pub(crate) const PROVIDER_SET_METHOD: &str = "provider/set";
@@ -168,6 +168,13 @@ fn build_provider_config(
 /// wrapper installed in `state.provider` at server construction, so the next
 /// `session/prompt` generation uses it. The previous provider is replaced as
 /// a whole (immutable swap, no in-place mutation).
+///
+/// Also updates `state.model` and `state.api_key_suffix` to the new
+/// provider's values -- without this, both would keep reporting the
+/// *original* startup provider forever (via `initialize`'s `_meta.model`
+/// and `/metadata`'s `_meta.model`/`_meta.apiKeySuffix`) even after a
+/// successful switch, silently lying about which model/credential every
+/// subsequent turn actually uses.
 async fn apply_provider_set(
     state: &ServerState,
     params: &ProviderSetParams,
@@ -176,6 +183,8 @@ async fn apply_provider_set(
     let provider = DriftProvider::new(config)?;
     let next: SharedProvider = Arc::new(Mutex::new(provider));
     state.provider.lock().await.swap(next)?;
+    *state.model.write().await = params.model.clone();
+    *state.api_key_suffix.write().await = mask_api_key_suffix(Some(&params.api_key));
     info!(
         provider_type = %params.provider_type,
         model = %params.model,

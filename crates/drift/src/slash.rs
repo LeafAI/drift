@@ -634,6 +634,8 @@ fn render_metadata(
                 ("messageCount", "Message count"),
                 ("effectiveMode", "Effective mode"),
                 ("tokenUsage", "Token usage"),
+                ("model", "Model"),
+                ("apiKeySuffix", "Api key suffix"),
             ];
             let mut out = String::from("## Session Metadata\n\n");
             for (key, label) in FIELD_ORDER {
@@ -1431,7 +1433,8 @@ mod tests {
                 cancellations: Default::default(),
                 connections: Default::default(),
                 turn_timeout: None,
-                model: String::new(),
+                model: Arc::new(tokio::sync::RwLock::new(String::new())),
+                api_key_suffix: Arc::new(tokio::sync::RwLock::new(None)),
                 permissions: Default::default(),
                 system_prompt: String::new(),
                 memory: MemoryBinding::empty(),
@@ -1497,7 +1500,8 @@ mod tests {
                 cancellations: Default::default(),
                 connections: Default::default(),
                 turn_timeout: None,
-                model: String::new(),
+                model: Arc::new(tokio::sync::RwLock::new(String::new())),
+                api_key_suffix: Arc::new(tokio::sync::RwLock::new(None)),
                 permissions: Default::default(),
                 system_prompt: String::new(),
                 memory: MemoryBinding::empty(),
@@ -1648,7 +1652,8 @@ mod tests {
                 cancellations: Default::default(),
                 connections: Default::default(),
                 turn_timeout: None,
-                model: String::new(),
+                model: Arc::new(tokio::sync::RwLock::new(String::new())),
+                api_key_suffix: Arc::new(tokio::sync::RwLock::new(None)),
                 permissions: Default::default(),
                 system_prompt: String::new(),
                 memory: MemoryBinding::empty(),
@@ -1724,6 +1729,38 @@ mod tests {
                     .await;
             assert!(chat.contains("**Cwd**: /tmp/my-project"), "got: {chat}");
         }
+
+        #[tokio::test]
+        async fn metadata_reports_the_active_model_and_masked_api_key_suffix_when_set() {
+            let (state, sid) = test_state().await;
+            *state.model.write().await = "claude-sonnet-4-5".to_string();
+            *state.api_key_suffix.write().await = Some("ab12".to_string());
+
+            let acp =
+                dispatch(&state, &sid, SlashCommand::Metadata, &None, SlashOutputFormat::Acp).await;
+            let parsed: serde_json::Value = serde_json::from_str(&acp).unwrap();
+            assert_eq!(parsed["model"], "claude-sonnet-4-5");
+            assert_eq!(parsed["apiKeySuffix"], "ab12");
+
+            let chat =
+                dispatch(&state, &sid, SlashCommand::Metadata, &None, SlashOutputFormat::Chat)
+                    .await;
+            assert!(chat.contains("**Model**: claude-sonnet-4-5"), "got: {chat}");
+            assert!(chat.contains("**Api key suffix**: ab12"), "got: {chat}");
+        }
+
+        #[tokio::test]
+        async fn metadata_omits_api_key_suffix_in_chat_mode_when_no_key_is_configured() {
+            let (state, sid) = test_state().await;
+
+            let chat =
+                dispatch(&state, &sid, SlashCommand::Metadata, &None, SlashOutputFormat::Chat)
+                    .await;
+            assert!(
+                !chat.contains("Api key suffix"),
+                "no api key configured must omit the field, not render it as null: {chat}"
+            );
+        }
     }
 
     mod memory_refresh {
@@ -1777,7 +1814,8 @@ mod tests {
                 cancellations: Default::default(),
                 connections: Default::default(),
                 turn_timeout: None,
-                model: String::new(),
+                model: Arc::new(tokio::sync::RwLock::new(String::new())),
+                api_key_suffix: Arc::new(tokio::sync::RwLock::new(None)),
                 permissions: Default::default(),
                 system_prompt: "base system prompt".to_string(),
                 memory,
