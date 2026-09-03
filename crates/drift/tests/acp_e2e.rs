@@ -3647,6 +3647,13 @@ async fn acp_metadata_command_reports_session_metadata_without_calling_llm() {
     assert!(parsed["createdAt"].is_string(), "got: {parsed}");
     assert!(parsed["lastUserMessageAt"].is_string(), "got: {parsed}");
     assert!(parsed["effectiveMode"].is_string(), "got: {parsed}");
+    // `write_config` configures model: gpt-4o-mini, api_key: test-key.
+    assert_eq!(parsed["model"], "gpt-4o-mini", "got: {parsed}");
+    assert_eq!(
+        parsed["apiKeySuffix"], "-key",
+        "must report only the last 4 characters of the configured api_key, never the whole \
+         thing: {parsed}"
+    );
 
     drop(stdin);
     let _ = child.kill().await;

@@ -292,9 +292,15 @@ instead of going to the LLM: `/compact`, `/recent`, `/mark`/`/unmark`,
 
 **`/metadata`** shows metadata for the current session -- title, cwd,
 created-at/last-activity/last-user-message timestamps, message count,
-effective permission mode, and token usage. Same data `session/load` and
-`session/resume` attach via `_meta`, just available mid-session too. JSON in
-ACP mode, a rendered Markdown key/value list in chat mode.
+effective permission mode, token usage, the currently active model, and the
+last 4 characters of the active API key (`apiKeySuffix`, e.g. `"...9f2c"` --
+never the full key, just enough to tell which credential is in use). Model
+and API key suffix are server-scoped, not session-scoped: they reflect the
+provider currently in use, kept live across ACP `provider/set` switches, so
+they're identical across every session's `/metadata` and always up to date.
+Same data `session/load` and `session/resume` attach via `_meta`, just
+available mid-session too. JSON in ACP mode, a rendered Markdown key/value
+list in chat mode.
 
 **`/task`** manages background tasks — currently just `web_crawl` (see
 below), but any future async tool can register into the same table.

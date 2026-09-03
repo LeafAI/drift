@@ -271,9 +271,23 @@ pub struct ServerState {
     /// if the plan still has open items drift re-queries the model, otherwise
     /// the turn ends. `None` disables the timeout (generations run unbounded).
     pub turn_timeout: Option<Duration>,
-    /// Model identifier this server generates with, surfaced at startup and in
-    /// the ACP `initialize` response `_meta`.
-    pub model: String,
+    /// Model identifier this server currently generates with, surfaced at
+    /// startup, in the ACP `initialize` response `_meta`, and in
+    /// `/metadata`'s `_meta.model`. A shared, lockable handle (not a plain
+    /// `String`) because ACP `provider/set` (`provider_set.rs`) replaces
+    /// the active provider -- and therefore its model -- at runtime; without
+    /// this, `state.model` would silently go stale after any `provider/set`
+    /// call, always reporting the model the server started with rather than
+    /// the one actually in use.
+    pub model: Arc<tokio::sync::RwLock<String>>,
+    /// The last 4 characters of the active provider's API key, for
+    /// identifying *which* credential is in use (e.g. distinguishing two
+    /// keys for the same provider) without ever exposing the key itself.
+    /// `None` when the active provider has no key at all (e.g. a local
+    /// Ollama endpoint) or the key is too short to usefully mask. Updated
+    /// alongside `model` by ACP `provider/set` for the same staleness
+    /// reason. Surfaced in `/metadata`'s `_meta.apiKeySuffix`.
+    pub api_key_suffix: Arc<tokio::sync::RwLock<Option<String>>>,
     /// 4-scope memory system (global/user/project/session).
     pub memory: MemoryBinding,
     /// Serialized byte budget for a tool result kept inline in the
@@ -1247,6 +1261,22 @@ fn same_wakeup_interval(a: f64, b: f64) -> bool {
     (a - b).abs() < 1.0
 }
 
+/// Derives the last-4-characters suffix of an API key for display (e.g.
+/// `/metadata`'s `_meta.apiKeySuffix`), without ever exposing the rest of
+/// the key. Returns `None` for a missing key, an empty key, or a key with
+/// fewer than 4 characters (masking a 1-3 character "key" as its own last
+/// few characters wouldn't actually hide anything -- there'd be nothing
+/// left to hide). Byte-based, not `str`-index-based, so a key containing
+/// multi-byte characters can never panic on a non-UTF-8-boundary slice.
+pub(crate) fn mask_api_key_suffix(api_key: Option<&str>) -> Option<String> {
+    let key = api_key?;
+    let bytes = key.as_bytes();
+    if bytes.len() < 4 {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&bytes[bytes.len() - 4..]).into_owned())
+}
+
 impl AcpServer {
     /// Creates a new AcpServer with the given configuration.
     #[allow(clippy::too_many_arguments)]
@@ -1269,6 +1299,7 @@ impl AcpServer {
     ) -> AcpServerResult<Self> {
         let context_window = provider_config.context_window.unwrap_or(0) as u64;
         let model = provider_config.model.clone();
+        let api_key_suffix = mask_api_key_suffix(provider_config.api_key.as_deref());
         let requires_reasoning_content_field =
             provider_config.effective_requires_reasoning_content();
         let provider = DriftProvider::new(provider_config)?;
@@ -1293,7 +1324,8 @@ impl AcpServer {
             cancellations: Default::default(),
             connections: Default::default(),
             turn_timeout,
-            model,
+            model: Arc::new(tokio::sync::RwLock::new(model)),
+            api_key_suffix: Arc::new(tokio::sync::RwLock::new(api_key_suffix)),
             permissions,
             system_prompt,
             memory,
@@ -1674,7 +1706,10 @@ impl AcpServer {
         // are already connected).
         let tool_names = Self::initialize_meta_tool_names(&state).await;
         let mut meta = serde_json::Map::new();
-        meta.insert("model".to_string(), serde_json::Value::String(state.model.clone()));
+        meta.insert(
+            "model".to_string(),
+            serde_json::Value::String(state.model.read().await.clone()),
+        );
         meta.insert(
             "tools".to_string(),
             serde_json::Value::Array(
@@ -1831,6 +1866,27 @@ impl AcpServer {
             ),
         );
         meta.insert("tokenUsage".to_string(), serde_json::json!(session.token_usage));
+        // Server-scoped, not session-scoped -- the currently active
+        // provider's model and masked API key suffix, kept live across ACP
+        // `provider/set` switches (see that module's doc on why these are
+        // locks, not plain fields). Reported here (not just at
+        // `initialize`) so a client can see the *current* model/credential
+        // mid-session even after a switch, via `/metadata` or a fresh
+        // `session/load`/`session/resume`.
+        meta.insert(
+            "model".to_string(),
+            serde_json::Value::String(state.model.read().await.clone()),
+        );
+        meta.insert(
+            "apiKeySuffix".to_string(),
+            state
+                .api_key_suffix
+                .read()
+                .await
+                .clone()
+                .map(serde_json::Value::String)
+                .unwrap_or(serde_json::Value::Null),
+        );
 
         meta
     }
@@ -3528,7 +3584,9 @@ impl AcpServer {
                         consecutive_rate_limits,
                         err
                     );
-                    Self::emit_rate_limit_notice(session_id, &state.model, &err, &usage_sink).await;
+                    let current_model = state.model.read().await.clone();
+                    Self::emit_rate_limit_notice(session_id, &current_model, &err, &usage_sink)
+                        .await;
 
                     match state
                         .session_manager
@@ -7340,7 +7398,8 @@ mod tests {
             cancellations: Default::default(),
             connections: Default::default(),
             turn_timeout: None,
-            model: String::new(),
+            model: std::sync::Arc::new(tokio::sync::RwLock::new(String::new())),
+            api_key_suffix: std::sync::Arc::new(tokio::sync::RwLock::new(None)),
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
@@ -7412,7 +7471,8 @@ mod tests {
             cancellations: Default::default(),
             connections: Default::default(),
             turn_timeout: None,
-            model: String::new(),
+            model: std::sync::Arc::new(tokio::sync::RwLock::new(String::new())),
+            api_key_suffix: std::sync::Arc::new(tokio::sync::RwLock::new(None)),
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
@@ -7493,7 +7553,8 @@ mod tests {
             cancellations: Default::default(),
             connections: Default::default(),
             turn_timeout: None,
-            model: String::new(),
+            model: std::sync::Arc::new(tokio::sync::RwLock::new(String::new())),
+            api_key_suffix: std::sync::Arc::new(tokio::sync::RwLock::new(None)),
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
@@ -7581,7 +7642,8 @@ mod tests {
             cancellations: Default::default(),
             connections: Default::default(),
             turn_timeout: None,
-            model: String::new(),
+            model: std::sync::Arc::new(tokio::sync::RwLock::new(String::new())),
+            api_key_suffix: std::sync::Arc::new(tokio::sync::RwLock::new(None)),
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
@@ -7663,7 +7725,8 @@ mod tests {
             cancellations: Default::default(),
             connections: Default::default(),
             turn_timeout: None,
-            model: String::new(),
+            model: std::sync::Arc::new(tokio::sync::RwLock::new(String::new())),
+            api_key_suffix: std::sync::Arc::new(tokio::sync::RwLock::new(None)),
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
@@ -7720,7 +7783,8 @@ mod tests {
             cancellations: Default::default(),
             connections: Default::default(),
             turn_timeout: None,
-            model: String::new(),
+            model: std::sync::Arc::new(tokio::sync::RwLock::new(String::new())),
+            api_key_suffix: std::sync::Arc::new(tokio::sync::RwLock::new(None)),
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
@@ -9361,7 +9425,8 @@ mod tests {
             cancellations: Default::default(),
             connections: Default::default(),
             turn_timeout: None,
-            model: String::new(),
+            model: std::sync::Arc::new(tokio::sync::RwLock::new(String::new())),
+            api_key_suffix: std::sync::Arc::new(tokio::sync::RwLock::new(None)),
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
@@ -9424,7 +9489,8 @@ mod tests {
             cancellations: Default::default(),
             connections: Default::default(),
             turn_timeout: None,
-            model: String::new(),
+            model: std::sync::Arc::new(tokio::sync::RwLock::new(String::new())),
+            api_key_suffix: std::sync::Arc::new(tokio::sync::RwLock::new(None)),
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
@@ -9487,7 +9553,8 @@ mod tests {
             cancellations: Default::default(),
             connections: Default::default(),
             turn_timeout: None,
-            model: String::new(),
+            model: std::sync::Arc::new(tokio::sync::RwLock::new(String::new())),
+            api_key_suffix: std::sync::Arc::new(tokio::sync::RwLock::new(None)),
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
@@ -9553,7 +9620,8 @@ mod tests {
             cancellations: Default::default(),
             connections: Default::default(),
             turn_timeout: None,
-            model: String::new(),
+            model: std::sync::Arc::new(tokio::sync::RwLock::new(String::new())),
+            api_key_suffix: std::sync::Arc::new(tokio::sync::RwLock::new(None)),
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
@@ -9618,7 +9686,8 @@ mod tests {
             cancellations: Default::default(),
             connections: Default::default(),
             turn_timeout: None,
-            model: String::new(),
+            model: std::sync::Arc::new(tokio::sync::RwLock::new(String::new())),
+            api_key_suffix: std::sync::Arc::new(tokio::sync::RwLock::new(None)),
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
@@ -9713,7 +9782,8 @@ mod tests {
             cancellations: Default::default(),
             connections: Default::default(),
             turn_timeout: None,
-            model: String::new(),
+            model: std::sync::Arc::new(tokio::sync::RwLock::new(String::new())),
+            api_key_suffix: std::sync::Arc::new(tokio::sync::RwLock::new(None)),
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
@@ -9840,7 +9910,8 @@ steps:
             cancellations: Default::default(),
             connections: Default::default(),
             turn_timeout: None,
-            model: String::new(),
+            model: std::sync::Arc::new(tokio::sync::RwLock::new(String::new())),
+            api_key_suffix: std::sync::Arc::new(tokio::sync::RwLock::new(None)),
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
@@ -9890,7 +9961,8 @@ steps:
             cancellations: Default::default(),
             connections: Default::default(),
             turn_timeout: None,
-            model: String::new(),
+            model: std::sync::Arc::new(tokio::sync::RwLock::new(String::new())),
+            api_key_suffix: std::sync::Arc::new(tokio::sync::RwLock::new(None)),
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
@@ -9939,6 +10011,30 @@ steps:
         assert_eq!(result["providerType"], serde_json::json!("deepseek"));
         assert_eq!(result["model"], serde_json::json!("deepseek-chat"));
         assert!(result.get("viaGateway").is_none(), "viaGateway must be gone");
+    }
+
+    /// Regression test: `state.model`/`state.api_key_suffix` must reflect
+    /// the *new* provider after a successful `provider/set`, not the
+    /// startup one -- otherwise `initialize`'s `_meta.model` and
+    /// `/metadata`'s `_meta.model`/`_meta.apiKeySuffix` would keep
+    /// reporting stale, pre-switch values forever.
+    #[tokio::test]
+    async fn provider_set_updates_state_model_and_api_key_suffix() {
+        let state = make_swappable_server_state();
+        assert_eq!(*state.model.read().await, "", "sanity check: starts empty in this test state");
+        assert_eq!(*state.api_key_suffix.read().await, None);
+
+        let request = provider_set_request(serde_json::json!({
+            "providerType": "deepseek",
+            "model": "deepseek-v4-flash",
+            "apiKey": "sk-test-9f2c",
+        }));
+        crate::provider_set::handle_request(&state, request)
+            .await
+            .expect("provider/set must succeed");
+
+        assert_eq!(*state.model.read().await, "deepseek-v4-flash");
+        assert_eq!(*state.api_key_suffix.read().await, Some("9f2c".to_string()));
     }
 
     #[tokio::test]
@@ -10055,7 +10151,8 @@ steps:
             cancellations: Default::default(),
             connections: Default::default(),
             turn_timeout: None,
-            model: String::new(),
+            model: std::sync::Arc::new(tokio::sync::RwLock::new(String::new())),
+            api_key_suffix: std::sync::Arc::new(tokio::sync::RwLock::new(None)),
             permissions: Default::default(),
             system_prompt: "AGENT-PROMPT-XYZ".to_string(),
             memory: MemoryBinding::empty(),
@@ -10101,7 +10198,8 @@ steps:
             cancellations: Default::default(),
             connections: Default::default(),
             turn_timeout: None,
-            model: String::new(),
+            model: std::sync::Arc::new(tokio::sync::RwLock::new(String::new())),
+            api_key_suffix: std::sync::Arc::new(tokio::sync::RwLock::new(None)),
             permissions: Default::default(),
             system_prompt: "BUILTIN-BASE-PROMPT".to_string(),
             memory: MemoryBinding::empty(),
@@ -10169,7 +10267,8 @@ steps:
             cancellations: Default::default(),
             connections: Default::default(),
             turn_timeout: None,
-            model: String::new(),
+            model: std::sync::Arc::new(tokio::sync::RwLock::new(String::new())),
+            api_key_suffix: std::sync::Arc::new(tokio::sync::RwLock::new(None)),
             permissions: Default::default(),
             system_prompt: "WORKFLOW-AGENT-PROMPT".to_string(),
             memory: MemoryBinding::empty(),
@@ -10364,7 +10463,8 @@ steps:
             cancellations: Default::default(),
             connections: Default::default(),
             turn_timeout: None,
-            model: String::new(),
+            model: std::sync::Arc::new(tokio::sync::RwLock::new(String::new())),
+            api_key_suffix: std::sync::Arc::new(tokio::sync::RwLock::new(None)),
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
@@ -10477,7 +10577,8 @@ steps:
             cancellations: Default::default(),
             connections: Default::default(),
             turn_timeout: None,
-            model: String::new(),
+            model: std::sync::Arc::new(tokio::sync::RwLock::new(String::new())),
+            api_key_suffix: std::sync::Arc::new(tokio::sync::RwLock::new(None)),
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
@@ -10606,7 +10707,8 @@ steps:
             cancellations: Default::default(),
             connections: Default::default(),
             turn_timeout: None,
-            model: String::new(),
+            model: std::sync::Arc::new(tokio::sync::RwLock::new(String::new())),
+            api_key_suffix: std::sync::Arc::new(tokio::sync::RwLock::new(None)),
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
@@ -10689,7 +10791,8 @@ steps:
             cancellations: Default::default(),
             connections: Default::default(),
             turn_timeout: None,
-            model: String::new(),
+            model: std::sync::Arc::new(tokio::sync::RwLock::new(String::new())),
+            api_key_suffix: std::sync::Arc::new(tokio::sync::RwLock::new(None)),
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
@@ -10775,7 +10878,8 @@ steps:
             cancellations: Default::default(),
             connections: Default::default(),
             turn_timeout: None,
-            model: String::new(),
+            model: std::sync::Arc::new(tokio::sync::RwLock::new(String::new())),
+            api_key_suffix: std::sync::Arc::new(tokio::sync::RwLock::new(None)),
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
@@ -10856,7 +10960,8 @@ steps:
             cancellations: Default::default(),
             connections: Default::default(),
             turn_timeout: None,
-            model: String::new(),
+            model: std::sync::Arc::new(tokio::sync::RwLock::new(String::new())),
+            api_key_suffix: std::sync::Arc::new(tokio::sync::RwLock::new(None)),
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
@@ -10917,7 +11022,8 @@ steps:
             cancellations: Default::default(),
             connections: Default::default(),
             turn_timeout: None,
-            model: String::new(),
+            model: std::sync::Arc::new(tokio::sync::RwLock::new(String::new())),
+            api_key_suffix: std::sync::Arc::new(tokio::sync::RwLock::new(None)),
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
@@ -11607,7 +11713,8 @@ steps:
             cancellations: Default::default(),
             connections: Default::default(),
             turn_timeout: None,
-            model: String::new(),
+            model: std::sync::Arc::new(tokio::sync::RwLock::new(String::new())),
+            api_key_suffix: std::sync::Arc::new(tokio::sync::RwLock::new(None)),
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
@@ -11746,7 +11853,8 @@ steps:
             cancellations: Default::default(),
             connections: Default::default(),
             turn_timeout: None,
-            model: String::new(),
+            model: std::sync::Arc::new(tokio::sync::RwLock::new(String::new())),
+            api_key_suffix: std::sync::Arc::new(tokio::sync::RwLock::new(None)),
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
@@ -11801,7 +11909,8 @@ steps:
             cancellations: Default::default(),
             connections: Default::default(),
             turn_timeout: None,
-            model: String::new(),
+            model: std::sync::Arc::new(tokio::sync::RwLock::new(String::new())),
+            api_key_suffix: std::sync::Arc::new(tokio::sync::RwLock::new(None)),
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
@@ -13259,7 +13368,8 @@ steps:
             cancellations: Default::default(),
             connections: Default::default(),
             turn_timeout: None,
-            model: String::new(),
+            model: std::sync::Arc::new(tokio::sync::RwLock::new(String::new())),
+            api_key_suffix: std::sync::Arc::new(tokio::sync::RwLock::new(None)),
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
@@ -13432,7 +13542,8 @@ steps:
             cancellations: Default::default(),
             connections: Default::default(),
             turn_timeout: None,
-            model: String::new(),
+            model: std::sync::Arc::new(tokio::sync::RwLock::new(String::new())),
+            api_key_suffix: std::sync::Arc::new(tokio::sync::RwLock::new(None)),
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
@@ -13812,7 +13923,8 @@ steps:
             cancellations: Default::default(),
             connections: Default::default(),
             turn_timeout: None,
-            model: String::new(),
+            model: std::sync::Arc::new(tokio::sync::RwLock::new(String::new())),
+            api_key_suffix: std::sync::Arc::new(tokio::sync::RwLock::new(None)),
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
@@ -13869,7 +13981,8 @@ steps:
             cancellations: Default::default(),
             connections: Default::default(),
             turn_timeout: None,
-            model: String::new(),
+            model: std::sync::Arc::new(tokio::sync::RwLock::new(String::new())),
+            api_key_suffix: std::sync::Arc::new(tokio::sync::RwLock::new(None)),
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
@@ -13918,7 +14031,8 @@ steps:
             cancellations: Default::default(),
             connections: Default::default(),
             turn_timeout: None,
-            model: String::new(),
+            model: std::sync::Arc::new(tokio::sync::RwLock::new(String::new())),
+            api_key_suffix: std::sync::Arc::new(tokio::sync::RwLock::new(None)),
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
@@ -13966,7 +14080,8 @@ steps:
             cancellations: Default::default(),
             connections: Default::default(),
             turn_timeout: None,
-            model: String::new(),
+            model: std::sync::Arc::new(tokio::sync::RwLock::new(String::new())),
+            api_key_suffix: std::sync::Arc::new(tokio::sync::RwLock::new(None)),
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
@@ -14017,7 +14132,8 @@ steps:
             cancellations: Default::default(),
             connections: Default::default(),
             turn_timeout: None,
-            model: String::new(),
+            model: std::sync::Arc::new(tokio::sync::RwLock::new(String::new())),
+            api_key_suffix: std::sync::Arc::new(tokio::sync::RwLock::new(None)),
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
@@ -14084,7 +14200,8 @@ steps:
             cancellations: Default::default(),
             connections: Default::default(),
             turn_timeout: None,
-            model: String::new(),
+            model: std::sync::Arc::new(tokio::sync::RwLock::new(String::new())),
+            api_key_suffix: std::sync::Arc::new(tokio::sync::RwLock::new(None)),
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
@@ -14140,7 +14257,8 @@ steps:
             cancellations: Default::default(),
             connections: Default::default(),
             turn_timeout: None,
-            model: String::new(),
+            model: std::sync::Arc::new(tokio::sync::RwLock::new(String::new())),
+            api_key_suffix: std::sync::Arc::new(tokio::sync::RwLock::new(None)),
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
@@ -14197,7 +14315,8 @@ steps:
             cancellations: Default::default(),
             connections: Default::default(),
             turn_timeout: None,
-            model: String::new(),
+            model: std::sync::Arc::new(tokio::sync::RwLock::new(String::new())),
+            api_key_suffix: std::sync::Arc::new(tokio::sync::RwLock::new(None)),
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
@@ -14256,7 +14375,8 @@ steps:
             cancellations: Default::default(),
             connections: Default::default(),
             turn_timeout: None,
-            model: String::new(),
+            model: std::sync::Arc::new(tokio::sync::RwLock::new(String::new())),
+            api_key_suffix: std::sync::Arc::new(tokio::sync::RwLock::new(None)),
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
@@ -14312,7 +14432,8 @@ steps:
             cancellations: Default::default(),
             connections: Default::default(),
             turn_timeout: None,
-            model: String::new(),
+            model: std::sync::Arc::new(tokio::sync::RwLock::new(String::new())),
+            api_key_suffix: std::sync::Arc::new(tokio::sync::RwLock::new(None)),
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
@@ -14363,7 +14484,8 @@ steps:
             cancellations: Default::default(),
             connections: Default::default(),
             turn_timeout: None,
-            model: String::new(),
+            model: std::sync::Arc::new(tokio::sync::RwLock::new(String::new())),
+            api_key_suffix: std::sync::Arc::new(tokio::sync::RwLock::new(None)),
             permissions: Default::default(),
             system_prompt: "PRELOAD-AGENT-PROMPT".to_string(),
             memory: MemoryBinding::empty(),
@@ -14402,7 +14524,8 @@ steps:
             cancellations: Default::default(),
             connections: Default::default(),
             turn_timeout: None,
-            model: String::new(),
+            model: std::sync::Arc::new(tokio::sync::RwLock::new(String::new())),
+            api_key_suffix: std::sync::Arc::new(tokio::sync::RwLock::new(None)),
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
@@ -14435,7 +14558,8 @@ steps:
             cancellations: Default::default(),
             connections: Default::default(),
             turn_timeout: None,
-            model: String::new(),
+            model: std::sync::Arc::new(tokio::sync::RwLock::new(String::new())),
+            api_key_suffix: std::sync::Arc::new(tokio::sync::RwLock::new(None)),
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
@@ -14483,7 +14607,8 @@ steps:
             cancellations: Default::default(),
             connections: Default::default(),
             turn_timeout: None,
-            model: String::new(),
+            model: std::sync::Arc::new(tokio::sync::RwLock::new(String::new())),
+            api_key_suffix: std::sync::Arc::new(tokio::sync::RwLock::new(None)),
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
@@ -14522,7 +14647,8 @@ steps:
             cancellations: Default::default(),
             connections: Default::default(),
             turn_timeout: None,
-            model: String::new(),
+            model: std::sync::Arc::new(tokio::sync::RwLock::new(String::new())),
+            api_key_suffix: std::sync::Arc::new(tokio::sync::RwLock::new(None)),
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
@@ -14668,7 +14794,8 @@ steps:
             cancellations: Default::default(),
             connections: Default::default(),
             turn_timeout: None,
-            model: String::new(),
+            model: std::sync::Arc::new(tokio::sync::RwLock::new(String::new())),
+            api_key_suffix: std::sync::Arc::new(tokio::sync::RwLock::new(None)),
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
@@ -14750,7 +14877,8 @@ steps:
             cancellations: Default::default(),
             connections: Default::default(),
             turn_timeout: None,
-            model: String::new(),
+            model: std::sync::Arc::new(tokio::sync::RwLock::new(String::new())),
+            api_key_suffix: std::sync::Arc::new(tokio::sync::RwLock::new(None)),
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
@@ -14831,7 +14959,8 @@ steps:
             cancellations: Default::default(),
             connections: Default::default(),
             turn_timeout: None,
-            model: String::new(),
+            model: std::sync::Arc::new(tokio::sync::RwLock::new(String::new())),
+            api_key_suffix: std::sync::Arc::new(tokio::sync::RwLock::new(None)),
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
@@ -14900,7 +15029,8 @@ steps:
             cancellations: Default::default(),
             connections: Default::default(),
             turn_timeout: None,
-            model: String::new(),
+            model: std::sync::Arc::new(tokio::sync::RwLock::new(String::new())),
+            api_key_suffix: std::sync::Arc::new(tokio::sync::RwLock::new(None)),
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
@@ -14987,7 +15117,8 @@ steps:
             cancellations: Default::default(),
             connections: Default::default(),
             turn_timeout: None,
-            model: String::new(),
+            model: std::sync::Arc::new(tokio::sync::RwLock::new(String::new())),
+            api_key_suffix: std::sync::Arc::new(tokio::sync::RwLock::new(None)),
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
@@ -15066,7 +15197,8 @@ steps:
             cancellations: Default::default(),
             connections: Default::default(),
             turn_timeout: None,
-            model: String::new(),
+            model: std::sync::Arc::new(tokio::sync::RwLock::new(String::new())),
+            api_key_suffix: std::sync::Arc::new(tokio::sync::RwLock::new(None)),
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
@@ -15148,7 +15280,8 @@ steps:
             cancellations: Default::default(),
             connections: Default::default(),
             turn_timeout: None,
-            model: String::new(),
+            model: std::sync::Arc::new(tokio::sync::RwLock::new(String::new())),
+            api_key_suffix: std::sync::Arc::new(tokio::sync::RwLock::new(None)),
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
@@ -15656,7 +15789,8 @@ steps:
             cancellations: Default::default(),
             connections: Default::default(),
             turn_timeout: None,
-            model: String::new(),
+            model: std::sync::Arc::new(tokio::sync::RwLock::new(String::new())),
+            api_key_suffix: std::sync::Arc::new(tokio::sync::RwLock::new(None)),
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
@@ -15717,7 +15851,8 @@ steps:
             cancellations: Default::default(),
             connections: Default::default(),
             turn_timeout: None,
-            model: String::new(),
+            model: std::sync::Arc::new(tokio::sync::RwLock::new(String::new())),
+            api_key_suffix: std::sync::Arc::new(tokio::sync::RwLock::new(None)),
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
@@ -15797,7 +15932,8 @@ steps:
             cancellations: Default::default(),
             connections: Default::default(),
             turn_timeout: None,
-            model: String::new(),
+            model: std::sync::Arc::new(tokio::sync::RwLock::new(String::new())),
+            api_key_suffix: std::sync::Arc::new(tokio::sync::RwLock::new(None)),
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
@@ -15853,7 +15989,8 @@ steps:
             cancellations: Default::default(),
             connections: Default::default(),
             turn_timeout: None,
-            model: String::new(),
+            model: std::sync::Arc::new(tokio::sync::RwLock::new(String::new())),
+            api_key_suffix: std::sync::Arc::new(tokio::sync::RwLock::new(None)),
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
@@ -15913,7 +16050,8 @@ steps:
             cancellations: Default::default(),
             connections: Default::default(),
             turn_timeout: None,
-            model: String::new(),
+            model: std::sync::Arc::new(tokio::sync::RwLock::new(String::new())),
+            api_key_suffix: std::sync::Arc::new(tokio::sync::RwLock::new(None)),
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
@@ -16016,6 +16154,55 @@ steps:
             "lastActivityAt must be reported when any message exists"
         );
         assert!(meta["tokenUsage"].is_object(), "tokenUsage must be a serialized object");
+    }
+
+    #[test]
+    fn mask_api_key_suffix_returns_only_the_last_four_characters() {
+        assert_eq!(mask_api_key_suffix(Some("sk-ant-api03-abcd1234")), Some("1234".to_string()));
+        assert_eq!(mask_api_key_suffix(Some("abcd")), Some("abcd".to_string()));
+    }
+
+    #[test]
+    fn mask_api_key_suffix_returns_none_for_missing_empty_or_too_short_keys() {
+        assert_eq!(mask_api_key_suffix(None), None);
+        assert_eq!(mask_api_key_suffix(Some("")), None);
+        assert_eq!(mask_api_key_suffix(Some("abc")), None, "3 chars is too short to mask usefully");
+    }
+
+    #[test]
+    fn mask_api_key_suffix_never_panics_on_a_multi_byte_boundary() {
+        // A key ending in multi-byte UTF-8 characters must not panic when
+        // sliced by byte offset -- this is exactly the class of bug a naive
+        // `&key[key.len() - 4..]` str-index slice would risk.
+        let key = "sk-test-🔑🔑";
+        assert!(mask_api_key_suffix(Some(key)).is_some());
+    }
+
+    #[tokio::test]
+    async fn build_session_metadata_meta_reports_the_active_model_and_masked_key_suffix() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, session) = make_state_with_persisted_session(dir.path()).await;
+        *state.model.write().await = "gpt-4o-mini".to_string();
+        *state.api_key_suffix.write().await = Some("wxyz".to_string());
+
+        let meta = AcpServer::build_session_metadata_meta(&state, &session.id.0).await;
+
+        assert_eq!(meta["model"], serde_json::json!("gpt-4o-mini"));
+        assert_eq!(meta["apiKeySuffix"], serde_json::json!("wxyz"));
+    }
+
+    #[tokio::test]
+    async fn build_session_metadata_meta_reports_null_api_key_suffix_when_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, session) = make_state_with_persisted_session(dir.path()).await;
+
+        let meta = AcpServer::build_session_metadata_meta(&state, &session.id.0).await;
+
+        assert_eq!(
+            meta["apiKeySuffix"],
+            serde_json::Value::Null,
+            "no api key configured must report null, not omit the field entirely"
+        );
     }
 
     /// Regression test: `createdAt` must come from the same persisted
@@ -16224,7 +16411,8 @@ steps:
             cancellations: Default::default(),
             connections: Default::default(),
             turn_timeout: None,
-            model: String::new(),
+            model: std::sync::Arc::new(tokio::sync::RwLock::new(String::new())),
+            api_key_suffix: std::sync::Arc::new(tokio::sync::RwLock::new(None)),
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
@@ -16292,7 +16480,8 @@ steps:
             cancellations: Default::default(),
             connections: Default::default(),
             turn_timeout: None,
-            model: String::new(),
+            model: std::sync::Arc::new(tokio::sync::RwLock::new(String::new())),
+            api_key_suffix: std::sync::Arc::new(tokio::sync::RwLock::new(None)),
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
@@ -16403,7 +16592,8 @@ steps:
             cancellations: Default::default(),
             connections: Default::default(),
             turn_timeout: None,
-            model: String::new(),
+            model: std::sync::Arc::new(tokio::sync::RwLock::new(String::new())),
+            api_key_suffix: std::sync::Arc::new(tokio::sync::RwLock::new(None)),
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
@@ -16495,7 +16685,8 @@ steps:
             cancellations: Default::default(),
             connections: Default::default(),
             turn_timeout: None,
-            model: String::new(),
+            model: std::sync::Arc::new(tokio::sync::RwLock::new(String::new())),
+            api_key_suffix: std::sync::Arc::new(tokio::sync::RwLock::new(None)),
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
@@ -16575,7 +16766,8 @@ steps:
             cancellations: Default::default(),
             connections: Default::default(),
             turn_timeout: None,
-            model: String::new(),
+            model: std::sync::Arc::new(tokio::sync::RwLock::new(String::new())),
+            api_key_suffix: std::sync::Arc::new(tokio::sync::RwLock::new(None)),
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
@@ -16630,7 +16822,8 @@ steps:
             cancellations: Default::default(),
             connections: Default::default(),
             turn_timeout: None,
-            model: String::new(),
+            model: std::sync::Arc::new(tokio::sync::RwLock::new(String::new())),
+            api_key_suffix: std::sync::Arc::new(tokio::sync::RwLock::new(None)),
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
@@ -16879,7 +17072,8 @@ steps:
             cancellations: Default::default(),
             connections: Default::default(),
             turn_timeout: None,
-            model: String::new(),
+            model: std::sync::Arc::new(tokio::sync::RwLock::new(String::new())),
+            api_key_suffix: std::sync::Arc::new(tokio::sync::RwLock::new(None)),
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
@@ -16956,7 +17150,8 @@ steps:
             cancellations: Default::default(),
             connections: Default::default(),
             turn_timeout: None,
-            model: String::new(),
+            model: std::sync::Arc::new(tokio::sync::RwLock::new(String::new())),
+            api_key_suffix: std::sync::Arc::new(tokio::sync::RwLock::new(None)),
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
@@ -17057,7 +17252,8 @@ steps:
             cancellations: Default::default(),
             connections: Default::default(),
             turn_timeout: None,
-            model: String::new(),
+            model: std::sync::Arc::new(tokio::sync::RwLock::new(String::new())),
+            api_key_suffix: std::sync::Arc::new(tokio::sync::RwLock::new(None)),
             permissions: crate::acp_permission::PermissionRuntime::new(
                 crate::config::PermissionMode::Ask,
                 drift_core::permissions::PermissionSet::new(),
@@ -17156,7 +17352,8 @@ steps:
             cancellations: Default::default(),
             connections: Default::default(),
             turn_timeout: None,
-            model: String::new(),
+            model: std::sync::Arc::new(tokio::sync::RwLock::new(String::new())),
+            api_key_suffix: std::sync::Arc::new(tokio::sync::RwLock::new(None)),
             permissions: crate::acp_permission::PermissionRuntime::new(
                 crate::config::PermissionMode::Ask,
                 drift_core::permissions::PermissionSet::new(),
@@ -17264,7 +17461,8 @@ steps:
             cancellations: Default::default(),
             connections: Default::default(),
             turn_timeout: None,
-            model: String::new(),
+            model: std::sync::Arc::new(tokio::sync::RwLock::new(String::new())),
+            api_key_suffix: std::sync::Arc::new(tokio::sync::RwLock::new(None)),
             permissions: crate::acp_permission::PermissionRuntime::new(
                 crate::config::PermissionMode::Ask,
                 drift_core::permissions::PermissionSet::new(),
@@ -17433,7 +17631,8 @@ steps:
             cancellations: Default::default(),
             connections: Default::default(),
             turn_timeout: None,
-            model: String::new(),
+            model: std::sync::Arc::new(tokio::sync::RwLock::new(String::new())),
+            api_key_suffix: std::sync::Arc::new(tokio::sync::RwLock::new(None)),
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
@@ -17500,7 +17699,8 @@ steps:
             cancellations: Default::default(),
             connections: Default::default(),
             turn_timeout: None,
-            model: String::new(),
+            model: std::sync::Arc::new(tokio::sync::RwLock::new(String::new())),
+            api_key_suffix: std::sync::Arc::new(tokio::sync::RwLock::new(None)),
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
@@ -17573,7 +17773,8 @@ steps:
             cancellations: Default::default(),
             connections: Default::default(),
             turn_timeout: None,
-            model: String::new(),
+            model: std::sync::Arc::new(tokio::sync::RwLock::new(String::new())),
+            api_key_suffix: std::sync::Arc::new(tokio::sync::RwLock::new(None)),
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
@@ -17747,7 +17948,8 @@ steps:
             cancellations: Default::default(),
             connections: Default::default(),
             turn_timeout: None,
-            model: "kimi-k2".to_string(),
+            model: Arc::new(tokio::sync::RwLock::new("kimi-k2".to_string())),
+            api_key_suffix: Arc::new(tokio::sync::RwLock::new(None)),
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
@@ -17830,7 +18032,8 @@ steps:
             cancellations: Default::default(),
             connections: Default::default(),
             turn_timeout: None,
-            model: String::new(),
+            model: std::sync::Arc::new(tokio::sync::RwLock::new(String::new())),
+            api_key_suffix: std::sync::Arc::new(tokio::sync::RwLock::new(None)),
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
@@ -17936,7 +18139,8 @@ steps:
             cancellations: Default::default(),
             connections: Default::default(),
             turn_timeout: None,
-            model: String::new(),
+            model: std::sync::Arc::new(tokio::sync::RwLock::new(String::new())),
+            api_key_suffix: std::sync::Arc::new(tokio::sync::RwLock::new(None)),
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
@@ -18009,7 +18213,8 @@ steps:
             cancellations: Default::default(),
             connections: Default::default(),
             turn_timeout: None,
-            model: String::new(),
+            model: std::sync::Arc::new(tokio::sync::RwLock::new(String::new())),
+            api_key_suffix: std::sync::Arc::new(tokio::sync::RwLock::new(None)),
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
@@ -18276,7 +18481,8 @@ steps:
             cancellations: Default::default(),
             connections: Default::default(),
             turn_timeout: None,
-            model: String::new(),
+            model: std::sync::Arc::new(tokio::sync::RwLock::new(String::new())),
+            api_key_suffix: std::sync::Arc::new(tokio::sync::RwLock::new(None)),
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
@@ -18442,7 +18648,8 @@ steps:
             cancellations: Default::default(),
             connections: Default::default(),
             turn_timeout: None,
-            model: String::new(),
+            model: std::sync::Arc::new(tokio::sync::RwLock::new(String::new())),
+            api_key_suffix: std::sync::Arc::new(tokio::sync::RwLock::new(None)),
             permissions: Default::default(),
             system_prompt: String::new(),
             memory: MemoryBinding::empty(),
