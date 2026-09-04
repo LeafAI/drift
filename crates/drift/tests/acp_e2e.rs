@@ -3659,6 +3659,112 @@ async fn acp_metadata_command_reports_session_metadata_without_calling_llm() {
     let _ = child.kill().await;
 }
 
+/// Proves `provider/set` is exclusively session-scoped: switching session
+/// A's provider must route session A's subsequent turns to the new mock
+/// server (and report the new model/key suffix via `/metadata`), while
+/// session B -- never targeted by `provider/set` -- keeps using the
+/// original configured provider and its original model/key suffix
+/// entirely untouched.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_provider_set_only_affects_the_targeted_session() {
+    let original_mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(chat_completion_body(MOCK_REPLY)))
+        .mount(&original_mock)
+        .await;
+
+    let switched_mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(chat_completion_body("SWITCHED_PROVIDER_REPLY")),
+        )
+        .mount(&switched_mock)
+        .await;
+
+    let home = TempDir::new().unwrap();
+    write_config(home.path(), &original_mock.uri());
+
+    let mut child = spawn_drift(home.path());
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+
+    let cwd = home.path().to_str().expect("temp path is utf-8").to_string();
+    let session_a = init_and_session(&mut stdin, &mut reader, &cwd).await;
+
+    send(&mut stdin, 10, "session/new", json!({ "cwd": cwd, "mcpServers": [] })).await;
+    let session_b_result: Value = read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(10))).then(|| v.get("result").cloned())?
+    })
+    .await;
+    let session_b = session_b_result["sessionId"].as_str().expect("sessionId").to_string();
+
+    // Switch only session A's provider to the second mock server.
+    send(
+        &mut stdin,
+        11,
+        "provider/set",
+        json!({
+            "sessionId": session_a,
+            "providerType": "zhipu",
+            "model": "switched-model",
+            "apiKey": "sk-switched-zz99",
+            "baseUrl": switched_mock.uri(),
+        }),
+    )
+    .await;
+    let set_result: Value = read_until(&mut reader, |v, _| {
+        if v.get("id") == Some(&json!(11)) {
+            assert!(v.get("error").is_none(), "provider/set must succeed: {v}");
+            return v.get("result").cloned();
+        }
+        None
+    })
+    .await;
+    assert_eq!(set_result["ok"], json!(true));
+    assert_eq!(set_result["sessionId"], json!(session_a));
+
+    // Session A's turn must reach the switched mock server and report the
+    // new model/key suffix.
+    seed_turn(&mut stdin, &mut reader, &session_a, 12, "hi from session a").await;
+    let a_requests = switched_mock.received_requests().await.unwrap();
+    assert!(!a_requests.is_empty(), "session A's turn must have reached the switched provider");
+    assert!(
+        original_mock.received_requests().await.unwrap().is_empty(),
+        "session A's turn must NOT reach the original provider after the switch"
+    );
+
+    let (a_meta, a_stop) = slash_turn(&mut stdin, &mut reader, &session_a, 13, "/metadata").await;
+    assert_eq!(a_stop, "end_turn");
+    let a_parsed: Value = serde_json::from_str(&a_meta).unwrap();
+    assert_eq!(a_parsed["model"], "switched-model");
+    assert_eq!(a_parsed["apiKeySuffix"], "zz99");
+
+    // Session B, never targeted by provider/set, must still reach the
+    // original mock server with the original configured model/key suffix.
+    seed_turn(&mut stdin, &mut reader, &session_b, 14, "hi from session b").await;
+    assert!(
+        !original_mock.received_requests().await.unwrap().is_empty(),
+        "session B's turn must reach the original provider, untouched by session A's switch"
+    );
+    assert_eq!(
+        switched_mock.received_requests().await.unwrap().len(),
+        a_requests.len(),
+        "session B's turn must NOT reach the switched provider"
+    );
+
+    let (b_meta, b_stop) = slash_turn(&mut stdin, &mut reader, &session_b, 15, "/metadata").await;
+    assert_eq!(b_stop, "end_turn");
+    let b_parsed: Value = serde_json::from_str(&b_meta).unwrap();
+    assert_eq!(b_parsed["model"], "gpt-4o-mini", "session B must keep the original config model");
+    assert_eq!(b_parsed["apiKeySuffix"], "-key");
+
+    drop(stdin);
+    let _ = child.kill().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn acp_mark_then_compact_protects_message() {
     // `/mark` protects a message from `/compact`: after marking, that message

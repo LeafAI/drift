@@ -1,10 +1,23 @@
 //! ACP `provider/set` extension method.
 //!
 //! Implements runtime provider switching without restarting the process:
-//! the client sends `provider/set` with a full provider configuration
-//! (type, model, credential, optional auth type / base URL / custom
-//! headers); the server rebuilds the provider and swaps it into the
-//! shared [`ServerState`] so subsequent `session/prompt` turns use it.
+//! the client sends `provider/set` with a target session id and a full
+//! provider configuration (type, model, credential, optional auth type /
+//! base URL / custom headers); the server rebuilds the provider and
+//! installs it as that session's own override, so only that session's
+//! subsequent `session/prompt` turns use it.
+//!
+//! `provider/set` is exclusively session-scoped -- it carries `sessionId`
+//! required, exactly like `session/prompt`/`session/cancel`/
+//! `session/set_mode`. This isn't an arbitrary API choice: a raw ACP
+//! extension-method dispatch (which is how `provider/set` itself is
+//! received, since it's drift's own invention, not a spec method) carries
+//! no implicit "current session" the server could infer from -- one
+//! connection can have several sessions open at once, and the dispatch
+//! handler never sees a session context on its own. Every session-targeted
+//! ACP call solves this the same way: by naming the session explicitly in
+//! the request. A session with no `provider/set` override simply keeps
+//! generating with the server's startup default provider.
 //!
 //! drift is a pure agent: it has no notion of gateways, approved hosts, or
 //! any specific upstream. `provider_type` only selects the wire protocol
@@ -20,15 +33,13 @@
 //! URL.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 
 use agent_client_protocol::{Dispatch, Error as AcpError, UntypedMessage};
-use drift_provider::{DriftProvider, DriftProviderConfig, SharedProvider};
+use drift_provider::{DriftProvider, DriftProviderConfig};
 use serde::Deserialize;
-use tokio::sync::Mutex;
 use tracing::{info, warn};
 
-use crate::acp_server::{ServerState, mask_api_key_suffix};
+use crate::acp_server::{ServerState, SessionProviderOverride, mask_api_key_suffix};
 
 /// The ACP extension method this module handles.
 pub(crate) const PROVIDER_SET_METHOD: &str = "provider/set";
@@ -37,6 +48,11 @@ pub(crate) const PROVIDER_SET_METHOD: &str = "provider/set";
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ProviderSetParams {
+    /// The session this provider switch applies to. Required, like
+    /// `session/prompt`'s own `sessionId` -- see this module's doc for why
+    /// a raw extension-method request can't infer "the current session"
+    /// any other way.
+    pub session_id: String,
     /// Provider type: anthropic / openai / deepseek / zhipu / openrouter /
     /// agnes (or any drift-native provider type).
     pub provider_type: String,
@@ -163,33 +179,41 @@ fn build_provider_config(
     Ok(config)
 }
 
-/// Applies a `provider/set` request to the shared server state: builds the
-/// new provider and atomically swaps it into the hot-swappable provider
-/// wrapper installed in `state.provider` at server construction, so the next
-/// `session/prompt` generation uses it. The previous provider is replaced as
-/// a whole (immutable swap, no in-place mutation).
+/// Applies a `provider/set` request: builds the new provider and installs
+/// it as `params.session_id`'s own override in `state.provider_overrides`
+/// (see [`SessionProviderOverride`] and [`ServerState::provider_overrides`]'s
+/// doc), replacing that session's previous override entirely if one
+/// existed. Every other session -- including any without an override at
+/// all -- is completely unaffected; the server's startup default provider
+/// (`state.provider`) is never touched by this function.
 ///
-/// Also updates `state.model` and `state.api_key_suffix` to the new
-/// provider's values -- without this, both would keep reporting the
-/// *original* startup provider forever (via `initialize`'s `_meta.model`
-/// and `/metadata`'s `_meta.model`/`_meta.apiKeySuffix`) even after a
-/// successful switch, silently lying about which model/credential every
-/// subsequent turn actually uses.
+/// This is the only place `_meta.model`/`_meta.apiKeySuffix` for the
+/// target session change after a switch: `/metadata` and
+/// `session/load`/`session/resume`'s `_meta` read through
+/// [`AcpServer::effective_provider`]'s same override map, not a
+/// separately-tracked value, so they can never disagree with which
+/// provider `session_id`'s turns actually use.
 async fn apply_provider_set(
     state: &ServerState,
     params: &ProviderSetParams,
 ) -> Result<(), ProviderSetError> {
     let config = build_provider_config(params)?;
     let provider = DriftProvider::new(config)?;
-    let next: SharedProvider = Arc::new(Mutex::new(provider));
-    state.provider.lock().await.swap(next)?;
-    *state.model.write().await = params.model.clone();
-    *state.api_key_suffix.write().await = mask_api_key_suffix(Some(&params.api_key));
+    let api_key_suffix = mask_api_key_suffix(Some(&params.api_key));
+    state.provider_overrides.lock().await.insert(
+        params.session_id.clone(),
+        SessionProviderOverride {
+            provider: std::sync::Arc::new(tokio::sync::Mutex::new(provider)),
+            model: params.model.clone(),
+            api_key_suffix,
+        },
+    );
     info!(
+        session_id = %params.session_id,
         provider_type = %params.provider_type,
         model = %params.model,
         custom_header_count = params.headers.as_ref().map_or(0, HashMap::len),
-        "provider/set: provider switched"
+        "provider/set: session provider switched"
     );
     Ok(())
 }
@@ -220,18 +244,21 @@ pub(crate) async fn handle_request(
 ) -> Result<serde_json::Value, AcpError> {
     let params: ProviderSetParams = serde_json::from_value(request.params)
         .map_err(|e| AcpError::invalid_params().data(e.to_string()))?;
-    if params.provider_type.trim().is_empty()
+    if params.session_id.trim().is_empty()
+        || params.provider_type.trim().is_empty()
         || params.model.trim().is_empty()
         || params.api_key.trim().is_empty()
     {
-        return Err(AcpError::invalid_params()
-            .data("providerType, model and apiKey must be non-empty strings".to_string()));
+        return Err(AcpError::invalid_params().data(
+            "sessionId, providerType, model and apiKey must be non-empty strings".to_string(),
+        ));
     }
     apply_provider_set(state, &params)
         .await
         .map_err(|e| AcpError::invalid_params().data(e.to_string()))?;
     Ok(serde_json::json!({
         "ok": true,
+        "sessionId": params.session_id,
         "providerType": params.provider_type,
         "model": params.model,
     }))
@@ -246,6 +273,7 @@ mod tests {
         headers: Option<HashMap<String, String>>,
     ) -> ProviderSetParams {
         ProviderSetParams {
+            session_id: "s1".to_string(),
             provider_type: "deepseek".to_string(),
             model: "deepseek-chat".to_string(),
             api_key: "sk-test".to_string(),
@@ -258,6 +286,7 @@ mod tests {
     #[test]
     fn parses_camel_case_params() {
         let value = serde_json::json!({
+            "sessionId": "s1",
             "providerType": "deepseek",
             "model": "deepseek-v4-flash",
             "apiKey": "sk-abc",
@@ -269,6 +298,7 @@ mod tests {
             },
         });
         let p: ProviderSetParams = serde_json::from_value(value).unwrap();
+        assert_eq!(p.session_id, "s1");
         assert_eq!(p.provider_type, "deepseek");
         assert_eq!(p.model, "deepseek-v4-flash");
         assert_eq!(p.api_key, "sk-abc");
@@ -282,6 +312,7 @@ mod tests {
     #[test]
     fn optional_fields_default_to_none() {
         let value = serde_json::json!({
+            "sessionId": "s1",
             "providerType": "openai",
             "model": "gpt-4o",
             "apiKey": "sk-abc",

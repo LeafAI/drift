@@ -292,15 +292,45 @@ instead of going to the LLM: `/compact`, `/recent`, `/mark`/`/unmark`,
 
 **`/metadata`** shows metadata for the current session -- title, cwd,
 created-at/last-activity/last-user-message timestamps, message count,
-effective permission mode, token usage, the currently active model, and the
-last 4 characters of the active API key (`apiKeySuffix`, e.g. `"...9f2c"` --
-never the full key, just enough to tell which credential is in use). Model
-and API key suffix are server-scoped, not session-scoped: they reflect the
-provider currently in use, kept live across ACP `provider/set` switches, so
-they're identical across every session's `/metadata` and always up to date.
-Same data `session/load` and `session/resume` attach via `_meta`, just
-available mid-session too. JSON in ACP mode, a rendered Markdown key/value
-list in chat mode.
+effective permission mode, token usage, the model this session actually
+generates with, and the last 4 characters of its active API key
+(`apiKeySuffix`, e.g. `"...9f2c"` -- never the full key, just enough to
+tell which credential is in use). Model and API key suffix reflect this
+session's own `provider/set` override if one was installed, otherwise the
+server's startup default -- see `provider/set` below. Same data
+`session/load` and `session/resume` attach via `_meta`, just available
+mid-session too. JSON in ACP mode, a rendered Markdown key/value list in
+chat mode.
+
+### `provider/set` (ACP extension)
+
+Switches a *single session's* LLM provider/model/credential at runtime,
+without restarting the process or affecting any other session. This is an
+ACP extension method (not a slash command), sent as a raw JSON-RPC request:
+
+```json
+{
+  "method": "provider/set",
+  "params": {
+    "sessionId": "<the session to switch>",
+    "providerType": "anthropic",
+    "model": "claude-sonnet-4-5",
+    "apiKey": "sk-ant-...",
+    "authType": "bearer",
+    "baseUrl": "https://api.anthropic.com/v1",
+    "headers": { "X-Custom": "value" }
+  }
+}
+```
+
+`sessionId` is required, exactly like `session/prompt`'s own `sessionId` --
+`provider/set` only ever affects the session it names. A session with no
+`provider/set` override keeps generating with the server's startup default
+provider; installing one for a session replaces its previous override (if
+any) entirely, and takes effect starting with that session's next turn.
+`authType`, `baseUrl`, and `headers` are optional -- see field docs on
+`ProviderSetParams` for defaults and validation rules (any absolute
+http(s) `baseUrl` is accepted verbatim).
 
 **`/task`** manages background tasks — currently just `web_crawl` (see
 below), but any future async tool can register into the same table.
