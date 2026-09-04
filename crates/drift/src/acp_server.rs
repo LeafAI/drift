@@ -340,7 +340,33 @@ pub struct ServerState {
     /// (unioning prompts when they differ) instead of stacking a parallel
     /// infinite chain. See [`ActiveRecurringWakeup`].
     pub(crate) active_wakeups: ActiveWakeupRegistry,
+    /// Per-session provider overrides installed by ACP `provider/set`
+    /// (`provider_set.rs`), keyed by session id. `provider/set` is
+    /// exclusively session-scoped -- like `session/prompt`/`session/cancel`/
+    /// `session/set_mode`, its request carries the target `sessionId`
+    /// explicitly, since the server has no other way to know which session
+    /// among possibly several open ones a raw ACP extension-method request
+    /// concerns. A session with no entry here falls back to the server's
+    /// startup default (`provider`/`model`/`api_key_suffix` above); every
+    /// text-generation call site resolves through
+    /// [`AcpServer::effective_provider`] rather than reading `state.provider`
+    /// directly, so a switch for one session never affects any other.
+    pub(crate) provider_overrides: ProviderOverrides,
 }
+
+/// One session's `provider/set`-installed override: the swapped-in
+/// provider plus the model/key-suffix metadata `/metadata` and
+/// `session/load`'s `_meta` report for that session while the override is
+/// active.
+#[derive(Clone)]
+pub(crate) struct SessionProviderOverride {
+    pub provider: Arc<Mutex<dyn TextGenerator>>,
+    pub model: String,
+    pub api_key_suffix: Option<String>,
+}
+
+/// Map of session id -> that session's `provider/set` override, if any.
+pub(crate) type ProviderOverrides = Arc<Mutex<HashMap<String, SessionProviderOverride>>>;
 
 /// Extracts text content from a list of ContentBlocks.
 fn extract_text_from_prompt(blocks: &[ContentBlock]) -> String {
@@ -1336,6 +1362,7 @@ impl AcpServer {
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            provider_overrides: Default::default(),
         };
 
         Ok(Self { state })
@@ -1866,26 +1893,22 @@ impl AcpServer {
             ),
         );
         meta.insert("tokenUsage".to_string(), serde_json::json!(session.token_usage));
-        // Server-scoped, not session-scoped -- the currently active
-        // provider's model and masked API key suffix, kept live across ACP
-        // `provider/set` switches (see that module's doc on why these are
-        // locks, not plain fields). Reported here (not just at
-        // `initialize`) so a client can see the *current* model/credential
-        // mid-session even after a switch, via `/metadata` or a fresh
-        // `session/load`/`session/resume`.
-        meta.insert(
-            "model".to_string(),
-            serde_json::Value::String(state.model.read().await.clone()),
-        );
+        // This session's own `provider/set` override, if any, else the
+        // server's startup default -- the same resolution
+        // `AcpServer::effective_provider` uses to pick which provider a
+        // turn actually generates with, so this can never disagree with
+        // reality. Reported here (not just at `initialize`) so a client
+        // can see the *current* model/credential mid-session even after a
+        // switch, via `/metadata` or a fresh `session/load`/`session/resume`.
+        let override_entry = state.provider_overrides.lock().await.get(session_id).cloned();
+        let (model, api_key_suffix) = match override_entry {
+            Some(over) => (over.model, over.api_key_suffix),
+            None => (state.model.read().await.clone(), state.api_key_suffix.read().await.clone()),
+        };
+        meta.insert("model".to_string(), serde_json::Value::String(model));
         meta.insert(
             "apiKeySuffix".to_string(),
-            state
-                .api_key_suffix
-                .read()
-                .await
-                .clone()
-                .map(serde_json::Value::String)
-                .unwrap_or(serde_json::Value::Null),
+            api_key_suffix.map(serde_json::Value::String).unwrap_or(serde_json::Value::Null),
         );
 
         meta
@@ -2197,9 +2220,9 @@ impl AcpServer {
             .await
             .ok();
         // Pass tool docs to the provider for separate cached system block.
-        let mut provider = state.provider.lock().await;
-        provider.set_tool_documentation(tool_docs);
-        drop(provider);
+        let session_id = DriftSessionId(session.id.0.clone());
+        let provider = Self::effective_provider(&state, &session_id).await;
+        provider.lock().await.set_tool_documentation(tool_docs);
         info!("Creating new session: {}", session.id.0);
 
         run_session_start_hook(&state.hooks, &DriftSessionId(session.id.0.clone()), "new").await;
@@ -2309,8 +2332,8 @@ impl AcpServer {
                 .await
                 .ok();
         }
-        let mut provider = state.provider.lock().await;
-        provider.set_tool_documentation(tool_docs);
+        let provider = Self::effective_provider(state, session_id).await;
+        provider.lock().await.set_tool_documentation(tool_docs);
     }
 
     /// Replaces `session_id`'s active system prompt with `new_prompt`, for
@@ -2439,6 +2462,7 @@ impl AcpServer {
             tracing::warn!("Failed to close session {}: {}", session_id.0, e);
         }
         state.permissions.remove(&session_id.0).await;
+        state.provider_overrides.lock().await.remove(&session_id.0);
         let _ = responder.respond(CloseSessionResponse::new());
     }
 
@@ -2564,6 +2588,7 @@ impl AcpServer {
             token.cancel();
         }
         state.permissions.remove(&session_id.0).await;
+        state.provider_overrides.lock().await.remove(&session_id.0);
         match state.session_manager.delete_persisted_session(&session_id).await {
             Ok(()) => {
                 let _ = responder.respond(DeleteSessionResponse::new());
@@ -2796,8 +2821,8 @@ impl AcpServer {
                     .await
                     .ok();
                 // Pass tool docs to the provider for separate cached system block.
-                let mut provider = state.provider.lock().await;
-                provider.set_tool_documentation(tool_docs);
+                let provider = Self::effective_provider(&state, &session_id).await;
+                provider.lock().await.set_tool_documentation(tool_docs);
             } else {
                 // Restored from disk: a turn that crashed before its
                 // end-of-turn `save_messages` call can leave `messages.json`
@@ -5139,6 +5164,23 @@ impl AcpServer {
         }
     }
 
+    /// Resolves the provider `session_id` should actually generate with:
+    /// its own `provider/set` override (see [`ProviderOverrides`]) if one
+    /// was installed, otherwise the server's startup default
+    /// (`state.provider`). Every text-generation call site must resolve
+    /// through this rather than reading `state.provider` directly, so a
+    /// `provider/set` for one session never affects any other session's
+    /// generations.
+    pub(crate) async fn effective_provider(
+        state: &ServerState,
+        session_id: &DriftSessionId,
+    ) -> Arc<Mutex<dyn TextGenerator>> {
+        match state.provider_overrides.lock().await.get(&session_id.0) {
+            Some(over) => over.provider.clone(),
+            None => state.provider.clone(),
+        }
+    }
+
     /// Like [`Self::execute_tool_calls`], but calls whose names are absent
     /// from the registry and carry the MCP `server__tool` namespace are
     /// executed through the MCP client manager instead of failing with
@@ -6232,7 +6274,8 @@ impl AcpServer {
         let summary_prompt =
             Self::build_summary_prompt(&plan.summarize, state.compaction.summary_style);
         let summary_text = {
-            let mut provider = state.provider.lock().await;
+            let provider = Self::effective_provider(state, session_id).await;
+            let mut provider = provider.lock().await;
             provider
                 .generate_text(summary_prompt)
                 .await
@@ -6380,7 +6423,7 @@ impl AcpServer {
             None => (None, None),
         };
 
-        let result = Self::call_provider(state, messages, tool_list, &interposer).await;
+        let result = Self::call_provider(state, session_id, messages, tool_list, &interposer).await;
 
         // Drop the interposer sender so the forwarding task drains and exits.
         drop(interposer);
@@ -6418,14 +6461,19 @@ impl AcpServer {
         result
     }
 
-    /// Issues a single provider call (streaming or not) over `messages`.
+    /// Issues a single provider call (streaming or not) over `messages`,
+    /// resolved to `session_id`'s [`Self::effective_provider`] -- its own
+    /// `provider/set` override if one is installed, else the server's
+    /// startup default.
     async fn call_provider(
         state: &ServerState,
+        session_id: &DriftSessionId,
         messages: aisdk::core::messages::Messages,
         tool_list: aisdk::core::tools::ToolList,
         stream_sink: &Option<tokio::sync::mpsc::UnboundedSender<drift_provider::StreamDelta>>,
     ) -> drift_provider::DriftProviderResult<drift_provider::GenerateResponse> {
-        let mut provider = state.provider.lock().await;
+        let provider = Self::effective_provider(state, session_id).await;
+        let mut provider = provider.lock().await;
         match stream_sink {
             Some(sink) => {
                 provider
@@ -6809,7 +6857,8 @@ impl AcpServer {
                 if tool_list.tools.lock().unwrap().is_empty() { None } else { Some(tool_list) };
 
             let response = {
-                let mut provider = state.provider.lock().await;
+                let provider = Self::effective_provider(state, session_id).await;
+                let mut provider = provider.lock().await;
                 provider.generate_text_with_tools(messages, tools_option).await?
             };
 
@@ -7054,7 +7103,7 @@ impl AcpServer {
     /// Spawns an independent ACP agent session for a sub-task.
     async fn execute_acp_session(
         state: &ServerState,
-        _session_id: &DriftSessionId,
+        session_id: &DriftSessionId,
         step: &drift_core::workflow::Step,
     ) -> AcpServerResult<StepOutput> {
         let prompt = step
@@ -7103,8 +7152,9 @@ impl AcpServer {
         let tools_option =
             if tool_list.tools.lock().unwrap().is_empty() { None } else { Some(tool_list) };
 
+        let provider = Self::effective_provider(state, session_id).await;
         let provider_result = tokio::time::timeout(Duration::from_secs(timeout_secs), async {
-            let mut provider = state.provider.lock().await;
+            let mut provider = provider.lock().await;
             provider.generate_text_with_tools(messages, tools_option).await
         })
         .await;
@@ -7159,7 +7209,8 @@ impl AcpServer {
         }));
 
         let response = {
-            let mut provider = state.provider.lock().await;
+            let provider = Self::effective_provider(state, session_id).await;
+            let mut provider = provider.lock().await;
             if no_tool_calls {
                 provider.generate_text(extended_messages).await?
             } else {
@@ -7410,6 +7461,7 @@ mod tests {
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            provider_overrides: Default::default(),
         };
 
         let err = AcpServer::run_tool_calling_loop(state, &sid, None, None, None, None)
@@ -7483,6 +7535,7 @@ mod tests {
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            provider_overrides: Default::default(),
         };
 
         let out =
@@ -7565,6 +7618,7 @@ mod tests {
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            provider_overrides: Default::default(),
         };
 
         let n = AcpServer::compact_once(&state, &sid, 2, &None).await.unwrap();
@@ -7654,6 +7708,7 @@ mod tests {
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            provider_overrides: Default::default(),
         };
 
         let compact_sid = sid.clone();
@@ -7737,6 +7792,7 @@ mod tests {
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            provider_overrides: Default::default(),
         };
 
         let res = AcpServer::run_tool_calling_loop(state, &sid, None, None, None, None).await;
@@ -7795,6 +7851,7 @@ mod tests {
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            provider_overrides: Default::default(),
         };
         (state, sid)
     }
@@ -9437,6 +9494,7 @@ mod tests {
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            provider_overrides: Default::default(),
         };
 
         let session_id = DriftSessionId("eval-test-session".to_string());
@@ -9501,6 +9559,7 @@ mod tests {
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            provider_overrides: Default::default(),
         };
 
         let session_id = DriftSessionId("eval-test-not-met".to_string());
@@ -9565,6 +9624,7 @@ mod tests {
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            provider_overrides: Default::default(),
         };
 
         let session_id = DriftSessionId("eval-custom-prompt".to_string());
@@ -9632,6 +9692,7 @@ mod tests {
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            provider_overrides: Default::default(),
         };
 
         let session_id = DriftSessionId("eval-no-tool-calls-true".to_string());
@@ -9698,6 +9759,7 @@ mod tests {
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            provider_overrides: Default::default(),
         };
 
         let session_id = DriftSessionId("eval-no-tool-calls-false".to_string());
@@ -9794,6 +9856,7 @@ mod tests {
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            provider_overrides: Default::default(),
         };
 
         let yaml = r#"
@@ -9922,6 +9985,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            provider_overrides: Default::default(),
         };
 
         // Verify the session has the workflow
@@ -9973,23 +10037,13 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            provider_overrides: Default::default(),
         }
     }
 
     // ========================================================================
     // provider/set Tests
     // ========================================================================
-
-    /// Same shape as `make_timeout_server_state`, but with the hot-swappable
-    /// provider wrapper installed (as `AcpServer::new` does in production).
-    fn make_swappable_server_state() -> ServerState {
-        let state = make_timeout_server_state();
-        let inner: Arc<Mutex<dyn TextGenerator>> = Arc::new(Mutex::new(MockProvider::new(vec![])));
-        ServerState {
-            provider: Arc::new(Mutex::new(drift_provider::HotSwapProvider::new(inner))),
-            ..state
-        }
-    }
 
     fn provider_set_request(params: serde_json::Value) -> agent_client_protocol::UntypedMessage {
         agent_client_protocol::UntypedMessage::new(crate::provider_set::PROVIDER_SET_METHOD, params)
@@ -9998,8 +10052,9 @@ steps:
 
     #[tokio::test]
     async fn provider_set_switches_provider_and_reports_ok() {
-        let state = make_swappable_server_state();
+        let state = make_timeout_server_state();
         let request = provider_set_request(serde_json::json!({
+            "sessionId": "s1",
             "providerType": "deepseek",
             "model": "deepseek-chat",
             "apiKey": "sk-test",
@@ -10008,23 +10063,27 @@ steps:
             .await
             .expect("provider/set must succeed");
         assert_eq!(result["ok"], serde_json::json!(true));
+        assert_eq!(result["sessionId"], serde_json::json!("s1"));
         assert_eq!(result["providerType"], serde_json::json!("deepseek"));
         assert_eq!(result["model"], serde_json::json!("deepseek-chat"));
-        assert!(result.get("viaGateway").is_none(), "viaGateway must be gone");
     }
 
-    /// Regression test: `state.model`/`state.api_key_suffix` must reflect
-    /// the *new* provider after a successful `provider/set`, not the
-    /// startup one -- otherwise `initialize`'s `_meta.model` and
-    /// `/metadata`'s `_meta.model`/`_meta.apiKeySuffix` would keep
-    /// reporting stale, pre-switch values forever.
+    /// Regression test: `provider/set` must install an override reachable
+    /// via `AcpServer::effective_provider`/`build_session_metadata_meta`
+    /// for *exactly* the requested session, and must leave a second,
+    /// unrelated session completely untouched (no override at all, still
+    /// reporting the server's startup default) -- otherwise `/metadata`
+    /// and `initialize`'s `_meta.model` would either report stale values
+    /// or leak one session's switch onto another's.
     #[tokio::test]
-    async fn provider_set_updates_state_model_and_api_key_suffix() {
-        let state = make_swappable_server_state();
-        assert_eq!(*state.model.read().await, "", "sanity check: starts empty in this test state");
-        assert_eq!(*state.api_key_suffix.read().await, None);
+    async fn provider_set_installs_a_session_scoped_override_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, session_a) = make_state_with_persisted_session(dir.path()).await;
+        let session_b = state.session_manager.create_session("Session B".to_string()).await;
+        *state.model.write().await = "startup-default-model".to_string();
 
         let request = provider_set_request(serde_json::json!({
+            "sessionId": session_a.id.0,
             "providerType": "deepseek",
             "model": "deepseek-v4-flash",
             "apiKey": "sk-test-9f2c",
@@ -10033,16 +10092,80 @@ steps:
             .await
             .expect("provider/set must succeed");
 
-        assert_eq!(*state.model.read().await, "deepseek-v4-flash");
-        assert_eq!(*state.api_key_suffix.read().await, Some("9f2c".to_string()));
+        let meta_a = AcpServer::build_session_metadata_meta(&state, &session_a.id.0).await;
+        assert_eq!(meta_a["model"], serde_json::json!("deepseek-v4-flash"));
+        assert_eq!(meta_a["apiKeySuffix"], serde_json::json!("9f2c"));
+
+        let meta_b = AcpServer::build_session_metadata_meta(&state, &session_b.id.0).await;
+        assert_eq!(
+            meta_b["model"],
+            serde_json::json!("startup-default-model"),
+            "an unrelated session must keep reporting the server's startup default, \
+             not session A's override"
+        );
+        assert_eq!(meta_b["apiKeySuffix"], serde_json::Value::Null);
+    }
+
+    /// End-to-end regression test (beyond just the metadata bookkeeping
+    /// above): a session with a `provider/set` override installed must
+    /// actually *generate* through that override's provider, and a session
+    /// with none must keep generating through the server's startup
+    /// default -- proven by giving each provider a distinguishable canned
+    /// response and running a real turn on both sessions.
+    #[tokio::test]
+    async fn effective_provider_is_used_for_generation_not_just_reported_in_metadata() {
+        let default_provider = MockProvider::new(vec![text_only_response("FROM_DEFAULT")]);
+        let state = make_state_with_parts(
+            Arc::new(Mutex::new(default_provider)) as Arc<Mutex<dyn TextGenerator>>,
+            Arc::new(ToolRegistry::new()),
+            Arc::new(McpClientManager::new()),
+        );
+
+        let session_with_override = session_with_user_message(&state, "has-override").await;
+        let session_without_override = session_with_user_message(&state, "no-override").await;
+
+        let override_provider = MockProvider::new(vec![text_only_response("FROM_OVERRIDE")]);
+        state.provider_overrides.lock().await.insert(
+            session_with_override.0.clone(),
+            SessionProviderOverride {
+                provider: Arc::new(Mutex::new(override_provider)) as Arc<Mutex<dyn TextGenerator>>,
+                model: "overridden-model".to_string(),
+                api_key_suffix: None,
+            },
+        );
+
+        let overridden_result = AcpServer::run_tool_calling_loop(
+            state.clone(),
+            &session_with_override,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("turn on the overridden session must succeed");
+        assert_eq!(overridden_result, "FROM_OVERRIDE");
+
+        let default_result = AcpServer::run_tool_calling_loop(
+            state.clone(),
+            &session_without_override,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("turn on the non-overridden session must succeed");
+        assert_eq!(default_result, "FROM_DEFAULT");
     }
 
     #[tokio::test]
     async fn provider_set_accepts_arbitrary_base_url() {
         // drift is a pure passthrough: any absolute http(s) base URL is
         // accepted verbatim, regardless of provider type.
-        let state = make_swappable_server_state();
+        let state = make_timeout_server_state();
         let request = provider_set_request(serde_json::json!({
+            "sessionId": "s1",
             "providerType": "deepseek",
             "model": "deepseek-chat",
             "apiKey": "sk-test",
@@ -10056,8 +10179,9 @@ steps:
 
     #[tokio::test]
     async fn provider_set_rejects_missing_fields() {
-        let state = make_swappable_server_state();
+        let state = make_timeout_server_state();
         let request = provider_set_request(serde_json::json!({
+            "sessionId": "s1",
             "providerType": "deepseek",
             "model": "deepseek-chat",
         }));
@@ -10065,9 +10189,24 @@ steps:
     }
 
     #[tokio::test]
-    async fn provider_set_rejects_unknown_provider_type() {
-        let state = make_swappable_server_state();
+    async fn provider_set_rejects_missing_session_id() {
+        let state = make_timeout_server_state();
         let request = provider_set_request(serde_json::json!({
+            "providerType": "deepseek",
+            "model": "deepseek-chat",
+            "apiKey": "sk-test",
+        }));
+        let err = crate::provider_set::handle_request(&state, request)
+            .await
+            .expect_err("missing sessionId must be rejected");
+        assert!(err.to_string().contains("sessionId"), "unexpected error: {err}");
+    }
+
+    #[tokio::test]
+    async fn provider_set_rejects_unknown_provider_type() {
+        let state = make_timeout_server_state();
+        let request = provider_set_request(serde_json::json!({
+            "sessionId": "s1",
             "providerType": "acme-llm",
             "model": "acme-1",
             "apiKey": "sk-test",
@@ -10082,8 +10221,9 @@ steps:
     async fn provider_set_custom_base_url_with_headers_is_accepted() {
         // A caller-chosen base URL plus caller-supplied custom headers is a
         // valid switch: drift forwards both verbatim and interprets neither.
-        let state = make_swappable_server_state();
+        let state = make_timeout_server_state();
         let request = provider_set_request(serde_json::json!({
+            "sessionId": "s1",
             "providerType": "deepseek",
             "model": "deepseek-chat",
             "apiKey": "sk-test",
@@ -10102,8 +10242,9 @@ steps:
     #[tokio::test]
     async fn provider_set_rejects_malformed_base_url() {
         // Only malformed base URLs (non-absolute, non-http(s)) are rejected.
-        let state = make_swappable_server_state();
+        let state = make_timeout_server_state();
         let request = provider_set_request(serde_json::json!({
+            "sessionId": "s1",
             "providerType": "deepseek",
             "model": "deepseek-chat",
             "apiKey": "sk-test",
@@ -10113,22 +10254,6 @@ steps:
             .await
             .expect_err("malformed base_url must be rejected");
         assert!(err.to_string().contains("invalid"), "unexpected error: {err}");
-    }
-
-    #[tokio::test]
-    async fn provider_set_fails_on_non_swappable_provider() {
-        // A state whose provider was never wrapped (e.g. a bare mock) must
-        // surface a clear error instead of silently dropping the switch.
-        let state = make_timeout_server_state();
-        let request = provider_set_request(serde_json::json!({
-            "providerType": "deepseek",
-            "model": "deepseek-chat",
-            "apiKey": "sk-test",
-        }));
-        let err = crate::provider_set::handle_request(&state, request)
-            .await
-            .expect_err("non-swappable provider must error");
-        assert!(err.to_string().contains("hot-swappable"), "unexpected error: {err}");
     }
 
     #[tokio::test]
@@ -10163,6 +10288,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            provider_overrides: Default::default(),
         };
         AcpServer::ensure_session(&state, "sess-inject").await;
         let msgs =
@@ -10210,6 +10336,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            provider_overrides: Default::default(),
         };
 
         let default_prompt = AcpServer::build_default_system_prompt(&state).await;
@@ -10279,6 +10406,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            provider_overrides: Default::default(),
         };
         AcpServer::ensure_session(&state, "sess-wf-inject").await;
         let msgs = session_manager
@@ -10475,6 +10603,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            provider_overrides: Default::default(),
         };
 
         let yaml = r#"
@@ -10589,6 +10718,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            provider_overrides: Default::default(),
         };
 
         let yaml = r#"
@@ -10719,6 +10849,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            provider_overrides: Default::default(),
         };
 
         let session_id = DriftSessionId("globals-tools-test".to_string());
@@ -10803,6 +10934,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            provider_overrides: Default::default(),
         };
 
         let session_id = DriftSessionId("globals-max-iter-test".to_string());
@@ -10890,6 +11022,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            provider_overrides: Default::default(),
         };
 
         let session_id = DriftSessionId("execute-step-globals-test".to_string());
@@ -10972,6 +11105,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            provider_overrides: Default::default(),
         };
 
         let session_id = DriftSessionId("init-adds-messages".to_string());
@@ -11034,6 +11168,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            provider_overrides: Default::default(),
         };
 
         let session_id = DriftSessionId("init-custom-system-prompt".to_string());
@@ -11725,6 +11860,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            provider_overrides: Default::default(),
         }
     }
 
@@ -11865,6 +12001,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            provider_overrides: Default::default(),
         };
 
         let tool_list = AcpServer::build_llm_tool_list(&state, None, SessionContext::test()).await;
@@ -11921,6 +12058,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            provider_overrides: Default::default(),
         }
     }
 
@@ -13380,6 +13518,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            provider_overrides: Default::default(),
         };
 
         let summarized = AcpServer::compact_once(&state, &sid, 2, &None).await.unwrap();
@@ -13554,6 +13693,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            provider_overrides: Default::default(),
         };
 
         let stdio = McpServer::Stdio(
@@ -13935,6 +14075,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            provider_overrides: Default::default(),
         };
 
         let session_id = DriftSessionId("parent-session".to_string());
@@ -13993,6 +14134,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            provider_overrides: Default::default(),
         };
 
         let session_id = DriftSessionId("parent-cleanup".to_string());
@@ -14043,6 +14185,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            provider_overrides: Default::default(),
         };
 
         let step = drift_core::workflow::Step {
@@ -14092,6 +14235,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            provider_overrides: Default::default(),
         };
 
         let session_id = DriftSessionId("parent-session-error".to_string());
@@ -14144,6 +14288,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            provider_overrides: Default::default(),
         };
 
         let session_id = DriftSessionId("parent-session-timeout".to_string());
@@ -14212,6 +14357,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            provider_overrides: Default::default(),
         };
 
         let session_id = DriftSessionId("parent-session-empty".to_string());
@@ -14269,6 +14415,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            provider_overrides: Default::default(),
         };
 
         let session_id = DriftSessionId("parent-session-sys".to_string());
@@ -14327,6 +14474,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            provider_overrides: Default::default(),
         };
 
         let session_id = DriftSessionId("parent-session-default-timeout".to_string());
@@ -14387,6 +14535,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            provider_overrides: Default::default(),
         };
 
         let session_id = DriftSessionId("parent-session-tools".to_string());
@@ -14444,6 +14593,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            provider_overrides: Default::default(),
         };
 
         let session_id = DriftSessionId("parent-session-whitespace".to_string());
@@ -14496,6 +14646,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            provider_overrides: Default::default(),
         };
 
         // Verify session does NOT exist before pre-restore
@@ -14536,6 +14687,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            provider_overrides: Default::default(),
         };
 
         // Should not panic or create any sessions
@@ -14570,6 +14722,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            provider_overrides: Default::default(),
         };
 
         // Create session in memory first
@@ -14619,6 +14772,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            provider_overrides: Default::default(),
         };
 
         let sid = DriftSessionId("never-created".to_string());
@@ -14659,6 +14813,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            provider_overrides: Default::default(),
         };
 
         state.session_manager.create_session_with_id("live-session", "Existing".to_string()).await;
@@ -14806,6 +14961,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            provider_overrides: Default::default(),
         };
 
         let session_id = DriftSessionId("capture-test".to_string());
@@ -14889,6 +15045,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            provider_overrides: Default::default(),
         };
         let session_id = DriftSessionId("usage-test".to_string());
         state.session_manager.create_session_with_id(&session_id.0, "t".to_string()).await;
@@ -14971,6 +15128,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            provider_overrides: Default::default(),
         };
 
         let token = CancelToken::default();
@@ -15041,6 +15199,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            provider_overrides: Default::default(),
         };
         let session_id = DriftSessionId("cancel-mid-turn".to_string());
         session_manager.create_session_with_id(&session_id.0, "t".to_string()).await;
@@ -15129,6 +15288,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            provider_overrides: Default::default(),
         };
         let session_id = DriftSessionId("toolcall-notif-test".to_string());
         state.session_manager.create_session_with_id(&session_id.0, "t".to_string()).await;
@@ -15209,6 +15369,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            provider_overrides: Default::default(),
         };
         let session_id = DriftSessionId("usage-size-test".to_string());
         state.session_manager.create_session_with_id(&session_id.0, "t".to_string()).await;
@@ -15292,6 +15453,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            provider_overrides: Default::default(),
         };
         let session_id = DriftSessionId("usage-size-unset-test".to_string());
         state.session_manager.create_session_with_id(&session_id.0, "t".to_string()).await;
@@ -15801,6 +15963,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            provider_overrides: Default::default(),
         };
 
         let start = std::time::Instant::now();
@@ -15863,6 +16026,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            provider_overrides: Default::default(),
         };
 
         let start = std::time::Instant::now();
@@ -15944,6 +16108,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            provider_overrides: Default::default(),
         };
 
         let user_prompter: Option<Arc<dyn drift_tools::UserPrompter>> =
@@ -16001,6 +16166,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            provider_overrides: Default::default(),
         };
 
         let user_prompter: Option<Arc<dyn drift_tools::UserPrompter>> =
@@ -16062,6 +16228,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            provider_overrides: Default::default(),
         };
         (state, session)
     }
@@ -16423,6 +16590,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            provider_overrides: Default::default(),
         };
 
         let start = std::time::Instant::now();
@@ -16492,6 +16660,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            provider_overrides: Default::default(),
         };
 
         // A millisecond-scale delay in place of the real [60, 86400]s range so
@@ -16604,6 +16773,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            provider_overrides: Default::default(),
         };
 
         let wakeup = ScheduledWakeup {
@@ -16697,6 +16867,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            provider_overrides: Default::default(),
         };
 
         // Simulate a pending session/prompt: token registered, guard free.
@@ -16778,6 +16949,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            provider_overrides: Default::default(),
         };
 
         let result =
@@ -16834,6 +17006,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            provider_overrides: Default::default(),
         };
         (state, session_manager, sid)
     }
@@ -17084,6 +17257,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            provider_overrides: Default::default(),
         };
 
         let (task_id, cancel_token, _progress) = session_manager
@@ -17162,6 +17336,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            provider_overrides: Default::default(),
         };
 
         let (task_id, cancel_token, _progress) = session_manager
@@ -17267,6 +17442,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            provider_overrides: Default::default(),
         };
         let session_id = DriftSessionId("ask-loop-test".to_string());
         state.session_manager.create_session_with_id(&session_id.0, "t".to_string()).await;
@@ -17367,6 +17543,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            provider_overrides: Default::default(),
         };
         let session_id = DriftSessionId("ask-mcp-reuse-test".to_string());
         state.session_manager.create_session_with_id(&session_id.0, "t".to_string()).await;
@@ -17476,6 +17653,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            provider_overrides: Default::default(),
         };
 
         let yaml = r#"
@@ -17643,6 +17821,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            provider_overrides: Default::default(),
         };
 
         let out =
@@ -17711,6 +17890,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            provider_overrides: Default::default(),
         };
 
         // A single queued response and no panic: the turn ends immediately,
@@ -17785,6 +17965,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            provider_overrides: Default::default(),
         };
 
         // The second queued response ends the turn; if drift nudged more than
@@ -17960,6 +18141,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            provider_overrides: Default::default(),
         };
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -18044,6 +18226,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            provider_overrides: Default::default(),
         };
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -18151,6 +18334,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            provider_overrides: Default::default(),
         };
 
         let started = tokio::time::Instant::now();
@@ -18225,6 +18409,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            provider_overrides: Default::default(),
         }
     }
 
@@ -18493,6 +18678,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            provider_overrides: Default::default(),
         };
 
         let out =
@@ -18660,6 +18846,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            provider_overrides: Default::default(),
         };
 
         let out =
