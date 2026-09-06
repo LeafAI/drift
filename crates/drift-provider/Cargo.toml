@@ -18,6 +18,8 @@ tracing = { workspace = true }
 drift-core = { path = "../drift-core" }
 drift-tools = { path = "../drift-tools", default-features = false }
 uuid = { version = "1", features = ["v4"] }
+chrono = { version = "0.4" }
+dirs = "5"
 
 [dev-dependencies]
 tempfile = "3"

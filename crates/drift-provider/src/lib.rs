@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 
 mod anthropic_compat;
 mod anthropic_native;
+mod concurrency_lock;
 pub mod rate_limiter;
 pub mod retry;
 pub use rate_limiter::{RateLimitError, RateLimiter};
@@ -973,6 +974,33 @@ pub struct DriftProviderConfig {
     /// not interpret them.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub custom_headers: HashMap<String, String>,
+
+    /// Optional identifier naming the underlying account/token this
+    /// provider entry actually talks to, so drift can serialize concurrent
+    /// requests against it -- currently honored only by the Anthropic
+    /// native (OAuth bearer) client, whose backend has been observed to
+    /// reject requests sharing the same OAuth token when too many land
+    /// within a short window of each other, even though the account is
+    /// far from saturated overall. In `config.yaml` this is derived
+    /// automatically from a provider entry's `credential:` reference (see
+    /// `drift::config::CredentialConfig`) -- every provider entry pointing
+    /// at the same named credential shares the same `concurrency_key`
+    /// here, so requests against that shared credential serialize against
+    /// each other via a cross-process OS-level advisory file lock/semaphore
+    /// under `~/.drift/locks/<key>/`, not just within one process (see
+    /// [`crate::concurrency_lock`]'s module doc). `None` (the default, and
+    /// what a provider with no `credential:` reference gets) means "don't
+    /// serialize this provider's requests at all".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub concurrency_key: Option<String>,
+
+    /// How many requests sharing `concurrency_key` may be in flight at
+    /// once, across every process on the machine. Only meaningful when
+    /// `concurrency_key` is `Some`; ignored otherwise. `0` is treated the
+    /// same as `1` (a single-slot mutex, not "unlimited") -- see
+    /// [`crate::concurrency_lock::acquire_blocking`]'s doc.
+    #[serde(default)]
+    pub max_concurrency: u32,
 }
 
 impl DriftProviderConfig {
@@ -995,6 +1023,8 @@ impl DriftProviderConfig {
             anthropic_beta: None,
             requires_reasoning_content: None,
             custom_headers: HashMap::new(),
+            concurrency_key: None,
+            max_concurrency: 0,
         }
     }
 
@@ -1073,6 +1103,15 @@ impl DriftProviderConfig {
     /// Sets extra HTTP headers merged into every request the provider sends.
     pub fn with_custom_headers(mut self, headers: HashMap<String, String>) -> Self {
         self.custom_headers = headers;
+        self
+    }
+
+    /// Sets the concurrency-serialization key and how many requests
+    /// sharing it may run at once. See [`Self::concurrency_key`]/
+    /// [`Self::max_concurrency`]'s docs for the full explanation.
+    pub fn with_concurrency(mut self, key: impl Into<String>, max_concurrency: u32) -> Self {
+        self.concurrency_key = Some(key.into());
+        self.max_concurrency = max_concurrency;
         self
     }
 
@@ -1303,6 +1342,9 @@ impl DriftProvider {
         }
         if !config.custom_headers.is_empty() {
             client = client.with_custom_headers(config.custom_headers.clone());
+        }
+        if let Some(ref key) = config.concurrency_key {
+            client = client.with_concurrency(key.clone(), config.max_concurrency);
         }
         Ok(ProviderEnum::AnthropicNative(client))
     }
@@ -2167,6 +2209,32 @@ mod tests {
             panic!("expected anthropic native provider");
         };
         assert_eq!(client.custom_headers, headers);
+    }
+
+    #[test]
+    fn concurrency_key_reaches_anthropic_native_client() {
+        let config = DriftProviderConfig::new("anthropic", "claude-x")
+            .with_api_key("sk-test")
+            .with_auth_type("bearer")
+            .with_concurrency("shared-account-a", 2);
+        let provider = DriftProvider::new(config).unwrap();
+        let ProviderEnum::AnthropicNative(client) = &provider.provider else {
+            panic!("expected anthropic native provider");
+        };
+        assert_eq!(client.concurrency_key.as_deref(), Some("shared-account-a"));
+        assert_eq!(client.max_concurrency, 2);
+    }
+
+    #[test]
+    fn concurrency_key_defaults_to_none_on_anthropic_native_client() {
+        let config = DriftProviderConfig::new("anthropic", "claude-x")
+            .with_api_key("sk-test")
+            .with_auth_type("bearer");
+        let provider = DriftProvider::new(config).unwrap();
+        let ProviderEnum::AnthropicNative(client) = &provider.provider else {
+            panic!("expected anthropic native provider");
+        };
+        assert_eq!(client.concurrency_key, None);
     }
 
     // ========================================================================

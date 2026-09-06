@@ -73,6 +73,21 @@ pub(crate) struct AnthropicNativeClient {
     pub system_identity: Option<String>,
     /// Tool documentation injected as a separate cached system block.
     pub tool_documentation: Option<String>,
+    /// When set, every request this client sends acquires one of
+    /// `max_concurrency` cross-process advisory-lock slots keyed by this
+    /// string before sending, and holds it only for the duration of that
+    /// one HTTP round-trip -- serializing this client's requests against
+    /// every other `drift` process (or in-process client) on the machine
+    /// configured with the same key, up to `max_concurrency` concurrent
+    /// holders. See [`crate::concurrency_lock`]'s module doc for why this
+    /// needs to be a cross-process OS-level lock rather than an
+    /// in-process mutex/semaphore. `None` (the default) disables this
+    /// entirely -- purely opt-in via `DriftProviderConfig::concurrency_key`.
+    pub concurrency_key: Option<String>,
+    /// How many requests sharing `concurrency_key` may run at once. See
+    /// `DriftProviderConfig::max_concurrency`'s doc; only meaningful when
+    /// `concurrency_key` is `Some`.
+    pub max_concurrency: u32,
 }
 
 impl AnthropicNativeClient {
@@ -126,6 +141,8 @@ impl AnthropicNativeClient {
             session_id: uuid::Uuid::new_v4().to_string(),
             system_identity: Some(Self::CLAUDE_CODE_IDENTITY.to_string()),
             tool_documentation: None,
+            concurrency_key: None,
+            max_concurrency: 0,
         }
     }
 
@@ -154,6 +171,12 @@ impl AnthropicNativeClient {
         headers: std::collections::HashMap<String, String>,
     ) -> Self {
         self.custom_headers = headers;
+        self
+    }
+
+    pub fn with_concurrency(mut self, key: String, max_concurrency: u32) -> Self {
+        self.concurrency_key = Some(key);
+        self.max_concurrency = max_concurrency;
         self
     }
 
@@ -458,6 +481,36 @@ impl AnthropicNativeClient {
     // Generation
     // ------------------------------------------------------------------
 
+    /// Acquires this client's cross-process concurrency lock, if
+    /// `concurrency_key` is configured, blockingly (via
+    /// `spawn_blocking`, since the underlying OS lock call has no async
+    /// form) and returns the guard -- callers hold it exactly across the
+    /// one HTTP round-trip it protects, then drop it. Returns `None`
+    /// (no-op) when no key is configured; returns an error only for a
+    /// filesystem-level failure acquiring the lock, never for "someone
+    /// else holds it" (which blocks instead).
+    async fn acquire_concurrency_lock(
+        &self,
+    ) -> DriftProviderResult<Option<crate::concurrency_lock::ConcurrencyGuard>> {
+        let Some(key) = self.concurrency_key.clone() else {
+            return Ok(None);
+        };
+        let max_concurrency = self.max_concurrency;
+        tokio::task::spawn_blocking(move || {
+            crate::concurrency_lock::acquire_blocking(&key, max_concurrency)
+        })
+        .await
+        .map_err(|e| {
+            DriftProviderError::InitializationError(format!("concurrency lock task panicked: {e}"))
+        })?
+        .map(Some)
+        .map_err(|e| {
+            DriftProviderError::InitializationError(format!(
+                "failed to acquire concurrency lock: {e}"
+            ))
+        })
+    }
+
     /// Non-streaming generate_text. Returns a GenerateResponse directly.
     pub async fn generate_text(
         &self,
@@ -470,6 +523,8 @@ impl AnthropicNativeClient {
         let url = self.messages_url();
 
         let client = self.build_http_client()?;
+        let _lock_guard = self.acquire_concurrency_lock().await?;
+        let sent_at = self.log_request_start("generate_text");
         let resp = crate::retry::send_with_retry(&crate::RetryConfig::default(), || {
             self.add_headers(
                 client.post(&url).header("content-type", "application/json").json(&request),
@@ -479,6 +534,7 @@ impl AnthropicNativeClient {
         .map_err(|e| DriftProviderError::InitializationError(format!("HTTP error: {e}")))?;
 
         let status = resp.status();
+        self.log_response_headers(status, sent_at, resp.headers());
         let model_used = request.model.clone();
         let body = resp.text().await.map_err(|e| {
             DriftProviderError::InitializationError(format!("Failed to read response: {e}"))
@@ -507,6 +563,63 @@ impl AnthropicNativeClient {
         let mut out = self.response_to_generate_response(&response);
         out.model_used = Some(model_used);
         Ok(out)
+    }
+
+    /// Logs the start of an outgoing request with enough identity to
+    /// correlate a later 429 (or any other rejection) against other
+    /// concurrent activity: this client's own `session_id` (so two
+    /// requests sharing the same `X-Claude-Code-Session-Id` -- e.g. a
+    /// parent session and its own turns -- are distinguishable from two
+    /// requests each minted for a different session, such as a `delegate`
+    /// tool call's own independent `AnthropicNativeClient`), the model,
+    /// and a wall-clock timestamp precise enough to line up against
+    /// another process's own logs. Returns the instant the request was
+    /// sent, for [`Self::log_response_headers`] to compute elapsed time.
+    fn log_request_start(&self, call_site: &str) -> std::time::Instant {
+        tracing::info!(
+            session_id = %self.session_id,
+            model = %self.model,
+            call_site,
+            sent_at = %chrono::Utc::now().to_rfc3339(),
+            "anthropic_native: sending request"
+        );
+        std::time::Instant::now()
+    }
+
+    /// Logs the response status, elapsed time, and every
+    /// `anthropic-ratelimit-*`/`retry-after` header Anthropic returns --
+    /// these are the actual server-side signal for *why* a 429 happened
+    /// (per-minute request/token budget, concurrent-request cap, or an
+    /// org-wide cap) and are otherwise discarded entirely once this
+    /// function returns, since neither `generate_text` nor
+    /// `generate_text_with_tools_streaming` propagate headers into their
+    /// `GenerateResponse`/error value. Logged for every response, not just
+    /// 429s, so a later rejection can be compared against the healthy
+    /// requests immediately before it (e.g. "remaining" trending toward
+    /// zero across several calls, versus a sudden single rejection).
+    fn log_response_headers(
+        &self,
+        status: reqwest::StatusCode,
+        sent_at: std::time::Instant,
+        headers: &reqwest::header::HeaderMap,
+    ) {
+        let header_str = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+        tracing::info!(
+            session_id = %self.session_id,
+            model = %self.model,
+            status = %status.as_u16(),
+            elapsed_ms = %sent_at.elapsed().as_millis(),
+            requests_limit = header_str("anthropic-ratelimit-requests-limit").unwrap_or("-"),
+            requests_remaining =
+                header_str("anthropic-ratelimit-requests-remaining").unwrap_or("-"),
+            requests_reset = header_str("anthropic-ratelimit-requests-reset").unwrap_or("-"),
+            tokens_limit = header_str("anthropic-ratelimit-tokens-limit").unwrap_or("-"),
+            tokens_remaining = header_str("anthropic-ratelimit-tokens-remaining").unwrap_or("-"),
+            tokens_reset = header_str("anthropic-ratelimit-tokens-reset").unwrap_or("-"),
+            retry_after = header_str("retry-after").unwrap_or("-"),
+            request_id = header_str("request-id").unwrap_or("-"),
+            "anthropic_native: response received"
+        );
     }
 
     pub fn response_to_generate_response(&self, response: &NativeResponse) -> GenerateResponse {
@@ -646,6 +759,14 @@ impl AnthropicNativeClient {
         let url = self.messages_url();
 
         let client = self.build_http_client()?;
+        // Held across the entire streamed round-trip (request send through
+        // final SSE event), not just until headers arrive: the user's
+        // explicit ask was "at most one in-flight request to this token at
+        // a time", and a streaming generation's own body IS the request
+        // still being serviced from the provider's perspective for its
+        // whole duration.
+        let _lock_guard = self.acquire_concurrency_lock().await?;
+        let sent_at = self.log_request_start("generate_text_with_tools_streaming");
         let resp = crate::retry::send_with_retry(&crate::RetryConfig::default(), || {
             self.add_headers(
                 client.post(&url).header("content-type", "application/json").json(&request),
@@ -655,6 +776,7 @@ impl AnthropicNativeClient {
         .map_err(|e| DriftProviderError::InitializationError(format!("HTTP error: {e}")))?;
 
         let status = resp.status();
+        self.log_response_headers(status, sent_at, resp.headers());
         let model_used = request.model.clone();
         if !status.is_success() {
             let body = resp.text().await.map_err(|e| {
@@ -1351,6 +1473,63 @@ pub(crate) enum NativeContentBlock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ========================================================================
+    // Request/response diagnostic logging tests
+    // ========================================================================
+    //
+    // These only prove `log_request_start`/`log_response_headers` never
+    // panic regardless of which rate-limit headers a response does or
+    // doesn't carry -- the actual diagnostic value (correlating a 429
+    // against `anthropic-ratelimit-*`/`retry-after` and other concurrent
+    // sessions' own logged timestamps) only pays off once a real 429 is
+    // captured in the wild, which is exactly the gap this logging closes:
+    // previously none of this was ever read at all, so there was nothing
+    // to correlate a rejection against beyond the bare error text.
+
+    #[test]
+    fn log_request_start_returns_an_instant_and_does_not_panic() {
+        let client = AnthropicNativeClient::new(
+            "https://api.anthropic.com".into(),
+            "oat-token".into(),
+            "claude-sonnet-4-5".into(),
+        );
+        let before = std::time::Instant::now();
+        let sent_at = client.log_request_start("generate_text");
+        assert!(sent_at >= before);
+    }
+
+    #[test]
+    fn log_response_headers_handles_a_response_with_no_rate_limit_headers() {
+        let client = AnthropicNativeClient::new(
+            "https://api.anthropic.com".into(),
+            "oat-token".into(),
+            "claude-sonnet-4-5".into(),
+        );
+        let sent_at = std::time::Instant::now();
+        let headers = reqwest::header::HeaderMap::new();
+        // Must not panic even though every header lookup misses.
+        client.log_response_headers(reqwest::StatusCode::OK, sent_at, &headers);
+    }
+
+    #[test]
+    fn log_response_headers_handles_a_429_with_full_rate_limit_headers() {
+        let client = AnthropicNativeClient::new(
+            "https://api.anthropic.com".into(),
+            "oat-token".into(),
+            "claude-sonnet-4-5".into(),
+        );
+        let sent_at = std::time::Instant::now();
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("anthropic-ratelimit-requests-limit", "50".parse().unwrap());
+        headers.insert("anthropic-ratelimit-requests-remaining", "0".parse().unwrap());
+        headers
+            .insert("anthropic-ratelimit-requests-reset", "2026-01-01T00:00:00Z".parse().unwrap());
+        headers.insert("retry-after", "30".parse().unwrap());
+        headers.insert("request-id", "req_test123".parse().unwrap());
+        // Must not panic with every header present.
+        client.log_response_headers(reqwest::StatusCode::TOO_MANY_REQUESTS, sent_at, &headers);
+    }
 
     // ========================================================================
     // Constructor tests
