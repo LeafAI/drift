@@ -1220,15 +1220,54 @@ impl SessionManager {
     /// `created_at`), and message count. Used by `session/list`'s ACP
     /// handler, which needs all of this and would otherwise have to re-open
     /// every session's `SessionStore` a second time to get it.
+    ///
+    /// Scoped to this manager's own project only (its `project_name` at
+    /// construction, derived from the cwd the process was started in) --
+    /// see [`Self::list_all_persisted_session_entries`] for every project
+    /// under `base_dir`.
     pub async fn list_persisted_session_entries(&self) -> Result<Vec<SessionListEntry>, CoreError> {
         let Some(config) = self.persistence.as_ref() else {
             return Ok(Vec::new());
         };
+        Self::list_project_session_entries(&config.base_dir, &config.project_name)
+    }
 
-        let ids = SessionStore::list_sessions(&config.base_dir, &config.project_name)?;
+    /// Like [`list_persisted_session_entries`](Self::list_persisted_session_entries),
+    /// but scans every project folder under `base_dir/sessions/`, not just
+    /// this manager's own `project_name`. Used by `session/list`'s ACP
+    /// handler when the request's `cwd` filter is omitted: per the ACP
+    /// spec, an unfiltered `session/list` lists *every* session the client
+    /// might want to resume, and a project is just an on-disk grouping by
+    /// the directory a session happened to be created from -- not a scope
+    /// a client should have to already know about to discover a session in
+    /// a different one. Returns an empty Vec when persistence is not
+    /// configured or the `sessions/` directory does not exist yet.
+    pub async fn list_all_persisted_session_entries(
+        &self,
+    ) -> Result<Vec<SessionListEntry>, CoreError> {
+        let Some(config) = self.persistence.as_ref() else {
+            return Ok(Vec::new());
+        };
+        let mut entries = Vec::new();
+        for project_name in SessionStore::list_projects(&config.base_dir)? {
+            entries.extend(Self::list_project_session_entries(&config.base_dir, &project_name)?);
+        }
+        Ok(entries)
+    }
+
+    /// Shared implementation behind
+    /// [`list_persisted_session_entries`](Self::list_persisted_session_entries)
+    /// and [`list_all_persisted_session_entries`](Self::list_all_persisted_session_entries):
+    /// lists every session under one specific `(base_dir, project_name)`
+    /// pair.
+    fn list_project_session_entries(
+        base_dir: &std::path::Path,
+        project_name: &str,
+    ) -> Result<Vec<SessionListEntry>, CoreError> {
+        let ids = SessionStore::list_sessions(base_dir, project_name)?;
         let mut entries = Vec::with_capacity(ids.len());
         for id in ids {
-            let store = SessionStore::new(&config.base_dir, &config.project_name, &id)?;
+            let store = SessionStore::new(base_dir, project_name, &id)?;
             let Ok(metadata) = store.load_metadata() else {
                 continue;
             };
@@ -2579,6 +2618,56 @@ steps:
     async fn list_persisted_session_entries_without_persistence_is_empty() {
         let manager = SessionManager::new();
         let entries = manager.list_persisted_session_entries().await.unwrap();
+        assert!(entries.is_empty());
+    }
+
+    // ========================================================================
+    // list_all_persisted_session_entries tests (session/list with no cwd)
+    // ========================================================================
+
+    #[tokio::test]
+    async fn list_all_persisted_session_entries_spans_every_project_under_base_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager_a =
+            SessionManager::with_persistence(dir.path().to_path_buf(), "project-a".to_string());
+        manager_a.create_session_with_id("session-in-a", "Session A".to_string()).await;
+        let manager_b =
+            SessionManager::with_persistence(dir.path().to_path_buf(), "project-b".to_string());
+        manager_b.create_session_with_id("session-in-b", "Session B".to_string()).await;
+
+        // Either manager, scoped only to its own project, must NOT see the
+        // other project's session -- the cross-project scan is a distinct
+        // method, not a change to the existing per-project one.
+        let a_only = manager_a.list_persisted_session_entries().await.unwrap();
+        assert_eq!(a_only.len(), 1);
+        assert_eq!(a_only[0].metadata.id, "session-in-a");
+
+        // Calling the cross-project scan from EITHER manager must return
+        // BOTH sessions: which manager it's called on only matters for
+        // `base_dir`, not which project's sessions come back.
+        let all_from_a = manager_a.list_all_persisted_session_entries().await.unwrap();
+        let all_from_b = manager_b.list_all_persisted_session_entries().await.unwrap();
+        for all in [&all_from_a, &all_from_b] {
+            assert_eq!(all.len(), 2, "must include sessions from both projects: {all:?}");
+            assert!(all.iter().any(|e| e.metadata.id == "session-in-a"));
+            assert!(all.iter().any(|e| e.metadata.id == "session-in-b"));
+        }
+    }
+
+    #[tokio::test]
+    async fn list_all_persisted_session_entries_without_persistence_is_empty() {
+        let manager = SessionManager::new();
+        let entries = manager.list_all_persisted_session_entries().await.unwrap();
+        assert!(entries.is_empty());
+    }
+
+    #[tokio::test]
+    async fn list_all_persisted_session_entries_is_empty_when_nothing_ever_persisted() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager =
+            SessionManager::with_persistence(dir.path().to_path_buf(), "project-a".to_string());
+        // No session ever created: base_dir/sessions/ doesn't exist yet.
+        let entries = manager.list_all_persisted_session_entries().await.unwrap();
         assert!(entries.is_empty());
     }
 

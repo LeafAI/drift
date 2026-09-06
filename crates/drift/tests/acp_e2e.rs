@@ -1206,6 +1206,150 @@ async fn acp_binary_session_list_reports_per_session_cwd_updated_at_and_meta() {
     let _ = child.kill().await;
 }
 
+/// Proves `session/list` with `cwd` omitted lists sessions across EVERY
+/// project folder on disk, not just the one derived from the calling
+/// process's own launch directory -- while `session/list` WITH `cwd` given
+/// stays scoped to that one project, filtered by matching session cwd,
+/// exactly as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_binary_session_list_without_cwd_spans_every_project() {
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(chat_completion_body(MOCK_REPLY)))
+        .mount(&mock)
+        .await;
+
+    let home = TempDir::new().unwrap();
+    write_config(home.path(), &mock.uri());
+
+    // Two distinct PROCESS launch directories -- each becomes a distinct
+    // on-disk project folder under ~/.drift/sessions/, since the project
+    // name is derived from the process's own cwd, not the ACP session's
+    // `cwd` field.
+    let project_a_dir = TempDir::new().unwrap();
+    let project_a_cwd = project_a_dir.path().to_str().expect("temp path is utf-8").to_string();
+    let project_b_dir = TempDir::new().unwrap();
+    let project_b_cwd = project_b_dir.path().to_str().expect("temp path is utf-8").to_string();
+
+    // --- Process 1, launched from project A's directory: create session A. ---
+    let session_a = {
+        let mut child = spawn_drift_persistent_with_cwd(home.path(), &project_a_cwd, None);
+        let mut stdin = child.stdin.take().expect("stdin");
+        let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+        send(
+            &mut stdin,
+            1,
+            "initialize",
+            json!({ "protocolVersion": 1, "clientCapabilities": {} }),
+        )
+        .await;
+        let _: Value = read_until(&mut reader, |v, _| {
+            (v.get("id") == Some(&json!(1))).then(|| v.get("result").cloned())?
+        })
+        .await;
+        send(&mut stdin, 2, "session/new", json!({ "cwd": project_a_cwd, "mcpServers": [] })).await;
+        let result: Value = read_until(&mut reader, |v, _| {
+            (v.get("id") == Some(&json!(2))).then(|| v.get("result").cloned())?
+        })
+        .await;
+        let session_a = result["sessionId"].as_str().expect("sessionId").to_string();
+        drop(stdin);
+        let _ = child.kill().await;
+        session_a
+    };
+
+    // Session IDs are second-precision timestamps, de-duplicated only
+    // within a single process (see `next_session_id`'s doc) -- two
+    // separate processes started in the same wall-clock second can
+    // independently generate the identical id. A short sleep guarantees
+    // session B gets a distinct id from session A, which this test's
+    // assertions rely on to tell the two apart.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    // --- Process 2, launched from project B's directory: create session B. ---
+    let session_b = {
+        let mut child = spawn_drift_persistent_with_cwd(home.path(), &project_b_cwd, None);
+        let mut stdin = child.stdin.take().expect("stdin");
+        let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+        send(
+            &mut stdin,
+            1,
+            "initialize",
+            json!({ "protocolVersion": 1, "clientCapabilities": {} }),
+        )
+        .await;
+        let _: Value = read_until(&mut reader, |v, _| {
+            (v.get("id") == Some(&json!(1))).then(|| v.get("result").cloned())?
+        })
+        .await;
+        send(&mut stdin, 2, "session/new", json!({ "cwd": project_b_cwd, "mcpServers": [] })).await;
+        let result: Value = read_until(&mut reader, |v, _| {
+            (v.get("id") == Some(&json!(2))).then(|| v.get("result").cloned())?
+        })
+        .await;
+        let session_b = result["sessionId"].as_str().expect("sessionId").to_string();
+        drop(stdin);
+        let _ = child.kill().await;
+        session_b
+    };
+    assert_ne!(
+        session_a, session_b,
+        "the 1s sleep above must have produced distinct ids; if this fails, every \
+         session_a/session_b comparison below is meaningless"
+    );
+
+    // --- Process 3, launched from project A's directory again: session/list
+    // with no cwd must report BOTH sessions, from BOTH project folders. ---
+    let mut child = spawn_drift_persistent_with_cwd(home.path(), &project_a_cwd, None);
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+    send(&mut stdin, 1, "initialize", json!({ "protocolVersion": 1, "clientCapabilities": {} }))
+        .await;
+    let _: Value = read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(1))).then(|| v.get("result").cloned())?
+    })
+    .await;
+
+    send(&mut stdin, 2, "session/list", json!({})).await;
+    let unfiltered: Value = read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(2))).then(|| v.get("result").cloned())?
+    })
+    .await;
+    let unfiltered_sessions = unfiltered["sessions"].as_array().expect("sessions array");
+    assert!(
+        unfiltered_sessions.iter().any(|s| s["sessionId"] == session_a),
+        "session/list with no cwd must include session A from project A's folder: \
+         {unfiltered_sessions:?}"
+    );
+    assert!(
+        unfiltered_sessions.iter().any(|s| s["sessionId"] == session_b),
+        "session/list with no cwd must include session B from project B's folder, even though \
+         this process was launched from project A's directory: {unfiltered_sessions:?}"
+    );
+
+    // session/list WITH cwd stays scoped to this process's own project
+    // (project A) and its own cwd filter -- session B must NOT appear.
+    send(&mut stdin, 3, "session/list", json!({ "cwd": project_a_cwd })).await;
+    let filtered: Value = read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(3))).then(|| v.get("result").cloned())?
+    })
+    .await;
+    let filtered_sessions = filtered["sessions"].as_array().expect("sessions array");
+    assert!(
+        filtered_sessions.iter().any(|s| s["sessionId"] == session_a),
+        "session/list with cwd=project_a_cwd must still include session A"
+    );
+    assert!(
+        !filtered_sessions.iter().any(|s| s["sessionId"] == session_b),
+        "session/list with a cwd filter must stay scoped to this process's own project, never \
+         reaching into project B's folder: {filtered_sessions:?}"
+    );
+
+    drop(stdin);
+    let _ = child.kill().await;
+}
+
 /// Proves `session/delete` permanently removes a session -- both from a
 /// subsequent `session/list` and from disk entirely -- unlike
 /// `session/close`, which deliberately leaves a session restorable. Also

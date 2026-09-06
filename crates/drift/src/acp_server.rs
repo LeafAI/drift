@@ -2481,6 +2481,18 @@ impl AcpServer {
     ///    ignored entirely (the `_req` parameter name even flagged it as
     ///    intentionally unused).
     ///
+    /// Scope when `req.cwd` is omitted: every session across every project
+    /// folder on disk (`~/.drift/sessions/*/`), not just this process's own
+    /// project (derived from the directory it was launched in) -- an
+    /// unfiltered `session/list` is meant to surface every session a client
+    /// might want to resume, and which project directory a session happens
+    /// to be grouped under is an on-disk implementation detail the client
+    /// shouldn't need to already know just to discover it. When `req.cwd`
+    /// IS given, scope narrows back to this process's own project, filtered
+    /// to sessions whose own persisted cwd matches it exactly -- a client
+    /// naming a specific working directory is asking about that directory,
+    /// not every project on disk.
+    ///
     /// Also attaches a per-session `_meta` via `SessionInfo::meta`, kept
     /// field-for-field consistent with `session/load`/`session/resume`'s
     /// `build_session_metadata_meta` wherever the same data is derivable
@@ -2499,7 +2511,22 @@ impl AcpServer {
         responder: agent_client_protocol::Responder<ListSessionsResponse>,
     ) {
         let process_cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-        let sessions = match state.session_manager.list_persisted_session_entries().await {
+        // No `cwd` filter: list every session across every project on disk
+        // (per the ACP spec, an unfiltered session/list should surface
+        // every session a client might want to resume -- the project a
+        // session happens to be grouped under on disk is an implementation
+        // detail, not a scope the client should need to already know to
+        // discover it). A `cwd` filter narrows to this process's own
+        // project, matching only sessions whose own persisted cwd equals
+        // it -- unchanged from before, since a client supplying a specific
+        // `cwd` is asking about sessions from that one working directory,
+        // not every project on disk.
+        let entries_result = if req.cwd.is_some() {
+            state.session_manager.list_persisted_session_entries().await
+        } else {
+            state.session_manager.list_all_persisted_session_entries().await
+        };
+        let sessions = match entries_result {
             Ok(entries) => {
                 let mut infos = Vec::with_capacity(entries.len());
                 for entry in entries {
