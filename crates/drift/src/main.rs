@@ -621,64 +621,24 @@ async fn run_acp(args: AcpArgs) -> Result<(), Box<dyn Error>> {
     // `profiles:` list applies by default; CLI `--profiles` are merged after
     // it and win on field collisions.
     let provider_name = cfg.resolve_provider(args.provider.as_deref());
-    let (profile_http_proxy, profile_https_proxy, profile_env) =
+    let (_profile_http_proxy, _profile_https_proxy, profile_env) =
         cfg.resolve_provider_profiles(&provider_name, &args.profiles)?;
     for (k, v) in &profile_env {
         // SAFETY: called early in startup before any threads read these vars.
         unsafe { std::env::set_var(k, v) };
     }
-    let provider_type = cfg
-        .providers
-        .get(&provider_name)
-        .map(|pc| pc.effective_type(&provider_name))
-        .unwrap_or_else(|| provider_name.clone());
-    let model = cfg.resolve_model(&provider_name, args.model.as_deref());
-    let api_key = cfg.resolve_api_key(&provider_name, args.api_key.as_deref());
-    let base_url = cfg.resolve_base_url(&provider_name, args.base_url.as_deref());
-    let stream_include_usage =
-        cfg.providers.get(&provider_name).map(|pc| pc.stream_include_usage).unwrap_or(false);
-    let context_window = cfg.providers.get(&provider_name).and_then(|pc| pc.context_window);
 
     tracing::info!("Starting Drift ACP server...");
-    tracing::info!("Provider: {}, Model: {}", provider_name, model);
     tracing::info!("Loop: {:?}", args.r#loop);
 
-    let mut provider_config = DriftProviderConfig::new(provider_type, model)
-        .with_stream_include_usage(stream_include_usage)
-        .with_flatten_tool_messages(
-            cfg.providers.get(&provider_name).map(|pc| pc.flatten_tool_messages).unwrap_or(false),
-        );
-    if let Some(cw) = context_window {
-        provider_config = provider_config.with_context_window(cw);
-    }
-    if let Some(mt) = cfg.providers.get(&provider_name).and_then(|pc| pc.max_tokens) {
-        provider_config = provider_config.with_max_tokens(mt);
-    }
-
-    if let Some(k) = api_key {
-        provider_config = provider_config.with_api_key(k);
-    }
-
-    if let Some(url) = base_url {
-        provider_config = provider_config.with_base_url(url);
-    }
-
-    if let Some(auth_type) = cfg.providers.get(&provider_name).and_then(|p| p.auth_type.clone()) {
-        provider_config = provider_config.with_auth_type(auth_type);
-    }
-    if let Some(beta) = cfg.providers.get(&provider_name).and_then(|p| p.anthropic_beta.clone()) {
-        provider_config = provider_config.with_anthropic_beta(beta);
-    }
-    if let Some(rrc) = cfg.providers.get(&provider_name).and_then(|p| p.requires_reasoning_content)
-    {
-        provider_config = provider_config.with_requires_reasoning_content(rrc);
-    }
-    if let Some(ref url) = profile_http_proxy {
-        provider_config = provider_config.with_http_proxy(url);
-    }
-    if let Some(ref url) = profile_https_proxy {
-        provider_config = provider_config.with_https_proxy(url);
-    }
+    let provider_config = cfg.build_provider_config_for_named_provider(
+        &provider_name,
+        args.model.as_deref(),
+        args.api_key.as_deref(),
+        args.base_url.as_deref(),
+        &args.profiles,
+    )?;
+    tracing::info!("Provider: {}, Model: {}", provider_name, provider_config.model);
 
     let workflow_definition = match args.r#loop.as_deref() {
         Some(loop_name) => match WorkflowLoader::new().load(loop_name) {
@@ -757,6 +717,7 @@ async fn run_acp(args: AcpArgs) -> Result<(), Box<dyn Error>> {
         cfg.resolved_tool_result_max_inline_bytes(),
         hooks_config,
         std::time::Duration::from_secs(cfg.resolved_tool_timeout_secs()),
+        std::sync::Arc::new(cfg.clone()),
     )
     .map_err(|e| format!("Failed to create ACP server: {}", e))?;
 
@@ -924,6 +885,7 @@ async fn run_loops(args: LoopsArgs) -> Result<(), Box<dyn Error>> {
             cfg.resolved_tool_result_max_inline_bytes(),
             hooks_config,
             std::time::Duration::from_secs(cfg.resolved_tool_timeout_secs()),
+            std::sync::Arc::new(cfg.clone()),
         )
         .map_err(|e| format!("Failed to create ACP server: {}", e))?;
 

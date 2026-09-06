@@ -352,6 +352,17 @@ pub struct ServerState {
     /// [`AcpServer::effective_provider`] rather than reading `state.provider`
     /// directly, so a switch for one session never affects any other.
     pub(crate) provider_overrides: ProviderOverrides,
+    /// The parsed `config.yaml` this server started with, retained so a
+    /// runtime code path can resolve a *named* `providers:` entry into a
+    /// [`drift_provider::DriftProviderConfig`] after startup -- currently
+    /// only the `delegate` tool, which accepts an optional `provider` name
+    /// and resolves it via
+    /// [`crate::config::DriftConfig::build_provider_config_for_named_provider`],
+    /// the same function process startup itself uses. `Arc` because this is
+    /// shared, read-only config data with no need for interior mutability
+    /// (unlike `provider_overrides`, nothing installs a *new* named
+    /// provider at runtime -- only `config.yaml` entries are ever named).
+    pub(crate) config: Arc<crate::config::DriftConfig>,
 }
 
 /// One session's `provider/set`-installed override: the swapped-in
@@ -1322,6 +1333,7 @@ impl AcpServer {
         tool_result_max_inline_bytes: usize,
         hooks: drift_tools::hooks_config::HooksConfig,
         default_tool_timeout: Duration,
+        config: Arc<crate::config::DriftConfig>,
     ) -> AcpServerResult<Self> {
         let context_window = provider_config.context_window.unwrap_or(0) as u64;
         let model = provider_config.model.clone();
@@ -1363,6 +1375,7 @@ impl AcpServer {
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
             provider_overrides: Default::default(),
+            config,
         };
 
         Ok(Self { state })
@@ -3009,6 +3022,57 @@ impl AcpServer {
             return;
         }
 
+        // Passthrough steering: while this session's chat is attached to a
+        // delegation (`/delegate <id>`), an ordinary prompt is NOT a new
+        // turn on this session at all -- it's forwarded into that
+        // delegation's own mailbox so its background tool-calling loop
+        // picks it up between turns (see `spawn_delegate`'s doc), and this
+        // session's own turn is skipped entirely. `/delegate exit` (handled
+        // by the slash-command interception above, since it starts with
+        // `/`) is the only way back to this session's own chat -- checked
+        // here, after that interception, so `/delegate exit` itself is
+        // never mistakenly forwarded into the delegation's mailbox instead
+        // of being handled.
+        if let Some(focused_id) = state.session_manager.get_focused_delegation(&session_id).await {
+            let reply = match state.session_manager.get_delegation(&session_id, &focused_id).await {
+                Some(deleg) => match deleg.mailbox_tx.send(Message::User(raw_prompt_text.into())) {
+                    Ok(()) => format!(
+                        "(Forwarded to delegation `{focused_id}`. Use /delegate exit to return \
+                         to this session's own chat.)"
+                    ),
+                    Err(_) => {
+                        // The delegation's background loop already exited
+                        // (its receiver was dropped) -- most likely it
+                        // finished or was cancelled between the last
+                        // /delegate list and this prompt. Clear focus
+                        // automatically rather than silently forwarding
+                        // into a mailbox nobody is listening to anymore.
+                        state.session_manager.set_focused_delegation(&session_id, None).await;
+                        format!(
+                            "(Delegation `{focused_id}` is no longer running; detached \
+                             automatically. Your message was not sent -- send it again to \
+                             run it in this session's own chat.)"
+                        )
+                    }
+                },
+                None => {
+                    state.session_manager.set_focused_delegation(&session_id, None).await;
+                    format!("(Delegation `{focused_id}` no longer exists; detached automatically.)")
+                }
+            };
+            let notification = SessionNotification::new(
+                req.session_id.clone(),
+                SessionUpdate::AgentMessageChunk(ContentChunk::new(create_text_content_block(
+                    reply,
+                ))),
+            );
+            if let Err(e) = connection.send_notification(notification) {
+                error!("Failed to send delegation-passthrough reply: {}", e);
+            }
+            let _ = responder.respond(PromptResponse::new(StopReason::EndTurn));
+            return;
+        }
+
         // Shared by the permission prompter built later; also handed to
         // `execute_special_tool` for the model-invocable `ask_user` tool.
         //
@@ -4492,6 +4556,98 @@ impl AcpServer {
                     id: tc.id.clone(),
                 }
             }
+            n if n == drift_tools::DELEGATE_TOOL_NAME => {
+                let prompt = tc.arguments.get("prompt").and_then(|v| v.as_str()).unwrap_or("");
+                if prompt.trim().is_empty() {
+                    return err_result("delegate requires a non-empty 'prompt'".to_string());
+                }
+                let provider_name =
+                    tc.arguments.get("provider").and_then(|v| v.as_str()).map(str::to_string);
+
+                let sub_id = DriftSessionId(format!("deleg-sub-{}", uuid::Uuid::new_v4()));
+                state
+                    .session_manager
+                    .create_delegation_session(&sub_id.0, "Delegation".to_string())
+                    .await;
+                if let Err(e) =
+                    state.session_manager.add_message(&sub_id, Message::User(prompt.into())).await
+                {
+                    return err_result(format!("delegate: failed to seed sub-session prompt: {e}"));
+                }
+
+                // Only install an explicit override when `provider` was
+                // given. When omitted, the sub-session simply has no entry
+                // in `provider_overrides` at all, so `effective_provider`
+                // falls back to the server default exactly like any other
+                // session with no override -- this deliberately does NOT
+                // snapshot the *parent* session's own current override,
+                // since that's a separate, session-scoped `provider/set`
+                // concern the delegate tool has no need to duplicate.
+                if let Some(name) = &provider_name {
+                    let config = match state.config.build_provider_config_for_named_provider(
+                        name,
+                        None,
+                        None,
+                        None,
+                        &[],
+                    ) {
+                        Ok(config) => config,
+                        Err(e) => {
+                            return err_result(format!(
+                                "delegate: unknown or invalid provider '{name}': {e}"
+                            ));
+                        }
+                    };
+                    let model = config.model.clone();
+                    let api_key_suffix = mask_api_key_suffix(config.api_key.as_deref());
+                    let provider = match DriftProvider::new(config) {
+                        Ok(provider) => {
+                            Arc::new(Mutex::new(provider)) as Arc<Mutex<dyn TextGenerator>>
+                        }
+                        Err(e) => {
+                            return err_result(format!(
+                                "delegate: failed to build provider '{name}': {e}"
+                            ));
+                        }
+                    };
+                    state.provider_overrides.lock().await.insert(
+                        sub_id.0.clone(),
+                        SessionProviderOverride { provider, model, api_key_suffix },
+                    );
+                }
+
+                let (deleg_id, cancel_token, mailbox_rx, queue) = state
+                    .session_manager
+                    .register_delegation(
+                        session_id,
+                        sub_id.clone(),
+                        prompt.to_string(),
+                        provider_name.clone(),
+                    )
+                    .await;
+                Self::spawn_delegate(
+                    state.clone(),
+                    session_id.clone(),
+                    sub_id.clone(),
+                    deleg_id.clone(),
+                    cancel_token,
+                    mailbox_rx,
+                    queue,
+                );
+                ToolResult {
+                    name: tc.name.clone(),
+                    content: serde_json::json!({
+                        "status": "started",
+                        "delegation_id": deleg_id,
+                        "sub_session_id": sub_id.0,
+                        "note": "Running in the background as its own multi-turn session; \
+                                 use /delegate <id> to check on or attach to it, or /delegate \
+                                 to list every delegation this session has started."
+                    }),
+                    is_error: false,
+                    id: tc.id.clone(),
+                }
+            }
             _ => err_result(format!("not a special tool: {}", tc.name)),
         }
     }
@@ -5122,6 +5278,113 @@ impl AcpServer {
                 );
                 let _ = connection.send_notification(notification);
             }
+        });
+    }
+
+    /// Runs a `delegate` tool call's persisted sub-session in the
+    /// background: drives `run_tool_calling_loop` (the same machinery a
+    /// top-level `session/prompt` turn uses) against `sub_id` to
+    /// completion, then checks `mailbox_rx` for any user input forwarded
+    /// while it was running (via a focused `/delegate <id>`) -- a message
+    /// there means "keep going", so it's appended to the sub-session and
+    /// the loop runs again; an empty mailbox means the delegation is truly
+    /// done. Each round's final text is pushed onto the delegation's own
+    /// `queue` (drained by `/delegate <id>` on reattachment) and, when the
+    /// parent session is currently focused on this delegation, forwarded
+    /// immediately as a live notification instead of only queued.
+    fn spawn_delegate(
+        state: ServerState,
+        parent_session_id: DriftSessionId,
+        sub_id: DriftSessionId,
+        deleg_id: String,
+        cancel_token: tokio_util::sync::CancellationToken,
+        mut mailbox_rx: tokio::sync::mpsc::UnboundedReceiver<Message>,
+        queue: drift_core::delegation::DelegationQueue,
+    ) {
+        tokio::spawn(async move {
+            let (final_status, final_summary) = loop {
+                let turn_result = tokio::select! {
+                    result = Self::run_tool_calling_loop(
+                        state.clone(),
+                        &sub_id,
+                        None,
+                        None,
+                        None,
+                        None,
+                    ) => result,
+                    _ = cancel_token.cancelled() => {
+                        break (
+                            drift_core::BackgroundTaskStatus::Cancelled,
+                            format!("delegate [{deleg_id}] cancelled."),
+                        );
+                    }
+                };
+
+                let rendered = match &turn_result {
+                    Ok(text) => format!("delegate [{deleg_id}]: {text}"),
+                    Err(e) => format!("delegate [{deleg_id}] failed: {e}"),
+                };
+                drift_core::delegation::push_to_delegation_queue(&queue, rendered.clone()).await;
+                let focused =
+                    state.session_manager.get_focused_delegation(&parent_session_id).await;
+                if focused.as_deref() == Some(deleg_id.as_str())
+                    && let Some(connection) = state
+                        .connections
+                        .lock()
+                        .await
+                        .get(&parent_session_id.0)
+                        .map(|(_, conn)| conn.clone())
+                {
+                    let notification = SessionNotification::new(
+                        SessionId::new(parent_session_id.0.clone()),
+                        SessionUpdate::AgentThoughtChunk(ContentChunk::new(
+                            create_text_content_block(rendered),
+                        )),
+                    );
+                    let _ = connection.send_notification(notification);
+                }
+
+                if let Err(e) = turn_result {
+                    break (
+                        drift_core::BackgroundTaskStatus::Failed,
+                        format!("delegate [{deleg_id}] failed: {e}"),
+                    );
+                }
+
+                match mailbox_rx.try_recv() {
+                    Ok(followup) => {
+                        if let Err(e) = state.session_manager.add_message(&sub_id, followup).await {
+                            tracing::warn!(
+                                "delegate [{deleg_id}]: failed to append forwarded message: {}",
+                                e
+                            );
+                            break (
+                                drift_core::BackgroundTaskStatus::Failed,
+                                format!(
+                                    "delegate [{deleg_id}] failed to receive forwarded message: {e}"
+                                ),
+                            );
+                        }
+                        continue;
+                    }
+                    Err(_) => {
+                        break (
+                            drift_core::BackgroundTaskStatus::Completed,
+                            format!("delegate [{deleg_id}] finished."),
+                        );
+                    }
+                }
+            };
+
+            state
+                .session_manager
+                .complete_delegation(
+                    &parent_session_id,
+                    &deleg_id,
+                    final_status,
+                    Some(final_summary),
+                )
+                .await;
         });
     }
 
@@ -6098,6 +6361,17 @@ impl AcpServer {
                 drift_tools::SESSION_INFO_UPDATE_TOOL_NAME.to_string(),
                 drift_tools::session_info_update_tool_description().to_string(),
                 session_info_update_schema,
+                |_input| Ok(serde_json::json!({ "note": "intercepted" }).to_string()),
+            ));
+        }
+        if filter.is_none_or(|names| names.iter().any(|n| n == drift_tools::DELEGATE_TOOL_NAME)) {
+            let delegate_schema: schemars::Schema =
+                serde_json::from_value(drift_tools::delegate_tool_schema())
+                    .expect("delegate schema is valid");
+            tool_list.add_tool(drift_provider::create_aisdk_tool(
+                drift_tools::DELEGATE_TOOL_NAME.to_string(),
+                drift_tools::delegate_tool_description().to_string(),
+                delegate_schema,
                 |_input| Ok(serde_json::json!({ "note": "intercepted" }).to_string()),
             ));
         }
@@ -7489,6 +7763,7 @@ mod tests {
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
             provider_overrides: Default::default(),
+            config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
 
         let err = AcpServer::run_tool_calling_loop(state, &sid, None, None, None, None)
@@ -7563,6 +7838,7 @@ mod tests {
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
             provider_overrides: Default::default(),
+            config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
 
         let out =
@@ -7646,6 +7922,7 @@ mod tests {
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
             provider_overrides: Default::default(),
+            config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
 
         let n = AcpServer::compact_once(&state, &sid, 2, &None).await.unwrap();
@@ -7736,6 +8013,7 @@ mod tests {
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
             provider_overrides: Default::default(),
+            config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
 
         let compact_sid = sid.clone();
@@ -7820,6 +8098,7 @@ mod tests {
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
             provider_overrides: Default::default(),
+            config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
 
         let res = AcpServer::run_tool_calling_loop(state, &sid, None, None, None, None).await;
@@ -7879,6 +8158,7 @@ mod tests {
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
             provider_overrides: Default::default(),
+            config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
         (state, sid)
     }
@@ -8294,6 +8574,7 @@ mod tests {
             crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             Default::default(),
             Duration::from_secs(30),
+            std::sync::Arc::new(crate::config::DriftConfig::default()),
         )
         .unwrap();
         assert!(server.list_tools().is_empty());
@@ -8323,6 +8604,7 @@ mod tests {
             crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             Default::default(),
             Duration::from_secs(30),
+            std::sync::Arc::new(crate::config::DriftConfig::default()),
         )
         .unwrap();
         let tools = server.list_tools();
@@ -8353,6 +8635,7 @@ mod tests {
             crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             Default::default(),
             Duration::from_secs(30),
+            std::sync::Arc::new(crate::config::DriftConfig::default()),
         )
         .unwrap();
         let state = server.state();
@@ -9522,6 +9805,7 @@ mod tests {
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
             provider_overrides: Default::default(),
+            config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
 
         let session_id = DriftSessionId("eval-test-session".to_string());
@@ -9587,6 +9871,7 @@ mod tests {
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
             provider_overrides: Default::default(),
+            config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
 
         let session_id = DriftSessionId("eval-test-not-met".to_string());
@@ -9652,6 +9937,7 @@ mod tests {
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
             provider_overrides: Default::default(),
+            config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
 
         let session_id = DriftSessionId("eval-custom-prompt".to_string());
@@ -9720,6 +10006,7 @@ mod tests {
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
             provider_overrides: Default::default(),
+            config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
 
         let session_id = DriftSessionId("eval-no-tool-calls-true".to_string());
@@ -9787,6 +10074,7 @@ mod tests {
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
             provider_overrides: Default::default(),
+            config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
 
         let session_id = DriftSessionId("eval-no-tool-calls-false".to_string());
@@ -9884,6 +10172,7 @@ mod tests {
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
             provider_overrides: Default::default(),
+            config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
 
         let yaml = r#"
@@ -10013,6 +10302,7 @@ steps:
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
             provider_overrides: Default::default(),
+            config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
 
         // Verify the session has the workflow
@@ -10065,6 +10355,7 @@ steps:
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
             provider_overrides: Default::default(),
+            config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         }
     }
 
@@ -10316,6 +10607,7 @@ steps:
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
             provider_overrides: Default::default(),
+            config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
         AcpServer::ensure_session(&state, "sess-inject").await;
         let msgs =
@@ -10364,6 +10656,7 @@ steps:
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
             provider_overrides: Default::default(),
+            config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
 
         let default_prompt = AcpServer::build_default_system_prompt(&state).await;
@@ -10434,6 +10727,7 @@ steps:
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
             provider_overrides: Default::default(),
+            config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
         AcpServer::ensure_session(&state, "sess-wf-inject").await;
         let msgs = session_manager
@@ -10631,6 +10925,7 @@ steps:
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
             provider_overrides: Default::default(),
+            config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
 
         let yaml = r#"
@@ -10746,6 +11041,7 @@ steps:
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
             provider_overrides: Default::default(),
+            config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
 
         let yaml = r#"
@@ -10877,6 +11173,7 @@ steps:
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
             provider_overrides: Default::default(),
+            config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
 
         let session_id = DriftSessionId("globals-tools-test".to_string());
@@ -10962,6 +11259,7 @@ steps:
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
             provider_overrides: Default::default(),
+            config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
 
         let session_id = DriftSessionId("globals-max-iter-test".to_string());
@@ -11050,6 +11348,7 @@ steps:
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
             provider_overrides: Default::default(),
+            config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
 
         let session_id = DriftSessionId("execute-step-globals-test".to_string());
@@ -11133,6 +11432,7 @@ steps:
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
             provider_overrides: Default::default(),
+            config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
 
         let session_id = DriftSessionId("init-adds-messages".to_string());
@@ -11196,6 +11496,7 @@ steps:
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
             provider_overrides: Default::default(),
+            config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
 
         let session_id = DriftSessionId("init-custom-system-prompt".to_string());
@@ -11888,6 +12189,7 @@ steps:
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
             provider_overrides: Default::default(),
+            config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         }
     }
 
@@ -12029,6 +12331,7 @@ steps:
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
             provider_overrides: Default::default(),
+            config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
 
         let tool_list = AcpServer::build_llm_tool_list(&state, None, SessionContext::test()).await;
@@ -12086,6 +12389,7 @@ steps:
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
             provider_overrides: Default::default(),
+            config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         }
     }
 
@@ -13546,6 +13850,7 @@ steps:
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
             provider_overrides: Default::default(),
+            config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
 
         let summarized = AcpServer::compact_once(&state, &sid, 2, &None).await.unwrap();
@@ -13721,6 +14026,7 @@ steps:
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
             provider_overrides: Default::default(),
+            config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
 
         let stdio = McpServer::Stdio(
@@ -14103,6 +14409,7 @@ steps:
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
             provider_overrides: Default::default(),
+            config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
 
         let session_id = DriftSessionId("parent-session".to_string());
@@ -14162,6 +14469,7 @@ steps:
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
             provider_overrides: Default::default(),
+            config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
 
         let session_id = DriftSessionId("parent-cleanup".to_string());
@@ -14213,6 +14521,7 @@ steps:
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
             provider_overrides: Default::default(),
+            config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
 
         let step = drift_core::workflow::Step {
@@ -14263,6 +14572,7 @@ steps:
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
             provider_overrides: Default::default(),
+            config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
 
         let session_id = DriftSessionId("parent-session-error".to_string());
@@ -14316,6 +14626,7 @@ steps:
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
             provider_overrides: Default::default(),
+            config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
 
         let session_id = DriftSessionId("parent-session-timeout".to_string());
@@ -14385,6 +14696,7 @@ steps:
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
             provider_overrides: Default::default(),
+            config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
 
         let session_id = DriftSessionId("parent-session-empty".to_string());
@@ -14443,6 +14755,7 @@ steps:
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
             provider_overrides: Default::default(),
+            config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
 
         let session_id = DriftSessionId("parent-session-sys".to_string());
@@ -14502,6 +14815,7 @@ steps:
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
             provider_overrides: Default::default(),
+            config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
 
         let session_id = DriftSessionId("parent-session-default-timeout".to_string());
@@ -14563,6 +14877,7 @@ steps:
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
             provider_overrides: Default::default(),
+            config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
 
         let session_id = DriftSessionId("parent-session-tools".to_string());
@@ -14621,6 +14936,7 @@ steps:
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
             provider_overrides: Default::default(),
+            config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
 
         let session_id = DriftSessionId("parent-session-whitespace".to_string());
@@ -14674,6 +14990,7 @@ steps:
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
             provider_overrides: Default::default(),
+            config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
 
         // Verify session does NOT exist before pre-restore
@@ -14715,6 +15032,7 @@ steps:
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
             provider_overrides: Default::default(),
+            config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
 
         // Should not panic or create any sessions
@@ -14750,6 +15068,7 @@ steps:
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
             provider_overrides: Default::default(),
+            config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
 
         // Create session in memory first
@@ -14800,6 +15119,7 @@ steps:
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
             provider_overrides: Default::default(),
+            config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
 
         let sid = DriftSessionId("never-created".to_string());
@@ -14841,6 +15161,7 @@ steps:
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
             provider_overrides: Default::default(),
+            config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
 
         state.session_manager.create_session_with_id("live-session", "Existing".to_string()).await;
@@ -14871,6 +15192,7 @@ steps:
             crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             Default::default(),
             Duration::from_secs(30),
+            std::sync::Arc::new(crate::config::DriftConfig::default()),
         )
         .unwrap();
         assert_eq!(server.state().preload_session_id, Some("my-session".to_string()));
@@ -14899,6 +15221,7 @@ steps:
             crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             Default::default(),
             Duration::from_secs(30),
+            std::sync::Arc::new(crate::config::DriftConfig::default()),
         )
         .unwrap();
         assert_eq!(server.state().preload_session_id, None);
@@ -14989,6 +15312,7 @@ steps:
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
             provider_overrides: Default::default(),
+            config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
 
         let session_id = DriftSessionId("capture-test".to_string());
@@ -15073,6 +15397,7 @@ steps:
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
             provider_overrides: Default::default(),
+            config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
         let session_id = DriftSessionId("usage-test".to_string());
         state.session_manager.create_session_with_id(&session_id.0, "t".to_string()).await;
@@ -15156,6 +15481,7 @@ steps:
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
             provider_overrides: Default::default(),
+            config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
 
         let token = CancelToken::default();
@@ -15227,6 +15553,7 @@ steps:
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
             provider_overrides: Default::default(),
+            config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
         let session_id = DriftSessionId("cancel-mid-turn".to_string());
         session_manager.create_session_with_id(&session_id.0, "t".to_string()).await;
@@ -15316,6 +15643,7 @@ steps:
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
             provider_overrides: Default::default(),
+            config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
         let session_id = DriftSessionId("toolcall-notif-test".to_string());
         state.session_manager.create_session_with_id(&session_id.0, "t".to_string()).await;
@@ -15397,6 +15725,7 @@ steps:
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
             provider_overrides: Default::default(),
+            config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
         let session_id = DriftSessionId("usage-size-test".to_string());
         state.session_manager.create_session_with_id(&session_id.0, "t".to_string()).await;
@@ -15481,6 +15810,7 @@ steps:
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
             provider_overrides: Default::default(),
+            config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
         let session_id = DriftSessionId("usage-size-unset-test".to_string());
         state.session_manager.create_session_with_id(&session_id.0, "t".to_string()).await;
@@ -15991,6 +16321,7 @@ steps:
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
             provider_overrides: Default::default(),
+            config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
 
         let start = std::time::Instant::now();
@@ -16054,6 +16385,7 @@ steps:
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
             provider_overrides: Default::default(),
+            config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
 
         let start = std::time::Instant::now();
@@ -16136,6 +16468,7 @@ steps:
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
             provider_overrides: Default::default(),
+            config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
 
         let user_prompter: Option<Arc<dyn drift_tools::UserPrompter>> =
@@ -16194,6 +16527,7 @@ steps:
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
             provider_overrides: Default::default(),
+            config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
 
         let user_prompter: Option<Arc<dyn drift_tools::UserPrompter>> =
@@ -16256,6 +16590,7 @@ steps:
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
             provider_overrides: Default::default(),
+            config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
         (state, session)
     }
@@ -16563,6 +16898,115 @@ steps:
     }
 
     // ========================================================================
+    // delegate special-tool tests
+    // ========================================================================
+
+    #[tokio::test]
+    async fn delegate_starts_a_background_delegation_and_persists_the_sub_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut state, session) = make_state_with_persisted_session(dir.path()).await;
+        // Swap in a provider whose single response ends the sub-session's
+        // turn immediately (no tool calls), so the background loop
+        // completes deterministically without any real network access.
+        state.provider =
+            Arc::new(tokio::sync::Mutex::new(MockProvider::new(vec![GenerateResponse {
+                text: "done".to_string(),
+                is_finished: true,
+                ..Default::default()
+            }]))) as Arc<Mutex<dyn TextGenerator>>;
+
+        let tc = drift_provider::ToolCall {
+            id: Some("call-1".into()),
+            name: drift_tools::DELEGATE_TOOL_NAME.to_string(),
+            arguments: serde_json::json!({ "prompt": "summarize the repo" }),
+        };
+
+        let result =
+            AcpServer::execute_special_tool(&state, &session.id, &None, &None, None, &tc).await;
+
+        assert!(!result.is_error, "delegate must succeed: {:?}", result.content);
+        let deleg_id = result.content["delegation_id"].as_str().unwrap().to_string();
+        let sub_session_id = result.content["sub_session_id"].as_str().unwrap().to_string();
+        assert!(deleg_id.starts_with("deleg-"));
+        assert!(sub_session_id.starts_with("deleg-sub-"));
+
+        // Give the spawned background task a moment to run to completion.
+        for _ in 0..50 {
+            let delegations = state.session_manager.list_delegations(&session.id).await;
+            if delegations.iter().any(|d| d.status != drift_core::BackgroundTaskStatus::Running) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let delegations = state.session_manager.list_delegations(&session.id).await;
+        assert_eq!(delegations.len(), 1);
+        assert_eq!(delegations[0].id, deleg_id);
+        assert_eq!(delegations[0].status, drift_core::BackgroundTaskStatus::Completed);
+
+        // The sub-session's own prompt was actually seeded and its
+        // persisted directory lives under the nested delegations/ project.
+        let sub_messages = state
+            .session_manager
+            .get_messages(&drift_core::SessionId(sub_session_id.clone()))
+            .await
+            .unwrap();
+        assert!(!sub_messages.is_empty());
+        let expected_dir = dir
+            .path()
+            .join("sessions")
+            .join("session-info-update-test/delegations")
+            .join(&sub_session_id);
+        assert!(expected_dir.join("metadata.json").exists());
+    }
+
+    #[tokio::test]
+    async fn delegate_requires_a_non_empty_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, session) = make_state_with_persisted_session(dir.path()).await;
+
+        let tc = drift_provider::ToolCall {
+            id: Some("call-1".into()),
+            name: drift_tools::DELEGATE_TOOL_NAME.to_string(),
+            arguments: serde_json::json!({ "prompt": "   " }),
+        };
+
+        let result =
+            AcpServer::execute_special_tool(&state, &session.id, &None, &None, None, &tc).await;
+
+        assert!(result.is_error, "an empty prompt must be a structured error");
+        assert!(state.session_manager.list_delegations(&session.id).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn delegate_with_unknown_provider_name_errors_without_starting_anything() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, session) = make_state_with_persisted_session(dir.path()).await;
+
+        let tc = drift_provider::ToolCall {
+            id: Some("call-1".into()),
+            name: drift_tools::DELEGATE_TOOL_NAME.to_string(),
+            arguments: serde_json::json!({
+                "prompt": "do something",
+                "provider": "totally-not-configured-anywhere",
+            }),
+        };
+
+        let result =
+            AcpServer::execute_special_tool(&state, &session.id, &None, &None, None, &tc).await;
+
+        // `build_provider_config_for_named_provider` never fails purely on an
+        // unrecognized *name* (it falls back to treating the name itself as
+        // the provider type, exactly like process startup's own
+        // `resolve_provider`) -- constructing an actual `DriftProvider` for
+        // that fabricated type is what fails, since it has no known wire
+        // format. Either way this must surface as a structured tool error,
+        // not start a delegation.
+        assert!(result.is_error, "an unresolvable provider must be a structured error");
+        assert!(state.session_manager.list_delegations(&session.id).await.is_empty());
+    }
+
+    // ========================================================================
     // web_crawl special-tool tests
     // ========================================================================
 
@@ -16618,6 +17062,7 @@ steps:
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
             provider_overrides: Default::default(),
+            config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
 
         let start = std::time::Instant::now();
@@ -16688,6 +17133,7 @@ steps:
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
             provider_overrides: Default::default(),
+            config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
 
         // A millisecond-scale delay in place of the real [60, 86400]s range so
@@ -16801,6 +17247,7 @@ steps:
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
             provider_overrides: Default::default(),
+            config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
 
         let wakeup = ScheduledWakeup {
@@ -16895,6 +17342,7 @@ steps:
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
             provider_overrides: Default::default(),
+            config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
 
         // Simulate a pending session/prompt: token registered, guard free.
@@ -16977,6 +17425,7 @@ steps:
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
             provider_overrides: Default::default(),
+            config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
 
         let result =
@@ -17034,6 +17483,7 @@ steps:
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
             provider_overrides: Default::default(),
+            config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
         (state, session_manager, sid)
     }
@@ -17285,6 +17735,7 @@ steps:
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
             provider_overrides: Default::default(),
+            config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
 
         let (task_id, cancel_token, _progress) = session_manager
@@ -17364,6 +17815,7 @@ steps:
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
             provider_overrides: Default::default(),
+            config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
 
         let (task_id, cancel_token, _progress) = session_manager
@@ -17470,6 +17922,7 @@ steps:
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
             provider_overrides: Default::default(),
+            config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
         let session_id = DriftSessionId("ask-loop-test".to_string());
         state.session_manager.create_session_with_id(&session_id.0, "t".to_string()).await;
@@ -17571,6 +18024,7 @@ steps:
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
             provider_overrides: Default::default(),
+            config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
         let session_id = DriftSessionId("ask-mcp-reuse-test".to_string());
         state.session_manager.create_session_with_id(&session_id.0, "t".to_string()).await;
@@ -17681,6 +18135,7 @@ steps:
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
             provider_overrides: Default::default(),
+            config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
 
         let yaml = r#"
@@ -17849,6 +18304,7 @@ steps:
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
             provider_overrides: Default::default(),
+            config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
 
         let out =
@@ -17918,6 +18374,7 @@ steps:
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
             provider_overrides: Default::default(),
+            config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
 
         // A single queued response and no panic: the turn ends immediately,
@@ -17993,6 +18450,7 @@ steps:
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
             provider_overrides: Default::default(),
+            config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
 
         // The second queued response ends the turn; if drift nudged more than
@@ -18169,6 +18627,7 @@ steps:
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
             provider_overrides: Default::default(),
+            config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -18254,6 +18713,7 @@ steps:
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
             provider_overrides: Default::default(),
+            config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -18362,6 +18822,7 @@ steps:
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
             provider_overrides: Default::default(),
+            config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
 
         let started = tokio::time::Instant::now();
@@ -18437,6 +18898,7 @@ steps:
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
             provider_overrides: Default::default(),
+            config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         }
     }
 
@@ -18706,6 +19168,7 @@ steps:
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
             provider_overrides: Default::default(),
+            config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
 
         let out =
@@ -18874,6 +19337,7 @@ steps:
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
             provider_overrides: Default::default(),
+            config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
 
         let out =
