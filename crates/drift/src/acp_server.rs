@@ -4569,6 +4569,29 @@ impl AcpServer {
                     .session_manager
                     .create_delegation_session(&sub_id.0, "Delegation".to_string())
                     .await;
+                // A system message is not optional here: some providers
+                // (concretely, Anthropic's native OAuth/bearer client)
+                // require a specific identity string as the first system
+                // block for their own OAuth gate check to pass -- a
+                // request with no system block at all is rejected, and
+                // observed in practice to come back as a generic HTTP 429
+                // `rate_limit_error` rather than a clearer auth error,
+                // easily mistaken for real rate limiting. Every other
+                // session-creating path (`handle_new_session`,
+                // `ensure_system_message`) already seeds this; a
+                // delegation's sub-session is a real session too and must
+                // not skip it just because it's created programmatically
+                // rather than via `session/new`.
+                let default_system_prompt = Self::build_default_system_prompt(state).await;
+                if let Err(e) = state
+                    .session_manager
+                    .add_message(&sub_id, Message::System(default_system_prompt.as_str().into()))
+                    .await
+                {
+                    return err_result(format!(
+                        "delegate: failed to seed sub-session system prompt: {e}"
+                    ));
+                }
                 if let Err(e) =
                     state.session_manager.add_message(&sub_id, Message::User(prompt.into())).await
                 {
@@ -4615,6 +4638,29 @@ impl AcpServer {
                         SessionProviderOverride { provider, model, api_key_suffix },
                     );
                 }
+
+                // Delegations otherwise have no rate-limit resilience at
+                // all: unlike a top-level `session/prompt` turn, whose
+                // `{429}` nudge is an explicit opt-in the user configures,
+                // a delegation's sub-session is created here with no nudge
+                // configuration whatsoever, so its very first HTTP 429
+                // would be immediately fatal (see `run_tool_calling_loop`'s
+                // handling: a `RateLimited` nudge retries with capped
+                // exponential backoff forever, `None` returns the error
+                // outright). Auto-configuring it here reuses that exact
+                // same, already-tested retry machinery for every
+                // delegation without requiring separate retry logic.
+                state
+                    .session_manager
+                    .set_nudge(
+                        &sub_id,
+                        drift_core::NudgeConfig {
+                            condition: drift_core::NudgeCondition::RateLimited,
+                            prompt: "Continue the task.".to_string(),
+                            timeout_secs: None,
+                        },
+                    )
+                    .await;
 
                 let (deleg_id, cancel_token, mailbox_rx, queue) = state
                     .session_manager
@@ -5338,6 +5384,24 @@ impl AcpServer {
     /// `queue` (drained by `/delegate <id>` on reattachment) and, when the
     /// parent session is currently focused on this delegation, forwarded
     /// immediately as a live notification instead of only queued.
+    /// Derives a small, increasing delay from a delegation id's own ordinal
+    /// (`"deleg-1"` -> 0ms, `"deleg-2"` -> 300ms, `"deleg-3"` -> 600ms, ...,
+    /// capped at 2s) so several delegations started in quick succession
+    /// don't all send their first request to the same provider within
+    /// milliseconds of each other. `deleg-N`'s ordinal is 1-based and
+    /// monotonic per parent session (see
+    /// [`drift_core::SessionManager::register_delegation`]), so this
+    /// naturally spaces out a burst without needing any shared counter or
+    /// lock of its own -- purely a function of the id already assigned.
+    /// Parses defensively: an id that doesn't match `deleg-<N>` (e.g. in a
+    /// future format change) falls back to no delay rather than panicking.
+    fn delegation_stagger_delay(deleg_id: &str) -> Duration {
+        let ordinal =
+            deleg_id.strip_prefix("deleg-").and_then(|n| n.parse::<u64>().ok()).unwrap_or(1);
+        let steps = ordinal.saturating_sub(1);
+        Duration::from_millis((steps.saturating_mul(300)).min(2000))
+    }
+
     fn spawn_delegate(
         state: ServerState,
         parent_session_id: DriftSessionId,
@@ -5348,6 +5412,20 @@ impl AcpServer {
         queue: drift_core::delegation::DelegationQueue,
     ) {
         tokio::spawn(async move {
+            // Stagger each delegation's very first generation by its own
+            // ordinal: several delegations started back-to-back (e.g. two
+            // `delegate` tool calls in the same turn, or the model firing
+            // one right after another) otherwise send their first HTTP
+            // requests to the same OAuth-backed provider within
+            // milliseconds of each other -- observed in practice to
+            // trigger an immediate HTTP 429 even though the account isn't
+            // meaningfully saturated overall (see `deleg_id`'s own
+            // diagnostic logs in `anthropic_native.rs`). Only the first
+            // round is staggered; later rounds are already naturally
+            // paced by the previous round's own duration plus the mailbox
+            // check, so no further delay is added there.
+            tokio::time::sleep(Self::delegation_stagger_delay(&deleg_id)).await;
+
             let (final_status, final_summary) = loop {
                 let turn_result = tokio::select! {
                     result = Self::run_tool_calling_loop(
@@ -17041,6 +17119,16 @@ steps:
         assert!(deleg_id.starts_with("deleg-"));
         assert!(sub_session_id.starts_with("deleg-sub-"));
 
+        // The sub-session must have the RateLimited nudge auto-configured
+        // so an HTTP 429 during its own background loop retries with
+        // backoff instead of immediately failing the whole delegation --
+        // a delegation otherwise has no rate-limit resilience at all,
+        // unlike a top-level turn where this is an explicit user opt-in.
+        let sub_id = drift_core::SessionId(sub_session_id.clone());
+        let nudge =
+            state.session_manager.get_nudge(&sub_id, drift_core::NudgeCondition::RateLimited).await;
+        assert!(nudge.is_some(), "delegation sub-session must have a RateLimited nudge configured");
+
         // Give the spawned background task a moment to run to completion.
         for _ in 0..50 {
             let delegations = state.session_manager.list_delegations(&session.id).await;
@@ -17069,6 +17157,24 @@ steps:
             .join("session-info-update-test/delegations")
             .join(&sub_session_id);
         assert!(expected_dir.join("metadata.json").exists());
+
+        // A delegation's sub-session must be seeded with a system message
+        // before its user prompt -- omitting it entirely causes the
+        // Anthropic native (OAuth bearer) client to send a request with no
+        // system block at all, which that provider's backend rejects
+        // (observed as a generic HTTP 429 rate_limit_error easily
+        // mistaken for real rate limiting, rather than any concurrency or
+        // rate-limit issue).
+        assert!(
+            matches!(sub_messages.first(), Some(aisdk::core::messages::Message::System(_))),
+            "delegation sub-session's first message must be a system message, got: {:?}",
+            sub_messages.first()
+        );
+        assert!(
+            matches!(sub_messages.get(1), Some(aisdk::core::messages::Message::User(_))),
+            "delegation sub-session's second message must be the seeded user prompt, got: {:?}",
+            sub_messages.get(1)
+        );
 
         // The delegation's own conclusion must be fed back into the
         // *parent* session's own history automatically -- without this, the
@@ -17132,6 +17238,24 @@ steps:
         // not start a delegation.
         assert!(result.is_error, "an unresolvable provider must be a structured error");
         assert!(state.session_manager.list_delegations(&session.id).await.is_empty());
+    }
+
+    #[test]
+    fn delegation_stagger_delay_increases_by_ordinal_and_caps() {
+        assert_eq!(AcpServer::delegation_stagger_delay("deleg-1"), Duration::from_millis(0));
+        assert_eq!(AcpServer::delegation_stagger_delay("deleg-2"), Duration::from_millis(300));
+        assert_eq!(AcpServer::delegation_stagger_delay("deleg-3"), Duration::from_millis(600));
+        // Capped at 2s regardless of how large the ordinal grows.
+        assert_eq!(AcpServer::delegation_stagger_delay("deleg-100"), Duration::from_millis(2000));
+    }
+
+    #[test]
+    fn delegation_stagger_delay_falls_back_to_zero_for_a_malformed_id() {
+        assert_eq!(AcpServer::delegation_stagger_delay("not-a-deleg-id"), Duration::from_millis(0));
+        assert_eq!(
+            AcpServer::delegation_stagger_delay("deleg-not-a-number"),
+            Duration::from_millis(0)
+        );
     }
 
     // ========================================================================

@@ -835,8 +835,7 @@ async fn run_loops(args: LoopsArgs) -> Result<(), Box<dyn Error>> {
             provider_config = provider_config.with_api_key(k);
         }
 
-        if let Some(auth_type) = cfg.providers.get(&provider_name).and_then(|p| p.auth_type.clone())
-        {
+        if let Some(auth_type) = cfg.resolve_auth_type(&provider_name) {
             provider_config = provider_config.with_auth_type(auth_type);
         }
         if let Some(rrc) =

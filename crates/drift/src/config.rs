@@ -54,6 +54,18 @@ pub struct DriftConfig {
     #[serde(default)]
     pub providers: HashMap<String, ProviderConfig>,
 
+    /// Named credentials, referenced from `providers:` entries via
+    /// `credential: <name>`. Splitting the credential (api key, auth type,
+    /// concurrency policy) out from the provider entry (type, model,
+    /// everything else) lets several provider entries that are actually
+    /// the same underlying account/token -- e.g. different model aliases
+    /// against one Claude subscription OAuth token -- share one
+    /// `max_concurrency` setting by construction, instead of each entry
+    /// having to repeat and keep in sync its own copy of the same
+    /// `concurrency_key` string. See [`CredentialConfig`].
+    #[serde(default)]
+    pub credentials: HashMap<String, CredentialConfig>,
+
     /// Named profiles for environment-level configuration (proxy, env vars).
     /// Applied via --profiles CLI flag; merged left-to-right.
     #[serde(default)]
@@ -321,6 +333,45 @@ pub struct SecurityConfig {
     pub http_proxy: Option<String>,
 }
 
+/// A named credential, referenced from one or more `providers:` entries
+/// via `credential: <name>`. Holds exactly the fields that identify and
+/// authenticate against one underlying account/token -- `api_key` and
+/// `auth_type` moved here from [`ProviderConfig`] -- plus the concurrency
+/// policy for that account (`max_concurrency`), so any number of provider
+/// entries pointing at the same credential automatically share the same
+/// serialization behavior with no risk of their copies drifting out of
+/// sync.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CredentialConfig {
+    /// The credential itself, e.g. an API key or OAuth access token.
+    #[serde(default)]
+    pub api_key: Option<String>,
+
+    /// Authentication type for this credential.
+    /// - "api-key" (default): sends `x-api-key` header
+    /// - "bearer": sends `Authorization: Bearer <token>` header (OAuth tokens)
+    ///
+    /// When omitted for an `anthropic`/`anthropic-compatible` provider,
+    /// this is auto-detected from `api_key`'s shape: a value prefixed
+    /// `sk-ant-oat` (Anthropic's OAuth access token prefix) selects
+    /// "bearer" automatically; any other value keeps "api-key". Set this
+    /// explicitly to override the detection in either direction.
+    #[serde(default)]
+    pub auth_type: Option<String>,
+
+    /// Maximum number of requests against this credential that may be in
+    /// flight at once, across every `drift` process on this machine (see
+    /// [`drift_provider::DriftProviderConfig::max_concurrency`]). Enforced
+    /// via a cross-process OS-level advisory lock keyed by this
+    /// credential's own name -- every provider entry referencing this
+    /// credential automatically serializes against every other one that
+    /// does, with no separate key to keep in sync. `None` (the default)
+    /// disables serialization entirely: requests against this credential
+    /// are never held back regardless of how many run concurrently.
+    #[serde(default)]
+    pub max_concurrency: Option<u32>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProviderConfig {
     /// Provider type (openai, anthropic, anthropic_compatible, etc.).
@@ -332,7 +383,10 @@ pub struct ProviderConfig {
     #[serde(default)]
     pub model: Option<String>,
 
-    /// API key (optional — falls back to env var)
+    /// API key (optional — falls back to env var). Ignored when
+    /// `credential` is set (the named credential's own `api_key` is used
+    /// instead) -- kept for providers that don't need to share a
+    /// credential with any other provider entry.
     #[serde(default)]
     pub api_key: Option<String>,
 
@@ -344,9 +398,23 @@ pub struct ProviderConfig {
     /// is auto-detected from `api_key`'s shape: a value prefixed
     /// `sk-ant-oat` (Anthropic's OAuth access token prefix) selects
     /// "bearer" automatically; any other value keeps "api-key". Set this
-    /// explicitly to override the detection in either direction.
+    /// explicitly to override the detection in either direction. Ignored
+    /// when `credential` is set (the named credential's own `auth_type`
+    /// is used instead).
     #[serde(default)]
     pub auth_type: Option<String>,
+
+    /// Optional reference to a named entry in the top-level `credentials:`
+    /// map. When set, that credential's `api_key`/`auth_type`/
+    /// `max_concurrency` are used for this provider instead of this
+    /// struct's own `api_key`/`auth_type` fields (which are then ignored)
+    /// -- see [`CredentialConfig`]. Two or more provider entries
+    /// referencing the *same* credential name automatically share that
+    /// credential's concurrency serialization; unset (the default) means
+    /// this provider entry supplies its own `api_key`/`auth_type` directly
+    /// and is never serialized against any other provider entry.
+    #[serde(default)]
+    pub credential: Option<String>,
 
     /// Custom base URL
     #[serde(default)]
@@ -748,13 +816,53 @@ impl DriftConfig {
             .unwrap_or_else(|| "gpt-4o".to_string())
     }
 
-    /// Resolve API key: CLI > provider config > env var.
-    /// Returns None if nothing is configured (provider-specific env var is checked by caller).
+    /// Returns the named credential a provider entry references via
+    /// `credential: <name>`, if any and if that name actually exists in
+    /// the top-level `credentials:` map. `None` when the provider entry
+    /// has no `credential:` reference, references an unknown name (a
+    /// startup validation concern, not silently ignored -- see
+    /// `resolve_api_key`'s doc for how callers should react), or the
+    /// provider itself is unknown.
+    fn resolve_credential(&self, provider: &str) -> Option<&CredentialConfig> {
+        let name = self.providers.get(provider)?.credential.as_ref()?;
+        self.credentials.get(name)
+    }
+
+    /// Resolve API key: CLI > credential (if `credential:` is set) >
+    /// provider config's own `api_key` > env var. Returns None if nothing
+    /// is configured (provider-specific env var is checked by caller).
     pub fn resolve_api_key(&self, provider: &str, cli_key: Option<&str>) -> Option<String> {
         if let Some(k) = cli_key {
             return Some(k.to_string());
         }
+        if let Some(cred) = self.resolve_credential(provider) {
+            return cred.api_key.clone();
+        }
         self.providers.get(provider).and_then(|p| p.api_key.clone())
+    }
+
+    /// Resolve auth type: credential (if `credential:` is set) > provider
+    /// config's own `auth_type`. Unlike `resolve_api_key`, there is no CLI
+    /// override for auth type.
+    pub fn resolve_auth_type(&self, provider: &str) -> Option<String> {
+        if let Some(cred) = self.resolve_credential(provider) {
+            return cred.auth_type.clone();
+        }
+        self.providers.get(provider).and_then(|p| p.auth_type.clone())
+    }
+
+    /// Resolve this provider's concurrency serialization: `(key,
+    /// max_concurrency)`, derived entirely from its `credential:`
+    /// reference (a provider with no `credential:` set, or one whose
+    /// credential has no `max_concurrency`, is never serialized) -- the
+    /// key is simply the credential's own name, so every provider entry
+    /// referencing the same credential automatically shares it. `None`
+    /// when this provider should not be serialized at all.
+    pub fn resolve_concurrency(&self, provider: &str) -> Option<(String, u32)> {
+        let name = self.providers.get(provider)?.credential.as_ref()?;
+        let cred = self.credentials.get(name)?;
+        let max_concurrency = cred.max_concurrency?;
+        Some((name.clone(), max_concurrency))
     }
 
     /// Resolve base URL: CLI > provider config.
@@ -868,7 +976,7 @@ impl DriftConfig {
         if let Some(url) = base_url {
             config = config.with_base_url(url);
         }
-        if let Some(auth_type) = provider_entry.and_then(|p| p.auth_type.clone()) {
+        if let Some(auth_type) = self.resolve_auth_type(provider_name) {
             config = config.with_auth_type(auth_type);
         }
         if let Some(beta) = provider_entry.and_then(|p| p.anthropic_beta.clone()) {
@@ -876,6 +984,9 @@ impl DriftConfig {
         }
         if let Some(rrc) = provider_entry.and_then(|p| p.requires_reasoning_content) {
             config = config.with_requires_reasoning_content(rrc);
+        }
+        if let Some((key, max_concurrency)) = self.resolve_concurrency(provider_name) {
+            config = config.with_concurrency(key, max_concurrency);
         }
         if let Some(url) = profile_http_proxy {
             config = config.with_http_proxy(url);
@@ -976,6 +1087,108 @@ providers:
         assert!(config.stream_include_usage);
         assert!(config.flatten_tool_messages);
         assert_eq!(config.requires_reasoning_content, Some(true));
+    }
+
+    #[test]
+    fn build_provider_config_for_named_provider_concurrency_key_defaults_to_none() {
+        let cfg = parse("providers:\n  p:\n    model: m\n");
+        let config = cfg
+            .build_provider_config_for_named_provider("p", None, None, None, &[])
+            .expect("should build");
+        assert_eq!(config.concurrency_key, None);
+    }
+
+    #[test]
+    fn build_provider_config_for_named_provider_applies_credential_api_key_and_auth_type() {
+        let yaml = r#"
+credentials:
+  claude-max:
+    api_key: sk-ant-oat01-shared-token
+    auth_type: bearer
+providers:
+  p:
+    type: anthropic
+    model: claude-x
+    credential: claude-max
+"#;
+        let cfg = parse(yaml);
+        let config = cfg
+            .build_provider_config_for_named_provider("p", None, None, None, &[])
+            .expect("should build");
+        assert_eq!(config.api_key.as_deref(), Some("sk-ant-oat01-shared-token"));
+        assert_eq!(config.auth_type.as_deref(), Some("bearer"));
+    }
+
+    #[test]
+    fn build_provider_config_for_named_provider_credential_max_concurrency_becomes_concurrency_key()
+    {
+        let yaml = r#"
+credentials:
+  claude-max:
+    api_key: sk-test
+    max_concurrency: 2
+providers:
+  a:
+    model: m1
+    credential: claude-max
+  b:
+    model: m2
+    credential: claude-max
+"#;
+        let cfg = parse(yaml);
+        let config_a = cfg
+            .build_provider_config_for_named_provider("a", None, None, None, &[])
+            .expect("should build");
+        let config_b = cfg
+            .build_provider_config_for_named_provider("b", None, None, None, &[])
+            .expect("should build");
+        // Both provider entries reference the same credential, so they must
+        // resolve to the exact same concurrency_key -- this is the whole
+        // point of moving max_concurrency onto the credential instead of
+        // each provider entry repeating its own copy of the same string.
+        assert_eq!(config_a.concurrency_key.as_deref(), Some("claude-max"));
+        assert_eq!(config_a.concurrency_key, config_b.concurrency_key);
+        assert_eq!(config_a.max_concurrency, 2);
+        assert_eq!(config_b.max_concurrency, 2);
+    }
+
+    #[test]
+    fn build_provider_config_for_named_provider_credential_without_max_concurrency_is_not_serialized()
+     {
+        let yaml = r#"
+credentials:
+  claude-max:
+    api_key: sk-test
+providers:
+  p:
+    model: m
+    credential: claude-max
+"#;
+        let cfg = parse(yaml);
+        let config = cfg
+            .build_provider_config_for_named_provider("p", None, None, None, &[])
+            .expect("should build");
+        assert_eq!(config.concurrency_key, None);
+    }
+
+    #[test]
+    fn provider_without_credential_is_unaffected_by_unrelated_credentials() {
+        let yaml = r#"
+credentials:
+  claude-max:
+    api_key: sk-shared
+    max_concurrency: 1
+providers:
+  p:
+    model: m
+    api_key: sk-own-key
+"#;
+        let cfg = parse(yaml);
+        let config = cfg
+            .build_provider_config_for_named_provider("p", None, None, None, &[])
+            .expect("should build");
+        assert_eq!(config.api_key.as_deref(), Some("sk-own-key"));
+        assert_eq!(config.concurrency_key, None);
     }
 
     #[test]

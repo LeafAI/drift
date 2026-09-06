@@ -1160,6 +1160,8 @@ dependencies = [
  "aisdk",
  "async-trait",
  "bytes",
+ "chrono",
+ "dirs",
  "drift-core",
  "drift-tools",
  "futures",
