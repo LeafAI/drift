@@ -713,6 +713,7 @@ fn render_metadata(
             // (insertion) order -- title/timestamps first, counters and
             // mode/usage last.
             const FIELD_ORDER: &[(&str, &str)] = &[
+                ("sessionId", "Session ID"),
                 ("title", "Title"),
                 ("cwd", "Cwd"),
                 ("createdAt", "Created at"),
@@ -1859,6 +1860,7 @@ mod tests {
             let parsed: serde_json::Value = serde_json::from_str(&reply).unwrap_or_else(|e| {
                 panic!("ACP /metadata reply must be valid JSON: {e}; got: {reply}")
             });
+            assert_eq!(parsed["sessionId"], sid.0);
             assert_eq!(parsed["title"], "Metadata Test");
             assert_eq!(parsed["messageCount"], 1);
             assert!(parsed["createdAt"].is_string());
@@ -1881,6 +1883,7 @@ mod tests {
                     .await;
 
             assert!(reply.contains("## Session Metadata"), "got: {reply}");
+            assert!(reply.contains(&format!("**Session ID**: {}", sid.0)), "got: {reply}");
             assert!(reply.contains("**Title**: Metadata Test"), "got: {reply}");
             assert!(reply.contains("**Message count**: 0"), "got: {reply}");
             // A session with no messages yet has no lastUserMessageAt --

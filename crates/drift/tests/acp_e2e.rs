@@ -3811,6 +3811,7 @@ async fn acp_metadata_command_reports_session_metadata_without_calling_llm() {
 
     let parsed: Value = serde_json::from_str(&text)
         .unwrap_or_else(|e| panic!("/metadata reply must be valid JSON: {e}; got: {text}"));
+    assert_eq!(parsed["sessionId"], session_id);
     assert_eq!(parsed["cwd"], cwd);
     assert!(parsed["messageCount"].as_u64().unwrap() >= 2, "got: {parsed}");
     assert!(parsed["createdAt"].is_string(), "got: {parsed}");
