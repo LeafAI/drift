@@ -648,6 +648,34 @@ impl SessionStore {
         Ok(sessions)
     }
 
+    /// Lists every project name with at least one persisted session under
+    /// `base_dir/sessions/` -- one entry per subdirectory of `sessions/`,
+    /// each of which is itself a project's session collection (see
+    /// [`Self::list_sessions`]). Used for a `session/list` that must
+    /// enumerate sessions across every project, not just one. Returns an
+    /// empty Vec when `base_dir/sessions/` does not exist yet (nothing has
+    /// ever been persisted).
+    pub fn list_projects(base_dir: &Path) -> Result<Vec<String>, CoreError> {
+        let sessions_dir = base_dir.join("sessions");
+        if !sessions_dir.exists() {
+            return Ok(Vec::new());
+        }
+        let mut projects = Vec::new();
+        let entries = fs::read_dir(&sessions_dir).map_err(|e| {
+            CoreError::MemoryError(format!("Failed to read sessions dir {:?}: {}", sessions_dir, e))
+        })?;
+        for entry in entries {
+            let entry = entry
+                .map_err(|e| CoreError::MemoryError(format!("Failed to read dir entry: {}", e)))?;
+            if entry.file_type().map(|t| t.is_dir()).unwrap_or(false)
+                && let Some(name) = entry.file_name().to_str()
+            {
+                projects.push(name.to_string());
+            }
+        }
+        Ok(projects)
+    }
+
     /// Returns the session directory path.
     pub fn session_dir(&self) -> &Path {
         &self.session_dir
@@ -993,6 +1021,24 @@ mod tests {
         let mut sessions = SessionStore::list_sessions(dir.path(), "multi-project").unwrap();
         sessions.sort();
         assert_eq!(sessions, vec!["session-a", "session-b"]);
+    }
+
+    #[test]
+    fn test_list_projects_empty_when_sessions_dir_does_not_exist() {
+        let dir = tempdir().unwrap();
+        let projects = SessionStore::list_projects(dir.path()).unwrap();
+        assert!(projects.is_empty());
+    }
+
+    #[test]
+    fn test_list_projects_lists_every_project_directory() {
+        let dir = tempdir().unwrap();
+        SessionStore::new(dir.path(), "project-a", "s1").unwrap();
+        SessionStore::new(dir.path(), "project-b", "s2").unwrap();
+
+        let mut projects = SessionStore::list_projects(dir.path()).unwrap();
+        projects.sort();
+        assert_eq!(projects, vec!["project-a", "project-b"]);
     }
 
     #[test]
