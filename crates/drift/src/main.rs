@@ -138,6 +138,32 @@ enum SessionCommands {
         #[arg(long, short)]
         output: Option<String>,
     },
+
+    /// List persisted sessions, mirroring the ACP `session/list` method's
+    /// own scoping rules: with neither `--cwd` nor `--project` given, lists
+    /// every session across every project folder on disk
+    /// (`~/.drift/sessions/*/`) -- the same "list everything" behavior an
+    /// ACP client gets from an unfiltered `session/list`. Giving either
+    /// flag narrows to one specific project's sessions: `--project` names
+    /// it directly; `--cwd` alone derives it from the current directory
+    /// (`derive_project_name`, the same derivation a `drift acp`/`drift
+    /// chat` process launched from here would use) and additionally
+    /// filters to sessions whose own persisted working directory matches
+    /// `--cwd` exactly. Giving both narrows to `--project`'s sessions,
+    /// filtered by `--cwd`.
+    List {
+        /// Filter to sessions whose own persisted cwd matches exactly.
+        /// When `--project` is not also given, this additionally selects
+        /// which single project to list from, via `derive_project_name`
+        /// run against the current directory (not against this value).
+        #[arg(long)]
+        cwd: Option<String>,
+
+        /// Scope to this one project's sessions instead of every project
+        /// on disk. Combines with `--cwd` as a further filter within it.
+        #[arg(long)]
+        project: Option<String>,
+    },
 }
 
 #[derive(Parser, Debug)]
@@ -1016,8 +1042,74 @@ async fn run_session(args: SessionArgs) -> Result<(), Box<dyn Error>> {
                 }
             }
         }
+        SessionCommands::List { cwd, project } => {
+            let base_dir = dirs::home_dir().ok_or("HOME directory not found")?.join(".drift");
+            let entries = list_sessions_for_cli(base_dir, cwd.as_deref(), project.as_deref())
+                .await
+                .map_err(|e| e.to_string())?;
+            print!("{}", format_session_list(&entries));
+        }
     }
     Ok(())
+}
+
+/// Resolves the `drift session list` entries for the given filters,
+/// mirroring ACP `session/list`'s own scoping rules exactly: neither
+/// `cwd` nor `project` given lists every session across every project
+/// folder under `base_dir/sessions/`; either given narrows to one
+/// specific project's sessions (named directly by `project`, or derived
+/// from the current directory via `derive_project_name` when only `cwd`
+/// is given), additionally filtered to sessions whose own persisted `cwd`
+/// matches `cwd` exactly when that filter is present.
+async fn list_sessions_for_cli(
+    base_dir: std::path::PathBuf,
+    cwd: Option<&str>,
+    project: Option<&str>,
+) -> Result<Vec<drift_core::SessionListEntry>, drift_core::CoreError> {
+    let project_name = project.map(String::from).unwrap_or_else(derive_project_name);
+    let manager = SessionManager::with_persistence(base_dir, project_name);
+
+    let entries = if cwd.is_some() || project.is_some() {
+        manager.list_persisted_session_entries().await?
+    } else {
+        manager.list_all_persisted_session_entries().await?
+    };
+
+    Ok(match cwd {
+        Some(filter_cwd) => {
+            entries.into_iter().filter(|e| e.metadata.cwd.as_deref() == Some(filter_cwd)).collect()
+        }
+        None => entries,
+    })
+}
+
+/// Renders `drift session list`'s human-readable output for `entries`: one
+/// line per session (id, project, title, cwd, message count, last
+/// activity), followed by a total count -- or a single "no sessions"
+/// line when `entries` is empty. A pure function of its input so it's
+/// directly unit-testable without touching the filesystem.
+fn format_session_list(entries: &[drift_core::SessionListEntry]) -> String {
+    if entries.is_empty() {
+        return "No sessions found.\n".to_string();
+    }
+    let mut out = String::new();
+    for entry in entries {
+        let updated_at = entry
+            .last_activity_at
+            .map(|ts| ts.to_rfc3339())
+            .unwrap_or_else(|| entry.metadata.created_at.clone());
+        out.push_str(&format!(
+            "{}  [{}]  {}  cwd={}  messages={}  updated={}\n",
+            entry.metadata.id,
+            entry.metadata.project_name,
+            entry.metadata.name,
+            entry.metadata.cwd.as_deref().unwrap_or("(none)"),
+            entry.message_count,
+            updated_at,
+        ));
+    }
+    out.push_str(&format!("\n{} session(s) total.\n", entries.len()));
+    out
 }
 
 async fn run_mcp(args: McpArgs) -> Result<(), Box<dyn Error>> {
@@ -2239,6 +2331,7 @@ mod tests {
                     assert_eq!(project, None);
                     assert_eq!(output, None);
                 }
+                _ => panic!("Expected Export command"),
             },
             _ => panic!("Expected Session command"),
         }
@@ -2255,6 +2348,7 @@ mod tests {
                     assert_eq!(id, "session-456");
                     assert_eq!(format, "md");
                 }
+                _ => panic!("Expected Export command"),
             },
             _ => panic!("Expected Session command"),
         }
@@ -2277,6 +2371,7 @@ mod tests {
                     assert_eq!(id, "session-789");
                     assert_eq!(output, Some("/tmp/output.md".to_string()));
                 }
+                _ => panic!("Expected Export command"),
             },
             _ => panic!("Expected Session command"),
         }
@@ -2299,6 +2394,7 @@ mod tests {
                     assert_eq!(id, "session-abc");
                     assert_eq!(output, Some("/tmp/out.md".to_string()));
                 }
+                _ => panic!("Expected Export command"),
             },
             _ => panic!("Expected Session command"),
         }
@@ -2321,6 +2417,7 @@ mod tests {
                     assert_eq!(id, "session-abc");
                     assert_eq!(project, Some("my-project".to_string()));
                 }
+                _ => panic!("Expected Export command"),
             },
             _ => panic!("Expected Session command"),
         }
@@ -2349,9 +2446,173 @@ mod tests {
                     assert_eq!(project, Some("custom-project".to_string()));
                     assert_eq!(output, Some("output.jsonl".to_string()));
                 }
+                _ => panic!("Expected Export command"),
             },
             _ => panic!("Expected Session command"),
         }
+    }
+
+    #[test]
+    fn test_session_list_bare() {
+        let cli = super::Cli::parse_from(["drift", "session", "list"]);
+
+        match cli.command {
+            Some(super::Commands::Session(args)) => match args.command {
+                super::SessionCommands::List { cwd, project } => {
+                    assert_eq!(cwd, None);
+                    assert_eq!(project, None);
+                }
+                _ => panic!("Expected List command"),
+            },
+            _ => panic!("Expected Session command"),
+        }
+    }
+
+    #[test]
+    fn test_session_list_with_cwd() {
+        let cli = super::Cli::parse_from(["drift", "session", "list", "--cwd", "/tmp/project-a"]);
+
+        match cli.command {
+            Some(super::Commands::Session(args)) => match args.command {
+                super::SessionCommands::List { cwd, project } => {
+                    assert_eq!(cwd, Some("/tmp/project-a".to_string()));
+                    assert_eq!(project, None);
+                }
+                _ => panic!("Expected List command"),
+            },
+            _ => panic!("Expected Session command"),
+        }
+    }
+
+    #[test]
+    fn test_session_list_with_project() {
+        let cli = super::Cli::parse_from(["drift", "session", "list", "--project", "my-project"]);
+
+        match cli.command {
+            Some(super::Commands::Session(args)) => match args.command {
+                super::SessionCommands::List { cwd, project } => {
+                    assert_eq!(cwd, None);
+                    assert_eq!(project, Some("my-project".to_string()));
+                }
+                _ => panic!("Expected List command"),
+            },
+            _ => panic!("Expected Session command"),
+        }
+    }
+
+    #[test]
+    fn test_session_list_with_cwd_and_project() {
+        let cli = super::Cli::parse_from([
+            "drift",
+            "session",
+            "list",
+            "--cwd",
+            "/tmp/project-a",
+            "--project",
+            "my-project",
+        ]);
+
+        match cli.command {
+            Some(super::Commands::Session(args)) => match args.command {
+                super::SessionCommands::List { cwd, project } => {
+                    assert_eq!(cwd, Some("/tmp/project-a".to_string()));
+                    assert_eq!(project, Some("my-project".to_string()));
+                }
+                _ => panic!("Expected List command"),
+            },
+            _ => panic!("Expected Session command"),
+        }
+    }
+
+    // --- session list runtime tests (list_sessions_for_cli / format_session_list) ---
+
+    #[tokio::test]
+    async fn list_sessions_for_cli_with_neither_filter_spans_every_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let base_dir = dir.path().to_path_buf();
+        drift_core::SessionManager::with_persistence(base_dir.clone(), "project-a".to_string())
+            .create_session_with_id("session-in-a", "Session A".to_string())
+            .await;
+        drift_core::SessionManager::with_persistence(base_dir.clone(), "project-b".to_string())
+            .create_session_with_id("session-in-b", "Session B".to_string())
+            .await;
+
+        let entries = super::list_sessions_for_cli(base_dir, None, None).await.unwrap();
+        assert_eq!(entries.len(), 2, "must include sessions from both projects: {entries:?}");
+        assert!(entries.iter().any(|e| e.metadata.id == "session-in-a"));
+        assert!(entries.iter().any(|e| e.metadata.id == "session-in-b"));
+    }
+
+    #[tokio::test]
+    async fn list_sessions_for_cli_with_project_scopes_to_one_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let base_dir = dir.path().to_path_buf();
+        drift_core::SessionManager::with_persistence(base_dir.clone(), "project-a".to_string())
+            .create_session_with_id("session-in-a", "Session A".to_string())
+            .await;
+        drift_core::SessionManager::with_persistence(base_dir.clone(), "project-b".to_string())
+            .create_session_with_id("session-in-b", "Session B".to_string())
+            .await;
+
+        let entries =
+            super::list_sessions_for_cli(base_dir, None, Some("project-a")).await.unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].metadata.id, "session-in-a");
+    }
+
+    #[tokio::test]
+    async fn list_sessions_for_cli_with_cwd_filters_within_the_derived_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let base_dir = dir.path().to_path_buf();
+        let manager =
+            drift_core::SessionManager::with_persistence(base_dir.clone(), "project-a".to_string());
+        let session_x = manager.create_session_with_id("session-x", "Session X".to_string()).await;
+        let session_y = manager.create_session_with_id("session-y", "Session Y".to_string()).await;
+        manager
+            .set_session_cwd(&session_x.id, std::path::PathBuf::from("/tmp/dir-x"))
+            .await
+            .unwrap();
+        manager
+            .set_session_cwd(&session_y.id, std::path::PathBuf::from("/tmp/dir-y"))
+            .await
+            .unwrap();
+
+        let entries = super::list_sessions_for_cli(base_dir, Some("/tmp/dir-x"), Some("project-a"))
+            .await
+            .unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].metadata.id, "session-x");
+    }
+
+    #[test]
+    fn format_session_list_reports_no_sessions_for_an_empty_slice() {
+        assert_eq!(super::format_session_list(&[]), "No sessions found.\n");
+    }
+
+    #[test]
+    fn format_session_list_includes_id_project_cwd_and_total_count() {
+        let entry = drift_core::SessionListEntry {
+            metadata: drift_core::SessionMetadata {
+                id: "sess-1".to_string(),
+                name: "My Session".to_string(),
+                created_at: "2026-01-01T00:00:00+00:00".to_string(),
+                model: None,
+                status: drift_core::SessionStatus::Active,
+                project_name: "proj-a".to_string(),
+                mode: None,
+                config: Default::default(),
+                cwd: Some("/tmp/proj-a".to_string()),
+            },
+            last_activity_at: None,
+            message_count: 3,
+            last_user_message_at: None,
+        };
+        let out = super::format_session_list(&[entry]);
+        assert!(out.contains("sess-1"), "got: {out}");
+        assert!(out.contains("[proj-a]"), "got: {out}");
+        assert!(out.contains("cwd=/tmp/proj-a"), "got: {out}");
+        assert!(out.contains("messages=3"), "got: {out}");
+        assert!(out.contains("1 session(s) total."), "got: {out}");
     }
 
     // --- Run subcommand tests ---

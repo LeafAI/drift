@@ -224,6 +224,43 @@ Options:
   -o, --output     Output file (defaults to stdout)
 ```
 
+### `drift session list` — List Persisted Sessions
+
+Mirrors the ACP `session/list` method's own scoping rules, from the command
+line -- useful for verifying what an ACP client would see without needing a
+live client/connection.
+
+```
+drift session list [OPTIONS]
+
+Options:
+  --cwd <DIR>       Filter to sessions whose own persisted cwd matches
+                     exactly. When --project is not also given, this also
+                     selects which single project to list from (derived
+                     from the CURRENT directory, not from this value).
+  --project <NAME>  Scope to this one project's sessions instead of every
+                     project on disk. Combines with --cwd as a further
+                     filter within it.
+```
+
+With **neither** flag given, lists every persisted session across **every**
+project folder under `~/.drift/sessions/` -- the same "list everything"
+result an ACP client gets from an unfiltered `session/list`. Giving either
+flag narrows to one specific project's sessions. Output is one line per
+session (id, project, title, cwd, message count, last-activity timestamp),
+followed by a total count.
+
+```bash
+# Every session, across every project you've ever used drift in
+drift session list
+
+# Only this project's sessions (derived from the current directory)
+drift session list --cwd "$(pwd)"
+
+# A specific project by its on-disk name
+drift session list --project my-project
+```
+
 ### `drift keygen` / `drift sign` — Script Signing
 
 ```bash
