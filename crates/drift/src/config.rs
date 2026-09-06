@@ -1,6 +1,7 @@
 //! Global config (~/.drift/config.yaml) — multiple named providers, one default.
 
 use drift_core::permissions::PermissionSet;
+use drift_provider::DriftProviderConfig;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -803,6 +804,87 @@ impl DriftConfig {
         names.extend(cli_profiles.iter().cloned());
         self.resolve_profiles(&names)
     }
+
+    /// Builds a [`DriftProviderConfig`] for a named `providers:` entry,
+    /// applying every field this config supports (model, api key, base URL,
+    /// auth type, Anthropic beta header, reasoning-content requirement,
+    /// stream/flatten-tool-message flags, context window, max tokens, and
+    /// the provider's own `profiles:` defaults merged with `cli_profiles`)
+    /// -- the single source of truth for "what does provider X actually
+    /// resolve to", shared by every call site that needs to construct a
+    /// [`drift_provider::DriftProvider`] from `config.yaml` alone: process
+    /// startup (`main.rs`, `chat.rs`, `run.rs`) and the `delegate` tool's
+    /// own provider selection (which reuses this instead of duplicating
+    /// the resolution logic a fourth time).
+    ///
+    /// CLI overrides (`cli_model`/`cli_api_key`/`cli_base_url`) are `None`
+    /// for the `delegate` tool's use (there is no CLI at that point) but
+    /// kept as parameters so this one function still serves startup's own
+    /// CLI-override needs identically to the previous per-call-site code.
+    ///
+    /// Also applies `cli_profiles`' resolved `http_proxy`/`https_proxy`
+    /// (merged with the provider's own `profiles:` defaults) but -- unlike
+    /// process startup -- does **not** set process-wide environment
+    /// variables from a profile's `env:` map; a caller building a
+    /// provider after startup (e.g. `delegate`) must not mutate the
+    /// process environment out from under already-running turns using a
+    /// different provider. Startup call sites that still need `env:`
+    /// applied continue to do that themselves before calling this.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_provider_config_for_named_provider(
+        &self,
+        provider_name: &str,
+        cli_model: Option<&str>,
+        cli_api_key: Option<&str>,
+        cli_base_url: Option<&str>,
+        cli_profiles: &[String],
+    ) -> Result<DriftProviderConfig, String> {
+        let provider_entry = self.providers.get(provider_name);
+        let provider_type = provider_entry
+            .map(|pc| pc.effective_type(provider_name))
+            .unwrap_or_else(|| provider_name.to_string());
+        let model = self.resolve_model(provider_name, cli_model);
+        let api_key = self.resolve_api_key(provider_name, cli_api_key);
+        let base_url = self.resolve_base_url(provider_name, cli_base_url);
+        let stream_include_usage =
+            provider_entry.map(|pc| pc.stream_include_usage).unwrap_or(false);
+        let (profile_http_proxy, profile_https_proxy, _profile_env) =
+            self.resolve_provider_profiles(provider_name, cli_profiles)?;
+
+        let mut config = DriftProviderConfig::new(provider_type, model)
+            .with_stream_include_usage(stream_include_usage)
+            .with_flatten_tool_messages(
+                provider_entry.map(|pc| pc.flatten_tool_messages).unwrap_or(false),
+            );
+        if let Some(cw) = provider_entry.and_then(|pc| pc.context_window) {
+            config = config.with_context_window(cw);
+        }
+        if let Some(mt) = provider_entry.and_then(|pc| pc.max_tokens) {
+            config = config.with_max_tokens(mt);
+        }
+        if let Some(k) = api_key {
+            config = config.with_api_key(k);
+        }
+        if let Some(url) = base_url {
+            config = config.with_base_url(url);
+        }
+        if let Some(auth_type) = provider_entry.and_then(|p| p.auth_type.clone()) {
+            config = config.with_auth_type(auth_type);
+        }
+        if let Some(beta) = provider_entry.and_then(|p| p.anthropic_beta.clone()) {
+            config = config.with_anthropic_beta(beta);
+        }
+        if let Some(rrc) = provider_entry.and_then(|p| p.requires_reasoning_content) {
+            config = config.with_requires_reasoning_content(rrc);
+        }
+        if let Some(url) = profile_http_proxy {
+            config = config.with_http_proxy(url);
+        }
+        if let Some(url) = profile_https_proxy {
+            config = config.with_https_proxy(url);
+        }
+        Ok(config)
+    }
 }
 
 fn config_path() -> PathBuf {
@@ -859,6 +941,81 @@ providers:
         let p = cfg.providers.get("p").unwrap();
         assert_eq!(p.context_window, None);
         assert_eq!(p.max_tokens, None);
+    }
+
+    #[test]
+    fn build_provider_config_for_named_provider_applies_every_field() {
+        let yaml = r#"
+default_provider: p
+providers:
+  p:
+    type: anthropic
+    model: claude-x
+    api_key: sk-test
+    base_url: https://example.com/v1
+    auth_type: bearer
+    anthropic_beta: some-beta
+    context_window: 200000
+    max_tokens: 8192
+    stream_include_usage: true
+    flatten_tool_messages: true
+    requires_reasoning_content: true
+"#;
+        let cfg = parse(yaml);
+        let config = cfg
+            .build_provider_config_for_named_provider("p", None, None, None, &[])
+            .expect("should build");
+        assert_eq!(config.provider_type, "anthropic");
+        assert_eq!(config.model, "claude-x");
+        assert_eq!(config.api_key.as_deref(), Some("sk-test"));
+        assert_eq!(config.base_url.as_deref(), Some("https://example.com/v1"));
+        assert_eq!(config.auth_type.as_deref(), Some("bearer"));
+        assert_eq!(config.anthropic_beta.as_deref(), Some("some-beta"));
+        assert_eq!(config.context_window, Some(200_000));
+        assert_eq!(config.max_tokens, Some(8_192));
+        assert!(config.stream_include_usage);
+        assert!(config.flatten_tool_messages);
+        assert_eq!(config.requires_reasoning_content, Some(true));
+    }
+
+    #[test]
+    fn build_provider_config_for_named_provider_cli_overrides_win() {
+        let cfg = parse("providers:\n  p:\n    model: default-model\n    api_key: default-key\n");
+        let config = cfg
+            .build_provider_config_for_named_provider(
+                "p",
+                Some("cli-model"),
+                Some("cli-key"),
+                Some("https://cli.example.com"),
+                &[],
+            )
+            .expect("should build");
+        assert_eq!(config.model, "cli-model");
+        assert_eq!(config.api_key.as_deref(), Some("cli-key"));
+        assert_eq!(config.base_url.as_deref(), Some("https://cli.example.com"));
+    }
+
+    #[test]
+    fn build_provider_config_for_named_provider_unknown_provider_falls_back_to_key_as_type() {
+        let cfg = DriftConfig::default();
+        let config = cfg
+            .build_provider_config_for_named_provider("openai", None, None, None, &[])
+            .expect("should build");
+        assert_eq!(config.provider_type, "openai");
+        assert_eq!(config.model, "gpt-4o");
+    }
+
+    #[test]
+    fn build_provider_config_for_named_provider_errors_for_unknown_profile() {
+        let cfg = parse("providers:\n  p:\n    model: m\n");
+        let result = cfg.build_provider_config_for_named_provider(
+            "p",
+            None,
+            None,
+            None,
+            &["does-not-exist".to_string()],
+        );
+        assert!(result.is_err());
     }
 
     #[test]

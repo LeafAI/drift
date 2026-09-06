@@ -387,6 +387,48 @@ impl SessionManager {
         session
     }
 
+    /// Creates a persisted sub-session for the `delegate` tool, stored under
+    /// `<project_name>/delegations/<id>/` rather than the flat
+    /// `<project_name>/<id>/` layout every other session uses --
+    /// `SessionStore::new` just joins path components, so nesting one more
+    /// level under `project_name` is all that's needed; no changes to
+    /// `SessionStore`/`SessionStore::list_sessions` are required. Returns a
+    /// session with no persistence (in-memory only) when this manager
+    /// itself was constructed without persistence
+    /// ([`SessionManager::new`]) -- a delegation created inside a
+    /// `--no-session-persistence` process cannot itself gain persistence
+    /// its parent doesn't have.
+    pub async fn create_delegation_session(&self, id: &str, name: String) -> Session {
+        let mut session = Session::with_id(id.to_string(), name);
+        if let Some(config) = &self.persistence {
+            let delegations_project = format!("{}/delegations", config.project_name);
+            if let Ok(store) =
+                SessionStore::new(&config.base_dir, &delegations_project, &session.id.0)
+            {
+                let now = chrono::Utc::now().to_rfc3339();
+                let _ = store.init_metadata(&SessionMetadata {
+                    id: session.id.0.clone(),
+                    name: session.name.clone(),
+                    created_at: now,
+                    model: None,
+                    status: SessionStatus::Active,
+                    project_name: delegations_project,
+                    mode: None,
+                    config: HashMap::new(),
+                    cwd: session.cwd.as_ref().map(|p| p.to_string_lossy().into_owned()),
+                });
+                session.store = Some(Arc::new(store));
+            }
+        }
+
+        let sid = session.id.clone();
+        info!("Creating delegation sub-session: {} ({})", session.name, sid.0);
+
+        let mut sessions = self.sessions.write().await;
+        sessions.insert(sid, session.clone());
+        session
+    }
+
     pub async fn create_session_with_workflow(
         &self,
         name: String,
@@ -3264,6 +3306,40 @@ steps:
 
         assert_eq!(mgr.list_background_tasks(&s1.id).await.len(), 1);
         assert!(mgr.list_background_tasks(&s2.id).await.is_empty());
+    }
+
+    // ========================================================================
+    // Delegation session (nested persistence) tests
+    // ========================================================================
+
+    #[tokio::test]
+    async fn create_delegation_session_persists_under_a_nested_delegations_project() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mgr =
+            SessionManager::with_persistence(tmp.path().to_path_buf(), "myproject".to_string());
+        mgr.create_delegation_session("sub-1", "Delegation".to_string()).await;
+
+        let expected =
+            tmp.path().join("sessions").join("myproject").join("delegations").join("sub-1");
+        assert!(expected.join("metadata.json").exists());
+    }
+
+    #[tokio::test]
+    async fn create_delegation_session_without_persistence_is_in_memory_only() {
+        let mgr = SessionManager::new();
+        let session = mgr.create_delegation_session("sub-1", "Delegation".to_string()).await;
+        assert!(session.store.is_none());
+        // Still tracked in memory even without persistence.
+        assert!(mgr.session_exists(&session.id).await);
+    }
+
+    #[tokio::test]
+    async fn create_delegation_session_is_retrievable_by_id() {
+        let mgr = SessionManager::new();
+        mgr.create_delegation_session("sub-1", "Delegation".to_string()).await;
+        let fetched = mgr.get_session(&SessionId("sub-1".to_string())).await;
+        assert!(fetched.is_ok());
+        assert_eq!(fetched.unwrap().name, "Delegation");
     }
 
     // ========================================================================

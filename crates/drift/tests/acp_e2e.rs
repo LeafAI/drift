@@ -371,6 +371,31 @@ fn write_config(home: &std::path::Path, base_url: &str) {
     std::fs::write(dir.join("config.yaml"), yaml).unwrap();
 }
 
+/// Writes a config declaring two named `openai-compatible` providers:
+/// `mock` (the default, `default_url`) and `deleg` (`deleg_url`), so a
+/// `delegate` tool call's `"provider":"deleg"` argument resolves to a
+/// genuinely separate mock server/provider instance from the parent
+/// session's own default.
+fn write_two_provider_config(home: &std::path::Path, default_url: &str, deleg_url: &str) {
+    let dir = home.join(".drift");
+    std::fs::create_dir_all(&dir).unwrap();
+    let yaml = format!(
+        "default_provider: mock\n\
+         providers:\n\
+        \x20 mock:\n\
+        \x20   type: openai-compatible\n\
+        \x20   model: gpt-4o-mini\n\
+        \x20   api_key: test-key\n\
+        \x20   base_url: {default_url}\n\
+        \x20 deleg:\n\
+        \x20   type: openai-compatible\n\
+        \x20   model: gpt-4o-mini\n\
+        \x20   api_key: test-key\n\
+        \x20   base_url: {deleg_url}\n"
+    );
+    std::fs::write(dir.join("config.yaml"), yaml).unwrap();
+}
+
 /// Writes an `openai-compatible` config with a top-level `turn_timeout_seconds`,
 /// so a single LLM generation exceeding that many seconds is aborted by drift as
 /// a *timeout* (distinct from a client `session/cancel`).
@@ -3904,6 +3929,165 @@ async fn acp_provider_set_only_affects_the_targeted_session() {
     let b_parsed: Value = serde_json::from_str(&b_meta).unwrap();
     assert_eq!(b_parsed["model"], "gpt-4o-mini", "session B must keep the original config model");
     assert_eq!(b_parsed["apiKeySuffix"], "-key");
+
+    drop(stdin);
+    let _ = child.kill().await;
+}
+
+/// End-to-end proof of the `delegate` tool + `/delegate` slash command +
+/// passthrough steering, all together: a `delegate` tool call starts a
+/// background sub-session, `/delegate` lists it as running, `/delegate <id>`
+/// attaches this session's chat to it, an ordinary prompt while attached is
+/// forwarded into the delegation's mailbox instead of starting a new turn on
+/// the parent session (proven by the forwarded message actually driving a
+/// second round of the delegation's own background loop, and by the parent
+/// session's own LLM call count not increasing), and `/delegate exit` returns
+/// control to the parent session's own chat.
+///
+/// The delegation is given its own `provider: "deleg"` (a second mock
+/// server), not the parent session's default one: `effective_provider`'s
+/// per-session `Mutex<dyn TextGenerator>` is otherwise shared, so a delayed
+/// in-flight generation on one session (here, deliberately delayed to give
+/// the test a window to attach/forward while it's still running) would
+/// block any other session's own `ensure_system_message` call -- itself
+/// locking the *same* provider on every `session/prompt`, including the
+/// parent's own `/delegate` polling calls -- for the same duration. Using a
+/// distinct provider isolates the delegation's delayed call to its own lock
+/// entirely, matching how two genuinely different provider configurations
+/// would behave with no contention between them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_delegate_tool_and_slash_command_and_passthrough_steering() {
+    let parent_mock = MockServer::start().await;
+    // The parent session's own first turn: calls `delegate`.
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .and(body_string_contains("delegate a summary task"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(tool_call_completion_body(
+            "call_delegate",
+            "delegate",
+            r#"{"prompt":"summarize the repo","provider":"deleg"}"#,
+        )))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&parent_mock)
+        .await;
+    // Every other request on the parent's own mock server (its
+    // post-tool-call follow-up, and the final "hello again" turn after
+    // exiting) gets a plain final-text reply.
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(chat_completion_body(MOCK_REPLY)))
+        .with_priority(2)
+        .mount(&parent_mock)
+        .await;
+
+    let deleg_mock = MockServer::start().await;
+    // The delegation sub-session's own first turn: delayed, so the test has
+    // a window to list/attach/forward a message while it is still genuinely
+    // in flight, proving the forward reaches a *running* delegation rather
+    // than racing its completion.
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_secs(2))
+                .set_body_json(chat_completion_body(MOCK_REPLY)),
+        )
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&deleg_mock)
+        .await;
+    // The delegation's second round, after a forwarded message: no delay.
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(chat_completion_body(MOCK_REPLY)))
+        .with_priority(2)
+        .mount(&deleg_mock)
+        .await;
+
+    let home = TempDir::new().unwrap();
+    write_two_provider_config(home.path(), &parent_mock.uri(), &deleg_mock.uri());
+
+    let mut child = spawn_drift(home.path());
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+
+    let cwd = home.path().to_str().expect("temp path is utf-8").to_string();
+    let session_id = init_and_session(&mut stdin, &mut reader, &cwd).await;
+
+    // Trigger the `delegate` tool call.
+    seed_turn(&mut stdin, &mut reader, &session_id, 3, "delegate a summary task").await;
+
+    // The sub-session's own first request (delayed 2s, on deleg_mock) is now
+    // in flight. Poll `/delegate` until the delegation is listed as running.
+    let mut deleg_id: Option<String> = None;
+    for _ in 0..50 {
+        let (listing, stop) =
+            slash_turn(&mut stdin, &mut reader, &session_id, 4, "/delegate").await;
+        assert_eq!(stop, "end_turn");
+        if let Some(start) = listing.find("`deleg-") {
+            let rest = &listing[start + 1..];
+            let end = rest.find('`').expect("closing backtick");
+            deleg_id = Some(rest[..end].to_string());
+            if listing.contains("running") {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let deleg_id = deleg_id.expect("a delegation must be listed as running after the tool call");
+
+    // Attach to it while it is still running.
+    let (attach_reply, stop) =
+        slash_turn(&mut stdin, &mut reader, &session_id, 5, &format!("/delegate {deleg_id}")).await;
+    assert_eq!(stop, "end_turn");
+    assert!(attach_reply.contains("Attached to"), "unexpected reply: {attach_reply}");
+    assert!(
+        attach_reply.contains(&deleg_id),
+        "attach reply should reference the delegation id: {attach_reply}"
+    );
+
+    // While attached, an ordinary prompt must be forwarded to the
+    // delegation's mailbox, not start a new turn on the parent session.
+    let before = parent_mock.received_requests().await.unwrap().len();
+    let (forward_reply, stop) =
+        slash_turn(&mut stdin, &mut reader, &session_id, 6, "keep going").await;
+    assert_eq!(stop, "end_turn");
+    assert!(forward_reply.contains("Forwarded to delegation"), "unexpected reply: {forward_reply}");
+    let after = parent_mock.received_requests().await.unwrap().len();
+    assert_eq!(
+        before, after,
+        "a forwarded message must not itself trigger a new LLM call on the parent session"
+    );
+
+    // The forwarded message must drive a genuine second round of the
+    // delegation's own background loop: wait for it to reach Completed,
+    // which only happens after that second (undelayed) request is made and
+    // its mailbox is empty.
+    let mut final_listing = String::new();
+    for _ in 0..50 {
+        let (listing, stop) =
+            slash_turn(&mut stdin, &mut reader, &session_id, 7, "/delegate").await;
+        assert_eq!(stop, "end_turn");
+        if listing.contains("completed") {
+            final_listing = listing;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        final_listing.contains("completed"),
+        "the delegation must eventually complete after the forwarded round: {final_listing:?}"
+    );
+
+    // Exit returns control to the parent session's own chat.
+    let (exit_reply, stop) =
+        slash_turn(&mut stdin, &mut reader, &session_id, 8, "/delegate exit").await;
+    assert_eq!(stop, "end_turn");
+    assert_eq!(exit_reply, format!("Detached from `{deleg_id}`."));
+
+    // A normal prompt now runs as this session's own turn again.
+    seed_turn(&mut stdin, &mut reader, &session_id, 9, "hello again").await;
 
     drop(stdin);
     let _ = child.kill().await;

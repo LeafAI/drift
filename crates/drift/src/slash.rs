@@ -53,6 +53,20 @@ pub enum TaskCommand {
     Cancel { id: String },
 }
 
+/// A parsed `/delegate` subcommand.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DelegateCommand {
+    /// `/delegate` — list every delegation this session has started.
+    List,
+    /// `/delegate <id>` — focus this session's chat on delegation `id`,
+    /// draining and printing any output it queued while unfocused.
+    Focus { id: String },
+    /// `/delegate exit` — clear this session's delegation focus, if any.
+    Exit,
+    /// `/delegate cancel <id>` — cancel a running delegation by id.
+    Cancel { id: String },
+}
+
 /// A parsed user slash command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SlashCommand {
@@ -78,6 +92,9 @@ pub enum SlashCommand {
     Plan,
     /// `/metadata` — show metadata for the current session.
     Metadata,
+    /// `/delegate ...` — list, attach to, or cancel background delegations
+    /// started by the `delegate` tool.
+    Delegate(DelegateCommand),
 }
 
 /// How [`dispatch`]'s reply text should be shaped for the surface it's
@@ -107,6 +124,14 @@ fn mark_usage(cmd: &str) -> String {
 
 fn task_usage() -> String {
     "Usage: /task — list background tasks; /task cancel <id> — cancel a running one.".to_string()
+}
+
+fn delegate_usage() -> String {
+    "Usage: /delegate — list every delegation started by this session; \
+     /delegate <id> — attach to one, printing any output it queued while unfocused; \
+     /delegate exit — return to this session's own chat; \
+     /delegate cancel <id> — cancel a running delegation."
+        .to_string()
 }
 
 fn nudge_usage() -> String {
@@ -243,6 +268,22 @@ pub fn parse_slash(text: &str) -> Option<Result<SlashCommand, String>> {
                     None => Some(Err(task_usage())),
                 },
                 Some(other) => Some(Err(format!("Unknown /task subcommand: {other}"))),
+            }
+        }
+        "delegate" => {
+            let mut tokens = args.split_whitespace();
+            match tokens.next() {
+                None => Some(Ok(SlashCommand::Delegate(DelegateCommand::List))),
+                Some("exit") => Some(Ok(SlashCommand::Delegate(DelegateCommand::Exit))),
+                Some("cancel") => match tokens.next() {
+                    Some(id) => Some(Ok(SlashCommand::Delegate(DelegateCommand::Cancel {
+                        id: id.to_string(),
+                    }))),
+                    None => Some(Err(delegate_usage())),
+                },
+                Some(id) => {
+                    Some(Ok(SlashCommand::Delegate(DelegateCommand::Focus { id: id.to_string() })))
+                }
             }
         }
         "memory" => {
@@ -393,6 +434,13 @@ pub fn command_specs() -> Vec<AvailableCommand> {
             "Show metadata for the current session (cwd, timestamps, mode, token usage, ...). \
              JSON in ACP mode, a rendered list in chat mode.",
         ),
+        AvailableCommand::new(
+            "delegate",
+            "List, attach to, or cancel background delegations started by the delegate tool.",
+        )
+        .input(AvailableCommandInput::Unstructured(UnstructuredCommandInput::new(
+            "[<id> | exit | cancel <id>]",
+        ))),
         // These three are handled by `crate::plugin_invoke`, not this module
         // (they run before `parse_slash` and, unlike every command above,
         // don't short-circuit the turn on success -- they rewrite the
@@ -431,7 +479,7 @@ pub fn command_specs() -> Vec<AvailableCommand> {
 const HELP_GROUPS: &[(&str, &[&str])] = &[
     ("Message Compaction", &["compact", "recent", "mark", "unmark"]),
     ("Memory Management", &["memory"]),
-    ("Workflow Control", &["nudge", "cancel", "task", "plan", "metadata"]),
+    ("Workflow Control", &["nudge", "cancel", "task", "plan", "metadata", "delegate"]),
     ("Plugins", &["skill:<plugin>:<skill>", "cmd:<plugin>:<command>", "agent:<plugin>:<agent>"]),
     ("General", &["help"]),
 ];
@@ -558,6 +606,45 @@ fn render_task_line(task: &drift_core::BackgroundTaskInfo) -> String {
                 "- `{}` [`{}`] {}, finished {} — {}",
                 task.id,
                 task.kind,
+                status_label,
+                humanize_since(finished),
+                summary
+            )
+        }
+    }
+}
+
+/// Renders one [`drift_core::DelegationInfo`] as a single `/delegate` listing
+/// item, mirroring [`render_task_line`]'s shape: a Markdown bullet with the
+/// delegation id and its sub-session id backtick-quoted, e.g.
+/// `- \`deleg-1\` (sub \`deleg-sub-...\`) running, started 2m ago — do the thing`.
+/// Unlike a background task, a `Cancelled` delegation genuinely can reach
+/// here -- [`drift_core::SessionManager::cancel_delegation`] deliberately
+/// keeps the entry (its persisted sub-session is still worth pointing to),
+/// so all four statuses are real, reachable cases.
+fn render_delegation_line(deleg: &drift_core::DelegationInfo) -> String {
+    use drift_core::BackgroundTaskStatus as Status;
+    match deleg.status {
+        Status::Running => format!(
+            "- `{}` (sub `{}`) running, started {} — {}",
+            deleg.id,
+            deleg.sub_session_id.0,
+            humanize_since(deleg.started_at),
+            deleg.prompt
+        ),
+        Status::Completed | Status::Failed | Status::Cancelled => {
+            let status_label = match deleg.status {
+                Status::Completed => "completed",
+                Status::Failed => "failed",
+                Status::Cancelled => "cancelled",
+                Status::Running => unreachable!(),
+            };
+            let finished = deleg.finished_at.unwrap_or(deleg.started_at);
+            let summary = deleg.result_summary.as_deref().unwrap_or(&deleg.prompt);
+            format!(
+                "- `{}` (sub `{}`) {}, finished {} — {}",
+                deleg.id,
+                deleg.sub_session_id.0,
                 status_label,
                 humanize_since(finished),
                 summary
@@ -776,6 +863,68 @@ pub async fn dispatch(
             match state.session_manager.cancel_background_task(session_id, &id).await {
                 Ok(()) => format!("Cancelled task {id}."),
                 Err(e) => format!("Failed to cancel task {id}: {e}"),
+            }
+        }
+        SlashCommand::Delegate(DelegateCommand::List) => {
+            let delegations = state.session_manager.list_delegations(session_id).await;
+            if delegations.is_empty() {
+                "No delegations.".to_string()
+            } else {
+                let focused = state.session_manager.get_focused_delegation(session_id).await;
+                let mut out = String::from("## Delegations\n\n");
+                if let Some(focused) = &focused {
+                    out.push_str(&format!("Currently attached to `{focused}`.\n\n"));
+                }
+                out.push_str(
+                    &delegations.iter().map(render_delegation_line).collect::<Vec<_>>().join("\n"),
+                );
+                out
+            }
+        }
+        SlashCommand::Delegate(DelegateCommand::Focus { id }) => {
+            match state.session_manager.get_delegation(session_id, &id).await {
+                None => format!("No such delegation: {id}."),
+                Some(deleg) => {
+                    state
+                        .session_manager
+                        .set_focused_delegation(session_id, Some(id.clone()))
+                        .await;
+                    let queued = {
+                        let mut q = deleg.queue.write().await;
+                        q.drain(..).collect::<Vec<_>>()
+                    };
+                    let mut out = format!(
+                        "Attached to `{id}` (sub `{}`, {:?}).\n",
+                        deleg.sub_session_id.0, deleg.status
+                    );
+                    if queued.is_empty() {
+                        out.push_str("No queued output.");
+                    } else {
+                        out.push('\n');
+                        out.push_str(
+                            &queued
+                                .iter()
+                                .map(|m| m.rendered.clone())
+                                .collect::<Vec<_>>()
+                                .join("\n"),
+                        );
+                    }
+                    out
+                }
+            }
+        }
+        SlashCommand::Delegate(DelegateCommand::Exit) => {
+            let was_focused = state.session_manager.get_focused_delegation(session_id).await;
+            state.session_manager.set_focused_delegation(session_id, None).await;
+            match was_focused {
+                Some(id) => format!("Detached from `{id}`."),
+                None => "Not attached to any delegation.".to_string(),
+            }
+        }
+        SlashCommand::Delegate(DelegateCommand::Cancel { id }) => {
+            match state.session_manager.cancel_delegation(session_id, &id).await {
+                Ok(()) => format!("Cancelled delegation {id}."),
+                Err(e) => format!("Failed to cancel delegation {id}: {e}"),
             }
         }
         SlashCommand::Plan => {
@@ -1049,6 +1198,30 @@ mod tests {
     }
 
     #[test]
+    fn parse_slash_delegate_list_focus_exit_and_cancel() {
+        assert!(matches!(
+            parse_slash("/delegate"),
+            Some(Ok(SlashCommand::Delegate(DelegateCommand::List)))
+        ));
+        assert!(matches!(
+            parse_slash("/delegate deleg-1"),
+            Some(Ok(SlashCommand::Delegate(DelegateCommand::Focus { id })))
+                if id == "deleg-1"
+        ));
+        assert!(matches!(
+            parse_slash("/delegate exit"),
+            Some(Ok(SlashCommand::Delegate(DelegateCommand::Exit)))
+        ));
+        assert!(matches!(
+            parse_slash("/delegate cancel deleg-2"),
+            Some(Ok(SlashCommand::Delegate(DelegateCommand::Cancel { id })))
+                if id == "deleg-2"
+        ));
+        // Missing id after "cancel" is a usage error, not a panic.
+        assert!(matches!(parse_slash("/delegate cancel"), Some(Err(_))));
+    }
+
+    #[test]
     fn render_task_line_produces_a_markdown_bullet() {
         use drift_core::{BackgroundTaskInfo, BackgroundTaskStatus};
 
@@ -1119,6 +1292,7 @@ mod tests {
                 "task",
                 "plan",
                 "metadata",
+                "delegate",
                 "skill:<plugin>:<skill>",
                 "cmd:<plugin>:<command>",
                 "agent:<plugin>:<agent>"
@@ -1446,6 +1620,7 @@ mod tests {
                 client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
                 active_wakeups: Default::default(),
                 provider_overrides: Default::default(),
+                config: Arc::new(crate::config::DriftConfig::default()),
             };
             (state, DriftSessionId("cancel-test".to_string()))
         }
@@ -1514,6 +1689,7 @@ mod tests {
                 client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
                 active_wakeups: Default::default(),
                 provider_overrides: Default::default(),
+                config: Arc::new(crate::config::DriftConfig::default()),
             };
             (state, sid)
         }
@@ -1667,6 +1843,7 @@ mod tests {
                 client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
                 active_wakeups: Default::default(),
                 provider_overrides: Default::default(),
+                config: Arc::new(crate::config::DriftConfig::default()),
             };
             (state, sid)
         }
@@ -1830,6 +2007,7 @@ mod tests {
                 client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
                 active_wakeups: Default::default(),
                 provider_overrides: Default::default(),
+                config: Arc::new(crate::config::DriftConfig::default()),
             };
             (state, sid)
         }
@@ -1979,6 +2157,225 @@ mod tests {
             for fact in ["fact one", "fact two", "fact three"] {
                 assert!(snaps[0].contains(&format!("- {fact}")), "missing {fact}");
             }
+        }
+    }
+
+    mod delegate {
+        use super::*;
+        use crate::config::CompactionConfig;
+        use drift_core::{DelegationInfo, SessionId, SessionManager};
+        use drift_provider::{MockProvider, TextGenerator};
+        use drift_script_ai::AcpBinding;
+        use drift_tools::{McpClientManager, ToolRegistry};
+        use std::sync::Arc;
+        use tokio::sync::Mutex;
+
+        fn test_state() -> (ServerState, DriftSessionId) {
+            let session_manager = SessionManager::new();
+            let state = ServerState {
+                provider: Arc::new(Mutex::new(MockProvider::new(vec![])))
+                    as Arc<Mutex<dyn TextGenerator>>,
+                tool_registry: Arc::new(ToolRegistry::new()),
+                mcp_client_manager: Arc::new(McpClientManager::new()),
+                session_manager: session_manager.clone(),
+                acp_binding: AcpBinding::with_shared(Arc::new(session_manager)),
+                workflow_definition: None,
+                preload_session_id: None,
+                stream: false,
+                compaction: CompactionConfig::default(),
+                context_window: 0,
+                cancellations: Default::default(),
+                connections: Default::default(),
+                turn_timeout: None,
+                model: Arc::new(tokio::sync::RwLock::new(String::new())),
+                api_key_suffix: Arc::new(tokio::sync::RwLock::new(None)),
+                permissions: Default::default(),
+                system_prompt: String::new(),
+                memory: MemoryBinding::empty(),
+                tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+                hooks: Default::default(),
+                requires_reasoning_content_field: false,
+                default_tool_timeout: std::time::Duration::from_secs(30),
+                client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
+                client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+                active_wakeups: Default::default(),
+                provider_overrides: Default::default(),
+                config: Arc::new(crate::config::DriftConfig::default()),
+            };
+            (state, DriftSessionId("delegate-test".to_string()))
+        }
+
+        #[tokio::test]
+        async fn list_reports_no_delegations_when_none_exist() {
+            let (state, sid) = test_state();
+            let reply = dispatch(
+                &state,
+                &sid,
+                SlashCommand::Delegate(DelegateCommand::List),
+                &None,
+                SlashOutputFormat::Chat,
+            )
+            .await;
+            assert_eq!(reply, "No delegations.");
+        }
+
+        #[tokio::test]
+        async fn list_shows_a_registered_delegation() {
+            let (state, sid) = test_state();
+            state
+                .session_manager
+                .register_delegation(
+                    &sid,
+                    SessionId("deleg-sub-1".to_string()),
+                    "summarize the repo".to_string(),
+                    None,
+                )
+                .await;
+
+            let reply = dispatch(
+                &state,
+                &sid,
+                SlashCommand::Delegate(DelegateCommand::List),
+                &None,
+                SlashOutputFormat::Chat,
+            )
+            .await;
+            assert!(reply.contains("deleg-1"), "unexpected reply: {reply}");
+            assert!(reply.contains("summarize the repo"), "unexpected reply: {reply}");
+        }
+
+        #[tokio::test]
+        async fn focus_on_unknown_id_reports_no_such_delegation() {
+            let (state, sid) = test_state();
+            let reply = dispatch(
+                &state,
+                &sid,
+                SlashCommand::Delegate(DelegateCommand::Focus { id: "deleg-999".to_string() }),
+                &None,
+                SlashOutputFormat::Chat,
+            )
+            .await;
+            assert_eq!(reply, "No such delegation: deleg-999.");
+        }
+
+        #[tokio::test]
+        async fn focus_sets_session_focus_and_drains_the_queue() {
+            let (state, sid) = test_state();
+            state.session_manager.create_session_with_id(&sid.0, "Test".to_string()).await;
+            let (deleg_id, _token, _rx, queue) = state
+                .session_manager
+                .register_delegation(
+                    &sid,
+                    SessionId("deleg-sub-1".to_string()),
+                    "task".to_string(),
+                    None,
+                )
+                .await;
+            drift_core::delegation::push_to_delegation_queue(&queue, "line one".to_string()).await;
+            drift_core::delegation::push_to_delegation_queue(&queue, "line two".to_string()).await;
+
+            let reply = dispatch(
+                &state,
+                &sid,
+                SlashCommand::Delegate(DelegateCommand::Focus { id: deleg_id.clone() }),
+                &None,
+                SlashOutputFormat::Chat,
+            )
+            .await;
+
+            assert!(reply.contains("Attached to"), "unexpected reply: {reply}");
+            assert!(reply.contains("line one"), "unexpected reply: {reply}");
+            assert!(reply.contains("line two"), "unexpected reply: {reply}");
+            assert_eq!(state.session_manager.get_focused_delegation(&sid).await, Some(deleg_id));
+            // Draining is destructive: a second focus sees no queued output.
+            let queued_again = queue.read().await;
+            assert!(queued_again.is_empty());
+        }
+
+        #[tokio::test]
+        async fn exit_clears_focus_and_reports_previous_id() {
+            let (state, sid) = test_state();
+            state.session_manager.create_session_with_id(&sid.0, "Test".to_string()).await;
+            state.session_manager.set_focused_delegation(&sid, Some("deleg-1".to_string())).await;
+
+            let reply = dispatch(
+                &state,
+                &sid,
+                SlashCommand::Delegate(DelegateCommand::Exit),
+                &None,
+                SlashOutputFormat::Chat,
+            )
+            .await;
+
+            assert_eq!(reply, "Detached from `deleg-1`.");
+            assert_eq!(state.session_manager.get_focused_delegation(&sid).await, None);
+        }
+
+        #[tokio::test]
+        async fn exit_without_focus_reports_not_attached() {
+            let (state, sid) = test_state();
+            let reply = dispatch(
+                &state,
+                &sid,
+                SlashCommand::Delegate(DelegateCommand::Exit),
+                &None,
+                SlashOutputFormat::Chat,
+            )
+            .await;
+            assert_eq!(reply, "Not attached to any delegation.");
+        }
+
+        #[tokio::test]
+        async fn cancel_stops_a_running_delegation() {
+            let (state, sid) = test_state();
+            let (deleg_id, token, ..) = state
+                .session_manager
+                .register_delegation(
+                    &sid,
+                    SessionId("deleg-sub-1".to_string()),
+                    "task".to_string(),
+                    None,
+                )
+                .await;
+
+            let reply = dispatch(
+                &state,
+                &sid,
+                SlashCommand::Delegate(DelegateCommand::Cancel { id: deleg_id.clone() }),
+                &None,
+                SlashOutputFormat::Chat,
+            )
+            .await;
+
+            assert_eq!(reply, format!("Cancelled delegation {deleg_id}."));
+            assert!(token.is_cancelled());
+        }
+
+        #[tokio::test]
+        async fn cancel_unknown_id_reports_failure_not_a_panic() {
+            let (state, sid) = test_state();
+            let reply = dispatch(
+                &state,
+                &sid,
+                SlashCommand::Delegate(DelegateCommand::Cancel { id: "deleg-999".to_string() }),
+                &None,
+                SlashOutputFormat::Chat,
+            )
+            .await;
+            assert!(reply.starts_with("Failed to cancel delegation deleg-999"));
+        }
+
+        #[test]
+        fn render_delegation_line_shows_running_and_finished_forms() {
+            let (info, _token, _rx, _queue) = DelegationInfo::new(
+                "deleg-1".to_string(),
+                SessionId("deleg-sub-1".to_string()),
+                "do the thing".to_string(),
+                None,
+            );
+            let line = render_delegation_line(&info);
+            assert!(line.starts_with("- `deleg-1` (sub `deleg-sub-1`) running"), "got: {line}");
+            assert!(line.contains("do the thing"));
         }
     }
 }

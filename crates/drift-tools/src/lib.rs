@@ -572,6 +572,10 @@ pub const WEB_CRAWL_TOOL_NAME: &str = "web_crawl";
 /// (too easily confused with the generic `session/update` notification
 /// method itself, which covers far more than metadata).
 pub const SESSION_INFO_UPDATE_TOOL_NAME: &str = "session_info_update";
+/// Tool name surfaced to the LLM for spawning a persisted, backgrounded
+/// sub-session ("delegation") that runs its own multi-turn tool-calling
+/// loop.
+pub const DELEGATE_TOOL_NAME: &str = "delegate";
 
 /// True for tools intercepted in the loop rather than run through the normal
 /// synchronous `ToolRegistry` dispatch path. Most of these (`ask_user`,
@@ -588,6 +592,7 @@ pub fn is_special_tool(name: &str) -> bool {
         || name == SCHEDULE_WAKEUP_TOOL_NAME
         || name == WEB_CRAWL_TOOL_NAME
         || name == SESSION_INFO_UPDATE_TOOL_NAME
+        || name == DELEGATE_TOOL_NAME
 }
 
 pub fn compact_tool_description() -> &'static str {
@@ -729,6 +734,34 @@ pub fn session_info_update_tool_schema() -> serde_json::Value {
                 "description": "Short human-readable title summarizing this session, e.g. \"Fix login redirect bug\". Keep it concise (a few words to a short phrase)."
             }
         },
+        "additionalProperties": false
+    })
+}
+
+pub fn delegate_tool_description() -> &'static str {
+    "Delegate a task to a new sub-agent session that runs in the background \\
+     with its own full multi-turn tool-calling loop, so this turn is not \\
+     blocked waiting for it. The sub-session is persisted (not deleted when \\
+     it finishes) and inherits this session's own provider unless a \\
+     different one is named. Returns a delegation id immediately; use \\
+     `/delegate <id>` to check on or attach to it, or `/delegate` (no \\
+     arguments) to list every delegation this session has started."
+}
+
+pub fn delegate_tool_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "properties": {
+            "prompt": {
+                "type": "string",
+                "description": "The task to hand off. Written as a complete, self-contained instruction -- the sub-session starts with no context beyond this prompt."
+            },
+            "provider": {
+                "type": "string",
+                "description": "Optional named provider from config.yaml's providers: map (resolved the same way as this server's own startup provider selection). Omit to inherit this session's own current provider."
+            }
+        },
+        "required": ["prompt"],
         "additionalProperties": false
     })
 }
@@ -1822,6 +1855,22 @@ mod schema_tests {
         assert!(is_special_tool("ask_user"));
         assert!(is_special_tool("plan"));
         assert!(is_special_tool("web_crawl"));
+        assert!(is_special_tool("delegate"));
         assert!(!is_special_tool("file_read"));
+    }
+
+    #[test]
+    fn delegate_schema_requires_prompt_but_not_provider() {
+        let s = delegate_tool_schema();
+        let required = s["required"].as_array().unwrap();
+        assert!(required.iter().any(|v| v == "prompt"));
+        assert!(!required.iter().any(|v| v == "provider"));
+        assert_eq!(s["properties"]["prompt"]["type"], "string");
+        assert_eq!(s["properties"]["provider"]["type"], "string");
+    }
+
+    #[test]
+    fn delegate_tool_name_constant_matches_schema_use() {
+        assert_eq!(DELEGATE_TOOL_NAME, "delegate");
     }
 }

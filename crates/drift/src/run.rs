@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use clap::Parser;
-use drift_provider::{DriftProvider, DriftProviderConfig, TextGenerator};
+use drift_provider::{DriftProvider, TextGenerator};
 use drift_script::{DriftValue, Environment, Interpreter, ScriptParser};
 use drift_script_ai::DriftScriptAi;
 use drift_script_ai::MemoryBinding;
@@ -355,47 +355,22 @@ pub async fn run_script(args: RunArgs) -> Result<(), Box<dyn std::error::Error>>
     // `profiles:` list applies by default; CLI `--profiles` are merged after
     // it and win on field collisions.
     let provider_name = cfg.resolve_provider(args.provider.as_deref());
-    let (profile_http_proxy, profile_https_proxy, profile_env) =
+    let (_profile_http_proxy, _profile_https_proxy, profile_env) =
         cfg.resolve_provider_profiles(&provider_name, &args.profiles)?;
     for (k, v) in &profile_env {
         // SAFETY: called early in startup before any threads read these vars.
         unsafe { std::env::set_var(k, v) };
     }
 
-    let provider_config = cfg.providers.get(&provider_name);
-    let provider_type = provider_config
-        .map(|pc| pc.effective_type(&provider_name))
-        .unwrap_or_else(|| provider_name.clone());
-    let model = cfg.resolve_model(&provider_name, args.model.as_deref());
-
-    let stream_include_usage = provider_config.map(|pc| pc.stream_include_usage).unwrap_or(false);
-    let run_provider = provider_type.clone();
-    let run_model = model.clone();
-    let mut provider_builder = DriftProviderConfig::new(provider_type, model)
-        .with_stream_include_usage(stream_include_usage);
-    if let Some(api_key) = cfg.resolve_api_key(&provider_name, None) {
-        provider_builder = provider_builder.with_api_key(api_key);
-    }
-    if let Some(base_url) = cfg.resolve_base_url(&provider_name, None) {
-        provider_builder = provider_builder.with_base_url(base_url);
-    }
-
-    if let Some(auth_type) = cfg.providers.get(&provider_name).and_then(|p| p.auth_type.clone()) {
-        provider_builder = provider_builder.with_auth_type(auth_type);
-    }
-    if let Some(beta) = cfg.providers.get(&provider_name).and_then(|p| p.anthropic_beta.clone()) {
-        provider_builder = provider_builder.with_anthropic_beta(beta);
-    }
-    if let Some(rrc) = cfg.providers.get(&provider_name).and_then(|p| p.requires_reasoning_content)
-    {
-        provider_builder = provider_builder.with_requires_reasoning_content(rrc);
-    }
-    if let Some(ref url) = profile_http_proxy {
-        provider_builder = provider_builder.with_http_proxy(url);
-    }
-    if let Some(ref url) = profile_https_proxy {
-        provider_builder = provider_builder.with_https_proxy(url);
-    }
+    let mut provider_builder = cfg.build_provider_config_for_named_provider(
+        &provider_name,
+        args.model.as_deref(),
+        None,
+        None,
+        &args.profiles,
+    )?;
+    let run_provider = provider_builder.provider_type.clone();
+    let run_model = provider_builder.model.clone();
 
     // --trace-llm: route through local HTTP proxy to inspect raw request bodies
     if args.trace_llm {
