@@ -4648,6 +4648,52 @@ impl AcpServer {
                     id: tc.id.clone(),
                 }
             }
+            n if n == drift_tools::DELEGATION_CHECK_TOOL_NAME => {
+                let deleg_id = tc.arguments.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                if deleg_id.trim().is_empty() {
+                    return err_result("delegation_check requires a non-empty 'id'".to_string());
+                }
+                let Some(deleg) = state.session_manager.get_delegation(session_id, deleg_id).await
+                else {
+                    return err_result(format!("no such delegation: {deleg_id}"));
+                };
+
+                let status_label = format!("{:?}", deleg.status).to_lowercase();
+                let queued: Vec<String> = {
+                    let q = deleg.queue.read().await;
+                    q.iter().map(|m| m.rendered.clone()).collect()
+                };
+
+                let message = tc.arguments.get("message").and_then(|v| v.as_str());
+                let send_result = match message {
+                    None => None,
+                    Some(text) if text.trim().is_empty() => None,
+                    Some(text) => Some(deleg.mailbox_tx.send(Message::User(text.into()))),
+                };
+
+                ToolResult {
+                    name: tc.name.clone(),
+                    content: serde_json::json!({
+                        "id": deleg.id,
+                        "sub_session_id": deleg.sub_session_id.0,
+                        "prompt": deleg.prompt,
+                        "provider": deleg.provider_name,
+                        "status": status_label,
+                        "summary": deleg.result_summary,
+                        "queued_output": queued,
+                        "message_sent": send_result.as_ref().map(|r| r.is_ok()),
+                        "message_error": send_result.as_ref().and_then(|r| {
+                            r.as_ref().err().map(|_| {
+                                "delegation is no longer running; its background loop has \
+                                 already exited, so this message was not delivered"
+                                    .to_string()
+                            })
+                        }),
+                    }),
+                    is_error: false,
+                    id: tc.id.clone(),
+                }
+            }
             _ => err_result(format!("not a special tool: {}", tc.name)),
         }
     }
@@ -5382,9 +5428,61 @@ impl AcpServer {
                     &parent_session_id,
                     &deleg_id,
                     final_status,
-                    Some(final_summary),
+                    Some(final_summary.clone()),
                 )
                 .await;
+
+            // Feed the delegation's own conclusion back into the *parent*
+            // session's own history, mirroring `spawn_web_crawl`'s "Option
+            // A: silently append, no LLM re-trigger" -- without this, the
+            // parent's next turn (or, if nobody prompts it again, forever)
+            // has no way to learn a delegation it started ever finished
+            // except by a human explicitly running `/delegate <id>` or the
+            // model explicitly calling `delegation_check`. Skipped for a
+            // `Cancelled` delegation: `cancel_delegation` is always a
+            // deliberate foreground action (either `/delegate cancel <id>`
+            // or a `delegation_check` cancellation), so the canceller
+            // already knows the outcome without a redundant history entry.
+            if final_status != drift_core::BackgroundTaskStatus::Cancelled {
+                if let Err(e) = state
+                    .session_manager
+                    .add_message(&parent_session_id, Message::User(final_summary.clone().into()))
+                    .await
+                {
+                    tracing::warn!(
+                        "delegate [{deleg_id}]: failed to append completion summary to parent \
+                         session {}: {}",
+                        parent_session_id.0,
+                        e
+                    );
+                }
+
+                // Lightweight, immediate notification for a human watching
+                // the parent client but NOT currently attached to this
+                // delegation -- mirrors `spawn_web_crawl`'s own
+                // unconditional notify. A focused human already received
+                // this exact round's output from the per-round notification
+                // above (sent before this final status/message settled), so
+                // this one only fires when unfocused, to avoid a duplicate.
+                let focused =
+                    state.session_manager.get_focused_delegation(&parent_session_id).await;
+                if focused.as_deref() != Some(deleg_id.as_str())
+                    && let Some(connection) = state
+                        .connections
+                        .lock()
+                        .await
+                        .get(&parent_session_id.0)
+                        .map(|(_, conn)| conn.clone())
+                {
+                    let notification = SessionNotification::new(
+                        SessionId::new(parent_session_id.0.clone()),
+                        SessionUpdate::AgentThoughtChunk(ContentChunk::new(
+                            create_text_content_block(final_summary),
+                        )),
+                    );
+                    let _ = connection.send_notification(notification);
+                }
+            }
         });
     }
 
@@ -6372,6 +6470,19 @@ impl AcpServer {
                 drift_tools::DELEGATE_TOOL_NAME.to_string(),
                 drift_tools::delegate_tool_description().to_string(),
                 delegate_schema,
+                |_input| Ok(serde_json::json!({ "note": "intercepted" }).to_string()),
+            ));
+        }
+        if filter
+            .is_none_or(|names| names.iter().any(|n| n == drift_tools::DELEGATION_CHECK_TOOL_NAME))
+        {
+            let delegation_check_schema: schemars::Schema =
+                serde_json::from_value(drift_tools::delegation_check_tool_schema())
+                    .expect("delegation_check schema is valid");
+            tool_list.add_tool(drift_provider::create_aisdk_tool(
+                drift_tools::DELEGATION_CHECK_TOOL_NAME.to_string(),
+                drift_tools::delegation_check_tool_description().to_string(),
+                delegation_check_schema,
                 |_input| Ok(serde_json::json!({ "note": "intercepted" }).to_string()),
             ));
         }
@@ -16958,6 +17069,23 @@ steps:
             .join("session-info-update-test/delegations")
             .join(&sub_session_id);
         assert!(expected_dir.join("metadata.json").exists());
+
+        // The delegation's own conclusion must be fed back into the
+        // *parent* session's own history automatically -- without this, the
+        // parent session has no way to learn a delegation ever finished
+        // except by a human/model explicitly polling it.
+        let parent_messages = state.session_manager.get_messages(&session.id).await.unwrap();
+        let found_summary = parent_messages.iter().any(|m| match m {
+            aisdk::core::messages::Message::User(u) => {
+                u.content.contains(&deleg_id) && u.content.contains("finished")
+            }
+            _ => false,
+        });
+        assert!(
+            found_summary,
+            "parent session history must contain the delegation's completion summary: \
+             {parent_messages:?}"
+        );
     }
 
     #[tokio::test]
@@ -17004,6 +17132,154 @@ steps:
         // not start a delegation.
         assert!(result.is_error, "an unresolvable provider must be a structured error");
         assert!(state.session_manager.list_delegations(&session.id).await.is_empty());
+    }
+
+    // ========================================================================
+    // delegation_check special-tool tests
+    // ========================================================================
+
+    #[tokio::test]
+    async fn delegation_check_reports_status_and_queued_output_without_sending_anything() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, session) = make_state_with_persisted_session(dir.path()).await;
+        let (deleg_id, _token, mut mailbox_rx, queue) = state
+            .session_manager
+            .register_delegation(
+                &session.id,
+                drift_core::SessionId("deleg-sub-1".to_string()),
+                "summarize the repo".to_string(),
+                None,
+            )
+            .await;
+        drift_core::delegation::push_to_delegation_queue(&queue, "line one".to_string()).await;
+
+        let tc = drift_provider::ToolCall {
+            id: Some("call-1".into()),
+            name: drift_tools::DELEGATION_CHECK_TOOL_NAME.to_string(),
+            arguments: serde_json::json!({ "id": deleg_id }),
+        };
+        let result =
+            AcpServer::execute_special_tool(&state, &session.id, &None, &None, None, &tc).await;
+
+        assert!(!result.is_error, "delegation_check must succeed: {:?}", result.content);
+        assert_eq!(result.content["id"], deleg_id);
+        assert_eq!(result.content["sub_session_id"], "deleg-sub-1");
+        assert_eq!(result.content["status"], "running");
+        assert_eq!(result.content["queued_output"], serde_json::json!(["line one"]));
+        assert!(result.content["message_sent"].is_null());
+
+        // No message was given, so nothing must have been forwarded.
+        assert!(mailbox_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn delegation_check_with_message_forwards_into_the_mailbox() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, session) = make_state_with_persisted_session(dir.path()).await;
+        let (deleg_id, _token, mut mailbox_rx, _queue) = state
+            .session_manager
+            .register_delegation(
+                &session.id,
+                drift_core::SessionId("deleg-sub-1".to_string()),
+                "task".to_string(),
+                None,
+            )
+            .await;
+
+        let tc = drift_provider::ToolCall {
+            id: Some("call-1".into()),
+            name: drift_tools::DELEGATION_CHECK_TOOL_NAME.to_string(),
+            arguments: serde_json::json!({ "id": deleg_id, "message": "please also check tests" }),
+        };
+        let result =
+            AcpServer::execute_special_tool(&state, &session.id, &None, &None, None, &tc).await;
+
+        assert!(!result.is_error, "delegation_check must succeed: {:?}", result.content);
+        assert_eq!(result.content["message_sent"], serde_json::json!(true));
+        assert!(result.content["message_error"].is_null());
+
+        let forwarded = mailbox_rx.try_recv().expect("message must be forwarded");
+        match forwarded {
+            aisdk::core::messages::Message::User(u) => {
+                assert_eq!(u.content, "please also check tests");
+            }
+            other => panic!("expected a User message, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn delegation_check_sending_to_a_finished_delegation_reports_the_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, session) = make_state_with_persisted_session(dir.path()).await;
+        let (deleg_id, _token, mailbox_rx, _queue) = state
+            .session_manager
+            .register_delegation(
+                &session.id,
+                drift_core::SessionId("deleg-sub-1".to_string()),
+                "task".to_string(),
+                None,
+            )
+            .await;
+        // Simulate the delegation's background loop having already exited:
+        // dropping the receiver closes the channel from the send side's
+        // perspective.
+        drop(mailbox_rx);
+        state
+            .session_manager
+            .complete_delegation(
+                &session.id,
+                &deleg_id,
+                drift_core::BackgroundTaskStatus::Completed,
+                Some("done".to_string()),
+            )
+            .await;
+
+        let tc = drift_provider::ToolCall {
+            id: Some("call-1".into()),
+            name: drift_tools::DELEGATION_CHECK_TOOL_NAME.to_string(),
+            arguments: serde_json::json!({ "id": deleg_id, "message": "keep going" }),
+        };
+        let result =
+            AcpServer::execute_special_tool(&state, &session.id, &None, &None, None, &tc).await;
+
+        assert!(!result.is_error, "checking a finished delegation is not itself an error");
+        assert_eq!(result.content["status"], "completed");
+        assert_eq!(result.content["message_sent"], serde_json::json!(false));
+        assert!(
+            result.content["message_error"].as_str().is_some(),
+            "must explain why the message was not delivered: {:?}",
+            result.content
+        );
+    }
+
+    #[tokio::test]
+    async fn delegation_check_requires_a_non_empty_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, session) = make_state_with_persisted_session(dir.path()).await;
+
+        let tc = drift_provider::ToolCall {
+            id: Some("call-1".into()),
+            name: drift_tools::DELEGATION_CHECK_TOOL_NAME.to_string(),
+            arguments: serde_json::json!({ "id": "" }),
+        };
+        let result =
+            AcpServer::execute_special_tool(&state, &session.id, &None, &None, None, &tc).await;
+        assert!(result.is_error, "an empty id must be a structured error");
+    }
+
+    #[tokio::test]
+    async fn delegation_check_unknown_id_is_a_structured_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, session) = make_state_with_persisted_session(dir.path()).await;
+
+        let tc = drift_provider::ToolCall {
+            id: Some("call-1".into()),
+            name: drift_tools::DELEGATION_CHECK_TOOL_NAME.to_string(),
+            arguments: serde_json::json!({ "id": "deleg-does-not-exist" }),
+        };
+        let result =
+            AcpServer::execute_special_tool(&state, &session.id, &None, &None, None, &tc).await;
+        assert!(result.is_error, "an unknown delegation id must be a structured error");
     }
 
     // ========================================================================

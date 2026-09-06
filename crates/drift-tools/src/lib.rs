@@ -576,6 +576,10 @@ pub const SESSION_INFO_UPDATE_TOOL_NAME: &str = "session_info_update";
 /// sub-session ("delegation") that runs its own multi-turn tool-calling
 /// loop.
 pub const DELEGATE_TOOL_NAME: &str = "delegate";
+/// Tool name surfaced to the LLM for inspecting a delegation's current state
+/// and, optionally, sending it a follow-up message -- the model-invocable
+/// counterpart to the human-facing `/delegate <id>` slash command.
+pub const DELEGATION_CHECK_TOOL_NAME: &str = "delegation_check";
 
 /// True for tools intercepted in the loop rather than run through the normal
 /// synchronous `ToolRegistry` dispatch path. Most of these (`ask_user`,
@@ -593,6 +597,7 @@ pub fn is_special_tool(name: &str) -> bool {
         || name == WEB_CRAWL_TOOL_NAME
         || name == SESSION_INFO_UPDATE_TOOL_NAME
         || name == DELEGATE_TOOL_NAME
+        || name == DELEGATION_CHECK_TOOL_NAME
 }
 
 pub fn compact_tool_description() -> &'static str {
@@ -762,6 +767,36 @@ pub fn delegate_tool_schema() -> serde_json::Value {
             }
         },
         "required": ["prompt"],
+        "additionalProperties": false
+    })
+}
+
+pub fn delegation_check_tool_description() -> &'static str {
+    "Inspect a delegation started by the `delegate` tool: its status \
+     (running/completed/failed/cancelled), its own summary/output so far, \
+     and -- if `message` is given -- send it a follow-up message instead of \
+     just reading its state. A completed delegation's own final result is \
+     already appended to this conversation automatically when it finishes, \
+     so this tool is for checking on one that is still running, or for \
+     answering a question / redirecting one mid-task. Sending a message to \
+     a delegation that has already finished reports that clearly rather \
+     than silently doing nothing -- check `status` first if unsure."
+}
+
+pub fn delegation_check_tool_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "properties": {
+            "id": {
+                "type": "string",
+                "description": "The delegation id returned by the `delegate` tool call that started it (e.g. \"deleg-1\")."
+            },
+            "message": {
+                "type": "string",
+                "description": "Optional follow-up message to send into the delegation's own conversation -- e.g. answering a question it raised, or redirecting its task. Omit to only read its current state without sending anything."
+            }
+        },
+        "required": ["id"],
         "additionalProperties": false
     })
 }
@@ -1856,6 +1891,7 @@ mod schema_tests {
         assert!(is_special_tool("plan"));
         assert!(is_special_tool("web_crawl"));
         assert!(is_special_tool("delegate"));
+        assert!(is_special_tool("delegation_check"));
         assert!(!is_special_tool("file_read"));
     }
 
@@ -1872,5 +1908,20 @@ mod schema_tests {
     #[test]
     fn delegate_tool_name_constant_matches_schema_use() {
         assert_eq!(DELEGATE_TOOL_NAME, "delegate");
+    }
+
+    #[test]
+    fn delegation_check_schema_requires_id_but_not_message() {
+        let s = delegation_check_tool_schema();
+        let required = s["required"].as_array().unwrap();
+        assert!(required.iter().any(|v| v == "id"));
+        assert!(!required.iter().any(|v| v == "message"));
+        assert_eq!(s["properties"]["id"]["type"], "string");
+        assert_eq!(s["properties"]["message"]["type"], "string");
+    }
+
+    #[test]
+    fn delegation_check_tool_name_constant_matches_schema_use() {
+        assert_eq!(DELEGATION_CHECK_TOOL_NAME, "delegation_check");
     }
 }
