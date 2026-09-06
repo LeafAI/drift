@@ -11,6 +11,7 @@ use tokio::sync::RwLock;
 use tracing::info;
 
 use crate::background_task::{BackgroundTaskInfo, BackgroundTaskStatus};
+use crate::delegation::DelegationInfo;
 use crate::persistence::{
     ProviderIoEvent, SessionListEntry, SessionMetadata, SessionStatus, SessionStore,
     TrajectoryEvent,
@@ -178,6 +179,14 @@ pub struct Session {
     /// (runtime-only, empty = disabled).
     #[serde(skip)]
     pub nudges: Vec<NudgeConfig>,
+    /// The id (e.g. "deleg-2") of the delegation this session's chat is
+    /// currently focused on, if any -- set by `/delegate <id>`, cleared by
+    /// `/delegate exit`. While `Some`, incoming user prompts are routed to
+    /// that delegation's mailbox instead of starting a normal turn on this
+    /// session (see the ACP prompt handler's passthrough-steering check).
+    /// Runtime-only: a resumed process starts unfocused.
+    #[serde(skip)]
+    pub focused_delegation: Option<String>,
     /// Per-message fingerprints of the most recent request logged to `io.jsonl`,
     /// used to log only the tail appended since the previous request. Runtime
     /// only; a resumed process starts empty and re-logs the first request in
@@ -208,6 +217,7 @@ impl Session {
             plan: Vec::new(),
             cwd: None,
             nudges: Vec::new(),
+            focused_delegation: None,
             io_logged_fingerprints: Vec::new(),
         }
     }
@@ -232,6 +242,7 @@ impl Session {
             plan: Vec::new(),
             cwd: None,
             nudges: Vec::new(),
+            focused_delegation: None,
             io_logged_fingerprints: Vec::new(),
         }
     }
@@ -270,6 +281,15 @@ pub struct SessionManager {
     /// as "task-1", "task-2", ... within a session regardless of how many
     /// other sessions exist.
     background_task_counters: Arc<RwLock<HashMap<SessionId, u64>>>,
+    /// Runtime-only delegation table, one list per parent session, oldest
+    /// first. Not persisted -- unlike the delegation's own *sub-session*
+    /// (which is fully persisted to disk, per the `delegate` tool's design),
+    /// this index of "which delegations does this parent session have" is
+    /// rebuilt fresh each process start, same lifetime as `background_tasks`.
+    delegations: Arc<RwLock<HashMap<SessionId, Vec<DelegationInfo>>>>,
+    /// Monotonic per-parent-session delegation id counter ("deleg-1",
+    /// "deleg-2", ...), mirroring `background_task_counters`.
+    delegation_counters: Arc<RwLock<HashMap<SessionId, u64>>>,
     /// Per-session turn mutex. The ACP request handler holds this for the
     /// full duration of a `session/prompt` turn (or workflow run), and
     /// `compact_once` also holds it for its snapshot-summarize-writeback
@@ -304,6 +324,8 @@ impl SessionManager {
             persistence: None,
             background_tasks: Arc::new(RwLock::new(HashMap::new())),
             background_task_counters: Arc::new(RwLock::new(HashMap::new())),
+            delegations: Arc::new(RwLock::new(HashMap::new())),
+            delegation_counters: Arc::new(RwLock::new(HashMap::new())),
             turn_locks: Arc::new(RwLock::new(HashMap::new())),
         }
     }
@@ -314,6 +336,8 @@ impl SessionManager {
             persistence: Some(PersistenceConfig { base_dir, project_name }),
             background_tasks: Arc::new(RwLock::new(HashMap::new())),
             background_task_counters: Arc::new(RwLock::new(HashMap::new())),
+            delegations: Arc::new(RwLock::new(HashMap::new())),
+            delegation_counters: Arc::new(RwLock::new(HashMap::new())),
             turn_locks: Arc::new(RwLock::new(HashMap::new())),
         }
     }
@@ -1095,6 +1119,7 @@ impl SessionManager {
             // session persisted before this field existed.
             cwd: metadata.cwd.as_deref().map(std::path::PathBuf::from),
             nudges: Vec::new(),
+            focused_delegation: None,
             io_logged_fingerprints: Vec::new(),
         };
 
@@ -1436,6 +1461,129 @@ impl SessionManager {
         task.cancel_token.cancel();
         Ok(())
     }
+
+    /// Registers a new running delegation for `parent_id`, returning its
+    /// generated session-scoped id (e.g. "deleg-2"), the
+    /// [`tokio_util::sync::CancellationToken`] a caller can later trip via
+    /// [`cancel_delegation`](Self::cancel_delegation), the
+    /// `mpsc::UnboundedReceiver` the delegation's own background
+    /// tool-calling loop should poll between turns for forwarded user
+    /// input, and the [`crate::delegation::DelegationQueue`] to push
+    /// rendered output into while the parent session is not focused on it.
+    #[allow(clippy::type_complexity)]
+    pub async fn register_delegation(
+        &self,
+        parent_id: &SessionId,
+        sub_session_id: SessionId,
+        prompt: String,
+        provider_name: Option<String>,
+    ) -> (
+        String,
+        tokio_util::sync::CancellationToken,
+        tokio::sync::mpsc::UnboundedReceiver<aisdk::core::messages::Message>,
+        crate::delegation::DelegationQueue,
+    ) {
+        let deleg_id = {
+            let mut counters = self.delegation_counters.write().await;
+            let counter = counters.entry(parent_id.clone()).or_insert(0);
+            *counter += 1;
+            format!("deleg-{counter}")
+        };
+
+        let (info, cancel_token, mailbox_rx, queue) =
+            DelegationInfo::new(deleg_id.clone(), sub_session_id, prompt, provider_name);
+
+        let mut delegations = self.delegations.write().await;
+        delegations.entry(parent_id.clone()).or_default().push(info);
+
+        (deleg_id, cancel_token, mailbox_rx, queue)
+    }
+
+    /// Marks a delegation's final status and result summary. No-op if the
+    /// parent session or delegation id is unknown.
+    pub async fn complete_delegation(
+        &self,
+        parent_id: &SessionId,
+        deleg_id: &str,
+        status: BackgroundTaskStatus,
+        summary: Option<String>,
+    ) {
+        let mut delegations = self.delegations.write().await;
+        if let Some(list) = delegations.get_mut(parent_id)
+            && let Some(deleg) = list.iter_mut().find(|d| d.id == deleg_id)
+        {
+            deleg.status = status;
+            deleg.finished_at = Some(chrono::Utc::now());
+            deleg.result_summary = summary;
+        }
+    }
+
+    /// Returns all delegations (running and finished) recorded for
+    /// `parent_id`, oldest first. Empty when the session has none (or is
+    /// unknown).
+    pub async fn list_delegations(&self, parent_id: &SessionId) -> Vec<DelegationInfo> {
+        let delegations = self.delegations.read().await;
+        delegations.get(parent_id).cloned().unwrap_or_default()
+    }
+
+    /// Returns one delegation of `parent_id`'s by id, if it exists.
+    pub async fn get_delegation(
+        &self,
+        parent_id: &SessionId,
+        deleg_id: &str,
+    ) -> Option<DelegationInfo> {
+        let delegations = self.delegations.read().await;
+        delegations.get(parent_id)?.iter().find(|d| d.id == deleg_id).cloned()
+    }
+
+    /// Cancels a running delegation by id via its `CancellationToken`. Unlike
+    /// [`cancel_background_task`](Self::cancel_background_task), the entry is
+    /// *not* removed from the list -- a delegation's persisted sub-session
+    /// remains inspectable/resumable on disk after cancellation, so keeping
+    /// its tracking entry around (now `Cancelled`) lets `/delegate` still
+    /// show it rather than making it vanish as if it never ran.
+    ///
+    /// Errors if the parent session has no such delegation id, or if the
+    /// delegation is not currently `Running` (already finished).
+    pub async fn cancel_delegation(
+        &self,
+        parent_id: &SessionId,
+        deleg_id: &str,
+    ) -> Result<(), CoreError> {
+        let mut delegations = self.delegations.write().await;
+        let list = delegations.get_mut(parent_id).ok_or_else(|| {
+            CoreError::LoopExecutionError(format!("no such delegation: {deleg_id}"))
+        })?;
+        let deleg = list.iter_mut().find(|d| d.id == deleg_id).ok_or_else(|| {
+            CoreError::LoopExecutionError(format!("no such delegation: {deleg_id}"))
+        })?;
+        if deleg.status != BackgroundTaskStatus::Running {
+            return Err(CoreError::LoopExecutionError(format!(
+                "delegation {deleg_id} is not running (status: {:?})",
+                deleg.status
+            )));
+        }
+        deleg.cancel_token.cancel();
+        deleg.status = BackgroundTaskStatus::Cancelled;
+        deleg.finished_at = Some(chrono::Utc::now());
+        Ok(())
+    }
+
+    /// Sets (or clears, with `None`) the delegation id this session's chat
+    /// is currently focused on. No-op if the session is unknown.
+    pub async fn set_focused_delegation(&self, id: &SessionId, deleg_id: Option<String>) {
+        let mut sessions = self.sessions.write().await;
+        if let Some(session) = sessions.get_mut(id) {
+            session.focused_delegation = deleg_id;
+        }
+    }
+
+    /// Returns the delegation id this session's chat is currently focused
+    /// on, if any. `None` for an unknown session too.
+    pub async fn get_focused_delegation(&self, id: &SessionId) -> Option<String> {
+        let sessions = self.sessions.read().await;
+        sessions.get(id).and_then(|s| s.focused_delegation.clone())
+    }
 }
 
 impl Default for SessionManager {
@@ -1451,6 +1599,8 @@ impl Clone for SessionManager {
             persistence: self.persistence.clone(),
             background_tasks: Arc::clone(&self.background_tasks),
             background_task_counters: Arc::clone(&self.background_task_counters),
+            delegations: Arc::clone(&self.delegations),
+            delegation_counters: Arc::clone(&self.delegation_counters),
             turn_locks: Arc::clone(&self.turn_locks),
         }
     }
@@ -3114,5 +3264,176 @@ steps:
 
         assert_eq!(mgr.list_background_tasks(&s1.id).await.len(), 1);
         assert!(mgr.list_background_tasks(&s2.id).await.is_empty());
+    }
+
+    // ========================================================================
+    // Delegation tests
+    // ========================================================================
+
+    #[tokio::test]
+    async fn register_delegation_returns_monotonic_ids_per_parent_session() {
+        let mgr = SessionManager::new();
+        let s = mgr.create_session("t".to_string()).await;
+        let (id1, ..) = mgr
+            .register_delegation(&s.id, SessionId("sub-1".to_string()), "task a".to_string(), None)
+            .await;
+        let (id2, ..) = mgr
+            .register_delegation(&s.id, SessionId("sub-2".to_string()), "task b".to_string(), None)
+            .await;
+        assert_eq!(id1, "deleg-1");
+        assert_eq!(id2, "deleg-2");
+    }
+
+    #[tokio::test]
+    async fn list_delegations_reflects_registration_and_completion() {
+        let mgr = SessionManager::new();
+        let s = mgr.create_session("t".to_string()).await;
+        let (deleg_id, ..) = mgr
+            .register_delegation(
+                &s.id,
+                SessionId("sub-1".to_string()),
+                "do the thing".to_string(),
+                Some("openai".to_string()),
+            )
+            .await;
+
+        let delegations = mgr.list_delegations(&s.id).await;
+        assert_eq!(delegations.len(), 1);
+        assert_eq!(delegations[0].id, deleg_id);
+        assert_eq!(delegations[0].sub_session_id, SessionId("sub-1".to_string()));
+        assert_eq!(delegations[0].prompt, "do the thing");
+        assert_eq!(delegations[0].provider_name.as_deref(), Some("openai"));
+        assert_eq!(delegations[0].status, BackgroundTaskStatus::Running);
+        assert!(delegations[0].finished_at.is_none());
+
+        mgr.complete_delegation(
+            &s.id,
+            &deleg_id,
+            BackgroundTaskStatus::Completed,
+            Some("done".to_string()),
+        )
+        .await;
+
+        let delegations = mgr.list_delegations(&s.id).await;
+        assert_eq!(delegations[0].status, BackgroundTaskStatus::Completed);
+        assert!(delegations[0].finished_at.is_some());
+        assert_eq!(delegations[0].result_summary.as_deref(), Some("done"));
+    }
+
+    #[tokio::test]
+    async fn get_delegation_finds_by_id_and_is_none_for_unknown() {
+        let mgr = SessionManager::new();
+        let s = mgr.create_session("t".to_string()).await;
+        let (deleg_id, ..) = mgr
+            .register_delegation(&s.id, SessionId("sub-1".to_string()), "task".to_string(), None)
+            .await;
+
+        assert!(mgr.get_delegation(&s.id, &deleg_id).await.is_some());
+        assert!(mgr.get_delegation(&s.id, "deleg-does-not-exist").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn complete_delegation_is_noop_for_unknown_id() {
+        let mgr = SessionManager::new();
+        let s = mgr.create_session("t".to_string()).await;
+        mgr.complete_delegation(&s.id, "deleg-999", BackgroundTaskStatus::Completed, None).await;
+        assert!(mgr.list_delegations(&s.id).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancel_delegation_fires_token_and_marks_cancelled_but_keeps_the_entry() {
+        let mgr = SessionManager::new();
+        let s = mgr.create_session("t".to_string()).await;
+        let (deleg_id, token, ..) = mgr
+            .register_delegation(&s.id, SessionId("sub-1".to_string()), "task".to_string(), None)
+            .await;
+
+        assert!(!token.is_cancelled());
+        mgr.cancel_delegation(&s.id, &deleg_id).await.unwrap();
+        assert!(token.is_cancelled());
+
+        // Unlike background tasks, a cancelled delegation's persisted
+        // sub-session is still worth pointing to afterward -- so the entry
+        // stays listed, now as Cancelled, rather than disappearing.
+        let delegations = mgr.list_delegations(&s.id).await;
+        assert_eq!(delegations.len(), 1);
+        assert_eq!(delegations[0].status, BackgroundTaskStatus::Cancelled);
+        assert!(delegations[0].finished_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn cancel_delegation_errors_for_unknown_id() {
+        let mgr = SessionManager::new();
+        let s = mgr.create_session("t".to_string()).await;
+        let result = mgr.cancel_delegation(&s.id, "deleg-does-not-exist").await;
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn cancel_delegation_errors_for_already_finished_delegation() {
+        let mgr = SessionManager::new();
+        let s = mgr.create_session("t".to_string()).await;
+        let (deleg_id, ..) = mgr
+            .register_delegation(&s.id, SessionId("sub-1".to_string()), "task".to_string(), None)
+            .await;
+        mgr.complete_delegation(&s.id, &deleg_id, BackgroundTaskStatus::Completed, None).await;
+
+        let result = mgr.cancel_delegation(&s.id, &deleg_id).await;
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn delegations_are_scoped_per_parent_session() {
+        let mgr = SessionManager::new();
+        let s1 = mgr.create_session("a".to_string()).await;
+        let s2 = mgr.create_session("b".to_string()).await;
+        mgr.register_delegation(&s1.id, SessionId("sub-1".to_string()), "task".to_string(), None)
+            .await;
+
+        assert_eq!(mgr.list_delegations(&s1.id).await.len(), 1);
+        assert!(mgr.list_delegations(&s2.id).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn delegation_mailbox_forwards_messages_to_the_registered_receiver() {
+        let mgr = SessionManager::new();
+        let s = mgr.create_session("t".to_string()).await;
+        let (deleg_id, _token, mut mailbox_rx, _queue) = mgr
+            .register_delegation(&s.id, SessionId("sub-1".to_string()), "task".to_string(), None)
+            .await;
+        let delegations = mgr.list_delegations(&s.id).await;
+        let deleg = delegations.iter().find(|d| d.id == deleg_id).unwrap();
+
+        deleg.mailbox_tx.send(aisdk::core::messages::Message::User("follow-up".into())).unwrap();
+        let received = mailbox_rx.recv().await.unwrap();
+        match received {
+            aisdk::core::messages::Message::User(u) => assert_eq!(u.content, "follow-up"),
+            other => panic!("expected a User message, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn focused_delegation_defaults_to_none_and_can_be_set_and_cleared() {
+        let mgr = SessionManager::new();
+        let s = mgr.create_session("t".to_string()).await;
+
+        assert_eq!(mgr.get_focused_delegation(&s.id).await, None);
+
+        mgr.set_focused_delegation(&s.id, Some("deleg-1".to_string())).await;
+        assert_eq!(mgr.get_focused_delegation(&s.id).await, Some("deleg-1".to_string()));
+
+        mgr.set_focused_delegation(&s.id, None).await;
+        assert_eq!(mgr.get_focused_delegation(&s.id).await, None);
+    }
+
+    #[tokio::test]
+    async fn set_focused_delegation_is_noop_for_unknown_session() {
+        let mgr = SessionManager::new();
+        // No session created at all -- should not panic, and reading it
+        // back reports None just like an unknown session's other per-id
+        // lookups do elsewhere in this module.
+        let unknown = SessionId("does-not-exist".to_string());
+        mgr.set_focused_delegation(&unknown, Some("deleg-1".to_string())).await;
+        assert_eq!(mgr.get_focused_delegation(&unknown).await, None);
     }
 }
