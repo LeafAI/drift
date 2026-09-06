@@ -1849,6 +1849,7 @@ impl AcpServer {
             return meta;
         };
 
+        meta.insert("sessionId".to_string(), serde_json::Value::String(session_id.to_string()));
         meta.insert("title".to_string(), serde_json::Value::String(session.name.clone()));
         // Read straight from persisted metadata (full RFC3339 precision),
         // the same source `session/list` uses, rather than reconstructing
@@ -16858,6 +16859,7 @@ steps:
 
         let meta = AcpServer::build_session_metadata_meta(&state, &session.id.0).await;
 
+        assert_eq!(meta["sessionId"], serde_json::json!(session.id.0));
         assert_eq!(meta["title"], serde_json::json!("ACP Session"));
         assert_eq!(meta["cwd"], serde_json::json!("/tmp/meta-test-project"));
         assert_eq!(meta["messageCount"], serde_json::json!(2));
@@ -16985,6 +16987,7 @@ steps:
 
         let meta = AcpServer::build_session_metadata_meta(&state, &session.id.0).await;
 
+        assert_eq!(meta["sessionId"], serde_json::json!(session.id.0));
         assert_eq!(meta["messageCount"], serde_json::json!(0));
         assert!(!meta.contains_key("cwd"), "no cwd was ever set, so it must be omitted entirely");
         assert!(
