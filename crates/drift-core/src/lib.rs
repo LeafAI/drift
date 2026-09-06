@@ -8,6 +8,7 @@ use thiserror::Error;
 
 pub mod background_task;
 pub mod compaction;
+pub mod delegation;
 pub mod memory;
 pub mod normalize;
 pub mod observers;
@@ -19,6 +20,7 @@ pub mod workflow;
 pub mod workflow_validation;
 
 pub use background_task::{BackgroundTaskInfo, BackgroundTaskStatus, ProgressHandle};
+pub use delegation::{DelegationInfo, DelegationQueue, DelegationQueuedMessage};
 pub use memory::{MemoryEntry, MemoryManager};
 pub use observers::{LoggingObserver, StepContext, StepObserver};
 pub use permissions::{Permission, PermissionError, PermissionSet};
