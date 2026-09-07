@@ -342,11 +342,60 @@ impl SessionManager {
         }
     }
 
+    /// Sets up on-disk persistence for a brand-new `session`, storing it
+    /// under this manager's own `project_name` -- the directory `drift`
+    /// (or `drift chat`) happened to be launched from/`--cwd`'d to at
+    /// process start.
+    ///
+    /// This is correct for every caller EXCEPT session creation through the
+    /// ACP `session/new` request, which carries its own, potentially
+    /// different, `cwd` -- see [`Self::setup_persistence_for_cwd`] for that
+    /// case, and its doc for why the distinction matters.
     fn setup_persistence(&self, session: &mut Session) {
-        if let Some(config) = &self.persistence
-            && let Ok(store) =
-                SessionStore::new(&config.base_dir, &config.project_name, &session.id.0)
-        {
+        let Some(config) = &self.persistence else { return };
+        self.setup_persistence_under_project(session, &config.base_dir, &config.project_name);
+    }
+
+    /// Like [`Self::setup_persistence`], but stores `session` under the
+    /// project folder derived from `cwd` (via
+    /// [`crate::persistence::project_name_for_cwd`]) instead of this
+    /// manager's own launch-time `project_name`.
+    ///
+    /// This is what `handle_new_session` (ACP `session/new`) must call: a
+    /// client can request a session for any working directory, and that
+    /// session's on-disk home should be the project folder matching ITS OWN
+    /// cwd, not whichever directory the long-lived `drift acp --listen`
+    /// process happened to be started from. Before this existed, a
+    /// session's cwd (the ACP request's own `cwd` field) was recorded in
+    /// its `metadata.json` for tool execution and `/metadata` purposes, but
+    /// its actual storage path was always the SERVING PROCESS's own
+    /// project directory -- so `drift acp` running with cwd `a/`, asked to
+    /// create a session for cwd `a/b/`, would silently store that session
+    /// under `a/`'s project folder instead of `a/b/`'s. A later attempt to
+    /// resume that session from a process whose own cwd genuinely is
+    /// `a/b/` (the directory a user would naturally expect the session to
+    /// live under) would then fail to find it under its own project,
+    /// forcing a fall-through disk-wide search (see
+    /// [`Self::restore_session`]) to locate it.
+    ///
+    /// No-op (leaves `session.store` as `None`) when this manager itself
+    /// has no persistence configured -- unchanged from `setup_persistence`.
+    fn setup_persistence_for_cwd(&self, session: &mut Session, cwd: &std::path::Path) {
+        let Some(config) = &self.persistence else { return };
+        let project_name = crate::persistence::project_name_for_cwd(cwd);
+        self.setup_persistence_under_project(session, &config.base_dir, &project_name);
+    }
+
+    /// Shared tail of [`Self::setup_persistence`]/[`Self::setup_persistence_for_cwd`]:
+    /// creates the on-disk store under `base_dir/sessions/project_name/<id>/`
+    /// and writes its initial metadata.
+    fn setup_persistence_under_project(
+        &self,
+        session: &mut Session,
+        base_dir: &std::path::Path,
+        project_name: &str,
+    ) {
+        if let Ok(store) = SessionStore::new(base_dir, project_name, &session.id.0) {
             let now = chrono::Utc::now().to_rfc3339();
             let _ = store.init_metadata(&SessionMetadata {
                 id: session.id.0.clone(),
@@ -354,7 +403,7 @@ impl SessionManager {
                 created_at: now,
                 model: None,
                 status: SessionStatus::Active,
-                project_name: config.project_name.clone(),
+                project_name: project_name.to_string(),
                 mode: None,
                 config: HashMap::new(),
                 cwd: session.cwd.as_ref().map(|p| p.to_string_lossy().into_owned()),
@@ -369,6 +418,48 @@ impl SessionManager {
 
         let id = session.id.clone();
         info!("Creating session: {} ({})", session.name, id.0);
+
+        let mut sessions = self.sessions.write().await;
+        sessions.insert(id, session.clone());
+        session
+    }
+
+    /// Like [`Self::create_session`], but for the ACP `session/new` path:
+    /// stores the session under the project folder derived from `cwd`
+    /// (see [`Self::setup_persistence_for_cwd`]'s doc) and records `cwd` as
+    /// the session's own working directory from the start, rather than the
+    /// two-step "create under the process's own project, then
+    /// `set_session_cwd` to patch metadata afterward" this replaces --
+    /// that old sequence never moved (or even chose correctly) the
+    /// session's actual storage location, only its recorded metadata
+    /// field, which is the root cause `setup_persistence_for_cwd` fixes.
+    pub async fn create_session_for_cwd(&self, name: String, cwd: std::path::PathBuf) -> Session {
+        let mut session = Session::new(name);
+        session.cwd = Some(cwd.clone());
+        self.setup_persistence_for_cwd(&mut session, &cwd);
+
+        let id = session.id.clone();
+        info!("Creating session: {} ({}) for cwd {:?}", session.name, id.0, cwd);
+
+        let mut sessions = self.sessions.write().await;
+        sessions.insert(id, session.clone());
+        session
+    }
+
+    /// [`Self::create_session_for_cwd`]'s workflow-carrying counterpart,
+    /// mirroring [`Self::create_session_with_workflow`].
+    pub async fn create_session_with_workflow_for_cwd(
+        &self,
+        name: String,
+        workflow: WorkflowDefinition,
+        cwd: std::path::PathBuf,
+    ) -> Session {
+        let mut session = Session::new(name).with_workflow(workflow);
+        session.cwd = Some(cwd.clone());
+        self.setup_persistence_for_cwd(&mut session, &cwd);
+
+        let id = session.id.clone();
+        info!("Creating session with loop: {} ({}) for cwd {:?}", session.name, id.0, cwd);
 
         let mut sessions = self.sessions.write().await;
         sessions.insert(id, session.clone());
@@ -507,22 +598,37 @@ impl SessionManager {
     /// `create_dir_all`ing a session directory that doesn't exist yet,
     /// which would otherwise let a delete of a nonexistent id silently
     /// fabricate an empty directory instead of erroring.
+    ///
+    /// Checks this manager's own project first, then -- like
+    /// [`Self::restore_session`] -- falls back to searching every project
+    /// folder under `base_dir/sessions/`: a session created for a
+    /// different cwd (see `create_session_for_cwd`'s doc) lives under a
+    /// project folder this manager's own `project_name` may not match, and
+    /// `session/delete` (typically driven by a `session/list` result that
+    /// already spans every project) must still be able to remove it.
     pub async fn delete_persisted_session(&self, id: &SessionId) -> Result<(), CoreError> {
         let in_memory = self.sessions.write().await.remove(id).is_some();
 
         let on_disk = if let Some(config) = self.persistence.as_ref() {
-            let session_dir =
+            let primary_dir =
                 config.base_dir.join("sessions").join(&config.project_name).join(&id.0);
-            if session_dir.exists() {
-                std::fs::remove_dir_all(&session_dir).map_err(|e| {
-                    CoreError::MemoryError(format!(
-                        "Failed to delete session directory {:?}: {}",
-                        session_dir, e
-                    ))
-                })?;
-                true
+            let session_dir = if primary_dir.exists() {
+                Some(primary_dir)
             } else {
-                false
+                Self::find_session_store_in_any_project(&config.base_dir, &id.0)
+                    .map(|store| store.session_dir().to_path_buf())
+            };
+            match session_dir {
+                Some(session_dir) => {
+                    std::fs::remove_dir_all(&session_dir).map_err(|e| {
+                        CoreError::MemoryError(format!(
+                            "Failed to delete session directory {:?}: {}",
+                            session_dir, e
+                        ))
+                    })?;
+                    true
+                }
+                None => false,
             }
         } else {
             false
@@ -1093,9 +1199,36 @@ impl SessionManager {
         self.persistence.is_some()
     }
 
+    /// Searches every project folder under `base_dir/sessions/` for one
+    /// containing session `id`, returning an opened (non-mutating --
+    /// see [`SessionStore::open`]'s doc) store for the first match. `None`
+    /// if no project has a session by this id at all. Used by
+    /// [`Self::restore_session`]'s cross-project fallback.
+    fn find_session_store_in_any_project(
+        base_dir: &std::path::Path,
+        id: &str,
+    ) -> Option<SessionStore> {
+        let projects = SessionStore::list_projects(base_dir).ok()?;
+        projects.into_iter().find_map(|project_name| {
+            let store = SessionStore::open(base_dir, &project_name, id);
+            store.load_metadata().is_ok().then_some(store)
+        })
+    }
+
     /// Checks if a session exists on disk (via its metadata file) but not in memory,
     /// and restores it. Returns `Some(session)` on successful restore, `None` if the
     /// session doesn't exist on disk or is already in memory.
+    ///
+    /// Looks first under this manager's own `project_name` (the common
+    /// case, and the fast path -- no directory scan needed), then, if not
+    /// found there, falls back to searching every project folder under
+    /// `base_dir/sessions/` for the id. This fallback is what makes a
+    /// session created for one cwd (see `create_session_for_cwd`'s doc)
+    /// still resumable from a *different* process whose own launch-time
+    /// project happens not to match -- e.g. `--session <id>` invoked from
+    /// a shell in a different directory than the one the session's
+    /// `session/new` request specified, or an ACP client resuming an id it
+    /// only knows from a prior `session/list` that spanned every project.
     pub async fn restore_session(&self, id: &SessionId) -> Option<Session> {
         // Skip if already in memory
         if self.session_exists(id).await {
@@ -1103,7 +1236,17 @@ impl SessionManager {
         }
 
         let config = self.persistence.as_ref()?;
-        let store = SessionStore::new(&config.base_dir, &config.project_name, &id.0).ok()?;
+        // `open`, not `new`: this is a pure lookup that may well fail (the
+        // id doesn't exist under this project) -- `new` would `create_dir_all`
+        // even on that failure path, leaving a permanent empty directory
+        // behind as a side effect of a session id that was never actually
+        // found (see `SessionStore::open`'s doc).
+        let primary = SessionStore::open(&config.base_dir, &config.project_name, &id.0);
+        let store = if primary.load_metadata().is_ok() {
+            primary
+        } else {
+            Self::find_session_store_in_any_project(&config.base_dir, &id.0)?
+        };
 
         // Check if metadata exists on disk
         let metadata = store.load_metadata().ok()?;
@@ -1334,7 +1477,11 @@ impl SessionManager {
         let ids = SessionStore::list_sessions(base_dir, project_name)?;
         let mut entries = Vec::with_capacity(ids.len());
         for id in ids {
-            let store = SessionStore::new(base_dir, project_name, &id)?;
+            // Read-only: every `id` here already exists as a real directory
+            // (just listed by `list_sessions`), but `open` (not `new`) is
+            // still correct -- this loop never writes, so there's no reason
+            // to route it through the mutating constructor.
+            let store = SessionStore::open(base_dir, project_name, &id);
             let Ok(metadata) = store.load_metadata() else {
                 continue;
             };
@@ -2943,6 +3090,121 @@ steps:
     }
 
     // ========================================================================
+    // create_session_for_cwd tests (ACP session/new storage-path fix)
+    // ========================================================================
+
+    /// The actual bug this fixes: a `drift acp` process launched (or
+    /// `--cwd`'d) from `a/` -- so this manager's own `project_name` encodes
+    /// `a/` -- asked via ACP `session/new` to create a session for `a/b/`,
+    /// must store that session under `a/b/`'s own project folder, not
+    /// `a/`'s. Before `create_session_for_cwd` existed, every session was
+    /// forced under the SERVING PROCESS's own project regardless of the
+    /// cwd the client actually requested.
+    #[tokio::test]
+    async fn create_session_for_cwd_stores_under_the_requested_cwd_not_the_managers_own_project() {
+        let dir = tempfile::tempdir().unwrap();
+        // This manager's own project is "a" -- as if `drift acp` had been
+        // launched from (or `--cwd`'d to) `/a`.
+        let manager = SessionManager::with_persistence(dir.path().to_path_buf(), "-a".to_string());
+
+        let requested_cwd = std::path::PathBuf::from("/a/b");
+        let session =
+            manager.create_session_for_cwd("ACP Session".to_string(), requested_cwd.clone()).await;
+
+        let expected_project = drift_core_project_name_for_cwd(&requested_cwd);
+        assert_ne!(
+            expected_project, "-a",
+            "sanity check: the two projects must actually differ for this test to mean anything"
+        );
+
+        let correct_dir = dir.path().join("sessions").join(&expected_project).join(&session.id.0);
+        let wrong_dir = dir.path().join("sessions").join("-a").join(&session.id.0);
+        assert!(
+            correct_dir.exists(),
+            "session must be stored under its own cwd's project folder {expected_project:?}"
+        );
+        assert!(
+            !wrong_dir.exists(),
+            "session must NOT be stored under the serving process's own project folder"
+        );
+        assert_eq!(session.cwd, Some(requested_cwd));
+    }
+
+    /// [`create_session_for_cwd`]'s workflow-carrying counterpart must have
+    /// the same storage-path behavior.
+    #[tokio::test]
+    async fn create_session_with_workflow_for_cwd_stores_under_the_requested_cwd() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = SessionManager::with_persistence(dir.path().to_path_buf(), "-a".to_string());
+        let yaml = r#"
+name: cwd_loop
+description: test
+globals:
+  max_tool_iterations: 3
+steps:
+  - id: init
+    type: initialize
+    config:
+      goal: "test"
+    transitions:
+      - condition: on_complete
+        next: end
+"#;
+        let workflow = WorkflowDefinition::from_yaml(yaml).unwrap();
+        let requested_cwd = std::path::PathBuf::from("/a/b");
+
+        let session = manager
+            .create_session_with_workflow_for_cwd(
+                "Loop".to_string(),
+                workflow,
+                requested_cwd.clone(),
+            )
+            .await;
+
+        let expected_project = drift_core_project_name_for_cwd(&requested_cwd);
+        let correct_dir = dir.path().join("sessions").join(&expected_project).join(&session.id.0);
+        assert!(correct_dir.exists());
+        assert!(session.workflow.is_some());
+    }
+
+    /// A session created for a different cwd than the resuming process's
+    /// own project must still be resumable -- the cross-project fallback
+    /// `restore_session` needs specifically because of
+    /// `create_session_for_cwd`'s storage location.
+    #[tokio::test]
+    async fn restore_session_finds_a_session_created_under_a_different_cwds_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let requested_cwd = std::path::PathBuf::from("/a/b");
+        let session_id;
+        {
+            // The creating process's own project is "-a".
+            let creator =
+                SessionManager::with_persistence(dir.path().to_path_buf(), "-a".to_string());
+            let session = creator
+                .create_session_for_cwd("ACP Session".to_string(), requested_cwd.clone())
+                .await;
+            session_id = session.id.clone();
+        }
+
+        // A resuming process whose own project also happens to be "-a"
+        // (e.g. `--session <id>` invoked from the same shell) must still
+        // find the session, even though it actually lives under `/a/b`'s
+        // project folder, not `-a`'s.
+        let resumer = SessionManager::with_persistence(dir.path().to_path_buf(), "-a".to_string());
+        let restored = resumer.restore_session(&session_id).await;
+        assert!(restored.is_some(), "cross-project fallback must locate the session");
+        assert_eq!(restored.unwrap().cwd, Some(requested_cwd));
+    }
+
+    /// Local re-derivation of `project_name_for_cwd`'s encoding, so this
+    /// test module doesn't have to depend on the exact crate-path spelling
+    /// of the persistence-module function while still asserting the same
+    /// scheme.
+    fn drift_core_project_name_for_cwd(cwd: &std::path::Path) -> String {
+        crate::persistence::project_name_for_cwd(cwd)
+    }
+
+    // ========================================================================
     // Session restore tests
     // ========================================================================
 
@@ -3039,6 +3301,31 @@ steps:
         let fake_id = SessionId("nonexistent-session".to_string());
         let restored = manager.restore_session(&fake_id).await;
         assert!(restored.is_none());
+    }
+
+    /// A failed `restore_session` lookup (session id not found under this
+    /// project) must not leave a stray empty directory behind on disk --
+    /// this was a real bug: `SessionStore::new`'s `create_dir_all` ran even
+    /// on a pure lookup that was about to fail, so probing a session id
+    /// under the wrong project (e.g. resuming `--session <id>` from a
+    /// different directory than the one it was created under) silently
+    /// fabricated a permanent empty `<project>/<id>/` directory as a side
+    /// effect of a failed lookup, instead of just reporting "not found".
+    #[tokio::test]
+    async fn test_restore_session_no_disk_does_not_create_a_stray_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager =
+            SessionManager::with_persistence(dir.path().to_path_buf(), "wrong-project".to_string());
+        let fake_id = SessionId("session-that-lives-elsewhere".to_string());
+
+        let restored = manager.restore_session(&fake_id).await;
+        assert!(restored.is_none());
+
+        let phantom_dir = dir.path().join("sessions").join("wrong-project").join(&fake_id.0);
+        assert!(
+            !phantom_dir.exists(),
+            "a failed restore must not create {phantom_dir:?} as a side effect"
+        );
     }
 
     #[tokio::test]

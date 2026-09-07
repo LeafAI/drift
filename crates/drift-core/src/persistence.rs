@@ -417,6 +417,22 @@ impl StoredMessage {
     }
 }
 
+/// Derives the on-disk project-folder name for an arbitrary working
+/// directory, using the same slash-replacement scheme `drift`'s CLI
+/// (`derive_project_name` in `main.rs`) has always used for the *process's
+/// own* launch directory: every `/` becomes `-`. Exposed here so a session's
+/// OWN cwd (from ACP `session/new`, not the serving process's launch
+/// directory) can be turned into the project folder that session's storage
+/// actually belongs under -- see `SessionManager::create_session_for_cwd`'s
+/// doc for why that distinction matters.
+///
+/// Kept in exact lockstep with `derive_project_name`'s encoding: any drift
+/// or leaf-agents tooling that parses `~/.drift/sessions/<encoded-cwd>/`
+/// directory names back into a path depends on this exact scheme.
+pub fn project_name_for_cwd(cwd: &Path) -> String {
+    cwd.to_string_lossy().replace('/', "-")
+}
+
 /// Manages on-disk persistence for a single session under `~/.drift/sessions/<project>/<session>/`.
 #[derive(Debug, Clone)]
 pub struct SessionStore {
@@ -429,29 +445,53 @@ pub struct SessionStore {
 }
 
 impl SessionStore {
-    /// Creates (or opens) the directory for a session and writes initial metadata.
-    pub fn new(base_dir: &Path, project_name: &str, session_id: &str) -> Result<Self, CoreError> {
+    /// Builds the path layout for a session under
+    /// `base_dir/sessions/project_name/session_id/` without touching the
+    /// filesystem at all -- no directory creation, no existence check.
+    ///
+    /// Shared by [`Self::new`] (which additionally `create_dir_all`s the
+    /// directory, for a caller that is actually about to write into it) and
+    /// [`Self::open`] (which does not, for a caller that is only reading --
+    /// see that method's doc for why the distinction matters).
+    fn paths(base_dir: &Path, project_name: &str, session_id: &str) -> Self {
         let session_dir = base_dir.join("sessions").join(project_name).join(session_id);
         let trajectory_path = session_dir.join("trajectory.jsonl");
         let metadata_path = session_dir.join("metadata.json");
         let messages_path = session_dir.join("messages.json");
         let plan_path = session_dir.join("plan.jsonl");
         let io_log_path = session_dir.join("io.jsonl");
+        Self { session_dir, trajectory_path, metadata_path, messages_path, plan_path, io_log_path }
+    }
 
-        fs::create_dir_all(&session_dir).map_err(|e| {
-            CoreError::MemoryError(format!("Failed to create session dir {:?}: {}", session_dir, e))
+    /// Opens the path layout for a session WITHOUT creating its directory --
+    /// a pure, side-effect-free lookup.
+    ///
+    /// Use this for any read-only access: checking whether a session
+    /// exists/can be restored, listing sessions, exporting a trajectory.
+    /// [`Self::new`] (which does `create_dir_all`) must be reserved for a
+    /// caller that is actually about to persist a brand-new session --
+    /// otherwise probing a session id under the wrong project (e.g. a
+    /// `drift acp --session <id>` launched from a different directory than
+    /// the one the session was created under) silently fabricates a
+    /// permanent empty directory as a side effect of a failed lookup,
+    /// rather than just reporting "not found".
+    pub fn open(base_dir: &Path, project_name: &str, session_id: &str) -> Self {
+        Self::paths(base_dir, project_name, session_id)
+    }
+
+    /// Creates (or opens) the directory for a session and writes initial metadata.
+    pub fn new(base_dir: &Path, project_name: &str, session_id: &str) -> Result<Self, CoreError> {
+        let store = Self::paths(base_dir, project_name, session_id);
+        fs::create_dir_all(&store.session_dir).map_err(|e| {
+            CoreError::MemoryError(format!(
+                "Failed to create session dir {:?}: {}",
+                store.session_dir, e
+            ))
         })?;
 
-        info!("Session directory: {:?}", session_dir);
+        info!("Session directory: {:?}", store.session_dir);
 
-        Ok(Self {
-            session_dir,
-            trajectory_path,
-            metadata_path,
-            messages_path,
-            plan_path,
-            io_log_path,
-        })
+        Ok(store)
     }
 
     /// Initializes the session by writing metadata. Idempotent — overwrites existing.

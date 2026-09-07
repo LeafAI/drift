@@ -26,7 +26,7 @@ pub use observers::{LoggingObserver, StepContext, StepObserver};
 pub use permissions::{Permission, PermissionError, PermissionSet};
 pub use persistence::{
     ExportFormat, ProviderIoEvent, SessionListEntry, SessionMetadata, SessionStatus, SessionStore,
-    StoredMessage, TrajectoryEvent,
+    StoredMessage, TrajectoryEvent, project_name_for_cwd,
 };
 pub use plan::{PlanItem, PlanItemStatus, PlanOp};
 pub use session::{NudgeCondition, NudgeConfig, Session, SessionManager, SessionTokenUsage};
