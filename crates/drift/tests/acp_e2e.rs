@@ -6338,6 +6338,111 @@ async fn acp_binary_set_session_mode_actually_changes_enforcement() {
     let _ = child.kill().await;
 }
 
+/// Proves the `/mode` slash command performs the exact same real
+/// enforcement change as ACP `session/set_mode` (not just a cosmetic
+/// label) -- switching to `plan` via `/mode plan` in a prompt must block a
+/// mutating tool call exactly as `session/set_mode` does, without ever
+/// sending `session/request_permission`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_binary_mode_slash_command_actually_changes_enforcement() {
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .and(body_string_contains("call_slashmode_1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(chat_completion_body(MOCK_REPLY)))
+        .with_priority(1)
+        .mount(&mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(tool_call_completion_body(
+            "call_slashmode_1",
+            "shell_exec",
+            "{\"command\":\"echo should_not_run_after_slash_mode\"}",
+        )))
+        .mount(&mock)
+        .await;
+
+    let home = TempDir::new().unwrap();
+    write_config_with_permission_mode(home.path(), &mock.uri(), "ask");
+
+    let mut child = spawn_drift(home.path());
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+
+    send(&mut stdin, 1, "initialize", json!({ "protocolVersion": 1, "clientCapabilities": {} }))
+        .await;
+    let _: Value = read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(1))).then(|| v.get("result").cloned())?
+    })
+    .await;
+
+    let cwd = home.path().to_str().expect("temp path is utf-8");
+    send(&mut stdin, 2, "session/new", json!({ "cwd": cwd, "mcpServers": [] })).await;
+    let session_result: Value = read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(2))).then(|| v.get("result").cloned())?
+    })
+    .await;
+    let session_id = session_result["sessionId"].as_str().expect("sessionId").to_string();
+
+    // Switch mode via the slash command, over a normal session/prompt --
+    // no LLM call happens for this turn (slash commands short-circuit).
+    send(
+        &mut stdin,
+        3,
+        "session/prompt",
+        json!({ "sessionId": session_id, "prompt": [{ "type": "text", "text": "/mode plan" }] }),
+    )
+    .await;
+    let mode_reply: String = read_until(&mut reader, |v, raw| {
+        (v.get("method").and_then(|m| m.as_str()) == Some("session/update")
+            && raw.contains("Mode set to"))
+        .then(|| raw.to_string())
+    })
+    .await;
+    assert!(mode_reply.contains("plan"), "got: {mode_reply}");
+
+    send(
+        &mut stdin,
+        4,
+        "session/prompt",
+        json!({ "sessionId": session_id, "prompt": [{ "type": "text", "text": "run it" }] }),
+    )
+    .await;
+
+    let mut saw_reply = false;
+    let mut saw_stop = false;
+    while !(saw_reply && saw_stop) {
+        let (reply, stop): (bool, bool) = read_until(&mut reader, |v, raw| {
+            if v.get("method").and_then(|m| m.as_str()) == Some("session/request_permission") {
+                panic!(
+                    "a session switched to plan mode via /mode must never prompt for a \
+                     mutating permission: {v}"
+                );
+            }
+            let reply = raw.contains(MOCK_REPLY);
+            let stop = v.get("id") == Some(&json!(4)) && v.get("result").is_some();
+            (reply || stop).then_some((reply, stop))
+        })
+        .await;
+        saw_reply |= reply;
+        saw_stop |= stop;
+    }
+    assert!(saw_reply && saw_stop, "the turn must complete even though the tool call was denied");
+
+    let requests = mock.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 2, "must call the LLM twice (tool call -> denial -> final)");
+    let second_body = String::from_utf8_lossy(&requests[1].body);
+    assert!(
+        second_body.contains("permission denied") && second_body.contains("blocked in plan mode"),
+        "the fed-back tool result must be plan mode's denial, proving /mode actually changed \
+         runtime enforcement for this session; body: {second_body}"
+    );
+
+    drop(stdin);
+    let _ = child.kill().await;
+}
+
 /// Regression test for a real bug: `session/set_mode` switching a session
 /// to `bypass` made `effective_mode` correctly report `"bypass"`, but two
 /// other enforcement layers still consulted the registry's *static*,

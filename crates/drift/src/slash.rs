@@ -95,6 +95,12 @@ pub enum SlashCommand {
     /// `/delegate ...` — list, attach to, or cancel background delegations
     /// started by the `delegate` tool.
     Delegate(DelegateCommand),
+    /// `/mode [<id>]` — show the session's current/available permission
+    /// modes, or switch to a named one. The same operation ACP's
+    /// `session/set_mode` performs, exposed as a slash command so a chat-mode
+    /// user (with no separate `session/set_mode` request available) can
+    /// change enforcement mid-session too.
+    Mode { mode_id: Option<String> },
 }
 
 /// How [`dispatch`]'s reply text should be shaped for the surface it's
@@ -132,6 +138,18 @@ fn delegate_usage() -> String {
      /delegate exit — return to this session's own chat; \
      /delegate cancel <id> — cancel a running delegation."
         .to_string()
+}
+
+fn mode_usage() -> String {
+    let known = crate::config::PermissionMode::ALL
+        .iter()
+        .map(|m| m.wire_id())
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "Usage: /mode — show the current mode and the full list; \
+         /mode <id> — switch to one of: {known}."
+    )
 }
 
 fn nudge_usage() -> String {
@@ -257,6 +275,10 @@ pub fn parse_slash(text: &str) -> Option<Result<SlashCommand, String>> {
         "cancel" => Some(Ok(SlashCommand::Cancel)),
         "plan" => Some(Ok(SlashCommand::Plan)),
         "metadata" => Some(Ok(SlashCommand::Metadata)),
+        "mode" => {
+            let mode_id = args.split_whitespace().next().map(|s| s.to_string());
+            Some(Ok(SlashCommand::Mode { mode_id }))
+        }
         "task" => {
             let mut tokens = args.split_whitespace();
             match tokens.next() {
@@ -435,6 +457,11 @@ pub fn command_specs() -> Vec<AvailableCommand> {
              JSON in ACP mode, a rendered list in chat mode.",
         ),
         AvailableCommand::new(
+            "mode",
+            "Show or change this session's permission mode (enforce/ask/plan/auto_approve/bypass).",
+        )
+        .input(AvailableCommandInput::Unstructured(UnstructuredCommandInput::new("[<id>]"))),
+        AvailableCommand::new(
             "delegate",
             "List, attach to, or cancel background delegations started by the delegate tool.",
         )
@@ -479,7 +506,7 @@ pub fn command_specs() -> Vec<AvailableCommand> {
 const HELP_GROUPS: &[(&str, &[&str])] = &[
     ("Message Compaction", &["compact", "recent", "mark", "unmark"]),
     ("Memory Management", &["memory"]),
-    ("Workflow Control", &["nudge", "cancel", "task", "plan", "metadata", "delegate"]),
+    ("Workflow Control", &["nudge", "cancel", "task", "plan", "metadata", "mode", "delegate"]),
     ("Plugins", &["skill:<plugin>:<skill>", "cmd:<plugin>:<command>", "agent:<plugin>:<agent>"]),
     ("General", &["help"]),
 ];
@@ -939,6 +966,36 @@ pub async fn dispatch(
             let meta = AcpServer::build_session_metadata_meta(state, &session_id.0).await;
             render_metadata(&meta, format)
         }
+        SlashCommand::Mode { mode_id: None } => {
+            let current = state.permissions.effective_mode(&session_id.0).await;
+            let mut out = format!(
+                "Current mode: {} — {}\n\nAvailable modes:",
+                current.wire_id(),
+                current.display_name()
+            );
+            for mode in crate::config::PermissionMode::ALL {
+                let marker = if mode == current { "* " } else { "  " };
+                out.push_str(&format!(
+                    "\n{marker}{} ({}) — {}",
+                    mode.wire_id(),
+                    mode.display_name(),
+                    mode.description()
+                ));
+            }
+            out
+        }
+        SlashCommand::Mode { mode_id: Some(mode_id) } => {
+            match crate::config::PermissionMode::from_wire_id(&mode_id) {
+                Some(mode) => {
+                    // Same shared path ACP `session/set_mode` uses, so
+                    // `/mode` can't drift out of sync with it on what a
+                    // mode switch actually does.
+                    AcpServer::apply_session_mode(state, session_id, mode, &mode_id).await;
+                    format!("Mode set to {} ({}).", mode.wire_id(), mode.display_name())
+                }
+                None => format!("Unknown mode '{mode_id}'.\n\n{}", mode_usage()),
+            }
+        }
         SlashCommand::Memory(cmd) => {
             let (reply, changed) = dispatch_memory(&state.memory, cmd).await;
             if changed {
@@ -1186,6 +1243,22 @@ mod tests {
     }
 
     #[test]
+    fn parse_slash_mode_with_and_without_an_argument() {
+        assert!(matches!(parse_slash("/mode"), Some(Ok(SlashCommand::Mode { mode_id: None }))));
+        assert!(matches!(
+            parse_slash("/mode bypass"),
+            Some(Ok(SlashCommand::Mode { mode_id: Some(id) })) if id == "bypass"
+        ));
+        // Only the first whitespace-separated token is taken as the id;
+        // trailing garbage doesn't error at parse time (validated later, at
+        // dispatch, against the known mode list).
+        assert!(matches!(
+            parse_slash("/mode bypass extra"),
+            Some(Ok(SlashCommand::Mode { mode_id: Some(id) })) if id == "bypass"
+        ));
+    }
+
+    #[test]
     fn parse_slash_task_list_and_cancel() {
         assert!(matches!(parse_slash("/task"), Some(Ok(SlashCommand::Task(TaskCommand::List)))));
         assert!(matches!(
@@ -1293,6 +1366,7 @@ mod tests {
                 "task",
                 "plan",
                 "metadata",
+                "mode",
                 "delegate",
                 "skill:<plugin>:<skill>",
                 "cmd:<plugin>:<command>",
@@ -1943,6 +2017,142 @@ mod tests {
                 !chat.contains("Api key suffix"),
                 "no api key configured must omit the field, not render it as null: {chat}"
             );
+        }
+    }
+
+    mod mode_command {
+        use super::*;
+        use crate::config::{CompactionConfig, PermissionMode};
+        use drift_core::SessionManager;
+        use drift_provider::{MockProvider, TextGenerator};
+        use drift_script_ai::AcpBinding;
+        use drift_tools::{McpClientManager, ToolRegistry};
+        use std::sync::Arc;
+        use tokio::sync::Mutex;
+
+        async fn test_state() -> (ServerState, DriftSessionId) {
+            let session_manager = SessionManager::new();
+            let session = session_manager.create_session("Mode Test".to_string()).await;
+            let sid = session.id.clone();
+            let state = ServerState {
+                provider: Arc::new(Mutex::new(MockProvider::new(vec![])))
+                    as Arc<Mutex<dyn TextGenerator>>,
+                tool_registry: Arc::new(ToolRegistry::new()),
+                mcp_client_manager: Arc::new(McpClientManager::new()),
+                session_manager: session_manager.clone(),
+                acp_binding: AcpBinding::with_shared(Arc::new(session_manager)),
+                workflow_definition: None,
+                preload_session_id: None,
+                stream: false,
+                compaction: CompactionConfig::default(),
+                context_window: 0,
+                cancellations: Default::default(),
+                connections: Default::default(),
+                turn_timeout: None,
+                model: Arc::new(tokio::sync::RwLock::new(String::new())),
+                api_key_suffix: Arc::new(tokio::sync::RwLock::new(None)),
+                permissions: Default::default(),
+                system_prompt: String::new(),
+                memory: MemoryBinding::empty(),
+                tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+                hooks: Default::default(),
+                requires_reasoning_content_field: false,
+                default_tool_timeout: std::time::Duration::from_secs(30),
+                client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
+                client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+                active_wakeups: Default::default(),
+                provider_overrides: Default::default(),
+                config: Arc::new(crate::config::DriftConfig::default()),
+            };
+            (state, sid)
+        }
+
+        #[tokio::test]
+        async fn no_argument_shows_the_current_mode_and_the_full_list() {
+            let (state, sid) = test_state().await;
+
+            let reply = dispatch(
+                &state,
+                &sid,
+                SlashCommand::Mode { mode_id: None },
+                &None,
+                SlashOutputFormat::Acp,
+            )
+            .await;
+
+            assert!(reply.contains("Current mode: enforce"), "got: {reply}");
+            for mode in PermissionMode::ALL {
+                assert!(reply.contains(mode.wire_id()), "missing {} in: {reply}", mode.wire_id());
+            }
+            // The current mode is marked distinctly from the rest.
+            assert!(reply.contains("* enforce"), "got: {reply}");
+        }
+
+        #[tokio::test]
+        async fn switching_to_a_known_mode_actually_changes_enforcement() {
+            let (state, sid) = test_state().await;
+            assert_eq!(state.permissions.effective_mode(&sid.0).await, PermissionMode::Enforce);
+
+            let reply = dispatch(
+                &state,
+                &sid,
+                SlashCommand::Mode { mode_id: Some("bypass".to_string()) },
+                &None,
+                SlashOutputFormat::Acp,
+            )
+            .await;
+
+            assert!(reply.contains("Mode set to bypass"), "got: {reply}");
+            assert_eq!(state.permissions.effective_mode(&sid.0).await, PermissionMode::Bypass);
+
+            // Reflected back by a no-argument /mode too.
+            let status = dispatch(
+                &state,
+                &sid,
+                SlashCommand::Mode { mode_id: None },
+                &None,
+                SlashOutputFormat::Acp,
+            )
+            .await;
+            assert!(status.contains("Current mode: bypass"), "got: {status}");
+        }
+
+        #[tokio::test]
+        async fn switching_to_an_unknown_mode_leaves_enforcement_unchanged() {
+            let (state, sid) = test_state().await;
+
+            let reply = dispatch(
+                &state,
+                &sid,
+                SlashCommand::Mode { mode_id: Some("nonexistent".to_string()) },
+                &None,
+                SlashOutputFormat::Acp,
+            )
+            .await;
+
+            assert!(reply.contains("Unknown mode 'nonexistent'"), "got: {reply}");
+            assert_eq!(state.permissions.effective_mode(&sid.0).await, PermissionMode::Enforce);
+        }
+
+        #[tokio::test]
+        async fn mode_switch_is_visible_through_the_acp_session_mode_state_too() {
+            // /mode and ACP session/set_mode must not drift out of sync:
+            // both write through PermissionRuntime::set_mode_override, so
+            // build_session_mode_state (what session/load's `_meta` and
+            // SessionModeState report) must reflect a /mode switch exactly
+            // as it would a session/set_mode call.
+            let (state, sid) = test_state().await;
+            dispatch(
+                &state,
+                &sid,
+                SlashCommand::Mode { mode_id: Some("ask".to_string()) },
+                &None,
+                SlashOutputFormat::Acp,
+            )
+            .await;
+
+            let mode_state = AcpServer::build_session_mode_state(&state, &sid.0).await;
+            assert_eq!(mode_state.current_mode_id.0.as_ref(), "ask");
         }
     }
 
