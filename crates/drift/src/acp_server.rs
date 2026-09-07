@@ -1932,7 +1932,15 @@ impl AcpServer {
     /// picker and switch via the spec-standard `session/set_mode` -- which
     /// `handle_set_session_mode` actually honors, not just records as a
     /// label.
-    async fn build_session_mode_state(state: &ServerState, session_id: &str) -> SessionModeState {
+    ///
+    /// `pub(crate)`: also used by [`crate::slash`]'s tests, which verify a
+    /// `/mode` switch is reflected here exactly as a `session/set_mode`
+    /// call would be (both write through the same
+    /// `PermissionRuntime::set_mode_override`).
+    pub(crate) async fn build_session_mode_state(
+        state: &ServerState,
+        session_id: &str,
+    ) -> SessionModeState {
         let current = state.permissions.effective_mode(session_id).await;
         let available = crate::config::PermissionMode::ALL
             .iter()
@@ -2833,25 +2841,38 @@ impl AcpServer {
 
         Self::ensure_session(&state, &raw_id).await;
         let session_id = DriftSessionId(raw_id);
-        info!("Setting permission mode for session {}: {}", session_id.0, mode_id);
+        Self::apply_session_mode(&state, &session_id, mode, &mode_id).await;
+        let _ = responder.respond(SetSessionModeResponse::new());
+    }
 
-        // The in-memory override is what actually changes enforcement (see
-        // `PermissionRuntime::effective_mode`, consulted by every
-        // `resolve_permission`/`AskResolution` call site instead of the
-        // server-wide default). Persisting the label to session metadata
-        // too is purely informational (surfaced by `session/list` and
-        // similar) -- it does not by itself drive any behavior, so a
-        // failure there is logged and swallowed rather than failing the
-        // request.
+    /// Applies a permission-mode switch for `session_id`: installs the
+    /// in-memory override that actually changes enforcement, and persists
+    /// the human-readable label to session metadata (informational only --
+    /// surfaced by `session/list` and similar, doesn't itself drive any
+    /// behavior, so a failure there is logged and swallowed rather than
+    /// failing the caller's request).
+    ///
+    /// Shared by ACP `session/set_mode` ([`Self::handle_set_session_mode`])
+    /// and the `/mode` slash command (`crate::slash`), so the two can never
+    /// drift out of sync on what a mode switch actually does -- both are
+    /// just different ways to reach the exact same two writes.
+    pub(crate) async fn apply_session_mode(
+        state: &ServerState,
+        session_id: &DriftSessionId,
+        mode: crate::config::PermissionMode,
+        mode_id: &str,
+    ) {
+        info!("Setting permission mode for session {}: {}", session_id.0, mode_id);
         state.permissions.set_mode_override(&session_id.0, mode).await;
-        if let Err(e) = state.session_manager.set_session_mode(&session_id, mode_id).await {
+        if let Err(e) =
+            state.session_manager.set_session_mode(session_id, mode_id.to_string()).await
+        {
             tracing::warn!(
                 "Failed to persist permission mode label for session {}: {}",
                 session_id.0,
                 e
             );
         }
-        let _ = responder.respond(SetSessionModeResponse::new());
     }
 
     /// Drift-specific `session/set_config_option` config id: replaces the
