@@ -330,8 +330,11 @@ pub(crate) struct AcpArgs {
 
     /// Listen address for the WebSocket transport (e.g. 127.0.0.1:8700).
     /// When set, `drift acp` serves ACP over WebSocket on this address
-    /// instead of stdio: each JSON-RPC message is one WS text frame.
-    /// When omitted, behavior is unchanged (stdio transport).
+    /// (each JSON-RPC message is one WS text frame) *in addition to* the
+    /// usual stdio transport -- both run concurrently against the same
+    /// sessions, so a client on stdio and any number of WebSocket clients
+    /// can all attach to the same session simultaneously. When omitted,
+    /// behavior is unchanged (stdio transport only).
     #[arg(long, value_name = "ADDR")]
     listen: Option<std::net::SocketAddr>,
 
@@ -369,16 +372,45 @@ struct LoopsArgs {
     api_key: Option<String>,
 }
 
-fn main() -> Result<(), Box<dyn Error>> {
+fn main() {
     // Drift Script recurses on the native stack at ~125 KB per call frame, so a
     // default 2 MB worker stack overflows after ~15 levels — well before the
     // interpreter's MAX_CALL_DEPTH guard can convert runaway recursion into a
     // catchable error. Enlarge worker stacks so the guard fires first.
-    tokio::runtime::Builder::new_multi_thread()
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_stack_size(16 * 1024 * 1024)
-        .build()?
-        .block_on(run_main())
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("Error: failed to start async runtime: {e}");
+            std::process::exit(1);
+        }
+    };
+
+    let result = runtime.block_on(run_main());
+
+    // Exit immediately via `std::process::exit` rather than letting `main`
+    // return normally (which would drop `runtime` here): `tokio::io::stdin()`
+    // is backed by a `spawn_blocking` OS thread blocked in a real blocking
+    // `read()` syscall, and a long-lived ACP client that keeps its stdio
+    // pipe open (sends no EOF) leaves that thread blocked forever. Dropping
+    // a `Runtime` waits for every outstanding blocking-pool thread to finish
+    // first, with no timeout -- so if any *other* part of the process (e.g.
+    // `--listen`'s WebSocket bind failing while stdio is still awaiting
+    // input in `tokio::try_join!`) ends the run early, the process would
+    // otherwise hang forever on this drop instead of actually exiting.
+    // `process::exit` skips destructors entirely, so the stuck blocking
+    // thread is simply abandoned (safe: it holds no state needing cleanup)
+    // and the process actually terminates.
+    match result {
+        Ok(()) => std::process::exit(0),
+        Err(e) => {
+            eprintln!("Error: {e}");
+            std::process::exit(1);
+        }
+    }
 }
 
 async fn run_main() -> Result<(), Box<dyn Error>> {
@@ -724,12 +756,30 @@ async fn run_acp(args: AcpArgs) -> Result<(), Box<dyn Error>> {
     server.start_mcp_config_polling().await;
 
     match args.listen {
+        // Dual-transport mode: `--listen` is additive, not exclusive. Both
+        // transports share the same `server` (and therefore the same
+        // `ServerState` -- sessions, `ConnectionRegistry`, etc.), exactly
+        // like two independent stdio processes pointed at the same
+        // `--session <id>` today, except now in one process. Run both
+        // concurrently with `try_join!`: since the WebSocket accept loop
+        // only ever returns on a fatal bind/accept error (never "no more
+        // clients"), the process naturally keeps serving WS connections
+        // even after its stdio peer disconnects -- the right behavior for
+        // `--listen`'s usual long-running-service use case.
         Some(addr) => {
-            tracing::info!("ACP server created, starting WebSocket transport on {}...", addr);
-            server
-                .run_ws(addr, args.listen_secret.clone())
-                .await
-                .map_err(|e| format!("Server error: {}", e))?;
+            tracing::info!(
+                "ACP server created, starting stdio + WebSocket transport on {}...",
+                addr
+            );
+            tokio::try_join!(
+                async { server.run().await.map_err(|e| format!("stdio transport error: {}", e)) },
+                async {
+                    server
+                        .run_ws(addr, args.listen_secret.clone())
+                        .await
+                        .map_err(|e| format!("WebSocket transport error: {}", e))
+                },
+            )?;
         }
         None => {
             tracing::info!("ACP server created, starting stdio transport...");
@@ -989,7 +1039,10 @@ async fn run_session(args: SessionArgs) -> Result<(), Box<dyn Error>> {
             let project_name = project.unwrap_or_else(derive_project_name);
             let base_dir = dirs::home_dir().ok_or("HOME directory not found")?.join(".drift");
 
-            let store = SessionStore::new(&base_dir, &project_name, &id)?;
+            // Read-only: exporting an existing session must never fabricate
+            // an empty directory for an id that turns out not to exist under
+            // this project (see `SessionStore::open`'s doc).
+            let store = SessionStore::open(&base_dir, &project_name, &id);
             let content = store.export_trajectory(export_format)?;
 
             match output {

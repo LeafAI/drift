@@ -4737,6 +4737,78 @@ async fn acp_cwd_flag_restores_session_from_different_directory() {
     let _ = child.kill().await;
 }
 
+/// Proves the actual on-disk storage-path fix: a `drift acp` process
+/// launched from (or `--cwd`'d to) directory `A`, asked via `session/new`
+/// to create a session for a DIFFERENT directory `B`, must store that
+/// session under `B`'s own project folder on disk -- not `A`'s, which is
+/// what the serving process's own launch-time project name used to force
+/// regardless of the `cwd` the ACP request actually specified.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_session_new_stores_under_the_requested_cwd_not_the_process_launch_cwd() {
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(chat_completion_body(MOCK_REPLY)))
+        .mount(&mock)
+        .await;
+
+    let home = TempDir::new().unwrap();
+    write_config(home.path(), &mock.uri());
+
+    // The process's OWN launch directory ("A") -- distinct from the
+    // directory the ACP `session/new` request will specify below ("B").
+    let process_cwd_dir = TempDir::new().unwrap();
+    let process_cwd =
+        process_cwd_dir.path().to_str().expect("process cwd temp path is utf-8").to_string();
+
+    let requested_cwd_dir = TempDir::new().unwrap();
+    let requested_cwd =
+        requested_cwd_dir.path().to_str().expect("requested cwd temp path is utf-8").to_string();
+
+    let mut child = spawn_drift_persistent_with_cwd(home.path(), &process_cwd, None);
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+
+    send(&mut stdin, 1, "initialize", json!({ "protocolVersion": 1, "clientCapabilities": {} }))
+        .await;
+    let _: Value = read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(1))).then(|| v.get("result").cloned())?
+    })
+    .await;
+
+    // session/new specifies a DIFFERENT cwd than the one this drift
+    // process was itself launched with.
+    send(&mut stdin, 2, "session/new", json!({ "cwd": requested_cwd, "mcpServers": [] })).await;
+    let session_result: Value = read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(2))).then(|| v.get("result").cloned())?
+    })
+    .await;
+    let session_id = session_result["sessionId"]
+        .as_str()
+        .expect("session/new must return a string sessionId")
+        .to_string();
+
+    drop(stdin);
+    let _ = child.kill().await;
+
+    let process_project = process_cwd.replace('/', "-");
+    let requested_project = requested_cwd.replace('/', "-");
+    let correct_dir =
+        home.path().join(".drift").join("sessions").join(&requested_project).join(&session_id);
+    let wrong_dir =
+        home.path().join(".drift").join("sessions").join(&process_project).join(&session_id);
+
+    assert!(
+        correct_dir.join("metadata.json").exists(),
+        "session must be stored under the REQUESTED cwd's project folder {correct_dir:?}"
+    );
+    assert!(
+        !wrong_dir.exists(),
+        "session must NOT be stored under the serving process's own launch-cwd project folder \
+         {wrong_dir:?}"
+    );
+}
+
 /// Proves `session/load` streams the session's entire (not-yet-compacted)
 /// conversation history back to the client via `session/update`
 /// notifications, per ACP's `session/load` semantics -- a user message, a

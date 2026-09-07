@@ -138,11 +138,29 @@ type CancelRegistry = Arc<Mutex<HashMap<String, CancelToken>>>;
 pub(crate) type ConnectionEpoch = Arc<()>;
 
 /// Registry of live ACP connections keyed by session id, so a background
-/// task started from outside the request-handler scope (currently just
-/// `schedule_wakeup`'s deferred re-prompt) can still push session updates —
-/// and, if the turn errors, an error notification — to the right client once
-/// it fires. Entries are inserted on every `session/prompt` (last connection
-/// wins if a client somehow opens a second one for the same session id).
+/// task started from outside the request-handler scope (`schedule_wakeup`'s
+/// deferred re-prompt, `web_crawl`/`delegate`'s background completion
+/// notices) can still push session updates -- and, if the turn errors, an
+/// error notification -- to every client currently attached to that session,
+/// not just whichever one happened to prompt it most recently.
+///
+/// One session id can map to *more than one* connection: under the
+/// WebSocket transport, several clients can independently attach to the
+/// same session id -- by `session/prompt`ing it themselves, or by
+/// `session/load`/`session/resume`ing it purely to observe another
+/// connection's turns (there is no per-connection session affinity -- see
+/// `ServerState`'s own doc) -- and all of them should receive a background
+/// task's live notifications, not just the last one to prompt. All three
+/// request handlers (`handle_prompt_request`, `handle_load_session`,
+/// `handle_resume_session`) register their connection here for exactly
+/// this reason: an attach-only client that never sends its own
+/// `session/prompt` must still see another connection's live turns, not
+/// just the one-time history replay `session/load` performs at attach time.
+/// See [`ConnectionRegistry::fanout`] for the "send to everyone" access
+/// pattern and [`ConnectionRegistry::pick_one`] for the "I need exactly one
+/// connection to bind a request/response round-trip to" pattern (used by
+/// the permission prompter and client-tool invoker, where "ask all clients"
+/// has no sensible meaning for a single decision).
 ///
 /// Each entry is paired with the [`ConnectionEpoch`] of the connection that
 /// inserted it. Under stdio, entries are intentionally never removed: an ACP
@@ -154,7 +172,101 @@ pub(crate) type ConnectionEpoch = Arc<()>;
 /// [`AcpServer::remove_connections_for_epoch`] once that connection closes,
 /// so a long-lived process doesn't accumulate one zombie `ConnectionTo`
 /// handle per session ever prompted.
-type ConnectionRegistry = Arc<Mutex<HashMap<String, (ConnectionEpoch, ConnectionTo<Client>)>>>;
+/// One session id's live connections: every `(epoch, connection)` pair
+/// currently attached to it, oldest first.
+type ConnectionEntries = Vec<(ConnectionEpoch, ConnectionTo<Client>)>;
+
+#[derive(Clone, Default)]
+pub struct ConnectionRegistry {
+    inner: Arc<Mutex<HashMap<String, ConnectionEntries>>>,
+}
+
+impl ConnectionRegistry {
+    /// Records `connection` as attached to `session_id`, tagged with
+    /// `epoch`. Idempotent per `(session_id, epoch)` pair: re-inserting for
+    /// a connection that's already recorded for this session (e.g. a
+    /// second `session/prompt` over the same WebSocket connection) replaces
+    /// its existing entry rather than accumulating a duplicate, since the
+    /// `ConnectionTo` handle itself may differ in identity even though it's
+    /// the same logical connection.
+    pub(crate) async fn insert(
+        &self,
+        session_id: String,
+        epoch: ConnectionEpoch,
+        connection: ConnectionTo<Client>,
+    ) {
+        let mut map = self.inner.lock().await;
+        let entries = map.entry(session_id).or_default();
+        entries.retain(|(existing_epoch, _)| !Arc::ptr_eq(existing_epoch, &epoch));
+        entries.push((epoch, connection));
+    }
+
+    /// Returns every connection currently attached to `session_id`, oldest
+    /// first. Empty when no client has ever prompted this session, or every
+    /// connection that once did has since closed. Use this for anything
+    /// that should reach *every* attached client -- background-task
+    /// completion notices, wakeup results -- not just one of them.
+    pub(crate) async fn fanout(&self, session_id: &str) -> Vec<ConnectionTo<Client>> {
+        let map = self.inner.lock().await;
+        map.get(session_id)
+            .map(|entries| entries.iter().map(|(_, c)| c.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    /// Returns one connection currently attached to `session_id`, if any
+    /// (the oldest still-open one, for determinism), for a caller that
+    /// needs to bind a single request/response round-trip to exactly one
+    /// client -- the permission prompter and client-tool invoker, where
+    /// "ask every attached client" has no sensible meaning for a decision
+    /// that must resolve to one answer. `None` when no client is attached.
+    pub(crate) async fn pick_one(&self, session_id: &str) -> Option<ConnectionTo<Client>> {
+        let map = self.inner.lock().await;
+        map.get(session_id).and_then(|entries| entries.first()).map(|(_, c)| c.clone())
+    }
+
+    /// Removes every entry tagged with `epoch`, across every session,
+    /// dropping a session's own list entirely once it becomes empty.
+    /// Called by `acp_ws` when a WebSocket connection closes, so a
+    /// long-lived process doesn't accumulate one zombie `ConnectionTo`
+    /// handle per session ever prompted over that connection.
+    pub(crate) async fn remove_epoch(&self, epoch: &ConnectionEpoch) {
+        let mut map = self.inner.lock().await;
+        let mut removed = 0usize;
+        map.retain(|_, entries| {
+            let before = entries.len();
+            entries.retain(|(entry_epoch, _)| !Arc::ptr_eq(entry_epoch, epoch));
+            removed += before - entries.len();
+            !entries.is_empty()
+        });
+        if removed > 0 {
+            debug!(
+                "Removed {removed} connection registry entr{} for a closed connection",
+                if removed == 1 { "y" } else { "ies" },
+            );
+        }
+    }
+}
+
+/// Sends `update` to every connection currently attached to `session_id`
+/// (via [`ConnectionRegistry::fanout`]), not just whichever single
+/// connection happens to be handling the request that produced it. Used
+/// throughout `handle_prompt_request` for the turn's own live output
+/// (slash-command replies, hook denials, streamed text, tool-call
+/// announcements, the final response) so a session with more than one
+/// attached client -- e.g. a `session/load`-only observer watching a turn
+/// another connection is driving -- sees the same live activity every
+/// attached client sees, not just the one connection that issued this
+/// particular `session/prompt`. Best-effort per connection: one failed
+/// send is logged and does not stop the others from receiving it.
+async fn broadcast_session_update(state: &ServerState, session_id: &str, update: SessionUpdate) {
+    let acp_session_id = SessionId::new(session_id.to_string());
+    for connection in state.connections.fanout(session_id).await {
+        let notification = SessionNotification::new(acp_session_id.clone(), update.clone());
+        if let Err(e) = connection.send_notification(notification) {
+            warn!("Failed to broadcast a session/update for session {}: {}", session_id, e);
+        }
+    }
+}
 
 /// A resolved permission/user prompter pair for one turn, built once per
 /// `session/prompt` (or `schedule_wakeup` re-entry) and threaded through
@@ -1415,7 +1527,13 @@ impl AcpServer {
     }
 
     /// Runs the ACP server with stdio transport.
-    pub async fn run(self) -> AcpServerResult<()> {
+    ///
+    /// Takes `&self` (not `self`) so a caller can run this concurrently with
+    /// [`Self::run_ws`] against the same server — e.g. `tokio::try_join!` —
+    /// both share `self.state` and therefore the same sessions,
+    /// `ConnectionRegistry`, etc., exactly like two separate stdio processes
+    /// pointed at the same `--session <id>` today.
+    pub async fn run(&self) -> AcpServerResult<()> {
         info!("Starting Drift ACP server...");
 
         let state = self.state.clone();
@@ -1476,6 +1594,8 @@ impl AcpServer {
         let state_cancel = state.clone();
         let state_dispatch = state.clone();
         let epoch_prompt = epoch.clone();
+        let epoch_load = epoch.clone();
+        let epoch_resume = epoch.clone();
 
         Agent
             .builder()
@@ -1507,8 +1627,16 @@ impl AcpServer {
                       responder,
                       connection: ConnectionTo<Client>| {
                     let state = state_load.clone();
+                    let epoch = epoch_load.clone();
                     async move {
-                        Self::handle_load_session(state, load_session, responder, connection).await;
+                        Self::handle_load_session(
+                            state,
+                            load_session,
+                            responder,
+                            connection,
+                            epoch,
+                        )
+                        .await;
                         Ok(())
                     }
                 },
@@ -1519,9 +1647,16 @@ impl AcpServer {
                       responder,
                       connection: ConnectionTo<Client>| {
                     let state = state_resume.clone();
+                    let epoch = epoch_resume.clone();
                     async move {
-                        Self::handle_resume_session(state, resume_session, responder, connection)
-                            .await;
+                        Self::handle_resume_session(
+                            state,
+                            resume_session,
+                            responder,
+                            connection,
+                            epoch,
+                        )
+                        .await;
                         Ok(())
                     }
                 },
@@ -1672,35 +1807,23 @@ impl AcpServer {
             )
     }
 
-    /// Removes every [`ConnectionRegistry`] entry tagged with `epoch`.
-    ///
-    /// Called by `acp_ws` when a WebSocket connection closes, so a
-    /// long-lived process doesn't accumulate one zombie `ConnectionTo`
-    /// handle per session ever prompted over that connection (see
-    /// [`ConnectionRegistry`]'s doc comment). Only removes entries still
-    /// tagged with this exact epoch: a newer connection may have already
-    /// overwritten the entry for the same session id (e.g. a client
-    /// reconnecting and resuming the same session), and that newer entry
-    /// must survive this cleanup of the old connection.
+    /// Removes every [`ConnectionRegistry`] entry tagged with `epoch`. Thin
+    /// wrapper over [`ConnectionRegistry::remove_epoch`] kept as an
+    /// `AcpServer` method since `acp_ws` calls it alongside other
+    /// `AcpServer::` functions.
     pub(crate) async fn remove_connections_for_epoch(state: &ServerState, epoch: &ConnectionEpoch) {
-        let mut map = state.connections.lock().await;
-        let before = map.len();
-        map.retain(|_, (entry_epoch, _)| !Arc::ptr_eq(entry_epoch, epoch));
-        let removed = before - map.len();
-        if removed > 0 {
-            debug!(
-                "Removed {removed} connection registry entr{} for a closed connection ({} remaining)",
-                if removed == 1 { "y" } else { "ies" },
-                map.len()
-            );
-        }
+        state.connections.remove_epoch(epoch).await;
     }
 
     /// Runs the ACP server with the WebSocket transport, listening on `addr`.
     ///
+    /// Takes `&self` (not `self`) for the same reason as [`Self::run`]: it
+    /// lets a caller run this concurrently with the stdio transport against
+    /// the same server, sharing `self.state`.
+    ///
     /// See the `acp_ws` module for the transport implementation.
     pub async fn run_ws(
-        self,
+        &self,
         addr: std::net::SocketAddr,
         secret: Option<String>,
     ) -> AcpServerResult<()> {
@@ -2176,6 +2299,29 @@ impl AcpServer {
         }
     }
 
+    /// Resolves `NewSessionRequest.cwd` into the absolute path this
+    /// session's storage/metadata/tool-execution `cwd` should actually be.
+    ///
+    /// - Empty (a malformed/legacy client): falls back to the process's own
+    ///   cwd, preserving the old single-directory behavior exactly.
+    /// - Relative: joined against the process's own cwd, exactly how a
+    ///   shell would resolve a relative path typed at that prompt. Without
+    ///   this, a client-supplied `"."` (a real, valid ACP `cwd` -- see the
+    ///   spec's own examples) would derive a nonsensical, non-absolute
+    ///   project folder name via [`project_name_for_cwd`] instead of
+    ///   resolving to the directory `.` actually refers to.
+    /// - Already absolute: used as-is.
+    fn resolve_new_session_cwd(requested: &std::path::Path) -> std::path::PathBuf {
+        let process_cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        if requested.as_os_str().is_empty() {
+            process_cwd
+        } else if requested.is_absolute() {
+            requested.to_path_buf()
+        } else {
+            process_cwd.join(requested)
+        }
+    }
+
     /// Handles new session request.
     async fn handle_new_session(
         state: ServerState,
@@ -2185,41 +2331,40 @@ impl AcpServer {
     ) {
         Self::connect_acp_mcp_servers(&state, &req.mcp_servers).await;
 
+        // This session's OWN working directory, from the standard ACP
+        // `NewSessionRequest.cwd` field -- resolved BEFORE creating the
+        // session (not patched on afterward via `set_session_cwd`) because
+        // it now also decides the session's ON-DISK STORAGE location, not
+        // just its recorded metadata: `create_session_for_cwd` stores the
+        // session under the project folder derived from `cwd` itself,
+        // rather than always under the serving process's own launch-time
+        // project (see that method's doc for the bug this fixes -- a
+        // process running with cwd `a/`, asked to create a session for
+        // `a/b/`, used to silently store it under `a/`'s project folder
+        // instead of `a/b/`'s). `session/load`/`session/resume` must NEVER
+        // relocate an existing session's cwd after creation -- see
+        // `SessionManager::set_session_cwd`'s doc for why: a session's
+        // on-disk storage path is fixed at creation, so moving `cwd` later
+        // would desync it from the directory its history actually belongs
+        // to.
+        let cwd = Self::resolve_new_session_cwd(&req.cwd);
+
         let session = if let Some(workflow) = state.workflow_definition.clone() {
             state
                 .session_manager
-                .create_session_with_workflow("ACP Session".to_string(), workflow)
+                .create_session_with_workflow_for_cwd(
+                    "ACP Session".to_string(),
+                    workflow,
+                    cwd.clone(),
+                )
                 .await
         } else {
-            state.session_manager.create_session("ACP Session".to_string()).await
+            state
+                .session_manager
+                .create_session_for_cwd("ACP Session".to_string(), cwd.clone())
+                .await
         };
 
-        // Records this session's OWN working directory, exactly once, at
-        // creation -- the standard ACP `NewSessionRequest.cwd` field
-        // (previously accepted but silently ignored: every session was
-        // forced to share the single process-global
-        // `std::env::current_dir()` instead, which breaks down the moment
-        // two sessions in the same resident process want different working
-        // directories). `session/load`/`session/resume` must NEVER call
-        // `set_session_cwd` -- see those handlers' doc comments and
-        // `SessionManager::set_session_cwd`'s doc for why: this session's
-        // on-disk storage path is derived from the *creation-time* project
-        // directory, so relocating `cwd` later would desync the session
-        // from the directory its history actually belongs to. An empty
-        // path (a malformed/legacy client) falls back to the process cwd,
-        // preserving the old single-directory behavior exactly.
-        let cwd = if req.cwd.as_os_str().is_empty() {
-            std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
-        } else {
-            req.cwd.clone()
-        };
-        if let Err(e) = state
-            .session_manager
-            .set_session_cwd(&DriftSessionId(session.id.0.clone()), cwd.clone())
-            .await
-        {
-            tracing::warn!("Failed to persist cwd for new session {}: {}", session.id.0, e);
-        }
         state.memory.new_session(&cwd, &session.id.0).await;
 
         // Inject the active agent's system prompt with layered memory.
@@ -2406,6 +2551,7 @@ impl AcpServer {
         req: LoadSessionRequest,
         responder: agent_client_protocol::Responder<LoadSessionResponse>,
         connection: ConnectionTo<Client>,
+        epoch: ConnectionEpoch,
     ) {
         let raw_id: String = req.session_id.0.to_string();
 
@@ -2416,6 +2562,17 @@ impl AcpServer {
             ));
             return;
         }
+
+        // Register this connection for live `session/update` fan-out, same
+        // as `handle_prompt_request` does -- a client that loads a session
+        // to watch it (never sending its own `session/prompt`, e.g. a
+        // second client attached purely to observe a turn another client
+        // is driving) must still receive that turn's live notifications,
+        // not just this one-time history replay below. Previously only
+        // `session/prompt` registered a connection, so a load-only/attach
+        // client saw the replayed history and then nothing ever again
+        // regardless of how much real activity followed.
+        state.connections.insert(raw_id.clone(), epoch, connection.clone()).await;
 
         let mode_state = Self::build_session_mode_state(&state, &raw_id).await;
         let meta = Self::build_session_metadata_meta(&state, &raw_id).await;
@@ -2453,10 +2610,16 @@ impl AcpServer {
         req: ResumeSessionRequest,
         responder: agent_client_protocol::Responder<ResumeSessionResponse>,
         connection: ConnectionTo<Client>,
+        epoch: ConnectionEpoch,
     ) {
         let raw_id: String = req.session_id.0.to_string();
         info!("Resuming session: {}", raw_id);
         Self::ensure_session(&state, &raw_id).await;
+        // Register this connection for live `session/update` fan-out --
+        // see `handle_load_session`'s matching comment for why a
+        // resume-only client (never sending its own `session/prompt`) must
+        // still be attached to receive another connection's live turns.
+        state.connections.insert(raw_id.clone(), epoch, connection.clone()).await;
         let mode_state = Self::build_session_mode_state(&state, &raw_id).await;
         let meta = Self::build_session_metadata_meta(&state, &raw_id).await;
         let _ = responder
@@ -2525,21 +2688,16 @@ impl AcpServer {
         responder: agent_client_protocol::Responder<ListSessionsResponse>,
     ) {
         let process_cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-        // No `cwd` filter: list every session across every project on disk
-        // (per the ACP spec, an unfiltered session/list should surface
-        // every session a client might want to resume -- the project a
-        // session happens to be grouped under on disk is an implementation
-        // detail, not a scope the client should need to already know to
-        // discover it). A `cwd` filter narrows to this process's own
-        // project, matching only sessions whose own persisted cwd equals
-        // it -- unchanged from before, since a client supplying a specific
-        // `cwd` is asking about sessions from that one working directory,
-        // not every project on disk.
-        let entries_result = if req.cwd.is_some() {
-            state.session_manager.list_persisted_session_entries().await
-        } else {
-            state.session_manager.list_all_persisted_session_entries().await
-        };
+        // Always scan every project on disk, `cwd` filter or not: since
+        // `session/new` stores a session under the project folder derived
+        // from ITS OWN requested `cwd` (see `SessionManager::
+        // create_session_for_cwd`'s doc), a session matching a given `cwd`
+        // filter is not guaranteed to live under this serving process's own
+        // launch-time project -- scoping the scan to just that one project
+        // (the old behavior) would silently miss it. The `cwd` filter
+        // itself is applied below, per-entry, exactly as before; only the
+        // scan's scope changes here.
+        let entries_result = state.session_manager.list_all_persisted_session_entries().await;
         let sessions = match entries_result {
             Ok(entries) => {
                 let mut infos = Vec::with_capacity(entries.len());
@@ -2810,7 +2968,7 @@ impl AcpServer {
         // entries once the WebSocket connection closes, without disturbing
         // one a newer connection may have since inserted for the same
         // session id (see [`ConnectionRegistry`]'s doc comment).
-        state.connections.lock().await.insert(raw_id.clone(), (epoch, connection.clone()));
+        state.connections.insert(raw_id.clone(), epoch, connection.clone()).await;
 
         // Wire up the session-scope memory path unconditionally, before the
         // session-exists branch below: `MemoryBinding`'s session-scope
@@ -2924,15 +3082,14 @@ impl AcpServer {
                     plugin_prompt_override = Some(text);
                 }
                 Ok(crate::plugin_invoke::PluginResolution::List(listing)) => {
-                    let notification = SessionNotification::new(
-                        req.session_id.clone(),
+                    broadcast_session_update(
+                        &state,
+                        &raw_id,
                         SessionUpdate::AgentMessageChunk(ContentChunk::new(
                             create_text_content_block(listing),
                         )),
-                    );
-                    if let Err(e) = connection.send_notification(notification) {
-                        error!("Failed to send plugin-listing reply: {}", e);
-                    }
+                    )
+                    .await;
                     let _ = responder.respond(PromptResponse::new(StopReason::EndTurn));
                     return;
                 }
@@ -2953,32 +3110,30 @@ impl AcpServer {
                     match continuation {
                         Some(text) => plugin_prompt_override = Some(text),
                         None => {
-                            let notification = SessionNotification::new(
-                                req.session_id.clone(),
+                            broadcast_session_update(
+                                &state,
+                                &raw_id,
                                 SessionUpdate::AgentMessageChunk(ContentChunk::new(
                                     create_text_content_block(
                                         "Switched this session's active agent.".to_string(),
                                     ),
                                 )),
-                            );
-                            if let Err(e) = connection.send_notification(notification) {
-                                error!("Failed to send agent-switch reply: {}", e);
-                            }
+                            )
+                            .await;
                             let _ = responder.respond(PromptResponse::new(StopReason::EndTurn));
                             return;
                         }
                     }
                 }
                 Err(usage_or_error) => {
-                    let notification = SessionNotification::new(
-                        req.session_id.clone(),
+                    broadcast_session_update(
+                        &state,
+                        &raw_id,
                         SessionUpdate::AgentMessageChunk(ContentChunk::new(
                             create_text_content_block(usage_or_error),
                         )),
-                    );
-                    if let Err(e) = connection.send_notification(notification) {
-                        error!("Failed to send plugin-invocation error reply: {}", e);
-                    }
+                    )
+                    .await;
                     let _ = responder.respond(PromptResponse::new(StopReason::EndTurn));
                     return;
                 }
@@ -3010,15 +3165,14 @@ impl AcpServer {
                 }
                 Err(usage) => usage,
             };
-            let notification = SessionNotification::new(
-                req.session_id.clone(),
+            broadcast_session_update(
+                &state,
+                &raw_id,
                 SessionUpdate::AgentMessageChunk(ContentChunk::new(create_text_content_block(
                     reply,
                 ))),
-            );
-            if let Err(e) = connection.send_notification(notification) {
-                error!("Failed to send slash command reply: {}", e);
-            }
+            )
+            .await;
             let _ = responder.respond(PromptResponse::new(StopReason::EndTurn));
             return;
         }
@@ -3061,15 +3215,14 @@ impl AcpServer {
                     format!("(Delegation `{focused_id}` no longer exists; detached automatically.)")
                 }
             };
-            let notification = SessionNotification::new(
-                req.session_id.clone(),
+            broadcast_session_update(
+                &state,
+                &raw_id,
                 SessionUpdate::AgentMessageChunk(ContentChunk::new(create_text_content_block(
                     reply,
                 ))),
-            );
-            if let Err(e) = connection.send_notification(notification) {
-                error!("Failed to send delegation-passthrough reply: {}", e);
-            }
+            )
+            .await;
             let _ = responder.respond(PromptResponse::new(StopReason::EndTurn));
             return;
         }
@@ -3103,15 +3256,14 @@ impl AcpServer {
             match run_user_prompt_submit_hook(&state.hooks, &session_id, &cwd, &user_text).await {
                 Ok(text) => text,
                 Err(reason) => {
-                    let notification = SessionNotification::new(
-                        req.session_id.clone(),
+                    broadcast_session_update(
+                        &state,
+                        &raw_id,
                         SessionUpdate::AgentMessageChunk(ContentChunk::new(
                             create_text_content_block(reason),
                         )),
-                    );
-                    if let Err(e) = connection.send_notification(notification) {
-                        error!("Failed to send user-prompt-submit hook denial reply: {}", e);
-                    }
+                    )
+                    .await;
                     let _ = responder.respond(PromptResponse::new(StopReason::EndTurn));
                     return;
                 }
@@ -3122,29 +3274,32 @@ impl AcpServer {
         state.acp_binding.set_session_context(tx, user_text.clone()).await;
 
         // Spawn a task that forwards outbox messages as SessionNotifications
-        let notify_session_id = req.session_id.clone();
-        let notify_connection = connection.clone();
+        // to every connection currently attached to this session (not just
+        // the one that issued this `session/prompt`) -- see
+        // `broadcast_session_update`'s doc for why.
+        let notify_state = state.clone();
+        let notify_raw_id = raw_id.clone();
         let notify_handle = tokio::spawn(async move {
             while let Some(msg) = rx.recv().await {
                 let chunk = ContentChunk::new(create_text_content_block(msg));
-                let notification = SessionNotification::new(
-                    notify_session_id.clone(),
+                broadcast_session_update(
+                    &notify_state,
+                    &notify_raw_id,
                     SessionUpdate::AgentMessageChunk(chunk),
-                );
-                if let Err(e) = notify_connection.send_notification(notification) {
-                    error!("Failed to send script notification: {}", e);
-                    break;
-                }
+                )
+                .await;
             }
         });
 
-        // Optional streaming sink: forwards provider deltas to the client as
-        // typed session updates. Only created when --stream is on.
+        // Optional streaming sink: forwards provider deltas to every
+        // connection attached to this session as typed session updates (not
+        // just the one that issued this `session/prompt` -- see
+        // `broadcast_session_update`'s doc). Only created when --stream is on.
         let (stream_sink, stream_handle) = if state.stream {
             let (sd_tx, mut sd_rx) =
                 tokio::sync::mpsc::unbounded_channel::<drift_provider::StreamDelta>();
-            let sid = req.session_id.clone();
-            let conn = connection.clone();
+            let stream_state = state.clone();
+            let stream_raw_id = raw_id.clone();
             let handle = tokio::spawn(async move {
                 // Reasoning deltas arrive token-by-token, which renders as choppy
                 // text on the client. Coalesce consecutive thinking pieces into
@@ -3172,12 +3327,22 @@ impl AcpServer {
                 // after the model stops emitting reasoning rather than mid-thought.
                 let mut flush_deadline: Option<tokio::time::Instant> = None;
 
-                let send_thought = |text: String| -> bool {
-                    let update = SessionUpdate::AgentThoughtChunk(ContentChunk::new(
-                        create_text_content_block(text),
-                    ));
-                    conn.send_notification(SessionNotification::new(sid.clone(), update)).is_ok()
-                };
+                // Broadcasts to every connection currently attached to this
+                // session, not just the one that started this turn -- see
+                // `broadcast_session_update`'s doc. Per-connection send
+                // failures are logged there and don't stop the stream: with
+                // more than one attached client, one going away is not a
+                // reason to stop delivering to the others.
+                async fn send_thought(state: &ServerState, raw_id: &str, text: String) {
+                    broadcast_session_update(
+                        state,
+                        raw_id,
+                        SessionUpdate::AgentThoughtChunk(ContentChunk::new(
+                            create_text_content_block(text),
+                        )),
+                    )
+                    .await;
+                }
 
                 loop {
                     let delta = match flush_deadline {
@@ -3185,9 +3350,12 @@ impl AcpServer {
                             biased;
                             d = sd_rx.recv() => d,
                             _ = tokio::time::sleep_until(deadline) => {
-                                if !send_thought(std::mem::take(&mut thinking)) {
-                                    break;
-                                }
+                                send_thought(
+                                    &stream_state,
+                                    &stream_raw_id,
+                                    std::mem::take(&mut thinking),
+                                )
+                                .await;
                                 flush_deadline = None;
                                 continue;
                             }
@@ -3216,26 +3384,34 @@ impl AcpServer {
                             }
                             // Real answer text is starting: flush pending thinking
                             // first so it renders as a complete block before it.
-                            if !thinking.is_empty() && !send_thought(std::mem::take(&mut thinking))
-                            {
-                                break;
+                            if !thinking.is_empty() {
+                                send_thought(
+                                    &stream_state,
+                                    &stream_raw_id,
+                                    std::mem::take(&mut thinking),
+                                )
+                                .await;
                             }
                             flush_deadline = None;
                             let payload = format!("{}{t}", std::mem::take(&mut pending_ws));
-                            let update = SessionUpdate::AgentMessageChunk(ContentChunk::new(
-                                create_text_content_block(payload),
-                            ));
-                            if conn
-                                .send_notification(SessionNotification::new(sid.clone(), update))
-                                .is_err()
-                            {
-                                break;
-                            }
+                            broadcast_session_update(
+                                &stream_state,
+                                &stream_raw_id,
+                                SessionUpdate::AgentMessageChunk(ContentChunk::new(
+                                    create_text_content_block(payload),
+                                )),
+                            )
+                            .await;
                         }
                         None => {
                             // Stream closed: flush any trailing thinking.
                             if !thinking.is_empty() {
-                                let _ = send_thought(std::mem::take(&mut thinking));
+                                send_thought(
+                                    &stream_state,
+                                    &stream_raw_id,
+                                    std::mem::take(&mut thinking),
+                                )
+                                .await;
                             }
                             break;
                         }
@@ -3249,15 +3425,18 @@ impl AcpServer {
 
         // Usage update forwarder — always created (not gated on --stream) so
         // per-turn token usage is reported regardless of streaming mode.
+        // Broadcasts to every connection attached to this session, not just
+        // the one that started this turn -- see `broadcast_session_update`'s
+        // doc. Callers hand this a fully-built `SessionNotification` (its
+        // `update` and `session_id` are reused for the rebuilt per-connection
+        // notifications `broadcast_session_update` sends).
         let (usage_tx, mut usage_rx) =
             tokio::sync::mpsc::unbounded_channel::<SessionNotification>();
-        let usage_conn = connection.clone();
+        let usage_state = state.clone();
+        let usage_raw_id = raw_id.clone();
         let usage_handle = tokio::spawn(async move {
             while let Some(notification) = usage_rx.recv().await {
-                if let Err(e) = usage_conn.send_notification(notification) {
-                    error!("Failed to send usage notification: {}", e);
-                    break;
-                }
+                broadcast_session_update(&usage_state, &usage_raw_id, notification.update).await;
             }
         });
 
@@ -3429,14 +3608,12 @@ impl AcpServer {
             Some(Ok(final_response)) => {
                 if !state.stream {
                     let chunk = ContentChunk::new(create_text_content_block(final_response));
-                    let notification = SessionNotification::new(
-                        req.session_id.clone(),
+                    broadcast_session_update(
+                        &state,
+                        &raw_id,
                         SessionUpdate::AgentMessageChunk(chunk),
-                    );
-
-                    if let Err(e) = connection.send_notification(notification) {
-                        error!("Failed to send notification: {}", e);
-                    }
+                    )
+                    .await;
                 }
 
                 let _ = responder.respond(PromptResponse::new(StopReason::EndTurn));
@@ -3449,15 +3626,14 @@ impl AcpServer {
                 // user a bare "turn failed" with no cause. The turn still ends
                 // with the error response below; the user decides what to do
                 // next.
-                let notification = SessionNotification::new(
-                    req.session_id.clone(),
+                broadcast_session_update(
+                    &state,
+                    &raw_id,
                     SessionUpdate::AgentMessageChunk(ContentChunk::new(create_text_content_block(
                         format!("Error: {e}"),
                     ))),
-                );
-                if let Err(send_err) = connection.send_notification(notification) {
-                    error!("Failed to send error notification: {}", send_err);
-                }
+                )
+                .await;
                 if let Err(rec_err) = state
                     .session_manager
                     .record_event(
@@ -5012,8 +5188,7 @@ impl AcpServer {
             // without ever asking. If the client has disconnected, there is
             // nothing to prompt against anyway — the loop proceeds without a
             // prompter (gaps deny, same fail-safe behavior as before).
-            let wakeup_connection =
-                state.connections.lock().await.get(&session_id.0).map(|(_, conn)| conn.clone());
+            let wakeup_connection = state.connections.pick_one(&session_id.0).await;
             let wakeup_permission_mode = state.permissions.effective_mode(&session_id.0).await;
             let (prompter, user_prompter): TurnPrompters = match &wakeup_connection {
                 Some(conn) if Self::wakeup_should_prompt(wakeup_permission_mode) => (
@@ -5123,9 +5298,8 @@ impl AcpServer {
                 }
             };
 
-            let connection =
-                state.connections.lock().await.get(&session_id.0).map(|(_, conn)| conn.clone());
-            let Some(connection) = connection else {
+            let connections = state.connections.fanout(&session_id.0).await;
+            if connections.is_empty() {
                 tracing::warn!(
                     "schedule_wakeup: no live connection for session {}; \
                      dropping wakeup result",
@@ -5140,22 +5314,24 @@ impl AcpServer {
                 )
                 .await;
                 return;
-            };
+            }
 
             let acp_session_id = SessionId::new(session_id.0.clone());
             let task_summary = match &result {
                 Ok(text) => {
                     let chunk = ContentChunk::new(create_text_content_block(text.clone()));
-                    let notification = SessionNotification::new(
-                        acp_session_id,
-                        SessionUpdate::AgentMessageChunk(chunk),
-                    );
-                    if let Err(e) = connection.send_notification(notification) {
-                        tracing::warn!(
-                            "schedule_wakeup: failed to notify client for session {}: {}",
-                            session_id.0,
-                            e
+                    for connection in &connections {
+                        let notification = SessionNotification::new(
+                            acp_session_id.clone(),
+                            SessionUpdate::AgentMessageChunk(chunk.clone()),
                         );
+                        if let Err(e) = connection.send_notification(notification) {
+                            tracing::warn!(
+                                "schedule_wakeup: failed to notify client for session {}: {}",
+                                session_id.0,
+                                e
+                            );
+                        }
                     }
                     format!("wakeup fired ({})", req.reason)
                 }
@@ -5165,13 +5341,17 @@ impl AcpServer {
                         session_id.0,
                         e
                     );
-                    let notification = SessionNotification::new(
-                        acp_session_id,
-                        SessionUpdate::AgentMessageChunk(ContentChunk::new(
-                            create_text_content_block(format!("(scheduled wakeup failed: {e})")),
-                        )),
-                    );
-                    let _ = connection.send_notification(notification);
+                    for connection in &connections {
+                        let notification = SessionNotification::new(
+                            acp_session_id.clone(),
+                            SessionUpdate::AgentMessageChunk(ContentChunk::new(
+                                create_text_content_block(format!(
+                                    "(scheduled wakeup failed: {e})"
+                                )),
+                            )),
+                        );
+                        let _ = connection.send_notification(notification);
+                    }
                     format!("wakeup turn failed: {e}")
                 }
             };
@@ -5358,15 +5538,14 @@ impl AcpServer {
                 );
             }
 
-            // Lightweight, immediate notification for a human watching the
-            // client — independent of whether/when the model is next queried.
-            let connection =
-                state.connections.lock().await.get(&session_id.0).map(|(_, conn)| conn.clone());
-            if let Some(connection) = connection {
+            // Lightweight, immediate notification for every client
+            // currently watching this session — independent of
+            // whether/when the model is next queried.
+            for connection in state.connections.fanout(&session_id.0).await {
                 let notification = SessionNotification::new(
                     SessionId::new(session_id.0.clone()),
                     SessionUpdate::AgentThoughtChunk(ContentChunk::new(create_text_content_block(
-                        summary,
+                        summary.clone(),
                     ))),
                 );
                 let _ = connection.send_notification(notification);
@@ -5452,21 +5631,16 @@ impl AcpServer {
                 drift_core::delegation::push_to_delegation_queue(&queue, rendered.clone()).await;
                 let focused =
                     state.session_manager.get_focused_delegation(&parent_session_id).await;
-                if focused.as_deref() == Some(deleg_id.as_str())
-                    && let Some(connection) = state
-                        .connections
-                        .lock()
-                        .await
-                        .get(&parent_session_id.0)
-                        .map(|(_, conn)| conn.clone())
-                {
-                    let notification = SessionNotification::new(
-                        SessionId::new(parent_session_id.0.clone()),
-                        SessionUpdate::AgentThoughtChunk(ContentChunk::new(
-                            create_text_content_block(rendered),
-                        )),
-                    );
-                    let _ = connection.send_notification(notification);
+                if focused.as_deref() == Some(deleg_id.as_str()) {
+                    for connection in state.connections.fanout(&parent_session_id.0).await {
+                        let notification = SessionNotification::new(
+                            SessionId::new(parent_session_id.0.clone()),
+                            SessionUpdate::AgentThoughtChunk(ContentChunk::new(
+                                create_text_content_block(rendered.clone()),
+                            )),
+                        );
+                        let _ = connection.send_notification(notification);
+                    }
                 }
 
                 if let Err(e) = turn_result {
@@ -5545,21 +5719,16 @@ impl AcpServer {
                 // this one only fires when unfocused, to avoid a duplicate.
                 let focused =
                     state.session_manager.get_focused_delegation(&parent_session_id).await;
-                if focused.as_deref() != Some(deleg_id.as_str())
-                    && let Some(connection) = state
-                        .connections
-                        .lock()
-                        .await
-                        .get(&parent_session_id.0)
-                        .map(|(_, conn)| conn.clone())
-                {
-                    let notification = SessionNotification::new(
-                        SessionId::new(parent_session_id.0.clone()),
-                        SessionUpdate::AgentThoughtChunk(ContentChunk::new(
-                            create_text_content_block(final_summary),
-                        )),
-                    );
-                    let _ = connection.send_notification(notification);
+                if focused.as_deref() != Some(deleg_id.as_str()) {
+                    for connection in state.connections.fanout(&parent_session_id.0).await {
+                        let notification = SessionNotification::new(
+                            SessionId::new(parent_session_id.0.clone()),
+                            SessionUpdate::AgentThoughtChunk(ContentChunk::new(
+                                create_text_content_block(final_summary.clone()),
+                            )),
+                        );
+                        let _ = connection.send_notification(notification);
+                    }
                 }
             }
         });
@@ -6399,19 +6568,23 @@ impl AcpServer {
         planned
     }
 
-    /// Builds a [`drift_tools::ClientToolInvoker`] over the session's live
-    /// ACP connection, or `None` when the session has no registered
-    /// connection (chat mode, tests, or before its first `session/prompt`).
-    /// Client-side tools are only surfaced/executable when this is `Some`.
+    /// Builds a [`drift_tools::ClientToolInvoker`] over one of the
+    /// session's live ACP connections, or `None` when the session has no
+    /// registered connection (chat mode, tests, or before its first
+    /// `session/prompt`). Client-side tools are only surfaced/executable
+    /// when this is `Some`. Uses [`ConnectionRegistry::pick_one`]: a
+    /// client-tool invocation is a single request/response round-trip that
+    /// must resolve against exactly one client, so when more than one is
+    /// attached to the session the oldest still-open connection is picked
+    /// deterministically rather than asking all of them.
     async fn client_tool_invoker(
         state: &ServerState,
         session_id: &str,
     ) -> Option<Arc<dyn drift_tools::ClientToolInvoker>> {
-        let connections = state.connections.lock().await;
-        let (_epoch, connection) = connections.get(session_id)?;
+        let connection = state.connections.pick_one(session_id).await?;
         Some(Arc::new(crate::client_tool_invoker::AcpClientToolInvoker::new(
             session_id.to_string(),
-            connection.clone(),
+            connection,
         )))
     }
 
