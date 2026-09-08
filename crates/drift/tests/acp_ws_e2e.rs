@@ -15,7 +15,7 @@ use std::time::Duration;
 use futures::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::time::timeout;
@@ -100,27 +100,55 @@ fn spawn_drift_ws_with_stdio(
     stdin: Stdio,
     stdout: Stdio,
 ) -> Child {
+    spawn_drift_ws_with_stdio_and_env(home, addr, stdin, stdout, &[])
+}
+
+/// Spawns `drift acp --listen <addr>` with `DRIFT_WS_FAST_KEEPALIVE` set,
+/// switching the server's WebSocket keepalive to
+/// `KeepaliveConfig::for_testing()`'s 100ms ping / 400ms idle-timeout
+/// schedule -- used by the keepalive e2e tests below, which need to
+/// actually observe ping delivery and idle-timeout closure without waiting
+/// on the real 30s/90s production schedule.
+fn spawn_drift_ws_with_fast_keepalive(home: &std::path::Path, addr: &str) -> Child {
+    spawn_drift_ws_with_stdio_and_env(
+        home,
+        addr,
+        Stdio::null(),
+        Stdio::null(),
+        &[("DRIFT_WS_FAST_KEEPALIVE", "1")],
+    )
+}
+
+fn spawn_drift_ws_with_stdio_and_env(
+    home: &std::path::Path,
+    addr: &str,
+    stdin: Stdio,
+    stdout: Stdio,
+    extra_env: &[(&str, &str)],
+) -> Child {
     let log_path = home.join("drift-stderr.log");
     let log_file = std::fs::File::create(&log_path).unwrap();
-    Command::new(env!("CARGO_BIN_EXE_drift"))
-        .args([
-            "--log-level",
-            "debug",
-            "acp",
-            "--no-session-persistence",
-            "--loop",
-            "__e2e_none__",
-            "--listen",
-            addr,
-        ])
-        .env("HOME", home)
-        .env("USERPROFILE", home)
-        .stdin(stdin)
-        .stdout(stdout)
-        .stderr(Stdio::from(log_file))
-        .kill_on_drop(true)
-        .spawn()
-        .expect("spawn drift binary with --listen")
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_drift"));
+    cmd.args([
+        "--log-level",
+        "debug",
+        "acp",
+        "--no-session-persistence",
+        "--loop",
+        "__e2e_none__",
+        "--listen",
+        addr,
+    ])
+    .env("HOME", home)
+    .env("USERPROFILE", home)
+    .stdin(stdin)
+    .stdout(stdout)
+    .stderr(Stdio::from(log_file))
+    .kill_on_drop(true);
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    cmd.spawn().expect("spawn drift binary with --listen")
 }
 
 /// Polls `GET /status` until the WS server is accepting connections, or
@@ -679,4 +707,109 @@ async fn process_exits_promptly_when_the_websocket_listener_fails_to_bind_even_w
         !exit_status.success(),
         "the process must exit with a failure status when its WS listener fails to bind"
     );
+}
+
+/// Proves the server actually sends WebSocket ping frames on its own
+/// initiative (not just responding to a client's own pings), using
+/// `DRIFT_WS_FAST_KEEPALIVE` to shrink the schedule to milliseconds. A
+/// client that never sends anything at all -- no prompt, no ping of its
+/// own -- must still see at least one `Message::Ping` arrive from the
+/// server within a couple of ping intervals.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ws_server_sends_periodic_pings_on_its_own_initiative() {
+    let home = TempDir::new().unwrap();
+    write_config(home.path(), "http://127.0.0.1:1");
+
+    let port = free_port().await;
+    let addr = format!("127.0.0.1:{port}");
+    let mut child = spawn_drift_ws_with_fast_keepalive(home.path(), &addr);
+    wait_for_ws_server(&addr).await;
+
+    let mut ws = connect_ws(&addr).await;
+
+    // Read raw frames directly (not through `read_until`'s JSON-parsing
+    // filter, which silently drops non-JSON-parseable control frames) so a
+    // real `Message::Ping` is actually observable.
+    let saw_ping = timeout(Duration::from_secs(5), async {
+        loop {
+            match ws.next().await {
+                Some(Ok(Message::Ping(_))) => return true,
+                Some(Ok(_)) => continue,
+                _ => return false,
+            }
+        }
+    })
+    .await
+    .unwrap_or(false);
+
+    assert!(
+        saw_ping,
+        "the server must send at least one WebSocket ping frame on its own initiative within \
+         a few fast keepalive intervals, even when the client never sends anything itself"
+    );
+
+    let _ = child.kill().await;
+}
+
+/// Proves the server's idle-timeout actually closes a connection that
+/// never sends anything at all AND never even responds to the server's own
+/// pings. A real `tokio-tungstenite` client can't be used for the "never
+/// responds" side of this: it auto-replies to pings internally on every
+/// `.next()` poll, so simply not forwarding a pong from application code
+/// is not enough to keep the peer genuinely silent. Instead, this test
+/// does the WS handshake over a raw `TcpStream` and then reads (to let the
+/// OS-level TCP receive buffer drain, matching a peer that received the
+/// bytes but never acted on them) without EVER writing anything back --
+/// guaranteeing zero frames of any kind flow from this peer to the server
+/// for the whole test. Uses `DRIFT_WS_FAST_KEEPALIVE` so the 400ms
+/// idle-timeout is observable without waiting on the real production 90s
+/// schedule.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ws_server_closes_a_connection_that_never_responds_at_all() {
+    let home = TempDir::new().unwrap();
+    write_config(home.path(), "http://127.0.0.1:1");
+
+    let port = free_port().await;
+    let addr = format!("127.0.0.1:{port}");
+    let mut child = spawn_drift_ws_with_fast_keepalive(home.path(), &addr);
+    wait_for_ws_server(&addr).await;
+
+    let mut tcp = tokio::net::TcpStream::connect(&addr).await.expect("raw TCP connect failed");
+    let request = format!(
+        "GET /acp HTTP/1.1\r\n\
+         Host: {addr}\r\n\
+         Upgrade: websocket\r\n\
+         Connection: Upgrade\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+         Sec-WebSocket-Version: 13\r\n\r\n"
+    );
+    tcp.write_all(request.as_bytes()).await.expect("failed to send handshake request");
+
+    // Read (and discard) whatever the server sends -- the 101 handshake
+    // response, subsequent pings, and eventually its close frame/socket
+    // close -- without ever writing another byte back. The read loop ends
+    // (0-byte read) once the server actually closes the TCP connection
+    // from its side, which is exactly the idle-timeout behavior under
+    // test; a genuine hang here (no close within the timeout) fails the
+    // test via the outer `timeout`.
+    let drained_to_eof = timeout(Duration::from_secs(5), async {
+        let mut buf = [0u8; 4096];
+        loop {
+            match tcp.read(&mut buf).await {
+                Ok(0) => return true,
+                Ok(_) => continue,
+                Err(_) => return true,
+            }
+        }
+    })
+    .await
+    .unwrap_or(false);
+
+    assert!(
+        drained_to_eof,
+        "the server must close a connection it never receives any frame from at all once its \
+         own idle-timeout elapses, rather than leaking the connection forever"
+    );
+
+    let _ = child.kill().await;
 }

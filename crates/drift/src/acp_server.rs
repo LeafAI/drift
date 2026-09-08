@@ -1848,6 +1848,20 @@ impl AcpServer {
         let state = self.state.clone();
         Self::pre_restore_session(&state).await;
 
+        // `DRIFT_WS_FAST_KEEPALIVE` is an internal, undocumented escape
+        // hatch used only by `acp_ws_e2e.rs` to exercise the real
+        // idle-timeout-closes-the-connection behavior in milliseconds
+        // instead of the production 30s/90s ping/idle-timeout schedule --
+        // never set this in a real deployment.
+        if std::env::var_os("DRIFT_WS_FAST_KEEPALIVE").is_some() {
+            return crate::acp_ws::serve_with_keepalive(
+                addr,
+                secret,
+                state,
+                crate::acp_ws::KeepaliveConfig::for_testing(),
+            )
+            .await;
+        }
         crate::acp_ws::serve(addr, secret, state).await
     }
 
