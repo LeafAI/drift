@@ -304,9 +304,9 @@ pub use mcp_config::{
     McpTransport,
 };
 pub use permission_prompt::{
-    AutoApprovingPrompter, NullPermissionPrompter, PLAN_MODE_DENY_REASON, PermissionPrompter,
-    PromptDecision, PromptedCall, ResolvedPermission, SessionPermissionOverlay, resolve_permission,
-    resolve_permission_with_mode,
+    AutoApprovingNullPrompter, AutoApprovingPrompter, NullPermissionPrompter,
+    PLAN_MODE_DENY_REASON, PermissionPrompter, PromptDecision, PromptedCall, ResolvedPermission,
+    SessionPermissionOverlay, resolve_permission, resolve_permission_with_mode,
 };
 pub use tools::claude::{ReportFindingsTool, SkillTool};
 pub use tools::directory::{DirectoryCreateTool, DirectoryListTool};
@@ -747,10 +747,11 @@ pub fn delegate_tool_description() -> &'static str {
     "Delegate a task to a new sub-agent session that runs in the background \\
      with its own full multi-turn tool-calling loop, so this turn is not \\
      blocked waiting for it. The sub-session is persisted (not deleted when \\
-     it finishes) and inherits this session's own provider unless a \\
-     different one is named. Returns a delegation id immediately; use \\
-     `/delegate <id>` to check on or attach to it, or `/delegate` (no \\
-     arguments) to list every delegation this session has started."
+     it finishes) and inherits this session's own provider and effective \\
+     permission mode unless a different one is named. Returns a delegation \\
+     id immediately; use `/delegate <id>` to check on or attach to it, or \\
+     `/delegate` (no arguments) to list every delegation this session has \\
+     started."
 }
 
 pub fn delegate_tool_schema() -> serde_json::Value {
@@ -764,6 +765,11 @@ pub fn delegate_tool_schema() -> serde_json::Value {
             "provider": {
                 "type": "string",
                 "description": "Optional named provider from config.yaml's providers: map (resolved the same way as this server's own startup provider selection). Omit to inherit this session's own current provider."
+            },
+            "permission_mode": {
+                "type": "string",
+                "enum": ["enforce", "ask", "plan", "auto_approve", "bypass"],
+                "description": "Optional permission mode override for the delegation's own sub-session (same values as /mode). Omit to inherit this session's own current effective mode -- e.g. a delegate call made from a bypass or auto_approve session runs its sub-session in that same mode by default, rather than always falling back to the server's own configured default. 'ask' is downgraded to 'auto_approve' automatically since a delegation has no live client to interactively prompt."
             }
         },
         "required": ["prompt"],
@@ -1903,6 +1909,20 @@ mod schema_tests {
         assert!(!required.iter().any(|v| v == "provider"));
         assert_eq!(s["properties"]["prompt"]["type"], "string");
         assert_eq!(s["properties"]["provider"]["type"], "string");
+    }
+
+    #[test]
+    fn delegate_schema_has_an_optional_permission_mode_enum() {
+        let s = delegate_tool_schema();
+        let required = s["required"].as_array().unwrap();
+        assert!(!required.iter().any(|v| v == "permission_mode"));
+        let enum_values: Vec<&str> = s["properties"]["permission_mode"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(enum_values, vec!["enforce", "ask", "plan", "auto_approve", "bypass"]);
     }
 
     #[test]

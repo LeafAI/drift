@@ -4762,11 +4762,56 @@ impl AcpServer {
                 let provider_name =
                     tc.arguments.get("provider").and_then(|v| v.as_str()).map(str::to_string);
 
+                // Resolves this delegation's own permission mode BEFORE
+                // creating the sub-session, so a bad explicit override is
+                // rejected up front rather than after already having
+                // spawned it. An explicit `permission_mode` argument wins;
+                // omitted, the delegation inherits the PARENT session's own
+                // effective mode (its `session/set_mode`/`/mode` override,
+                // or the server default if it never set one) -- without
+                // this, a delegation created from a session already running
+                // in `bypass`/`auto_approve`/`plan` would silently fall back
+                // to the server's own configured default (typically
+                // `enforce`), denying tool calls the parent session would
+                // have allowed and surfacing as a confusing permission
+                // failure inside an otherwise-working session. `ask` is
+                // downgraded to `auto_approve`: a delegation has no live
+                // client connection to interactively prompt (see
+                // `spawn_delegate`'s `run_tool_calling_loop` call, which
+                // passes no prompter), so an inherited or requested `ask`
+                // would otherwise deny every gap outright with no way to
+                // ever approve one.
+                let requested_mode =
+                    match tc.arguments.get("permission_mode").and_then(|v| v.as_str()) {
+                        Some(id) => match crate::config::PermissionMode::from_wire_id(id) {
+                            Some(mode) => Some(mode),
+                            None => {
+                                let known = crate::config::PermissionMode::ALL
+                                    .iter()
+                                    .map(|m| m.wire_id())
+                                    .collect::<Vec<_>>()
+                                    .join(", ");
+                                return err_result(format!(
+                                    "delegate: unknown permission_mode '{id}'; known modes: {known}"
+                                ));
+                            }
+                        },
+                        None => None,
+                    };
+                let parent_mode = state.permissions.effective_mode(&session_id.0).await;
+                let delegation_mode = match requested_mode.unwrap_or(parent_mode) {
+                    crate::config::PermissionMode::Ask => {
+                        crate::config::PermissionMode::AutoApprove
+                    }
+                    other => other,
+                };
+
                 let sub_id = DriftSessionId(format!("deleg-sub-{}", uuid::Uuid::new_v4()));
                 state
                     .session_manager
                     .create_delegation_session(&sub_id.0, "Delegation".to_string())
                     .await;
+                state.permissions.set_mode_override(&sub_id.0, delegation_mode).await;
                 // A system message is not optional here: some providers
                 // (concretely, Anthropic's native OAuth/bearer client)
                 // require a specific identity string as the first system
@@ -5627,6 +5672,31 @@ impl AcpServer {
             // check, so no further delay is added there.
             tokio::time::sleep(Self::delegation_stagger_delay(&deleg_id)).await;
 
+            // A delegation has no live ACP connection to interactively
+            // prompt on -- it runs fully in the background -- so its
+            // permission mode (set as an override on `sub_id` by the
+            // `delegate` special-tool handler; `ask` already downgraded to
+            // `auto_approve` there, since there is no client to prompt)
+            // needs a prompter that can't actually notify anyone.
+            // `AutoApprovingNullPrompter` allows every gap immediately
+            // (matching `auto_approve`'s allow-by-default guarantee);
+            // `NullPermissionPrompter` denies every gap (preserving
+            // `plan`'s deny-mutations guarantee, and `enforce`'s implicit
+            // deny for anything the static permission set doesn't already
+            // cover). `bypass` needs no prompter at all -- it skips
+            // permission classification entirely before ever reaching one.
+            let delegation_mode = state.permissions.effective_mode(&sub_id.0).await;
+            let delegation_prompter: Option<Arc<dyn drift_tools::PermissionPrompter>> =
+                if delegation_mode.skips_permission_checks() {
+                    None
+                } else if delegation_mode.auto_approves() {
+                    Some(Arc::new(drift_tools::AutoApprovingNullPrompter))
+                } else if delegation_mode.wants_interactive_prompter() {
+                    Some(Arc::new(drift_tools::NullPermissionPrompter))
+                } else {
+                    None
+                };
+
             let (final_status, final_summary) = loop {
                 let turn_result = tokio::select! {
                     result = Self::run_tool_calling_loop(
@@ -5634,7 +5704,7 @@ impl AcpServer {
                         &sub_id,
                         None,
                         None,
-                        None,
+                        delegation_prompter.clone(),
                         None,
                     ) => result,
                     _ = cancel_token.cancelled() => {
@@ -17388,6 +17458,124 @@ steps:
             found_summary,
             "parent session history must contain the delegation's completion summary: \
              {parent_messages:?}"
+        );
+    }
+
+    /// The actual bug this fixes: a delegation created from a session
+    /// already running in a permissive mode (`bypass` here) must inherit
+    /// that mode for its own sub-session, rather than always falling back
+    /// to the server's own configured default (`enforce` in
+    /// `make_state_with_persisted_session`). Before this fix, every
+    /// delegation's sub-session silently ran in `enforce` regardless of the
+    /// parent's actual mode, denying tool calls the parent session would
+    /// have allowed.
+    #[tokio::test]
+    async fn delegate_inherits_the_parent_sessions_effective_permission_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, session) = make_state_with_persisted_session(dir.path()).await;
+        state
+            .permissions
+            .set_mode_override(&session.id.0, crate::config::PermissionMode::Bypass)
+            .await;
+
+        let tc = drift_provider::ToolCall {
+            id: Some("call-1".into()),
+            name: drift_tools::DELEGATE_TOOL_NAME.to_string(),
+            arguments: serde_json::json!({ "prompt": "summarize the repo" }),
+        };
+        let result =
+            AcpServer::execute_special_tool(&state, &session.id, &None, &None, None, &tc).await;
+        assert!(!result.is_error, "delegate must succeed: {:?}", result.content);
+        let sub_session_id = result.content["sub_session_id"].as_str().unwrap().to_string();
+
+        assert_eq!(
+            state.permissions.effective_mode(&sub_session_id).await,
+            crate::config::PermissionMode::Bypass,
+            "the delegation's sub-session must inherit the parent's bypass mode"
+        );
+    }
+
+    /// An explicit `permission_mode` argument on the `delegate` call must
+    /// win over the parent session's own mode.
+    #[tokio::test]
+    async fn delegate_honors_an_explicit_permission_mode_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, session) = make_state_with_persisted_session(dir.path()).await;
+        // Parent stays at the default `enforce`; the delegate call
+        // explicitly requests `bypass` for just this sub-session.
+
+        let tc = drift_provider::ToolCall {
+            id: Some("call-1".into()),
+            name: drift_tools::DELEGATE_TOOL_NAME.to_string(),
+            arguments: serde_json::json!({
+                "prompt": "summarize the repo",
+                "permission_mode": "bypass",
+            }),
+        };
+        let result =
+            AcpServer::execute_special_tool(&state, &session.id, &None, &None, None, &tc).await;
+        assert!(!result.is_error, "delegate must succeed: {:?}", result.content);
+        let sub_session_id = result.content["sub_session_id"].as_str().unwrap().to_string();
+
+        assert_eq!(
+            state.permissions.effective_mode(&sub_session_id).await,
+            crate::config::PermissionMode::Bypass,
+            "an explicit permission_mode argument must override the parent's own mode"
+        );
+    }
+
+    /// `ask` has no live client to prompt inside a delegation's background
+    /// loop, so it must be downgraded to `auto_approve` rather than
+    /// silently denying every permission gap outright.
+    #[tokio::test]
+    async fn delegate_downgrades_an_inherited_or_requested_ask_mode_to_auto_approve() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, session) = make_state_with_persisted_session(dir.path()).await;
+        state
+            .permissions
+            .set_mode_override(&session.id.0, crate::config::PermissionMode::Ask)
+            .await;
+
+        let tc = drift_provider::ToolCall {
+            id: Some("call-1".into()),
+            name: drift_tools::DELEGATE_TOOL_NAME.to_string(),
+            arguments: serde_json::json!({ "prompt": "summarize the repo" }),
+        };
+        let result =
+            AcpServer::execute_special_tool(&state, &session.id, &None, &None, None, &tc).await;
+        assert!(!result.is_error, "delegate must succeed: {:?}", result.content);
+        let sub_session_id = result.content["sub_session_id"].as_str().unwrap().to_string();
+
+        assert_eq!(
+            state.permissions.effective_mode(&sub_session_id).await,
+            crate::config::PermissionMode::AutoApprove,
+            "an inherited ask mode must be downgraded to auto_approve for a delegation"
+        );
+    }
+
+    /// An unknown `permission_mode` value must be rejected up front (before
+    /// ever creating the sub-session), matching `session/set_mode`'s own
+    /// unknown-id handling.
+    #[tokio::test]
+    async fn delegate_rejects_an_unknown_permission_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, session) = make_state_with_persisted_session(dir.path()).await;
+
+        let tc = drift_provider::ToolCall {
+            id: Some("call-1".into()),
+            name: drift_tools::DELEGATE_TOOL_NAME.to_string(),
+            arguments: serde_json::json!({
+                "prompt": "summarize the repo",
+                "permission_mode": "not-a-real-mode",
+            }),
+        };
+        let result =
+            AcpServer::execute_special_tool(&state, &session.id, &None, &None, None, &tc).await;
+        assert!(result.is_error, "an unknown permission_mode must be rejected");
+        assert!(
+            result.content.to_string().contains("not-a-real-mode"),
+            "got: {:?}",
+            result.content
         );
     }
 

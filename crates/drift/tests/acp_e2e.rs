@@ -396,6 +396,41 @@ fn write_two_provider_config(home: &std::path::Path, default_url: &str, deleg_ur
     std::fs::write(dir.join("config.yaml"), yaml).unwrap();
 }
 
+/// Like [`write_two_provider_config`], but with an `enforce`-mode
+/// `permissions:` section that explicitly denies `shell_exec` -- so the
+/// server's own configured default genuinely blocks that tool, letting a
+/// test distinguish "ran under an inherited/overridden permissive mode"
+/// from "the static registry policy already allowed everything anyway"
+/// (which `write_two_provider_config`'s absent `permissions:` section
+/// would, since no section at all means allow-everything).
+fn write_two_provider_config_denying_shell_exec(
+    home: &std::path::Path,
+    default_url: &str,
+    deleg_url: &str,
+) {
+    let dir = home.join(".drift");
+    std::fs::create_dir_all(&dir).unwrap();
+    let yaml = format!(
+        "default_provider: mock\n\
+         providers:\n\
+        \x20 mock:\n\
+        \x20   type: openai-compatible\n\
+        \x20   model: gpt-4o-mini\n\
+        \x20   api_key: test-key\n\
+        \x20   base_url: {default_url}\n\
+        \x20 deleg:\n\
+        \x20   type: openai-compatible\n\
+        \x20   model: gpt-4o-mini\n\
+        \x20   api_key: test-key\n\
+        \x20   base_url: {deleg_url}\n\
+         permissions:\n\
+        \x20 mode: enforce\n\
+        \x20 allow: []\n\
+        \x20 deny: [\"shell:exec:*\"]\n"
+    );
+    std::fs::write(dir.join("config.yaml"), yaml).unwrap();
+}
+
 /// Writes an `openai-compatible` config with a top-level `turn_timeout_seconds`,
 /// so a single LLM generation exceeding that many seconds is aborted by drift as
 /// a *timeout* (distinct from a client `session/cancel`).
@@ -4089,6 +4124,128 @@ async fn acp_delegate_tool_and_slash_command_and_passthrough_steering() {
 
     // A normal prompt now runs as this session's own turn again.
     seed_turn(&mut stdin, &mut reader, &session_id, 9, "hello again").await;
+
+    drop(stdin);
+    let _ = child.kill().await;
+}
+
+/// Proves the actual bug this feature fixes: a delegation created from a
+/// parent session running in `bypass` mode must inherit that mode for its
+/// own sub-session, so a mutating tool call inside the delegation succeeds
+/// instead of being silently denied by the server's own configured default
+/// (`enforce`). Before the fix, every delegation's sub-session ran in
+/// `enforce` regardless of the parent's actual mode.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_delegate_inherits_the_parent_sessions_bypass_permission_mode() {
+    let parent_mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .and(body_string_contains("delegate a mutating task"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(tool_call_completion_body(
+            "call_delegate",
+            "delegate",
+            r#"{"prompt":"run the mutating command","provider":"deleg"}"#,
+        )))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&parent_mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(chat_completion_body(MOCK_REPLY)))
+        .with_priority(2)
+        .mount(&parent_mock)
+        .await;
+
+    let deleg_mock = MockServer::start().await;
+    // The delegation's own sub-session: a tool call whose result would be a
+    // permission denial under `enforce` (the server's own configured
+    // default) but must succeed under the inherited `bypass` mode.
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .and(body_string_contains("call_deleg_mutate"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(chat_completion_body(MOCK_REPLY)))
+        .with_priority(1)
+        .mount(&deleg_mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(tool_call_completion_body(
+            "call_deleg_mutate",
+            "shell_exec",
+            "{\"command\":\"echo mutated_inside_delegation\"}",
+        )))
+        .mount(&deleg_mock)
+        .await;
+
+    let home = TempDir::new().unwrap();
+    write_two_provider_config_denying_shell_exec(
+        home.path(),
+        &parent_mock.uri(),
+        &deleg_mock.uri(),
+    );
+    // Server-wide default is `enforce` with `shell_exec` explicitly denied
+    // -- the parent session's own `session/set_mode` override to `bypass`
+    // below is what the delegation must inherit to get past that deny.
+
+    let mut child = spawn_drift(home.path());
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+
+    let cwd = home.path().to_str().expect("temp path is utf-8").to_string();
+    let session_id = init_and_session(&mut stdin, &mut reader, &cwd).await;
+
+    send(&mut stdin, 3, "session/set_mode", json!({ "sessionId": session_id, "modeId": "bypass" }))
+        .await;
+    let set_mode_result: Value =
+        read_until(&mut reader, |v, _| (v.get("id") == Some(&json!(3))).then(|| v.clone())).await;
+    assert!(
+        set_mode_result.get("result").is_some(),
+        "session/set_mode must succeed: {set_mode_result}"
+    );
+
+    seed_turn(&mut stdin, &mut reader, &session_id, 4, "delegate a mutating task").await;
+
+    // Poll the delegation to completion, then check its own sub-session's
+    // history for the fed-back shell_exec result -- it must be the actual
+    // command output, not a permission-denied error.
+    let mut sub_session_id: Option<String> = None;
+    let mut completed = false;
+    for _ in 0..100 {
+        let (listing, stop) =
+            slash_turn(&mut stdin, &mut reader, &session_id, 5, "/delegate").await;
+        assert_eq!(stop, "end_turn");
+        if sub_session_id.is_none()
+            && let Some(start) = listing.find("`deleg-")
+        {
+            let rest = &listing[start + 1..];
+            let end = rest.find('`').expect("closing backtick");
+            sub_session_id = Some(rest[..end].to_string());
+        }
+        if listing.contains("finished") || listing.contains("completed") {
+            completed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(completed, "the delegation must complete without being blocked on permissions");
+
+    let requests = deleg_mock.received_requests().await.unwrap();
+    assert!(requests.len() >= 2, "the delegation must call its LLM at least twice");
+    let second_body = String::from_utf8_lossy(&requests[1].body);
+    assert!(
+        second_body.contains("mutated_inside_delegation"),
+        "the delegation's shell_exec call must actually run under the inherited bypass mode, \
+         not be denied by the server's own enforce default: body: {second_body}"
+    );
+    // The system-prompt boilerplate itself mentions "permission denied" in
+    // unrelated troubleshooting docs, so check for the actual denial
+    // message shape (`PermissionSet::check`'s own wording for a deny-list
+    // match) rather than that substring alone.
+    assert!(
+        !second_body.contains("denied by pattern"),
+        "the fed-back tool result must not be a permission denial: body: {second_body}"
+    );
 
     drop(stdin);
     let _ = child.kill().await;

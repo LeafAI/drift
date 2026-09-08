@@ -61,6 +61,32 @@ impl PermissionPrompter for NullPermissionPrompter {
     }
 }
 
+/// A [`PermissionPrompter`] with no live client to ask, for a caller in
+/// `auto_approve`-equivalent standing that must still route every gap
+/// through [`resolve_permission_with_mode`] (so `plan_mode`'s own
+/// mutation-blocking pre-check still applies first) but has nothing to
+/// actually notify: every gap allows once immediately.
+///
+/// Exists for the `delegate` tool's sub-sessions specifically: a
+/// delegation never has a live ACP connection to prompt on (it runs fully
+/// in the background), so an inherited or explicitly requested `ask` mode
+/// is downgraded to `auto_approve` at the call site -- but even
+/// `auto_approve` normally still sends a real (if non-blocking)
+/// notification via [`AutoApprovingPrompter`]; a delegation has no
+/// underlying prompter to wrap for that notification, so it uses this
+/// prompter instead, which just allows without attempting to notify
+/// anyone. Unlike [`NullPermissionPrompter`], which exists specifically to
+/// preserve `plan` mode's deny-by-default guarantee with no client, this
+/// preserves `auto_approve`'s allow-by-default guarantee with no client.
+pub struct AutoApprovingNullPrompter;
+
+#[async_trait::async_trait]
+impl PermissionPrompter for AutoApprovingNullPrompter {
+    async fn ask(&self, _call: &PromptedCall, _perm: &Permission) -> PromptDecision {
+        PromptDecision::AllowOnce
+    }
+}
+
 /// Implements `auto_approve` permission mode: wraps a real prompter so the
 /// underlying request is still actually sent (the client can show/log it,
 /// exactly as under `ask` mode), but the tool call does not wait for the
