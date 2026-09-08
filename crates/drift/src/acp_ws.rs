@@ -27,14 +27,71 @@ use futures::{SinkExt, StreamExt, future};
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::tungstenite::Message;
+use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
 /// Maximum bytes accepted for the HTTP request head before giving up.
 const MAX_REQUEST_HEAD_BYTES: usize = 16 * 1024;
+
+/// How often the server sends a WebSocket ping to keep the connection warm
+/// (through NATs/proxies/load balancers that silently drop idle
+/// connections) and to actively probe for a dead peer, rather than relying
+/// solely on the client to do so. Mirrors the interval the `leaf/agents`
+/// Go client already uses on its own side (`wsPingInterval` in
+/// `ws_transport.go`), so either side pings often enough to keep the
+/// connection alive regardless of which end initiates.
+const SERVER_PING_INTERVAL: Duration = Duration::from_secs(30);
+
+/// How long the server waits without receiving ANY frame (data, ping, or
+/// pong) before declaring the peer dead and closing the connection. Set to
+/// several ping intervals so a couple of missed/delayed pongs under
+/// transient network jitter don't trip a false positive, while a genuinely
+/// dead peer (network vanished with no FIN/RST -- power loss, cable pull,
+/// a NAT/firewall silently dropping the mapping) is still detected in
+/// bounded time instead of leaking the connection (and its
+/// `ConnectionRegistry` entries) forever.
+const SERVER_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// Ping/idle-timeout intervals for one WebSocket connection's keepalive
+/// task. A plain struct (not free-standing constants) so an e2e test can
+/// exercise the real idle-timeout-closes-the-connection behavior in a few
+/// hundred milliseconds instead of the real `SERVER_PING_INTERVAL`/
+/// `SERVER_IDLE_TIMEOUT` (30s/90s) -- see
+/// [`KeepaliveConfig::for_testing`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct KeepaliveConfig {
+    pub ping_interval: Duration,
+    pub idle_timeout: Duration,
+}
+
+impl Default for KeepaliveConfig {
+    fn default() -> Self {
+        Self { ping_interval: SERVER_PING_INTERVAL, idle_timeout: SERVER_IDLE_TIMEOUT }
+    }
+}
+
+impl KeepaliveConfig {
+    /// A fast keepalive schedule for e2e tests that need to actually
+    /// observe idle-timeout behavior without waiting minutes: pings every
+    /// 100ms, times out after 400ms of silence.
+    ///
+    /// Deliberately NOT `#[cfg(test)]`-gated: `acp_ws_e2e.rs`'s tests spawn
+    /// the real compiled `drift` binary as a subprocess (via
+    /// `CARGO_BIN_EXE_drift`), which is a normal, non-`cfg(test)` build --
+    /// so this must be reachable from ordinary compiled code. It is only
+    /// ever actually selected via the internal `DRIFT_WS_FAST_KEEPALIVE`
+    /// environment variable (see [`crate::acp_server::AcpServer::run_ws`]),
+    /// never in a real deployment.
+    pub(crate) fn for_testing() -> Self {
+        Self { ping_interval: Duration::from_millis(100), idle_timeout: Duration::from_millis(400) }
+    }
+}
 
 /// Serves the ACP protocol over WebSocket on `addr`, accepting concurrent
 /// connections until the process is terminated. Each accepted connection
@@ -45,6 +102,20 @@ pub(crate) async fn serve(
     addr: SocketAddr,
     secret: Option<String>,
     state: ServerState,
+) -> AcpServerResult<()> {
+    serve_with_keepalive(addr, secret, state, KeepaliveConfig::default()).await
+}
+
+/// Like [`serve`], but with an explicit [`KeepaliveConfig`] instead of the
+/// real production defaults -- used by e2e tests that need to observe
+/// idle-timeout behavior on a realistic timescale (a few hundred
+/// milliseconds, not minutes). Production code should always go through
+/// [`serve`].
+pub(crate) async fn serve_with_keepalive(
+    addr: SocketAddr,
+    secret: Option<String>,
+    state: ServerState,
+    keepalive: KeepaliveConfig,
 ) -> AcpServerResult<()> {
     let listener = TcpListener::bind(addr).await.map_err(|e| {
         AcpServerError::ToolError(format!("failed to bind WebSocket listener on {addr}: {e}"))
@@ -57,7 +128,8 @@ pub(crate) async fn serve(
                 let secret = secret.clone();
                 let state = state.clone();
                 tokio::spawn(async move {
-                    if let Err(e) = handle_connection(stream, peer, secret, state).await {
+                    if let Err(e) = handle_connection(stream, peer, secret, state, keepalive).await
+                    {
                         warn!("WebSocket connection from {peer} ended with error: {e}");
                     }
                 });
@@ -79,6 +151,7 @@ async fn handle_connection(
     peer: SocketAddr,
     secret: Option<String>,
     state: ServerState,
+    keepalive: KeepaliveConfig,
 ) -> AcpServerResult<()> {
     let head = read_request_head(&mut stream).await?;
     let request_target = parse_request_target(&head).ok_or_else(|| {
@@ -118,26 +191,98 @@ async fn handle_connection(
 
     let (ws_sink, ws_stream) = ws.split();
 
-    // One WS text frame == one JSON-RPC line, in both directions.
-    let outgoing = ws_sink
-        .sink_map_err(ws_to_io_error)
-        .with(|line: String| future::ready(Ok::<Message, std::io::Error>(Message::text(line))));
-    let incoming = ws_stream.filter_map(|item| {
-        future::ready(match item {
-            Ok(Message::Text(text)) => Some(Ok(text.to_string())),
-            Ok(Message::Binary(bytes)) => match String::from_utf8(bytes.into()) {
-                Ok(text) => Some(Ok(text)),
-                Err(_) => Some(Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "non-UTF-8 binary WebSocket frame",
-                ))),
-            },
-            // Control frames are handled by tungstenite (pong auto-replies);
-            // a close frame ends the stream on the next poll.
-            Ok(Message::Ping(_) | Message::Pong(_) | Message::Close(_) | Message::Frame(_)) => None,
-            Err(e) => Some(Err(ws_to_io_error(e))),
-        })
+    // Tracked in milliseconds since this connection's own start (an
+    // `Instant` isn't `Copy`/atomic-friendly, and wall-clock time is
+    // irrelevant here -- only elapsed time since the last frame matters).
+    // Updated by `incoming` on every real frame (data or control) and read
+    // by the keepalive task below to detect a silently-dead peer.
+    // `AtomicU64` rather than a `Mutex<Instant>`: this is a hot path (every
+    // inbound frame touches it) and a plain relaxed store/load is all that
+    // this liveness heuristic needs -- a torn or slightly stale read just
+    // means the idle check fires up to one tick late, never incorrectly
+    // early.
+    let connection_start = tokio::time::Instant::now();
+    let last_activity_ms = Arc::new(AtomicU64::new(0));
+
+    // The real WS sink can only have one writer, but both this connection's
+    // own JSON-RPC output (via `Lines`) and the keepalive task's periodic
+    // pings need to write to it concurrently. A small mpsc channel plus a
+    // forwarder task lets both sides share it: `Lines` gets a cheap
+    // `Sender`-backed sink for its JSON-RPC lines, the keepalive task gets
+    // its own clone to inject `Message::Ping` frames, and the forwarder
+    // below is the only thing that ever touches `ws_sink` directly.
+    let (line_tx, mut line_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let (control_tx, mut control_rx) = tokio::sync::mpsc::unbounded_channel::<Message>();
+    let forward_handle = tokio::spawn(async move {
+        let mut ws_sink = ws_sink;
+        loop {
+            tokio::select! {
+                // Control frames (pings) are drained with priority over
+                // queued data lines: a ping's whole point is timely
+                // liveness signaling, and it should not sit behind a
+                // backlog of ordinary JSON-RPC output.
+                biased;
+                control = control_rx.recv() => {
+                    match control {
+                        Some(msg) => {
+                            if ws_sink.send(msg).await.is_err() {
+                                break;
+                            }
+                        }
+                        None => break,
+                    }
+                }
+                line = line_rx.recv() => {
+                    match line {
+                        Some(line) => {
+                            if ws_sink.send(Message::text(line)).await.is_err() {
+                                break;
+                            }
+                        }
+                        None => break,
+                    }
+                }
+            }
+        }
     });
+
+    // One WS text frame == one JSON-RPC line, in both directions. The
+    // outgoing side is a plain channel sink over `line_tx`; the forwarder
+    // task above is what actually writes to the socket.
+    let outgoing = futures::sink::unfold(line_tx, |tx, line: String| async move {
+        tx.send(line).map_err(|_| std::io::Error::other("WebSocket sender closed"))?;
+        Ok::<_, std::io::Error>(tx)
+    });
+    let incoming = {
+        let last_activity_ms = Arc::clone(&last_activity_ms);
+        ws_stream.filter_map(move |item| {
+            // Any real frame from the peer -- data or control -- proves the
+            // connection is alive, so it always refreshes the activity
+            // clock before the per-variant handling below decides whether
+            // to also surface it to the JSON-RPC layer.
+            if item.is_ok() {
+                last_activity_ms
+                    .store(connection_start.elapsed().as_millis() as u64, Ordering::Relaxed);
+            }
+            future::ready(match item {
+                Ok(Message::Text(text)) => Some(Ok(text.to_string())),
+                Ok(Message::Binary(bytes)) => match String::from_utf8(bytes.into()) {
+                    Ok(text) => Some(Ok(text)),
+                    Err(_) => Some(Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "non-UTF-8 binary WebSocket frame",
+                    ))),
+                },
+                // Control frames are handled by tungstenite (pong
+                // auto-replies to our pings); a close frame ends the stream
+                // on the next poll. Already recorded as activity above.
+                Ok(Message::Ping(_) | Message::Pong(_) | Message::Close(_) | Message::Frame(_)) => {
+                    None
+                }
+                Err(e) => Some(Err(ws_to_io_error(e))),
+            })
+        })
+    };
 
     // A fresh epoch per connection lets `ConnectionRegistry` entries this
     // connection inserts (one per session it's prompted) be told apart from
@@ -146,10 +291,68 @@ async fn handle_connection(
     // `ConnectionRegistry`'s doc comment in `acp_server`.
     let epoch: crate::acp_server::ConnectionEpoch = Arc::new(());
 
-    let result = AcpServer::agent_component(state.clone(), epoch.clone())
-        .connect_to(Lines::new(outgoing, incoming))
-        .await
-        .map_err(AcpServerError::ProtocolError);
+    // Keepalive task: pings on a fixed interval and signals `idle_cancel`
+    // once too long has passed with no frame received from the peer at
+    // all -- a peer that vanished without a clean Close frame (power
+    // loss, cable pull, a silently-expired NAT/firewall mapping) would
+    // otherwise leave this connection (and its `ConnectionRegistry`
+    // entries) alive forever, since neither the JSON-RPC layer nor a plain
+    // TCP read ever observes such a failure on their own: `incoming` (fed
+    // by tungstenite's own stream) simply never yields anything, and
+    // `connect_to` below has no timeout of its own to fall back on. Racing
+    // it against `idle_cancel.cancelled()` is what actually unblocks that
+    // wait; dropping the control sender alone would only stop the ping
+    // loop, not the stuck `connect_to` future.
+    let idle_cancel = CancellationToken::new();
+    let keepalive_control_tx = control_tx.clone();
+    let keepalive_last_activity_ms = Arc::clone(&last_activity_ms);
+    let keepalive_idle_cancel = idle_cancel.clone();
+    let keepalive_handle = tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(keepalive.ping_interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ticker.tick().await; // The first tick fires immediately; skip it.
+        loop {
+            ticker.tick().await;
+            let idle_for = connection_start.elapsed()
+                - Duration::from_millis(keepalive_last_activity_ms.load(Ordering::Relaxed));
+            if idle_for >= keepalive.idle_timeout {
+                warn!(
+                    "WebSocket connection from {peer} idle for {:.1}s with no frames received; \
+                     closing",
+                    idle_for.as_secs_f64()
+                );
+                keepalive_idle_cancel.cancel();
+                break;
+            }
+            if keepalive_control_tx.send(Message::Ping(Vec::new().into())).is_err() {
+                // The forwarder (and therefore the connection) already
+                // ended; nothing left to do.
+                break;
+            }
+        }
+    });
+
+    let result = tokio::select! {
+        biased;
+        () = idle_cancel.cancelled() => {
+            Err(AcpServerError::InvalidRequest(format!(
+                "WebSocket connection from {peer} closed: idle timeout with no frames received"
+            )))
+        }
+        r = AcpServer::agent_component(state.clone(), epoch.clone())
+            .connect_to(Lines::new(outgoing, incoming)) => {
+            r.map_err(AcpServerError::ProtocolError)
+        }
+    };
+
+    // Unwind the keepalive and forwarder tasks: either one ending on its
+    // own (peer timed out, or the JSON-RPC connection above already ended)
+    // should not leave the other spinning forever. Aborting is safe here --
+    // both tasks hold no state needing graceful cleanup beyond the sink
+    // they write to, which is dropped along with the task.
+    keepalive_handle.abort();
+    drop(control_tx);
+    let _ = forward_handle.await;
 
     // The connection is fully done (handshake, message loop, and any
     // spawned prompt tasks have all wound down by the time `connect_to`
