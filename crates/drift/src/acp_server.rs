@@ -486,6 +486,22 @@ pub(crate) struct SessionProviderOverride {
     pub provider: Arc<Mutex<dyn TextGenerator>>,
     pub model: String,
     pub api_key_suffix: Option<String>,
+    /// This override's OWN `effective_requires_reasoning_content()` value
+    /// (from the overriding provider's own config -- explicit
+    /// `requires_reasoning_content:` if set, else the provider-type
+    /// default), not the server's startup default. Without this, a
+    /// session whose provider was switched (`provider/set`, or the
+    /// `delegate` tool's own `provider` argument) to a different provider
+    /// type than the server started with kept using the STARTUP
+    /// provider's requirement when shaping replayed assistant/tool-call
+    /// history -- e.g. a server started against a DeepSeek default
+    /// (`requires_reasoning_content: true`) delegating to an Anthropic
+    /// provider would shape that delegation's history as if Anthropic
+    /// also required the field, corrupting it and failing later requests
+    /// with an HTTP 400. See
+    /// [`AcpServer::effective_requires_reasoning_content`] for the actual
+    /// per-session resolution this field exists to support.
+    pub requires_reasoning_content: bool,
 }
 
 /// Map of session id -> that session's `provider/set` override, if any.
@@ -4360,7 +4376,7 @@ impl AcpServer {
                 &response.text,
                 &response.tool_calls,
                 response.reasoning_content.as_deref(),
-                state.requires_reasoning_content_field,
+                Self::effective_requires_reasoning_content(&state, session_id).await,
             );
             turn_messages.extend(tool_results.iter().map(Self::create_tool_message));
             state.session_manager.add_messages(session_id, turn_messages).await?;
@@ -4866,6 +4882,14 @@ impl AcpServer {
                     };
                     let model = config.model.clone();
                     let api_key_suffix = mask_api_key_suffix(config.api_key.as_deref());
+                    // Read off `config` before `DriftProvider::new` consumes
+                    // it: this delegation's own provider may require
+                    // `reasoning_content` differently than the server's
+                    // startup default (e.g. a DeepSeek-default server
+                    // delegating to Anthropic, or vice versa) -- see
+                    // `SessionProviderOverride::requires_reasoning_content`'s
+                    // doc for the corruption this prevents.
+                    let requires_reasoning_content = config.effective_requires_reasoning_content();
                     let provider = match DriftProvider::new(config) {
                         Ok(provider) => {
                             Arc::new(Mutex::new(provider)) as Arc<Mutex<dyn TextGenerator>>
@@ -4878,7 +4902,12 @@ impl AcpServer {
                     };
                     state.provider_overrides.lock().await.insert(
                         sub_id.0.clone(),
-                        SessionProviderOverride { provider, model, api_key_suffix },
+                        SessionProviderOverride {
+                            provider,
+                            model,
+                            api_key_suffix,
+                            requires_reasoning_content,
+                        },
                     );
                 }
 
@@ -5905,6 +5934,24 @@ impl AcpServer {
         match state.provider_overrides.lock().await.get(&session_id.0) {
             Some(over) => over.provider.clone(),
             None => state.provider.clone(),
+        }
+    }
+
+    /// Resolves whether `session_id`'s CURRENTLY EFFECTIVE provider requires
+    /// the `reasoning_content` field on replayed assistant messages (see
+    /// [`SessionProviderOverride::requires_reasoning_content`]'s doc for why
+    /// this can't just be [`ServerState::requires_reasoning_content_field`]
+    /// unconditionally): a session's own override, if one was installed via
+    /// `provider/set` or the `delegate` tool's `provider` argument, wins;
+    /// otherwise falls back to the server's startup default, exactly
+    /// mirroring [`Self::effective_provider`]'s own resolution order.
+    pub(crate) async fn effective_requires_reasoning_content(
+        state: &ServerState,
+        session_id: &DriftSessionId,
+    ) -> bool {
+        match state.provider_overrides.lock().await.get(&session_id.0) {
+            Some(over) => over.requires_reasoning_content,
+            None => state.requires_reasoning_content_field,
         }
     }
 
@@ -7692,7 +7739,7 @@ impl AcpServer {
                 &response.text,
                 &response.tool_calls,
                 response.reasoning_content.as_deref(),
-                state.requires_reasoning_content_field,
+                Self::effective_requires_reasoning_content(state, session_id).await,
             );
             turn_messages.extend(tool_results.iter().map(Self::create_tool_message));
             state.session_manager.add_messages(session_id, turn_messages).await?;
@@ -10903,6 +10950,7 @@ steps:
                 provider: Arc::new(Mutex::new(override_provider)) as Arc<Mutex<dyn TextGenerator>>,
                 model: "overridden-model".to_string(),
                 api_key_suffix: None,
+                requires_reasoning_content: false,
             },
         );
 
@@ -10929,6 +10977,54 @@ steps:
         .await
         .expect("turn on the non-overridden session must succeed");
         assert_eq!(default_result, "FROM_DEFAULT");
+    }
+
+    /// The actual bug this fixes: a session whose provider was switched to
+    /// one with a DIFFERENT `requires_reasoning_content` requirement than
+    /// the server's own startup default must shape its replayed
+    /// assistant/tool-call history using its OWN override's requirement,
+    /// not the server-wide default -- e.g. a server started against a
+    /// DeepSeek-shaped default (`requires_reasoning_content: true`)
+    /// delegating to a provider that does NOT require the field would
+    /// otherwise keep forcing it on, corrupting that session's history and
+    /// failing later requests with an HTTP 400 from the actual (non-
+    /// DeepSeek) provider.
+    #[tokio::test]
+    async fn effective_requires_reasoning_content_uses_the_sessions_own_override_not_the_server_default()
+     {
+        let default_provider = MockProvider::new(vec![]);
+        let mut state = make_state_with_parts(
+            Arc::new(Mutex::new(default_provider)) as Arc<Mutex<dyn TextGenerator>>,
+            Arc::new(ToolRegistry::new()),
+            Arc::new(McpClientManager::new()),
+        );
+        // Simulates a server started against a DeepSeek-shaped default.
+        state.requires_reasoning_content_field = true;
+
+        let session_with_override = session_with_user_message(&state, "override-rrc").await;
+        let session_without_override = session_with_user_message(&state, "no-override-rrc").await;
+
+        let override_provider = MockProvider::new(vec![]);
+        state.provider_overrides.lock().await.insert(
+            session_with_override.0.clone(),
+            SessionProviderOverride {
+                provider: Arc::new(Mutex::new(override_provider)) as Arc<Mutex<dyn TextGenerator>>,
+                model: "overridden-model".to_string(),
+                api_key_suffix: None,
+                requires_reasoning_content: false,
+            },
+        );
+
+        assert!(
+            !AcpServer::effective_requires_reasoning_content(&state, &session_with_override).await,
+            "a session with an override must use ITS OWN requires_reasoning_content, not the \
+             server's startup default"
+        );
+        assert!(
+            AcpServer::effective_requires_reasoning_content(&state, &session_without_override)
+                .await,
+            "a session with no override must fall back to the server's startup default"
+        );
     }
 
     #[tokio::test]
@@ -17623,6 +17719,57 @@ steps:
         // not start a delegation.
         assert!(result.is_error, "an unresolvable provider must be a structured error");
         assert!(state.session_manager.list_delegations(&session.id).await.is_empty());
+    }
+
+    /// The actual bug this fixes: a delegation whose `provider` argument
+    /// resolves to a DeepSeek-shaped provider type must use THAT
+    /// provider's own `requires_reasoning_content` requirement (true, by
+    /// `default_requires_reasoning_content`) for its own sub-session, even
+    /// though the server's own startup default (from `MockProvider`/the
+    /// test harness) is false. Before this fix, `SessionProviderOverride`
+    /// carried no such field at all, so a delegation's sub-session always
+    /// used the server's startup value regardless of which provider the
+    /// delegation itself actually used -- corrupting that session's
+    /// replayed history and failing later requests with an HTTP 400 (the
+    /// real-world report this fix addresses: a server whose main provider
+    /// did NOT require the field, delegating to one that did).
+    #[tokio::test]
+    async fn delegate_sub_session_uses_its_own_providers_requires_reasoning_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut state, session) = make_state_with_persisted_session(dir.path()).await;
+        assert!(
+            !state.requires_reasoning_content_field,
+            "sanity check: the server's own startup default must be false for this test to \
+             mean anything"
+        );
+        // A named "deepseek" provider with a real (fake, but present)
+        // api_key so `DriftProvider::new` can actually construct it --
+        // `default_requires_reasoning_content` keys off the provider TYPE
+        // (here also "deepseek", since `type` defaults to the provider key
+        // name), not anything explicitly set on this entry.
+        let config: crate::config::DriftConfig =
+            serde_yaml::from_str("providers:\n  deepseek:\n    api_key: sk-test-fake\n").unwrap();
+        state.config = std::sync::Arc::new(config);
+
+        let tc = drift_provider::ToolCall {
+            id: Some("call-1".into()),
+            name: drift_tools::DELEGATE_TOOL_NAME.to_string(),
+            arguments: serde_json::json!({
+                "prompt": "summarize the repo",
+                "provider": "deepseek",
+            }),
+        };
+        let result =
+            AcpServer::execute_special_tool(&state, &session.id, &None, &None, None, &tc).await;
+        assert!(!result.is_error, "delegate must succeed: {:?}", result.content);
+        let sub_session_id = result.content["sub_session_id"].as_str().unwrap().to_string();
+        let sub_id = DriftSessionId(sub_session_id);
+
+        assert!(
+            AcpServer::effective_requires_reasoning_content(&state, &sub_id).await,
+            "the delegation's sub-session must use its own deepseek provider's \
+             requires_reasoning_content (true), not the server's startup default (false)"
+        );
     }
 
     #[test]

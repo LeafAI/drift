@@ -198,6 +198,17 @@ async fn apply_provider_set(
     params: &ProviderSetParams,
 ) -> Result<(), ProviderSetError> {
     let config = build_provider_config(params)?;
+    // Read off `config` before `DriftProvider::new` consumes it: this
+    // switched-to provider may require `reasoning_content` differently
+    // than the server's startup default -- see
+    // `SessionProviderOverride::requires_reasoning_content`'s doc for the
+    // history corruption this prevents. `build_provider_config` never sets
+    // `requires_reasoning_content` explicitly (there is no such field on
+    // `ProviderSetParams`), so this always resolves via
+    // `DriftProviderConfig::default_requires_reasoning_content`'s
+    // provider-type-based default -- correct here for the same reason it's
+    // correct as the fallback everywhere else.
+    let requires_reasoning_content = config.effective_requires_reasoning_content();
     let provider = DriftProvider::new(config)?;
     let api_key_suffix = mask_api_key_suffix(Some(&params.api_key));
     state.provider_overrides.lock().await.insert(
@@ -206,6 +217,7 @@ async fn apply_provider_set(
             provider: std::sync::Arc::new(tokio::sync::Mutex::new(provider)),
             model: params.model.clone(),
             api_key_suffix,
+            requires_reasoning_content,
         },
     );
     info!(
