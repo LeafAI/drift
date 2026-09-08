@@ -396,6 +396,37 @@ fn write_two_provider_config(home: &std::path::Path, default_url: &str, deleg_ur
     std::fs::write(dir.join("config.yaml"), yaml).unwrap();
 }
 
+/// Like [`write_two_provider_config`], but the DEFAULT (parent-session)
+/// provider is `type: deepseek` (`requires_reasoning_content` defaults to
+/// true) while the delegation's own named `deleg` provider is a plain
+/// `openai-compatible` one (`requires_reasoning_content` defaults to
+/// false) -- the exact real-world shape that exposed the bug this
+/// regression test proves fixed: a server whose startup provider requires
+/// `reasoning_content` delegating to one that does not.
+fn write_deepseek_default_and_plain_deleg_provider_config(
+    home: &std::path::Path,
+    default_url: &str,
+    deleg_url: &str,
+) {
+    let dir = home.join(".drift");
+    std::fs::create_dir_all(&dir).unwrap();
+    let yaml = format!(
+        "default_provider: mock\n\
+         providers:\n\
+        \x20 mock:\n\
+        \x20   type: deepseek\n\
+        \x20   model: deepseek-chat\n\
+        \x20   api_key: test-key\n\
+        \x20   base_url: {default_url}\n\
+        \x20 deleg:\n\
+        \x20   type: openai-compatible\n\
+        \x20   model: gpt-4o-mini\n\
+        \x20   api_key: test-key\n\
+        \x20   base_url: {deleg_url}\n"
+    );
+    std::fs::write(dir.join("config.yaml"), yaml).unwrap();
+}
+
 /// Like [`write_two_provider_config`], but with an `enforce`-mode
 /// `permissions:` section that explicitly denies `shell_exec` -- so the
 /// server's own configured default genuinely blocks that tool, letting a
@@ -1885,6 +1916,99 @@ async fn acp_binary_requires_reasoning_content_false_override_disables_it_on_dee
         "requires_reasoning_content: false must disable the forced reasoning_content \
          field even on a deepseek provider"
     );
+}
+
+/// Proves the actual real-world bug report this fixes: a server whose
+/// startup (parent-session) provider requires `reasoning_content`
+/// (`type: deepseek`) delegating to a DIFFERENT named provider that does
+/// NOT require it (`type: openai-compatible`) must shape the delegation's
+/// own replayed history using the DELEGATION'S OWN provider's requirement,
+/// not the server's startup default -- otherwise the delegation's second
+/// request carries a `reasoning_content` field the delegation's own
+/// (non-DeepSeek) provider never expected, which real providers like
+/// Anthropic reject outright.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_delegate_uses_its_own_providers_requires_reasoning_content_not_the_servers() {
+    let parent_mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .and(body_string_contains("delegate a task"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(tool_call_completion_body(
+            "call_delegate",
+            "delegate",
+            r#"{"prompt":"check a file","provider":"deleg"}"#,
+        )))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&parent_mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(chat_completion_body(MOCK_REPLY)))
+        .with_priority(2)
+        .mount(&parent_mock)
+        .await;
+
+    let deleg_mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .and(body_string_contains("call_deleg_rrc"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(chat_completion_body(MOCK_REPLY)))
+        .with_priority(1)
+        .mount(&deleg_mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(tool_call_completion_body(
+            "call_deleg_rrc",
+            "file_exists",
+            "{\"path\":\".\"}",
+        )))
+        .mount(&deleg_mock)
+        .await;
+
+    let home = TempDir::new().unwrap();
+    write_deepseek_default_and_plain_deleg_provider_config(
+        home.path(),
+        &parent_mock.uri(),
+        &deleg_mock.uri(),
+    );
+
+    let mut child = spawn_drift(home.path());
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+
+    let cwd = home.path().to_str().expect("temp path is utf-8").to_string();
+    let session_id = init_and_session(&mut stdin, &mut reader, &cwd).await;
+
+    seed_turn(&mut stdin, &mut reader, &session_id, 3, "delegate a task").await;
+
+    // Poll the delegation to completion.
+    let mut completed = false;
+    for _ in 0..100 {
+        let (listing, stop) =
+            slash_turn(&mut stdin, &mut reader, &session_id, 4, "/delegate").await;
+        assert_eq!(stop, "end_turn");
+        if listing.contains("finished") || listing.contains("completed") {
+            completed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(completed, "the delegation must complete without a malformed-history 400");
+
+    let requests = deleg_mock.received_requests().await.unwrap();
+    assert!(requests.len() >= 2, "the delegation must call its own provider at least twice");
+    let second_body = String::from_utf8_lossy(&requests[1].body);
+    assert!(
+        !second_body.contains("\"reasoning_content\""),
+        "the delegation's own openai-compatible provider (requires_reasoning_content: false by \
+         default) must NOT have reasoning_content forced onto its replayed history just because \
+         the server's startup provider (deepseek) requires it: body: {second_body}"
+    );
+
+    drop(stdin);
+    let _ = child.kill().await;
 }
 
 /// Regression test: `handle_prompt_request` (the real `session/prompt` entry
