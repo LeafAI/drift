@@ -4897,10 +4897,19 @@ impl AcpServer {
                     other => other,
                 };
 
-                let sub_id = DriftSessionId(format!("deleg-sub-{}", uuid::Uuid::new_v4()));
+                // Allocated up front (before the sub-session itself is
+                // created) so the sub-session's own id can be DERIVED from
+                // it below, rather than the two being independently
+                // generated (one a small monotonic counter, the other a
+                // random UUID) with no relationship to each other -- which
+                // made the friendly `/delegate <id>` handle and the actual
+                // persisted session id on disk look like two unrelated
+                // identifiers for what a user perceives as one thing.
+                let deleg_id = state.session_manager.allocate_delegation_id(session_id).await;
+                let sub_id = DriftSessionId(format!("{}-{deleg_id}", session_id.0));
                 state
                     .session_manager
-                    .create_delegation_session(&sub_id.0, "Delegation".to_string())
+                    .create_delegation_session(session_id, &sub_id.0, "Delegation".to_string())
                     .await;
                 state.permissions.set_mode_override(&sub_id.0, delegation_mode).await;
                 // A system message is not optional here: some providers
@@ -5013,6 +5022,7 @@ impl AcpServer {
                     .session_manager
                     .register_delegation(
                         session_id,
+                        deleg_id,
                         sub_id.clone(),
                         prompt.to_string(),
                         provider_name.clone(),
@@ -17555,7 +17565,11 @@ steps:
         let deleg_id = result.content["delegation_id"].as_str().unwrap().to_string();
         let sub_session_id = result.content["sub_session_id"].as_str().unwrap().to_string();
         assert!(deleg_id.starts_with("deleg-"));
-        assert!(sub_session_id.starts_with("deleg-sub-"));
+        // The sub-session id is derived from the parent session id and the
+        // delegation id (not a random UUID) so the friendly `/delegate <id>`
+        // handle and the actual persisted session id are consistent with
+        // each other.
+        assert_eq!(sub_session_id, format!("{}-{deleg_id}", session.id.0));
 
         // The sub-session must have the RateLimited nudge auto-configured
         // so an HTTP 429 during its own background loop retries with
@@ -17582,7 +17596,9 @@ steps:
         assert_eq!(delegations[0].status, drift_core::BackgroundTaskStatus::Completed);
 
         // The sub-session's own prompt was actually seeded and its
-        // persisted directory lives under the nested delegations/ project.
+        // persisted directory lives NESTED UNDER ITS OWN PARENT SESSION's
+        // directory -- not flat under the project alongside every other
+        // session.
         let sub_messages = state
             .session_manager
             .get_messages(&drift_core::SessionId(sub_session_id.clone()))
@@ -17592,9 +17608,14 @@ steps:
         let expected_dir = dir
             .path()
             .join("sessions")
-            .join("session-info-update-test/delegations")
+            .join("session-info-update-test")
+            .join(&session.id.0)
+            .join("delegations")
             .join(&sub_session_id);
-        assert!(expected_dir.join("metadata.json").exists());
+        assert!(
+            expected_dir.join("metadata.json").exists(),
+            "delegation must be nested under its parent session's own directory: {expected_dir:?}"
+        );
 
         // A delegation's sub-session must be seeded with a system message
         // before its user prompt -- omitting it entirely causes the
@@ -17873,10 +17894,12 @@ steps:
     async fn delegation_check_reports_status_and_queued_output_without_sending_anything() {
         let dir = tempfile::tempdir().unwrap();
         let (state, session) = make_state_with_persisted_session(dir.path()).await;
+        let allocated_id = state.session_manager.allocate_delegation_id(&session.id).await;
         let (deleg_id, _token, mut mailbox_rx, queue) = state
             .session_manager
             .register_delegation(
                 &session.id,
+                allocated_id,
                 drift_core::SessionId("deleg-sub-1".to_string()),
                 "summarize the repo".to_string(),
                 None,
@@ -17907,10 +17930,12 @@ steps:
     async fn delegation_check_with_message_forwards_into_the_mailbox() {
         let dir = tempfile::tempdir().unwrap();
         let (state, session) = make_state_with_persisted_session(dir.path()).await;
+        let allocated_id = state.session_manager.allocate_delegation_id(&session.id).await;
         let (deleg_id, _token, mut mailbox_rx, _queue) = state
             .session_manager
             .register_delegation(
                 &session.id,
+                allocated_id,
                 drift_core::SessionId("deleg-sub-1".to_string()),
                 "task".to_string(),
                 None,
@@ -17942,10 +17967,12 @@ steps:
     async fn delegation_check_sending_to_a_finished_delegation_reports_the_failure() {
         let dir = tempfile::tempdir().unwrap();
         let (state, session) = make_state_with_persisted_session(dir.path()).await;
+        let allocated_id = state.session_manager.allocate_delegation_id(&session.id).await;
         let (deleg_id, _token, mailbox_rx, _queue) = state
             .session_manager
             .register_delegation(
                 &session.id,
+                allocated_id,
                 drift_core::SessionId("deleg-sub-1".to_string()),
                 "task".to_string(),
                 None,

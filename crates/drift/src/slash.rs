@@ -2445,10 +2445,12 @@ mod tests {
         #[tokio::test]
         async fn list_shows_a_registered_delegation() {
             let (state, sid) = test_state();
+            let allocated_id = state.session_manager.allocate_delegation_id(&sid).await;
             state
                 .session_manager
                 .register_delegation(
                     &sid,
+                    allocated_id,
                     SessionId("deleg-sub-1".to_string()),
                     "summarize the repo".to_string(),
                     None,
@@ -2485,10 +2487,12 @@ mod tests {
         async fn focus_sets_session_focus_and_drains_the_queue() {
             let (state, sid) = test_state();
             state.session_manager.create_session_with_id(&sid.0, "Test".to_string()).await;
+            let allocated_id = state.session_manager.allocate_delegation_id(&sid).await;
             let (deleg_id, _token, _rx, queue) = state
                 .session_manager
                 .register_delegation(
                     &sid,
+                    allocated_id,
                     SessionId("deleg-sub-1".to_string()),
                     "task".to_string(),
                     None,
@@ -2551,10 +2555,12 @@ mod tests {
         #[tokio::test]
         async fn cancel_stops_a_running_delegation() {
             let (state, sid) = test_state();
+            let allocated_id = state.session_manager.allocate_delegation_id(&sid).await;
             let (deleg_id, token, ..) = state
                 .session_manager
                 .register_delegation(
                     &sid,
+                    allocated_id,
                     SessionId("deleg-sub-1".to_string()),
                     "task".to_string(),
                     None,

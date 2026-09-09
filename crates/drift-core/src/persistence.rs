@@ -454,7 +454,16 @@ impl SessionStore {
     /// [`Self::open`] (which does not, for a caller that is only reading --
     /// see that method's doc for why the distinction matters).
     fn paths(base_dir: &Path, project_name: &str, session_id: &str) -> Self {
-        let session_dir = base_dir.join("sessions").join(project_name).join(session_id);
+        Self::from_session_dir(base_dir.join("sessions").join(project_name).join(session_id))
+    }
+
+    /// Builds the path layout for a session from its already-computed
+    /// directory, without touching the filesystem. Shared tail of
+    /// [`Self::paths`] (the flat `base_dir/sessions/project_name/session_id/`
+    /// layout every top-level session uses) and [`Self::new_nested_under`]
+    /// (a delegation sub-session's own directory nested one level under its
+    /// parent's).
+    fn from_session_dir(session_dir: PathBuf) -> Self {
         let trajectory_path = session_dir.join("trajectory.jsonl");
         let metadata_path = session_dir.join("metadata.json");
         let messages_path = session_dir.join("messages.json");
@@ -481,7 +490,28 @@ impl SessionStore {
 
     /// Creates (or opens) the directory for a session and writes initial metadata.
     pub fn new(base_dir: &Path, project_name: &str, session_id: &str) -> Result<Self, CoreError> {
-        let store = Self::paths(base_dir, project_name, session_id);
+        Self::create_at(base_dir.join("sessions").join(project_name).join(session_id))
+    }
+
+    /// Like [`Self::new`], but nests the new session's directory under an
+    /// arbitrary PARENT session's own directory instead of directly under
+    /// `base_dir/sessions/project_name/`. Used for a `delegate` tool call's
+    /// sub-session, which conceptually belongs to (and should be found,
+    /// deleted, and cleaned up alongside) the specific session that spawned
+    /// it -- not scattered as a sibling of every other top-level session in
+    /// the same project. Yields
+    /// `<parent_session_dir>/delegations/<sub_session_id>/`.
+    pub fn new_nested_under(
+        parent_session_dir: &Path,
+        sub_session_id: &str,
+    ) -> Result<Self, CoreError> {
+        Self::create_at(parent_session_dir.join("delegations").join(sub_session_id))
+    }
+
+    /// Shared tail of [`Self::new`]/[`Self::new_nested_under`]: builds the
+    /// path layout for `session_dir` and creates the directory.
+    fn create_at(session_dir: PathBuf) -> Result<Self, CoreError> {
+        let store = Self::from_session_dir(session_dir);
         fs::create_dir_all(&store.session_dir).map_err(|e| {
             CoreError::MemoryError(format!(
                 "Failed to create session dir {:?}: {}",
