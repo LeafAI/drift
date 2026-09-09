@@ -56,9 +56,9 @@ pub struct DelegationInfo {
     /// Session-scoped, monotonic per parent session (e.g. "deleg-1").
     pub id: String,
     /// The persisted sub-session this delegation runs its tool-calling loop
-    /// against, stored under `<project>/delegations/<sub_session_id>/`
-    /// (see `SessionManager::register_delegation`'s caller for how that
-    /// nested project path is derived).
+    /// against, stored nested under its own PARENT session's directory --
+    /// `<parent_session_dir>/delegations/<sub_session_id>/` -- via
+    /// `SessionManager::create_delegation_session`.
     pub sub_session_id: SessionId,
     /// The prompt the delegation was started with.
     pub prompt: String,

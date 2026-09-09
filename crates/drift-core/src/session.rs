@@ -478,42 +478,60 @@ impl SessionManager {
         session
     }
 
-    /// Creates a persisted sub-session for the `delegate` tool, stored under
-    /// `<project_name>/delegations/<id>/` rather than the flat
-    /// `<project_name>/<id>/` layout every other session uses --
-    /// `SessionStore::new` just joins path components, so nesting one more
-    /// level under `project_name` is all that's needed; no changes to
-    /// `SessionStore`/`SessionStore::list_sessions` are required. Returns a
-    /// session with no persistence (in-memory only) when this manager
-    /// itself was constructed without persistence
-    /// ([`SessionManager::new`]) -- a delegation created inside a
-    /// `--no-session-persistence` process cannot itself gain persistence
-    /// its parent doesn't have.
-    pub async fn create_delegation_session(&self, id: &str, name: String) -> Session {
+    /// Creates a persisted sub-session for the `delegate` tool, stored
+    /// nested under its PARENT session's own directory --
+    /// `<parent_session_dir>/delegations/<id>/` -- rather than as a sibling
+    /// of every other top-level session in the project. This makes a
+    /// delegation genuinely belong to the specific session that spawned it
+    /// (found, deleted, and cleaned up alongside it), instead of being
+    /// scattered flat across the whole project where an unrelated session
+    /// happens to live.
+    ///
+    /// `parent_id` must already exist in this manager (it's read to find
+    /// the parent's own on-disk directory via its `SessionStore`). Falls
+    /// back to an in-memory-only sub-session when either this manager has
+    /// no persistence configured at all, or the parent session itself has
+    /// no persisted store (e.g. it was created under
+    /// `--no-session-persistence`, or simply doesn't exist) -- a delegation
+    /// cannot gain persistence its own parent doesn't have.
+    pub async fn create_delegation_session(
+        &self,
+        parent_id: &SessionId,
+        id: &str,
+        name: String,
+    ) -> Session {
         let mut session = Session::with_id(id.to_string(), name);
-        if let Some(config) = &self.persistence {
-            let delegations_project = format!("{}/delegations", config.project_name);
-            if let Ok(store) =
-                SessionStore::new(&config.base_dir, &delegations_project, &session.id.0)
-            {
-                let now = chrono::Utc::now().to_rfc3339();
-                let _ = store.init_metadata(&SessionMetadata {
-                    id: session.id.0.clone(),
-                    name: session.name.clone(),
-                    created_at: now,
-                    model: None,
-                    status: SessionStatus::Active,
-                    project_name: delegations_project,
-                    mode: None,
-                    config: HashMap::new(),
-                    cwd: session.cwd.as_ref().map(|p| p.to_string_lossy().into_owned()),
-                });
-                session.store = Some(Arc::new(store));
-            }
+
+        let parent_session_dir = {
+            let sessions = self.sessions.read().await;
+            sessions
+                .get(parent_id)
+                .and_then(|s| s.store.as_ref())
+                .map(|s| s.session_dir().to_path_buf())
+        };
+        if let Some(parent_session_dir) = parent_session_dir
+            && let Ok(store) = SessionStore::new_nested_under(&parent_session_dir, &session.id.0)
+        {
+            let now = chrono::Utc::now().to_rfc3339();
+            let _ = store.init_metadata(&SessionMetadata {
+                id: session.id.0.clone(),
+                name: session.name.clone(),
+                created_at: now,
+                model: None,
+                status: SessionStatus::Active,
+                project_name: format!("{}/delegations", parent_id.0),
+                mode: None,
+                config: HashMap::new(),
+                cwd: session.cwd.as_ref().map(|p| p.to_string_lossy().into_owned()),
+            });
+            session.store = Some(Arc::new(store));
         }
 
         let sid = session.id.clone();
-        info!("Creating delegation sub-session: {} ({})", session.name, sid.0);
+        info!(
+            "Creating delegation sub-session: {} ({}) under parent {}",
+            session.name, sid.0, parent_id.0
+        );
 
         let mut sessions = self.sessions.write().await;
         sessions.insert(sid, session.clone());
@@ -1651,8 +1669,25 @@ impl SessionManager {
         Ok(())
     }
 
-    /// Registers a new running delegation for `parent_id`, returning its
-    /// generated session-scoped id (e.g. "deleg-2"), the
+    /// Allocates the next session-scoped, monotonic delegation id for
+    /// `parent_id` (e.g. "deleg-1", then "deleg-2", ...). Split out from
+    /// [`Self::register_delegation`] so a caller that needs to derive the
+    /// delegation's sub-session id FROM this same id (see
+    /// `AcpServer`'s `delegate` tool handler) can do so before the
+    /// sub-session itself is created, keeping the friendly `/delegate <id>`
+    /// handle and the actual persisted session id consistent with each
+    /// other instead of two independently-generated identifiers for what a
+    /// user perceives as one thing.
+    pub async fn allocate_delegation_id(&self, parent_id: &SessionId) -> String {
+        let mut counters = self.delegation_counters.write().await;
+        let counter = counters.entry(parent_id.clone()).or_insert(0);
+        *counter += 1;
+        format!("deleg-{counter}")
+    }
+
+    /// Registers a new running delegation for `parent_id` under the
+    /// already-allocated `deleg_id` (see [`Self::allocate_delegation_id`]),
+    /// returning it back unchanged for convenience, the
     /// [`tokio_util::sync::CancellationToken`] a caller can later trip via
     /// [`cancel_delegation`](Self::cancel_delegation), the
     /// `mpsc::UnboundedReceiver` the delegation's own background
@@ -1663,6 +1698,7 @@ impl SessionManager {
     pub async fn register_delegation(
         &self,
         parent_id: &SessionId,
+        deleg_id: String,
         sub_session_id: SessionId,
         prompt: String,
         provider_name: Option<String>,
@@ -1672,13 +1708,6 @@ impl SessionManager {
         tokio::sync::mpsc::UnboundedReceiver<aisdk::core::messages::Message>,
         crate::delegation::DelegationQueue,
     ) {
-        let deleg_id = {
-            let mut counters = self.delegation_counters.write().await;
-            let counter = counters.entry(parent_id.clone()).or_insert(0);
-            *counter += 1;
-            format!("deleg-{counter}")
-        };
-
         let (info, cancel_token, mailbox_rx, queue) =
             DelegationInfo::new(deleg_id.clone(), sub_session_id, prompt, provider_name);
 
@@ -3600,21 +3629,33 @@ steps:
     // ========================================================================
 
     #[tokio::test]
-    async fn create_delegation_session_persists_under_a_nested_delegations_project() {
+    async fn create_delegation_session_persists_nested_under_its_parent_sessions_own_directory() {
         let tmp = tempfile::tempdir().unwrap();
         let mgr =
             SessionManager::with_persistence(tmp.path().to_path_buf(), "myproject".to_string());
-        mgr.create_delegation_session("sub-1", "Delegation".to_string()).await;
+        let parent = mgr.create_session_with_id("parent-1", "Parent".to_string()).await;
+        mgr.create_delegation_session(&parent.id, "sub-1", "Delegation".to_string()).await;
 
-        let expected =
-            tmp.path().join("sessions").join("myproject").join("delegations").join("sub-1");
-        assert!(expected.join("metadata.json").exists());
+        let expected = tmp
+            .path()
+            .join("sessions")
+            .join("myproject")
+            .join("parent-1")
+            .join("delegations")
+            .join("sub-1");
+        assert!(
+            expected.join("metadata.json").exists(),
+            "delegation must be nested under its own parent session's directory, not the \
+             project's top level: {expected:?}"
+        );
     }
 
     #[tokio::test]
     async fn create_delegation_session_without_persistence_is_in_memory_only() {
         let mgr = SessionManager::new();
-        let session = mgr.create_delegation_session("sub-1", "Delegation".to_string()).await;
+        let parent = mgr.create_session_with_id("parent-1", "Parent".to_string()).await;
+        let session =
+            mgr.create_delegation_session(&parent.id, "sub-1", "Delegation".to_string()).await;
         assert!(session.store.is_none());
         // Still tracked in memory even without persistence.
         assert!(mgr.session_exists(&session.id).await);
@@ -3623,10 +3664,28 @@ steps:
     #[tokio::test]
     async fn create_delegation_session_is_retrievable_by_id() {
         let mgr = SessionManager::new();
-        mgr.create_delegation_session("sub-1", "Delegation".to_string()).await;
+        let parent = mgr.create_session_with_id("parent-1", "Parent".to_string()).await;
+        mgr.create_delegation_session(&parent.id, "sub-1", "Delegation".to_string()).await;
         let fetched = mgr.get_session(&SessionId("sub-1".to_string())).await;
         assert!(fetched.is_ok());
         assert_eq!(fetched.unwrap().name, "Delegation");
+    }
+
+    #[tokio::test]
+    async fn create_delegation_session_falls_back_to_in_memory_when_the_parent_has_no_store() {
+        // Persistence is configured for the manager, but the parent session
+        // itself was created with no persisted store of its own (e.g.
+        // created via `create_session_with_id` under a
+        // `--no-session-persistence` process, or simply an unknown/bogus
+        // parent id) -- a delegation cannot gain persistence its own
+        // parent doesn't have.
+        let tmp = tempfile::tempdir().unwrap();
+        let mgr =
+            SessionManager::with_persistence(tmp.path().to_path_buf(), "myproject".to_string());
+        let unknown_parent = SessionId("does-not-exist".to_string());
+        let session =
+            mgr.create_delegation_session(&unknown_parent, "sub-1", "Delegation".to_string()).await;
+        assert!(session.store.is_none());
     }
 
     // ========================================================================
@@ -3634,26 +3693,22 @@ steps:
     // ========================================================================
 
     #[tokio::test]
-    async fn register_delegation_returns_monotonic_ids_per_parent_session() {
+    async fn allocate_delegation_id_returns_monotonic_ids_per_parent_session() {
         let mgr = SessionManager::new();
         let s = mgr.create_session("t".to_string()).await;
-        let (id1, ..) = mgr
-            .register_delegation(&s.id, SessionId("sub-1".to_string()), "task a".to_string(), None)
-            .await;
-        let (id2, ..) = mgr
-            .register_delegation(&s.id, SessionId("sub-2".to_string()), "task b".to_string(), None)
-            .await;
-        assert_eq!(id1, "deleg-1");
-        assert_eq!(id2, "deleg-2");
+        assert_eq!(mgr.allocate_delegation_id(&s.id).await, "deleg-1");
+        assert_eq!(mgr.allocate_delegation_id(&s.id).await, "deleg-2");
     }
 
     #[tokio::test]
     async fn list_delegations_reflects_registration_and_completion() {
         let mgr = SessionManager::new();
         let s = mgr.create_session("t".to_string()).await;
+        let deleg_id = mgr.allocate_delegation_id(&s.id).await;
         let (deleg_id, ..) = mgr
             .register_delegation(
                 &s.id,
+                deleg_id,
                 SessionId("sub-1".to_string()),
                 "do the thing".to_string(),
                 Some("openai".to_string()),
@@ -3687,8 +3742,15 @@ steps:
     async fn get_delegation_finds_by_id_and_is_none_for_unknown() {
         let mgr = SessionManager::new();
         let s = mgr.create_session("t".to_string()).await;
+        let deleg_id = mgr.allocate_delegation_id(&s.id).await;
         let (deleg_id, ..) = mgr
-            .register_delegation(&s.id, SessionId("sub-1".to_string()), "task".to_string(), None)
+            .register_delegation(
+                &s.id,
+                deleg_id,
+                SessionId("sub-1".to_string()),
+                "task".to_string(),
+                None,
+            )
             .await;
 
         assert!(mgr.get_delegation(&s.id, &deleg_id).await.is_some());
@@ -3707,8 +3769,15 @@ steps:
     async fn cancel_delegation_fires_token_and_marks_cancelled_but_keeps_the_entry() {
         let mgr = SessionManager::new();
         let s = mgr.create_session("t".to_string()).await;
+        let deleg_id = mgr.allocate_delegation_id(&s.id).await;
         let (deleg_id, token, ..) = mgr
-            .register_delegation(&s.id, SessionId("sub-1".to_string()), "task".to_string(), None)
+            .register_delegation(
+                &s.id,
+                deleg_id,
+                SessionId("sub-1".to_string()),
+                "task".to_string(),
+                None,
+            )
             .await;
 
         assert!(!token.is_cancelled());
@@ -3736,8 +3805,15 @@ steps:
     async fn cancel_delegation_errors_for_already_finished_delegation() {
         let mgr = SessionManager::new();
         let s = mgr.create_session("t".to_string()).await;
+        let deleg_id = mgr.allocate_delegation_id(&s.id).await;
         let (deleg_id, ..) = mgr
-            .register_delegation(&s.id, SessionId("sub-1".to_string()), "task".to_string(), None)
+            .register_delegation(
+                &s.id,
+                deleg_id,
+                SessionId("sub-1".to_string()),
+                "task".to_string(),
+                None,
+            )
             .await;
         mgr.complete_delegation(&s.id, &deleg_id, BackgroundTaskStatus::Completed, None).await;
 
@@ -3750,8 +3826,15 @@ steps:
         let mgr = SessionManager::new();
         let s1 = mgr.create_session("a".to_string()).await;
         let s2 = mgr.create_session("b".to_string()).await;
-        mgr.register_delegation(&s1.id, SessionId("sub-1".to_string()), "task".to_string(), None)
-            .await;
+        let deleg_id = mgr.allocate_delegation_id(&s1.id).await;
+        mgr.register_delegation(
+            &s1.id,
+            deleg_id,
+            SessionId("sub-1".to_string()),
+            "task".to_string(),
+            None,
+        )
+        .await;
 
         assert_eq!(mgr.list_delegations(&s1.id).await.len(), 1);
         assert!(mgr.list_delegations(&s2.id).await.is_empty());
@@ -3761,8 +3844,15 @@ steps:
     async fn delegation_mailbox_forwards_messages_to_the_registered_receiver() {
         let mgr = SessionManager::new();
         let s = mgr.create_session("t".to_string()).await;
+        let deleg_id = mgr.allocate_delegation_id(&s.id).await;
         let (deleg_id, _token, mut mailbox_rx, _queue) = mgr
-            .register_delegation(&s.id, SessionId("sub-1".to_string()), "task".to_string(), None)
+            .register_delegation(
+                &s.id,
+                deleg_id,
+                SessionId("sub-1".to_string()),
+                "task".to_string(),
+                None,
+            )
             .await;
         let delegations = mgr.list_delegations(&s.id).await;
         let deleg = delegations.iter().find(|d| d.id == deleg_id).unwrap();
