@@ -5201,6 +5201,149 @@ impl AcpServer {
         }
     }
 
+    /// Launches a follow-up turn on `session_id` after a background
+    /// completion (a `web_crawl`/`delegate` finishing) has already silently
+    /// appended its summary to the session's own history -- without this,
+    /// the model only ever sees that summary on the *next* turn a human (or
+    /// another background completion) happens to trigger, which can be
+    /// never if nobody prompts the session again. Reuses
+    /// `spawn_scheduled_wakeup`'s exact safety pattern rather than firing a
+    /// turn directly inline in the caller:
+    ///
+    /// - Waits for the session's turn guard (never preempts a turn already
+    ///   in flight -- a background completion landing mid-conversation
+    ///   should queue behind it, not fight the user for control).
+    /// - Once the guard is free, checks whether a fresh `session/prompt`
+    ///   is *already waiting* on it (registered its own cancel token) and,
+    ///   if so, yields entirely -- the human's own prompt already
+    ///   supersedes this follow-up, and the just-appended summary is still
+    ///   right there in history for that turn to see.
+    /// - Otherwise registers its own cancel token so a `session/prompt`
+    ///   arriving once this follow-up turn has already started can still
+    ///   preempt it exactly like any other turn.
+    ///
+    /// `delay` staggers the very start of this call (typically zero, but see
+    /// `spawn_delegate`'s multi-delegation stagger) -- purely a convenience
+    /// so callers don't need their own separate `tokio::time::sleep` before
+    /// calling this.
+    fn spawn_followup_turn(state: ServerState, session_id: DriftSessionId, delay: Duration) {
+        tokio::spawn(async move {
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+
+            let turn_lock = state.session_manager.turn_guard(&session_id).await;
+            let turn_guard = turn_lock.lock().await;
+
+            let cancel_token = CancelToken::default();
+            let registered = {
+                let mut map = state.cancellations.lock().await;
+                match map.get(&session_id.0) {
+                    Some(_) => false,
+                    None => {
+                        map.insert(session_id.0.clone(), cancel_token.clone());
+                        true
+                    }
+                }
+            };
+            if !registered {
+                drop(turn_guard);
+                tracing::info!(
+                    "background completion follow-up: session {} has a prompt pending; \
+                     yielding (the just-appended summary stays in history for that turn)",
+                    session_id.0,
+                );
+                return;
+            }
+
+            let connection = state.connections.pick_one(&session_id.0).await;
+            let permission_mode = state.permissions.effective_mode(&session_id.0).await;
+            let (prompter, user_prompter): TurnPrompters = match &connection {
+                Some(conn) if Self::wakeup_should_prompt(permission_mode) => (
+                    Some(Self::build_permission_prompter(
+                        permission_mode,
+                        session_id.0.clone(),
+                        conn.clone(),
+                    )),
+                    Some(Arc::new(crate::acp_permission::AcpUserPrompter::new(
+                        session_id.0.clone(),
+                        conn.clone(),
+                    ))),
+                ),
+                None if permission_mode.blocks_mutations() => {
+                    (Some(Arc::new(drift_tools::NullPermissionPrompter) as Arc<_>), None)
+                }
+                _ => (None, None),
+            };
+
+            let turn = Self::run_tool_calling_loop(
+                state.clone(),
+                &session_id,
+                None,
+                None,
+                prompter,
+                user_prompter,
+            );
+            let result = tokio::select! {
+                biased;
+                _ = cancel_token.cancelled() => None,
+                r = turn => Some(r),
+            };
+            remove_cancel_token_if_same(&state.cancellations, &session_id.0, &cancel_token).await;
+            drop(turn_guard);
+
+            let Some(result) = result else {
+                tracing::info!(
+                    "background completion follow-up: turn for session {} preempted by an \
+                     incoming prompt",
+                    session_id.0,
+                );
+                if let Err(e) = state.session_manager.save_messages(&session_id).await {
+                    tracing::warn!(
+                        "background completion follow-up: failed to save messages for session \
+                         {}: {}",
+                        session_id.0,
+                        e
+                    );
+                }
+                return;
+            };
+
+            let connections = state.connections.fanout(&session_id.0).await;
+            let acp_session_id = SessionId::new(session_id.0.clone());
+            match result {
+                Ok(text) => {
+                    let chunk = ContentChunk::new(create_text_content_block(text));
+                    for connection in &connections {
+                        let notification = SessionNotification::new(
+                            acp_session_id.clone(),
+                            SessionUpdate::AgentMessageChunk(chunk.clone()),
+                        );
+                        let _ = connection.send_notification(notification);
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "background completion follow-up: turn for session {} failed: {}",
+                        session_id.0,
+                        e
+                    );
+                    for connection in &connections {
+                        let notification = SessionNotification::new(
+                            acp_session_id.clone(),
+                            SessionUpdate::AgentMessageChunk(ContentChunk::new(
+                                create_text_content_block(format!(
+                                    "(follow-up turn after background completion failed: {e})"
+                                )),
+                            )),
+                        );
+                        let _ = connection.send_notification(notification);
+                    }
+                }
+            }
+        });
+    }
+
     /// Spawns the background task that actually makes `schedule_wakeup` work:
     /// sleeps for `req.delay_seconds`, then re-injects `req.prompt` as a new
     /// user turn in `session_id` and drives a fresh tool-calling loop over
@@ -5702,7 +5845,12 @@ impl AcpServer {
                 .complete_background_task(&session_id, &task_id, status, Some(summary.clone()))
                 .await;
 
-            // Option A: silently append to history, no LLM re-trigger.
+            // Append the summary to history, then launch a follow-up turn
+            // so the model actually sees and acts on it -- rather than only
+            // silently recording it for whenever a human happens to prompt
+            // the session next (see `spawn_followup_turn`'s doc for the
+            // safety pattern: it waits for the turn guard and yields
+            // entirely if a real prompt is already queued behind it).
             if let Err(e) = state
                 .session_manager
                 .add_message(
@@ -5716,6 +5864,8 @@ impl AcpServer {
                     session_id.0,
                     e
                 );
+            } else {
+                Self::spawn_followup_turn(state.clone(), session_id.clone(), Duration::ZERO);
             }
 
             // Lightweight, immediate notification for every client
@@ -5922,6 +6072,19 @@ impl AcpServer {
                          session {}: {}",
                         parent_session_id.0,
                         e
+                    );
+                } else {
+                    // Launch a follow-up turn so the parent session's model
+                    // actually sees and acts on the delegation's report,
+                    // rather than only recording it for whenever a human
+                    // happens to prompt the parent session next (see
+                    // `spawn_followup_turn`'s doc for the safety pattern:
+                    // it waits for the turn guard and yields entirely if a
+                    // real prompt is already queued behind it).
+                    Self::spawn_followup_turn(
+                        state.clone(),
+                        parent_session_id.clone(),
+                        Duration::ZERO,
                     );
                 }
 
@@ -17675,6 +17838,158 @@ steps:
         );
     }
 
+    /// Once a delegation completes and its report is silently appended to
+    /// the parent session's history, a follow-up turn must actually run on
+    /// the parent session so the model sees and acts on that report --
+    /// rather than the report only ever surfacing whenever a human happens
+    /// to prompt the parent session again. Verified by giving the shared
+    /// `MockProvider` TWO queued responses: one for the delegation
+    /// sub-session's own turn, and a second, distinctly-texted one that can
+    /// only have been consumed by a follow-up turn on the PARENT session.
+    #[tokio::test]
+    async fn delegate_completion_launches_a_followup_turn_on_the_parent_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut state, session) = make_state_with_persisted_session(dir.path()).await;
+        state.provider = Arc::new(tokio::sync::Mutex::new(MockProvider::new(vec![
+            GenerateResponse {
+                text: "sub-session done".to_string(),
+                is_finished: true,
+                ..Default::default()
+            },
+            GenerateResponse {
+                text: "parent followup response".to_string(),
+                is_finished: true,
+                ..Default::default()
+            },
+        ]))) as Arc<Mutex<dyn TextGenerator>>;
+
+        let tc = drift_provider::ToolCall {
+            id: Some("call-1".into()),
+            name: drift_tools::DELEGATE_TOOL_NAME.to_string(),
+            arguments: serde_json::json!({ "prompt": "summarize the repo" }),
+        };
+        let result =
+            AcpServer::execute_special_tool(&state, &session.id, &None, &None, None, &tc).await;
+        assert!(!result.is_error, "delegate must succeed: {:?}", result.content);
+
+        // Wait for the delegation AND its follow-up turn to both complete:
+        // the parent session's history gains a second Assistant message
+        // once the follow-up turn's own response is recorded.
+        let mut saw_followup = false;
+        for _ in 0..100 {
+            let parent_messages = state.session_manager.get_messages(&session.id).await.unwrap();
+            if parent_messages.iter().any(|m| match m {
+                aisdk::core::messages::Message::Assistant(a) => {
+                    matches!(
+                        &a.content,
+                        aisdk::core::language_model::LanguageModelResponseContentType::Text(t)
+                            if t == "parent followup response"
+                    )
+                }
+                _ => false,
+            }) {
+                saw_followup = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            saw_followup,
+            "a follow-up turn must run on the parent session and record its own response \
+             after the delegation's report was appended"
+        );
+    }
+
+    // ========================================================================
+    // spawn_followup_turn tests
+    // ========================================================================
+
+    #[tokio::test]
+    async fn spawn_followup_turn_runs_a_turn_and_records_its_response() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut state, session) = make_state_with_persisted_session(dir.path()).await;
+        state.provider =
+            Arc::new(tokio::sync::Mutex::new(MockProvider::new(vec![GenerateResponse {
+                text: "followup ran".to_string(),
+                is_finished: true,
+                ..Default::default()
+            }]))) as Arc<Mutex<dyn TextGenerator>>;
+        state
+            .session_manager
+            .add_message(&session.id, Message::User("background completion".into()))
+            .await
+            .unwrap();
+
+        AcpServer::spawn_followup_turn(state.clone(), session.id.clone(), Duration::ZERO);
+
+        let mut saw_it = false;
+        for _ in 0..100 {
+            let messages = state.session_manager.get_messages(&session.id).await.unwrap();
+            if messages.iter().any(|m| match m {
+                Message::Assistant(a) => matches!(
+                    &a.content,
+                    LanguageModelResponseContentType::Text(t) if t == "followup ran"
+                ),
+                _ => false,
+            }) {
+                saw_it = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(saw_it, "spawn_followup_turn must actually run a turn and record its response");
+    }
+
+    #[tokio::test]
+    async fn spawn_followup_turn_yields_when_a_turn_is_already_in_flight() {
+        // Simulate a real `session/prompt` already holding the session's
+        // turn guard AND having registered its own cancel token in
+        // `state.cancellations` (exactly what `handle_prompt_request` does
+        // before running a turn) -- the follow-up must detect the
+        // already-registered token once it acquires the (currently free)
+        // guard, and yield entirely rather than racing for the session.
+        // The mock provider has only ONE response queued and it must never
+        // be consumed by the follow-up (it isn't run at all in this test,
+        // simulating the in-flight turn still being mid-generation).
+        let dir = tempfile::tempdir().unwrap();
+        let (mut state, session) = make_state_with_persisted_session(dir.path()).await;
+        state.provider =
+            Arc::new(tokio::sync::Mutex::new(MockProvider::new(vec![GenerateResponse {
+                text: "must never be consumed by the follow-up".to_string(),
+                is_finished: true,
+                ..Default::default()
+            }]))) as Arc<Mutex<dyn TextGenerator>>;
+
+        let in_flight_token = CancelToken::default();
+        state.cancellations.lock().await.insert(session.id.0.clone(), in_flight_token.clone());
+
+        AcpServer::spawn_followup_turn(state.clone(), session.id.clone(), Duration::ZERO);
+        // Give the spawned task time to acquire the (free) turn guard,
+        // observe the already-registered token, and yield.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        // The in-flight token must be untouched (still registered, not
+        // replaced or cancelled by the follow-up).
+        assert!(
+            state
+                .cancellations
+                .lock()
+                .await
+                .get(&session.id.0)
+                .is_some_and(|t| t.same_token(&in_flight_token)),
+            "the follow-up must not disturb an already-registered cancel token"
+        );
+
+        // No assistant message from the follow-up's own turn must have
+        // been recorded -- it must have yielded without ever running.
+        let messages = state.session_manager.get_messages(&session.id).await.unwrap();
+        assert!(
+            !messages.iter().any(|m| matches!(m, Message::Assistant(_))),
+            "a follow-up turn must not run at all while another turn is already in flight: \
+             {messages:?}"
+        );
+    }
+
     /// The actual bug this fixes: a delegation created from a session
     /// already running in a permissive mode (`bypass` here) must inherit
     /// that mode for its own sub-session, rather than always falling back
@@ -18141,6 +18456,70 @@ steps:
         let tasks = session_manager.list_background_tasks(&session.id).await;
         assert_eq!(tasks.len(), 1);
         assert_eq!(tasks[0].kind, "web_crawl");
+    }
+
+    /// Once a `web_crawl` background task completes (successfully or not)
+    /// and its summary is silently appended to history, a follow-up turn
+    /// must actually run -- mirroring the same requirement for `delegate`
+    /// completions (see `delegate_completion_launches_a_followup_turn_on_the_parent_session`).
+    /// A start URL resolving to a black-hole address (TEST-NET-1, RFC 5737)
+    /// makes the crawl itself fail fast and deterministically, without any
+    /// real network access; the mock provider's one queued response can
+    /// only be consumed by the follow-up turn, not by the crawl itself
+    /// (which never calls the LLM).
+    #[tokio::test]
+    async fn web_crawl_completion_launches_a_followup_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut state, session) = make_state_with_persisted_session(dir.path()).await;
+        state.provider =
+            Arc::new(tokio::sync::Mutex::new(MockProvider::new(vec![GenerateResponse {
+                text: "followup after crawl".to_string(),
+                is_finished: true,
+                ..Default::default()
+            }]))) as Arc<Mutex<dyn TextGenerator>>;
+        let mut registry = ToolRegistry::new();
+        registry.register(
+            drift_tools::WEB_CRAWL_TOOL_NAME,
+            drift_tools::tools::web::WebCrawlTool::new(true),
+        );
+        state.tool_registry = Arc::new(registry);
+
+        let tc = drift_provider::ToolCall {
+            id: Some("call-1".into()),
+            name: drift_tools::WEB_CRAWL_TOOL_NAME.to_string(),
+            arguments: serde_json::json!({
+                // A closed local port refuses the connection immediately
+                // (unlike a TEST-NET-1 black hole, which would silently
+                // absorb packets for the crawl's full 30s connect timeout)
+                // so the crawl fails fast and deterministically.
+                "url": "http://127.0.0.1:1/",
+                "destination": "/tmp/drift-web-crawl-followup-test-dest"
+            }),
+        };
+        let result =
+            AcpServer::execute_special_tool(&state, &session.id, &None, &None, None, &tc).await;
+        assert!(!result.is_error, "starting a crawl must succeed: {:?}", result.content);
+
+        let mut saw_followup = false;
+        for _ in 0..150 {
+            let messages = state.session_manager.get_messages(&session.id).await.unwrap();
+            if messages.iter().any(|m| match m {
+                Message::Assistant(a) => matches!(
+                    &a.content,
+                    LanguageModelResponseContentType::Text(t) if t == "followup after crawl"
+                ),
+                _ => false,
+            }) {
+                saw_followup = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            saw_followup,
+            "a follow-up turn must run on the session after a web_crawl completion's report \
+             was appended"
+        );
     }
 
     #[tokio::test]
