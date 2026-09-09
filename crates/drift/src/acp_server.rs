@@ -5872,10 +5872,20 @@ impl AcpServer {
                         continue;
                     }
                     Err(_) => {
-                        break (
-                            drift_core::BackgroundTaskStatus::Completed,
-                            format!("delegate [{deleg_id}] finished."),
-                        );
+                        // `rendered` (this round's actual final text, already
+                        // pushed onto `queue` above) is the real completion
+                        // summary -- NOT a generic placeholder. `result_summary`
+                        // is the durable, never-drained record of what a
+                        // delegation actually produced (see `complete_delegation`
+                        // below); `queue` is a transient, destructively-drained
+                        // reattachment convenience (`/delegate <id>` empties it
+                        // on every view -- see `DelegateCommand::Focus`). A
+                        // placeholder like "delegate [deleg-1] finished." here
+                        // would leave `result_summary` permanently useless the
+                        // instant anything (a `delegation_check` tool call, or
+                        // an earlier `/delegate <id>`) has already drained the
+                        // queue once.
+                        break (drift_core::BackgroundTaskStatus::Completed, rendered);
                     }
                 }
             };
@@ -17594,6 +17604,18 @@ steps:
         assert_eq!(delegations.len(), 1);
         assert_eq!(delegations[0].id, deleg_id);
         assert_eq!(delegations[0].status, drift_core::BackgroundTaskStatus::Completed);
+        // `result_summary` must carry the delegation's ACTUAL final answer,
+        // not a generic placeholder like "delegate [deleg-1] finished." --
+        // it is the only DURABLE record of what a delegation produced once
+        // its live `queue` has already been drained by an earlier
+        // `/delegate <id>` or `delegation_check` call (the queue itself is
+        // deliberately transient/destructive; see `DelegateCommand::Focus`).
+        let summary = delegations[0].result_summary.as_deref().unwrap();
+        assert!(
+            summary.contains("done"),
+            "result_summary must carry the delegation's real final text, not a placeholder: \
+             {summary}"
+        );
 
         // The sub-session's own prompt was actually seeded and its
         // persisted directory lives NESTED UNDER ITS OWN PARENT SESSION's
@@ -17642,14 +17664,14 @@ steps:
         let parent_messages = state.session_manager.get_messages(&session.id).await.unwrap();
         let found_summary = parent_messages.iter().any(|m| match m {
             aisdk::core::messages::Message::User(u) => {
-                u.content.contains(&deleg_id) && u.content.contains("finished")
+                u.content.contains(&deleg_id) && u.content.contains("done")
             }
             _ => false,
         });
         assert!(
             found_summary,
-            "parent session history must contain the delegation's completion summary: \
-             {parent_messages:?}"
+            "parent session history must contain the delegation's REAL completion summary \
+             (not a generic placeholder): {parent_messages:?}"
         );
     }
 
