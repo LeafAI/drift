@@ -258,7 +258,11 @@ impl ConnectionRegistry {
 /// attached client sees, not just the one connection that issued this
 /// particular `session/prompt`. Best-effort per connection: one failed
 /// send is logged and does not stop the others from receiving it.
-async fn broadcast_session_update(state: &ServerState, session_id: &str, update: SessionUpdate) {
+pub(crate) async fn broadcast_session_update(
+    state: &ServerState,
+    session_id: &str,
+    update: SessionUpdate,
+) {
     let acp_session_id = SessionId::new(session_id.to_string());
     for connection in state.connections.fanout(session_id).await {
         let notification = SessionNotification::new(acp_session_id.clone(), update.clone());
@@ -577,7 +581,7 @@ pub(crate) fn project_layout() -> String {
 }
 
 /// Creates a Text ContentBlock from a string.
-fn create_text_content_block(text: String) -> ContentBlock {
+pub(crate) fn create_text_content_block(text: String) -> ContentBlock {
     ContentBlock::Text(TextContent::new(text))
 }
 
@@ -3225,6 +3229,63 @@ impl AcpServer {
             )
             .await;
             let _ = responder.respond(PromptResponse::new(StopReason::EndTurn));
+            return;
+        }
+
+        // Intercept `!<command>` shell escapes, mirroring chat mode's own
+        // handling (`chat::run_shell_escape`) but adapted for a transport
+        // with no terminal to inherit stdio from: the child's stdout/stderr
+        // are captured and streamed back as session updates instead. Like
+        // the slash-command branch above, this bypasses the LLM/tool loop
+        // and the permission system entirely -- a human typing `!rm -rf x`
+        // over their own connection is not a model-issued tool call, so no
+        // `shell_exec` permission check applies. Only reached when the text
+        // was not already resolved by the plugin-invocation branch above,
+        // for the same reason slash commands aren't re-parsed there either:
+        // a resolved skill/command body starting with `!` is prompt
+        // content, not a live shell escape.
+        if plugin_prompt_override.is_none()
+            && let Some(command) = crate::shell_escape::parse_shell_escape(&raw_prompt_text)
+        {
+            if command.is_empty() {
+                broadcast_session_update(
+                    &state,
+                    &raw_id,
+                    SessionUpdate::AgentMessageChunk(ContentChunk::new(create_text_content_block(
+                        "Usage: !<command>".to_string(),
+                    ))),
+                )
+                .await;
+                let _ = responder.respond(PromptResponse::new(StopReason::EndTurn));
+                return;
+            }
+
+            // Preempt any turn already in flight for this session, exactly
+            // as a real `session/prompt` turn does below -- a `!<command>`
+            // is just as much a "the user wants this now" signal as a fresh
+            // prompt.
+            if let Some(old_token) = state.cancellations.lock().await.get(&session_id.0) {
+                old_token.cancel();
+            }
+            let cancel_token = CancelToken::default();
+            state.cancellations.lock().await.insert(session_id.0.clone(), cancel_token.clone());
+
+            crate::shell_escape::run_shell_escape_acp(
+                &state,
+                &session_id,
+                &raw_id,
+                command,
+                &cancel_token,
+            )
+            .await;
+
+            remove_cancel_token_if_same(&state.cancellations, &session_id.0, &cancel_token).await;
+            let stop_reason = if cancel_token.is_cancelled() {
+                StopReason::Cancelled
+            } else {
+                StopReason::EndTurn
+            };
+            let _ = responder.respond(PromptResponse::new(stop_reason));
             return;
         }
 
@@ -5911,7 +5972,7 @@ impl AcpServer {
     /// session) falls back to the process-global
     /// `std::env::current_dir()`, preserving the old single-directory
     /// behavior exactly.
-    async fn make_session_context(
+    pub(crate) async fn make_session_context(
         state: &ServerState,
         session_id: &DriftSessionId,
     ) -> SessionContext {

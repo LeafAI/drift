@@ -9,6 +9,7 @@ use crate::chat_prompt::{
     map_question_answer, read_line_blocking,
 };
 use crate::config;
+use crate::shell_escape::parse_shell_escape;
 use crate::{AcpArgs, build_tool_registry, derive_project_name};
 use aisdk::core::messages::Message;
 use drift_core::{SessionId as DriftSessionId, SessionManager};
@@ -321,10 +322,13 @@ pub(crate) async fn run_chat(args: AcpArgs) -> Result<(), Box<dyn Error>> {
             };
             println!("{reply}");
             if is_help {
+                // `render_help` (shared with ACP mode) already documents
+                // `!<command>` itself under its own "Shell Escape" section;
+                // only the genuinely terminal-only extras go here.
                 println!();
                 println!("### Terminal Chat Mode Only");
                 println!();
-                println!("- `!<command>` — Run a shell command directly. Ctrl-C terminates it.");
+                println!("- Ctrl-C while a `!<command>` is running — Terminate it.");
                 println!("- Ctrl-C during a turn — Cancel the turn (same as `/cancel`).");
                 println!("- `exit`, `quit`, Ctrl-D — End the session.");
             }
@@ -685,13 +689,6 @@ fn spawn_ctrl_c_watcher(
     });
 }
 
-/// Recognizes a `!<command>` escape line, returning the trimmed command text
-/// (which may be empty, meaning no command was given after `!`). Returns
-/// `None` if the line doesn't start with `!` at all.
-fn parse_shell_escape(trimmed: &str) -> Option<&str> {
-    trimmed.strip_prefix('!').map(str::trim)
-}
-
 /// Kills a `!<command>` child's process group (unix) or the child itself
 /// (elsewhere) outright. One Ctrl-C is a definitive "stop it", not a
 /// negotiation, so this always sends the signal the target can't ignore —
@@ -892,19 +889,8 @@ mod tests {
         assert!(render_kept_history(&messages).is_empty());
     }
 
-    #[test]
-    fn parse_shell_escape_recognizes_bare_and_argumented_forms() {
-        assert_eq!(parse_shell_escape("!"), Some(""));
-        assert_eq!(parse_shell_escape("!echo hi"), Some("echo hi"));
-        assert_eq!(parse_shell_escape("!   echo hi  "), Some("echo hi"));
-        assert_eq!(parse_shell_escape("! "), Some(""));
-    }
-
-    #[test]
-    fn parse_shell_escape_rejects_non_shell_lines() {
-        assert_eq!(parse_shell_escape("hello"), None);
-        assert_eq!(parse_shell_escape("/compact"), None);
-    }
+    // `parse_shell_escape` itself now lives in `shell_escape.rs` (shared
+    // with the ACP-mode execution path) and is tested there.
 
     #[test]
     fn describes_exit_code() {

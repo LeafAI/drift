@@ -550,6 +550,16 @@ fn render_help() -> String {
             out.push_str(&render_help_item(spec));
         }
     }
+    // `!<command>` is not a `/`-prefixed slash command (`render_help_item`
+    // always renders `` `/{name}` ``, which would misrender it), so it's
+    // documented here by hand instead of through `command_specs`. Supported
+    // in both ACP mode (`acp_server::handle_prompt_request`, streaming
+    // captured output back as `session/update`s) and chat mode
+    // (`chat::run_shell_escape`, inheriting the terminal directly) — see
+    // each module's own doc comment for the transport-specific mechanics.
+    out.push_str(
+        "\n### Shell Escape\n\n- `!<command>` — Run a shell command directly, bypassing the \\\n         model and any permission prompt.\n",
+    );
     out.pop(); // drop the trailing newline; callers println! the whole reply
     out
 }

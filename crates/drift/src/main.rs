@@ -26,6 +26,7 @@ pub mod plugin_invoke;
 pub mod plugin_manager;
 pub mod provider_set;
 pub mod run;
+pub mod shell_escape;
 pub mod slash;
 
 use acp_server::AcpServer;
