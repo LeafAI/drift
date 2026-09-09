@@ -58,14 +58,19 @@ pub enum TaskCommand {
 pub enum DelegateCommand {
     /// `/delegate` — list every delegation this session has started.
     List,
-    /// `/delegate <id>` — focus this session's chat on delegation `id`,
-    /// draining and printing any output it queued while unfocused.
-    Focus { id: String },
+    /// `/delegate <id> [n]` — focus this session's chat on delegation `id`,
+    /// echoing the last `n` (default [`DEFAULT_DELEGATE_FOCUS_TAIL`])
+    /// messages of its own sub-session history.
+    Focus { id: String, tail: usize },
     /// `/delegate exit` — clear this session's delegation focus, if any.
     Exit,
     /// `/delegate cancel <id>` — cancel a running delegation by id.
     Cancel { id: String },
 }
+
+/// Default number of trailing sub-session messages `/delegate <id>` echoes
+/// when no explicit count is given.
+const DEFAULT_DELEGATE_FOCUS_TAIL: usize = 16;
 
 /// A parsed user slash command.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -134,7 +139,8 @@ fn task_usage() -> String {
 
 fn delegate_usage() -> String {
     "Usage: /delegate — list every delegation started by this session; \
-     /delegate <id> — attach to one, printing any output it queued while unfocused; \
+     /delegate <id> [n] — attach to one, echoing the last n (default \
+     16) messages of its own sub-session history; \
      /delegate exit — return to this session's own chat; \
      /delegate cancel <id> — cancel a running delegation."
         .to_string()
@@ -304,7 +310,17 @@ pub fn parse_slash(text: &str) -> Option<Result<SlashCommand, String>> {
                     None => Some(Err(delegate_usage())),
                 },
                 Some(id) => {
-                    Some(Ok(SlashCommand::Delegate(DelegateCommand::Focus { id: id.to_string() })))
+                    let tail = match tokens.next() {
+                        None => DEFAULT_DELEGATE_FOCUS_TAIL,
+                        Some(n) => match n.parse::<usize>() {
+                            Ok(v) => v,
+                            Err(_) => return Some(Err(delegate_usage())),
+                        },
+                    };
+                    Some(Ok(SlashCommand::Delegate(DelegateCommand::Focus {
+                        id: id.to_string(),
+                        tail,
+                    })))
                 }
             }
         }
@@ -466,7 +482,7 @@ pub fn command_specs() -> Vec<AvailableCommand> {
             "List, attach to, or cancel background delegations started by the delegate tool.",
         )
         .input(AvailableCommandInput::Unstructured(UnstructuredCommandInput::new(
-            "[<id> | exit | cancel <id>]",
+            "[<id> [n] | exit | cancel <id>]",
         ))),
         // These three are handled by `crate::plugin_invoke`, not this module
         // (they run before `parse_slash` and, unlike every command above,
@@ -919,7 +935,7 @@ pub async fn dispatch(
                 out
             }
         }
-        SlashCommand::Delegate(DelegateCommand::Focus { id }) => {
+        SlashCommand::Delegate(DelegateCommand::Focus { id, tail }) => {
             match state.session_manager.get_delegation(session_id, &id).await {
                 None => format!("No such delegation: {id}."),
                 Some(deleg) => {
@@ -927,25 +943,52 @@ pub async fn dispatch(
                         .session_manager
                         .set_focused_delegation(session_id, Some(id.clone()))
                         .await;
-                    let queued = {
-                        let mut q = deleg.queue.write().await;
-                        q.drain(..).collect::<Vec<_>>()
-                    };
                     let mut out = format!(
                         "Attached to `{id}` (sub `{}`, {:?}).\n",
                         deleg.sub_session_id.0, deleg.status
                     );
-                    if queued.is_empty() {
-                        out.push_str("No queued output.");
-                    } else {
-                        out.push('\n');
-                        out.push_str(
-                            &queued
-                                .iter()
-                                .map(|m| m.rendered.clone())
-                                .collect::<Vec<_>>()
-                                .join("\n"),
-                        );
+                    // Echo the delegation's own sub-session transcript
+                    // directly (its actual, durable message history) rather
+                    // than the transient `queue`/`result_summary` this used
+                    // to show: those only ever carry one entry per full
+                    // turn-round and, for `queue`, are destructively
+                    // drained on first view, so re-attaching later (or a
+                    // second `/delegate <id>`) previously showed nothing at
+                    // all even though the delegation was plainly still
+                    // producing real content. Reading the sub-session's
+                    // history instead always reflects a live, shifting
+                    // window of its latest `tail` messages, exactly like
+                    // `/recent` does for the current session.
+                    match state
+                        .session_manager
+                        .get_messages(&drift_core::SessionId(deleg.sub_session_id.0.clone()))
+                        .await
+                    {
+                        Ok(messages) if messages.is_empty() => {
+                            out.push_str("No messages yet.");
+                        }
+                        Ok(messages) => {
+                            let start = messages.len().saturating_sub(tail);
+                            out.push('\n');
+                            out.push_str(
+                                &messages[start..]
+                                    .iter()
+                                    .filter(|m| {
+                                        !matches!(m, aisdk::core::messages::Message::System(_))
+                                    })
+                                    .map(|m| {
+                                        let (role, text) = drift_core::session::preview_of(m);
+                                        format!("[{role}] {text}")
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join("\n\n"),
+                            );
+                        }
+                        Err(e) => {
+                            out.push_str(&format!(
+                                "Failed to read delegation sub-session history: {e}"
+                            ));
+                        }
                     }
                     out
                 }
@@ -1289,8 +1332,13 @@ mod tests {
         ));
         assert!(matches!(
             parse_slash("/delegate deleg-1"),
-            Some(Ok(SlashCommand::Delegate(DelegateCommand::Focus { id })))
-                if id == "deleg-1"
+            Some(Ok(SlashCommand::Delegate(DelegateCommand::Focus { id, tail })))
+                if id == "deleg-1" && tail == DEFAULT_DELEGATE_FOCUS_TAIL
+        ));
+        assert!(matches!(
+            parse_slash("/delegate deleg-1 5"),
+            Some(Ok(SlashCommand::Delegate(DelegateCommand::Focus { id, tail })))
+                if id == "deleg-1" && tail == 5
         ));
         assert!(matches!(
             parse_slash("/delegate exit"),
@@ -2475,7 +2523,10 @@ mod tests {
             let reply = dispatch(
                 &state,
                 &sid,
-                SlashCommand::Delegate(DelegateCommand::Focus { id: "deleg-999".to_string() }),
+                SlashCommand::Delegate(DelegateCommand::Focus {
+                    id: "deleg-999".to_string(),
+                    tail: DEFAULT_DELEGATE_FOCUS_TAIL,
+                }),
                 &None,
                 SlashOutputFormat::Chat,
             )
@@ -2484,11 +2535,11 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn focus_sets_session_focus_and_drains_the_queue() {
+        async fn focus_sets_session_focus_and_echoes_the_sub_sessions_own_history() {
             let (state, sid) = test_state();
             state.session_manager.create_session_with_id(&sid.0, "Test".to_string()).await;
             let allocated_id = state.session_manager.allocate_delegation_id(&sid).await;
-            let (deleg_id, _token, _rx, queue) = state
+            let (deleg_id, ..) = state
                 .session_manager
                 .register_delegation(
                     &sid,
@@ -2498,13 +2549,41 @@ mod tests {
                     None,
                 )
                 .await;
-            drift_core::delegation::push_to_delegation_queue(&queue, "line one".to_string()).await;
-            drift_core::delegation::push_to_delegation_queue(&queue, "line two".to_string()).await;
+            // The sub-session itself must actually exist (as
+            // `create_delegation_session` would create it for a real
+            // delegation) with real conversation history for `Focus` to
+            // echo -- unlike the old destructively-drained `queue`, this is
+            // read directly from the sub-session's own message history.
+            let sub_id = SessionId("deleg-sub-1".to_string());
+            state.session_manager.create_session_with_id(&sub_id.0, "Delegation".to_string()).await;
+            state
+                .session_manager
+                .add_message(&sub_id, Message::System("sys prompt".into()))
+                .await
+                .unwrap();
+            state
+                .session_manager
+                .add_message(&sub_id, Message::User("do it".into()))
+                .await
+                .unwrap();
+            state
+                .session_manager
+                .add_message(&sub_id, Message::Assistant("line one".to_string().into()))
+                .await
+                .unwrap();
+            state
+                .session_manager
+                .add_message(&sub_id, Message::Assistant("line two".to_string().into()))
+                .await
+                .unwrap();
 
             let reply = dispatch(
                 &state,
                 &sid,
-                SlashCommand::Delegate(DelegateCommand::Focus { id: deleg_id.clone() }),
+                SlashCommand::Delegate(DelegateCommand::Focus {
+                    id: deleg_id.clone(),
+                    tail: DEFAULT_DELEGATE_FOCUS_TAIL,
+                }),
                 &None,
                 SlashOutputFormat::Chat,
             )
@@ -2513,10 +2592,150 @@ mod tests {
             assert!(reply.contains("Attached to"), "unexpected reply: {reply}");
             assert!(reply.contains("line one"), "unexpected reply: {reply}");
             assert!(reply.contains("line two"), "unexpected reply: {reply}");
+            // The system prompt is never echoed -- it's an implementation
+            // detail, not conversation content.
+            assert!(!reply.contains("sys prompt"), "unexpected reply: {reply}");
             assert_eq!(state.session_manager.get_focused_delegation(&sid).await, Some(deleg_id));
-            // Draining is destructive: a second focus sees no queued output.
-            let queued_again = queue.read().await;
-            assert!(queued_again.is_empty());
+        }
+
+        #[tokio::test]
+        async fn focus_with_a_smaller_tail_shows_only_the_last_n_messages() {
+            let (state, sid) = test_state();
+            state.session_manager.create_session_with_id(&sid.0, "Test".to_string()).await;
+            let allocated_id = state.session_manager.allocate_delegation_id(&sid).await;
+            let (deleg_id, ..) = state
+                .session_manager
+                .register_delegation(
+                    &sid,
+                    allocated_id,
+                    SessionId("deleg-sub-1".to_string()),
+                    "task".to_string(),
+                    None,
+                )
+                .await;
+            let sub_id = SessionId("deleg-sub-1".to_string());
+            state.session_manager.create_session_with_id(&sub_id.0, "Delegation".to_string()).await;
+            for i in 1..=5 {
+                state
+                    .session_manager
+                    .add_message(&sub_id, Message::Assistant(format!("message {i}").into()))
+                    .await
+                    .unwrap();
+            }
+
+            let reply = dispatch(
+                &state,
+                &sid,
+                SlashCommand::Delegate(DelegateCommand::Focus { id: deleg_id, tail: 2 }),
+                &None,
+                SlashOutputFormat::Chat,
+            )
+            .await;
+
+            assert!(reply.contains("message 4"), "unexpected reply: {reply}");
+            assert!(reply.contains("message 5"), "unexpected reply: {reply}");
+            assert!(!reply.contains("message 3"), "unexpected reply: {reply}");
+            assert!(!reply.contains("message 1"), "unexpected reply: {reply}");
+        }
+
+        #[tokio::test]
+        async fn focus_on_a_sub_session_with_no_messages_yet_reports_that() {
+            let (state, sid) = test_state();
+            state.session_manager.create_session_with_id(&sid.0, "Test".to_string()).await;
+            let allocated_id = state.session_manager.allocate_delegation_id(&sid).await;
+            let (deleg_id, ..) = state
+                .session_manager
+                .register_delegation(
+                    &sid,
+                    allocated_id,
+                    SessionId("deleg-sub-1".to_string()),
+                    "task".to_string(),
+                    None,
+                )
+                .await;
+            state
+                .session_manager
+                .create_session_with_id("deleg-sub-1", "Delegation".to_string())
+                .await;
+
+            let reply = dispatch(
+                &state,
+                &sid,
+                SlashCommand::Delegate(DelegateCommand::Focus {
+                    id: deleg_id,
+                    tail: DEFAULT_DELEGATE_FOCUS_TAIL,
+                }),
+                &None,
+                SlashOutputFormat::Chat,
+            )
+            .await;
+
+            assert!(reply.contains("No messages yet."), "unexpected reply: {reply}");
+        }
+
+        /// Regression test: a delegation's live `queue`/`result_summary`
+        /// only ever carry one entry per full turn-round, and `queue` used
+        /// to be destructively drained on first view -- so re-attaching to
+        /// an already-viewed, already-finished delegation previously showed
+        /// nothing at all even though its own sub-session plainly has a
+        /// full transcript on disk. `Focus` must keep echoing that
+        /// transcript directly regardless of how many times the delegation
+        /// has already been viewed, and regardless of its status.
+        #[tokio::test]
+        async fn focus_on_an_already_finished_delegation_still_echoes_its_sub_session_history() {
+            let (state, sid) = test_state();
+            state.session_manager.create_session_with_id(&sid.0, "Test".to_string()).await;
+            let allocated_id = state.session_manager.allocate_delegation_id(&sid).await;
+            let (deleg_id, ..) = state
+                .session_manager
+                .register_delegation(
+                    &sid,
+                    allocated_id,
+                    SessionId("deleg-sub-1".to_string()),
+                    "task".to_string(),
+                    None,
+                )
+                .await;
+            let sub_id = SessionId("deleg-sub-1".to_string());
+            state.session_manager.create_session_with_id(&sub_id.0, "Delegation".to_string()).await;
+            state
+                .session_manager
+                .add_message(
+                    &sub_id,
+                    Message::Assistant("the real final answer".to_string().into()),
+                )
+                .await
+                .unwrap();
+            state
+                .session_manager
+                .complete_delegation(
+                    &sid,
+                    &deleg_id,
+                    drift_core::BackgroundTaskStatus::Completed,
+                    Some("delegate [deleg-1]: the real final answer".to_string()),
+                )
+                .await;
+
+            // Attach twice -- unlike the old destructively-drained queue,
+            // both views must see the same content since it's read from the
+            // sub-session's own durable history each time.
+            for _ in 0..2 {
+                let reply = dispatch(
+                    &state,
+                    &sid,
+                    SlashCommand::Delegate(DelegateCommand::Focus {
+                        id: deleg_id.clone(),
+                        tail: DEFAULT_DELEGATE_FOCUS_TAIL,
+                    }),
+                    &None,
+                    SlashOutputFormat::Chat,
+                )
+                .await;
+                assert!(
+                    reply.contains("the real final answer"),
+                    "must echo the sub-session's own history: {reply}"
+                );
+            }
         }
 
         #[tokio::test]

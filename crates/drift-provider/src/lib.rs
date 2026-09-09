@@ -119,7 +119,9 @@ pub fn is_rate_limited(err: &DriftProviderError) -> bool {
 /// retrying as-is: the same request, unchanged, has a real chance of
 /// succeeding on a second attempt.
 ///
-/// Judged strictly by HTTP status, never by message text:
+/// Judged strictly by HTTP status, never by message text, EXCEPT for one
+/// deliberately narrow case ([`is_body_read_failure`]) where no status
+/// exists to judge in the first place:
 ///
 /// - `502`/`503`/`504` — gateway/overload rejections, retryable by
 ///   definition.
@@ -131,13 +133,26 @@ pub fn is_rate_limited(err: &DriftProviderError) -> bool {
 ///   hiccup, not a malformed request: a genuinely invalid request is
 ///   rejected before any stream is established. A plain (non-streaming)
 ///   400 stays permanent, since that *is* the malformed-request signal.
+/// - **no status at all**, when the failure happened while reading/decoding
+///   the HTTP response body itself (see [`is_body_read_failure`]) -- a
+///   transport-level hiccup (dropped/truncated connection, corrupted
+///   chunked encoding) mid-response, not a rejection the provider ever
+///   actually sent. aisdk's own `retry_request` (`core/client.rs`) already
+///   retries connection/timeout failures that occur before a response
+///   starts arriving, but a body-read failure happens strictly after that
+///   point (`resp.text().await` failing on an already-established
+///   response), so it falls through aisdk's own retry entirely and needs
+///   to be retried here instead. Observed in practice against DeepSeek
+///   during a long delegation turn, surfacing as `API error: None - Failed
+///   to read response: error decoding response body` and killing the
+///   whole delegation on a one-off network blip.
 ///
 /// `429` is deliberately excluded: it has its own dedicated backoff path
 /// (`is_rate_limited` + the opt-in `{429}` nudge), which retries with a
 /// delay rather than immediately.
 pub fn is_transient(err: &DriftProviderError) -> bool {
     let Some(status) = http_status(err) else {
-        return false;
+        return is_body_read_failure(err);
     };
     if matches!(
         status,
@@ -152,6 +167,26 @@ pub fn is_transient(err: &DriftProviderError) -> bool {
     // A mid-stream 400 (see doc above). `drain_stream` is the only place
     // that tags a failure this way, so the marker is unambiguous.
     status == reqwest::StatusCode::BAD_REQUEST && err.to_string().contains("streaming failed:")
+}
+
+/// Returns true when `err` is an aisdk `ApiError` with no HTTP status at
+/// all, whose message is the specific "Failed to read response: ..." shape
+/// `retry_request` (aisdk `core/client.rs`) produces when `resp.text().await`
+/// itself fails on an already-established response -- i.e. a transport
+/// error that happened strictly *after* a status line was received, not
+/// before (a pre-response connect/timeout failure has its own, already-
+/// retried path inside aisdk and never reaches drift as an `ApiError` at
+/// all). Matched on the literal prefix aisdk always uses for this specific
+/// failure, not on the broader "no status code" shape alone -- an `ApiError`
+/// with `status_code: None` and some OTHER message is a genuinely different,
+/// not-known-to-be-transient failure this must not silently swallow into an
+/// infinite-looking retry loop.
+fn is_body_read_failure(err: &DriftProviderError) -> bool {
+    matches!(
+        err,
+        DriftProviderError::AiSdkError(AiSdkError::ApiError { status_code: None, details })
+            if details.starts_with("Failed to read response:")
+    )
 }
 
 /// Returns true when `err` represents a provider rejection caused by the
@@ -2464,6 +2499,38 @@ mod tests {
         assert!(!is_transient(&DriftProviderError::InitializationError(
             "streaming failed: connection reset".into()
         )));
+    }
+
+    #[test]
+    fn transient_detects_a_statusless_body_read_failure() {
+        // Regression: aisdk's own `retry_request` (used by all
+        // `openai_compatible`-shaped providers, including DeepSeek) fails
+        // with `status_code: None` when `resp.text().await` itself errors
+        // on an already-established response (a dropped/truncated
+        // connection or corrupted chunked encoding mid-body) -- observed in
+        // practice as `API error: None - Failed to read response: error
+        // decoding response body`, which previously fell straight through
+        // `is_transient`'s early `None`-status return and killed an
+        // in-progress delegation on a one-off network blip instead of being
+        // retried.
+        let err = DriftProviderError::AiSdkError(aisdk::error::Error::ApiError {
+            details: "Failed to read response: error decoding response body".to_string(),
+            status_code: None,
+        });
+        assert!(is_transient(&err));
+    }
+
+    #[test]
+    fn transient_excludes_a_statusless_error_with_an_unrelated_message() {
+        // The body-read-failure carve-out is narrow: it must not swallow
+        // every statusless `ApiError` as transient, only the specific
+        // "Failed to read response: ..." shape aisdk actually produces for
+        // this case.
+        let err = DriftProviderError::AiSdkError(aisdk::error::Error::ApiError {
+            details: "some other statusless failure".to_string(),
+            status_code: None,
+        });
+        assert!(!is_transient(&err));
     }
 
     #[test]
