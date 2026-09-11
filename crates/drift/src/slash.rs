@@ -53,19 +53,41 @@ pub enum TaskCommand {
     Cancel { id: String },
 }
 
+/// An action to perform on a delegation before echoing its transcript,
+/// parsed from the optional trailing `send <msg>`/`cancel` on
+/// `/delegate <id> send <msg>`/`/delegate <id> cancel`. `n` is never
+/// combined with an action -- an explicit tail count only ever appears on
+/// the bare view form (`/delegate <id> [n]`); `send`/`cancel` always echo
+/// the default [`DEFAULT_DELEGATE_FOCUS_TAIL`] afterward.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DelegateAction {
+    /// `send <msg>` — forward `msg` into the delegation's own mailbox, the
+    /// same mechanism its background tool-calling loop already polls
+    /// between turns.
+    Send { message: String },
+    /// `cancel` — cancel the running delegation.
+    Cancel,
+}
+
 /// A parsed `/delegate` subcommand.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DelegateCommand {
     /// `/delegate` — list every delegation this session has started.
     List,
-    /// `/delegate <id> [n]` — focus this session's chat on delegation `id`,
-    /// echoing the last `n` (default [`DEFAULT_DELEGATE_FOCUS_TAIL`])
-    /// messages of its own sub-session history.
-    Focus { id: String, tail: usize },
-    /// `/delegate exit` — clear this session's delegation focus, if any.
-    Exit,
-    /// `/delegate cancel <id>` — cancel a running delegation by id.
-    Cancel { id: String },
+    /// `/delegate <id> [n]`, `/delegate <id> send <msg>`, or
+    /// `/delegate <id> cancel` — every interaction with one specific
+    /// delegation is this single, self-contained form: no persistent
+    /// "focus"/attach state exists (there is no `/delegate exit`), so a
+    /// plain prompt is never silently redirected into a delegation's
+    /// mailbox -- sending it a message is always the explicit `send <msg>`
+    /// action. `action` runs first (if present), then the last `tail`
+    /// messages of the delegation's own sub-session history are echoed, so
+    /// the caller sees the effect of `send`/`cancel` immediately against
+    /// the real transcript. `tail` defaults to
+    /// [`DEFAULT_DELEGATE_FOCUS_TAIL`] and can only be overridden on the
+    /// bare view form (`/delegate <id> <n>`) -- `send`/`cancel` always use
+    /// the default.
+    Show { id: String, tail: usize, action: Option<DelegateAction> },
 }
 
 /// Default number of trailing sub-session messages `/delegate <id>` echoes
@@ -139,11 +161,40 @@ fn task_usage() -> String {
 
 fn delegate_usage() -> String {
     "Usage: /delegate — list every delegation started by this session; \
-     /delegate <id> [n] — attach to one, echoing the last n (default \
-     16) messages of its own sub-session history; \
-     /delegate exit — return to this session's own chat; \
-     /delegate cancel <id> — cancel a running delegation."
+     /delegate <id> [n] — echo the last n (default 16) messages of its \
+     own sub-session history; \
+     /delegate <id> send <msg> — forward <msg> into the delegation's \
+     mailbox, then echo its last 16 messages; \
+     /delegate <id> cancel — cancel the delegation, then echo its last \
+     16 messages."
         .to_string()
+}
+
+/// Splits `s` on its first run of whitespace, returning `(first_word,
+/// rest)` with `rest` trimmed of any leading whitespace. `rest` is empty
+/// when `s` has no whitespace at all. Shared by `/delegate`'s parser, whose
+/// grammar (`<id> [n [send <msg> | cancel]]`) needs to peel off one token
+/// at a time while keeping the *untouched* remainder available for `send`'s
+/// message text, which itself must not be re-tokenized on whitespace (a
+/// message is everything after the `send` keyword, verbatim).
+fn split_first_word(s: &str) -> (&str, &str) {
+    match s.split_once(char::is_whitespace) {
+        Some((first, rest)) => (first, rest.trim_start()),
+        None => (s, ""),
+    }
+}
+
+/// Parses the optional trailing `send <msg>`/`cancel` action for
+/// `/delegate <id> [n ...]`. `rest` is already trimmed and non-empty (the
+/// caller only invokes this once it knows there's more after the id/tail).
+fn parse_delegate_action(rest: &str) -> Result<DelegateAction, String> {
+    let (keyword, message) = split_first_word(rest);
+    match keyword {
+        "send" if !message.is_empty() => Ok(DelegateAction::Send { message: message.to_string() }),
+        "send" => Err(delegate_usage()),
+        "cancel" if message.is_empty() => Ok(DelegateAction::Cancel),
+        _ => Err(delegate_usage()),
+    }
 }
 
 fn mode_usage() -> String {
@@ -299,29 +350,47 @@ pub fn parse_slash(text: &str) -> Option<Result<SlashCommand, String>> {
             }
         }
         "delegate" => {
-            let mut tokens = args.split_whitespace();
-            match tokens.next() {
-                None => Some(Ok(SlashCommand::Delegate(DelegateCommand::List))),
-                Some("exit") => Some(Ok(SlashCommand::Delegate(DelegateCommand::Exit))),
-                Some("cancel") => match tokens.next() {
-                    Some(id) => Some(Ok(SlashCommand::Delegate(DelegateCommand::Cancel {
-                        id: id.to_string(),
-                    }))),
-                    None => Some(Err(delegate_usage())),
-                },
-                Some(id) => {
-                    let tail = match tokens.next() {
-                        None => DEFAULT_DELEGATE_FOCUS_TAIL,
-                        Some(n) => match n.parse::<usize>() {
-                            Ok(v) => v,
-                            Err(_) => return Some(Err(delegate_usage())),
-                        },
-                    };
-                    Some(Ok(SlashCommand::Delegate(DelegateCommand::Focus {
+            let rest = args.trim();
+            if rest.is_empty() {
+                return Some(Ok(SlashCommand::Delegate(DelegateCommand::List)));
+            }
+            let (id, rest) = split_first_word(rest);
+            if rest.is_empty() {
+                return Some(Ok(SlashCommand::Delegate(DelegateCommand::Show {
+                    id: id.to_string(),
+                    tail: DEFAULT_DELEGATE_FOCUS_TAIL,
+                    action: None,
+                })));
+            }
+            let (first_word, after_first_word) = split_first_word(rest);
+            match first_word.parse::<usize>() {
+                // `n` with nothing after it: `/delegate <id> <n>`, a bare
+                // view with an explicit tail count.
+                Ok(tail) if after_first_word.is_empty() => {
+                    Some(Ok(SlashCommand::Delegate(DelegateCommand::Show {
                         id: id.to_string(),
                         tail,
+                        action: None,
                     })))
                 }
+                // `n` followed by more text: not valid -- `send`/`cancel`
+                // always use the default tail, so an explicit count can
+                // only ever appear on the bare view form above. Reported
+                // as a usage error rather than silently accepting
+                // `/delegate <id> 5 send <msg>` and ignoring the `5`.
+                Ok(_) => Some(Err(delegate_usage())),
+                // The first word after the id isn't a tail count at all --
+                // treat the whole remainder as an action instead:
+                // `/delegate <id> send <msg>`/`/delegate <id> cancel` both
+                // use the default tail.
+                Err(_) => match parse_delegate_action(rest) {
+                    Ok(action) => Some(Ok(SlashCommand::Delegate(DelegateCommand::Show {
+                        id: id.to_string(),
+                        tail: DEFAULT_DELEGATE_FOCUS_TAIL,
+                        action: Some(action),
+                    }))),
+                    Err(usage) => Some(Err(usage)),
+                },
             }
         }
         "memory" => {
@@ -479,10 +548,10 @@ pub fn command_specs() -> Vec<AvailableCommand> {
         .input(AvailableCommandInput::Unstructured(UnstructuredCommandInput::new("[<id>]"))),
         AvailableCommand::new(
             "delegate",
-            "List, attach to, or cancel background delegations started by the delegate tool.",
+            "List, view, message, or cancel background delegations started by the delegate tool.",
         )
         .input(AvailableCommandInput::Unstructured(UnstructuredCommandInput::new(
-            "[<id> [n] | exit | cancel <id>]",
+            "[<id> [n] | <id> send <msg> | <id> cancel]",
         ))),
         // These three are handled by `crate::plugin_invoke`, not this module
         // (they run before `parse_slash` and, unlike every command above,
@@ -924,35 +993,53 @@ pub async fn dispatch(
             if delegations.is_empty() {
                 "No delegations.".to_string()
             } else {
-                let focused = state.session_manager.get_focused_delegation(session_id).await;
                 let mut out = String::from("## Delegations\n\n");
-                if let Some(focused) = &focused {
-                    out.push_str(&format!("Currently attached to `{focused}`.\n\n"));
-                }
                 out.push_str(
                     &delegations.iter().map(render_delegation_line).collect::<Vec<_>>().join("\n"),
                 );
                 out
             }
         }
-        SlashCommand::Delegate(DelegateCommand::Focus { id, tail }) => {
+        SlashCommand::Delegate(DelegateCommand::Show { id, tail, action }) => {
             match state.session_manager.get_delegation(session_id, &id).await {
                 None => format!("No such delegation: {id}."),
                 Some(deleg) => {
-                    state
-                        .session_manager
-                        .set_focused_delegation(session_id, Some(id.clone()))
-                        .await;
-                    let mut out = format!(
-                        "Attached to `{id}` (sub `{}`, {:?}).\n",
+                    let mut out = String::new();
+                    // Run the requested action first (if any), so its
+                    // outcome is reported before the transcript dump below
+                    // -- there is no persistent "focus"/attach state
+                    // anymore; every `/delegate <id> ...` invocation is
+                    // self-contained, so sending a message is always this
+                    // explicit `send` action, never an implicit forward of
+                    // a later plain prompt.
+                    match action {
+                        Some(DelegateAction::Send { message }) => {
+                            match deleg.mailbox_tx.send(Message::User(message.into())) {
+                                Ok(()) => out.push_str(&format!("Sent to `{id}`.\n")),
+                                Err(_) => out.push_str(&format!(
+                                    "Delegation `{id}` is no longer running; message not \
+                                     delivered.\n"
+                                )),
+                            }
+                        }
+                        Some(DelegateAction::Cancel) => {
+                            match state.session_manager.cancel_delegation(session_id, &id).await {
+                                Ok(()) => out.push_str(&format!("Cancelled `{id}`.\n")),
+                                Err(e) => out.push_str(&format!("Failed to cancel `{id}`: {e}.\n")),
+                            }
+                        }
+                        None => {}
+                    }
+                    out.push_str(&format!(
+                        "`{id}` (sub `{}`, {:?}).\n",
                         deleg.sub_session_id.0, deleg.status
-                    );
+                    ));
                     // Echo the delegation's own sub-session transcript
                     // directly (its actual, durable message history) rather
                     // than the transient `queue`/`result_summary` this used
                     // to show: those only ever carry one entry per full
                     // turn-round and, for `queue`, are destructively
-                    // drained on first view, so re-attaching later (or a
+                    // drained on first view, so re-viewing later (or a
                     // second `/delegate <id>`) previously showed nothing at
                     // all even though the delegation was plainly still
                     // producing real content. Reading the sub-session's
@@ -992,20 +1079,6 @@ pub async fn dispatch(
                     }
                     out
                 }
-            }
-        }
-        SlashCommand::Delegate(DelegateCommand::Exit) => {
-            let was_focused = state.session_manager.get_focused_delegation(session_id).await;
-            state.session_manager.set_focused_delegation(session_id, None).await;
-            match was_focused {
-                Some(id) => format!("Detached from `{id}`."),
-                None => "Not attached to any delegation.".to_string(),
-            }
-        }
-        SlashCommand::Delegate(DelegateCommand::Cancel { id }) => {
-            match state.session_manager.cancel_delegation(session_id, &id).await {
-                Ok(()) => format!("Cancelled delegation {id}."),
-                Err(e) => format!("Failed to cancel delegation {id}: {e}"),
             }
         }
         SlashCommand::Plan => {
@@ -1325,32 +1398,73 @@ mod tests {
     }
 
     #[test]
-    fn parse_slash_delegate_list_focus_exit_and_cancel() {
+    fn parse_slash_delegate_list_and_bare_show() {
         assert!(matches!(
             parse_slash("/delegate"),
             Some(Ok(SlashCommand::Delegate(DelegateCommand::List)))
         ));
         assert!(matches!(
             parse_slash("/delegate deleg-1"),
-            Some(Ok(SlashCommand::Delegate(DelegateCommand::Focus { id, tail })))
+            Some(Ok(SlashCommand::Delegate(DelegateCommand::Show { id, tail, action: None })))
                 if id == "deleg-1" && tail == DEFAULT_DELEGATE_FOCUS_TAIL
         ));
         assert!(matches!(
             parse_slash("/delegate deleg-1 5"),
-            Some(Ok(SlashCommand::Delegate(DelegateCommand::Focus { id, tail })))
+            Some(Ok(SlashCommand::Delegate(DelegateCommand::Show { id, tail, action: None })))
                 if id == "deleg-1" && tail == 5
         ));
+    }
+
+    #[test]
+    fn parse_slash_delegate_send_always_uses_the_default_tail() {
         assert!(matches!(
-            parse_slash("/delegate exit"),
-            Some(Ok(SlashCommand::Delegate(DelegateCommand::Exit)))
+            parse_slash("/delegate deleg-1 send keep going"),
+            Some(Ok(SlashCommand::Delegate(DelegateCommand::Show {
+                id,
+                tail,
+                action: Some(DelegateAction::Send { message }),
+            }))) if id == "deleg-1"
+                && tail == DEFAULT_DELEGATE_FOCUS_TAIL
+                && message == "keep going"
         ));
+        // A message that itself contains the literal word "cancel" is never
+        // misparsed -- once the `send` keyword is consumed, everything
+        // after it is message text, not re-tokenized.
         assert!(matches!(
-            parse_slash("/delegate cancel deleg-2"),
-            Some(Ok(SlashCommand::Delegate(DelegateCommand::Cancel { id })))
-                if id == "deleg-2"
+            parse_slash("/delegate deleg-1 send please cancel the migration step"),
+            Some(Ok(SlashCommand::Delegate(DelegateCommand::Show {
+                action: Some(DelegateAction::Send { message }),
+                ..
+            }))) if message == "please cancel the migration step"
         ));
-        // Missing id after "cancel" is a usage error, not a panic.
-        assert!(matches!(parse_slash("/delegate cancel"), Some(Err(_))));
+        // Missing message text after "send" is a usage error, not a panic.
+        assert!(matches!(parse_slash("/delegate deleg-1 send"), Some(Err(_))));
+        // An explicit tail count is not accepted before `send` -- it only
+        // ever applies to the bare view form (`/delegate <id> <n>`).
+        assert!(matches!(parse_slash("/delegate deleg-1 5 send keep going"), Some(Err(_))));
+    }
+
+    #[test]
+    fn parse_slash_delegate_cancel_always_uses_the_default_tail() {
+        assert!(matches!(
+            parse_slash("/delegate deleg-1 cancel"),
+            Some(Ok(SlashCommand::Delegate(DelegateCommand::Show {
+                id,
+                tail,
+                action: Some(DelegateAction::Cancel),
+            }))) if id == "deleg-1" && tail == DEFAULT_DELEGATE_FOCUS_TAIL
+        ));
+        // Trailing garbage after "cancel" is a usage error, not silently
+        // ignored.
+        assert!(matches!(parse_slash("/delegate deleg-1 cancel now"), Some(Err(_))));
+        // An explicit tail count is not accepted before `cancel` either.
+        assert!(matches!(parse_slash("/delegate deleg-1 5 cancel"), Some(Err(_))));
+    }
+
+    #[test]
+    fn parse_slash_delegate_rejects_an_unknown_trailing_keyword() {
+        assert!(matches!(parse_slash("/delegate deleg-1 bogus"), Some(Err(_))));
+        assert!(matches!(parse_slash("/delegate deleg-1 5 bogus"), Some(Err(_))));
     }
 
     #[test]
@@ -2518,14 +2632,15 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn focus_on_unknown_id_reports_no_such_delegation() {
+        async fn show_on_unknown_id_reports_no_such_delegation() {
             let (state, sid) = test_state();
             let reply = dispatch(
                 &state,
                 &sid,
-                SlashCommand::Delegate(DelegateCommand::Focus {
+                SlashCommand::Delegate(DelegateCommand::Show {
                     id: "deleg-999".to_string(),
                     tail: DEFAULT_DELEGATE_FOCUS_TAIL,
+                    action: None,
                 }),
                 &None,
                 SlashOutputFormat::Chat,
@@ -2535,7 +2650,7 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn focus_sets_session_focus_and_echoes_the_sub_sessions_own_history() {
+        async fn show_echoes_the_sub_sessions_own_history() {
             let (state, sid) = test_state();
             state.session_manager.create_session_with_id(&sid.0, "Test".to_string()).await;
             let allocated_id = state.session_manager.allocate_delegation_id(&sid).await;
@@ -2551,7 +2666,7 @@ mod tests {
                 .await;
             // The sub-session itself must actually exist (as
             // `create_delegation_session` would create it for a real
-            // delegation) with real conversation history for `Focus` to
+            // delegation) with real conversation history for `Show` to
             // echo -- unlike the old destructively-drained `queue`, this is
             // read directly from the sub-session's own message history.
             let sub_id = SessionId("deleg-sub-1".to_string());
@@ -2580,26 +2695,26 @@ mod tests {
             let reply = dispatch(
                 &state,
                 &sid,
-                SlashCommand::Delegate(DelegateCommand::Focus {
+                SlashCommand::Delegate(DelegateCommand::Show {
                     id: deleg_id.clone(),
                     tail: DEFAULT_DELEGATE_FOCUS_TAIL,
+                    action: None,
                 }),
                 &None,
                 SlashOutputFormat::Chat,
             )
             .await;
 
-            assert!(reply.contains("Attached to"), "unexpected reply: {reply}");
+            assert!(reply.contains(&deleg_id), "unexpected reply: {reply}");
             assert!(reply.contains("line one"), "unexpected reply: {reply}");
             assert!(reply.contains("line two"), "unexpected reply: {reply}");
             // The system prompt is never echoed -- it's an implementation
             // detail, not conversation content.
             assert!(!reply.contains("sys prompt"), "unexpected reply: {reply}");
-            assert_eq!(state.session_manager.get_focused_delegation(&sid).await, Some(deleg_id));
         }
 
         #[tokio::test]
-        async fn focus_with_a_smaller_tail_shows_only_the_last_n_messages() {
+        async fn show_with_a_smaller_tail_shows_only_the_last_n_messages() {
             let (state, sid) = test_state();
             state.session_manager.create_session_with_id(&sid.0, "Test".to_string()).await;
             let allocated_id = state.session_manager.allocate_delegation_id(&sid).await;
@@ -2626,7 +2741,11 @@ mod tests {
             let reply = dispatch(
                 &state,
                 &sid,
-                SlashCommand::Delegate(DelegateCommand::Focus { id: deleg_id, tail: 2 }),
+                SlashCommand::Delegate(DelegateCommand::Show {
+                    id: deleg_id,
+                    tail: 2,
+                    action: None,
+                }),
                 &None,
                 SlashOutputFormat::Chat,
             )
@@ -2639,7 +2758,7 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn focus_on_a_sub_session_with_no_messages_yet_reports_that() {
+        async fn show_on_a_sub_session_with_no_messages_yet_reports_that() {
             let (state, sid) = test_state();
             state.session_manager.create_session_with_id(&sid.0, "Test".to_string()).await;
             let allocated_id = state.session_manager.allocate_delegation_id(&sid).await;
@@ -2661,9 +2780,10 @@ mod tests {
             let reply = dispatch(
                 &state,
                 &sid,
-                SlashCommand::Delegate(DelegateCommand::Focus {
+                SlashCommand::Delegate(DelegateCommand::Show {
                     id: deleg_id,
                     tail: DEFAULT_DELEGATE_FOCUS_TAIL,
+                    action: None,
                 }),
                 &None,
                 SlashOutputFormat::Chat,
@@ -2675,14 +2795,14 @@ mod tests {
 
         /// Regression test: a delegation's live `queue`/`result_summary`
         /// only ever carry one entry per full turn-round, and `queue` used
-        /// to be destructively drained on first view -- so re-attaching to
-        /// an already-viewed, already-finished delegation previously showed
+        /// to be destructively drained on first view -- so re-viewing an
+        /// already-viewed, already-finished delegation previously showed
         /// nothing at all even though its own sub-session plainly has a
-        /// full transcript on disk. `Focus` must keep echoing that
+        /// full transcript on disk. `Show` must keep echoing that
         /// transcript directly regardless of how many times the delegation
         /// has already been viewed, and regardless of its status.
         #[tokio::test]
-        async fn focus_on_an_already_finished_delegation_still_echoes_its_sub_session_history() {
+        async fn show_on_an_already_finished_delegation_still_echoes_its_sub_session_history() {
             let (state, sid) = test_state();
             state.session_manager.create_session_with_id(&sid.0, "Test".to_string()).await;
             let allocated_id = state.session_manager.allocate_delegation_id(&sid).await;
@@ -2716,16 +2836,17 @@ mod tests {
                 )
                 .await;
 
-            // Attach twice -- unlike the old destructively-drained queue,
+            // View it twice -- unlike the old destructively-drained queue,
             // both views must see the same content since it's read from the
             // sub-session's own durable history each time.
             for _ in 0..2 {
                 let reply = dispatch(
                     &state,
                     &sid,
-                    SlashCommand::Delegate(DelegateCommand::Focus {
+                    SlashCommand::Delegate(DelegateCommand::Show {
                         id: deleg_id.clone(),
                         tail: DEFAULT_DELEGATE_FOCUS_TAIL,
+                        action: None,
                     }),
                     &None,
                     SlashOutputFormat::Chat,
@@ -2739,41 +2860,92 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn exit_clears_focus_and_reports_previous_id() {
+        async fn show_with_send_forwards_into_the_mailbox_and_still_echoes_history() {
             let (state, sid) = test_state();
             state.session_manager.create_session_with_id(&sid.0, "Test".to_string()).await;
-            state.session_manager.set_focused_delegation(&sid, Some("deleg-1".to_string())).await;
+            let allocated_id = state.session_manager.allocate_delegation_id(&sid).await;
+            let (deleg_id, _token, mut mailbox_rx, _queue) = state
+                .session_manager
+                .register_delegation(
+                    &sid,
+                    allocated_id,
+                    SessionId("deleg-sub-1".to_string()),
+                    "task".to_string(),
+                    None,
+                )
+                .await;
+            state
+                .session_manager
+                .create_session_with_id("deleg-sub-1", "Delegation".to_string())
+                .await;
 
             let reply = dispatch(
                 &state,
                 &sid,
-                SlashCommand::Delegate(DelegateCommand::Exit),
+                SlashCommand::Delegate(DelegateCommand::Show {
+                    id: deleg_id.clone(),
+                    tail: DEFAULT_DELEGATE_FOCUS_TAIL,
+                    action: Some(DelegateAction::Send { message: "keep going".to_string() }),
+                }),
                 &None,
                 SlashOutputFormat::Chat,
             )
             .await;
 
-            assert_eq!(reply, "Detached from `deleg-1`.");
-            assert_eq!(state.session_manager.get_focused_delegation(&sid).await, None);
+            assert!(reply.contains(&format!("Sent to `{deleg_id}`")), "unexpected reply: {reply}");
+            let forwarded = mailbox_rx.try_recv().expect("message must be forwarded");
+            match forwarded {
+                Message::User(u) => assert_eq!(u.content, "keep going"),
+                other => panic!("expected a User message, got {other:?}"),
+            }
         }
 
         #[tokio::test]
-        async fn exit_without_focus_reports_not_attached() {
+        async fn show_with_send_to_a_finished_delegation_reports_the_failure() {
             let (state, sid) = test_state();
+            state.session_manager.create_session_with_id(&sid.0, "Test".to_string()).await;
+            let allocated_id = state.session_manager.allocate_delegation_id(&sid).await;
+            let (deleg_id, _token, mailbox_rx, _queue) = state
+                .session_manager
+                .register_delegation(
+                    &sid,
+                    allocated_id,
+                    SessionId("deleg-sub-1".to_string()),
+                    "task".to_string(),
+                    None,
+                )
+                .await;
+            state
+                .session_manager
+                .create_session_with_id("deleg-sub-1", "Delegation".to_string())
+                .await;
+            // The delegation's background loop already exited: dropping
+            // the receiver closes the mailbox from the send side.
+            drop(mailbox_rx);
+
             let reply = dispatch(
                 &state,
                 &sid,
-                SlashCommand::Delegate(DelegateCommand::Exit),
+                SlashCommand::Delegate(DelegateCommand::Show {
+                    id: deleg_id.clone(),
+                    tail: DEFAULT_DELEGATE_FOCUS_TAIL,
+                    action: Some(DelegateAction::Send { message: "keep going".to_string() }),
+                }),
                 &None,
                 SlashOutputFormat::Chat,
             )
             .await;
-            assert_eq!(reply, "Not attached to any delegation.");
+
+            assert!(
+                reply.contains("no longer running") && reply.contains("not delivered"),
+                "unexpected reply: {reply}"
+            );
         }
 
         #[tokio::test]
-        async fn cancel_stops_a_running_delegation() {
+        async fn show_with_cancel_stops_a_running_delegation_and_still_echoes_history() {
             let (state, sid) = test_state();
+            state.session_manager.create_session_with_id(&sid.0, "Test".to_string()).await;
             let allocated_id = state.session_manager.allocate_delegation_id(&sid).await;
             let (deleg_id, token, ..) = state
                 .session_manager
@@ -2785,32 +2957,47 @@ mod tests {
                     None,
                 )
                 .await;
+            state
+                .session_manager
+                .create_session_with_id("deleg-sub-1", "Delegation".to_string())
+                .await;
 
             let reply = dispatch(
                 &state,
                 &sid,
-                SlashCommand::Delegate(DelegateCommand::Cancel { id: deleg_id.clone() }),
+                SlashCommand::Delegate(DelegateCommand::Show {
+                    id: deleg_id.clone(),
+                    tail: DEFAULT_DELEGATE_FOCUS_TAIL,
+                    action: Some(DelegateAction::Cancel),
+                }),
                 &None,
                 SlashOutputFormat::Chat,
             )
             .await;
 
-            assert_eq!(reply, format!("Cancelled delegation {deleg_id}."));
+            assert!(
+                reply.contains(&format!("Cancelled `{deleg_id}`")),
+                "unexpected reply: {reply}"
+            );
             assert!(token.is_cancelled());
         }
 
         #[tokio::test]
-        async fn cancel_unknown_id_reports_failure_not_a_panic() {
+        async fn show_with_cancel_on_unknown_id_reports_failure_not_a_panic() {
             let (state, sid) = test_state();
             let reply = dispatch(
                 &state,
                 &sid,
-                SlashCommand::Delegate(DelegateCommand::Cancel { id: "deleg-999".to_string() }),
+                SlashCommand::Delegate(DelegateCommand::Show {
+                    id: "deleg-999".to_string(),
+                    tail: DEFAULT_DELEGATE_FOCUS_TAIL,
+                    action: Some(DelegateAction::Cancel),
+                }),
                 &None,
                 SlashOutputFormat::Chat,
             )
             .await;
-            assert!(reply.starts_with("Failed to cancel delegation deleg-999"));
+            assert_eq!(reply, "No such delegation: deleg-999.");
         }
 
         #[test]

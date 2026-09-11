@@ -4094,29 +4094,31 @@ async fn acp_provider_set_only_affects_the_targeted_session() {
     let _ = child.kill().await;
 }
 
-/// End-to-end proof of the `delegate` tool + `/delegate` slash command +
-/// passthrough steering, all together: a `delegate` tool call starts a
-/// background sub-session, `/delegate` lists it as running, `/delegate <id>`
-/// attaches this session's chat to it, an ordinary prompt while attached is
-/// forwarded into the delegation's mailbox instead of starting a new turn on
-/// the parent session (proven by the forwarded message actually driving a
-/// second round of the delegation's own background loop, and by the parent
-/// session's own LLM call count not increasing), and `/delegate exit` returns
-/// control to the parent session's own chat.
+/// End-to-end proof of the `delegate` tool + `/delegate` slash command,
+/// all together: a `delegate` tool call starts a background sub-session,
+/// `/delegate` lists it as running, `/delegate <id> send <msg>` forwards
+/// a message into its mailbox WITHOUT starting a new turn on the parent
+/// session (proven by the forwarded message actually driving a second round
+/// of the delegation's own background loop, and by the parent session's own
+/// LLM call count not increasing at the moment of forwarding), and
+/// `/delegate <id>` echoes its transcript at any point -- there is no
+/// persistent "focus"/attach state: every `/delegate <id> ...` invocation is
+/// a single, self-contained interaction, and a later PLAIN prompt is never
+/// silently redirected into the delegation's mailbox.
 ///
 /// The delegation is given its own `provider: "deleg"` (a second mock
 /// server), not the parent session's default one: `effective_provider`'s
 /// per-session `Mutex<dyn TextGenerator>` is otherwise shared, so a delayed
 /// in-flight generation on one session (here, deliberately delayed to give
-/// the test a window to attach/forward while it's still running) would
-/// block any other session's own `ensure_system_message` call -- itself
-/// locking the *same* provider on every `session/prompt`, including the
-/// parent's own `/delegate` polling calls -- for the same duration. Using a
-/// distinct provider isolates the delegation's delayed call to its own lock
+/// the test a window to view/send while it's still running) would block any
+/// other session's own `ensure_system_message` call -- itself locking the
+/// *same* provider on every `session/prompt`, including the parent's own
+/// `/delegate` polling calls -- for the same duration. Using a distinct
+/// provider isolates the delegation's delayed call to its own lock
 /// entirely, matching how two genuinely different provider configurations
 /// would behave with no contention between them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn acp_delegate_tool_and_slash_command_and_passthrough_steering() {
+async fn acp_delegate_tool_and_slash_command_send() {
     let parent_mock = MockServer::start().await;
     // The parent session's own first turn: calls `delegate`.
     Mock::given(method("POST"))
@@ -4197,37 +4199,58 @@ async fn acp_delegate_tool_and_slash_command_and_passthrough_steering() {
     }
     let deleg_id = deleg_id.expect("a delegation must be listed as running after the tool call");
 
-    // Attach to it while it is still running.
-    let (attach_reply, stop) =
+    // View it while it is still running -- a single, self-contained
+    // interaction, with no lasting "attach" side effect.
+    let (show_reply, stop) =
         slash_turn(&mut stdin, &mut reader, &session_id, 5, &format!("/delegate {deleg_id}")).await;
     assert_eq!(stop, "end_turn");
-    assert!(attach_reply.contains("Attached to"), "unexpected reply: {attach_reply}");
     assert!(
-        attach_reply.contains(&deleg_id),
-        "attach reply should reference the delegation id: {attach_reply}"
+        show_reply.contains(&deleg_id),
+        "show reply should reference the delegation id: {show_reply}"
     );
 
-    // While attached, an ordinary prompt must be forwarded to the
-    // delegation's mailbox, not start a new turn on the parent session.
+    // `send` explicitly forwards a message into the delegation's mailbox --
+    // this must NOT start a new turn on the parent session.
     let before = parent_mock.received_requests().await.unwrap().len();
-    let (forward_reply, stop) =
-        slash_turn(&mut stdin, &mut reader, &session_id, 6, "keep going").await;
+    let (send_reply, stop) = slash_turn(
+        &mut stdin,
+        &mut reader,
+        &session_id,
+        6,
+        &format!("/delegate {deleg_id} send keep going"),
+    )
+    .await;
     assert_eq!(stop, "end_turn");
-    assert!(forward_reply.contains("Forwarded to delegation"), "unexpected reply: {forward_reply}");
+    assert!(
+        send_reply.contains(&format!("Sent to `{deleg_id}`")),
+        "unexpected reply: {send_reply}"
+    );
     let after = parent_mock.received_requests().await.unwrap().len();
     assert_eq!(
         before, after,
-        "a forwarded message must not itself trigger a new LLM call on the parent session"
+        "sending a message to a delegation must not itself trigger a new LLM call on the \
+         parent session"
     );
 
-    // The forwarded message must drive a genuine second round of the
+    // A PLAIN prompt (not a `/delegate ... send` invocation) must run as
+    // this session's OWN turn -- there is no persistent focus/attach state
+    // left to silently redirect it into the delegation's mailbox anymore.
+    let before = parent_mock.received_requests().await.unwrap().len();
+    seed_turn(&mut stdin, &mut reader, &session_id, 7, "hello again").await;
+    let after = parent_mock.received_requests().await.unwrap().len();
+    assert!(
+        after > before,
+        "a plain prompt must run as a normal turn on the parent session, not be forwarded"
+    );
+
+    // The `send`-forwarded message must drive a genuine second round of the
     // delegation's own background loop: wait for it to reach Completed,
     // which only happens after that second (undelayed) request is made and
     // its mailbox is empty.
     let mut final_listing = String::new();
     for _ in 0..50 {
         let (listing, stop) =
-            slash_turn(&mut stdin, &mut reader, &session_id, 7, "/delegate").await;
+            slash_turn(&mut stdin, &mut reader, &session_id, 8, "/delegate").await;
         assert_eq!(stop, "end_turn");
         if listing.contains("completed") {
             final_listing = listing;
@@ -4239,15 +4262,6 @@ async fn acp_delegate_tool_and_slash_command_and_passthrough_steering() {
         final_listing.contains("completed"),
         "the delegation must eventually complete after the forwarded round: {final_listing:?}"
     );
-
-    // Exit returns control to the parent session's own chat.
-    let (exit_reply, stop) =
-        slash_turn(&mut stdin, &mut reader, &session_id, 8, "/delegate exit").await;
-    assert_eq!(stop, "end_turn");
-    assert_eq!(exit_reply, format!("Detached from `{deleg_id}`."));
-
-    // A normal prompt now runs as this session's own turn again.
-    seed_turn(&mut stdin, &mut reader, &session_id, 9, "hello again").await;
 
     drop(stdin);
     let _ = child.kill().await;
