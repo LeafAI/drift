@@ -3289,56 +3289,6 @@ impl AcpServer {
             return;
         }
 
-        // Passthrough steering: while this session's chat is attached to a
-        // delegation (`/delegate <id>`), an ordinary prompt is NOT a new
-        // turn on this session at all -- it's forwarded into that
-        // delegation's own mailbox so its background tool-calling loop
-        // picks it up between turns (see `spawn_delegate`'s doc), and this
-        // session's own turn is skipped entirely. `/delegate exit` (handled
-        // by the slash-command interception above, since it starts with
-        // `/`) is the only way back to this session's own chat -- checked
-        // here, after that interception, so `/delegate exit` itself is
-        // never mistakenly forwarded into the delegation's mailbox instead
-        // of being handled.
-        if let Some(focused_id) = state.session_manager.get_focused_delegation(&session_id).await {
-            let reply = match state.session_manager.get_delegation(&session_id, &focused_id).await {
-                Some(deleg) => match deleg.mailbox_tx.send(Message::User(raw_prompt_text.into())) {
-                    Ok(()) => format!(
-                        "(Forwarded to delegation `{focused_id}`. Use /delegate exit to return \
-                         to this session's own chat.)"
-                    ),
-                    Err(_) => {
-                        // The delegation's background loop already exited
-                        // (its receiver was dropped) -- most likely it
-                        // finished or was cancelled between the last
-                        // /delegate list and this prompt. Clear focus
-                        // automatically rather than silently forwarding
-                        // into a mailbox nobody is listening to anymore.
-                        state.session_manager.set_focused_delegation(&session_id, None).await;
-                        format!(
-                            "(Delegation `{focused_id}` is no longer running; detached \
-                             automatically. Your message was not sent -- send it again to \
-                             run it in this session's own chat.)"
-                        )
-                    }
-                },
-                None => {
-                    state.session_manager.set_focused_delegation(&session_id, None).await;
-                    format!("(Delegation `{focused_id}` no longer exists; detached automatically.)")
-                }
-            };
-            broadcast_session_update(
-                &state,
-                &raw_id,
-                SessionUpdate::AgentMessageChunk(ContentChunk::new(create_text_content_block(
-                    reply,
-                ))),
-            )
-            .await;
-            let _ = responder.respond(PromptResponse::new(StopReason::EndTurn));
-            return;
-        }
-
         // Shared by the permission prompter built later; also handed to
         // `execute_special_tool` for the model-invocable `ask_user` tool.
         //
@@ -5044,7 +4994,7 @@ impl AcpServer {
                         "delegation_id": deleg_id,
                         "sub_session_id": sub_id.0,
                         "note": "Running in the background as its own multi-turn session; \
-                                 use /delegate <id> to check on or attach to it, or /delegate \
+                                 use /delegate <id> to check on it, or /delegate \
                                  to list every delegation this session has started."
                     }),
                     is_error: false,
@@ -5887,13 +5837,12 @@ impl AcpServer {
     /// background: drives `run_tool_calling_loop` (the same machinery a
     /// top-level `session/prompt` turn uses) against `sub_id` to
     /// completion, then checks `mailbox_rx` for any user input forwarded
-    /// while it was running (via a focused `/delegate <id>`) -- a message
-    /// there means "keep going", so it's appended to the sub-session and
-    /// the loop runs again; an empty mailbox means the delegation is truly
-    /// done. Each round's final text is pushed onto the delegation's own
-    /// `queue` (drained by `/delegate <id>` on reattachment) and, when the
-    /// parent session is currently focused on this delegation, forwarded
-    /// immediately as a live notification instead of only queued.
+    /// while it was running (via `/delegate <id> [n] send <msg>`) -- a
+    /// message there means "keep going", so it's appended to the
+    /// sub-session and the loop runs again; an empty mailbox means the
+    /// delegation is truly done. Each round's final text is pushed onto the
+    /// delegation's own `queue` and forwarded immediately as a live
+    /// notification to every client watching the parent session.
     /// Derives a small, increasing delay from a delegation id's own ordinal
     /// (`"deleg-1"` -> 0ms, `"deleg-2"` -> 300ms, `"deleg-3"` -> 600ms, ...,
     /// capped at 2s) so several delegations started in quick succession
@@ -5984,18 +5933,20 @@ impl AcpServer {
                     Err(e) => format!("delegate [{deleg_id}] failed: {e}"),
                 };
                 drift_core::delegation::push_to_delegation_queue(&queue, rendered.clone()).await;
-                let focused =
-                    state.session_manager.get_focused_delegation(&parent_session_id).await;
-                if focused.as_deref() == Some(deleg_id.as_str()) {
-                    for connection in state.connections.fanout(&parent_session_id.0).await {
-                        let notification = SessionNotification::new(
-                            SessionId::new(parent_session_id.0.clone()),
-                            SessionUpdate::AgentThoughtChunk(ContentChunk::new(
-                                create_text_content_block(rendered.clone()),
-                            )),
-                        );
-                        let _ = connection.send_notification(notification);
-                    }
+                // Lightweight, immediate per-round notification for every
+                // client watching the parent session -- unconditional now
+                // that there is no more "focus"/attach state to dedupe
+                // against (every `/delegate <id> ...` interaction is a
+                // single, self-contained invocation; see `DelegateCommand::
+                // Show`'s doc).
+                for connection in state.connections.fanout(&parent_session_id.0).await {
+                    let notification = SessionNotification::new(
+                        SessionId::new(parent_session_id.0.clone()),
+                        SessionUpdate::AgentThoughtChunk(ContentChunk::new(
+                            create_text_content_block(rendered.clone()),
+                        )),
+                    );
+                    let _ = connection.send_notification(notification);
                 }
 
                 if let Err(e) = turn_result {
@@ -6025,16 +5976,12 @@ impl AcpServer {
                         // `rendered` (this round's actual final text, already
                         // pushed onto `queue` above) is the real completion
                         // summary -- NOT a generic placeholder. `result_summary`
-                        // is the durable, never-drained record of what a
-                        // delegation actually produced (see `complete_delegation`
-                        // below); `queue` is a transient, destructively-drained
-                        // reattachment convenience (`/delegate <id>` empties it
-                        // on every view -- see `DelegateCommand::Focus`). A
+                        // is the durable record of what a delegation actually
+                        // produced (see `complete_delegation` below); a
                         // placeholder like "delegate [deleg-1] finished." here
-                        // would leave `result_summary` permanently useless the
-                        // instant anything (a `delegation_check` tool call, or
-                        // an earlier `/delegate <id>`) has already drained the
-                        // queue once.
+                        // would leave `result_summary` useless for anything
+                        // wanting to know the delegation's real answer (e.g.
+                        // the `delegation_check` tool's own `summary` field).
                         break (drift_core::BackgroundTaskStatus::Completed, rendered);
                     }
                 }
@@ -6058,9 +6005,10 @@ impl AcpServer {
             // except by a human explicitly running `/delegate <id>` or the
             // model explicitly calling `delegation_check`. Skipped for a
             // `Cancelled` delegation: `cancel_delegation` is always a
-            // deliberate foreground action (either `/delegate cancel <id>`
-            // or a `delegation_check` cancellation), so the canceller
-            // already knows the outcome without a redundant history entry.
+            // deliberate foreground action (either `/delegate <id> [n]
+            // cancel` or a `delegation_check` cancellation), so the
+            // canceller already knows the outcome without a redundant
+            // history entry.
             if final_status != drift_core::BackgroundTaskStatus::Cancelled {
                 if let Err(e) = state
                     .session_manager
@@ -6088,25 +6036,21 @@ impl AcpServer {
                     );
                 }
 
-                // Lightweight, immediate notification for a human watching
-                // the parent client but NOT currently attached to this
-                // delegation -- mirrors `spawn_web_crawl`'s own
-                // unconditional notify. A focused human already received
-                // this exact round's output from the per-round notification
-                // above (sent before this final status/message settled), so
-                // this one only fires when unfocused, to avoid a duplicate.
-                let focused =
-                    state.session_manager.get_focused_delegation(&parent_session_id).await;
-                if focused.as_deref() != Some(deleg_id.as_str()) {
-                    for connection in state.connections.fanout(&parent_session_id.0).await {
-                        let notification = SessionNotification::new(
-                            SessionId::new(parent_session_id.0.clone()),
-                            SessionUpdate::AgentThoughtChunk(ContentChunk::new(
-                                create_text_content_block(final_summary.clone()),
-                            )),
-                        );
-                        let _ = connection.send_notification(notification);
-                    }
+                // Lightweight, immediate notification for every client
+                // watching the parent session -- mirrors `spawn_web_crawl`'s
+                // own unconditional notify. This duplicates the last
+                // per-round notification's text when the turn's own final
+                // round already reported the same conclusion, which is an
+                // acceptable, harmless overlap (a human watching sees the
+                // outcome stated twice rather than not at all).
+                for connection in state.connections.fanout(&parent_session_id.0).await {
+                    let notification = SessionNotification::new(
+                        SessionId::new(parent_session_id.0.clone()),
+                        SessionUpdate::AgentThoughtChunk(ContentChunk::new(
+                            create_text_content_block(final_summary.clone()),
+                        )),
+                    );
+                    let _ = connection.send_notification(notification);
                 }
             }
         });
@@ -17769,10 +17713,8 @@ steps:
         assert_eq!(delegations[0].status, drift_core::BackgroundTaskStatus::Completed);
         // `result_summary` must carry the delegation's ACTUAL final answer,
         // not a generic placeholder like "delegate [deleg-1] finished." --
-        // it is the only DURABLE record of what a delegation produced once
-        // its live `queue` has already been drained by an earlier
-        // `/delegate <id>` or `delegation_check` call (the queue itself is
-        // deliberately transient/destructive; see `DelegateCommand::Focus`).
+        // it is the durable record of what a delegation produced, read by
+        // e.g. the `delegation_check` tool's own `summary` field.
         let summary = delegations[0].result_summary.as_deref().unwrap();
         assert!(
             summary.contains("done"),

@@ -179,14 +179,6 @@ pub struct Session {
     /// (runtime-only, empty = disabled).
     #[serde(skip)]
     pub nudges: Vec<NudgeConfig>,
-    /// The id (e.g. "deleg-2") of the delegation this session's chat is
-    /// currently focused on, if any -- set by `/delegate <id>`, cleared by
-    /// `/delegate exit`. While `Some`, incoming user prompts are routed to
-    /// that delegation's mailbox instead of starting a normal turn on this
-    /// session (see the ACP prompt handler's passthrough-steering check).
-    /// Runtime-only: a resumed process starts unfocused.
-    #[serde(skip)]
-    pub focused_delegation: Option<String>,
     /// Per-message fingerprints of the most recent request logged to `io.jsonl`,
     /// used to log only the tail appended since the previous request. Runtime
     /// only; a resumed process starts empty and re-logs the first request in
@@ -217,7 +209,6 @@ impl Session {
             plan: Vec::new(),
             cwd: None,
             nudges: Vec::new(),
-            focused_delegation: None,
             io_logged_fingerprints: Vec::new(),
         }
     }
@@ -242,7 +233,6 @@ impl Session {
             plan: Vec::new(),
             cwd: None,
             nudges: Vec::new(),
-            focused_delegation: None,
             io_logged_fingerprints: Vec::new(),
         }
     }
@@ -1322,7 +1312,6 @@ impl SessionManager {
             // session persisted before this field existed.
             cwd: metadata.cwd.as_deref().map(std::path::PathBuf::from),
             nudges: Vec::new(),
-            focused_delegation: None,
             io_logged_fingerprints: Vec::new(),
         };
 
@@ -1785,22 +1774,6 @@ impl SessionManager {
         deleg.status = BackgroundTaskStatus::Cancelled;
         deleg.finished_at = Some(chrono::Utc::now());
         Ok(())
-    }
-
-    /// Sets (or clears, with `None`) the delegation id this session's chat
-    /// is currently focused on. No-op if the session is unknown.
-    pub async fn set_focused_delegation(&self, id: &SessionId, deleg_id: Option<String>) {
-        let mut sessions = self.sessions.write().await;
-        if let Some(session) = sessions.get_mut(id) {
-            session.focused_delegation = deleg_id;
-        }
-    }
-
-    /// Returns the delegation id this session's chat is currently focused
-    /// on, if any. `None` for an unknown session too.
-    pub async fn get_focused_delegation(&self, id: &SessionId) -> Option<String> {
-        let sessions = self.sessions.read().await;
-        sessions.get(id).and_then(|s| s.focused_delegation.clone())
     }
 }
 
@@ -3863,30 +3836,5 @@ steps:
             aisdk::core::messages::Message::User(u) => assert_eq!(u.content, "follow-up"),
             other => panic!("expected a User message, got {other:?}"),
         }
-    }
-
-    #[tokio::test]
-    async fn focused_delegation_defaults_to_none_and_can_be_set_and_cleared() {
-        let mgr = SessionManager::new();
-        let s = mgr.create_session("t".to_string()).await;
-
-        assert_eq!(mgr.get_focused_delegation(&s.id).await, None);
-
-        mgr.set_focused_delegation(&s.id, Some("deleg-1".to_string())).await;
-        assert_eq!(mgr.get_focused_delegation(&s.id).await, Some("deleg-1".to_string()));
-
-        mgr.set_focused_delegation(&s.id, None).await;
-        assert_eq!(mgr.get_focused_delegation(&s.id).await, None);
-    }
-
-    #[tokio::test]
-    async fn set_focused_delegation_is_noop_for_unknown_session() {
-        let mgr = SessionManager::new();
-        // No session created at all -- should not panic, and reading it
-        // back reports None just like an unknown session's other per-id
-        // lookups do elsewhere in this module.
-        let unknown = SessionId("does-not-exist".to_string());
-        mgr.set_focused_delegation(&unknown, Some("deleg-1".to_string())).await;
-        assert_eq!(mgr.get_focused_delegation(&unknown).await, None);
     }
 }
