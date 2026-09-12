@@ -739,7 +739,7 @@ fn render_task_line(task: &drift_core::BackgroundTaskInfo) -> String {
 /// Renders one [`drift_core::DelegationInfo`] as a single `/delegate` listing
 /// item, mirroring [`render_task_line`]'s shape: a Markdown bullet with the
 /// delegation id and its sub-session id backtick-quoted, e.g.
-/// `- \`deleg-1\` (sub \`deleg-sub-...\`) running, started 2m ago — do the thing`.
+/// `- \`1\` (sub \`20260101-1\`) running, started 2m ago — do the thing`.
 /// Unlike a background task, a `Cancelled` delegation genuinely can reach
 /// here -- [`drift_core::SessionManager::cancel_delegation`] deliberately
 /// keeps the entry (its persisted sub-session is still worth pointing to),
@@ -2612,7 +2612,7 @@ mod tests {
                 .session_manager
                 .register_delegation(
                     &sid,
-                    allocated_id,
+                    allocated_id.clone(),
                     SessionId("deleg-sub-1".to_string()),
                     "summarize the repo".to_string(),
                     None,
@@ -2627,7 +2627,10 @@ mod tests {
                 SlashOutputFormat::Chat,
             )
             .await;
-            assert!(reply.contains("deleg-1"), "unexpected reply: {reply}");
+            // The delegation id is a bare, short number (e.g. "1"), not a
+            // "deleg-N" prefix.
+            assert_eq!(allocated_id, "1");
+            assert!(reply.contains(&format!("`{allocated_id}`")), "unexpected reply: {reply}");
             assert!(reply.contains("summarize the repo"), "unexpected reply: {reply}");
         }
 

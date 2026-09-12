@@ -4187,8 +4187,8 @@ async fn acp_delegate_tool_and_slash_command_send() {
         let (listing, stop) =
             slash_turn(&mut stdin, &mut reader, &session_id, 4, "/delegate").await;
         assert_eq!(stop, "end_turn");
-        if let Some(start) = listing.find("`deleg-") {
-            let rest = &listing[start + 1..];
+        if let Some(start) = listing.find("- `") {
+            let rest = &listing[start + 3..];
             let end = rest.find('`').expect("closing backtick");
             deleg_id = Some(rest[..end].to_string());
             if listing.contains("running") {
@@ -4354,9 +4354,9 @@ async fn acp_delegate_inherits_the_parent_sessions_bypass_permission_mode() {
             slash_turn(&mut stdin, &mut reader, &session_id, 5, "/delegate").await;
         assert_eq!(stop, "end_turn");
         if sub_session_id.is_none()
-            && let Some(start) = listing.find("`deleg-")
+            && let Some(start) = listing.find("- `")
         {
-            let rest = &listing[start + 1..];
+            let rest = &listing[start + 3..];
             let end = rest.find('`').expect("closing backtick");
             sub_session_id = Some(rest[..end].to_string());
         }
