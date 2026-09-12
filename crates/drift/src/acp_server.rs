@@ -5844,19 +5844,17 @@ impl AcpServer {
     /// delegation's own `queue` and forwarded immediately as a live
     /// notification to every client watching the parent session.
     /// Derives a small, increasing delay from a delegation id's own ordinal
-    /// (`"deleg-1"` -> 0ms, `"deleg-2"` -> 300ms, `"deleg-3"` -> 600ms, ...,
-    /// capped at 2s) so several delegations started in quick succession
-    /// don't all send their first request to the same provider within
-    /// milliseconds of each other. `deleg-N`'s ordinal is 1-based and
-    /// monotonic per parent session (see
-    /// [`drift_core::SessionManager::register_delegation`]), so this
+    /// (`"1"` -> 0ms, `"2"` -> 300ms, `"3"` -> 600ms, ..., capped at 2s) so
+    /// several delegations started in quick succession don't all send their
+    /// first request to the same provider within milliseconds of each
+    /// other. The id is 1-based and monotonic per parent session (see
+    /// [`drift_core::SessionManager::allocate_delegation_id`]), so this
     /// naturally spaces out a burst without needing any shared counter or
     /// lock of its own -- purely a function of the id already assigned.
-    /// Parses defensively: an id that doesn't match `deleg-<N>` (e.g. in a
-    /// future format change) falls back to no delay rather than panicking.
+    /// Parses defensively: an id that isn't a bare number (e.g. in a future
+    /// format change) falls back to no delay rather than panicking.
     fn delegation_stagger_delay(deleg_id: &str) -> Duration {
-        let ordinal =
-            deleg_id.strip_prefix("deleg-").and_then(|n| n.parse::<u64>().ok()).unwrap_or(1);
+        let ordinal = deleg_id.parse::<u64>().unwrap_or(1);
         let steps = ordinal.saturating_sub(1);
         Duration::from_millis((steps.saturating_mul(300)).min(2000))
     }
@@ -5978,7 +5976,7 @@ impl AcpServer {
                         // summary -- NOT a generic placeholder. `result_summary`
                         // is the durable record of what a delegation actually
                         // produced (see `complete_delegation` below); a
-                        // placeholder like "delegate [deleg-1] finished." here
+                        // placeholder like "delegate [1] finished." here
                         // would leave `result_summary` useless for anything
                         // wanting to know the delegation's real answer (e.g.
                         // the `delegation_check` tool's own `summary` field).
@@ -17681,7 +17679,9 @@ steps:
         assert!(!result.is_error, "delegate must succeed: {:?}", result.content);
         let deleg_id = result.content["delegation_id"].as_str().unwrap().to_string();
         let sub_session_id = result.content["sub_session_id"].as_str().unwrap().to_string();
-        assert!(deleg_id.starts_with("deleg-"));
+        // The delegation id is a short, bare number -- easy to type as
+        // `/delegate 1 ...` -- not a "deleg-N" prefix.
+        assert_eq!(deleg_id, "1");
         // The sub-session id is derived from the parent session id and the
         // delegation id (not a random UUID) so the friendly `/delegate <id>`
         // handle and the actual persisted session id are consistent with
@@ -17712,9 +17712,9 @@ steps:
         assert_eq!(delegations[0].id, deleg_id);
         assert_eq!(delegations[0].status, drift_core::BackgroundTaskStatus::Completed);
         // `result_summary` must carry the delegation's ACTUAL final answer,
-        // not a generic placeholder like "delegate [deleg-1] finished." --
-        // it is the durable record of what a delegation produced, read by
-        // e.g. the `delegation_check` tool's own `summary` field.
+        // not a generic placeholder like "delegate [1] finished." -- it is
+        // the durable record of what a delegation produced, read by e.g.
+        // the `delegation_check` tool's own `summary` field.
         let summary = delegations[0].result_summary.as_deref().unwrap();
         assert!(
             summary.contains("done"),
@@ -18149,20 +18149,17 @@ steps:
 
     #[test]
     fn delegation_stagger_delay_increases_by_ordinal_and_caps() {
-        assert_eq!(AcpServer::delegation_stagger_delay("deleg-1"), Duration::from_millis(0));
-        assert_eq!(AcpServer::delegation_stagger_delay("deleg-2"), Duration::from_millis(300));
-        assert_eq!(AcpServer::delegation_stagger_delay("deleg-3"), Duration::from_millis(600));
+        assert_eq!(AcpServer::delegation_stagger_delay("1"), Duration::from_millis(0));
+        assert_eq!(AcpServer::delegation_stagger_delay("2"), Duration::from_millis(300));
+        assert_eq!(AcpServer::delegation_stagger_delay("3"), Duration::from_millis(600));
         // Capped at 2s regardless of how large the ordinal grows.
-        assert_eq!(AcpServer::delegation_stagger_delay("deleg-100"), Duration::from_millis(2000));
+        assert_eq!(AcpServer::delegation_stagger_delay("100"), Duration::from_millis(2000));
     }
 
     #[test]
     fn delegation_stagger_delay_falls_back_to_zero_for_a_malformed_id() {
-        assert_eq!(AcpServer::delegation_stagger_delay("not-a-deleg-id"), Duration::from_millis(0));
-        assert_eq!(
-            AcpServer::delegation_stagger_delay("deleg-not-a-number"),
-            Duration::from_millis(0)
-        );
+        assert_eq!(AcpServer::delegation_stagger_delay("not-a-number"), Duration::from_millis(0));
+        assert_eq!(AcpServer::delegation_stagger_delay(""), Duration::from_millis(0));
     }
 
     // ========================================================================

@@ -277,8 +277,7 @@ pub struct SessionManager {
     /// this index of "which delegations does this parent session have" is
     /// rebuilt fresh each process start, same lifetime as `background_tasks`.
     delegations: Arc<RwLock<HashMap<SessionId, Vec<DelegationInfo>>>>,
-    /// Monotonic per-parent-session delegation id counter ("deleg-1",
-    /// "deleg-2", ...), mirroring `background_task_counters`.
+    /// Monotonic per-parent-session delegation id counter ("1", "2", ...).
     delegation_counters: Arc<RwLock<HashMap<SessionId, u64>>>,
     /// Per-session turn mutex. The ACP request handler holds this for the
     /// full duration of a `session/prompt` turn (or workflow run), and
@@ -1659,7 +1658,8 @@ impl SessionManager {
     }
 
     /// Allocates the next session-scoped, monotonic delegation id for
-    /// `parent_id` (e.g. "deleg-1", then "deleg-2", ...). Split out from
+    /// `parent_id` (e.g. "1", then "2", ...) -- a bare number, short enough
+    /// to type as `/delegate 1 ...`. Split out from
     /// [`Self::register_delegation`] so a caller that needs to derive the
     /// delegation's sub-session id FROM this same id (see
     /// `AcpServer`'s `delegate` tool handler) can do so before the
@@ -1671,7 +1671,7 @@ impl SessionManager {
         let mut counters = self.delegation_counters.write().await;
         let counter = counters.entry(parent_id.clone()).or_insert(0);
         *counter += 1;
-        format!("deleg-{counter}")
+        counter.to_string()
     }
 
     /// Registers a new running delegation for `parent_id` under the
@@ -3669,8 +3669,8 @@ steps:
     async fn allocate_delegation_id_returns_monotonic_ids_per_parent_session() {
         let mgr = SessionManager::new();
         let s = mgr.create_session("t".to_string()).await;
-        assert_eq!(mgr.allocate_delegation_id(&s.id).await, "deleg-1");
-        assert_eq!(mgr.allocate_delegation_id(&s.id).await, "deleg-2");
+        assert_eq!(mgr.allocate_delegation_id(&s.id).await, "1");
+        assert_eq!(mgr.allocate_delegation_id(&s.id).await, "2");
     }
 
     #[tokio::test]

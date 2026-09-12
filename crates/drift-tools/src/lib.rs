@@ -795,7 +795,7 @@ pub fn delegation_check_tool_schema() -> serde_json::Value {
         "properties": {
             "id": {
                 "type": "string",
-                "description": "The delegation id returned by the `delegate` tool call that started it (e.g. \"deleg-1\")."
+                "description": "The delegation id returned by the `delegate` tool call that started it (e.g. \"1\")."
             },
             "message": {
                 "type": "string",

@@ -3,9 +3,9 @@
 //! Tracks `delegate` tool invocations: named, persisted sub-sessions that
 //! run their own full multi-turn tool-calling loop in the background while
 //! the parent session keeps its own turn free. Each entry is keyed by a
-//! session-scoped monotonic id ("deleg-1", "deleg-2", ...), the same scheme
-//! [`crate::background_task`] uses for its own task ids -- a delegation is a
-//! background task in the same sense (async, cancellable, tracked without
+//! session-scoped monotonic id ("1", "2", ...) -- a bare number, short
+//! enough to type as `/delegate 1 ...`. A delegation is a background task
+//! in the same sense (async, cancellable, tracked without
 //! blocking the parent's turn), just longer-lived, persisted rather than
 //! ephemeral, and two-way: a running delegation can receive forwarded user
 //! input via its [`DelegationInfo::mailbox_tx`] instead of only reporting
@@ -53,7 +53,7 @@ pub async fn push_to_delegation_queue(queue: &DelegationQueue, rendered: String)
 /// A single tracked delegation's state.
 #[derive(Clone)]
 pub struct DelegationInfo {
-    /// Session-scoped, monotonic per parent session (e.g. "deleg-1").
+    /// Session-scoped, monotonic per parent session (e.g. "1").
     pub id: String,
     /// The persisted sub-session this delegation runs its tool-calling loop
     /// against, stored nested under its own PARENT session's directory --
@@ -155,12 +155,12 @@ mod tests {
     #[tokio::test]
     async fn delegation_info_new_returns_running_status_and_working_handles() {
         let (info, token, mut rx, queue) = DelegationInfo::new(
-            "deleg-1".to_string(),
+            "1".to_string(),
             SessionId("sub-1".to_string()),
             "do the thing".to_string(),
             None,
         );
-        assert_eq!(info.id, "deleg-1");
+        assert_eq!(info.id, "1");
         assert_eq!(info.status, BackgroundTaskStatus::Running);
         assert!(info.finished_at.is_none());
         assert!(!token.is_cancelled());
