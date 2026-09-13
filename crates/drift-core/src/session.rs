@@ -304,6 +304,19 @@ pub struct SessionManager {
     /// lazily per session, never removed (a session's lock is cheap to keep
     /// for its lifetime).
     turn_locks: Arc<RwLock<HashMap<SessionId, Arc<tokio::sync::Mutex<()>>>>>,
+    /// Per-session disk-persistence mutex, serializing this session's own
+    /// blocking file writes (`save_messages`, `append_event`,
+    /// `write_metadata`, ...) so two concurrent writers can't interleave
+    /// their `File::create`/`rename` calls into a corrupt or out-of-order
+    /// result. Deliberately a *different* lock from `turn_locks`: unlike a
+    /// full turn, a single persistence call is meant to be quick and must
+    /// never be held across LLM round-trips, so a slash command or
+    /// background task's small write is never forced to wait for an
+    /// in-flight turn's *entire* duration -- only for whichever other write
+    /// to the same session's files happens to be in flight right now.
+    /// Created lazily per session, never removed, same lifetime rationale
+    /// as `turn_locks`.
+    persist_locks: Arc<RwLock<HashMap<SessionId, Arc<tokio::sync::Mutex<()>>>>>,
 }
 
 impl SessionManager {
@@ -316,6 +329,7 @@ impl SessionManager {
             delegations: Arc::new(RwLock::new(HashMap::new())),
             delegation_counters: Arc::new(RwLock::new(HashMap::new())),
             turn_locks: Arc::new(RwLock::new(HashMap::new())),
+            persist_locks: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -328,6 +342,7 @@ impl SessionManager {
             delegations: Arc::new(RwLock::new(HashMap::new())),
             delegation_counters: Arc::new(RwLock::new(HashMap::new())),
             turn_locks: Arc::new(RwLock::new(HashMap::new())),
+            persist_locks: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -695,17 +710,39 @@ impl SessionManager {
         if messages.is_empty() {
             return Ok(());
         }
-        let mut sessions = self.sessions.write().await;
-        let session =
-            sessions.get_mut(id).ok_or_else(|| CoreError::SessionNotFound(id.0.clone()))?;
-        let now = chrono::Utc::now();
-        for message in messages {
-            session.messages.push(message);
-            session.compactable.push(true);
-            session.message_times.push(now);
-        }
-        if let Some(ref store) = session.store {
-            store.save_messages(&session.messages, &session.compactable, &session.message_times)?;
+        // Held across both the in-memory mutation and the disk write below
+        // (not just the write itself) so two concurrent `add_messages` calls
+        // for this session can never persist their snapshots out of order --
+        // see `persist_guard`'s and `persist_blocking`'s docs.
+        let persist_guard = self.persist_guard(id).await;
+        let _held = persist_guard.lock().await;
+
+        let snapshot = {
+            let mut sessions = self.sessions.write().await;
+            let session =
+                sessions.get_mut(id).ok_or_else(|| CoreError::SessionNotFound(id.0.clone()))?;
+            let now = chrono::Utc::now();
+            for message in messages {
+                session.messages.push(message);
+                session.compactable.push(true);
+                session.message_times.push(now);
+            }
+            session.store.clone().map(|store| {
+                (
+                    store,
+                    session.messages.clone(),
+                    session.compactable.clone(),
+                    session.message_times.clone(),
+                )
+            })
+        };
+        // The in-memory append above is already visible to every other
+        // caller; persisting it to disk happens after `self.sessions` is
+        // released (and off the async runtime thread) -- see
+        // `persist_blocking`'s doc for why.
+        if let Some((store, messages, compactable, times)) = snapshot {
+            Self::persist_blocking(move || store.save_messages(&messages, &compactable, &times))
+                .await?;
         }
         Ok(())
     }
@@ -794,35 +831,52 @@ impl SessionManager {
         compactable: Vec<bool>,
     ) -> Result<bool, CoreError> {
         assert_eq!(messages.len(), compactable.len(), "messages/compactable length mismatch");
-        let mut sessions = self.sessions.write().await;
-        let session =
-            sessions.get_mut(id).ok_or_else(|| CoreError::SessionNotFound(id.0.clone()))?;
 
-        let current_len = session.messages.len();
-        if current_len < snapshot_len {
-            // A concurrent compaction already shrank history below what this
-            // one planned against; applying this stale plan on top would
-            // re-duplicate work that's already done. Drop it.
-            return Ok(false);
-        }
+        // See `add_messages` for why the persist guard spans both the
+        // in-memory mutation and the disk write.
+        let persist_guard = self.persist_guard(id).await;
+        let _held = persist_guard.lock().await;
 
-        let now = chrono::Utc::now();
-        let mut new_messages = messages;
-        let mut new_compactable = compactable;
-        // Preserve anything appended after the snapshot this plan was built
-        // from -- it's strictly newer than everything the plan accounted
-        // for, so it belongs after the plan's own tail.
-        for i in snapshot_len..current_len {
-            new_messages.push(session.messages[i].clone());
-            new_compactable.push(session.compactable.get(i).copied().unwrap_or(true));
-        }
-        let new_times = vec![now; new_messages.len()];
+        let snapshot = {
+            let mut sessions = self.sessions.write().await;
+            let session =
+                sessions.get_mut(id).ok_or_else(|| CoreError::SessionNotFound(id.0.clone()))?;
 
-        session.messages = new_messages;
-        session.compactable = new_compactable;
-        session.message_times = new_times;
-        if let Some(ref store) = session.store {
-            store.save_messages(&session.messages, &session.compactable, &session.message_times)?;
+            let current_len = session.messages.len();
+            if current_len < snapshot_len {
+                // A concurrent compaction already shrank history below what
+                // this one planned against; applying this stale plan on top
+                // would re-duplicate work that's already done. Drop it.
+                return Ok(false);
+            }
+
+            let now = chrono::Utc::now();
+            let mut new_messages = messages;
+            let mut new_compactable = compactable;
+            // Preserve anything appended after the snapshot this plan was
+            // built from -- it's strictly newer than everything the plan
+            // accounted for, so it belongs after the plan's own tail.
+            for i in snapshot_len..current_len {
+                new_messages.push(session.messages[i].clone());
+                new_compactable.push(session.compactable.get(i).copied().unwrap_or(true));
+            }
+            let new_times = vec![now; new_messages.len()];
+
+            session.messages = new_messages;
+            session.compactable = new_compactable;
+            session.message_times = new_times;
+            session.store.clone().map(|store| {
+                (
+                    store,
+                    session.messages.clone(),
+                    session.compactable.clone(),
+                    session.message_times.clone(),
+                )
+            })
+        };
+        if let Some((store, messages, compactable, times)) = snapshot {
+            Self::persist_blocking(move || store.save_messages(&messages, &compactable, &times))
+                .await?;
         }
         Ok(true)
     }
@@ -979,10 +1033,16 @@ impl SessionManager {
         id: &SessionId,
         event: TrajectoryEvent,
     ) -> Result<(), CoreError> {
-        let sessions = self.sessions.read().await;
-        let session = sessions.get(id).ok_or_else(|| CoreError::SessionNotFound(id.0.clone()))?;
-        if let Some(ref store) = session.store {
-            store.append_event(&event)?;
+        let store = {
+            let sessions = self.sessions.read().await;
+            let session =
+                sessions.get(id).ok_or_else(|| CoreError::SessionNotFound(id.0.clone()))?;
+            session.store.clone()
+        };
+        if let Some(store) = store {
+            let persist_guard = self.persist_guard(id).await;
+            let _held = persist_guard.lock().await;
+            Self::persist_blocking(move || store.append_event(&event)).await?;
         }
         Ok(())
     }
@@ -994,10 +1054,16 @@ impl SessionManager {
         id: &SessionId,
         event: ProviderIoEvent,
     ) -> Result<(), CoreError> {
-        let sessions = self.sessions.read().await;
-        let session = sessions.get(id).ok_or_else(|| CoreError::SessionNotFound(id.0.clone()))?;
-        if let Some(ref store) = session.store {
-            store.append_io_event(&event)?;
+        let store = {
+            let sessions = self.sessions.read().await;
+            let session =
+                sessions.get(id).ok_or_else(|| CoreError::SessionNotFound(id.0.clone()))?;
+            session.store.clone()
+        };
+        if let Some(store) = store {
+            let persist_guard = self.persist_guard(id).await;
+            let _held = persist_guard.lock().await;
+            Self::persist_blocking(move || store.append_io_event(&event)).await?;
         }
         Ok(())
     }
@@ -1013,15 +1079,22 @@ impl SessionManager {
         delta_type: &str,
         content: &str,
     ) -> Result<(), CoreError> {
-        let sessions = self.sessions.read().await;
-        let session = sessions.get(id).ok_or_else(|| CoreError::SessionNotFound(id.0.clone()))?;
-        if let Some(ref store) = session.store {
-            store.append_io_event(&ProviderIoEvent::StreamChunk {
+        let store = {
+            let sessions = self.sessions.read().await;
+            let session =
+                sessions.get(id).ok_or_else(|| CoreError::SessionNotFound(id.0.clone()))?;
+            session.store.clone()
+        };
+        if let Some(store) = store {
+            let event = ProviderIoEvent::StreamChunk {
                 timestamp: chrono::Utc::now().to_rfc3339(),
                 seq,
                 delta_type: delta_type.to_string(),
                 content: content.to_string(),
-            })?;
+            };
+            let persist_guard = self.persist_guard(id).await;
+            let _held = persist_guard.lock().await;
+            Self::persist_blocking(move || store.append_io_event(&event)).await?;
         }
         Ok(())
     }
@@ -1036,29 +1109,38 @@ impl SessionManager {
         id: &SessionId,
         rendered: Vec<serde_json::Value>,
     ) -> Result<(), CoreError> {
-        let mut sessions = self.sessions.write().await;
-        let session =
-            sessions.get_mut(id).ok_or_else(|| CoreError::SessionNotFound(id.0.clone()))?;
+        let persist_guard = self.persist_guard(id).await;
+        let _held = persist_guard.lock().await;
 
-        let fingerprints: Vec<u64> = rendered.iter().map(fingerprint_message).collect();
-        let base_count = session
-            .io_logged_fingerprints
-            .iter()
-            .zip(fingerprints.iter())
-            .take_while(|(a, b)| a == b)
-            .count();
+        let prepared = {
+            let mut sessions = self.sessions.write().await;
+            let session =
+                sessions.get_mut(id).ok_or_else(|| CoreError::SessionNotFound(id.0.clone()))?;
 
-        if let Some(ref store) = session.store {
-            let tail = rendered[base_count..].to_vec();
-            let event = ProviderIoEvent::Request {
-                timestamp: chrono::Utc::now().to_rfc3339(),
-                message_count: rendered.len(),
-                base_count,
-                messages: serde_json::Value::Array(tail),
-            };
-            store.append_io_event(&event)?;
+            let fingerprints: Vec<u64> = rendered.iter().map(fingerprint_message).collect();
+            let base_count = session
+                .io_logged_fingerprints
+                .iter()
+                .zip(fingerprints.iter())
+                .take_while(|(a, b)| a == b)
+                .count();
+
+            let store_write = session.store.clone().map(|store| {
+                let tail = rendered[base_count..].to_vec();
+                let event = ProviderIoEvent::Request {
+                    timestamp: chrono::Utc::now().to_rfc3339(),
+                    message_count: rendered.len(),
+                    base_count,
+                    messages: serde_json::Value::Array(tail),
+                };
+                (store, event)
+            });
+            session.io_logged_fingerprints = fingerprints;
+            store_write
+        };
+        if let Some((store, event)) = prepared {
+            Self::persist_blocking(move || store.append_io_event(&event)).await?;
         }
-        session.io_logged_fingerprints = fingerprints;
         Ok(())
     }
 
@@ -1085,11 +1167,20 @@ impl SessionManager {
         id: &SessionId,
         status: SessionStatus,
     ) -> Result<(), CoreError> {
-        let sessions = self.sessions.read().await;
-        let session = sessions.get(id).ok_or_else(|| CoreError::SessionNotFound(id.0.clone()))?;
-        if let Some(ref store) = session.store {
-            let metadata = store.load_metadata()?;
-            store.write_metadata(&SessionMetadata { status, ..metadata })?;
+        let store = {
+            let sessions = self.sessions.read().await;
+            let session =
+                sessions.get(id).ok_or_else(|| CoreError::SessionNotFound(id.0.clone()))?;
+            session.store.clone()
+        };
+        if let Some(store) = store {
+            let persist_guard = self.persist_guard(id).await;
+            let _held = persist_guard.lock().await;
+            Self::persist_blocking(move || {
+                let metadata = store.load_metadata()?;
+                store.write_metadata(&SessionMetadata { status, ..metadata })
+            })
+            .await?;
         }
         Ok(())
     }
@@ -1105,19 +1196,29 @@ impl SessionManager {
     /// this reason). Returns `None` if the session doesn't exist, has no
     /// persistent store, or its metadata can't be read.
     pub async fn get_persisted_metadata(&self, id: &SessionId) -> Option<SessionMetadata> {
-        let sessions = self.sessions.read().await;
-        let session = sessions.get(id)?;
-        let store = session.store.as_ref()?;
-        store.load_metadata().ok()
+        let store = {
+            let sessions = self.sessions.read().await;
+            sessions.get(id)?.store.clone()?
+        };
+        tokio::task::spawn_blocking(move || store.load_metadata().ok()).await.ok().flatten()
     }
 
     /// Sets the model name for the session in persistent metadata.
     pub async fn set_session_model(&self, id: &SessionId, model: String) -> Result<(), CoreError> {
-        let sessions = self.sessions.read().await;
-        let session = sessions.get(id).ok_or_else(|| CoreError::SessionNotFound(id.0.clone()))?;
-        if let Some(ref store) = session.store {
-            let metadata = store.load_metadata()?;
-            store.write_metadata(&SessionMetadata { model: Some(model), ..metadata })?;
+        let store = {
+            let sessions = self.sessions.read().await;
+            let session =
+                sessions.get(id).ok_or_else(|| CoreError::SessionNotFound(id.0.clone()))?;
+            session.store.clone()
+        };
+        if let Some(store) = store {
+            let persist_guard = self.persist_guard(id).await;
+            let _held = persist_guard.lock().await;
+            Self::persist_blocking(move || {
+                let metadata = store.load_metadata()?;
+                store.write_metadata(&SessionMetadata { model: Some(model), ..metadata })
+            })
+            .await?;
         }
         Ok(())
     }
@@ -1141,27 +1242,44 @@ impl SessionManager {
         id: &SessionId,
         cwd: std::path::PathBuf,
     ) -> Result<(), CoreError> {
-        let mut sessions = self.sessions.write().await;
-        let session =
-            sessions.get_mut(id).ok_or_else(|| CoreError::SessionNotFound(id.0.clone()))?;
-        session.cwd = Some(cwd.clone());
-        if let Some(ref store) = session.store {
-            let metadata = store.load_metadata()?;
-            store.write_metadata(&SessionMetadata {
-                cwd: Some(cwd.to_string_lossy().into_owned()),
-                ..metadata
-            })?;
+        let store = {
+            let mut sessions = self.sessions.write().await;
+            let session =
+                sessions.get_mut(id).ok_or_else(|| CoreError::SessionNotFound(id.0.clone()))?;
+            session.cwd = Some(cwd.clone());
+            session.store.clone()
+        };
+        if let Some(store) = store {
+            let persist_guard = self.persist_guard(id).await;
+            let _held = persist_guard.lock().await;
+            Self::persist_blocking(move || {
+                let metadata = store.load_metadata()?;
+                store.write_metadata(&SessionMetadata {
+                    cwd: Some(cwd.to_string_lossy().into_owned()),
+                    ..metadata
+                })
+            })
+            .await?;
         }
         Ok(())
     }
 
     /// Sets the mode for the session in persistent metadata.
     pub async fn set_session_mode(&self, id: &SessionId, mode: String) -> Result<(), CoreError> {
-        let sessions = self.sessions.read().await;
-        let session = sessions.get(id).ok_or_else(|| CoreError::SessionNotFound(id.0.clone()))?;
-        if let Some(ref store) = session.store {
-            let metadata = store.load_metadata()?;
-            store.write_metadata(&SessionMetadata { mode: Some(mode), ..metadata })?;
+        let store = {
+            let sessions = self.sessions.read().await;
+            let session =
+                sessions.get(id).ok_or_else(|| CoreError::SessionNotFound(id.0.clone()))?;
+            session.store.clone()
+        };
+        if let Some(store) = store {
+            let persist_guard = self.persist_guard(id).await;
+            let _held = persist_guard.lock().await;
+            Self::persist_blocking(move || {
+                let metadata = store.load_metadata()?;
+                store.write_metadata(&SessionMetadata { mode: Some(mode), ..metadata })
+            })
+            .await?;
         }
         Ok(())
     }
@@ -1175,11 +1293,20 @@ impl SessionManager {
     /// session with no persistent store (e.g. `--no-session-persistence`)
     /// silently no-ops, matching every other `set_session_*` setter here.
     pub async fn set_session_title(&self, id: &SessionId, title: String) -> Result<(), CoreError> {
-        let sessions = self.sessions.read().await;
-        let session = sessions.get(id).ok_or_else(|| CoreError::SessionNotFound(id.0.clone()))?;
-        if let Some(ref store) = session.store {
-            let metadata = store.load_metadata()?;
-            store.write_metadata(&SessionMetadata { name: title, ..metadata })?;
+        let store = {
+            let sessions = self.sessions.read().await;
+            let session =
+                sessions.get(id).ok_or_else(|| CoreError::SessionNotFound(id.0.clone()))?;
+            session.store.clone()
+        };
+        if let Some(store) = store {
+            let persist_guard = self.persist_guard(id).await;
+            let _held = persist_guard.lock().await;
+            Self::persist_blocking(move || {
+                let metadata = store.load_metadata()?;
+                store.write_metadata(&SessionMetadata { name: title, ..metadata })
+            })
+            .await?;
         }
         Ok(())
     }
@@ -1191,12 +1318,23 @@ impl SessionManager {
         config_id: &str,
         value: &str,
     ) -> Result<(), CoreError> {
-        let sessions = self.sessions.read().await;
-        let session = sessions.get(id).ok_or_else(|| CoreError::SessionNotFound(id.0.clone()))?;
-        if let Some(ref store) = session.store {
-            let mut metadata = store.load_metadata()?;
-            metadata.config.insert(config_id.to_string(), value.to_string());
-            store.write_metadata(&metadata)?;
+        let store = {
+            let sessions = self.sessions.read().await;
+            let session =
+                sessions.get(id).ok_or_else(|| CoreError::SessionNotFound(id.0.clone()))?;
+            session.store.clone()
+        };
+        if let Some(store) = store {
+            let config_id = config_id.to_string();
+            let value = value.to_string();
+            let persist_guard = self.persist_guard(id).await;
+            let _held = persist_guard.lock().await;
+            Self::persist_blocking(move || {
+                let mut metadata = store.load_metadata()?;
+                metadata.config.insert(config_id, value);
+                store.write_metadata(&metadata)
+            })
+            .await?;
         }
         Ok(())
     }
@@ -1323,10 +1461,24 @@ impl SessionManager {
 
     /// Saves the current message history to disk for the given session.
     pub async fn save_messages(&self, id: &SessionId) -> Result<(), CoreError> {
-        let sessions = self.sessions.read().await;
-        let session = sessions.get(id).ok_or_else(|| CoreError::SessionNotFound(id.0.clone()))?;
-        if let Some(ref store) = session.store {
-            store.save_messages(&session.messages, &session.compactable, &session.message_times)?;
+        let persist_guard = self.persist_guard(id).await;
+        let _held = persist_guard.lock().await;
+        let snapshot = {
+            let sessions = self.sessions.read().await;
+            let session =
+                sessions.get(id).ok_or_else(|| CoreError::SessionNotFound(id.0.clone()))?;
+            session.store.clone().map(|store| {
+                (
+                    store,
+                    session.messages.clone(),
+                    session.compactable.clone(),
+                    session.message_times.clone(),
+                )
+            })
+        };
+        if let Some((store, messages, compactable, times)) = snapshot {
+            Self::persist_blocking(move || store.save_messages(&messages, &compactable, &times))
+                .await?;
         }
         Ok(())
     }
@@ -1340,12 +1492,18 @@ impl SessionManager {
         id: &SessionId,
         op: crate::plan::PlanOp,
     ) -> Result<crate::plan::PlanOpResult, CoreError> {
-        let mut sessions = self.sessions.write().await;
-        let session =
-            sessions.get_mut(id).ok_or_else(|| CoreError::SessionNotFound(id.0.clone()))?;
-        let result = crate::plan::apply(&mut session.plan, op).map_err(CoreError::PlanError)?;
-        if let Some(ref store) = session.store
-            && let Err(e) = store.save_plan(&session.plan)
+        let persist_guard = self.persist_guard(id).await;
+        let _held = persist_guard.lock().await;
+
+        let (result, snapshot) = {
+            let mut sessions = self.sessions.write().await;
+            let session =
+                sessions.get_mut(id).ok_or_else(|| CoreError::SessionNotFound(id.0.clone()))?;
+            let result = crate::plan::apply(&mut session.plan, op).map_err(CoreError::PlanError)?;
+            (result, session.store.clone().map(|store| (store, session.plan.clone())))
+        };
+        if let Some((store, plan)) = snapshot
+            && let Err(e) = Self::persist_blocking(move || store.save_plan(&plan)).await
         {
             tracing::warn!("Failed to persist plan for session {}: {}", id.0, e);
         }
@@ -1361,12 +1519,18 @@ impl SessionManager {
 
     /// Clears the plan and persists the empty plan.
     pub async fn clear_plan(&self, id: &SessionId) -> Result<(), CoreError> {
-        let mut sessions = self.sessions.write().await;
-        let session =
-            sessions.get_mut(id).ok_or_else(|| CoreError::SessionNotFound(id.0.clone()))?;
-        session.plan.clear();
-        if let Some(ref store) = session.store
-            && let Err(e) = store.save_plan(&session.plan)
+        let persist_guard = self.persist_guard(id).await;
+        let _held = persist_guard.lock().await;
+
+        let snapshot = {
+            let mut sessions = self.sessions.write().await;
+            let session =
+                sessions.get_mut(id).ok_or_else(|| CoreError::SessionNotFound(id.0.clone()))?;
+            session.plan.clear();
+            session.store.clone().map(|store| (store, session.plan.clone()))
+        };
+        if let Some((store, plan)) = snapshot
+            && let Err(e) = Self::persist_blocking(move || store.save_plan(&plan)).await
         {
             tracing::warn!("Failed to persist cleared plan for session {}: {}", id.0, e);
         }
@@ -1523,24 +1687,36 @@ impl SessionManager {
     /// The session remains on disk and can be restored later via
     /// [`restore_session`](Self::restore_session).
     pub async fn close_session(&self, id: &SessionId) -> Result<(), CoreError> {
-        {
+        let persist_guard = self.persist_guard(id).await;
+        let _held = persist_guard.lock().await;
+
+        let snapshot = {
             let sessions = self.sessions.read().await;
-            if let Some(session) = sessions.get(id)
-                && let Some(ref store) = session.store
-            {
-                store.save_messages(
-                    &session.messages,
-                    &session.compactable,
-                    &session.message_times,
-                )?;
+            sessions.get(id).and_then(|session| {
+                session.store.clone().map(|store| {
+                    (
+                        store,
+                        session.messages.clone(),
+                        session.compactable.clone(),
+                        session.message_times.clone(),
+                    )
+                })
+            })
+        };
+        if let Some((store, messages, compactable, times)) = snapshot {
+            Self::persist_blocking(move || {
+                store.save_messages(&messages, &compactable, &times)?;
                 if let Ok(metadata) = store.load_metadata() {
                     store.write_metadata(&SessionMetadata {
                         status: SessionStatus::Completed,
                         ..metadata
                     })?;
                 }
-            }
+                Ok(())
+            })
+            .await?;
         }
+        drop(_held);
 
         let mut sessions = self.sessions.write().await;
         sessions.remove(id);
@@ -1562,6 +1738,52 @@ impl SessionManager {
         }
         let mut locks = self.turn_locks.write().await;
         Arc::clone(locks.entry(id.clone()).or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))))
+    }
+
+    /// Returns the per-session persistence mutex, creating it on first use --
+    /// see the field doc on `persist_locks` for what it guards and why it is
+    /// a separate lock from `turn_guard`.
+    async fn persist_guard(&self, id: &SessionId) -> Arc<tokio::sync::Mutex<()>> {
+        {
+            let locks = self.persist_locks.read().await;
+            if let Some(lock) = locks.get(id) {
+                return Arc::clone(lock);
+            }
+        }
+        let mut locks = self.persist_locks.write().await;
+        Arc::clone(locks.entry(id.clone()).or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))))
+    }
+
+    /// Runs a blocking `SessionStore` write (`save_messages`, `append_event`,
+    /// `write_metadata`, ...) on a dedicated blocking thread, not an async
+    /// runtime worker thread.
+    ///
+    /// This exists because every one of those writes ends in
+    /// [`atomic_write`](crate::persistence), which does a synchronous
+    /// `File::create` + `write_all` + `fsync` + `rename` -- real blocking
+    /// syscalls, `fsync` especially. Calling that directly inside an `async
+    /// fn` (the previous behavior of every method below) blocked whatever
+    /// tokio worker thread happened to be running it for the full duration
+    /// of those syscalls.
+    ///
+    /// Callers must acquire [`Self::persist_guard`] themselves and hold it
+    /// across both their in-memory mutation and this call: this method only
+    /// performs the blocking write, it does not serialize concurrent callers
+    /// on its own. Holding the *session's own* persist guard (never
+    /// `self.sessions`) across both halves guarantees a session's disk writes
+    /// apply in the same order its in-memory mutations did, while never
+    /// blocking an unrelated reader of `self.sessions` (a slash command's
+    /// `get_session`/`get_messages`, `/recent`, `/delegate`) behind a save
+    /// that is mid-`fsync` -- which is what made ACP mode's slash commands
+    /// visibly stall while a turn was actively persisting messages on every
+    /// tool-call round and assistant response.
+    async fn persist_blocking<F>(write: F) -> Result<(), CoreError>
+    where
+        F: FnOnce() -> Result<(), CoreError> + Send + 'static,
+    {
+        tokio::task::spawn_blocking(write)
+            .await
+            .map_err(|e| CoreError::MemoryError(format!("persistence task panicked: {e}")))?
     }
 
     /// Registers a new running background task for `id`, returning its
@@ -1793,6 +2015,7 @@ impl Clone for SessionManager {
             delegations: Arc::clone(&self.delegations),
             delegation_counters: Arc::clone(&self.delegation_counters),
             turn_locks: Arc::clone(&self.turn_locks),
+            persist_locks: Arc::clone(&self.persist_locks),
         }
     }
 }
@@ -3462,6 +3685,45 @@ steps:
         let content = std::fs::read_to_string(&msg_path).unwrap();
         assert!(content.contains("msg1"));
         assert!(content.contains("reply"));
+    }
+
+    /// Regression test for a real ACP-mode responsiveness bug: while a turn
+    /// is actively persisting messages (`add_messages`, on the hot path of
+    /// every tool-call round/assistant response), a slash command's own read
+    /// of the same manager's session state (`get_messages`, `get_session`,
+    /// `/recent`'s `recent_previews`, ...) used to have to wait for that
+    /// disk write's `sessions.write()` critical section -- which used to
+    /// include the actual blocking `fsync` -- to release. This held up a
+    /// slash command's reply for as long as the write's own disk I/O took,
+    /// even though the two have nothing to do with each other.
+    ///
+    /// Simulated here by holding this session's own `persist_guard` (as
+    /// `add_messages` does for the duration of its disk write) and proving a
+    /// concurrent read of `self.sessions` still resolves immediately rather
+    /// than waiting on it.
+    #[tokio::test]
+    async fn a_read_of_session_state_is_not_blocked_by_an_in_flight_persist_guard() {
+        let mgr = SessionManager::new();
+        let session = mgr.create_session("t".to_string()).await;
+        mgr.add_message(&session.id, Message::User(UserMessage::new("hi"))).await.unwrap();
+
+        let persist_guard = mgr.persist_guard(&session.id).await;
+        let _held = persist_guard.lock().await;
+
+        // If get_messages incorrectly needed the persist guard (the bug this
+        // guards against), this would hang until `_held` is dropped -- the
+        // timeout turns that hang into a clear test failure instead of the
+        // whole suite stalling.
+        let read = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            mgr.get_messages(&session.id),
+        )
+        .await;
+        assert!(
+            read.is_ok(),
+            "reading session state must not block on another session write's persist_guard"
+        );
+        assert_eq!(read.unwrap().unwrap().len(), 1);
     }
 
     // ========================================================================
