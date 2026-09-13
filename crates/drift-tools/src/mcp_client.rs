@@ -629,11 +629,42 @@ mod tests {
             .await
             .expect("Failed to call search_tools");
 
-        let result_str = serde_json::to_string(&result).expect("Failed to serialize result");
-        assert!(
-            result_str.to_lowercase().contains("tool_name"),
-            "search_tools result should contain tool_name entries"
-        );
+        let content_text = result
+            .get("content")
+            .and_then(|c| c.as_array())
+            .and_then(|arr| arr.first())
+            .and_then(|item| item.get("text"))
+            .and_then(|t| t.as_str())
+            .expect("search_tools result should have content text");
+
+        // The live server's registered tool set is environment-dependent (it
+        // reflects whatever MCP servers happen to be connected on the machine
+        // running this test), so a given query may legitimately match nothing.
+        // Accept either a well-formed "results" payload or the documented
+        // "no matches" sentinel, but reject anything else (malformed JSON,
+        // missing fields).
+        if let Ok(parsed) = serde_json::from_str::<Value>(content_text) {
+            let results = parsed
+                .get("results")
+                .and_then(|r| r.as_array())
+                .expect("search_tools JSON response should have a 'results' array");
+            for entry in results {
+                assert!(
+                    entry.get("tool_name").and_then(|v| v.as_str()).is_some(),
+                    "each search_tools result entry should have a string 'tool_name'"
+                );
+                assert!(
+                    entry.get("server_name").and_then(|v| v.as_str()).is_some(),
+                    "each search_tools result entry should have a string 'server_name'"
+                );
+            }
+        } else {
+            assert!(
+                content_text.to_lowercase().contains("no tools found"),
+                "search_tools should return either JSON results or a 'no tools found' message, got: {}",
+                content_text
+            );
+        }
     });
 
     e2e_test!(e2e_call_get_tool_schema, {
