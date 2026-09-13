@@ -288,6 +288,14 @@ fn parse_local_ts(s: &str) -> Option<chrono::DateTime<chrono::Utc>> {
     Some(local.with_timezone(&chrono::Utc))
 }
 
+/// Renders a UTC timestamp as a local `yymmddhhmm` string -- the exact
+/// inverse of [`parse_local_ts`], so a timestamp shown by `/delegate <id>
+/// [n]` can be pasted straight back into `/recent <n> <yymmddhhmm>` to
+/// anchor a view at that same moment.
+fn format_local_ts(ts: &chrono::DateTime<chrono::Utc>) -> String {
+    ts.with_timezone(&chrono::Local).format("%y%m%d%H%M").to_string()
+}
+
 /// Parses prompt text as a slash command.
 ///
 /// Returns `None` when `text` is not a slash command (a normal prompt),
@@ -1045,27 +1053,38 @@ pub async fn dispatch(
                     // producing real content. Reading the sub-session's
                     // history instead always reflects a live, shifting
                     // window of its latest `tail` messages, exactly like
-                    // `/recent` does for the current session.
+                    // `/recent` does for the current session. Read via
+                    // `get_session` (not `get_messages`) so each message's
+                    // own `message_times` entry is available to stamp the
+                    // echoed line, lockstep with `messages` the same way
+                    // `/recent`'s own previews already use it.
                     match state
                         .session_manager
-                        .get_messages(&drift_core::SessionId(deleg.sub_session_id.0.clone()))
+                        .get_session(&drift_core::SessionId(deleg.sub_session_id.0.clone()))
                         .await
                     {
-                        Ok(messages) if messages.is_empty() => {
+                        Ok(sub_session) if sub_session.messages.is_empty() => {
                             out.push_str("No messages yet.");
                         }
-                        Ok(messages) => {
-                            let start = messages.len().saturating_sub(tail);
+                        Ok(sub_session) => {
+                            let start = sub_session.messages.len().saturating_sub(tail);
                             out.push('\n');
                             out.push_str(
-                                &messages[start..]
+                                &sub_session.messages[start..]
                                     .iter()
-                                    .filter(|m| {
+                                    .enumerate()
+                                    .map(|(i, m)| (start + i, m))
+                                    .filter(|(_, m)| {
                                         !matches!(m, aisdk::core::messages::Message::System(_))
                                     })
-                                    .map(|m| {
+                                    .map(|(i, m)| {
                                         let (role, text) = drift_core::session::preview_of(m);
-                                        format!("[{role}] {text}")
+                                        let ts = sub_session
+                                            .message_times
+                                            .get(i)
+                                            .map(format_local_ts)
+                                            .unwrap_or_else(|| "?".to_string());
+                                        format!("[{ts}] [{role}] {text}")
                                     })
                                     .collect::<Vec<_>>()
                                     .join("\n\n"),
@@ -2714,6 +2733,55 @@ mod tests {
             // The system prompt is never echoed -- it's an implementation
             // detail, not conversation content.
             assert!(!reply.contains("sys prompt"), "unexpected reply: {reply}");
+        }
+
+        #[tokio::test]
+        async fn show_stamps_each_echoed_message_with_its_own_timestamp() {
+            let (state, sid) = test_state();
+            state.session_manager.create_session_with_id(&sid.0, "Test".to_string()).await;
+            let allocated_id = state.session_manager.allocate_delegation_id(&sid).await;
+            let (deleg_id, ..) = state
+                .session_manager
+                .register_delegation(
+                    &sid,
+                    allocated_id,
+                    SessionId("deleg-sub-1".to_string()),
+                    "task".to_string(),
+                    None,
+                )
+                .await;
+            let sub_id = SessionId("deleg-sub-1".to_string());
+            state.session_manager.create_session_with_id(&sub_id.0, "Delegation".to_string()).await;
+            state
+                .session_manager
+                .add_message(&sub_id, Message::Assistant("hello".to_string().into()))
+                .await
+                .unwrap();
+
+            let reply = dispatch(
+                &state,
+                &sid,
+                SlashCommand::Delegate(DelegateCommand::Show {
+                    id: deleg_id,
+                    tail: DEFAULT_DELEGATE_FOCUS_TAIL,
+                    action: None,
+                }),
+                &None,
+                SlashOutputFormat::Chat,
+            )
+            .await;
+
+            // Each echoed line is stamped `[<yymmddhhmm>] [<role>] <text>` --
+            // the same local `yymmddhhmm` shape `/recent`'s own `before`
+            // argument accepts, so a timestamp shown here can be pasted
+            // straight into `/recent <n> <yymmddhhmm>`.
+            let expected_ts = format_local_ts(
+                &state.session_manager.get_session(&sub_id).await.unwrap().message_times[0],
+            );
+            assert!(
+                reply.contains(&format!("[{expected_ts}] [assistant] hello")),
+                "unexpected reply: {reply}"
+            );
         }
 
         #[tokio::test]
