@@ -54,11 +54,13 @@ pub enum TaskCommand {
 }
 
 /// An action to perform on a delegation before echoing its transcript,
-/// parsed from the optional trailing `send <msg>`/`cancel` on
-/// `/delegate <id> send <msg>`/`/delegate <id> cancel`. `n` is never
-/// combined with an action -- an explicit tail count only ever appears on
-/// the bare view form (`/delegate <id> [n]`); `send`/`cancel` always echo
-/// the default [`DEFAULT_DELEGATE_FOCUS_TAIL`] afterward.
+/// parsed from the optional trailing `send <msg>`/`cancel`/`show` on
+/// `/delegate <id> send <msg>`/`/delegate <id> cancel`/`/delegate <id>
+/// show`. `n` is never combined with an action -- an explicit tail count
+/// only ever appears on the bare view form (`/delegate <id> [n]`);
+/// `send`/`cancel`/`show` always echo the default
+/// [`DEFAULT_DELEGATE_FOCUS_TAIL`]-shaped view afterward (`show` doesn't use
+/// `tail` at all -- see its own doc).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DelegateAction {
     /// `send <msg>` — forward `msg` into the delegation's own mailbox, the
@@ -67,6 +69,13 @@ pub enum DelegateAction {
     Send { message: String },
     /// `cancel` — cancel the running delegation.
     Cancel,
+    /// `show` — display the delegation's own full, untruncated original
+    /// prompt plus the single latest message in its sub-session, instead of
+    /// the usual last-`tail`-messages transcript dump. A compact "identity
+    /// card" view for recalling what a delegation was actually asked to do
+    /// and where it currently stands, without scrolling through its whole
+    /// recent history.
+    Show,
 }
 
 /// A parsed `/delegate` subcommand.
@@ -74,19 +83,22 @@ pub enum DelegateAction {
 pub enum DelegateCommand {
     /// `/delegate` — list every delegation this session has started.
     List,
-    /// `/delegate <id> [n]`, `/delegate <id> send <msg>`, or
-    /// `/delegate <id> cancel` — every interaction with one specific
-    /// delegation is this single, self-contained form: no persistent
-    /// "focus"/attach state exists (there is no `/delegate exit`), so a
-    /// plain prompt is never silently redirected into a delegation's
-    /// mailbox -- sending it a message is always the explicit `send <msg>`
-    /// action. `action` runs first (if present), then the last `tail`
-    /// messages of the delegation's own sub-session history are echoed, so
-    /// the caller sees the effect of `send`/`cancel` immediately against
-    /// the real transcript. `tail` defaults to
-    /// [`DEFAULT_DELEGATE_FOCUS_TAIL`] and can only be overridden on the
-    /// bare view form (`/delegate <id> <n>`) -- `send`/`cancel` always use
-    /// the default.
+    /// `/delegate <id> [n]`, `/delegate <id> send <msg>`,
+    /// `/delegate <id> cancel`, or `/delegate <id> show` — every
+    /// interaction with one specific delegation is this single,
+    /// self-contained form: no persistent "focus"/attach state exists
+    /// (there is no `/delegate exit`), so a plain prompt is never silently
+    /// redirected into a delegation's mailbox -- sending it a message is
+    /// always the explicit `send <msg>` action. `action` runs first (if
+    /// present); for `send`/`cancel`/`None` the last `tail` messages of the
+    /// delegation's own sub-session history are then echoed, so the caller
+    /// sees the effect immediately against the real transcript. `show`
+    /// instead displays the original prompt plus the single latest message
+    /// (see [`DelegateAction::Show`]'s doc) -- it does not use `tail` at
+    /// all. `tail` defaults to [`DEFAULT_DELEGATE_FOCUS_TAIL`] and can only
+    /// be overridden on the bare view form (`/delegate <id> <n>`) --
+    /// `send`/`cancel`/`show` always use the default (or, for `show`,
+    /// ignore it entirely).
     Show { id: String, tail: usize, action: Option<DelegateAction> },
 }
 
@@ -166,7 +178,9 @@ fn delegate_usage() -> String {
      /delegate <id> send <msg> — forward <msg> into the delegation's \
      mailbox, then echo its last 16 messages; \
      /delegate <id> cancel — cancel the delegation, then echo its last \
-     16 messages."
+     16 messages; \
+     /delegate <id> show — show the delegation's full original prompt \
+     plus its single latest message."
         .to_string()
 }
 
@@ -184,7 +198,7 @@ fn split_first_word(s: &str) -> (&str, &str) {
     }
 }
 
-/// Parses the optional trailing `send <msg>`/`cancel` action for
+/// Parses the optional trailing `send <msg>`/`cancel`/`show` action for
 /// `/delegate <id> [n ...]`. `rest` is already trimmed and non-empty (the
 /// caller only invokes this once it knows there's more after the id/tail).
 fn parse_delegate_action(rest: &str) -> Result<DelegateAction, String> {
@@ -193,6 +207,7 @@ fn parse_delegate_action(rest: &str) -> Result<DelegateAction, String> {
         "send" if !message.is_empty() => Ok(DelegateAction::Send { message: message.to_string() }),
         "send" => Err(delegate_usage()),
         "cancel" if message.is_empty() => Ok(DelegateAction::Cancel),
+        "show" if message.is_empty() => Ok(DelegateAction::Show),
         _ => Err(delegate_usage()),
     }
 }
@@ -556,10 +571,11 @@ pub fn command_specs() -> Vec<AvailableCommand> {
         .input(AvailableCommandInput::Unstructured(UnstructuredCommandInput::new("[<id>]"))),
         AvailableCommand::new(
             "delegate",
-            "List, view, message, or cancel background delegations started by the delegate tool.",
+            "List, view, message, cancel, or inspect background delegations started by the \
+             delegate tool.",
         )
         .input(AvailableCommandInput::Unstructured(UnstructuredCommandInput::new(
-            "[<id> [n] | <id> send <msg> | <id> cancel]",
+            "[<id> [n] | <id> send <msg> | <id> cancel | <id> show]",
         ))),
         // These three are handled by `crate::plugin_invoke`, not this module
         // (they run before `parse_slash` and, unlike every command above,
@@ -744,14 +760,33 @@ fn render_task_line(task: &drift_core::BackgroundTaskInfo) -> String {
     }
 }
 
+/// Truncates `text` to its first line, then to at most 64 characters of
+/// that line -- shared by [`render_delegation_line`]'s prompt/summary
+/// display so a long or multi-line prompt/result doesn't blow out the
+/// `/delegate` list into a multi-line wall of text per entry (each entry is
+/// meant to be a single, scannable bullet). Appends an ellipsis when either
+/// truncation actually removed something, so it's visible that the full
+/// text is longer than what's shown.
+fn truncate_first_line(text: &str) -> String {
+    let first_line = text.lines().next().unwrap_or("");
+    let truncated_by_newline = first_line.len() != text.len();
+    let mut chars = first_line.chars();
+    let head: String = chars.by_ref().take(64).collect();
+    let truncated_by_length = chars.next().is_some();
+    if truncated_by_newline || truncated_by_length { format!("{head}…") } else { head }
+}
+
 /// Renders one [`drift_core::DelegationInfo`] as a single `/delegate` listing
 /// item, mirroring [`render_task_line`]'s shape: a Markdown bullet with the
 /// delegation id and its sub-session id backtick-quoted, e.g.
-/// `- \`1\` (sub \`20260101-1\`) running, started 2m ago — do the thing`.
-/// Unlike a background task, a `Cancelled` delegation genuinely can reach
-/// here -- [`drift_core::SessionManager::cancel_delegation`] deliberately
-/// keeps the entry (its persisted sub-session is still worth pointing to),
-/// so all four statuses are real, reachable cases.
+/// `- \`1\` (sub \`20260101-1\`) running, started 2m ago — do the thing`. The
+/// prompt/summary is truncated to its first line and 64 characters (see
+/// [`truncate_first_line`]) so a long or multi-line one doesn't turn the
+/// list into a wall of text -- the full text is still available via
+/// `/delegate <id>`. Unlike a background task, a `Cancelled` delegation
+/// genuinely can reach here -- [`drift_core::SessionManager::cancel_delegation`]
+/// deliberately keeps the entry (its persisted sub-session is still worth
+/// pointing to), so all four statuses are real, reachable cases.
 fn render_delegation_line(deleg: &drift_core::DelegationInfo) -> String {
     use drift_core::BackgroundTaskStatus as Status;
     match deleg.status {
@@ -760,7 +795,7 @@ fn render_delegation_line(deleg: &drift_core::DelegationInfo) -> String {
             deleg.id,
             deleg.sub_session_id.0,
             humanize_since(deleg.started_at),
-            deleg.prompt
+            truncate_first_line(&deleg.prompt)
         ),
         Status::Completed | Status::Failed | Status::Cancelled => {
             let status_label = match deleg.status {
@@ -777,7 +812,7 @@ fn render_delegation_line(deleg: &drift_core::DelegationInfo) -> String {
                 deleg.sub_session_id.0,
                 status_label,
                 humanize_since(finished),
-                summary
+                truncate_first_line(summary)
             )
         }
     }
@@ -1008,6 +1043,56 @@ pub async fn dispatch(
                 out
             }
         }
+        SlashCommand::Delegate(DelegateCommand::Show {
+            id,
+            tail,
+            action: Some(DelegateAction::Show),
+        }) => {
+            match state.session_manager.get_delegation(session_id, &id).await {
+                None => format!("No such delegation: {id}."),
+                Some(deleg) => {
+                    let _ = tail; // `show` doesn't use a tail count at all.
+                    let mut out = format!(
+                        "`{id}` (sub `{}`, {:?}).\n\n**Prompt:** {}\n",
+                        deleg.sub_session_id.0, deleg.status, deleg.prompt
+                    );
+                    // The single latest message in the sub-session (not the
+                    // last `tail` messages the other forms dump) -- a
+                    // compact "what is it actually doing right now" glance,
+                    // distinct from the full recent-history view.
+                    match state
+                        .session_manager
+                        .get_session(&drift_core::SessionId(deleg.sub_session_id.0.clone()))
+                        .await
+                    {
+                        Ok(sub_session) => {
+                            let latest =
+                                sub_session.messages.iter().enumerate().rev().find(|(_, m)| {
+                                    !matches!(m, aisdk::core::messages::Message::System(_))
+                                });
+                            match latest {
+                                Some((i, m)) => {
+                                    let (role, text) = drift_core::session::preview_of(m);
+                                    let ts = sub_session
+                                        .message_times
+                                        .get(i)
+                                        .map(format_local_ts)
+                                        .unwrap_or_else(|| "?".to_string());
+                                    out.push_str(&format!("\n**Latest:** [{ts}] [{role}] {text}"));
+                                }
+                                None => out.push_str("\nNo messages yet."),
+                            }
+                        }
+                        Err(e) => {
+                            out.push_str(&format!(
+                                "\nFailed to read delegation sub-session history: {e}"
+                            ));
+                        }
+                    }
+                    out
+                }
+            }
+        }
         SlashCommand::Delegate(DelegateCommand::Show { id, tail, action }) => {
             match state.session_manager.get_delegation(session_id, &id).await {
                 None => format!("No such delegation: {id}."),
@@ -1035,6 +1120,9 @@ pub async fn dispatch(
                                 Ok(()) => out.push_str(&format!("Cancelled `{id}`.\n")),
                                 Err(e) => out.push_str(&format!("Failed to cancel `{id}`: {e}.\n")),
                             }
+                        }
+                        Some(DelegateAction::Show) => {
+                            unreachable!("handled by the dedicated Show-action arm above")
                         }
                         None => {}
                     }
@@ -1478,6 +1566,24 @@ mod tests {
         assert!(matches!(parse_slash("/delegate deleg-1 cancel now"), Some(Err(_))));
         // An explicit tail count is not accepted before `cancel` either.
         assert!(matches!(parse_slash("/delegate deleg-1 5 cancel"), Some(Err(_))));
+    }
+
+    #[test]
+    fn parse_slash_delegate_show_action() {
+        assert!(matches!(
+            parse_slash("/delegate deleg-1 show"),
+            Some(Ok(SlashCommand::Delegate(DelegateCommand::Show {
+                id,
+                tail,
+                action: Some(DelegateAction::Show),
+            }))) if id == "deleg-1" && tail == DEFAULT_DELEGATE_FOCUS_TAIL
+        ));
+        // Trailing garbage after "show" is a usage error, not silently
+        // ignored.
+        assert!(matches!(parse_slash("/delegate deleg-1 show now"), Some(Err(_))));
+        // An explicit tail count is not accepted before `show` either --
+        // same rule as `send`/`cancel`.
+        assert!(matches!(parse_slash("/delegate deleg-1 5 show"), Some(Err(_))));
     }
 
     #[test]
@@ -3071,6 +3177,114 @@ mod tests {
             assert_eq!(reply, "No such delegation: deleg-999.");
         }
 
+        #[tokio::test]
+        async fn show_action_displays_the_full_original_prompt_and_the_latest_message() {
+            let (state, sid) = test_state();
+            state.session_manager.create_session_with_id(&sid.0, "Test".to_string()).await;
+            let allocated_id = state.session_manager.allocate_delegation_id(&sid).await;
+            let long_prompt = format!("{}\nsecond line kept in full", "a".repeat(100));
+            let (deleg_id, ..) = state
+                .session_manager
+                .register_delegation(
+                    &sid,
+                    allocated_id,
+                    SessionId("deleg-sub-1".to_string()),
+                    long_prompt.clone(),
+                    None,
+                )
+                .await;
+            let sub_id = SessionId("deleg-sub-1".to_string());
+            state.session_manager.create_session_with_id(&sub_id.0, "Delegation".to_string()).await;
+            state
+                .session_manager
+                .add_message(&sub_id, Message::Assistant("older message".to_string().into()))
+                .await
+                .unwrap();
+            state
+                .session_manager
+                .add_message(&sub_id, Message::Assistant("newest message".to_string().into()))
+                .await
+                .unwrap();
+
+            let reply = dispatch(
+                &state,
+                &sid,
+                SlashCommand::Delegate(DelegateCommand::Show {
+                    id: deleg_id,
+                    tail: DEFAULT_DELEGATE_FOCUS_TAIL,
+                    action: Some(DelegateAction::Show),
+                }),
+                &None,
+                SlashOutputFormat::Chat,
+            )
+            .await;
+
+            // The full, untruncated original prompt must appear -- unlike
+            // the `/delegate` list view, `show` never truncates it.
+            assert!(reply.contains(&long_prompt), "must show the full prompt verbatim: {reply}");
+            // Only the single latest message, not the older one too.
+            assert!(reply.contains("newest message"), "unexpected reply: {reply}");
+            assert!(
+                !reply.contains("older message"),
+                "must show only the single latest message, not the full tail: {reply}"
+            );
+        }
+
+        #[tokio::test]
+        async fn show_action_on_a_sub_session_with_no_messages_yet_reports_that() {
+            let (state, sid) = test_state();
+            state.session_manager.create_session_with_id(&sid.0, "Test".to_string()).await;
+            let allocated_id = state.session_manager.allocate_delegation_id(&sid).await;
+            let (deleg_id, ..) = state
+                .session_manager
+                .register_delegation(
+                    &sid,
+                    allocated_id,
+                    SessionId("deleg-sub-1".to_string()),
+                    "task".to_string(),
+                    None,
+                )
+                .await;
+            state
+                .session_manager
+                .create_session_with_id("deleg-sub-1", "Delegation".to_string())
+                .await;
+
+            let reply = dispatch(
+                &state,
+                &sid,
+                SlashCommand::Delegate(DelegateCommand::Show {
+                    id: deleg_id,
+                    tail: DEFAULT_DELEGATE_FOCUS_TAIL,
+                    action: Some(DelegateAction::Show),
+                }),
+                &None,
+                SlashOutputFormat::Chat,
+            )
+            .await;
+
+            assert!(reply.contains("No messages yet."), "unexpected reply: {reply}");
+            assert!(reply.contains("task"), "must still show the original prompt: {reply}");
+        }
+
+        #[tokio::test]
+        async fn show_action_on_unknown_id_reports_failure_not_a_panic() {
+            let (state, sid) = test_state();
+            let reply = dispatch(
+                &state,
+                &sid,
+                SlashCommand::Delegate(DelegateCommand::Show {
+                    id: "deleg-999".to_string(),
+                    tail: DEFAULT_DELEGATE_FOCUS_TAIL,
+                    action: Some(DelegateAction::Show),
+                }),
+                &None,
+                SlashOutputFormat::Chat,
+            )
+            .await;
+            assert_eq!(reply, "No such delegation: deleg-999.");
+        }
+
         #[test]
         fn render_delegation_line_shows_running_and_finished_forms() {
             let (info, _token, _rx, _queue) = DelegationInfo::new(
@@ -3082,6 +3296,52 @@ mod tests {
             let line = render_delegation_line(&info);
             assert!(line.starts_with("- `deleg-1` (sub `deleg-sub-1`) running"), "got: {line}");
             assert!(line.contains("do the thing"));
+        }
+
+        #[test]
+        fn render_delegation_line_truncates_a_long_multi_line_prompt() {
+            let long_first_line = "a".repeat(100);
+            let prompt = format!("{long_first_line}\nsecond line should never appear");
+            let (mut info, ..) = DelegationInfo::new(
+                "deleg-1".to_string(),
+                SessionId("deleg-sub-1".to_string()),
+                prompt,
+                None,
+            );
+            let line = render_delegation_line(&info);
+            assert!(
+                line.contains(&format!("{}…", "a".repeat(64))),
+                "must truncate to the first 64 chars of the first line: {line}"
+            );
+            assert!(
+                !line.contains("second line should never appear"),
+                "must never show anything past the first line: {line}"
+            );
+
+            // A finished delegation's result_summary is truncated the same
+            // way when it's the long/multi-line one being shown.
+            info.status = drift_core::BackgroundTaskStatus::Completed;
+            info.result_summary =
+                Some(format!("{}\nsecond summary line should never appear", "b".repeat(100)));
+            let line = render_delegation_line(&info);
+            assert!(
+                line.contains(&format!("{}…", "b".repeat(64))),
+                "must truncate a long finished result_summary too: {line}"
+            );
+            assert!(!line.contains("second summary line should never appear"));
+        }
+
+        #[test]
+        fn render_delegation_line_leaves_a_short_single_line_prompt_untouched() {
+            let (info, ..) = DelegationInfo::new(
+                "deleg-1".to_string(),
+                SessionId("deleg-sub-1".to_string()),
+                "short prompt".to_string(),
+                None,
+            );
+            let line = render_delegation_line(&info);
+            assert!(line.contains("short prompt"), "got: {line}");
+            assert!(!line.contains('…'), "must not add an ellipsis when nothing was cut: {line}");
         }
     }
 }
