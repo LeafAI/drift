@@ -2409,8 +2409,14 @@ impl AcpServer {
 
         state.memory.new_session(&cwd, &session.id.0).await;
 
-        // Inject the active agent's system prompt with layered memory.
-        let tool_docs = state.tool_registry.generate_tool_documentation();
+        // Inject the active agent's system prompt with layered memory. Tool
+        // documentation is synced to the provider lazily, at the first
+        // actual generation call (see `call_provider`'s doc) rather than
+        // here via a standalone `provider.lock().await` -- the default
+        // provider is shared across every session with no explicit
+        // override, so locking it here would contend with another
+        // session's already-running turn for no reason: this handler
+        // doesn't generate anything itself.
         let full_system_prompt = Self::build_default_system_prompt(&state).await;
         state
             .session_manager
@@ -2420,10 +2426,6 @@ impl AcpServer {
             )
             .await
             .ok();
-        // Pass tool docs to the provider for separate cached system block.
-        let session_id = DriftSessionId(session.id.0.clone());
-        let provider = Self::effective_provider(&state, &session_id).await;
-        provider.lock().await.set_tool_documentation(tool_docs);
         info!("Creating new session: {}", session.id.0);
 
         run_session_start_hook(&state.hooks, &DriftSessionId(session.id.0.clone()), "new").await;
@@ -2501,12 +2503,19 @@ impl AcpServer {
     /// recent turn crashed (process killed, panic) before reaching the
     /// end-of-turn `save_messages` call restores with only whatever had been
     /// persisted before that — possibly no system message at all, if the
-    /// crash happened within the session's first turn. Always (re-)passes
-    /// tool documentation to the provider regardless, since that binding is
-    /// process-local state that is never persisted.
+    /// crash happened within the session's first turn.
+    ///
+    /// Deliberately does NOT touch the provider's tool-documentation binding
+    /// (previously did, via its own `provider.lock().await`): that binding
+    /// is re-synced on every actual generation call instead (see
+    /// `call_provider`'s doc), so doing it here too would only add a second,
+    /// redundant contender for the same provider mutex an already-running
+    /// turn holds locked for its entire LLM HTTP round-trip -- this function
+    /// runs unconditionally on every `session/prompt`, including ones that
+    /// turn out to be slash commands and never reach a provider call at all,
+    /// so contending for that lock here made every such request visibly
+    /// stall behind an unrelated in-flight generation.
     async fn ensure_system_message(state: &ServerState, session_id: &DriftSessionId) {
-        let tool_docs = state.tool_registry.generate_tool_documentation();
-
         let has_system = state
             .session_manager
             .get_messages(session_id)
@@ -2533,8 +2542,6 @@ impl AcpServer {
                 .await
                 .ok();
         }
-        let provider = Self::effective_provider(state, session_id).await;
-        provider.lock().await.set_tool_documentation(tool_docs);
     }
 
     /// Replaces `session_id`'s active system prompt with `new_prompt`, for
@@ -3066,17 +3073,23 @@ impl AcpServer {
                         .await;
                 }
                 // Inject the active agent's system prompt for both branches.
+                // Tool documentation is synced to the provider lazily, at
+                // the first actual generation call (see `call_provider`'s
+                // doc), NOT here via a standalone `provider.lock().await`:
+                // this whole branch runs unconditionally before this
+                // request is even known to be a slash command (the
+                // interception below hasn't run yet), so locking the
+                // provider here would make e.g. `/delegate` contend for the
+                // same mutex an already-running turn holds locked for its
+                // entire LLM HTTP round-trip -- visibly stalling a command
+                // that was never going to touch the provider at all.
                 let layout = project_layout();
-                let tool_docs = state.tool_registry.generate_tool_documentation();
                 let full = format!("{}\n\n{layout}", state.system_prompt);
                 state
                     .session_manager
                     .add_message(&session_id, Message::System(full.as_str().into()))
                     .await
                     .ok();
-                // Pass tool docs to the provider for separate cached system block.
-                let provider = Self::effective_provider(&state, &session_id).await;
-                provider.lock().await.set_tool_documentation(tool_docs);
             } else {
                 // Restored from disk: a turn that crashed before its
                 // end-of-turn `save_messages` call can leave `messages.json`
@@ -7474,8 +7487,25 @@ impl AcpServer {
         tool_list: aisdk::core::tools::ToolList,
         stream_sink: &Option<tokio::sync::mpsc::UnboundedSender<drift_provider::StreamDelta>>,
     ) -> drift_provider::DriftProviderResult<drift_provider::GenerateResponse> {
+        // Computed before acquiring the provider lock below -- pure
+        // in-memory string building over the (already-registered) tool
+        // list, no I/O and no lock of its own -- so it never contends with
+        // whatever else might be waiting on that lock.
+        let tool_docs = state.tool_registry.generate_tool_documentation();
         let provider = Self::effective_provider(state, session_id).await;
         let mut provider = provider.lock().await;
+        // Synced here, at the same lock acquisition generation itself
+        // needs, rather than via a separate standalone
+        // `provider.lock().await` earlier in the turn (the previous
+        // behavior of `ensure_system_message` and the session-creation
+        // paths): that earlier acquisition contended for the *same* mutex
+        // an already-running turn holds for its entire LLM HTTP
+        // round-trip, which made every subsequent `session/prompt` --
+        // including slash commands, e.g. `/delegate`, which never reach
+        // this function at all -- visibly stall until the in-flight
+        // generation completed, even though only the actual generation
+        // itself needs this lock.
+        provider.set_tool_documentation(tool_docs);
         match stream_sink {
             Some(sink) => {
                 provider
@@ -7859,8 +7889,10 @@ impl AcpServer {
                 if tool_list.tools.lock().unwrap().is_empty() { None } else { Some(tool_list) };
 
             let response = {
+                let tool_docs = state.tool_registry.generate_tool_documentation();
                 let provider = Self::effective_provider(state, session_id).await;
                 let mut provider = provider.lock().await;
+                provider.set_tool_documentation(tool_docs);
                 provider.generate_text_with_tools(messages, tools_option).await?
             };
 
@@ -8154,9 +8186,11 @@ impl AcpServer {
         let tools_option =
             if tool_list.tools.lock().unwrap().is_empty() { None } else { Some(tool_list) };
 
+        let tool_docs = state.tool_registry.generate_tool_documentation();
         let provider = Self::effective_provider(state, session_id).await;
         let provider_result = tokio::time::timeout(Duration::from_secs(timeout_secs), async {
             let mut provider = provider.lock().await;
+            provider.set_tool_documentation(tool_docs);
             provider.generate_text_with_tools(messages, tools_option).await
         })
         .await;
@@ -15405,6 +15439,52 @@ steps:
             elapsed < Duration::from_millis(1500),
             "Timeout should fire in ~1s, took {:?}",
             elapsed
+        );
+    }
+
+    /// Regression test for a real ACP-mode responsiveness bug: `handle_
+    /// prompt_request` used to call `ensure_system_message` unconditionally
+    /// on every `session/prompt` -- including one that turns out to be a
+    /// slash command like `/delegate`, resolved later in the same handler --
+    /// and that function took its own standalone `provider.lock().await`
+    /// just to sync tool documentation. Since the default provider is a
+    /// single `Arc<Mutex<dyn TextGenerator>>` shared by every session with
+    /// no explicit override, and an already-running turn holds that exact
+    /// mutex locked for its entire LLM HTTP round-trip (`call_provider`),
+    /// this made `ensure_system_message` -- and therefore the whole
+    /// `session/prompt` handler, including a slash command that never
+    /// touches the provider at all -- block for as long as that unrelated
+    /// turn's generation call was in flight.
+    ///
+    /// Simulated here by holding the provider's own lock (as a real
+    /// in-flight generation would) and proving `ensure_system_message`
+    /// still resolves immediately rather than waiting on it.
+    #[tokio::test]
+    async fn ensure_system_message_does_not_block_on_an_in_flight_provider_lock() {
+        let provider: Arc<Mutex<dyn TextGenerator>> =
+            Arc::new(Mutex::new(MockProvider::new(vec![])));
+        let state = make_state_with_parts(
+            provider.clone(),
+            Arc::new(ToolRegistry::new()),
+            Arc::new(McpClientManager::new()),
+        );
+        let session_id = DriftSessionId("ensure-system-message-lock-test".to_string());
+        state.session_manager.create_session_with_id(&session_id.0, "t".to_string()).await;
+
+        let _held = provider.lock().await;
+
+        // If `ensure_system_message` incorrectly took its own
+        // `provider.lock().await` (the bug this guards against), this would
+        // hang until `_held` is dropped -- the timeout turns that hang into
+        // a clear test failure instead of the whole suite stalling.
+        let call = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            AcpServer::ensure_system_message(&state, &session_id),
+        )
+        .await;
+        assert!(
+            call.is_ok(),
+            "ensure_system_message must not block on another session's in-flight provider lock"
         );
     }
 
