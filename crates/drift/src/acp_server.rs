@@ -447,9 +447,12 @@ pub struct ServerState {
     /// or tests) -- treated as "no client-side capabilities".
     pub client_capabilities: Arc<tokio::sync::RwLock<Option<ClientCapabilities>>>,
     /// Arbitrary client-defined extension tools declared in the
-    /// `initialize` request's `_meta.clientTools` array (names all start
-    /// with `_`, ACP's extension-method namespace). Surfaced to the model
-    /// alongside the canonical client tools and invoked via `ExtRequest`.
+    /// `initialize` request's `clientCapabilities._meta.clientTools` array
+    /// (falling back to the request's own top-level `_meta.clientTools` --
+    /// see `handle_initialize`'s doc for why both are checked). Names all
+    /// start with `_`, ACP's extension-method namespace. Surfaced to the
+    /// model alongside the canonical client tools and invoked via
+    /// `ExtRequest`.
     pub client_ext_tools: Arc<tokio::sync::RwLock<Vec<drift_tools::ClientExtTool>>>,
     /// Live recurring `schedule_wakeup` chains per session, so a repeated
     /// recurring call with the same interval merges into the existing chain
@@ -1869,6 +1872,25 @@ impl AcpServer {
         crate::acp_ws::serve(addr, secret, state).await
     }
 
+    /// Resolves which `_meta` map an `initialize` request's declared
+    /// `clientTools` array should be parsed from (see
+    /// [`drift_tools::parse_client_ext_tools`]).
+    ///
+    /// `clientCapabilities._meta` is checked FIRST -- that is where the
+    /// reference `acp-go-sdk` actually places it
+    /// (`InitializeRequest.ClientCapabilities.Meta`), confirmed against a
+    /// real client (`agents/commands/acp.go`) sending exactly that shape --
+    /// with a fallback to the request's own top-level `_meta` for any
+    /// client that instead follows this crate's originally documented (but
+    /// apparently never-exercised-by-a-real-client) convention. Both are
+    /// the same `Meta = serde_json::Map<String, serde_json::Value>` type,
+    /// so no conversion is needed either way.
+    fn client_ext_tools_meta_source(
+        req: &InitializeRequest,
+    ) -> Option<&serde_json::Map<String, serde_json::Value>> {
+        req.client_capabilities.meta.as_ref().or(req.meta.as_ref())
+    }
+
     /// Handles initialize request.
     async fn handle_initialize(
         state: ServerState,
@@ -1882,7 +1904,8 @@ impl AcpServer {
         // (canonical fs_*/terminal_* plus `_`-prefixed extension tools) are
         // surfaced to the model in `build_llm_tool_list`.
         *state.client_capabilities.write().await = Some(req.client_capabilities.clone());
-        let ext_tools = drift_tools::parse_client_ext_tools(req.meta.as_ref());
+        let ext_tools =
+            drift_tools::parse_client_ext_tools(Self::client_ext_tools_meta_source(&req));
         if !ext_tools.is_empty() {
             info!(
                 "Client declared {} extension tool(s): {}",
@@ -12310,6 +12333,137 @@ steps:
             }
             _ => panic!("Expected System message at index 0"),
         }
+    }
+
+    // ========================================================================
+    // `initialize` client-declared extension-tools `_meta` resolution
+    // ========================================================================
+    //
+    // Regression coverage for a real interop bug: the reference
+    // `acp-go-sdk` places a client's declared `clientTools` array under
+    // `clientCapabilities._meta.clientTools`, but `handle_initialize` used
+    // to only ever look at the request's own top-level `_meta.clientTools`
+    // -- a path no real client actually sent, so `client_ext_tools` was
+    // always empty regardless of session state, config, or anything else.
+
+    fn init_request_with_meta(
+        meta: Option<serde_json::Map<String, serde_json::Value>>,
+    ) -> InitializeRequest {
+        InitializeRequest::new(1.into()).meta(meta)
+    }
+
+    fn init_request_with_capability_meta(
+        meta: Option<serde_json::Map<String, serde_json::Value>>,
+    ) -> InitializeRequest {
+        InitializeRequest::new(1.into()).client_capabilities(
+            agent_client_protocol::schema::v1::ClientCapabilities::new().meta(meta),
+        )
+    }
+
+    fn client_tools_meta(names: &[&str]) -> serde_json::Map<String, serde_json::Value> {
+        let mut meta = serde_json::Map::new();
+        meta.insert(
+            "clientTools".to_string(),
+            serde_json::Value::Array(
+                names.iter().map(|n| serde_json::json!({ "name": n, "description": "" })).collect(),
+            ),
+        );
+        meta
+    }
+
+    #[test]
+    fn client_ext_tools_meta_source_prefers_client_capabilities_meta() {
+        // This is the real client shape (acp-go-sdk): clientTools lives
+        // under clientCapabilities._meta, not the request's own top-level
+        // _meta.
+        let req = init_request_with_capability_meta(Some(client_tools_meta(&["_screenshot"])));
+        let resolved = AcpServer::client_ext_tools_meta_source(&req);
+        let tools = drift_tools::parse_client_ext_tools(resolved);
+        assert_eq!(tools.len(), 1, "must resolve clientTools from clientCapabilities._meta");
+        assert_eq!(tools[0].name, "_screenshot");
+    }
+
+    #[test]
+    fn client_ext_tools_meta_source_falls_back_to_top_level_meta() {
+        // A client following the alternate (top-level _meta) placement must
+        // still work.
+        let req = init_request_with_meta(Some(client_tools_meta(&["_legacy"])));
+        let resolved = AcpServer::client_ext_tools_meta_source(&req);
+        let tools = drift_tools::parse_client_ext_tools(resolved);
+        assert_eq!(tools.len(), 1, "must fall back to the request's own top-level _meta");
+        assert_eq!(tools[0].name, "_legacy");
+    }
+
+    #[test]
+    fn client_ext_tools_meta_source_prefers_capabilities_meta_when_both_present() {
+        let mut req = init_request_with_capability_meta(Some(client_tools_meta(&["_from_caps"])));
+        req.meta = Some(client_tools_meta(&["_from_top_level"]));
+        let resolved = AcpServer::client_ext_tools_meta_source(&req);
+        let tools = drift_tools::parse_client_ext_tools(resolved);
+        assert_eq!(tools.len(), 1);
+        assert_eq!(
+            tools[0].name, "_from_caps",
+            "clientCapabilities._meta must win when both are present"
+        );
+    }
+
+    #[test]
+    fn client_ext_tools_meta_source_is_none_when_neither_present() {
+        let req = init_request_with_meta(None);
+        assert!(AcpServer::client_ext_tools_meta_source(&req).is_none());
+    }
+
+    #[tokio::test]
+    async fn handle_initialize_populates_client_ext_tools_from_client_capabilities_meta() {
+        let responses = vec![];
+        let mock = MockProvider::new(responses);
+        let provider: Arc<tokio::sync::Mutex<dyn TextGenerator>> =
+            Arc::new(tokio::sync::Mutex::new(mock));
+
+        let state = ServerState {
+            provider,
+            tool_registry: Arc::new(ToolRegistry::new()),
+            mcp_client_manager: Arc::new(McpClientManager::new()),
+            session_manager: make_session_manager(),
+            acp_binding: make_acp_binding(),
+            workflow_definition: None,
+            preload_session_id: None,
+            stream: false,
+            compaction: CompactionConfig::default(),
+            context_window: 0,
+            cancellations: Default::default(),
+            connections: Default::default(),
+            turn_timeout: None,
+            model: std::sync::Arc::new(tokio::sync::RwLock::new(String::new())),
+            api_key_suffix: std::sync::Arc::new(tokio::sync::RwLock::new(None)),
+            permissions: Default::default(),
+            system_prompt: String::new(),
+            memory: MemoryBinding::empty(),
+            tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+            hooks: Default::default(),
+            requires_reasoning_content_field: false,
+            default_tool_timeout: Duration::from_secs(30),
+            client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
+            client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            active_wakeups: Default::default(),
+            provider_overrides: Default::default(),
+            config: std::sync::Arc::new(crate::config::DriftConfig::default()),
+        };
+
+        // Real-client shape: clientTools under clientCapabilities._meta.
+        let req = init_request_with_capability_meta(Some(client_tools_meta(&["_screenshot"])));
+        let ext_tools =
+            drift_tools::parse_client_ext_tools(AcpServer::client_ext_tools_meta_source(&req));
+        *state.client_ext_tools.write().await = ext_tools;
+
+        let declared = state.client_ext_tools.read().await.clone();
+        assert_eq!(
+            declared.len(),
+            1,
+            "handle_initialize's resolution must populate client_ext_tools from \
+             clientCapabilities._meta, matching the real acp-go-sdk client shape"
+        );
+        assert_eq!(declared[0].name, "_screenshot");
     }
 
     // ========================================================================

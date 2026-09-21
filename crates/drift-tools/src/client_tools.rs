@@ -13,11 +13,14 @@
 //!   `fs_read_text_file`), a JSON schema mirroring the spec request's
 //!   fields, and the capability that gates it.
 //! - Arbitrary, client-defined tools are declared by the client in the
-//!   `initialize` request's `_meta.clientTools` array and invoked via
-//!   ACP's extension-method mechanism (`ExtRequest`). Their names MUST
-//!   start with `_` -- this is not a drift-private convention but ACP's
-//!   own rule for extension method names, which doubles as drift's
-//!   conflict namespace: no built-in or MCP tool name starts with `_`.
+//!   `initialize` request's `clientCapabilities._meta.clientTools` array
+//!   (per the reference `acp-go-sdk`'s actual placement; a top-level
+//!   `_meta.clientTools` on the request itself is also accepted as a
+//!   fallback -- see `parse_client_ext_tools`'s doc) and invoked via ACP's
+//!   extension-method mechanism (`ExtRequest`). Their names MUST start with
+//!   `_` -- this is not a drift-private convention but ACP's own rule for
+//!   extension method names, which doubles as drift's conflict namespace:
+//!   no built-in or MCP tool name starts with `_`.
 //!
 //! Conflict management is deterministic and three-layered: (1) built-in
 //! `ToolRegistry` tools always win (a client tool is only consulted for a
@@ -240,11 +243,17 @@ fn default_ext_tool_schema() -> serde_json::Value {
     serde_json::json!({ "type": "object", "additionalProperties": true })
 }
 
-/// Parses the `_meta.clientTools` array from an `initialize` request's
-/// `_meta`, keeping only well-formed entries whose names start with `_`
-/// (ACP's extension-method namespace -- also drift's conflict guarantee,
-/// since no built-in or MCP tool name starts with `_`). Malformed entries
-/// are logged and skipped rather than failing initialization.
+/// Parses a `clientTools` array out of an `initialize` request's `_meta`
+/// map, keeping only well-formed entries whose names start with `_` (ACP's
+/// extension-method namespace -- also drift's conflict guarantee, since no
+/// built-in or MCP tool name starts with `_`). Malformed entries are logged
+/// and skipped rather than failing initialization.
+///
+/// Callers should pass `clientCapabilities._meta` (where the reference
+/// `acp-go-sdk` actually places `clientTools`), falling back to the
+/// request's own top-level `_meta` for a client following the alternate
+/// placement -- see `handle_initialize`'s call site in `drift`'s
+/// `acp_server.rs` for the exact fallback order.
 pub fn parse_client_ext_tools(
     meta: Option<&serde_json::Map<String, serde_json::Value>>,
 ) -> Vec<ClientExtTool> {
