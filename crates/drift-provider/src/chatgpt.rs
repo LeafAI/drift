@@ -105,15 +105,28 @@ impl ChatGptClient {
         })
     }
 
-    async fn add_headers(
+    /// Fetches (and refreshes, if needed) the bearer credential for this
+    /// client. Split out from header application so a single credential
+    /// fetch can be reused across every `send_with_retry` attempt within
+    /// one call -- the credential doesn't change mid-retry-loop, only the
+    /// transport attempt does.
+    async fn credential(
+        &self,
+        http_client: &reqwest::Client,
+    ) -> DriftProviderResult<crate::chatgpt_auth::ChatGptCredential> {
+        crate::chatgpt_auth::load_or_refresh_credential(&self.auth_json_path, http_client).await
+    }
+
+    /// Applies auth/identity headers to `req`, given an already-fetched
+    /// credential. Synchronous (unlike fetching the credential itself) so
+    /// it can be called fresh inside `send_with_retry`'s rebuild closure
+    /// on every attempt -- `reqwest::RequestBuilder` is consumed by
+    /// `.send()` and can't be cloned/reused across retries.
+    fn add_headers(
         &self,
         req: reqwest::RequestBuilder,
-        http_client: &reqwest::Client,
-    ) -> DriftProviderResult<reqwest::RequestBuilder> {
-        let credential =
-            crate::chatgpt_auth::load_or_refresh_credential(&self.auth_json_path, http_client)
-                .await?;
-
+        credential: &crate::chatgpt_auth::ChatGptCredential,
+    ) -> reqwest::RequestBuilder {
         // Content-Type is deliberately NOT set here: the caller already
         // attaches the JSON body via `RequestBuilder::json(...)`, which
         // sets `Content-Type: application/json` itself. `reqwest`'s own
@@ -132,8 +145,7 @@ impl ChatGptClient {
         if let Some(account_id) = credential.account_id.as_deref() {
             req = req.header("chatgpt-account-id", account_id);
         }
-        req = self.custom_headers.iter().fold(req, |r, (k, v)| r.header(k, v));
-        Ok(req)
+        self.custom_headers.iter().fold(req, |r, (k, v)| r.header(k, v))
     }
 
     /// Builds the OpenAI Responses API request body for this turn.
@@ -236,12 +248,25 @@ impl ChatGptClient {
         let request = self.build_request(messages, tools, true);
         let url = self.responses_url();
         let client = self.build_http_client()?;
+        // Fetched once per call, not per retry attempt -- see
+        // `credential`'s doc for why this is safe and correct.
+        let credential = self.credential(&client).await?;
 
-        let req = self.add_headers(client.post(&url).json(&request), &client).await?;
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| DriftProviderError::InitializationError(format!("HTTP error: {e}")))?;
+        // Retries a transient transport-level failure (DNS hiccup, TCP
+        // connect refused/reset, connection timeout -- reqwest's own
+        // `Kind::Request`, rendered as "error sending request for url
+        // (...)") with backoff before giving up. Previously this client
+        // called `.send()` directly with no retry at all, unlike drift's
+        // other native HTTP clients (`anthropic_native`, `anthropic_compat`)
+        // which already route every request through this same helper --
+        // an omission that turned a one-off network blip into a hard turn
+        // failure every time, observed recurring multiple times per
+        // session in practice.
+        let resp = crate::retry::send_with_retry(&crate::RetryConfig::default(), || {
+            self.add_headers(client.post(&url).json(&request), &credential)
+        })
+        .await
+        .map_err(|e| DriftProviderError::InitializationError(format!("HTTP error: {e}")))?;
 
         let status = resp.status();
         let model_used = request.model.clone();
@@ -667,6 +692,62 @@ fn parse_next_sse_event(buffer: &mut Vec<u8>) -> Option<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Regression: `generate_text_with_tools_streaming` previously called
+    /// `.send()` directly with no retry at all, unlike drift's other
+    /// native HTTP clients -- a one-off transport-level hiccup (DNS
+    /// glitch, TCP connect refused/reset, connection timeout; reqwest's
+    /// own `Kind::Request`, rendered as "error sending request for url
+    /// (...)") turned into a hard turn failure every time instead of
+    /// being retried, observed recurring multiple times per session in
+    /// practice. Connecting to a closed local port is a reliable, fast way
+    /// to force exactly that class of failure (connection refused) without
+    /// depending on real network flakiness. This asserts the retry path is
+    /// actually exercised (multiple attempts observed via elapsed time),
+    /// not just that the call eventually errors.
+    #[tokio::test]
+    async fn generate_text_with_tools_streaming_retries_transport_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let auth_path = dir.path().join("chatgpt_auth.json");
+        std::fs::write(
+            &auth_path,
+            r#"{
+                "access_token": "acctok",
+                "refresh_token": "reftok",
+                "id_token": "idtok",
+                "account_id": "acct-1",
+                "last_refresh": "2026-01-01T00:00:00Z"
+            }"#,
+        )
+        .unwrap();
+        // Bind then immediately drop: the port becomes a reliable "nobody's
+        // listening here" target, so a connection attempt fails fast with
+        // `ECONNREFUSED` (a transport-level error, not an HTTP response) --
+        // the same class of failure retried in production.
+        let port = {
+            let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let client =
+            ChatGptClient::new(format!("http://127.0.0.1:{port}"), "gpt-5".into(), auth_path);
+
+        let messages = vec![Message::User("hi".into())];
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let start = std::time::Instant::now();
+        let result = client.generate_text_with_tools_streaming(&messages, None, tx).await;
+
+        assert!(result.is_err(), "connecting to a closed port must fail");
+        // Default retry config backs off 100ms/200ms/400ms between up to 3
+        // retries (see `RetryConfig::default`); even allowing for
+        // scheduling slack, a single unretried attempt would return in low
+        // single-digit milliseconds, while actually retrying forces this
+        // well past the first backoff step.
+        assert!(
+            start.elapsed() >= std::time::Duration::from_millis(90),
+            "expected at least one retry backoff to have elapsed, took {:?}",
+            start.elapsed()
+        );
+    }
 
     #[test]
     fn parse_next_sse_event_single() {
