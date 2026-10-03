@@ -146,13 +146,18 @@ pub fn is_rate_limited(err: &DriftProviderError) -> bool {
 ///   during a long delegation turn, surfacing as `API error: None - Failed
 ///   to read response: error decoding response body` and killing the
 ///   whole delegation on a one-off network blip.
+/// - **no status at all**, when the failure is `reqwest_eventsource`'s own
+///   `StreamEnded` ("the SSE connection closed before a terminal event
+///   arrived") -- see [`is_stream_ended_without_terminal_event`] -- another
+///   connection-level hiccup with no HTTP response to carry a status on,
+///   same category as a body-read failure.
 ///
 /// `429` is deliberately excluded: it has its own dedicated backoff path
 /// (`is_rate_limited` + the opt-in `{429}` nudge), which retries with a
 /// delay rather than immediately.
 pub fn is_transient(err: &DriftProviderError) -> bool {
     let Some(status) = http_status(err) else {
-        return is_body_read_failure(err);
+        return is_body_read_failure(err) || is_stream_ended_without_terminal_event(err);
     };
     if matches!(
         status,
@@ -186,6 +191,36 @@ fn is_body_read_failure(err: &DriftProviderError) -> bool {
         err,
         DriftProviderError::AiSdkError(AiSdkError::ApiError { status_code: None, details })
             if details.starts_with("Failed to read response:")
+    )
+}
+
+/// Returns true when `err` is a mid-stream failure whose underlying cause
+/// was `reqwest_eventsource::Error::StreamEnded` -- the SSE connection
+/// closed (the server dropped it, a proxy reset it, a load balancer
+/// recycled the connection, ...) before a terminal event (`[DONE]`, a
+/// `response.completed` event, or an explicit error event) ever arrived.
+/// This has no HTTP status of its own (it's a transport-level observation,
+/// not a rejection the provider sent), so it reaches drift as a `status_code:
+/// None` failure -- `drain_stream` wraps any no-status stream failure as
+/// `DriftProviderError::InitializationError`, not `AiSdkError::ApiError`,
+/// so this can't be folded into [`is_body_read_failure`]'s pattern despite
+/// being the same category of hiccup: a stream that was progressing
+/// normally got cut off by the transport, not something the request itself
+/// did wrong. Retrying the same request has a real chance of succeeding,
+/// exactly like a body-read failure.
+///
+/// Matched on the literal message `reqwest_eventsource::Error::StreamEnded`
+/// renders as (`"Stream ended"`), wrapped in the `"streaming failed: ..."`
+/// prefix `drain_stream` always adds and the `"API error: None - ..."`
+/// prefix aisdk's `Error::ApiError`/`LanguageModelStreamChunkType::Failed`
+/// always render with -- not on the broader "no status, InitializationError"
+/// shape alone, since that variant also covers genuinely non-transient
+/// provider config failures (see its other construction sites).
+fn is_stream_ended_without_terminal_event(err: &DriftProviderError) -> bool {
+    matches!(
+        err,
+        DriftProviderError::InitializationError(msg)
+            if msg.contains("streaming failed:") && msg.ends_with("Stream ended")
     )
 }
 
@@ -2530,6 +2565,38 @@ mod tests {
             details: "some other statusless failure".to_string(),
             status_code: None,
         });
+        assert!(!is_transient(&err));
+    }
+
+    #[test]
+    fn transient_detects_a_stream_ended_without_terminal_event_failure() {
+        // Regression: `reqwest_eventsource::Error::StreamEnded` -- the SSE
+        // connection closed before a terminal event ([DONE], a
+        // response.completed event, or an explicit error event) ever
+        // arrived -- has no HTTP status of its own, so `drain_stream` wraps
+        // it as `DriftProviderError::InitializationError`, not
+        // `AiSdkError::ApiError`. Observed in practice as "Provider error:
+        // Provider initialization failed: streaming failed: API error:
+        // None - Stream ended", which previously fell straight through
+        // `is_transient` (the `None`-status branch only ever checked
+        // `is_body_read_failure`, which only matches the `ApiError`
+        // variant) and hard-failed the turn instead of being retried like
+        // the equally-transient body-read-failure case.
+        let err = DriftProviderError::InitializationError(
+            "streaming failed: API error: None - Stream ended".to_string(),
+        );
+        assert!(is_transient(&err));
+    }
+
+    #[test]
+    fn transient_excludes_an_initialization_error_with_an_unrelated_message() {
+        // The stream-ended carve-out is narrow: it must not swallow every
+        // `InitializationError` as transient -- most (e.g. a genuinely
+        // missing config field) are permanent configuration problems, not
+        // retryable network hiccups.
+        let err = DriftProviderError::InitializationError(
+            "api_key (or OPENAI_API_KEY environment variable)".to_string(),
+        );
         assert!(!is_transient(&err));
     }
 
