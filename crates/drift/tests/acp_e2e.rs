@@ -2696,6 +2696,194 @@ async fn acp_binary_streaming_omits_stream_options_by_default() {
     let _ = child.kill().await;
 }
 
+/// An OpenAI chat-completions streaming SSE body that is truncated: it
+/// carries the same two content deltas as [`OPENAI_SSE_BODY`] but the mock
+/// then simply closes the connection -- no final `finish_reason` chunk, no
+/// `data: [DONE]` sentinel. This is exactly what `reqwest_eventsource`
+/// reports as `Error::StreamEnded` ("the SSE connection closed before a
+/// terminal event arrived"), the real-world failure this test reproduces
+/// end-to-end: a server/proxy/load-balancer dropping an in-flight SSE
+/// connection before its own `[DONE]` line went out.
+const OPENAI_SSE_BODY_TRUNCATED_NO_DONE: &[u8] = b"\
+data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gpt-4o-mini\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Lorem\"},\"finish_reason\":null}]}\n\n\
+data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gpt-4o-mini\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" ipsum\"},\"finish_reason\":null}]}\n\n";
+
+/// Regression/end-to-end test for a real bug report: a mid-stream SSE
+/// connection drop with no terminal event (`reqwest_eventsource::Error::
+/// StreamEnded`) used to surface immediately as "Provider error: Provider
+/// initialization failed: streaming failed: API error: None - Stream
+/// ended" and hard-fail the turn, because `drift_provider::is_transient`'s
+/// no-HTTP-status branch only recognized the (differently-shaped)
+/// statusless body-read failure, not this one.
+///
+/// The mock's FIRST response is truncated (no `[DONE]`, triggering exactly
+/// that `StreamEnded` condition); its SECOND response (served to drift's
+/// own automatic transient-failure retry, unchanged request) is a normal,
+/// complete stream. A turn that recovers and returns the mock's reply text
+/// proves the retry path -- not just that the error is merely tolerated,
+/// but that it actually resolves into a successful turn exactly as a user
+/// would experience it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_binary_retries_a_mid_stream_connection_drop_with_no_terminal_event() {
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(OPENAI_SSE_BODY_TRUNCATED_NO_DONE, "text/event-stream"),
+        )
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(OPENAI_SSE_BODY, "text/event-stream"))
+        .with_priority(2)
+        .mount(&mock)
+        .await;
+
+    let home = TempDir::new().unwrap();
+    write_config(home.path(), &mock.uri());
+
+    let mut child = spawn_drift_streaming(home.path());
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+
+    send(&mut stdin, 1, "initialize", json!({ "protocolVersion": 1, "clientCapabilities": {} }))
+        .await;
+    read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(1))).then(|| v.get("result").cloned())?
+    })
+    .await;
+
+    let cwd = home.path().to_str().expect("temp path is utf-8");
+    send(&mut stdin, 2, "session/new", json!({ "cwd": cwd, "mcpServers": [] })).await;
+    let session_result: Value = read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(2))).then(|| v.get("result").cloned())?
+    })
+    .await;
+    let session_id = session_result["sessionId"].as_str().expect("sessionId").to_string();
+
+    send(
+        &mut stdin,
+        3,
+        "session/prompt",
+        json!({ "sessionId": session_id, "prompt": [{ "type": "text", "text": "Hello" }] }),
+    )
+    .await;
+
+    // The turn must succeed overall (the retry recovers it), not surface
+    // the truncated-stream failure as a hard error.
+    read_until(&mut reader, |v, _| {
+        if v.get("id") == Some(&json!(3)) {
+            assert!(
+                v.get("error").is_none(),
+                "session/prompt must recover via automatic retry, not fail: {}",
+                v.get("error").map(|e| e.to_string()).unwrap_or_default()
+            );
+            return v.get("result").is_some().then_some(());
+        }
+        None
+    })
+    .await;
+
+    // The mock must have been called (at least) twice: the truncated first
+    // attempt, then the successful retry -- proving drift actually resent
+    // the request rather than the turn succeeding some other way.
+    let requests = mock.received_requests().await.unwrap();
+    assert!(
+        requests.len() >= 2,
+        "expected at least 2 requests (failed attempt + successful retry), got {}",
+        requests.len()
+    );
+
+    drop(stdin);
+    let _ = child.kill().await;
+}
+
+/// Companion to the retry-and-recover test above: proves what happens when
+/// the connection drop is NOT a one-off -- every attempt (the original call
+/// plus every automatic retry) gets the same truncated, `[DONE]`-less
+/// stream. The retry budget (`MAX_TRANSIENT_RETRIES = 3`) must eventually
+/// be exhausted and the turn must fail with exactly the error text a real
+/// user would see for this condition: "Provider error: Provider
+/// initialization failed: streaming failed: API error: None - Stream
+/// ended". This is the scenario a persistently-dropping proxy/network
+/// produces -- the fix makes a ONE-OFF drop transparent, but a repeatedly
+/// broken connection still surfaces its real cause rather than retrying
+/// forever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_binary_exhausts_retries_and_surfaces_a_persistent_stream_ended_failure() {
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(OPENAI_SSE_BODY_TRUNCATED_NO_DONE, "text/event-stream"),
+        )
+        .mount(&mock)
+        .await;
+
+    let home = TempDir::new().unwrap();
+    write_config(home.path(), &mock.uri());
+
+    let mut child = spawn_drift_streaming(home.path());
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+
+    send(&mut stdin, 1, "initialize", json!({ "protocolVersion": 1, "clientCapabilities": {} }))
+        .await;
+    read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(1))).then(|| v.get("result").cloned())?
+    })
+    .await;
+
+    let cwd = home.path().to_str().expect("temp path is utf-8");
+    send(&mut stdin, 2, "session/new", json!({ "cwd": cwd, "mcpServers": [] })).await;
+    let session_result: Value = read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(2))).then(|| v.get("result").cloned())?
+    })
+    .await;
+    let session_id = session_result["sessionId"].as_str().expect("sessionId").to_string();
+
+    send(
+        &mut stdin,
+        3,
+        "session/prompt",
+        json!({ "sessionId": session_id, "prompt": [{ "type": "text", "text": "Hello" }] }),
+    )
+    .await;
+
+    let final_text = read_until(&mut reader, |v, _| {
+        if let Some(t) = extract_chunk_text(v)
+            && t.contains("Stream ended")
+        {
+            return Some(t);
+        }
+        None
+    })
+    .await;
+    assert!(
+        final_text.contains("Provider initialization failed")
+            && final_text.contains("streaming failed")
+            && final_text.contains("API error: None - Stream ended"),
+        "expected the real stream-ended failure text once retries are exhausted, got: {final_text}"
+    );
+
+    // Exactly 1 (original) + MAX_TRANSIENT_RETRIES (3) = 4 attempts, all
+    // identically truncated.
+    let requests = mock.received_requests().await.unwrap();
+    assert_eq!(
+        requests.len(),
+        4,
+        "expected the original attempt plus exactly 3 retries before giving up"
+    );
+
+    drop(stdin);
+    let _ = child.kill().await;
+}
+
 /// The stable marker carried by the synthetic summary message drift inserts
 /// after compaction (must match `drift_core::compaction::COMPACTION_MARKER`).
 const COMPACTION_MARKER: &str = "[drift:compaction-summary v1]";
