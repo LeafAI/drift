@@ -480,6 +480,13 @@ pub struct ProviderConfig {
     /// or to disable it if a future DeepSeek API relaxes the requirement.
     #[serde(default)]
     pub requires_reasoning_content: Option<bool>,
+
+    /// `type: "openai-chatgpt"` only: overrides the path to drift's own
+    /// ChatGPT-subscription credential file (written by `drift auth
+    /// chatgpt-login`). When unset, defaults to `~/.drift/chatgpt_auth.json`
+    /// -- see [`drift_provider::DriftProviderConfig::chatgpt_auth_path`].
+    #[serde(default)]
+    pub chatgpt_auth_path: Option<String>,
 }
 
 impl ProviderConfig {
@@ -985,6 +992,9 @@ impl DriftConfig {
         if let Some(rrc) = provider_entry.and_then(|p| p.requires_reasoning_content) {
             config = config.with_requires_reasoning_content(rrc);
         }
+        if let Some(path) = provider_entry.and_then(|p| p.chatgpt_auth_path.clone()) {
+            config = config.with_chatgpt_auth_path(path);
+        }
         if let Some((key, max_concurrency)) = self.resolve_concurrency(provider_name) {
             config = config.with_concurrency(key, max_concurrency);
         }
@@ -1087,6 +1097,25 @@ providers:
         assert!(config.stream_include_usage);
         assert!(config.flatten_tool_messages);
         assert_eq!(config.requires_reasoning_content, Some(true));
+    }
+
+    #[test]
+    fn build_provider_config_for_named_provider_applies_chatgpt_auth_path() {
+        let yaml = r#"
+providers:
+  cg:
+    type: openai-chatgpt
+    model: gpt-5
+    chatgpt_auth_path: /custom/path/auth.json
+"#;
+        let cfg = parse(yaml);
+        let config = cfg
+            .build_provider_config_for_named_provider("cg", None, None, None, &[])
+            .expect("should build");
+        assert_eq!(config.provider_type, "openai-chatgpt");
+        assert_eq!(config.chatgpt_auth_path.as_deref(), Some("/custom/path/auth.json"));
+        // No api_key is required for this provider type.
+        assert_eq!(config.api_key, None);
     }
 
     #[test]
