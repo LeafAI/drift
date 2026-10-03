@@ -326,8 +326,8 @@ impl ChatGptClient {
                         });
                     }
                 } else if event == "response.failed" || event == "error" {
-                    return Err(DriftProviderError::InitializationError(format!(
-                        "SSE error event from ChatGPT backend: {data}"
+                    return Err(DriftProviderError::InitializationError(describe_sse_error_event(
+                        &data,
                     )));
                 }
             }
@@ -575,6 +575,46 @@ struct ResponsesInputTokenDetails {
 // SSE parsing (same byte-buffer algorithm as anthropic_native.rs)
 // ---------------------------------------------------------------------------
 
+/// Shape of a `response.failed`/`error` SSE event's data payload, as the
+/// ChatGPT backend actually sends it -- e.g. `{"type":"error","error":
+/// {"type":"invalid_request_error","code":"invalid_prompt","message":"..."}
+/// ,"sequence_number":N}`. Only the fields drift surfaces to the user are
+/// modeled; anything else is ignored.
+#[derive(Debug, Deserialize)]
+struct SseErrorEventPayload {
+    #[serde(default)]
+    error: Option<SseErrorDetail>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SseErrorDetail {
+    #[serde(default)]
+    code: Option<String>,
+    #[serde(default)]
+    message: Option<String>,
+}
+
+/// Builds a human-readable message for a `response.failed`/`error` SSE
+/// event, extracting the backend's actual `error.message`/`error.code`
+/// (e.g. a content-policy rejection: `code: "invalid_prompt"`, `message:
+/// "your prompt was flagged as potentially violating our usage policy"`)
+/// instead of dumping the raw, hard-to-read JSON event payload verbatim.
+/// Falls back to the raw payload only when it doesn't parse as the
+/// expected shape, so no information is lost for an unanticipated error
+/// format.
+fn describe_sse_error_event(data: &str) -> String {
+    match serde_json::from_str::<SseErrorEventPayload>(data) {
+        Ok(SseErrorEventPayload { error: Some(detail) }) if detail.message.is_some() => {
+            let message = detail.message.unwrap_or_default();
+            match detail.code {
+                Some(code) => format!("ChatGPT backend rejected the request ({code}): {message}"),
+                None => format!("ChatGPT backend rejected the request: {message}"),
+            }
+        }
+        _ => format!("SSE error event from ChatGPT backend: {data}"),
+    }
+}
+
 #[derive(Default)]
 struct SseParserState {
     buffer: Vec<u8>,
@@ -641,6 +681,41 @@ mod tests {
     fn parse_next_sse_event_incomplete_returns_none() {
         let mut buf = b"event: response.completed\ndata: {\"a\":1}".to_vec();
         assert!(parse_next_sse_event(&mut buf).is_none());
+    }
+
+    #[test]
+    fn describe_sse_error_event_extracts_message_and_code() {
+        // Regression: a content-policy rejection previously surfaced as a
+        // raw, hard-to-read JSON blob instead of the backend's actual
+        // human-readable message.
+        let data = r#"{"type":"error","error":{"type":"invalid_request_error","code":"invalid_prompt","message":"your prompt was flagged as potentially violating our usage policy","param":null},"sequence_number":265}"#;
+        let msg = describe_sse_error_event(data);
+        assert_eq!(
+            msg,
+            "ChatGPT backend rejected the request (invalid_prompt): your prompt was flagged as \
+             potentially violating our usage policy"
+        );
+    }
+
+    #[test]
+    fn describe_sse_error_event_omits_code_when_absent() {
+        let data = r#"{"type":"error","error":{"message":"something went wrong"}}"#;
+        let msg = describe_sse_error_event(data);
+        assert_eq!(msg, "ChatGPT backend rejected the request: something went wrong");
+    }
+
+    #[test]
+    fn describe_sse_error_event_falls_back_to_raw_payload_for_unexpected_shape() {
+        let data = r#"{"unexpected":"shape"}"#;
+        let msg = describe_sse_error_event(data);
+        assert_eq!(msg, format!("SSE error event from ChatGPT backend: {data}"));
+    }
+
+    #[test]
+    fn describe_sse_error_event_falls_back_for_invalid_json() {
+        let data = "not json at all";
+        let msg = describe_sse_error_event(data);
+        assert_eq!(msg, format!("SSE error event from ChatGPT backend: {data}"));
     }
 
     #[test]
