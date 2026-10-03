@@ -17,12 +17,15 @@ use aisdk::providers::openai::OpenAI;
 use aisdk::providers::openai_compatible::OpenAICompatible;
 use anthropic_compat::AnthropicCompatClient;
 use anthropic_native::AnthropicNativeClient;
+use chatgpt::ChatGptClient;
 use futures::Stream;
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 
 mod anthropic_compat;
 mod anthropic_native;
+mod chatgpt;
+pub mod chatgpt_auth;
 mod concurrency_lock;
 pub mod rate_limiter;
 pub mod retry;
@@ -783,6 +786,9 @@ impl TextGenerator for DriftProvider {
                     )
                     .await
             }
+            ProviderEnum::ChatGpt(client) => {
+                client.generate_text_with_tools_streaming(&messages, tools.as_ref(), sink).await
+            }
         }
     }
 
@@ -1071,6 +1077,14 @@ pub struct DriftProviderConfig {
     /// [`crate::concurrency_lock::acquire_blocking`]'s doc.
     #[serde(default)]
     pub max_concurrency: u32,
+
+    /// `provider_type: "openai-chatgpt"` only: overrides the path to
+    /// drift's own ChatGPT-subscription credential file (written by
+    /// `drift auth chatgpt-login`). When unset, defaults to
+    /// `~/.drift/chatgpt_auth.json` -- see
+    /// [`crate::chatgpt_auth::default_auth_path`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chatgpt_auth_path: Option<String>,
 }
 
 impl DriftProviderConfig {
@@ -1095,6 +1109,7 @@ impl DriftProviderConfig {
             custom_headers: HashMap::new(),
             concurrency_key: None,
             max_concurrency: 0,
+            chatgpt_auth_path: None,
         }
     }
 
@@ -1185,6 +1200,14 @@ impl DriftProviderConfig {
         self
     }
 
+    /// `provider_type: "openai-chatgpt"` only: overrides the path to
+    /// drift's own ChatGPT-subscription credential file. See
+    /// [`Self::chatgpt_auth_path`]'s doc.
+    pub fn with_chatgpt_auth_path(mut self, path: impl Into<String>) -> Self {
+        self.chatgpt_auth_path = Some(path.into());
+        self
+    }
+
     /// Explicitly overrides whether this provider requires every replayed
     /// assistant message to carry a `reasoning_content` field. See
     /// [`Self::requires_reasoning_content`] and
@@ -1260,6 +1283,7 @@ enum ProviderEnum {
     OpenAICompatible(OpenAICompatible<DynamicModel>),
     AnthropicCompatible(AnthropicCompatClient),
     AnthropicNative(AnthropicNativeClient),
+    ChatGpt(ChatGptClient),
 }
 
 impl ProviderEnum {
@@ -1273,6 +1297,7 @@ impl ProviderEnum {
             ProviderEnum::OpenAICompatible(p) => p.name(),
             ProviderEnum::AnthropicCompatible(c) => c.name(),
             ProviderEnum::AnthropicNative(c) => c.name(),
+            ProviderEnum::ChatGpt(c) => c.name(),
         }
     }
 }
@@ -1338,6 +1363,7 @@ impl DriftProvider {
             "llama" | "ollama" => Self::create_llama_provider(&config)?,
             "openai-compatible" => Self::create_openaicompatible_provider(&config)?,
             "anthropic-compatible" => Self::create_anthropic_compatible_provider(&config)?,
+            "openai-chatgpt" => Self::create_chatgpt_provider(&config)?,
             _ => {
                 return Err(DriftProviderError::UnsupportedProviderType(provider_type));
             }
@@ -1417,6 +1443,38 @@ impl DriftProvider {
             client = client.with_concurrency(key.clone(), config.max_concurrency);
         }
         Ok(ProviderEnum::AnthropicNative(client))
+    }
+
+    /// Creates a ChatGPT-subscription OAuth provider. Reads/refreshes
+    /// credentials from drift's own credential file (`drift auth
+    /// chatgpt-login`) instead of a static `api_key` -- see
+    /// [`chatgpt_auth`]'s module doc.
+    fn create_chatgpt_provider(config: &DriftProviderConfig) -> DriftProviderResult<ProviderEnum> {
+        let base_url = config
+            .base_url
+            .clone()
+            .unwrap_or_else(|| chatgpt_auth::CHATGPT_BACKEND_BASE_URL.to_string());
+        let auth_path = match &config.chatgpt_auth_path {
+            // `~` expansion: `chatgpt_auth_path` in config.yaml is a plain
+            // string through serde, with no shell in between to expand a
+            // leading `~` itself -- see `expand_tilde`'s doc. Matters in
+            // particular for running several independent ChatGPT-account
+            // logins side by side, each with its own `~/...`-style path.
+            Some(p) => chatgpt_auth::expand_tilde(std::path::Path::new(p)),
+            None => chatgpt_auth::default_auth_path()?,
+        };
+
+        let mut client = ChatGptClient::new(base_url, config.model.clone(), auth_path);
+        if let Some(ref url) = config.http_proxy {
+            client = client.with_http_proxy(url.clone());
+        }
+        if let Some(ref url) = config.https_proxy {
+            client = client.with_https_proxy(url.clone());
+        }
+        if !config.custom_headers.is_empty() {
+            client = client.with_custom_headers(config.custom_headers.clone());
+        }
+        Ok(ProviderEnum::ChatGpt(client))
     }
 
     /// Creates a Deepseek provider.
@@ -1588,6 +1646,9 @@ impl DriftProvider {
                     )
                     .await;
             }
+            ProviderEnum::ChatGpt(client) => {
+                return client.generate_text(&messages, None).await;
+            }
         };
 
         Self::extract_tool_calls_from_response(response, input_includes_cached)
@@ -1694,6 +1755,9 @@ impl DriftProvider {
                     .await
                     .map(|r| r.text);
             }
+            ProviderEnum::ChatGpt(client) => {
+                return client.generate_text(&messages, tools.as_ref()).await.map(|r| r.text);
+            }
         };
 
         Ok(response.text().unwrap_or_default())
@@ -1794,6 +1858,9 @@ impl DriftProvider {
                         self.config.temperature,
                     )
                     .await;
+            }
+            ProviderEnum::ChatGpt(client) => {
+                return client.generate_text(&messages, tools.as_ref()).await;
             }
         };
 
@@ -2028,6 +2095,28 @@ impl DriftProvider {
                         self.config.temperature,
                     )
                     .await;
+            }
+            ProviderEnum::ChatGpt(client) => {
+                // No raw-SSE passthrough client of its own (unlike the
+                // Anthropic clients' `stream_text`): reuse the structured
+                // streaming path and forward only the text deltas it sends
+                // to a sink, which is the same shape `stream_text`'s
+                // callers expect from this method.
+                let client = client.clone();
+                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+                let messages = messages.clone();
+                tokio::spawn(async move {
+                    let _ = client.generate_text_with_tools_streaming(&messages, None, tx).await;
+                });
+                let stream = futures::stream::poll_fn(move |cx| rx.poll_recv(cx)).filter_map(
+                    |delta| async move {
+                        match delta {
+                            StreamDelta::Text(t) => Some(Ok(t)),
+                            StreamDelta::Reasoning(_) => None,
+                        }
+                    },
+                );
+                return Ok(Box::pin(stream));
             }
         };
 

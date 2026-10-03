@@ -101,6 +101,9 @@ enum Commands {
     /// Manage session trajectories
     Session(SessionArgs),
 
+    /// Manage authentication credentials (e.g. ChatGPT subscription login)
+    Auth(AuthArgs),
+
     /// Generate Ed25519 key pair for script signing
     Keygen,
 
@@ -112,6 +115,28 @@ enum Commands {
 struct SignArgs {
     /// Path to the .drift script file to sign
     pub script: std::path::PathBuf,
+}
+
+#[derive(Parser, Debug)]
+struct AuthArgs {
+    #[command(subcommand)]
+    command: AuthCommands,
+}
+
+#[derive(Subcommand, Debug)]
+enum AuthCommands {
+    /// Sign in with your ChatGPT subscription (Plus/Pro/Business/Enterprise),
+    /// so a `provider: openai-chatgpt` entry in config.yaml can use it
+    /// instead of a pay-per-token OpenAI API key. Opens your browser for an
+    /// OAuth login and saves credentials to `~/.drift/chatgpt_auth.json`.
+    /// This is drift's own independent login flow -- it does not require
+    /// Codex CLI to be installed.
+    ChatgptLogin {
+        /// Overrides where credentials are saved (defaults to
+        /// `~/.drift/chatgpt_auth.json`).
+        #[arg(long)]
+        auth_path: Option<std::path::PathBuf>,
+    },
 }
 
 #[derive(Parser, Debug)]
@@ -447,6 +472,7 @@ async fn run_main() -> Result<(), Box<dyn Error>> {
         Some(Commands::Plugin(args)) => run_plugin(args).await,
         Some(Commands::Run(args)) => run::run_script(args).await,
         Some(Commands::Session(args)) => run_session(args).await,
+        Some(Commands::Auth(args)) => run_auth(args).await,
         Some(Commands::Keygen) => run_keygen().await,
         Some(Commands::Sign(args)) => run_sign(args).await,
         None => {
@@ -1396,6 +1422,36 @@ async fn run_keygen() -> Result<(), Box<dyn Error>> {
         Err(e) => {
             eprintln!("Error generating key pair: {}", e);
             std::process::exit(1);
+        }
+    }
+}
+
+async fn run_auth(args: AuthArgs) -> Result<(), Box<dyn Error>> {
+    match args.command {
+        AuthCommands::ChatgptLogin { auth_path } => {
+            match drift_provider::chatgpt_auth::login(auth_path.as_deref()).await {
+                Ok(outcome) => {
+                    println!("Signed in to ChatGPT successfully.");
+                    if let Some(id) = outcome.account_id {
+                        println!("  Account id: {id}");
+                    }
+                    println!("  Credentials saved to: {}", outcome.auth_path.display());
+                    println!(
+                        "\nUse it in config.yaml with:\n  providers:\n    chatgpt:\n      type: \
+                         openai-chatgpt\n      model: <model-name>\n      chatgpt_auth_path: {}\
+                         \n\n(Omit chatgpt_auth_path if you used the default location -- running \
+                         `drift auth chatgpt-login --auth-path <file>` again for a different \
+                         account lets you configure several independent ChatGPT logins at once, \
+                         one provider entry per account.)",
+                        outcome.auth_path.display()
+                    );
+                    Ok(())
+                }
+                Err(e) => {
+                    eprintln!("ChatGPT sign-in failed: {e}");
+                    std::process::exit(1);
+                }
+            }
         }
     }
 }

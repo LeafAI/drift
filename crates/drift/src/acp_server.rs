@@ -3944,6 +3944,33 @@ impl AcpServer {
                     tokio::time::sleep(backoff).await;
                     continue; // re-query with the identical history
                 }
+                // Every retry attempt hit the identical failure (not a
+                // one-off network blip resolving itself between attempts):
+                // most often a genuinely permanent condition that merely
+                // *looks* transient from its error shape alone (e.g. an
+                // expired/revoked credential returning a bodyless
+                // rejection on every attempt, observed in practice with a
+                // ChatGPT-subscription or invalidated API key). Surfacing
+                // the bare provider error here previously left the user
+                // with no indication 3 retries had already been exhausted
+                // against what is actually a persistent failure, not a
+                // momentary one -- they would otherwise only see the last
+                // attempt's own generic message with no "this already
+                // retried and kept failing" signal.
+                Err(AcpServerError::ProviderError(pe))
+                    if drift_provider::is_transient(&pe)
+                        && consecutive_transients >= MAX_TRANSIENT_RETRIES =>
+                {
+                    Err(AcpServerError::ProviderError(
+                        drift_provider::DriftProviderError::InitializationError(format!(
+                            "provider request failed identically on all {} attempts (not a \
+                             one-off network blip) -- this usually means a persistent problem \
+                             such as an expired/invalid credential rather than a transient \
+                             outage: {pe}",
+                            MAX_TRANSIENT_RETRIES + 1
+                        )),
+                    ))
+                }
                 other => other,
             };
 
@@ -20125,6 +20152,47 @@ steps:
             .await
             .expect("transient failure must be retried, not surfaced");
         assert_eq!(out, "recovered without user intervention");
+    }
+
+    #[tokio::test]
+    async fn exhausted_transient_retries_surface_with_retry_context() {
+        // Regression: a ChatGPT/OpenAI-backend request that fails
+        // identically on every attempt (e.g. an expired/invalidated
+        // credential returning a bodyless mid-stream rejection each time)
+        // previously surfaced as a bare, context-free error after silently
+        // burning all `MAX_TRANSIENT_RETRIES` attempts -- indistinguishable
+        // from a single one-off failure. It must now say retries were
+        // exhausted and hint at a persistent (not transient) cause.
+        let identical_failure = || {
+            DriftProviderError::AiSdkError(aisdk::error::Error::ApiError {
+                details: "streaming failed: Invalid status code: 400 Bad Request".to_string(),
+                status_code: Some(reqwest::StatusCode::BAD_REQUEST),
+            })
+        };
+        let provider = QueueProvider {
+            results: std::sync::Mutex::new(
+                vec![
+                    Err(identical_failure()),
+                    Err(identical_failure()),
+                    Err(identical_failure()),
+                    Err(identical_failure()),
+                ]
+                .into(),
+            ),
+        };
+        let state = make_state_with_parts(
+            Arc::new(Mutex::new(provider)) as Arc<Mutex<dyn TextGenerator>>,
+            Arc::new(ToolRegistry::new()),
+            Arc::new(McpClientManager::new()),
+        );
+        let sid = session_with_user_message(&state, "exhausted-transient-retries").await;
+
+        let err = AcpServer::run_tool_calling_loop(state, &sid, None, None, None, None)
+            .await
+            .expect_err("every attempt failed identically; must surface, not loop forever");
+        let msg = err.to_string();
+        assert!(msg.contains("all 4 attempts"), "got: {msg}");
+        assert!(msg.contains("persistent"), "got: {msg}");
     }
 
     #[tokio::test]
