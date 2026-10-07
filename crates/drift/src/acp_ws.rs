@@ -22,6 +22,8 @@
 //!   upgrade is rejected with HTTP 401 before the WS handshake completes.
 
 use crate::acp_server::{AcpServer, AcpServerError, AcpServerResult, ServerState};
+use crate::ws_access::{OriginDecision, OriginPolicy, TrustedProxies, resolve_client};
+use crate::ws_tls::TlsMaterial;
 use agent_client_protocol::{ConnectTo, Lines};
 use futures::{SinkExt, StreamExt, future};
 use std::net::SocketAddr;
@@ -31,7 +33,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
@@ -93,43 +95,60 @@ impl KeepaliveConfig {
     }
 }
 
-/// Serves the ACP protocol over WebSocket on `addr`, accepting concurrent
-/// connections until the process is terminated. Each accepted connection
-/// gets its own fully wired agent component sharing `state` (so sessions
-/// are visible across connections, like consecutive stdio runs with
-/// persistence).
-pub(crate) async fn serve(
-    addr: SocketAddr,
-    secret: Option<String>,
-    state: ServerState,
-) -> AcpServerResult<()> {
-    serve_with_keepalive(addr, secret, state, KeepaliveConfig::default()).await
+/// Everything the listener needs beyond the shared [`ServerState`]: who may
+/// connect, over what transport, and which proxies to believe. Built once at
+/// startup and shared (via `Arc`) by every connection task.
+pub(crate) struct ServeOptions {
+    pub addr: SocketAddr,
+    /// Shared secret checked against the `?token=` query parameter. `None`
+    /// disables the check (loopback-only deployments).
+    pub secret: Option<String>,
+    /// When present, every accepted TCP connection is wrapped in TLS before a
+    /// single byte of HTTP is read.
+    pub tls: Option<TlsMaterial>,
+    pub trusted_proxies: TrustedProxies,
+    pub origin_policy: OriginPolicy,
+    pub keepalive: KeepaliveConfig,
 }
 
-/// Like [`serve`], but with an explicit [`KeepaliveConfig`] instead of the
-/// real production defaults -- used by e2e tests that need to observe
-/// idle-timeout behavior on a realistic timescale (a few hundred
-/// milliseconds, not minutes). Production code should always go through
-/// [`serve`].
-pub(crate) async fn serve_with_keepalive(
-    addr: SocketAddr,
-    secret: Option<String>,
-    state: ServerState,
-    keepalive: KeepaliveConfig,
-) -> AcpServerResult<()> {
+/// Serves the ACP protocol over WebSocket, accepting concurrent connections
+/// until the process is terminated. Each accepted connection gets its own
+/// fully wired agent component sharing `state` (so sessions are visible
+/// across connections, like consecutive stdio runs with persistence).
+pub(crate) async fn serve(options: ServeOptions, state: ServerState) -> AcpServerResult<()> {
+    let addr = options.addr;
     let listener = TcpListener::bind(addr).await.map_err(|e| {
         AcpServerError::ToolError(format!("failed to bind WebSocket listener on {addr}: {e}"))
     })?;
-    info!("ACP WebSocket transport listening on ws://{addr}/acp");
+    let scheme = if options.tls.is_some() { "wss" } else { "ws" };
+    info!("ACP WebSocket transport listening on {scheme}://{addr}/acp");
+    if let Some(tls) = &options.tls {
+        info!("TLS certificate SHA-256 fingerprint: {}", tls.fingerprint_sha256);
+    }
 
+    let options = Arc::new(options);
     loop {
         match listener.accept().await {
             Ok((stream, peer)) => {
-                let secret = secret.clone();
+                let options = Arc::clone(&options);
                 let state = state.clone();
                 tokio::spawn(async move {
-                    if let Err(e) = handle_connection(stream, peer, secret, state, keepalive).await
-                    {
+                    let result = match options.tls.as_ref().map(|t| t.acceptor.clone()) {
+                        Some(acceptor) => match acceptor.accept(stream).await {
+                            Ok(tls_stream) => {
+                                handle_connection(tls_stream, peer, true, &options, state).await
+                            }
+                            Err(e) => {
+                                // A failed handshake is routine (port scanners,
+                                // plain-HTTP clients on the TLS port); log at
+                                // debug, not warn.
+                                tracing::debug!("TLS handshake from {peer} failed: {e}");
+                                return;
+                            }
+                        },
+                        None => handle_connection(stream, peer, false, &options, state).await,
+                    };
+                    if let Err(e) = result {
                         warn!("WebSocket connection from {peer} ended with error: {e}");
                     }
                 });
@@ -146,13 +165,18 @@ pub(crate) async fn serve_with_keepalive(
 /// Handles one TCP connection: routes `/status` to a plain HTTP response,
 /// enforces token auth, then upgrades to WebSocket and runs a full ACP
 /// connection over it.
-async fn handle_connection(
-    mut stream: TcpStream,
+async fn handle_connection<S>(
+    mut stream: S,
     peer: SocketAddr,
-    secret: Option<String>,
+    tls_here: bool,
+    options: &ServeOptions,
     state: ServerState,
-    keepalive: KeepaliveConfig,
-) -> AcpServerResult<()> {
+) -> AcpServerResult<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let keepalive = options.keepalive;
+    let secret = options.secret.clone();
     let head = read_request_head(&mut stream).await?;
     let request_target = parse_request_target(&head).ok_or_else(|| {
         AcpServerError::InvalidRequest(format!("malformed HTTP request from {peer}"))
@@ -166,6 +190,41 @@ async fn handle_connection(
         );
         write_http_response(&mut stream, "200 OK", "application/json", &body).await?;
         return Ok(());
+    }
+
+    let headers = parse_headers(&head);
+    let client = resolve_client(
+        peer,
+        tls_here,
+        &options.trusted_proxies,
+        headers.get("x-forwarded-for").map(String::as_str),
+        headers.get("x-forwarded-proto").map(String::as_str),
+    );
+
+    // Browsers do not apply the same-origin policy to WebSocket handshakes,
+    // so without this check any web page a user visits could open a socket to
+    // this server from the user's own browser. Checked before the token so a
+    // cross-site probe learns nothing about whether its guess was close.
+    match options
+        .origin_policy
+        .check(headers.get("origin").map(String::as_str), headers.get("host").map(String::as_str))
+    {
+        OriginDecision::Allowed => {}
+        OriginDecision::MissingRejected => {
+            info!("Rejected WebSocket connection from {}: missing Origin header", client.ip);
+            write_http_response(&mut stream, "403 Forbidden", "text/plain", "origin required")
+                .await?;
+            return Ok(());
+        }
+        OriginDecision::Rejected(origin) => {
+            info!(
+                "Rejected WebSocket connection from {}: origin {origin:?} not allowed",
+                client.ip
+            );
+            write_http_response(&mut stream, "403 Forbidden", "text/plain", "origin not allowed")
+                .await?;
+            return Ok(());
+        }
     }
 
     if let Some(ref expected) = secret {
@@ -377,7 +436,10 @@ fn ws_to_io_error(e: tokio_tungstenite::tungstenite::Error) -> std::io::Error {
 
 /// Reads bytes from `stream` until the end of the HTTP request head
 /// (`\r\n\r\n`), returning everything read so far (head included).
-async fn read_request_head(stream: &mut TcpStream) -> AcpServerResult<Vec<u8>> {
+async fn read_request_head<S>(stream: &mut S) -> AcpServerResult<Vec<u8>>
+where
+    S: AsyncRead + Unpin,
+{
     let mut buf = Vec::with_capacity(1024);
     let mut chunk = [0u8; 1024];
     loop {
@@ -410,6 +472,32 @@ fn parse_request_target(head: &[u8]) -> Option<String> {
     let _method = parts.next()?;
     let target = parts.next()?;
     Some(target.to_string())
+}
+
+/// Parses the header lines of an HTTP request head into a map keyed by
+/// lower-cased header name. If a header appears more than once the values are
+/// joined with `, ` (the HTTP-defined combination for list-valued headers),
+/// which is what `X-Forwarded-For` chains rely on. The request line itself and
+/// any line without a `:` are skipped. Header *values* are returned verbatim
+/// (trimmed); callers decide how far to trust them.
+fn parse_headers(head: &[u8]) -> std::collections::HashMap<String, String> {
+    let mut out: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let text = String::from_utf8_lossy(head);
+    for line in text.split("\r\n").skip(1) {
+        if line.is_empty() {
+            break;
+        }
+        let Some((name, value)) = line.split_once(':') else { continue };
+        let name = name.trim().to_ascii_lowercase();
+        let value = value.trim();
+        out.entry(name)
+            .and_modify(|existing| {
+                existing.push_str(", ");
+                existing.push_str(value);
+            })
+            .or_insert_with(|| value.to_string());
+    }
+    out
 }
 
 /// Splits a request target into `(path, query)` where `query` excludes the
@@ -482,12 +570,15 @@ fn percent_decode(value: &str) -> String {
 }
 
 /// Writes a minimal HTTP/1.1 response and shuts the stream down.
-async fn write_http_response(
-    stream: &mut TcpStream,
+async fn write_http_response<S>(
+    stream: &mut S,
     status: &str,
     content_type: &str,
     body: &str,
-) -> AcpServerResult<()> {
+) -> AcpServerResult<()>
+where
+    S: AsyncWrite + Unpin,
+{
     let response = format!(
         "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()

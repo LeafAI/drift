@@ -1845,12 +1845,11 @@ impl AcpServer {
     /// the same server, sharing `self.state`.
     ///
     /// See the `acp_ws` module for the transport implementation.
-    pub async fn run_ws(
+    pub(crate) async fn run_ws(
         &self,
-        addr: std::net::SocketAddr,
-        secret: Option<String>,
+        mut options: crate::acp_ws::ServeOptions,
     ) -> AcpServerResult<()> {
-        info!("Starting Drift ACP server (WebSocket transport on {addr})...");
+        info!("Starting Drift ACP server (WebSocket transport on {})...", options.addr);
 
         let state = self.state.clone();
         Self::pre_restore_session(&state).await;
@@ -1861,15 +1860,9 @@ impl AcpServer {
         // instead of the production 30s/90s ping/idle-timeout schedule --
         // never set this in a real deployment.
         if std::env::var_os("DRIFT_WS_FAST_KEEPALIVE").is_some() {
-            return crate::acp_ws::serve_with_keepalive(
-                addr,
-                secret,
-                state,
-                crate::acp_ws::KeepaliveConfig::for_testing(),
-            )
-            .await;
+            options.keepalive = crate::acp_ws::KeepaliveConfig::for_testing();
         }
-        crate::acp_ws::serve(addr, secret, state).await
+        crate::acp_ws::serve(options, state).await
     }
 
     /// Resolves which `_meta` map an `initialize` request's declared
