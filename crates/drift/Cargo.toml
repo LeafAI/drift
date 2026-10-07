@@ -69,6 +69,12 @@ rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"]
 sha2 = "0.10"
 # Certificate validity window for `--tls-self-signed` (rcgen takes `time` types).
 time = { version = "0.3", default-features = false }
+# Password hashing for the static `web.auth.users` table (phase 2 login).
+argon2 = "0.6"
+# OS-backed randomness for session/CSRF tokens (already in the lockfile).
+rand = "0.8"
+# No-echo password prompt for `drift auth hash-password`.
+rpassword = "7"
 
 [features]
 default = ["chat", "headless-browser"]

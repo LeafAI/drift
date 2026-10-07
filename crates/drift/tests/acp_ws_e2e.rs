@@ -16,7 +16,7 @@ use futures::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::TcpListener;
+use tokio::net::TcpStream;
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message;
@@ -25,12 +25,28 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const READ_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// Finds a free TCP port by binding to port 0 and immediately releasing it.
-/// A small race (something else grabbing the port before `drift` binds it)
-/// is possible in principle but negligible in practice for a local test.
+/// Hands out a port that is unique within this process and below the OS
+/// ephemeral range, WITHOUT ever holding a listening socket.
+///
+/// Probing by binding a listener (port 0 or otherwise) and dropping it is
+/// racy: on macOS `std` creates the socket and marks it close-on-exec in two
+/// steps, so a parallel test that spawns a `drift` child in between hands the
+/// child a copy of the probe socket. The child then keeps the port in LISTEN
+/// after the probe is dropped, and the server meant to use it fails to bind
+/// with EADDRINUSE. A refused connect needs no listener and leaks nothing.
 async fn free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    listener.local_addr().unwrap().port()
+    use std::sync::atomic::{AtomicU16, Ordering};
+    const LOW: u16 = 20_000;
+    const SPAN: u16 = 20_000;
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    loop {
+        let step = NEXT.fetch_add(1, Ordering::Relaxed);
+        let offset = (std::process::id() as u16).wrapping_mul(97).wrapping_add(step) % SPAN;
+        let port = LOW + offset;
+        if TcpStream::connect(("127.0.0.1", port)).await.is_err() {
+            return port;
+        }
+    }
 }
 
 fn write_config(home: &std::path::Path, base_url: &str) {
