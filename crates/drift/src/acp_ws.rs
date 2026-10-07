@@ -23,6 +23,9 @@
 
 use crate::acp_server::{AcpServer, AcpServerError, AcpServerResult, ServerState};
 use crate::ws_access::{OriginDecision, OriginPolicy, TrustedProxies, resolve_client};
+use crate::ws_auth::{
+    AuditEvent, AuthState, CSRF_HEADER, LoginOutcome, clear_cookie, session_cookie,
+};
 use crate::ws_tls::TlsMaterial;
 use agent_client_protocol::{ConnectTo, Lines};
 use futures::{SinkExt, StreamExt, future};
@@ -40,6 +43,14 @@ use tracing::{error, info, warn};
 
 /// Maximum bytes accepted for the HTTP request head before giving up.
 const MAX_REQUEST_HEAD_BYTES: usize = 16 * 1024;
+
+/// Maximum request body accepted by the `/auth/*` endpoints. A login body is a
+/// username and a password; anything near this size is not a login.
+const MAX_AUTH_BODY_BYTES: usize = 4 * 1024;
+
+/// How long a client may take to deliver a request body before the connection
+/// is dropped, so a slow-loris sender cannot pin a task.
+const BODY_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How often the server sends a WebSocket ping to keep the connection warm
 /// (through NATs/proxies/load balancers that silently drop idle
@@ -109,6 +120,9 @@ pub(crate) struct ServeOptions {
     pub trusted_proxies: TrustedProxies,
     pub origin_policy: OriginPolicy,
     pub keepalive: KeepaliveConfig,
+    /// Cookie-login state. `None` (or a state with no users) leaves the
+    /// transport on its historical `?token=`-only authentication.
+    pub auth: Option<Arc<AuthState>>,
 }
 
 /// Serves the ACP protocol over WebSocket, accepting concurrent connections
@@ -227,7 +241,35 @@ where
         }
     }
 
-    if let Some(ref expected) = secret {
+    // `/auth/*` endpoints: JSON in, JSON out, handled entirely here and never
+    // upgraded to a WebSocket.
+    if path == "/auth/login" || path == "/auth/logout" {
+        return handle_auth_request(&mut stream, path, &head, &headers, &client, options).await;
+    }
+
+    // WebSocket admission. When cookie login is configured it is the *only*
+    // way in: configuring users must not leave a weaker side door (a shared
+    // `?token=` secret nobody rotates) open next to it. Without a user table
+    // the historical `?token=` check is unchanged.
+    let now = std::time::Instant::now();
+    let cookie_user = options
+        .auth
+        .as_ref()
+        .filter(|a| a.enabled())
+        .and_then(|a| a.user_for_cookie(headers.get("cookie").map(String::as_str), now));
+    let cookie_auth_in_force = options.auth.as_ref().is_some_and(|a| a.enabled());
+
+    if cookie_auth_in_force {
+        if cookie_user.is_none() {
+            if let Some(a) = &options.auth {
+                a.audit.record(AuditEvent::WsRejected, None, client.ip, "no valid session");
+            }
+            info!("Rejected WebSocket connection from {}: no valid session", client.ip);
+            write_http_response(&mut stream, "401 Unauthorized", "text/plain", "login required")
+                .await?;
+            return Ok(());
+        }
+    } else if let Some(ref expected) = secret {
         let provided = query_param(query, "token");
         let matches = provided
             .as_deref()
@@ -238,6 +280,9 @@ where
                 .await?;
             return Ok(());
         }
+    }
+    if let (Some(a), Some(user)) = (&options.auth, &cookie_user) {
+        a.audit.record(AuditEvent::WsAccepted, Some(user), client.ip, "");
     }
 
     // Replay the consumed request head so tungstenite can perform the
@@ -474,6 +519,256 @@ fn parse_request_target(head: &[u8]) -> Option<String> {
     Some(target.to_string())
 }
 
+/// Reads the request body that follows `head`, given the headers. Whatever
+/// bytes of the body already arrived in the same read as the head are used
+/// first; the rest is read from `stream`. Refuses bodies larger than
+/// `MAX_AUTH_BODY_BYTES`, requires a `Content-Length` (no chunked uploads), and
+/// gives up after `BODY_READ_TIMEOUT`.
+async fn read_auth_body<S>(
+    stream: &mut S,
+    head: &[u8],
+    headers: &std::collections::HashMap<String, String>,
+) -> Result<Vec<u8>, &'static str>
+where
+    S: AsyncRead + Unpin,
+{
+    if headers.contains_key("transfer-encoding") {
+        return Err("chunked request bodies are not supported");
+    }
+    let len: usize = headers
+        .get("content-length")
+        .ok_or("Content-Length required")?
+        .trim()
+        .parse()
+        .map_err(|_| "invalid Content-Length")?;
+    if len > MAX_AUTH_BODY_BYTES {
+        return Err("request body too large");
+    }
+    let body_start = head
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|i| i + 4)
+        .ok_or("malformed request head")?;
+    let mut body = head[body_start..].to_vec();
+    if body.len() > len {
+        body.truncate(len);
+    }
+    let remaining = len - body.len();
+    if remaining > 0 {
+        let mut rest = vec![0u8; remaining];
+        tokio::time::timeout(BODY_READ_TIMEOUT, stream.read_exact(&mut rest))
+            .await
+            .map_err(|_| "timed out reading request body")?
+            .map_err(|_| "connection closed before the body completed")?;
+        body.extend_from_slice(&rest);
+    }
+    Ok(body)
+}
+
+/// A login request body: `{"username": "...", "password": "..."}`.
+#[derive(serde::Deserialize)]
+struct LoginBody {
+    username: String,
+    password: String,
+}
+
+/// Why a state-changing request was refused before reaching any auth logic.
+#[derive(Debug, PartialEq, Eq)]
+enum CsrfDecision {
+    Ok,
+    MissingHeader,
+    BadOrigin,
+}
+
+/// CSRF gate for `POST /auth/*`.
+///
+/// Stricter than the WebSocket Origin check on purpose: a WebSocket handshake
+/// from a non-browser client legitimately has no `Origin`, but a state-changing
+/// POST from a browser always does. So here a missing `Origin` is refused, and
+/// the request must also carry the custom `X-Drift-Csrf` header, which a
+/// cross-site form (or a `no-cors` fetch) cannot set.
+fn check_csrf(
+    method: &str,
+    headers: &std::collections::HashMap<String, String>,
+    policy: &OriginPolicy,
+) -> CsrfDecision {
+    if !method.eq_ignore_ascii_case("POST") {
+        return CsrfDecision::BadOrigin;
+    }
+    if headers.get(CSRF_HEADER).is_none_or(|v| v.trim().is_empty()) {
+        return CsrfDecision::MissingHeader;
+    }
+    let origin = headers.get("origin").map(String::as_str);
+    if origin.is_none_or(|o| o.trim().is_empty()) {
+        return CsrfDecision::BadOrigin;
+    }
+    match policy.check(origin, headers.get("host").map(String::as_str)) {
+        OriginDecision::Allowed => CsrfDecision::Ok,
+        _ => CsrfDecision::BadOrigin,
+    }
+}
+
+fn request_method(head: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(head).ok()?;
+    text.lines().next()?.split_whitespace().next().map(str::to_string)
+}
+
+/// Writes a JSON response with optional extra headers (e.g. `Set-Cookie`).
+async fn write_json_response<S>(
+    stream: &mut S,
+    status: &str,
+    body: &serde_json::Value,
+    extra_headers: &[(&str, String)],
+) -> AcpServerResult<()>
+where
+    S: AsyncWrite + Unpin,
+{
+    let body = body.to_string();
+    let mut head = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+         Cache-Control: no-store\r\nConnection: close\r\n",
+        body.len()
+    );
+    for (k, v) in extra_headers {
+        // Header values we emit are built from fixed templates plus a hex
+        // token, never raw client input; refuse anything with CR/LF anyway.
+        if v.contains(['\r', '\n']) {
+            continue;
+        }
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    head.push_str("\r\n");
+    head.push_str(&body);
+    stream.write_all(head.as_bytes()).await.map_err(|e| {
+        AcpServerError::InvalidRequest(format!("failed to write HTTP response: {e}"))
+    })?;
+    stream.shutdown().await.ok();
+    Ok(())
+}
+
+/// Handles `POST /auth/login` and `POST /auth/logout`.
+async fn handle_auth_request<S>(
+    stream: &mut S,
+    path: &str,
+    head: &[u8],
+    headers: &std::collections::HashMap<String, String>,
+    client: &crate::ws_access::EffectiveClient,
+    options: &ServeOptions,
+) -> AcpServerResult<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let Some(auth) = options.auth.as_ref().filter(|a| a.enabled()) else {
+        return write_json_response(
+            stream,
+            "404 Not Found",
+            &serde_json::json!({"error": "login is not enabled on this server"}),
+            &[],
+        )
+        .await;
+    };
+
+    let method = request_method(head).unwrap_or_default();
+    match check_csrf(&method, headers, &options.origin_policy) {
+        CsrfDecision::Ok => {}
+        CsrfDecision::MissingHeader => {
+            return write_json_response(
+                stream,
+                "403 Forbidden",
+                &serde_json::json!({"error": "missing X-Drift-Csrf header"}),
+                &[],
+            )
+            .await;
+        }
+        CsrfDecision::BadOrigin => {
+            info!("Rejected {path} from {}: origin/method not allowed", client.ip);
+            return write_json_response(
+                stream,
+                "403 Forbidden",
+                &serde_json::json!({"error": "origin not allowed"}),
+                &[],
+            )
+            .await;
+        }
+    }
+
+    let now = std::time::Instant::now();
+    let cookie_header = headers.get("cookie").map(String::as_str);
+
+    if path == "/auth/logout" {
+        if let Some(user) = auth.logout(cookie_header, now) {
+            auth.audit.record(AuditEvent::Logout, Some(&user), client.ip, "");
+        }
+        // Always clear the cookie, and always say ok: logging out twice, or
+        // with an already-expired session, is not an error worth surfacing.
+        return write_json_response(
+            stream,
+            "200 OK",
+            &serde_json::json!({"ok": true}),
+            &[("Set-Cookie", clear_cookie(client.secure))],
+        )
+        .await;
+    }
+
+    let body = match read_auth_body(stream, head, headers).await {
+        Ok(b) => b,
+        Err(msg) => {
+            return write_json_response(
+                stream,
+                "400 Bad Request",
+                &serde_json::json!({"error": msg}),
+                &[],
+            )
+            .await;
+        }
+    };
+    let Ok(login) = serde_json::from_slice::<LoginBody>(&body) else {
+        return write_json_response(
+            stream,
+            "400 Bad Request",
+            &serde_json::json!({"error": "expected JSON {\"username\":..., \"password\":...}"}),
+            &[],
+        )
+        .await;
+    };
+
+    match auth.login(&login.username, &login.password, client.ip, now) {
+        LoginOutcome::Success { token, username } => {
+            let cookie = session_cookie(&token, auth.sessions.policy().ttl, client.secure);
+            write_json_response(
+                stream,
+                "200 OK",
+                &serde_json::json!({"ok": true, "username": username}),
+                &[("Set-Cookie", cookie)],
+            )
+            .await
+        }
+        LoginOutcome::InvalidCredentials => {
+            write_json_response(
+                stream,
+                "401 Unauthorized",
+                &serde_json::json!({"error": "invalid username or password"}),
+                &[],
+            )
+            .await
+        }
+        LoginOutcome::Throttled { retry_after } => {
+            let secs = retry_after.as_secs().max(1);
+            write_json_response(
+                stream,
+                "429 Too Many Requests",
+                &serde_json::json!({"error": "too many attempts", "retry_after_seconds": secs}),
+                &[("Retry-After", secs.to_string())],
+            )
+            .await
+        }
+        LoginOutcome::BadRequest(msg) => {
+            write_json_response(stream, "400 Bad Request", &serde_json::json!({"error": msg}), &[])
+                .await
+        }
+    }
+}
+
 /// Parses the header lines of an HTTP request head into a map keyed by
 /// lower-cased header name. If a header appears more than once the values are
 /// joined with `, ` (the HTTP-defined combination for list-valued headers),
@@ -644,6 +939,168 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Rewind<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn hdrs(pairs: &[(&str, &str)]) -> std::collections::HashMap<String, String> {
+        pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    // ---- check_csrf -----------------------------------------------------
+
+    #[test]
+    fn csrf_accepts_post_with_header_and_same_host_origin() {
+        let h = hdrs(&[
+            ("x-drift-csrf", "1"),
+            ("origin", "https://drift.example.com"),
+            ("host", "drift.example.com"),
+        ]);
+        assert_eq!(check_csrf("POST", &h, &OriginPolicy::default()), CsrfDecision::Ok);
+    }
+
+    #[test]
+    fn csrf_rejects_a_missing_custom_header() {
+        let h = hdrs(&[("origin", "https://drift.example.com"), ("host", "drift.example.com")]);
+        assert_eq!(check_csrf("POST", &h, &OriginPolicy::default()), CsrfDecision::MissingHeader);
+        let blank = hdrs(&[
+            ("x-drift-csrf", "  "),
+            ("origin", "https://drift.example.com"),
+            ("host", "drift.example.com"),
+        ]);
+        assert_eq!(
+            check_csrf("POST", &blank, &OriginPolicy::default()),
+            CsrfDecision::MissingHeader
+        );
+    }
+
+    #[test]
+    fn csrf_requires_an_origin_unlike_the_websocket_check() {
+        // A WebSocket handshake with no Origin is allowed (non-browser client);
+        // a state-changing POST with none is not.
+        let h = hdrs(&[("x-drift-csrf", "1"), ("host", "drift.example.com")]);
+        assert_eq!(check_csrf("POST", &h, &OriginPolicy::default()), CsrfDecision::BadOrigin);
+    }
+
+    #[test]
+    fn csrf_rejects_cross_site_and_null_origins() {
+        for origin in ["https://evil.example.org", "null"] {
+            let h =
+                hdrs(&[("x-drift-csrf", "1"), ("origin", origin), ("host", "drift.example.com")]);
+            assert_eq!(
+                check_csrf("POST", &h, &OriginPolicy::default()),
+                CsrfDecision::BadOrigin,
+                "{origin}"
+            );
+        }
+    }
+
+    #[test]
+    fn csrf_rejects_non_post_methods() {
+        let h = hdrs(&[
+            ("x-drift-csrf", "1"),
+            ("origin", "https://drift.example.com"),
+            ("host", "drift.example.com"),
+        ]);
+        for m in ["GET", "PUT", "DELETE", "OPTIONS"] {
+            assert_eq!(check_csrf(m, &h, &OriginPolicy::default()), CsrfDecision::BadOrigin, "{m}");
+        }
+    }
+
+    #[test]
+    fn csrf_honours_an_explicit_allow_list() {
+        let policy = OriginPolicy::new(["https://app.example.com"]);
+        let ok = hdrs(&[("x-drift-csrf", "1"), ("origin", "https://app.example.com")]);
+        assert_eq!(check_csrf("POST", &ok, &policy), CsrfDecision::Ok);
+        let bad = hdrs(&[
+            ("x-drift-csrf", "1"),
+            ("origin", "https://drift.example.com"),
+            ("host", "drift.example.com"),
+        ]);
+        assert_eq!(check_csrf("POST", &bad, &policy), CsrfDecision::BadOrigin);
+    }
+
+    // ---- read_auth_body -------------------------------------------------
+
+    fn head_with(body_prefix: &str) -> Vec<u8> {
+        format!("POST /auth/login HTTP/1.1\r\nHost: x\r\n\r\n{body_prefix}").into_bytes()
+    }
+
+    #[tokio::test]
+    async fn body_already_in_the_head_buffer_is_used_without_reading() {
+        let head = head_with("{\"a\":1}");
+        let h = hdrs(&[("content-length", "7")]);
+        let mut empty: &[u8] = &[];
+        assert_eq!(read_auth_body(&mut empty, &head, &h).await.unwrap(), b"{\"a\":1}");
+    }
+
+    #[tokio::test]
+    async fn body_is_completed_from_the_stream() {
+        let head = head_with("{\"a\"");
+        let h = hdrs(&[("content-length", "7")]);
+        let mut rest: &[u8] = b":1}";
+        assert_eq!(read_auth_body(&mut rest, &head, &h).await.unwrap(), b"{\"a\":1}");
+    }
+
+    #[tokio::test]
+    async fn oversized_content_length_is_refused_before_reading_anything() {
+        let head = head_with("");
+        let h = hdrs(&[("content-length", &(MAX_AUTH_BODY_BYTES + 1).to_string())]);
+        let mut empty: &[u8] = &[];
+        assert!(read_auth_body(&mut empty, &head, &h).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn missing_or_invalid_content_length_is_refused() {
+        let head = head_with("x");
+        let mut empty: &[u8] = &[];
+        assert!(read_auth_body(&mut empty, &head, &hdrs(&[])).await.is_err());
+        assert!(
+            read_auth_body(&mut empty, &head, &hdrs(&[("content-length", "abc")])).await.is_err()
+        );
+        assert!(
+            read_auth_body(&mut empty, &head, &hdrs(&[("content-length", "-1")])).await.is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn chunked_transfer_encoding_is_refused() {
+        let head = head_with("");
+        let h = hdrs(&[("transfer-encoding", "chunked"), ("content-length", "0")]);
+        let mut empty: &[u8] = &[];
+        assert!(read_auth_body(&mut empty, &head, &h).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn truncated_body_is_an_error_not_a_hang() {
+        let head = head_with("ab");
+        let h = hdrs(&[("content-length", "10")]);
+        let mut short: &[u8] = b"cd"; // 4 of 10 bytes, then EOF
+        assert!(read_auth_body(&mut short, &head, &h).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn bytes_beyond_content_length_are_ignored() {
+        // Pipelined/smuggled trailing bytes must not leak into the body.
+        let head = head_with("abcdEXTRA");
+        let h = hdrs(&[("content-length", "4")]);
+        let mut empty: &[u8] = &[];
+        assert_eq!(read_auth_body(&mut empty, &head, &h).await.unwrap(), b"abcd");
+    }
+
+    // ---- misc -----------------------------------------------------------
+
+    #[test]
+    fn request_method_is_extracted() {
+        assert_eq!(request_method(b"POST /x HTTP/1.1\r\n\r\n").as_deref(), Some("POST"));
+        assert_eq!(request_method(b"").as_deref(), None);
+    }
+
+    #[test]
+    fn parse_headers_lowercases_names_and_joins_repeats() {
+        let h = parse_headers(
+            b"GET / HTTP/1.1\r\nHost: a\r\nX-Forwarded-For: 1.1.1.1\r\nx-forwarded-for: 2.2.2.2\r\n\r\n",
+        );
+        assert_eq!(h.get("host").map(String::as_str), Some("a"));
+        assert_eq!(h.get("x-forwarded-for").map(String::as_str), Some("1.1.1.1, 2.2.2.2"));
+    }
 
     #[test]
     fn parses_request_target_with_query() {

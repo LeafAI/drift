@@ -16,7 +16,7 @@ use futures::{SinkExt, StreamExt};
 use serde_json::json;
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpStream;
 use tokio::process::{Child, Command};
 use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
@@ -30,8 +30,28 @@ use tokio_tungstenite::tungstenite::Message;
 
 const IO_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// Hands out a port that is unique within this process and below the OS
+/// ephemeral range, WITHOUT ever holding a listening socket.
+///
+/// Probing by binding a listener (port 0 or otherwise) and dropping it is
+/// racy: on macOS `std` creates the socket and marks it close-on-exec in two
+/// steps, so a parallel test that spawns a `drift` child in between hands the
+/// child a copy of the probe socket. The child then keeps the port in LISTEN
+/// after the probe is dropped, and the server meant to use it fails to bind
+/// with EADDRINUSE. A refused connect needs no listener and leaks nothing.
 async fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port()
+    use std::sync::atomic::{AtomicU16, Ordering};
+    const LOW: u16 = 20_000;
+    const SPAN: u16 = 20_000;
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    loop {
+        let step = NEXT.fetch_add(1, Ordering::Relaxed);
+        let offset = (std::process::id() as u16).wrapping_mul(97).wrapping_add(step) % SPAN;
+        let port = LOW + offset;
+        if TcpStream::connect(("127.0.0.1", port)).await.is_err() {
+            return port;
+        }
+    }
 }
 
 fn write_minimal_config(home: &std::path::Path) {
@@ -64,8 +84,24 @@ fn drift_cmd(home: &std::path::Path, extra: &[&str]) -> Command {
     cmd
 }
 
+thread_local! {
+    static LAST_HOME: std::cell::RefCell<Option<std::path::PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 fn spawn(home: &std::path::Path, extra: &[&str]) -> Child {
+    LAST_HOME.with(|h| *h.borrow_mut() = Some(home.to_path_buf()));
     drift_cmd(home, extra).spawn().expect("spawn drift")
+}
+
+/// The spawned server's own log, so a readiness timeout explains itself.
+fn server_log_tail() -> String {
+    let Some(home) = LAST_HOME.with(|h| h.borrow().clone()) else {
+        return String::from("<no server spawned>");
+    };
+    let log = std::fs::read_to_string(home.join("drift-stderr.log")).unwrap_or_default();
+    let lines: Vec<&str> = log.lines().collect();
+    lines[lines.len().saturating_sub(25)..].join("\n")
 }
 
 /// A certificate verifier that accepts anything. Test-only: these tests are
@@ -166,7 +202,11 @@ async fn wait_ready_http(addr: &str) {
                 return;
             }
         }
-        assert!(std::time::Instant::now() < deadline, "server never came up at {addr}");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "server never came up at {addr}\n--- server log ---\n{}",
+            server_log_tail()
+        );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
@@ -181,7 +221,11 @@ async fn wait_ready_https(addr: &str) {
         {
             return;
         }
-        assert!(std::time::Instant::now() < deadline, "TLS server never came up at {addr}");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "TLS server never came up at {addr}\n--- server log ---\n{}",
+            server_log_tail()
+        );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }

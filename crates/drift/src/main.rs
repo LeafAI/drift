@@ -29,6 +29,7 @@ pub mod run;
 pub mod shell_escape;
 pub mod slash;
 pub mod ws_access;
+pub mod ws_auth;
 pub mod ws_tls;
 
 use acp_server::AcpServer;
@@ -139,6 +140,13 @@ enum AuthCommands {
         #[arg(long)]
         auth_path: Option<std::path::PathBuf>,
     },
+
+    /// Print an argon2id hash of a password, for `web.auth.users` in
+    /// `config.yaml`. The password is read from the terminal without echo, or
+    /// from stdin when it is not a terminal (so it can be piped in a script).
+    /// It is never taken from a command-line argument, which would leave it in
+    /// shell history and the process list.
+    HashPassword,
 }
 
 #[derive(Parser, Debug)]
@@ -838,7 +846,7 @@ async fn run_acp(args: AcpArgs) -> Result<(), Box<dyn Error>> {
                 "ACP server created, starting stdio + WebSocket transport on {}...",
                 addr
             );
-            let serve_options = build_serve_options(addr, &args)?;
+            let serve_options = build_serve_options(addr, &args, &cfg)?;
             tokio::try_join!(
                 async { server.run().await.map_err(|e| format!("stdio transport error: {}", e)) },
                 async {
@@ -864,6 +872,7 @@ async fn run_acp(args: AcpArgs) -> Result<(), Box<dyn Error>> {
 fn build_serve_options(
     addr: std::net::SocketAddr,
     args: &AcpArgs,
+    cfg: &config::DriftConfig,
 ) -> Result<acp_ws::ServeOptions, String> {
     let trusted_proxies = ws_access::TrustedProxies::parse(&args.trust_proxy)
         .map_err(|e| format!("--trust-proxy: {e}"))?;
@@ -891,10 +900,14 @@ fn build_serve_options(
         .transpose()
         .map_err(|e| format!("TLS setup failed: {e}"))?;
 
+    let auth = build_auth_state(cfg)?;
+
     ws_access::check_listen_safety(&ws_access::ListenConfig {
         addr,
         tls: tls.is_some(),
-        has_secret: args.listen_secret.is_some(),
+        // Either kind of credential counts: the shared `--listen-secret`, or a
+        // configured user table for cookie login.
+        has_secret: args.listen_secret.is_some() || auth.as_ref().is_some_and(|a| a.enabled()),
         behind_trusted_proxy: !trusted_proxies.is_empty(),
     })
     .map_err(|e| e.to_string())?;
@@ -906,7 +919,42 @@ fn build_serve_options(
         trusted_proxies,
         origin_policy: ws_access::OriginPolicy::new(&args.allow_origin),
         keepalive: acp_ws::KeepaliveConfig::default(),
+        auth,
     })
+}
+
+/// Builds the cookie-login state from `web.auth` in `config.yaml`, or `None`
+/// when no users are configured. A malformed entry (e.g. a plaintext password
+/// where an argon2 hash belongs) is a startup error, not a user who silently
+/// can never sign in.
+fn build_auth_state(
+    cfg: &config::DriftConfig,
+) -> Result<Option<std::sync::Arc<ws_auth::AuthState>>, String> {
+    let a = &cfg.web.auth;
+    if a.users.is_empty() {
+        return Ok(None);
+    }
+    let users = ws_auth::UserTable::new(a.users.clone()).map_err(|e| e.to_string())?;
+    let sessions = ws_auth::SessionPolicy {
+        ttl: std::time::Duration::from_secs(a.session_ttl_seconds),
+        idle: std::time::Duration::from_secs(a.session_idle_seconds),
+    };
+    let throttle = ws_auth::ThrottlePolicy {
+        max_failures: a.max_login_failures.max(1),
+        window: std::time::Duration::from_secs(a.throttle_window_seconds),
+        base_lockout: std::time::Duration::from_secs(a.base_lockout_seconds),
+        max_lockout: std::time::Duration::from_secs(a.max_lockout_seconds),
+    };
+    let audit_path = dirs::home_dir()
+        .ok_or("web.auth: could not determine the home directory for the audit log")?
+        .join(".drift")
+        .join("audit.log");
+    Ok(Some(std::sync::Arc::new(ws_auth::AuthState::new(
+        users,
+        sessions,
+        throttle,
+        ws_auth::AuditLog::to_file(audit_path),
+    ))))
 }
 
 #[cfg(feature = "chat")]
@@ -1518,8 +1566,38 @@ async fn run_keygen() -> Result<(), Box<dyn Error>> {
     }
 }
 
+/// Reads a password without echoing it when stdin is a terminal (asking twice
+/// to catch a typo), or one line from stdin otherwise.
+fn read_password_noecho() -> Result<String, Box<dyn Error>> {
+    use std::io::{BufRead, IsTerminal};
+    if !std::io::stdin().is_terminal() {
+        let mut line = String::new();
+        std::io::stdin().lock().read_line(&mut line)?;
+        return Ok(line.trim_end_matches(['\r', '\n']).to_string());
+    }
+    let first = rpassword::prompt_password("Password: ")?;
+    let second = rpassword::prompt_password("Repeat password: ")?;
+    if first != second {
+        return Err("passwords do not match".into());
+    }
+    Ok(first)
+}
+
 async fn run_auth(args: AuthArgs) -> Result<(), Box<dyn Error>> {
     match args.command {
+        AuthCommands::HashPassword => {
+            let password = read_password_noecho()?;
+            match ws_auth::hash_password(&password) {
+                Ok(hash) => {
+                    println!("{hash}");
+                    Ok(())
+                }
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
         AuthCommands::ChatgptLogin { auth_path } => {
             match drift_provider::chatgpt_auth::login(auth_path.as_deref()).await {
                 Ok(outcome) => {
