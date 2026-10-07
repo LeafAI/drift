@@ -135,7 +135,30 @@ type CancelRegistry = Arc<Mutex<HashMap<String, CancelToken>>>;
 /// registry entries can be identified and removed when that connection
 /// closes, without disturbing entries a newer connection may have since
 /// inserted for the same session id (see [`AcpServer::remove_connections_for_epoch`]).
-pub(crate) type ConnectionEpoch = Arc<()>;
+pub(crate) type ConnectionEpoch = Arc<ConnectionMeta>;
+
+/// What is known about one connection beyond its identity as a registry key.
+///
+/// Carried inside the [`ConnectionEpoch`] so everything that already holds the
+/// epoch can ask who the connection belongs to. `owner` is `None` for stdio
+/// and for a WebSocket served without login; with login it is the
+/// authenticated user whose session admitted the connection. Features that
+/// must only ever act among one user's own connections (approval prompts, and
+/// later per-user storage) key off this rather than re-deriving identity.
+#[derive(Debug, Default)]
+pub(crate) struct ConnectionMeta {
+    owner: Option<String>,
+}
+
+impl ConnectionMeta {
+    pub(crate) fn new(owner: Option<String>) -> Self {
+        Self { owner }
+    }
+
+    pub(crate) fn owner(&self) -> Option<&str> {
+        self.owner.as_deref()
+    }
+}
 
 /// Registry of live ACP connections keyed by session id, so a background
 /// task started from outside the request-handler scope (`schedule_wakeup`'s
@@ -1566,7 +1589,7 @@ impl AcpServer {
         // One epoch for the process's single stdio connection; never cleaned
         // up (see [`ConnectionRegistry`]'s doc comment) since the process
         // exits when this connection ends.
-        let epoch: ConnectionEpoch = Arc::new(());
+        let epoch: ConnectionEpoch = Arc::new(ConnectionMeta::default());
 
         Self::agent_component(state, epoch)
             // Use tokio's blocking stdout/stdin rather than ACP's Stdio (which
