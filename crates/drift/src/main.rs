@@ -28,6 +28,8 @@ pub mod provider_set;
 pub mod run;
 pub mod shell_escape;
 pub mod slash;
+pub mod ws_access;
+pub mod ws_tls;
 
 use acp_server::AcpServer;
 use clap::{Parser, Subcommand};
@@ -369,6 +371,44 @@ pub(crate) struct AcpArgs {
     /// rejected with HTTP 401. When omitted, no authentication is required.
     #[arg(long, value_name = "SECRET", requires = "listen")]
     listen_secret: Option<String>,
+
+    /// PEM certificate chain to serve over TLS (`wss://`). Requires
+    /// `--tls-key`. Without any TLS option the WebSocket transport is plain
+    /// `ws://`, which drift refuses to expose beyond loopback unless a
+    /// TLS-terminating proxy is declared with `--trust-proxy`.
+    #[arg(long, value_name = "FILE", requires_all = ["listen", "tls_key"], conflicts_with = "tls_self_signed")]
+    tls_cert: Option<std::path::PathBuf>,
+
+    /// PEM private key matching `--tls-cert`.
+    #[arg(long, value_name = "FILE", requires_all = ["listen", "tls_cert"])]
+    tls_key: Option<std::path::PathBuf>,
+
+    /// Serve TLS with a self-signed certificate that drift generates once and
+    /// reuses (stored under `~/.drift/tls/`). The certificate's SHA-256
+    /// fingerprint is logged at startup so clients can pin it. Intended for
+    /// LAN/lab use; use `--tls-cert/--tls-key` for a real certificate.
+    #[arg(long, requires = "listen")]
+    tls_self_signed: bool,
+
+    /// Extra DNS names or IPs to include in the `--tls-self-signed`
+    /// certificate (`localhost`, `127.0.0.1` and `::1` are always included).
+    #[arg(long, value_name = "NAME", value_delimiter = ',', requires = "tls_self_signed")]
+    tls_name: Vec<String>,
+
+    /// Comma-separated CIDRs/IPs of reverse proxies whose `X-Forwarded-For`
+    /// and `X-Forwarded-Proto` headers are trusted. Declaring a proxy here is
+    /// also how drift is told that TLS is terminated in front of it, which
+    /// permits a non-loopback `--listen` without `--tls-*`. Forwarded headers
+    /// from any other address are ignored.
+    #[arg(long, value_name = "CIDR", value_delimiter = ',', requires = "listen")]
+    trust_proxy: Vec<String>,
+
+    /// Allowed `Origin` values for browser WebSocket connections
+    /// (e.g. `https://drift.example.com`). When omitted, only a page served
+    /// from the same host the client connected to is accepted. Requests with
+    /// no `Origin` header (non-browser clients) are always accepted.
+    #[arg(long, value_name = "ORIGIN", value_delimiter = ',', requires = "listen")]
+    allow_origin: Vec<String>,
 }
 
 #[derive(Parser, Debug)]
@@ -798,11 +838,12 @@ async fn run_acp(args: AcpArgs) -> Result<(), Box<dyn Error>> {
                 "ACP server created, starting stdio + WebSocket transport on {}...",
                 addr
             );
+            let serve_options = build_serve_options(addr, &args)?;
             tokio::try_join!(
                 async { server.run().await.map_err(|e| format!("stdio transport error: {}", e)) },
                 async {
                     server
-                        .run_ws(addr, args.listen_secret.clone())
+                        .run_ws(serve_options)
                         .await
                         .map_err(|e| format!("WebSocket transport error: {}", e))
                 },
@@ -815,6 +856,57 @@ async fn run_acp(args: AcpArgs) -> Result<(), Box<dyn Error>> {
     }
 
     Ok(())
+}
+
+/// Turns the `--listen`/`--tls-*`/`--trust-proxy`/`--allow-origin` flags into
+/// the transport's [`acp_ws::ServeOptions`], refusing an unsafe combination
+/// (see [`ws_access::check_listen_safety`]) *before* anything binds a port.
+fn build_serve_options(
+    addr: std::net::SocketAddr,
+    args: &AcpArgs,
+) -> Result<acp_ws::ServeOptions, String> {
+    let trusted_proxies = ws_access::TrustedProxies::parse(&args.trust_proxy)
+        .map_err(|e| format!("--trust-proxy: {e}"))?;
+
+    let tls_source = if let (Some(cert), Some(key)) = (&args.tls_cert, &args.tls_key) {
+        Some(ws_tls::TlsSource::Files { cert: cert.clone(), key: key.clone() })
+    } else if args.tls_self_signed {
+        let dir = dirs::home_dir()
+            .ok_or("--tls-self-signed: could not determine the home directory")?
+            .join(".drift")
+            .join("tls");
+        // The listen address itself is always a valid name for the cert when
+        // it is a concrete IP; a wildcard bind address is not.
+        let mut names = args.tls_name.clone();
+        if !addr.ip().is_unspecified() {
+            names.push(addr.ip().to_string());
+        }
+        Some(ws_tls::TlsSource::SelfSigned { dir, names })
+    } else {
+        None
+    };
+    let tls = tls_source
+        .as_ref()
+        .map(ws_tls::load)
+        .transpose()
+        .map_err(|e| format!("TLS setup failed: {e}"))?;
+
+    ws_access::check_listen_safety(&ws_access::ListenConfig {
+        addr,
+        tls: tls.is_some(),
+        has_secret: args.listen_secret.is_some(),
+        behind_trusted_proxy: !trusted_proxies.is_empty(),
+    })
+    .map_err(|e| e.to_string())?;
+
+    Ok(acp_ws::ServeOptions {
+        addr,
+        secret: args.listen_secret.clone(),
+        tls,
+        trusted_proxies,
+        origin_policy: ws_access::OriginPolicy::new(&args.allow_origin),
+        keepalive: acp_ws::KeepaliveConfig::default(),
+    })
 }
 
 #[cfg(feature = "chat")]
