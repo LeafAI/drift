@@ -23,11 +23,11 @@
 
 use crate::acp_server::{AcpServer, AcpServerError, AcpServerResult, ServerState};
 use crate::ws_access::{OriginDecision, OriginPolicy, TrustedProxies, resolve_client};
-use crate::ws_auth::{
-    AuditEvent, AuthState, CSRF_HEADER, LoginOutcome, clear_cookie, session_cookie,
-};
 use crate::ws_tls::TlsMaterial;
 use agent_client_protocol::{ConnectTo, Lines};
+use drift_core::web_gate::{
+    Admission, ClientInfo, ConnectionGate, GateRequest, LiveSession, RouteKind,
+};
 use futures::{SinkExt, StreamExt, future};
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -44,7 +44,14 @@ use tracing::{error, info, warn};
 /// Maximum bytes accepted for the HTTP request head before giving up.
 const MAX_REQUEST_HEAD_BYTES: usize = 16 * 1024;
 
-/// Maximum request body accepted by the `/auth/*` endpoints. A login body is a
+/// Header a state-changing request to a gate-owned path must carry. A
+/// cross-site HTML form (or `fetch` in `no-cors` mode) cannot set a custom
+/// header, so requiring it closes the CSRF hole that remains if `SameSite`
+/// handling differs between browsers. Enforced here, in the transport, so a
+/// gate cannot forget it.
+const CSRF_HEADER: &str = "x-drift-csrf";
+
+/// Maximum request body accepted for a gate-owned path. A login body is a
 /// username and a password; anything near this size is not a login.
 const MAX_AUTH_BODY_BYTES: usize = 4 * 1024;
 
@@ -120,9 +127,10 @@ pub(crate) struct ServeOptions {
     pub trusted_proxies: TrustedProxies,
     pub origin_policy: OriginPolicy,
     pub keepalive: KeepaliveConfig,
-    /// Cookie-login state. `None` (or a state with no users) leaves the
-    /// transport on its historical `?token=`-only authentication.
-    pub auth: Option<Arc<AuthState>>,
+    /// Optional admission policy (cookie login, supplied by the
+    /// `drift-web-auth` crate when drift is built with `web-auth`). `None`
+    /// leaves the transport on its historical `?token=`-only authentication.
+    pub gate: Option<Arc<dyn ConnectionGate>>,
 }
 
 /// Serves the ACP protocol over WebSocket, accepting concurrent connections
@@ -241,49 +249,69 @@ where
         }
     }
 
-    // `/auth/*` endpoints: JSON in, JSON out, handled entirely here and never
-    // upgraded to a WebSocket.
-    if path == "/auth/login" || path == "/auth/logout" {
-        return handle_auth_request(&mut stream, path, &head, &headers, &client, options).await;
+    // Paths owned by the gate (login/logout): JSON in, JSON out, handled
+    // entirely here and never upgraded to a WebSocket. Without a gate the
+    // `/auth/*` namespace answers 404 rather than reaching the WebSocket
+    // handshake with a request that can never succeed.
+    let route = options.gate.as_ref().and_then(|g| g.route(path).map(|k| (Arc::clone(g), k)));
+    if let Some((gate, kind)) = route {
+        return handle_gate_request(
+            &mut stream,
+            path,
+            kind,
+            &head,
+            &headers,
+            &client,
+            &gate,
+            options,
+        )
+        .await;
+    }
+    if path.starts_with("/auth/") {
+        return write_json_response(
+            &mut stream,
+            "404 Not Found",
+            &serde_json::json!({"error": "login is not enabled on this server"}),
+            &[],
+        )
+        .await;
     }
 
-    // WebSocket admission. When cookie login is configured it is the *only*
-    // way in: configuring users must not leave a weaker side door (a shared
-    // `?token=` secret nobody rotates) open next to it. Without a user table
-    // the historical `?token=` check is unchanged.
-    let now = std::time::Instant::now();
-    let cookie_user = options
-        .auth
-        .as_ref()
-        .filter(|a| a.enabled())
-        .and_then(|a| a.user_for_cookie(headers.get("cookie").map(String::as_str), now));
-    let cookie_auth_in_force = options.auth.as_ref().is_some_and(|a| a.enabled());
-
-    if cookie_auth_in_force {
-        if cookie_user.is_none() {
-            if let Some(a) = &options.auth {
-                a.audit.record(AuditEvent::WsRejected, None, client.ip, "no valid session");
+    // WebSocket admission. When a gate is installed it is the *only* way in:
+    // installing one must not leave a weaker side door (a shared `?token=`
+    // secret nobody rotates) open next to it. Without a gate the historical
+    // `?token=` check is unchanged.
+    let session: Option<Arc<dyn LiveSession>> = if let Some(gate) = &options.gate {
+        let info = ClientInfo { ip: client.ip, secure: client.secure };
+        match gate.admit(headers.get("cookie").map(String::as_str), info).await {
+            Admission::Allowed(session) => Some(session),
+            Admission::Denied => {
+                info!("Rejected WebSocket connection from {}: no valid session", client.ip);
+                write_http_response(
+                    &mut stream,
+                    "401 Unauthorized",
+                    "text/plain",
+                    "login required",
+                )
+                .await?;
+                return Ok(());
             }
-            info!("Rejected WebSocket connection from {}: no valid session", client.ip);
-            write_http_response(&mut stream, "401 Unauthorized", "text/plain", "login required")
-                .await?;
-            return Ok(());
         }
-    } else if let Some(ref expected) = secret {
-        let provided = query_param(query, "token");
-        let matches = provided
-            .as_deref()
-            .is_some_and(|p| constant_time_eq::constant_time_eq(p.as_bytes(), expected.as_bytes()));
-        if !matches {
-            info!("Rejected WebSocket connection from {peer}: missing or invalid token");
-            write_http_response(&mut stream, "401 Unauthorized", "text/plain", "invalid token")
-                .await?;
-            return Ok(());
+    } else {
+        if let Some(ref expected) = secret {
+            let provided = query_param(query, "token");
+            let matches = provided.as_deref().is_some_and(|p| {
+                constant_time_eq::constant_time_eq(p.as_bytes(), expected.as_bytes())
+            });
+            if !matches {
+                info!("Rejected WebSocket connection from {peer}: missing or invalid token");
+                write_http_response(&mut stream, "401 Unauthorized", "text/plain", "invalid token")
+                    .await?;
+                return Ok(());
+            }
         }
-    }
-    if let (Some(a), Some(user)) = (&options.auth, &cookie_user) {
-        a.audit.record(AuditEvent::WsAccepted, Some(user), client.ip, "");
-    }
+        None
+    };
 
     // Replay the consumed request head so tungstenite can perform the
     // WebSocket handshake as if it had read the request itself.
@@ -359,6 +387,7 @@ where
     });
     let incoming = {
         let last_activity_ms = Arc::clone(&last_activity_ms);
+        let session = session.clone();
         ws_stream.filter_map(move |item| {
             // Any real frame from the peer -- data or control -- proves the
             // connection is alive, so it always refreshes the activity
@@ -367,6 +396,12 @@ where
             if item.is_ok() {
                 last_activity_ms
                     .store(connection_start.elapsed().as_millis() as u64, Ordering::Relaxed);
+            }
+            // Only a data frame is the *user* doing something. A pong answering
+            // our own ping proves the tab is open, not that anyone is there,
+            // so it must not keep a login session alive.
+            if let (Ok(Message::Text(_) | Message::Binary(_)), Some(session)) = (&item, &session) {
+                session.record_activity();
             }
             future::ready(match item {
                 Ok(Message::Text(text)) => Some(Ok(text.to_string())),
@@ -393,7 +428,18 @@ where
     // entries any other connection inserts for the same session id, so the
     // cleanup below removes exactly this connection's own entries -- see
     // `ConnectionRegistry`'s doc comment in `acp_server`.
-    let epoch: crate::acp_server::ConnectionEpoch = Arc::new(());
+    //
+    // The epoch also carries who the connection belongs to (the authenticated
+    // user, when a gate admitted it), so everything holding the epoch can tell
+    // one user's connections from another's.
+    let epoch: crate::acp_server::ConnectionEpoch = Arc::new(
+        crate::acp_server::ConnectionMeta::new(session.as_ref().map(|s| s.owner().to_string())),
+    );
+
+    match epoch.owner() {
+        Some(owner) => info!("WebSocket connection from {peer} belongs to user {owner:?}"),
+        None => info!("WebSocket connection from {peer} has no authenticated owner"),
+    }
 
     // Keepalive task: pings on a fixed interval and signals `idle_cancel`
     // once too long has passed with no frame received from the peer at
@@ -436,8 +482,30 @@ where
         }
     });
 
+    // Resolves when the session that admitted this connection ends (logout,
+    // idle or absolute expiry, revocation). Admission is only checked once, at
+    // the upgrade, so without this an open socket would outlive its login.
+    let session_ended = async {
+        match session.as_ref() {
+            Some(s) => s.closed().cancelled_owned().await,
+            None => std::future::pending::<()>().await,
+        }
+    };
+
     let result = tokio::select! {
         biased;
+        () = session_ended => {
+            let _ = control_tx.send(Message::Close(Some(
+                tokio_tungstenite::tungstenite::protocol::CloseFrame {
+                    code: tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Policy,
+                    reason: "session ended".into(),
+                },
+            )));
+            info!("WebSocket connection from {peer} closed: its login session ended");
+            Err(AcpServerError::InvalidRequest(format!(
+                "WebSocket connection from {peer} closed: login session ended"
+            )))
+        }
         () = idle_cancel.cancelled() => {
             Err(AcpServerError::InvalidRequest(format!(
                 "WebSocket connection from {peer} closed: idle timeout with no frames received"
@@ -565,13 +633,6 @@ where
     Ok(body)
 }
 
-/// A login request body: `{"username": "...", "password": "..."}`.
-#[derive(serde::Deserialize)]
-struct LoginBody {
-    username: String,
-    password: String,
-}
-
 /// Why a state-changing request was refused before reaching any auth logic.
 #[derive(Debug, PartialEq, Eq)]
 enum CsrfDecision {
@@ -646,28 +707,26 @@ where
     Ok(())
 }
 
-/// Handles `POST /auth/login` and `POST /auth/logout`.
-async fn handle_auth_request<S>(
+/// Handles a request for a gate-owned path.
+///
+/// The transport does everything that must not depend on the gate being
+/// careful -- the Origin policy (already applied by the caller), the CSRF
+/// header, the body size and time limits -- and leaves only the *meaning* of
+/// the request to the gate.
+#[allow(clippy::too_many_arguments)]
+async fn handle_gate_request<S>(
     stream: &mut S,
     path: &str,
+    kind: RouteKind,
     head: &[u8],
     headers: &std::collections::HashMap<String, String>,
     client: &crate::ws_access::EffectiveClient,
+    gate: &Arc<dyn ConnectionGate>,
     options: &ServeOptions,
 ) -> AcpServerResult<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let Some(auth) = options.auth.as_ref().filter(|a| a.enabled()) else {
-        return write_json_response(
-            stream,
-            "404 Not Found",
-            &serde_json::json!({"error": "login is not enabled on this server"}),
-            &[],
-        )
-        .await;
-    };
-
     let method = request_method(head).unwrap_or_default();
     match check_csrf(&method, headers, &options.origin_policy) {
         CsrfDecision::Ok => {}
@@ -692,81 +751,49 @@ where
         }
     }
 
-    let now = std::time::Instant::now();
-    let cookie_header = headers.get("cookie").map(String::as_str);
-
-    if path == "/auth/logout" {
-        if let Some(user) = auth.logout(cookie_header, now) {
-            auth.audit.record(AuditEvent::Logout, Some(&user), client.ip, "");
-        }
-        // Always clear the cookie, and always say ok: logging out twice, or
-        // with an already-expired session, is not an error worth surfacing.
-        return write_json_response(
-            stream,
-            "200 OK",
-            &serde_json::json!({"ok": true}),
-            &[("Set-Cookie", clear_cookie(client.secure))],
-        )
-        .await;
-    }
-
-    let body = match read_auth_body(stream, head, headers).await {
-        Ok(b) => b,
-        Err(msg) => {
-            return write_json_response(
-                stream,
-                "400 Bad Request",
-                &serde_json::json!({"error": msg}),
-                &[],
-            )
-            .await;
-        }
-    };
-    let Ok(login) = serde_json::from_slice::<LoginBody>(&body) else {
-        return write_json_response(
-            stream,
-            "400 Bad Request",
-            &serde_json::json!({"error": "expected JSON {\"username\":..., \"password\":...}"}),
-            &[],
-        )
-        .await;
+    let body = match kind {
+        RouteKind::NoBody => Vec::new(),
+        RouteKind::WithBody => match read_auth_body(stream, head, headers).await {
+            Ok(b) => b,
+            Err(msg) => {
+                return write_json_response(
+                    stream,
+                    "400 Bad Request",
+                    &serde_json::json!({"error": msg}),
+                    &[],
+                )
+                .await;
+            }
+        },
     };
 
-    match auth.login(&login.username, &login.password, client.ip, now) {
-        LoginOutcome::Success { token, username } => {
-            let cookie = session_cookie(&token, auth.sessions.policy().ttl, client.secure);
-            write_json_response(
-                stream,
-                "200 OK",
-                &serde_json::json!({"ok": true, "username": username}),
-                &[("Set-Cookie", cookie)],
-            )
-            .await
-        }
-        LoginOutcome::InvalidCredentials => {
-            write_json_response(
-                stream,
-                "401 Unauthorized",
-                &serde_json::json!({"error": "invalid username or password"}),
-                &[],
-            )
-            .await
-        }
-        LoginOutcome::Throttled { retry_after } => {
-            let secs = retry_after.as_secs().max(1);
-            write_json_response(
-                stream,
-                "429 Too Many Requests",
-                &serde_json::json!({"error": "too many attempts", "retry_after_seconds": secs}),
-                &[("Retry-After", secs.to_string())],
-            )
-            .await
-        }
-        LoginOutcome::BadRequest(msg) => {
-            write_json_response(stream, "400 Bad Request", &serde_json::json!({"error": msg}), &[])
-                .await
-        }
-    }
+    let response = gate
+        .handle(GateRequest {
+            path,
+            client: ClientInfo { ip: client.ip, secure: client.secure },
+            cookie: headers.get("cookie").map(String::as_str),
+            body: &body,
+        })
+        .await;
+    let extra: Vec<(&str, String)> =
+        response.headers.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+    write_json_response(stream, &status_line(response.status), &response.body, &extra).await
+}
+
+/// `"429 Too Many Requests"`-style status text for the codes a gate may use.
+fn status_line(code: u16) -> String {
+    let reason = match code {
+        200 => "OK",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        429 => "Too Many Requests",
+        503 => "Service Unavailable",
+        // An unlisted code is still a well-formed status line.
+        _ => "Status",
+    };
+    format!("{code} {reason}")
 }
 
 /// Parses the header lines of an HTTP request head into a map keyed by

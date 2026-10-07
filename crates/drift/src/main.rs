@@ -29,7 +29,6 @@ pub mod run;
 pub mod shell_escape;
 pub mod slash;
 pub mod ws_access;
-pub mod ws_auth;
 pub mod ws_tls;
 
 use acp_server::AcpServer;
@@ -141,6 +140,7 @@ enum AuthCommands {
         auth_path: Option<std::path::PathBuf>,
     },
 
+    #[cfg(feature = "web-auth")]
     /// Print an argon2id hash of a password, for `web.auth.users` in
     /// `config.yaml`. The password is read from the terminal without echo, or
     /// from stdin when it is not a terminal (so it can be piped in a script).
@@ -900,14 +900,14 @@ fn build_serve_options(
         .transpose()
         .map_err(|e| format!("TLS setup failed: {e}"))?;
 
-    let auth = build_auth_state(cfg)?;
+    let gate = build_gate(cfg)?;
 
     ws_access::check_listen_safety(&ws_access::ListenConfig {
         addr,
         tls: tls.is_some(),
         // Either kind of credential counts: the shared `--listen-secret`, or a
         // configured user table for cookie login.
-        has_secret: args.listen_secret.is_some() || auth.as_ref().is_some_and(|a| a.enabled()),
+        has_secret: args.listen_secret.is_some() || gate.is_some(),
         behind_trusted_proxy: !trusted_proxies.is_empty(),
     })
     .map_err(|e| e.to_string())?;
@@ -919,42 +919,50 @@ fn build_serve_options(
         trusted_proxies,
         origin_policy: ws_access::OriginPolicy::new(&args.allow_origin),
         keepalive: acp_ws::KeepaliveConfig::default(),
-        auth,
+        gate,
     })
 }
 
-/// Builds the cookie-login state from `web.auth` in `config.yaml`, or `None`
-/// when no users are configured. A malformed entry (e.g. a plaintext password
-/// where an argon2 hash belongs) is a startup error, not a user who silently
-/// can never sign in.
-fn build_auth_state(
+/// Builds the connection gate from `web.auth`.
+///
+/// `Ok(None)` when no users are configured (login is simply off). With users
+/// configured, a malformed entry (e.g. a plaintext password where an argon2
+/// hash belongs) is a startup error, not a user who silently can never sign in.
+#[cfg(feature = "web-auth")]
+fn build_gate(
     cfg: &config::DriftConfig,
-) -> Result<Option<std::sync::Arc<ws_auth::AuthState>>, String> {
-    let a = &cfg.web.auth;
-    if a.users.is_empty() {
+) -> Result<Option<std::sync::Arc<dyn drift_core::web_gate::ConnectionGate>>, String> {
+    if !cfg.web.auth_users_configured() {
         return Ok(None);
     }
-    let users = ws_auth::UserTable::new(a.users.clone()).map_err(|e| e.to_string())?;
-    let sessions = ws_auth::SessionPolicy {
-        ttl: std::time::Duration::from_secs(a.session_ttl_seconds),
-        idle: std::time::Duration::from_secs(a.session_idle_seconds),
-    };
-    let throttle = ws_auth::ThrottlePolicy {
-        max_failures: a.max_login_failures.max(1),
-        window: std::time::Duration::from_secs(a.throttle_window_seconds),
-        base_lockout: std::time::Duration::from_secs(a.base_lockout_seconds),
-        max_lockout: std::time::Duration::from_secs(a.max_lockout_seconds),
-    };
+    let value = cfg.web.auth.clone().unwrap_or(serde_yaml::Value::Null);
+    let auth: drift_web_auth::WebAuthConfig =
+        serde_yaml::from_value(value).map_err(|e| format!("web.auth: {e}"))?;
     let audit_path = dirs::home_dir()
         .ok_or("web.auth: could not determine the home directory for the audit log")?
         .join(".drift")
         .join("audit.log");
-    Ok(Some(std::sync::Arc::new(ws_auth::AuthState::new(
-        users,
-        sessions,
-        throttle,
-        ws_auth::AuditLog::to_file(audit_path),
-    ))))
+    let gate = auth.build(audit_path).map_err(|e| e.to_string())?;
+    Ok(gate.map(|g| {
+        std::sync::Arc::new(g) as std::sync::Arc<dyn drift_core::web_gate::ConnectionGate>
+    }))
+}
+
+/// Without the `web-auth` feature there is no login to provide. If the
+/// operator configured users anyway, refuse to start: serving the WebSocket
+/// without the protection they asked for is the one outcome that must not
+/// happen quietly.
+#[cfg(not(feature = "web-auth"))]
+fn build_gate(
+    cfg: &config::DriftConfig,
+) -> Result<Option<std::sync::Arc<dyn drift_core::web_gate::ConnectionGate>>, String> {
+    if cfg.web.auth_users_configured() {
+        return Err("web.auth.users is configured, but this drift binary was built without \
+                    the `web-auth` feature, so there is no login to enforce. Rebuild with \
+                    `--features web-auth`, or remove web.auth from config.yaml."
+            .to_string());
+    }
+    Ok(None)
 }
 
 #[cfg(feature = "chat")]
@@ -1568,6 +1576,7 @@ async fn run_keygen() -> Result<(), Box<dyn Error>> {
 
 /// Reads a password without echoing it when stdin is a terminal (asking twice
 /// to catch a typo), or one line from stdin otherwise.
+#[cfg(feature = "web-auth")]
 fn read_password_noecho() -> Result<String, Box<dyn Error>> {
     use std::io::{BufRead, IsTerminal};
     if !std::io::stdin().is_terminal() {
@@ -1585,9 +1594,10 @@ fn read_password_noecho() -> Result<String, Box<dyn Error>> {
 
 async fn run_auth(args: AuthArgs) -> Result<(), Box<dyn Error>> {
     match args.command {
+        #[cfg(feature = "web-auth")]
         AuthCommands::HashPassword => {
             let password = read_password_noecho()?;
-            match ws_auth::hash_password(&password) {
+            match drift_web_auth::hash_password(&password) {
                 Ok(hash) => {
                     println!("{hash}");
                     Ok(())

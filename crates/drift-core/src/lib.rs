@@ -16,6 +16,7 @@ pub mod permissions;
 pub mod persistence;
 pub mod plan;
 pub mod session;
+pub mod web_gate;
 pub mod workflow;
 pub mod workflow_validation;
 

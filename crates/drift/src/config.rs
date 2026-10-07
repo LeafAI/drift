@@ -308,74 +308,24 @@ pub struct PermissionsConfig {
 /// Settings for the browser-facing WebSocket/HTTP transport.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct WebConfig {
-    #[serde(default)]
-    pub auth: WebAuthConfig,
+    /// Cookie-login settings. Deliberately untyped here: the schema belongs to
+    /// the optional `drift-web-auth` crate (see [`WebConfig::auth_users_configured`]),
+    /// so a build without the `web-auth` feature carries none of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<serde_yaml::Value>,
 }
 
-/// Cookie-login settings. With an empty `users` table login is disabled and
-/// every other field is ignored.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct WebAuthConfig {
-    /// username -> argon2id PHC password hash. Generate a value with
-    /// `drift auth hash-password`. Plaintext passwords are rejected at startup.
-    #[serde(default)]
-    pub users: HashMap<String, String>,
-
-    /// Absolute session lifetime in seconds, regardless of activity.
-    #[serde(default = "default_session_ttl_seconds")]
-    pub session_ttl_seconds: u64,
-
-    /// A session unused for this many seconds ends.
-    #[serde(default = "default_session_idle_seconds")]
-    pub session_idle_seconds: u64,
-
-    /// Failed logins (per username, and separately per client address)
-    /// tolerated within `throttle_window_seconds` before a lockout starts.
-    #[serde(default = "default_max_login_failures")]
-    pub max_login_failures: u32,
-
-    #[serde(default = "default_throttle_window_seconds")]
-    pub throttle_window_seconds: u64,
-
-    /// First lockout length in seconds; doubles on each repeat up to
-    /// `max_lockout_seconds`.
-    #[serde(default = "default_base_lockout_seconds")]
-    pub base_lockout_seconds: u64,
-
-    #[serde(default = "default_max_lockout_seconds")]
-    pub max_lockout_seconds: u64,
-}
-
-fn default_session_ttl_seconds() -> u64 {
-    8 * 60 * 60
-}
-fn default_session_idle_seconds() -> u64 {
-    30 * 60
-}
-fn default_max_login_failures() -> u32 {
-    5
-}
-fn default_throttle_window_seconds() -> u64 {
-    15 * 60
-}
-fn default_base_lockout_seconds() -> u64 {
-    30
-}
-fn default_max_lockout_seconds() -> u64 {
-    60 * 60
-}
-
-impl Default for WebAuthConfig {
-    fn default() -> Self {
-        Self {
-            users: HashMap::new(),
-            session_ttl_seconds: default_session_ttl_seconds(),
-            session_idle_seconds: default_session_idle_seconds(),
-            max_login_failures: default_max_login_failures(),
-            throttle_window_seconds: default_throttle_window_seconds(),
-            base_lockout_seconds: default_base_lockout_seconds(),
-            max_lockout_seconds: default_max_lockout_seconds(),
-        }
+impl WebConfig {
+    /// True when `web.auth.users` names at least one user -- i.e. the operator
+    /// has asked for login. A build that cannot provide login must treat this
+    /// as a startup error: quietly serving without it would expose a server
+    /// the operator believes is protected.
+    pub fn auth_users_configured(&self) -> bool {
+        self.auth
+            .as_ref()
+            .and_then(|v| v.get("users"))
+            .and_then(serde_yaml::Value::as_mapping)
+            .is_some_and(|m| !m.is_empty())
     }
 }
 
@@ -1109,26 +1059,31 @@ mod tests {
     }
 
     #[test]
-    fn web_auth_defaults_to_no_users_and_sane_limits() {
+    fn web_auth_is_absent_by_default_and_means_no_login() {
         let cfg: DriftConfig = serde_yaml::from_str("{}").unwrap();
-        let a = &cfg.web.auth;
-        assert!(a.users.is_empty(), "no users means cookie login is off");
-        assert_eq!(a.session_ttl_seconds, 8 * 3600);
-        assert_eq!(a.session_idle_seconds, 30 * 60);
-        assert_eq!(a.max_login_failures, 5);
-        assert_eq!(a.base_lockout_seconds, 30);
+        assert!(cfg.web.auth.is_none());
+        assert!(!cfg.web.auth_users_configured());
     }
 
     #[test]
-    fn web_auth_parses_users_and_overrides() {
-        let yaml = "web:\n  auth:\n    users:\n      alice: \"$argon2id$x\"\n    \
-                    session_ttl_seconds: 60\n    max_login_failures: 3\n";
-        let cfg: DriftConfig = serde_yaml::from_str(yaml).unwrap();
-        assert_eq!(cfg.web.auth.users.get("alice").map(String::as_str), Some("$argon2id$x"));
-        assert_eq!(cfg.web.auth.session_ttl_seconds, 60);
-        assert_eq!(cfg.web.auth.max_login_failures, 3);
-        // Unspecified fields keep their defaults.
-        assert_eq!(cfg.web.auth.session_idle_seconds, 30 * 60);
+    fn a_configured_user_is_detected_without_knowing_the_auth_schema() {
+        let cfg: DriftConfig =
+            serde_yaml::from_str("web:\n  auth:\n    users:\n      alice: \"$argon2id$x\"\n")
+                .unwrap();
+        assert!(cfg.web.auth_users_configured());
+    }
+
+    #[test]
+    fn empty_or_userless_auth_blocks_do_not_count_as_login_requested() {
+        for yaml in [
+            "web:\n  auth: {}\n",
+            "web:\n  auth:\n    users: {}\n",
+            "web:\n  auth:\n    session_ttl_seconds: 60\n",
+            "web:\n  auth: null\n",
+        ] {
+            let cfg: DriftConfig = serde_yaml::from_str(yaml).unwrap();
+            assert!(!cfg.web.auth_users_configured(), "{yaml}");
+        }
     }
 
     #[test]

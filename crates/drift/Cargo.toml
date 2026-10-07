@@ -9,6 +9,13 @@ license = "MIT"
 name = "drift"
 path = "src/main.rs"
 
+# The cookie-login end-to-end tests drive the real binary's login, so they only
+# make sense in a build that has it.
+[[test]]
+name = "acp_ws_auth_e2e"
+path = "tests/acp_ws_auth_e2e.rs"
+required-features = ["web-auth"]
+
 [package.metadata.deb]
 maintainer = "Drift Contributors <noreply@users.noreply.github.com>"
 copyright = "2026, Drift Contributors"
@@ -69,12 +76,12 @@ rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"]
 sha2 = "0.10"
 # Certificate validity window for `--tls-self-signed` (rcgen takes `time` types).
 time = { version = "0.3", default-features = false }
-# Password hashing for the static `web.auth.users` table (phase 2 login).
-argon2 = "0.6"
-# OS-backed randomness for session/CSRF tokens (already in the lockfile).
-rand = "0.8"
-# No-echo password prompt for `drift auth hash-password`.
-rpassword = "7"
+# Optional cookie-session login (`web.auth`), built only with `--features
+# web-auth`. A default build links none of it, and carries none of its
+# dependencies (argon2, session handling, throttling).
+drift-web-auth = { path = "../drift-web-auth", optional = true }
+# No-echo password prompt for `drift auth hash-password` (web-auth only).
+rpassword = { version = "7", optional = true }
 
 [features]
 default = ["chat", "headless-browser"]
@@ -89,6 +96,13 @@ chat = ["dep:rustyline"]
 # `drift-tools`'s `headless_chrome` dependency). See that crate's own
 # `headless-browser` feature doc for the rationale; this just forwards it.
 headless-browser = ["drift-tools/headless-browser"]
+# Cookie-session login for the WebSocket transport: `web.auth.users` in
+# config.yaml, `POST /auth/login|logout`, and `drift auth hash-password`.
+# Off by default; the implementation lives in the separate `drift-web-auth`
+# crate and is wired in through `drift_core::web_gate`. A build without it
+# refuses to start if `web.auth.users` is configured, rather than serving
+# without the login the operator asked for.
+web-auth = ["dep:drift-web-auth", "dep:rpassword"]
 
 [dev-dependencies]
 wiremock = "0.6"
