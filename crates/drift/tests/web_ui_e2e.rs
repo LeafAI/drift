@@ -25,6 +25,12 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const WAIT: Duration = Duration::from_secs(25);
 
+/// A path inside the project the server runs in. Tool paths are resolved against
+/// the session's working directory, so a bare name lands in the project.
+fn project_path(name: &str) -> String {
+    name.to_string()
+}
+
 fn find_chrome() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("DRIFT_TEST_CHROME") {
         return Some(p.into());
@@ -106,6 +112,75 @@ async fn rig(reply: &str, extra_args: &[&str]) -> Rig {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     Rig { _home: home, _mock: mock, addr, _server: server }
+}
+
+/// A mock LLM that makes the given tool calls one after another (one per
+/// completion) and then answers `final_reply`. Which step it is on is read from
+/// how many tool results the request already carries.
+struct Script {
+    calls: Vec<(String, Value)>,
+    final_reply: String,
+}
+
+impl wiremock::Respond for Script {
+    fn respond(&self, request: &wiremock::Request) -> ResponseTemplate {
+        let body: Value = serde_json::from_slice(&request.body).unwrap_or(Value::Null);
+        let done = body["messages"]
+            .as_array()
+            .map(|m| m.iter().filter(|x| x["role"] == "tool").count())
+            .unwrap_or(0);
+        match self.calls.get(done) {
+            Some((tool, args)) => ResponseTemplate::new(200).set_body_json(json!({
+                "id":"c","object":"chat.completion","created":0,"model":"m",
+                "choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant",
+                    "content":null,"tool_calls":[{"id":format!("call_{done}"),"type":"function",
+                    "function":{"name":tool,"arguments":args.to_string()}}]}}],
+                "usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}})),
+            None => ResponseTemplate::new(200).set_body_json(completion(&self.final_reply)),
+        }
+    }
+}
+
+/// Like [`rig`], but the model makes the scripted tool calls (in `bypass` mode so
+/// nothing prompts), against a project directory the test controls.
+async fn scripted_rig(calls: Vec<(String, Value)>, final_reply: &str) -> (Rig, PathBuf) {
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(Script { calls, final_reply: final_reply.to_string() })
+        .mount(&mock)
+        .await;
+    let home = TempDir::new().unwrap();
+    let project = home.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let dir = home.path().join(".drift");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("config.yaml"),
+        format!(
+            "default_provider: mock\nproviders:\n  mock:\n    type: openai-compatible\n    model: m\n    \
+             api_key: k\n    base_url: {}\npermissions:\n  mode: bypass\n",
+            mock.uri()
+        ),
+    )
+    .unwrap();
+    let addr = format!("127.0.0.1:{}", free_port().await);
+    let server = Command::new(env!("CARGO_BIN_EXE_drift"))
+        .args(["--log-level", "error", "acp", "--loop", "__e2e_none__", "--listen", &addr])
+        .current_dir(&project)
+        .env("HOME", home.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while reqwest::get(format!("http://{addr}/status")).await.is_err() {
+        assert!(Instant::now() < deadline, "server never came up");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    (Rig { _home: home, _mock: mock, addr, _server: server }, project)
 }
 
 /// A browser with a throwaway profile. Dropping it ends the process it started.
@@ -526,6 +601,210 @@ browser_test!(the_csp_recorder_really_does_see_a_violation, |chrome| {
         assert!(seen.contains("script-src"), "the inline script was not reported as a violation: {seen}");
         assert!(seen.contains("connect-src"), "the remote fetch was not reported as a violation: {seen}");
         assert_eq!(js(&tab, "typeof window.__inline"), json!("undefined"), "the inline script ran");
+    })
+    .await
+    .unwrap();
+});
+
+// ---------------------------------------------------------------------------
+// The changes panel
+// ---------------------------------------------------------------------------
+
+browser_test!(file_edits_made_by_the_agent_appear_as_a_combined_diff_in_the_panel, |chrome| {
+    let (r, project) = scripted_rig(
+        vec![
+            ("file_write".into(), json!({"path": project_path("notes.rs"), "content": "fn a() {}\nfn b() {}\nfn c() {}\n"})),
+            ("file_edit".into(), json!({"path": project_path("notes.rs"), "old_string": "fn b() {}", "new_string": "fn b() { 1 }"})),
+        ],
+        "all done",
+    )
+    .await;
+    // The scripted paths are relative to the project the server runs in.
+    let url = format!("http://{}/", r.addr);
+    tokio::task::spawn_blocking(move || {
+        let _keep = &project;
+        let (browser, _profile) = launch(chrome);
+        let tab = open(&browser, &url);
+        wait_for(&tab, "the connection", "!document.querySelector('.banner')");
+        tab.wait_for_element("button.new").unwrap().click().unwrap();
+        wait_for(&tab, "a session", "!!document.querySelector('textarea:not([disabled])')");
+        type_and_send(&tab, "write and then edit a file");
+        wait_for(&tab, "the final reply", "document.querySelector('.msg.assistant .md')?.textContent.includes('all done')");
+
+        // One file, listed in the tree, flagged as new (the first edit created it).
+        wait_for(&tab, "the panel to show the file", "document.querySelectorAll('.changes .file').length === 1");
+        assert_eq!(js(&tab, "document.querySelector('.changes .file .fname').textContent"), json!("notes.rs"));
+        assert_eq!(js(&tab, "!!document.querySelector('.changes .file .badge')"), json!(true), "created file not flagged");
+        assert_eq!(js(&tab, "document.querySelector('.toggle').textContent.includes('(1)')"), json!(true));
+
+        // The combined diff is the file's final content, all additions (it was created).
+        let added = js(&tab, "[...document.querySelectorAll('.changes tr.dl.add .code')].map(e => e.textContent).join('|')");
+        assert_eq!(added, json!("fn a() {}|fn b() { 1 }|fn c() {}"), "combined diff shows the file as it ended up");
+        assert_eq!(js(&tab, "document.querySelectorAll('.changes tr.dl.del').length"), json!(0));
+        assert_eq!(js(&tab, "document.querySelector('.changes .file .plus').textContent"), json!("+3"));
+
+        // Per-edit view: the second edit alone changes one line.
+        tab.find_element(".changes .edits button:nth-child(3)").unwrap().click().unwrap();
+        wait_for(&tab, "the single edit view", "document.querySelectorAll('.changes tr.dl.del').length === 1");
+        assert_eq!(js(&tab, "document.querySelector('.changes tr.dl.del .code').textContent"), json!("fn b() {}"));
+        assert_eq!(js(&tab, "document.querySelector('.changes tr.dl.add .code').textContent"), json!("fn b() { 1 }"));
+        // Keywords are coloured, but only as spans of text.
+        assert_eq!(js(&tab, "document.querySelector('.changes tr.dl.add .tk-kw')?.textContent"), json!("fn"));
+        assert_eq!(js(&tab, "document.querySelectorAll('.changes .diff img, .changes .diff script, .changes .diff iframe').length"), json!(0));
+    })
+    .await
+    .unwrap();
+});
+
+browser_test!(an_edit_to_an_existing_file_shows_only_what_changed_with_the_rest_folded, |chrome| {
+    let (r, project) = scripted_rig(
+        vec![("file_edit".into(), json!({"path": project_path("big.txt"), "old_string": "line 50\n", "new_string": "CHANGED\n"}))],
+        "edited",
+    )
+    .await;
+    let body: String = (1..=100).map(|i| format!("line {i}\n")).collect();
+    std::fs::write(project.join("big.txt"), body).unwrap();
+    let url = format!("http://{}/", r.addr);
+    tokio::task::spawn_blocking(move || {
+        let (browser, _profile) = launch(chrome);
+        let tab = open(&browser, &url);
+        wait_for(&tab, "the connection", "!document.querySelector('.banner')");
+        tab.wait_for_element("button.new").unwrap().click().unwrap();
+        wait_for(&tab, "a session", "!!document.querySelector('textarea:not([disabled])')");
+        type_and_send(&tab, "edit it");
+        wait_for(&tab, "the diff", "document.querySelectorAll('.changes tr.dl.add').length === 1");
+
+        assert_eq!(
+            js(&tab, "document.querySelector('.changes tr.dl.del .code').textContent"),
+            json!("line 50")
+        );
+        assert_eq!(
+            js(&tab, "document.querySelector('.changes tr.dl.add .code').textContent"),
+            json!("CHANGED")
+        );
+        // Not marked new: the file existed.
+        assert_eq!(js(&tab, "!!document.querySelector('.changes .file .badge')"), json!(false));
+        // Two folds (before and after), which together hide the 93 unchanged lines.
+        assert_eq!(js(&tab, "document.querySelectorAll('.changes tr.fold').length"), json!(2));
+        assert_eq!(
+            js(&tab, "document.querySelectorAll('.changes tr.dl.ctx').length"),
+            json!(6),
+            "3 lines of context each side"
+        );
+        // Expanding a fold reveals the hidden lines in place.
+        tab.find_element(".changes tr.fold button").unwrap().click().unwrap();
+        wait_for(
+            &tab,
+            "the fold to open",
+            "document.querySelectorAll('.changes tr.dl.ctx').length > 6",
+        );
+        assert_eq!(
+            js(&tab, "document.querySelectorAll('.changes tr.dl.ctx').length"),
+            json!(6 + 46)
+        );
+    })
+    .await
+    .unwrap();
+});
+
+browser_test!(a_file_too_large_to_diff_says_so_instead_of_showing_nothing, |chrome| {
+    let big = "x".repeat(300 * 1024);
+    let (r, _project) = scripted_rig(
+        vec![("file_write".into(), json!({"path": project_path("huge.txt"), "content": big}))],
+        "written",
+    )
+    .await;
+    let url = format!("http://{}/", r.addr);
+    tokio::task::spawn_blocking(move || {
+        let (browser, _profile) = launch(chrome);
+        let tab = open(&browser, &url);
+        wait_for(&tab, "the connection", "!document.querySelector('.banner')");
+        tab.wait_for_element("button.new").unwrap().click().unwrap();
+        wait_for(&tab, "a session", "!!document.querySelector('textarea:not([disabled])')");
+        type_and_send(&tab, "write a big file");
+        wait_for(&tab, "the note", "!!document.querySelector('.changes .file .note')");
+        let note = js(&tab, "document.querySelector('.changes .file .note').textContent");
+        assert!(note.as_str().unwrap().contains("too large to diff"), "{note}");
+        assert!(note.as_str().unwrap().contains("300 KB"), "the size should be shown: {note}");
+        assert_eq!(
+            js(&tab, "document.querySelector('.changes .file .fname').textContent"),
+            json!("huge.txt")
+        );
+        assert_eq!(js(&tab, "document.querySelectorAll('.changes tr.dl').length"), json!(0));
+    })
+    .await
+    .unwrap();
+});
+
+browser_test!(reloading_the_page_brings_the_diff_back, |chrome| {
+    let (r, _project) = scripted_rig(
+        vec![(
+            "file_write".into(),
+            json!({"path": project_path("keep.txt"), "content": "persisted\n"}),
+        )],
+        "saved",
+    )
+    .await;
+    let url = format!("http://{}/", r.addr);
+    tokio::task::spawn_blocking(move || {
+        let (browser, _profile) = launch(chrome);
+        let tab = open(&browser, &url);
+        wait_for(&tab, "the connection", "!document.querySelector('.banner')");
+        tab.wait_for_element("button.new").unwrap().click().unwrap();
+        wait_for(&tab, "a session", "!!document.querySelector('textarea:not([disabled])')");
+        type_and_send(&tab, "save it");
+        wait_for(&tab, "the diff", "document.querySelectorAll('.changes tr.dl.add').length === 1");
+
+        tab.navigate_to(&url).unwrap();
+        wait_for(&tab, "the app to mount", "!!document.querySelector('.app')");
+        wait_for(&tab, "the session list", "!!document.querySelector('button.session')");
+        tab.wait_for_element("button.session").unwrap().click().unwrap();
+        wait_for(
+            &tab,
+            "the diff after reload",
+            "document.querySelectorAll('.changes tr.dl.add').length === 1",
+        );
+        std::thread::sleep(Duration::from_millis(600));
+        assert_eq!(
+            js(&tab, "document.querySelectorAll('.changes .file').length"),
+            json!(1),
+            "the file was listed twice after replay"
+        );
+        assert_eq!(
+            js(&tab, "document.querySelector('.changes tr.dl.add .code').textContent"),
+            json!("persisted")
+        );
+    })
+    .await
+    .unwrap();
+});
+
+browser_test!(file_content_that_looks_like_markup_is_shown_as_text_in_the_diff, |chrome| {
+    let (r, _project) = scripted_rig(
+        vec![("file_write".into(), json!({"path": project_path("evil.html"), "content": "<img src=x onerror=\"window.__pwned=1\">\n<script>window.__pwned=2</script>\n"}))],
+        "ok",
+    )
+    .await;
+    let url = format!("http://{}/", r.addr);
+    tokio::task::spawn_blocking(move || {
+        let (browser, _profile) = launch(chrome);
+        let tab = open(&browser, &url);
+        wait_for(&tab, "the connection", "!document.querySelector('.banner')");
+        tab.wait_for_element("button.new").unwrap().click().unwrap();
+        wait_for(&tab, "a session", "!!document.querySelector('textarea:not([disabled])')");
+        type_and_send(&tab, "write html");
+        wait_for(&tab, "the diff", "document.querySelectorAll('.changes tr.dl.add').length === 2");
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(js(&tab, "typeof window.__pwned"), json!("undefined"), "file content executed");
+        assert_eq!(
+            js(
+                &tab,
+                "document.querySelectorAll('.changes .diff img, .changes .diff script').length"
+            ),
+            json!(0)
+        );
+        let shown = js(&tab, "document.querySelector('.changes .diff').textContent");
+        assert!(shown.as_str().unwrap().contains("<script>window.__pwned=2</script>"), "{shown}");
     })
     .await
     .unwrap();

@@ -8,6 +8,7 @@
     "test": "bun test"
   },
   "dependencies": {
+    "diff": "9.0.0",
     "marked": "18.1.0",
     "react": "19.3.0",
     "react-dom": "19.3.0"

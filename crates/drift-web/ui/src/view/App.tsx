@@ -1,10 +1,11 @@
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
 import type { Controller } from "../store/controller";
 import { t } from "../strings";
 import { formatTokens } from "./format";
 import { useStore } from "./hooks";
 import { Chat } from "./Chat";
 import { Composer } from "./Composer";
+import { DiffPanel, useLedger } from "./DiffPanel";
 import { Sidebar } from "./Sidebar";
 
 function Banner({ controller }: { controller: Controller }) {
@@ -30,9 +31,10 @@ export function App({ controller }: { controller: Controller }) {
   const session = app.activeId ? app.open[app.activeId] : undefined;
   const connected = status.kind === "connected";
   const commands = useMemo(() => session?.commands ?? [], [session?.commands]);
+  const [panelOpen, setPanelOpen] = useState(true);
 
   return (
-    <div className="app">
+    <div className={`app${session && panelOpen ? " with-panel" : ""}`}>
       <Sidebar
         sessions={app.sessions}
         activeId={app.activeId}
@@ -63,6 +65,7 @@ export function App({ controller }: { controller: Controller }) {
               {session.usage && session.usage.size > 0 && (
                 <span className="usage">{formatTokens(session.usage.used)} / {formatTokens(session.usage.size)} {t.tokens}</span>
               )}
+              <ChangesToggle session={session} open={panelOpen} onToggle={() => setPanelOpen((v) => !v)} />
             </header>
             <Chat session={session} />
             <Composer
@@ -75,6 +78,21 @@ export function App({ controller }: { controller: Controller }) {
           </>
         )}
       </main>
+      {session && panelOpen && <DiffPanel session={session} base={baseOf(session.id, app.sessions)} onClose={() => setPanelOpen(false)} />}
     </div>
+  );
+}
+
+/** The project directory a session belongs to, so file paths can be shown relative to it. */
+function baseOf(id: string, sessions: readonly { id: string; cwd: string }[]): string {
+  return sessions.find((s) => s.id === id)?.cwd ?? "";
+}
+
+function ChangesToggle({ session, open, onToggle }: { session: import("../store/model").SessionState; open: boolean; onToggle(): void }) {
+  const ledger = useLedger(session);
+  return (
+    <button type="button" className="toggle" aria-pressed={open} onClick={onToggle}>
+      {t.openPanel}{ledger.files.length > 0 ? ` (${ledger.files.length})` : ""}
+    </button>
   );
 }
