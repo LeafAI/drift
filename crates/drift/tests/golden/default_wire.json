@@ -1,0 +1,2852 @@
+{
+  "plain-chat": [
+    {
+      "jsonrpc": "2.0",
+      "id": 1,
+      "result": {
+        "protocolVersion": 1,
+        "agentCapabilities": {
+          "loadSession": true,
+          "promptCapabilities": {
+            "image": false,
+            "audio": false,
+            "embeddedContext": false
+          },
+          "mcpCapabilities": {
+            "http": false,
+            "sse": false
+          },
+          "sessionCapabilities": {
+            "list": {},
+            "delete": {},
+            "resume": {},
+            "close": {}
+          },
+          "auth": {}
+        },
+        "authMethods": [],
+        "_meta": {
+          "model": "m",
+          "tools": [
+            "agent",
+            "command",
+            "directory_create",
+            "directory_list",
+            "file_append",
+            "file_copy",
+            "file_delete",
+            "file_edit",
+            "file_exists",
+            "file_glob",
+            "file_grep",
+            "file_info",
+            "file_move",
+            "file_read",
+            "file_search",
+            "file_write",
+            "media_read",
+            "memory_add",
+            "memory_delete",
+            "memory_list",
+            "memory_promote",
+            "report_findings",
+            "script_exec",
+            "shell_exec",
+            "skill",
+            "web_crawl",
+            "web_download",
+            "web_fetch"
+          ],
+          "configOptions": [
+            {
+              "id": "system_prompt",
+              "name": "System prompt",
+              "description": "Replaces this session's active system prompt. Set via session/set_config_option with a plain string value (no 'type' field). An empty or blank string reverts to the built-in default system prompt (the same one a fresh session/new would inject), rather than clearing it to an empty prompt.",
+              "type": "string"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "id": 2,
+      "result": {
+        "sessionId": "<SID>",
+        "modes": {
+          "currentModeId": "bypass",
+          "availableModes": [
+            {
+              "id": "enforce",
+              "name": "Enforce",
+              "description": "A permission matching neither allow nor deny is denied outright."
+            },
+            {
+              "id": "ask",
+              "name": "Ask",
+              "description": "A permission gap prompts the client interactively via session/request_permission."
+            },
+            {
+              "id": "plan",
+              "name": "Plan",
+              "description": "Read/inspect proceeds uninterrupted; any mutating action is denied outright, never prompted."
+            },
+            {
+              "id": "auto_approve",
+              "name": "Auto-approve",
+              "description": "A permission gap still notifies the client via session/request_permission, but the call proceeds without waiting for a reply."
+            },
+            {
+              "id": "bypass",
+              "name": "Bypass",
+              "description": "Every permission check is skipped entirely; nothing is ever denied or prompted."
+            }
+          ]
+        }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "<SID>",
+        "update": {
+          "sessionUpdate": "available_commands_update",
+          "availableCommands": [
+            {
+              "name": "compact",
+              "description": "Summarize older messages to free up context."
+            },
+            {
+              "name": "recent",
+              "description": "List previews of recent messages.",
+              "input": {
+                "hint": "[n [yymmddhhmm]]"
+              }
+            },
+            {
+              "name": "mark",
+              "description": "Protect messages from compaction.",
+              "input": {
+                "hint": "n[,n..]"
+              }
+            },
+            {
+              "name": "unmark",
+              "description": "Allow messages to be compacted again.",
+              "input": {
+                "hint": "n[,n..]"
+              }
+            },
+            {
+              "name": "help",
+              "description": "List the available commands."
+            },
+            {
+              "name": "memory",
+              "description": "Manage persistent memories across scopes.",
+              "input": {
+                "hint": "[list|add|delete|promote|search] ..."
+              }
+            },
+            {
+              "name": "nudge",
+              "description": "Re-prompt a stalled model while a condition holds (off by default).",
+              "input": {
+                "hint": "[off | {429|plan-not-empty[:sec]} <prompt>]"
+              }
+            },
+            {
+              "name": "cancel",
+              "description": "Cancel the turn currently in flight (generation and queued tool calls)."
+            },
+            {
+              "name": "task",
+              "description": "Manage background tasks (e.g. web_crawl).",
+              "input": {
+                "hint": "[cancel <id>]"
+              }
+            },
+            {
+              "name": "plan",
+              "description": "List every plan item, any status. JSON in ACP mode, a rendered list in chat mode."
+            },
+            {
+              "name": "metadata",
+              "description": "Show metadata for the current session (cwd, timestamps, mode, token usage, ...). JSON in ACP mode, a rendered list in chat mode."
+            },
+            {
+              "name": "mode",
+              "description": "Show or change this session's permission mode (enforce/ask/plan/auto_approve/bypass).",
+              "input": {
+                "hint": "[<id>]"
+              }
+            },
+            {
+              "name": "delegate",
+              "description": "List, view, message, cancel, or inspect background delegations started by the delegate tool.",
+              "input": {
+                "hint": "[<id> [n] | <id> send <msg> | <id> cancel | <id> show]"
+              }
+            },
+            {
+              "name": "skill:<plugin>:<skill>",
+              "description": "Run an installed plugin's skill (see `drift plugin list`).",
+              "input": {
+                "hint": "[description]"
+              }
+            },
+            {
+              "name": "cmd:<plugin>:<command>",
+              "description": "Run an installed plugin's command (see `drift plugin list`).",
+              "input": {
+                "hint": "[description]"
+              }
+            },
+            {
+              "name": "agent:<plugin>:<agent>",
+              "description": "Switch this session's active agent to a plugin's (see `drift plugin list`).",
+              "input": {
+                "hint": "[description]"
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "<SID>",
+        "update": {
+          "sessionUpdate": "usage_update",
+          "used": 2,
+          "size": 0,
+          "_meta": {
+            "input": 1,
+            "output": 1,
+            "cacheRead": 0,
+            "cacheNew": 0,
+            "turnTotal": 1,
+            "sessionCacheHitTokens": 0,
+            "sessionTotalTokens": 1,
+            "usedHuman": "2",
+            "sizeHuman": "0",
+            "inputHuman": "1",
+            "outputHuman": "1",
+            "turnTotalHuman": "1",
+            "sessionTotalTokensHuman": "1"
+          }
+        }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "<SID>",
+        "update": {
+          "sessionUpdate": "agent_message_chunk",
+          "content": {
+            "type": "text",
+            "text": "all done"
+          }
+        }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "id": 3,
+      "result": {
+        "stopReason": "end_turn"
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "id": 4,
+      "result": {
+        "sessions": [
+          {
+            "sessionId": "<SID>",
+            "cwd": "<HOME>/project",
+            "title": "ACP Session",
+            "updatedAt": "<TIMESTAMP>",
+            "_meta": {
+              "createdAt": "<TIMESTAMP>",
+              "messageCount": 3,
+              "lastUserMessageAt": "<TIMESTAMP>",
+              "effectiveMode": "bypass"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "id": 5,
+      "result": {
+        "modes": {
+          "currentModeId": "bypass",
+          "availableModes": [
+            {
+              "id": "enforce",
+              "name": "Enforce",
+              "description": "A permission matching neither allow nor deny is denied outright."
+            },
+            {
+              "id": "ask",
+              "name": "Ask",
+              "description": "A permission gap prompts the client interactively via session/request_permission."
+            },
+            {
+              "id": "plan",
+              "name": "Plan",
+              "description": "Read/inspect proceeds uninterrupted; any mutating action is denied outright, never prompted."
+            },
+            {
+              "id": "auto_approve",
+              "name": "Auto-approve",
+              "description": "A permission gap still notifies the client via session/request_permission, but the call proceeds without waiting for a reply."
+            },
+            {
+              "id": "bypass",
+              "name": "Bypass",
+              "description": "Every permission check is skipped entirely; nothing is ever denied or prompted."
+            }
+          ]
+        },
+        "_meta": {
+          "sessionId": "<SID>",
+          "title": "ACP Session",
+          "createdAt": "<TIMESTAMP>",
+          "cwd": "<HOME>/project",
+          "messageCount": 3,
+          "lastUserMessageAt": "<TIMESTAMP>",
+          "lastActivityAt": "<TIMESTAMP>",
+          "effectiveMode": "bypass",
+          "tokenUsage": {
+            "input_tokens": 1,
+            "output_tokens": 1,
+            "cache_read_tokens": 0,
+            "cache_creation_tokens": 0,
+            "cache_hit_tokens": 0,
+            "total_tokens": 1
+          },
+          "model": "m",
+          "apiKeySuffix": null
+        }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "<SID>",
+        "update": {
+          "sessionUpdate": "available_commands_update",
+          "availableCommands": [
+            {
+              "name": "compact",
+              "description": "Summarize older messages to free up context."
+            },
+            {
+              "name": "recent",
+              "description": "List previews of recent messages.",
+              "input": {
+                "hint": "[n [yymmddhhmm]]"
+              }
+            },
+            {
+              "name": "mark",
+              "description": "Protect messages from compaction.",
+              "input": {
+                "hint": "n[,n..]"
+              }
+            },
+            {
+              "name": "unmark",
+              "description": "Allow messages to be compacted again.",
+              "input": {
+                "hint": "n[,n..]"
+              }
+            },
+            {
+              "name": "help",
+              "description": "List the available commands."
+            },
+            {
+              "name": "memory",
+              "description": "Manage persistent memories across scopes.",
+              "input": {
+                "hint": "[list|add|delete|promote|search] ..."
+              }
+            },
+            {
+              "name": "nudge",
+              "description": "Re-prompt a stalled model while a condition holds (off by default).",
+              "input": {
+                "hint": "[off | {429|plan-not-empty[:sec]} <prompt>]"
+              }
+            },
+            {
+              "name": "cancel",
+              "description": "Cancel the turn currently in flight (generation and queued tool calls)."
+            },
+            {
+              "name": "task",
+              "description": "Manage background tasks (e.g. web_crawl).",
+              "input": {
+                "hint": "[cancel <id>]"
+              }
+            },
+            {
+              "name": "plan",
+              "description": "List every plan item, any status. JSON in ACP mode, a rendered list in chat mode."
+            },
+            {
+              "name": "metadata",
+              "description": "Show metadata for the current session (cwd, timestamps, mode, token usage, ...). JSON in ACP mode, a rendered list in chat mode."
+            },
+            {
+              "name": "mode",
+              "description": "Show or change this session's permission mode (enforce/ask/plan/auto_approve/bypass).",
+              "input": {
+                "hint": "[<id>]"
+              }
+            },
+            {
+              "name": "delegate",
+              "description": "List, view, message, cancel, or inspect background delegations started by the delegate tool.",
+              "input": {
+                "hint": "[<id> [n] | <id> send <msg> | <id> cancel | <id> show]"
+              }
+            },
+            {
+              "name": "skill:<plugin>:<skill>",
+              "description": "Run an installed plugin's skill (see `drift plugin list`).",
+              "input": {
+                "hint": "[description]"
+              }
+            },
+            {
+              "name": "cmd:<plugin>:<command>",
+              "description": "Run an installed plugin's command (see `drift plugin list`).",
+              "input": {
+                "hint": "[description]"
+              }
+            },
+            {
+              "name": "agent:<plugin>:<agent>",
+              "description": "Switch this session's active agent to a plugin's (see `drift plugin list`).",
+              "input": {
+                "hint": "[description]"
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "<SID>",
+        "update": {
+          "sessionUpdate": "user_message_chunk",
+          "content": {
+            "type": "text",
+            "text": "go"
+          }
+        }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "<SID>",
+        "update": {
+          "sessionUpdate": "agent_message_chunk",
+          "content": {
+            "type": "text",
+            "text": "all done"
+          }
+        }
+      }
+    }
+  ],
+  "file-tools-in-bypass": [
+    {
+      "jsonrpc": "2.0",
+      "id": 1,
+      "result": {
+        "protocolVersion": 1,
+        "agentCapabilities": {
+          "loadSession": true,
+          "promptCapabilities": {
+            "image": false,
+            "audio": false,
+            "embeddedContext": false
+          },
+          "mcpCapabilities": {
+            "http": false,
+            "sse": false
+          },
+          "sessionCapabilities": {
+            "list": {},
+            "delete": {},
+            "resume": {},
+            "close": {}
+          },
+          "auth": {}
+        },
+        "authMethods": [],
+        "_meta": {
+          "model": "m",
+          "tools": [
+            "agent",
+            "command",
+            "directory_create",
+            "directory_list",
+            "file_append",
+            "file_copy",
+            "file_delete",
+            "file_edit",
+            "file_exists",
+            "file_glob",
+            "file_grep",
+            "file_info",
+            "file_move",
+            "file_read",
+            "file_search",
+            "file_write",
+            "media_read",
+            "memory_add",
+            "memory_delete",
+            "memory_list",
+            "memory_promote",
+            "report_findings",
+            "script_exec",
+            "shell_exec",
+            "skill",
+            "web_crawl",
+            "web_download",
+            "web_fetch"
+          ],
+          "configOptions": [
+            {
+              "id": "system_prompt",
+              "name": "System prompt",
+              "description": "Replaces this session's active system prompt. Set via session/set_config_option with a plain string value (no 'type' field). An empty or blank string reverts to the built-in default system prompt (the same one a fresh session/new would inject), rather than clearing it to an empty prompt.",
+              "type": "string"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "id": 2,
+      "result": {
+        "sessionId": "<SID>",
+        "modes": {
+          "currentModeId": "bypass",
+          "availableModes": [
+            {
+              "id": "enforce",
+              "name": "Enforce",
+              "description": "A permission matching neither allow nor deny is denied outright."
+            },
+            {
+              "id": "ask",
+              "name": "Ask",
+              "description": "A permission gap prompts the client interactively via session/request_permission."
+            },
+            {
+              "id": "plan",
+              "name": "Plan",
+              "description": "Read/inspect proceeds uninterrupted; any mutating action is denied outright, never prompted."
+            },
+            {
+              "id": "auto_approve",
+              "name": "Auto-approve",
+              "description": "A permission gap still notifies the client via session/request_permission, but the call proceeds without waiting for a reply."
+            },
+            {
+              "id": "bypass",
+              "name": "Bypass",
+              "description": "Every permission check is skipped entirely; nothing is ever denied or prompted."
+            }
+          ]
+        }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "<SID>",
+        "update": {
+          "sessionUpdate": "available_commands_update",
+          "availableCommands": [
+            {
+              "name": "compact",
+              "description": "Summarize older messages to free up context."
+            },
+            {
+              "name": "recent",
+              "description": "List previews of recent messages.",
+              "input": {
+                "hint": "[n [yymmddhhmm]]"
+              }
+            },
+            {
+              "name": "mark",
+              "description": "Protect messages from compaction.",
+              "input": {
+                "hint": "n[,n..]"
+              }
+            },
+            {
+              "name": "unmark",
+              "description": "Allow messages to be compacted again.",
+              "input": {
+                "hint": "n[,n..]"
+              }
+            },
+            {
+              "name": "help",
+              "description": "List the available commands."
+            },
+            {
+              "name": "memory",
+              "description": "Manage persistent memories across scopes.",
+              "input": {
+                "hint": "[list|add|delete|promote|search] ..."
+              }
+            },
+            {
+              "name": "nudge",
+              "description": "Re-prompt a stalled model while a condition holds (off by default).",
+              "input": {
+                "hint": "[off | {429|plan-not-empty[:sec]} <prompt>]"
+              }
+            },
+            {
+              "name": "cancel",
+              "description": "Cancel the turn currently in flight (generation and queued tool calls)."
+            },
+            {
+              "name": "task",
+              "description": "Manage background tasks (e.g. web_crawl).",
+              "input": {
+                "hint": "[cancel <id>]"
+              }
+            },
+            {
+              "name": "plan",
+              "description": "List every plan item, any status. JSON in ACP mode, a rendered list in chat mode."
+            },
+            {
+              "name": "metadata",
+              "description": "Show metadata for the current session (cwd, timestamps, mode, token usage, ...). JSON in ACP mode, a rendered list in chat mode."
+            },
+            {
+              "name": "mode",
+              "description": "Show or change this session's permission mode (enforce/ask/plan/auto_approve/bypass).",
+              "input": {
+                "hint": "[<id>]"
+              }
+            },
+            {
+              "name": "delegate",
+              "description": "List, view, message, cancel, or inspect background delegations started by the delegate tool.",
+              "input": {
+                "hint": "[<id> [n] | <id> send <msg> | <id> cancel | <id> show]"
+              }
+            },
+            {
+              "name": "skill:<plugin>:<skill>",
+              "description": "Run an installed plugin's skill (see `drift plugin list`).",
+              "input": {
+                "hint": "[description]"
+              }
+            },
+            {
+              "name": "cmd:<plugin>:<command>",
+              "description": "Run an installed plugin's command (see `drift plugin list`).",
+              "input": {
+                "hint": "[description]"
+              }
+            },
+            {
+              "name": "agent:<plugin>:<agent>",
+              "description": "Switch this session's active agent to a plugin's (see `drift plugin list`).",
+              "input": {
+                "hint": "[description]"
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "<SID>",
+        "update": {
+          "sessionUpdate": "usage_update",
+          "used": 2,
+          "size": 0,
+          "_meta": {
+            "input": 1,
+            "output": 1,
+            "cacheRead": 0,
+            "cacheNew": 0,
+            "turnTotal": 1,
+            "sessionCacheHitTokens": 0,
+            "sessionTotalTokens": 1,
+            "usedHuman": "2",
+            "sizeHuman": "0",
+            "inputHuman": "1",
+            "outputHuman": "1",
+            "turnTotalHuman": "1",
+            "sessionTotalTokensHuman": "1"
+          }
+        }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "<SID>",
+        "update": {
+          "sessionUpdate": "tool_call",
+          "toolCallId": "call_0",
+          "title": "file_write",
+          "kind": "edit",
+          "status": "in_progress",
+          "rawInput": {
+            "path": "a.txt",
+            "content": "one\ntwo\n"
+          },
+          "_meta": {
+            "toolName": "file_write"
+          }
+        }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "<SID>",
+        "update": {
+          "sessionUpdate": "tool_call_update",
+          "toolCallId": "call_0",
+          "status": "completed",
+          "title": "file_write",
+          "content": [
+            {
+              "type": "content",
+              "content": {
+                "type": "text",
+                "text": "{\"path\":\"<HOME>/project/a.txt\",\"bytes_written\":8}"
+              }
+            }
+          ],
+          "rawOutput": "{\"path\":\"<HOME>/project/a.txt\",\"bytes_written\":8}",
+          "_meta": {
+            "toolName": "file_write"
+          }
+        }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "<SID>",
+        "update": {
+          "sessionUpdate": "usage_update",
+          "used": 2,
+          "size": 0,
+          "_meta": {
+            "input": 1,
+            "output": 1,
+            "cacheRead": 0,
+            "cacheNew": 0,
+            "turnTotal": 1,
+            "sessionCacheHitTokens": 0,
+            "sessionTotalTokens": 2,
+            "usedHuman": "2",
+            "sizeHuman": "0",
+            "inputHuman": "1",
+            "outputHuman": "1",
+            "turnTotalHuman": "1",
+            "sessionTotalTokensHuman": "2"
+          }
+        }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "<SID>",
+        "update": {
+          "sessionUpdate": "tool_call",
+          "toolCallId": "call_1",
+          "title": "file_edit",
+          "kind": "edit",
+          "status": "in_progress",
+          "rawInput": {
+            "path": "a.txt",
+            "old_string": "two",
+            "new_string": "TWO"
+          },
+          "_meta": {
+            "toolName": "file_edit"
+          }
+        }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "<SID>",
+        "update": {
+          "sessionUpdate": "tool_call_update",
+          "toolCallId": "call_1",
+          "status": "completed",
+          "title": "file_edit",
+          "content": [
+            {
+              "type": "content",
+              "content": {
+                "type": "text",
+                "text": "{\"path\":\"<HOME>/project/a.txt\",\"mode\":\"pattern\",\"replacements\":1}"
+              }
+            }
+          ],
+          "rawOutput": "{\"path\":\"<HOME>/project/a.txt\",\"mode\":\"pattern\",\"replacements\":1}",
+          "_meta": {
+            "toolName": "file_edit"
+          }
+        }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "<SID>",
+        "update": {
+          "sessionUpdate": "usage_update",
+          "used": 2,
+          "size": 0,
+          "_meta": {
+            "input": 1,
+            "output": 1,
+            "cacheRead": 0,
+            "cacheNew": 0,
+            "turnTotal": 1,
+            "sessionCacheHitTokens": 0,
+            "sessionTotalTokens": 3,
+            "usedHuman": "2",
+            "sizeHuman": "0",
+            "inputHuman": "1",
+            "outputHuman": "1",
+            "turnTotalHuman": "1",
+            "sessionTotalTokensHuman": "3"
+          }
+        }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "<SID>",
+        "update": {
+          "sessionUpdate": "tool_call",
+          "toolCallId": "call_2",
+          "title": "file_append",
+          "kind": "edit",
+          "status": "in_progress",
+          "rawInput": {
+            "path": "a.txt",
+            "content": "three\n"
+          },
+          "_meta": {
+            "toolName": "file_append"
+          }
+        }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "<SID>",
+        "update": {
+          "sessionUpdate": "tool_call_update",
+          "toolCallId": "call_2",
+          "status": "completed",
+          "title": "file_append",
+          "content": [
+            {
+              "type": "content",
+              "content": {
+                "type": "text",
+                "text": "{\"path\":\"<HOME>/project/a.txt\",\"bytes_appended\":6}"
+              }
+            }
+          ],
+          "rawOutput": "{\"path\":\"<HOME>/project/a.txt\",\"bytes_appended\":6}",
+          "_meta": {
+            "toolName": "file_append"
+          }
+        }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "<SID>",
+        "update": {
+          "sessionUpdate": "usage_update",
+          "used": 2,
+          "size": 0,
+          "_meta": {
+            "input": 1,
+            "output": 1,
+            "cacheRead": 0,
+            "cacheNew": 0,
+            "turnTotal": 1,
+            "sessionCacheHitTokens": 0,
+            "sessionTotalTokens": 4,
+            "usedHuman": "2",
+            "sizeHuman": "0",
+            "inputHuman": "1",
+            "outputHuman": "1",
+            "turnTotalHuman": "1",
+            "sessionTotalTokensHuman": "4"
+          }
+        }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "<SID>",
+        "update": {
+          "sessionUpdate": "tool_call",
+          "toolCallId": "call_3",
+          "title": "shell_exec",
+          "kind": "execute",
+          "status": "in_progress",
+          "rawInput": {
+            "command": "echo hi"
+          },
+          "_meta": {
+            "toolName": "shell_exec"
+          }
+        }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "<SID>",
+        "update": {
+          "sessionUpdate": "tool_call_update",
+          "toolCallId": "call_3",
+          "status": "completed",
+          "title": "shell_exec",
+          "content": [
+            {
+              "type": "content",
+              "content": {
+                "type": "text",
+                "text": "{\"stdout\":\"hi\\n\",\"stderr\":\"\",\"exit_code\":0}"
+              }
+            }
+          ],
+          "rawOutput": "{\"stdout\":\"hi\\n\",\"stderr\":\"\",\"exit_code\":0}",
+          "_meta": {
+            "toolName": "shell_exec"
+          }
+        }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "<SID>",
+        "update": {
+          "sessionUpdate": "usage_update",
+          "used": 2,
+          "size": 0,
+          "_meta": {
+            "input": 1,
+            "output": 1,
+            "cacheRead": 0,
+            "cacheNew": 0,
+            "turnTotal": 1,
+            "sessionCacheHitTokens": 0,
+            "sessionTotalTokens": 5,
+            "usedHuman": "2",
+            "sizeHuman": "0",
+            "inputHuman": "1",
+            "outputHuman": "1",
+            "turnTotalHuman": "1",
+            "sessionTotalTokensHuman": "5"
+          }
+        }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "<SID>",
+        "update": {
+          "sessionUpdate": "agent_message_chunk",
+          "content": {
+            "type": "text",
+            "text": "all done"
+          }
+        }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "id": 3,
+      "result": {
+        "stopReason": "end_turn"
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "id": 4,
+      "result": {
+        "sessions": [
+          {
+            "sessionId": "<SID>",
+            "cwd": "<HOME>/project",
+            "title": "ACP Session",
+            "updatedAt": "<TIMESTAMP>",
+            "_meta": {
+              "createdAt": "<TIMESTAMP>",
+              "messageCount": 11,
+              "lastUserMessageAt": "<TIMESTAMP>",
+              "effectiveMode": "bypass"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "id": 5,
+      "result": {
+        "modes": {
+          "currentModeId": "bypass",
+          "availableModes": [
+            {
+              "id": "enforce",
+              "name": "Enforce",
+              "description": "A permission matching neither allow nor deny is denied outright."
+            },
+            {
+              "id": "ask",
+              "name": "Ask",
+              "description": "A permission gap prompts the client interactively via session/request_permission."
+            },
+            {
+              "id": "plan",
+              "name": "Plan",
+              "description": "Read/inspect proceeds uninterrupted; any mutating action is denied outright, never prompted."
+            },
+            {
+              "id": "auto_approve",
+              "name": "Auto-approve",
+              "description": "A permission gap still notifies the client via session/request_permission, but the call proceeds without waiting for a reply."
+            },
+            {
+              "id": "bypass",
+              "name": "Bypass",
+              "description": "Every permission check is skipped entirely; nothing is ever denied or prompted."
+            }
+          ]
+        },
+        "_meta": {
+          "sessionId": "<SID>",
+          "title": "ACP Session",
+          "createdAt": "<TIMESTAMP>",
+          "cwd": "<HOME>/project",
+          "messageCount": 11,
+          "lastUserMessageAt": "<TIMESTAMP>",
+          "lastActivityAt": "<TIMESTAMP>",
+          "effectiveMode": "bypass",
+          "tokenUsage": {
+            "input_tokens": 5,
+            "output_tokens": 5,
+            "cache_read_tokens": 0,
+            "cache_creation_tokens": 0,
+            "cache_hit_tokens": 0,
+            "total_tokens": 5
+          },
+          "model": "m",
+          "apiKeySuffix": null
+        }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "<SID>",
+        "update": {
+          "sessionUpdate": "available_commands_update",
+          "availableCommands": [
+            {
+              "name": "compact",
+              "description": "Summarize older messages to free up context."
+            },
+            {
+              "name": "recent",
+              "description": "List previews of recent messages.",
+              "input": {
+                "hint": "[n [yymmddhhmm]]"
+              }
+            },
+            {
+              "name": "mark",
+              "description": "Protect messages from compaction.",
+              "input": {
+                "hint": "n[,n..]"
+              }
+            },
+            {
+              "name": "unmark",
+              "description": "Allow messages to be compacted again.",
+              "input": {
+                "hint": "n[,n..]"
+              }
+            },
+            {
+              "name": "help",
+              "description": "List the available commands."
+            },
+            {
+              "name": "memory",
+              "description": "Manage persistent memories across scopes.",
+              "input": {
+                "hint": "[list|add|delete|promote|search] ..."
+              }
+            },
+            {
+              "name": "nudge",
+              "description": "Re-prompt a stalled model while a condition holds (off by default).",
+              "input": {
+                "hint": "[off | {429|plan-not-empty[:sec]} <prompt>]"
+              }
+            },
+            {
+              "name": "cancel",
+              "description": "Cancel the turn currently in flight (generation and queued tool calls)."
+            },
+            {
+              "name": "task",
+              "description": "Manage background tasks (e.g. web_crawl).",
+              "input": {
+                "hint": "[cancel <id>]"
+              }
+            },
+            {
+              "name": "plan",
+              "description": "List every plan item, any status. JSON in ACP mode, a rendered list in chat mode."
+            },
+            {
+              "name": "metadata",
+              "description": "Show metadata for the current session (cwd, timestamps, mode, token usage, ...). JSON in ACP mode, a rendered list in chat mode."
+            },
+            {
+              "name": "mode",
+              "description": "Show or change this session's permission mode (enforce/ask/plan/auto_approve/bypass).",
+              "input": {
+                "hint": "[<id>]"
+              }
+            },
+            {
+              "name": "delegate",
+              "description": "List, view, message, cancel, or inspect background delegations started by the delegate tool.",
+              "input": {
+                "hint": "[<id> [n] | <id> send <msg> | <id> cancel | <id> show]"
+              }
+            },
+            {
+              "name": "skill:<plugin>:<skill>",
+              "description": "Run an installed plugin's skill (see `drift plugin list`).",
+              "input": {
+                "hint": "[description]"
+              }
+            },
+            {
+              "name": "cmd:<plugin>:<command>",
+              "description": "Run an installed plugin's command (see `drift plugin list`).",
+              "input": {
+                "hint": "[description]"
+              }
+            },
+            {
+              "name": "agent:<plugin>:<agent>",
+              "description": "Switch this session's active agent to a plugin's (see `drift plugin list`).",
+              "input": {
+                "hint": "[description]"
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "<SID>",
+        "update": {
+          "sessionUpdate": "user_message_chunk",
+          "content": {
+            "type": "text",
+            "text": "go"
+          }
+        }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "<SID>",
+        "update": {
+          "sessionUpdate": "tool_call",
+          "toolCallId": "call_0",
+          "title": "file_write",
+          "kind": "edit",
+          "status": "in_progress",
+          "rawInput": {
+            "path": "a.txt",
+            "content": "one\ntwo\n"
+          },
+          "_meta": {
+            "toolName": "file_write"
+          }
+        }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "<SID>",
+        "update": {
+          "sessionUpdate": "tool_call_update",
+          "toolCallId": "call_0",
+          "status": "completed",
+          "title": "file_write",
+          "content": [
+            {
+              "type": "content",
+              "content": {
+                "type": "text",
+                "text": "{\"path\":\"<HOME>/project/a.txt\",\"bytes_written\":8}"
+              }
+            }
+          ],
+          "rawOutput": "{\"path\":\"<HOME>/project/a.txt\",\"bytes_written\":8}",
+          "_meta": {
+            "toolName": "file_write"
+          }
+        }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "<SID>",
+        "update": {
+          "sessionUpdate": "tool_call",
+          "toolCallId": "call_1",
+          "title": "file_edit",
+          "kind": "edit",
+          "status": "in_progress",
+          "rawInput": {
+            "path": "a.txt",
+            "old_string": "two",
+            "new_string": "TWO"
+          },
+          "_meta": {
+            "toolName": "file_edit"
+          }
+        }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "<SID>",
+        "update": {
+          "sessionUpdate": "tool_call_update",
+          "toolCallId": "call_1",
+          "status": "completed",
+          "title": "file_edit",
+          "content": [
+            {
+              "type": "content",
+              "content": {
+                "type": "text",
+                "text": "{\"path\":\"<HOME>/project/a.txt\",\"mode\":\"pattern\",\"replacements\":1}"
+              }
+            }
+          ],
+          "rawOutput": "{\"path\":\"<HOME>/project/a.txt\",\"mode\":\"pattern\",\"replacements\":1}",
+          "_meta": {
+            "toolName": "file_edit"
+          }
+        }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "<SID>",
+        "update": {
+          "sessionUpdate": "tool_call",
+          "toolCallId": "call_2",
+          "title": "file_append",
+          "kind": "edit",
+          "status": "in_progress",
+          "rawInput": {
+            "path": "a.txt",
+            "content": "three\n"
+          },
+          "_meta": {
+            "toolName": "file_append"
+          }
+        }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "<SID>",
+        "update": {
+          "sessionUpdate": "tool_call_update",
+          "toolCallId": "call_2",
+          "status": "completed",
+          "title": "file_append",
+          "content": [
+            {
+              "type": "content",
+              "content": {
+                "type": "text",
+                "text": "{\"path\":\"<HOME>/project/a.txt\",\"bytes_appended\":6}"
+              }
+            }
+          ],
+          "rawOutput": "{\"path\":\"<HOME>/project/a.txt\",\"bytes_appended\":6}",
+          "_meta": {
+            "toolName": "file_append"
+          }
+        }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "<SID>",
+        "update": {
+          "sessionUpdate": "tool_call",
+          "toolCallId": "call_3",
+          "title": "shell_exec",
+          "kind": "execute",
+          "status": "in_progress",
+          "rawInput": {
+            "command": "echo hi"
+          },
+          "_meta": {
+            "toolName": "shell_exec"
+          }
+        }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "<SID>",
+        "update": {
+          "sessionUpdate": "tool_call_update",
+          "toolCallId": "call_3",
+          "status": "completed",
+          "title": "shell_exec",
+          "content": [
+            {
+              "type": "content",
+              "content": {
+                "type": "text",
+                "text": "{\"stdout\":\"hi\\n\",\"stderr\":\"\",\"exit_code\":0}"
+              }
+            }
+          ],
+          "rawOutput": "{\"stdout\":\"hi\\n\",\"stderr\":\"\",\"exit_code\":0}",
+          "_meta": {
+            "toolName": "shell_exec"
+          }
+        }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "<SID>",
+        "update": {
+          "sessionUpdate": "agent_message_chunk",
+          "content": {
+            "type": "text",
+            "text": "all done"
+          }
+        }
+      }
+    }
+  ],
+  "permission-prompts-in-ask": [
+    {
+      "jsonrpc": "2.0",
+      "id": 1,
+      "result": {
+        "protocolVersion": 1,
+        "agentCapabilities": {
+          "loadSession": true,
+          "promptCapabilities": {
+            "image": false,
+            "audio": false,
+            "embeddedContext": false
+          },
+          "mcpCapabilities": {
+            "http": false,
+            "sse": false
+          },
+          "sessionCapabilities": {
+            "list": {},
+            "delete": {},
+            "resume": {},
+            "close": {}
+          },
+          "auth": {}
+        },
+        "authMethods": [],
+        "_meta": {
+          "model": "m",
+          "tools": [
+            "agent",
+            "command",
+            "directory_create",
+            "directory_list",
+            "file_append",
+            "file_copy",
+            "file_delete",
+            "file_edit",
+            "file_exists",
+            "file_glob",
+            "file_grep",
+            "file_info",
+            "file_move",
+            "file_read",
+            "file_search",
+            "file_write",
+            "media_read",
+            "memory_add",
+            "memory_delete",
+            "memory_list",
+            "memory_promote",
+            "report_findings",
+            "script_exec",
+            "shell_exec",
+            "skill",
+            "web_crawl",
+            "web_download",
+            "web_fetch"
+          ],
+          "configOptions": [
+            {
+              "id": "system_prompt",
+              "name": "System prompt",
+              "description": "Replaces this session's active system prompt. Set via session/set_config_option with a plain string value (no 'type' field). An empty or blank string reverts to the built-in default system prompt (the same one a fresh session/new would inject), rather than clearing it to an empty prompt.",
+              "type": "string"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "id": 2,
+      "result": {
+        "sessionId": "<SID>",
+        "modes": {
+          "currentModeId": "ask",
+          "availableModes": [
+            {
+              "id": "enforce",
+              "name": "Enforce",
+              "description": "A permission matching neither allow nor deny is denied outright."
+            },
+            {
+              "id": "ask",
+              "name": "Ask",
+              "description": "A permission gap prompts the client interactively via session/request_permission."
+            },
+            {
+              "id": "plan",
+              "name": "Plan",
+              "description": "Read/inspect proceeds uninterrupted; any mutating action is denied outright, never prompted."
+            },
+            {
+              "id": "auto_approve",
+              "name": "Auto-approve",
+              "description": "A permission gap still notifies the client via session/request_permission, but the call proceeds without waiting for a reply."
+            },
+            {
+              "id": "bypass",
+              "name": "Bypass",
+              "description": "Every permission check is skipped entirely; nothing is ever denied or prompted."
+            }
+          ]
+        }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "<SID>",
+        "update": {
+          "sessionUpdate": "available_commands_update",
+          "availableCommands": [
+            {
+              "name": "compact",
+              "description": "Summarize older messages to free up context."
+            },
+            {
+              "name": "recent",
+              "description": "List previews of recent messages.",
+              "input": {
+                "hint": "[n [yymmddhhmm]]"
+              }
+            },
+            {
+              "name": "mark",
+              "description": "Protect messages from compaction.",
+              "input": {
+                "hint": "n[,n..]"
+              }
+            },
+            {
+              "name": "unmark",
+              "description": "Allow messages to be compacted again.",
+              "input": {
+                "hint": "n[,n..]"
+              }
+            },
+            {
+              "name": "help",
+              "description": "List the available commands."
+            },
+            {
+              "name": "memory",
+              "description": "Manage persistent memories across scopes.",
+              "input": {
+                "hint": "[list|add|delete|promote|search] ..."
+              }
+            },
+            {
+              "name": "nudge",
+              "description": "Re-prompt a stalled model while a condition holds (off by default).",
+              "input": {
+                "hint": "[off | {429|plan-not-empty[:sec]} <prompt>]"
+              }
+            },
+            {
+              "name": "cancel",
+              "description": "Cancel the turn currently in flight (generation and queued tool calls)."
+            },
+            {
+              "name": "task",
+              "description": "Manage background tasks (e.g. web_crawl).",
+              "input": {
+                "hint": "[cancel <id>]"
+              }
+            },
+            {
+              "name": "plan",
+              "description": "List every plan item, any status. JSON in ACP mode, a rendered list in chat mode."
+            },
+            {
+              "name": "metadata",
+              "description": "Show metadata for the current session (cwd, timestamps, mode, token usage, ...). JSON in ACP mode, a rendered list in chat mode."
+            },
+            {
+              "name": "mode",
+              "description": "Show or change this session's permission mode (enforce/ask/plan/auto_approve/bypass).",
+              "input": {
+                "hint": "[<id>]"
+              }
+            },
+            {
+              "name": "delegate",
+              "description": "List, view, message, cancel, or inspect background delegations started by the delegate tool.",
+              "input": {
+                "hint": "[<id> [n] | <id> send <msg> | <id> cancel | <id> show]"
+              }
+            },
+            {
+              "name": "skill:<plugin>:<skill>",
+              "description": "Run an installed plugin's skill (see `drift plugin list`).",
+              "input": {
+                "hint": "[description]"
+              }
+            },
+            {
+              "name": "cmd:<plugin>:<command>",
+              "description": "Run an installed plugin's command (see `drift plugin list`).",
+              "input": {
+                "hint": "[description]"
+              }
+            },
+            {
+              "name": "agent:<plugin>:<agent>",
+              "description": "Switch this session's active agent to a plugin's (see `drift plugin list`).",
+              "input": {
+                "hint": "[description]"
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "<SID>",
+        "update": {
+          "sessionUpdate": "usage_update",
+          "used": 2,
+          "size": 0,
+          "_meta": {
+            "input": 1,
+            "output": 1,
+            "cacheRead": 0,
+            "cacheNew": 0,
+            "turnTotal": 1,
+            "sessionCacheHitTokens": 0,
+            "sessionTotalTokens": 1,
+            "usedHuman": "2",
+            "sizeHuman": "0",
+            "inputHuman": "1",
+            "outputHuman": "1",
+            "turnTotalHuman": "1",
+            "sessionTotalTokensHuman": "1"
+          }
+        }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "<SID>",
+        "update": {
+          "sessionUpdate": "tool_call",
+          "toolCallId": "call_0",
+          "title": "shell_exec",
+          "kind": "execute",
+          "status": "in_progress",
+          "rawInput": {
+            "command": "echo hi"
+          },
+          "_meta": {
+            "toolName": "shell_exec"
+          }
+        }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "params": {
+        "sessionId": "<SID>",
+        "toolCall": {
+          "toolCallId": "call_0",
+          "kind": "execute",
+          "status": "pending",
+          "title": "shell_exec requires permission: shell:exec:echo hi",
+          "rawInput": {
+            "command": "echo hi"
+          },
+          "_meta": {
+            "toolName": "shell_exec"
+          }
+        },
+        "options": [
+          {
+            "optionId": "allow-once",
+            "name": "Allow once",
+            "kind": "allow_once"
+          },
+          {
+            "optionId": "allow-always",
+            "name": "Allow always",
+            "kind": "allow_always"
+          },
+          {
+            "optionId": "reject-once",
+            "name": "Reject once",
+            "kind": "reject_once"
+          },
+          {
+            "optionId": "reject-always",
+            "name": "Reject always",
+            "kind": "reject_always"
+          }
+        ]
+      },
+      "method": "session/request_permission"
+    },
+    {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "<SID>",
+        "update": {
+          "sessionUpdate": "tool_call_update",
+          "toolCallId": "call_0",
+          "status": "completed",
+          "title": "shell_exec",
+          "content": [
+            {
+              "type": "content",
+              "content": {
+                "type": "text",
+                "text": "{\"stdout\":\"hi\\n\",\"stderr\":\"\",\"exit_code\":0}"
+              }
+            }
+          ],
+          "rawOutput": {
+            "stdout": "hi\n",
+            "stderr": "",
+            "exit_code": 0
+          },
+          "_meta": {
+            "toolName": "shell_exec"
+          }
+        }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "<SID>",
+        "update": {
+          "sessionUpdate": "usage_update",
+          "used": 2,
+          "size": 0,
+          "_meta": {
+            "input": 1,
+            "output": 1,
+            "cacheRead": 0,
+            "cacheNew": 0,
+            "turnTotal": 1,
+            "sessionCacheHitTokens": 0,
+            "sessionTotalTokens": 2,
+            "usedHuman": "2",
+            "sizeHuman": "0",
+            "inputHuman": "1",
+            "outputHuman": "1",
+            "turnTotalHuman": "1",
+            "sessionTotalTokensHuman": "2"
+          }
+        }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "<SID>",
+        "update": {
+          "sessionUpdate": "tool_call",
+          "toolCallId": "call_1",
+          "title": "file_write",
+          "kind": "edit",
+          "status": "in_progress",
+          "rawInput": {
+            "path": "b.txt",
+            "content": "x"
+          },
+          "_meta": {
+            "toolName": "file_write"
+          }
+        }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "params": {
+        "sessionId": "<SID>",
+        "toolCall": {
+          "toolCallId": "call_1",
+          "kind": "edit",
+          "status": "pending",
+          "title": "file_write requires permission: fs:write:<HOME>/project/b.txt",
+          "rawInput": {
+            "path": "b.txt",
+            "content": "x"
+          },
+          "_meta": {
+            "toolName": "file_write"
+          }
+        },
+        "options": [
+          {
+            "optionId": "allow-once",
+            "name": "Allow once",
+            "kind": "allow_once"
+          },
+          {
+            "optionId": "allow-always",
+            "name": "Allow always",
+            "kind": "allow_always"
+          },
+          {
+            "optionId": "reject-once",
+            "name": "Reject once",
+            "kind": "reject_once"
+          },
+          {
+            "optionId": "reject-always",
+            "name": "Reject always",
+            "kind": "reject_always"
+          }
+        ]
+      },
+      "method": "session/request_permission"
+    },
+    {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "<SID>",
+        "update": {
+          "sessionUpdate": "tool_call_update",
+          "toolCallId": "call_1",
+          "status": "completed",
+          "title": "file_write",
+          "content": [
+            {
+              "type": "content",
+              "content": {
+                "type": "text",
+                "text": "{\"path\":\"<HOME>/project/b.txt\",\"bytes_written\":1}"
+              }
+            }
+          ],
+          "rawOutput": {
+            "path": "<HOME>/project/b.txt",
+            "bytes_written": 1
+          },
+          "_meta": {
+            "toolName": "file_write"
+          }
+        }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "<SID>",
+        "update": {
+          "sessionUpdate": "usage_update",
+          "used": 2,
+          "size": 0,
+          "_meta": {
+            "input": 1,
+            "output": 1,
+            "cacheRead": 0,
+            "cacheNew": 0,
+            "turnTotal": 1,
+            "sessionCacheHitTokens": 0,
+            "sessionTotalTokens": 3,
+            "usedHuman": "2",
+            "sizeHuman": "0",
+            "inputHuman": "1",
+            "outputHuman": "1",
+            "turnTotalHuman": "1",
+            "sessionTotalTokensHuman": "3"
+          }
+        }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "<SID>",
+        "update": {
+          "sessionUpdate": "agent_message_chunk",
+          "content": {
+            "type": "text",
+            "text": "all done"
+          }
+        }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "id": 3,
+      "result": {
+        "stopReason": "end_turn"
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "id": 4,
+      "result": {
+        "sessions": [
+          {
+            "sessionId": "<SID>",
+            "cwd": "<HOME>/project",
+            "title": "ACP Session",
+            "updatedAt": "<TIMESTAMP>",
+            "_meta": {
+              "createdAt": "<TIMESTAMP>",
+              "messageCount": 7,
+              "lastUserMessageAt": "<TIMESTAMP>",
+              "effectiveMode": "ask"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "id": 5,
+      "result": {
+        "modes": {
+          "currentModeId": "ask",
+          "availableModes": [
+            {
+              "id": "enforce",
+              "name": "Enforce",
+              "description": "A permission matching neither allow nor deny is denied outright."
+            },
+            {
+              "id": "ask",
+              "name": "Ask",
+              "description": "A permission gap prompts the client interactively via session/request_permission."
+            },
+            {
+              "id": "plan",
+              "name": "Plan",
+              "description": "Read/inspect proceeds uninterrupted; any mutating action is denied outright, never prompted."
+            },
+            {
+              "id": "auto_approve",
+              "name": "Auto-approve",
+              "description": "A permission gap still notifies the client via session/request_permission, but the call proceeds without waiting for a reply."
+            },
+            {
+              "id": "bypass",
+              "name": "Bypass",
+              "description": "Every permission check is skipped entirely; nothing is ever denied or prompted."
+            }
+          ]
+        },
+        "_meta": {
+          "sessionId": "<SID>",
+          "title": "ACP Session",
+          "createdAt": "<TIMESTAMP>",
+          "cwd": "<HOME>/project",
+          "messageCount": 7,
+          "lastUserMessageAt": "<TIMESTAMP>",
+          "lastActivityAt": "<TIMESTAMP>",
+          "effectiveMode": "ask",
+          "tokenUsage": {
+            "input_tokens": 3,
+            "output_tokens": 3,
+            "cache_read_tokens": 0,
+            "cache_creation_tokens": 0,
+            "cache_hit_tokens": 0,
+            "total_tokens": 3
+          },
+          "model": "m",
+          "apiKeySuffix": null
+        }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "<SID>",
+        "update": {
+          "sessionUpdate": "available_commands_update",
+          "availableCommands": [
+            {
+              "name": "compact",
+              "description": "Summarize older messages to free up context."
+            },
+            {
+              "name": "recent",
+              "description": "List previews of recent messages.",
+              "input": {
+                "hint": "[n [yymmddhhmm]]"
+              }
+            },
+            {
+              "name": "mark",
+              "description": "Protect messages from compaction.",
+              "input": {
+                "hint": "n[,n..]"
+              }
+            },
+            {
+              "name": "unmark",
+              "description": "Allow messages to be compacted again.",
+              "input": {
+                "hint": "n[,n..]"
+              }
+            },
+            {
+              "name": "help",
+              "description": "List the available commands."
+            },
+            {
+              "name": "memory",
+              "description": "Manage persistent memories across scopes.",
+              "input": {
+                "hint": "[list|add|delete|promote|search] ..."
+              }
+            },
+            {
+              "name": "nudge",
+              "description": "Re-prompt a stalled model while a condition holds (off by default).",
+              "input": {
+                "hint": "[off | {429|plan-not-empty[:sec]} <prompt>]"
+              }
+            },
+            {
+              "name": "cancel",
+              "description": "Cancel the turn currently in flight (generation and queued tool calls)."
+            },
+            {
+              "name": "task",
+              "description": "Manage background tasks (e.g. web_crawl).",
+              "input": {
+                "hint": "[cancel <id>]"
+              }
+            },
+            {
+              "name": "plan",
+              "description": "List every plan item, any status. JSON in ACP mode, a rendered list in chat mode."
+            },
+            {
+              "name": "metadata",
+              "description": "Show metadata for the current session (cwd, timestamps, mode, token usage, ...). JSON in ACP mode, a rendered list in chat mode."
+            },
+            {
+              "name": "mode",
+              "description": "Show or change this session's permission mode (enforce/ask/plan/auto_approve/bypass).",
+              "input": {
+                "hint": "[<id>]"
+              }
+            },
+            {
+              "name": "delegate",
+              "description": "List, view, message, cancel, or inspect background delegations started by the delegate tool.",
+              "input": {
+                "hint": "[<id> [n] | <id> send <msg> | <id> cancel | <id> show]"
+              }
+            },
+            {
+              "name": "skill:<plugin>:<skill>",
+              "description": "Run an installed plugin's skill (see `drift plugin list`).",
+              "input": {
+                "hint": "[description]"
+              }
+            },
+            {
+              "name": "cmd:<plugin>:<command>",
+              "description": "Run an installed plugin's command (see `drift plugin list`).",
+              "input": {
+                "hint": "[description]"
+              }
+            },
+            {
+              "name": "agent:<plugin>:<agent>",
+              "description": "Switch this session's active agent to a plugin's (see `drift plugin list`).",
+              "input": {
+                "hint": "[description]"
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "<SID>",
+        "update": {
+          "sessionUpdate": "user_message_chunk",
+          "content": {
+            "type": "text",
+            "text": "go"
+          }
+        }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "<SID>",
+        "update": {
+          "sessionUpdate": "tool_call",
+          "toolCallId": "call_0",
+          "title": "shell_exec",
+          "kind": "execute",
+          "status": "in_progress",
+          "rawInput": {
+            "command": "echo hi"
+          },
+          "_meta": {
+            "toolName": "shell_exec"
+          }
+        }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "<SID>",
+        "update": {
+          "sessionUpdate": "tool_call_update",
+          "toolCallId": "call_0",
+          "status": "completed",
+          "title": "shell_exec",
+          "content": [
+            {
+              "type": "content",
+              "content": {
+                "type": "text",
+                "text": "{\"stdout\":\"hi\\n\",\"stderr\":\"\",\"exit_code\":0}"
+              }
+            }
+          ],
+          "rawOutput": {
+            "stdout": "hi\n",
+            "stderr": "",
+            "exit_code": 0
+          },
+          "_meta": {
+            "toolName": "shell_exec"
+          }
+        }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "<SID>",
+        "update": {
+          "sessionUpdate": "tool_call",
+          "toolCallId": "call_1",
+          "title": "file_write",
+          "kind": "edit",
+          "status": "in_progress",
+          "rawInput": {
+            "path": "b.txt",
+            "content": "x"
+          },
+          "_meta": {
+            "toolName": "file_write"
+          }
+        }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "<SID>",
+        "update": {
+          "sessionUpdate": "tool_call_update",
+          "toolCallId": "call_1",
+          "status": "completed",
+          "title": "file_write",
+          "content": [
+            {
+              "type": "content",
+              "content": {
+                "type": "text",
+                "text": "{\"path\":\"<HOME>/project/b.txt\",\"bytes_written\":1}"
+              }
+            }
+          ],
+          "rawOutput": {
+            "path": "<HOME>/project/b.txt",
+            "bytes_written": 1
+          },
+          "_meta": {
+            "toolName": "file_write"
+          }
+        }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "<SID>",
+        "update": {
+          "sessionUpdate": "agent_message_chunk",
+          "content": {
+            "type": "text",
+            "text": "all done"
+          }
+        }
+      }
+    }
+  ],
+  "denial-in-enforce": [
+    {
+      "jsonrpc": "2.0",
+      "id": 1,
+      "result": {
+        "protocolVersion": 1,
+        "agentCapabilities": {
+          "loadSession": true,
+          "promptCapabilities": {
+            "image": false,
+            "audio": false,
+            "embeddedContext": false
+          },
+          "mcpCapabilities": {
+            "http": false,
+            "sse": false
+          },
+          "sessionCapabilities": {
+            "list": {},
+            "delete": {},
+            "resume": {},
+            "close": {}
+          },
+          "auth": {}
+        },
+        "authMethods": [],
+        "_meta": {
+          "model": "m",
+          "tools": [
+            "agent",
+            "command",
+            "directory_create",
+            "directory_list",
+            "file_append",
+            "file_copy",
+            "file_delete",
+            "file_edit",
+            "file_exists",
+            "file_glob",
+            "file_grep",
+            "file_info",
+            "file_move",
+            "file_read",
+            "file_search",
+            "file_write",
+            "media_read",
+            "memory_add",
+            "memory_delete",
+            "memory_list",
+            "memory_promote",
+            "report_findings",
+            "script_exec",
+            "shell_exec",
+            "skill",
+            "web_crawl",
+            "web_download",
+            "web_fetch"
+          ],
+          "configOptions": [
+            {
+              "id": "system_prompt",
+              "name": "System prompt",
+              "description": "Replaces this session's active system prompt. Set via session/set_config_option with a plain string value (no 'type' field). An empty or blank string reverts to the built-in default system prompt (the same one a fresh session/new would inject), rather than clearing it to an empty prompt.",
+              "type": "string"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "id": 2,
+      "result": {
+        "sessionId": "<SID>",
+        "modes": {
+          "currentModeId": "enforce",
+          "availableModes": [
+            {
+              "id": "enforce",
+              "name": "Enforce",
+              "description": "A permission matching neither allow nor deny is denied outright."
+            },
+            {
+              "id": "ask",
+              "name": "Ask",
+              "description": "A permission gap prompts the client interactively via session/request_permission."
+            },
+            {
+              "id": "plan",
+              "name": "Plan",
+              "description": "Read/inspect proceeds uninterrupted; any mutating action is denied outright, never prompted."
+            },
+            {
+              "id": "auto_approve",
+              "name": "Auto-approve",
+              "description": "A permission gap still notifies the client via session/request_permission, but the call proceeds without waiting for a reply."
+            },
+            {
+              "id": "bypass",
+              "name": "Bypass",
+              "description": "Every permission check is skipped entirely; nothing is ever denied or prompted."
+            }
+          ]
+        }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "<SID>",
+        "update": {
+          "sessionUpdate": "available_commands_update",
+          "availableCommands": [
+            {
+              "name": "compact",
+              "description": "Summarize older messages to free up context."
+            },
+            {
+              "name": "recent",
+              "description": "List previews of recent messages.",
+              "input": {
+                "hint": "[n [yymmddhhmm]]"
+              }
+            },
+            {
+              "name": "mark",
+              "description": "Protect messages from compaction.",
+              "input": {
+                "hint": "n[,n..]"
+              }
+            },
+            {
+              "name": "unmark",
+              "description": "Allow messages to be compacted again.",
+              "input": {
+                "hint": "n[,n..]"
+              }
+            },
+            {
+              "name": "help",
+              "description": "List the available commands."
+            },
+            {
+              "name": "memory",
+              "description": "Manage persistent memories across scopes.",
+              "input": {
+                "hint": "[list|add|delete|promote|search] ..."
+              }
+            },
+            {
+              "name": "nudge",
+              "description": "Re-prompt a stalled model while a condition holds (off by default).",
+              "input": {
+                "hint": "[off | {429|plan-not-empty[:sec]} <prompt>]"
+              }
+            },
+            {
+              "name": "cancel",
+              "description": "Cancel the turn currently in flight (generation and queued tool calls)."
+            },
+            {
+              "name": "task",
+              "description": "Manage background tasks (e.g. web_crawl).",
+              "input": {
+                "hint": "[cancel <id>]"
+              }
+            },
+            {
+              "name": "plan",
+              "description": "List every plan item, any status. JSON in ACP mode, a rendered list in chat mode."
+            },
+            {
+              "name": "metadata",
+              "description": "Show metadata for the current session (cwd, timestamps, mode, token usage, ...). JSON in ACP mode, a rendered list in chat mode."
+            },
+            {
+              "name": "mode",
+              "description": "Show or change this session's permission mode (enforce/ask/plan/auto_approve/bypass).",
+              "input": {
+                "hint": "[<id>]"
+              }
+            },
+            {
+              "name": "delegate",
+              "description": "List, view, message, cancel, or inspect background delegations started by the delegate tool.",
+              "input": {
+                "hint": "[<id> [n] | <id> send <msg> | <id> cancel | <id> show]"
+              }
+            },
+            {
+              "name": "skill:<plugin>:<skill>",
+              "description": "Run an installed plugin's skill (see `drift plugin list`).",
+              "input": {
+                "hint": "[description]"
+              }
+            },
+            {
+              "name": "cmd:<plugin>:<command>",
+              "description": "Run an installed plugin's command (see `drift plugin list`).",
+              "input": {
+                "hint": "[description]"
+              }
+            },
+            {
+              "name": "agent:<plugin>:<agent>",
+              "description": "Switch this session's active agent to a plugin's (see `drift plugin list`).",
+              "input": {
+                "hint": "[description]"
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "<SID>",
+        "update": {
+          "sessionUpdate": "usage_update",
+          "used": 2,
+          "size": 0,
+          "_meta": {
+            "input": 1,
+            "output": 1,
+            "cacheRead": 0,
+            "cacheNew": 0,
+            "turnTotal": 1,
+            "sessionCacheHitTokens": 0,
+            "sessionTotalTokens": 1,
+            "usedHuman": "2",
+            "sizeHuman": "0",
+            "inputHuman": "1",
+            "outputHuman": "1",
+            "turnTotalHuman": "1",
+            "sessionTotalTokensHuman": "1"
+          }
+        }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "<SID>",
+        "update": {
+          "sessionUpdate": "tool_call",
+          "toolCallId": "call_0",
+          "title": "file_write",
+          "kind": "edit",
+          "status": "in_progress",
+          "rawInput": {
+            "path": "c.txt",
+            "content": "x"
+          },
+          "_meta": {
+            "toolName": "file_write"
+          }
+        }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "<SID>",
+        "update": {
+          "sessionUpdate": "tool_call_update",
+          "toolCallId": "call_0",
+          "status": "completed",
+          "title": "file_write",
+          "content": [
+            {
+              "type": "content",
+              "content": {
+                "type": "text",
+                "text": "{\"path\":\"<HOME>/project/c.txt\",\"bytes_written\":1}"
+              }
+            }
+          ],
+          "rawOutput": "{\"path\":\"<HOME>/project/c.txt\",\"bytes_written\":1}",
+          "_meta": {
+            "toolName": "file_write"
+          }
+        }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "<SID>",
+        "update": {
+          "sessionUpdate": "usage_update",
+          "used": 2,
+          "size": 0,
+          "_meta": {
+            "input": 1,
+            "output": 1,
+            "cacheRead": 0,
+            "cacheNew": 0,
+            "turnTotal": 1,
+            "sessionCacheHitTokens": 0,
+            "sessionTotalTokens": 2,
+            "usedHuman": "2",
+            "sizeHuman": "0",
+            "inputHuman": "1",
+            "outputHuman": "1",
+            "turnTotalHuman": "1",
+            "sessionTotalTokensHuman": "2"
+          }
+        }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "<SID>",
+        "update": {
+          "sessionUpdate": "agent_message_chunk",
+          "content": {
+            "type": "text",
+            "text": "all done"
+          }
+        }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "id": 3,
+      "result": {
+        "stopReason": "end_turn"
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "id": 4,
+      "result": {
+        "sessions": [
+          {
+            "sessionId": "<SID>",
+            "cwd": "<HOME>/project",
+            "title": "ACP Session",
+            "updatedAt": "<TIMESTAMP>",
+            "_meta": {
+              "createdAt": "<TIMESTAMP>",
+              "messageCount": 5,
+              "lastUserMessageAt": "<TIMESTAMP>",
+              "effectiveMode": "enforce"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "id": 5,
+      "result": {
+        "modes": {
+          "currentModeId": "enforce",
+          "availableModes": [
+            {
+              "id": "enforce",
+              "name": "Enforce",
+              "description": "A permission matching neither allow nor deny is denied outright."
+            },
+            {
+              "id": "ask",
+              "name": "Ask",
+              "description": "A permission gap prompts the client interactively via session/request_permission."
+            },
+            {
+              "id": "plan",
+              "name": "Plan",
+              "description": "Read/inspect proceeds uninterrupted; any mutating action is denied outright, never prompted."
+            },
+            {
+              "id": "auto_approve",
+              "name": "Auto-approve",
+              "description": "A permission gap still notifies the client via session/request_permission, but the call proceeds without waiting for a reply."
+            },
+            {
+              "id": "bypass",
+              "name": "Bypass",
+              "description": "Every permission check is skipped entirely; nothing is ever denied or prompted."
+            }
+          ]
+        },
+        "_meta": {
+          "sessionId": "<SID>",
+          "title": "ACP Session",
+          "createdAt": "<TIMESTAMP>",
+          "cwd": "<HOME>/project",
+          "messageCount": 5,
+          "lastUserMessageAt": "<TIMESTAMP>",
+          "lastActivityAt": "<TIMESTAMP>",
+          "effectiveMode": "enforce",
+          "tokenUsage": {
+            "input_tokens": 2,
+            "output_tokens": 2,
+            "cache_read_tokens": 0,
+            "cache_creation_tokens": 0,
+            "cache_hit_tokens": 0,
+            "total_tokens": 2
+          },
+          "model": "m",
+          "apiKeySuffix": null
+        }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "<SID>",
+        "update": {
+          "sessionUpdate": "available_commands_update",
+          "availableCommands": [
+            {
+              "name": "compact",
+              "description": "Summarize older messages to free up context."
+            },
+            {
+              "name": "recent",
+              "description": "List previews of recent messages.",
+              "input": {
+                "hint": "[n [yymmddhhmm]]"
+              }
+            },
+            {
+              "name": "mark",
+              "description": "Protect messages from compaction.",
+              "input": {
+                "hint": "n[,n..]"
+              }
+            },
+            {
+              "name": "unmark",
+              "description": "Allow messages to be compacted again.",
+              "input": {
+                "hint": "n[,n..]"
+              }
+            },
+            {
+              "name": "help",
+              "description": "List the available commands."
+            },
+            {
+              "name": "memory",
+              "description": "Manage persistent memories across scopes.",
+              "input": {
+                "hint": "[list|add|delete|promote|search] ..."
+              }
+            },
+            {
+              "name": "nudge",
+              "description": "Re-prompt a stalled model while a condition holds (off by default).",
+              "input": {
+                "hint": "[off | {429|plan-not-empty[:sec]} <prompt>]"
+              }
+            },
+            {
+              "name": "cancel",
+              "description": "Cancel the turn currently in flight (generation and queued tool calls)."
+            },
+            {
+              "name": "task",
+              "description": "Manage background tasks (e.g. web_crawl).",
+              "input": {
+                "hint": "[cancel <id>]"
+              }
+            },
+            {
+              "name": "plan",
+              "description": "List every plan item, any status. JSON in ACP mode, a rendered list in chat mode."
+            },
+            {
+              "name": "metadata",
+              "description": "Show metadata for the current session (cwd, timestamps, mode, token usage, ...). JSON in ACP mode, a rendered list in chat mode."
+            },
+            {
+              "name": "mode",
+              "description": "Show or change this session's permission mode (enforce/ask/plan/auto_approve/bypass).",
+              "input": {
+                "hint": "[<id>]"
+              }
+            },
+            {
+              "name": "delegate",
+              "description": "List, view, message, cancel, or inspect background delegations started by the delegate tool.",
+              "input": {
+                "hint": "[<id> [n] | <id> send <msg> | <id> cancel | <id> show]"
+              }
+            },
+            {
+              "name": "skill:<plugin>:<skill>",
+              "description": "Run an installed plugin's skill (see `drift plugin list`).",
+              "input": {
+                "hint": "[description]"
+              }
+            },
+            {
+              "name": "cmd:<plugin>:<command>",
+              "description": "Run an installed plugin's command (see `drift plugin list`).",
+              "input": {
+                "hint": "[description]"
+              }
+            },
+            {
+              "name": "agent:<plugin>:<agent>",
+              "description": "Switch this session's active agent to a plugin's (see `drift plugin list`).",
+              "input": {
+                "hint": "[description]"
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "<SID>",
+        "update": {
+          "sessionUpdate": "user_message_chunk",
+          "content": {
+            "type": "text",
+            "text": "go"
+          }
+        }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "<SID>",
+        "update": {
+          "sessionUpdate": "tool_call",
+          "toolCallId": "call_0",
+          "title": "file_write",
+          "kind": "edit",
+          "status": "in_progress",
+          "rawInput": {
+            "path": "c.txt",
+            "content": "x"
+          },
+          "_meta": {
+            "toolName": "file_write"
+          }
+        }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "<SID>",
+        "update": {
+          "sessionUpdate": "tool_call_update",
+          "toolCallId": "call_0",
+          "status": "completed",
+          "title": "file_write",
+          "content": [
+            {
+              "type": "content",
+              "content": {
+                "type": "text",
+                "text": "{\"path\":\"<HOME>/project/c.txt\",\"bytes_written\":1}"
+              }
+            }
+          ],
+          "rawOutput": "{\"path\":\"<HOME>/project/c.txt\",\"bytes_written\":1}",
+          "_meta": {
+            "toolName": "file_write"
+          }
+        }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "<SID>",
+        "update": {
+          "sessionUpdate": "agent_message_chunk",
+          "content": {
+            "type": "text",
+            "text": "all done"
+          }
+        }
+      }
+    }
+  ]
+}

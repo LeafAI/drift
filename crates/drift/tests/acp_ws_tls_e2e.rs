@@ -437,8 +437,71 @@ async fn origin_is_checked_before_the_token_so_probes_learn_nothing() {
 // Listen-safety refusals
 // ---------------------------------------------------------------------------
 
+/// The strict rules apply once any option introduced with the web transport is
+/// used. `--allow-origin` is one, so this is a remote bind with no TLS that is
+/// not a bare legacy invocation.
 #[tokio::test]
-async fn remote_bind_without_tls_is_refused_at_startup() {
+async fn remote_bind_without_tls_is_refused_once_a_web_option_is_used() {
+    let home = TempDir::new().unwrap();
+    write_minimal_config(home.path());
+    let port = free_port().await;
+    let (ok, stderr) = run_to_exit(
+        home.path(),
+        &[
+            "--listen",
+            &format!("0.0.0.0:{port}"),
+            "--listen-secret",
+            "s3cret",
+            "--allow-origin",
+            "https://drift.example.com",
+        ],
+    )
+    .await;
+    assert!(!ok, "must refuse to start");
+    assert!(stderr.contains("without TLS"), "got: {stderr}");
+    assert!(
+        TcpStream::connect(format!("127.0.0.1:{port}")).await.is_err(),
+        "nothing may be listening after a refusal"
+    );
+}
+
+/// The compatibility promise: a bare `--listen <remote> --listen-secret ...`, as
+/// earlier releases accepted, still starts -- with a warning, not silently.
+#[cfg(not(feature = "web"))]
+#[tokio::test]
+async fn a_bare_legacy_remote_listen_still_starts_and_warns() {
+    let home = TempDir::new().unwrap();
+    write_minimal_config(home.path());
+    let port = free_port().await;
+    let addr = format!("0.0.0.0:{port}");
+    let _server = spawn(home.path(), &["--listen", &addr, "--listen-secret", "s3cret"]);
+    wait_ready_http(&format!("127.0.0.1:{port}")).await;
+    let stderr = std::fs::read_to_string(home.path().join("drift-stderr.log")).unwrap();
+    assert!(stderr.contains("warning:") && stderr.contains("unencrypted"), "got: {stderr}");
+    assert!(!stderr.contains("no --listen-secret"), "a secret was given: {stderr}");
+}
+
+#[cfg(not(feature = "web"))]
+#[tokio::test]
+async fn a_bare_legacy_remote_listen_without_a_secret_warns_about_that_too() {
+    let home = TempDir::new().unwrap();
+    write_minimal_config(home.path());
+    let port = free_port().await;
+    let addr = format!("0.0.0.0:{port}");
+    let _server = spawn(home.path(), &["--listen", &addr]);
+    wait_ready_http(&format!("127.0.0.1:{port}")).await;
+    let stderr = std::fs::read_to_string(home.path().join("drift-stderr.log")).unwrap();
+    assert!(
+        stderr.contains("unencrypted") && stderr.contains("no --listen-secret"),
+        "got: {stderr}"
+    );
+}
+
+/// A build that serves the bundled UI is a web deployment: a bare remote bind is
+/// refused there, because the UI and its login would cross the network in clear.
+#[cfg(feature = "web")]
+#[tokio::test]
+async fn a_build_that_serves_the_web_ui_refuses_a_bare_remote_listen() {
     let home = TempDir::new().unwrap();
     write_minimal_config(home.path());
     let port = free_port().await;
@@ -449,10 +512,6 @@ async fn remote_bind_without_tls_is_refused_at_startup() {
     .await;
     assert!(!ok, "must refuse to start");
     assert!(stderr.contains("without TLS"), "got: {stderr}");
-    assert!(
-        TcpStream::connect(format!("127.0.0.1:{port}")).await.is_err(),
-        "nothing may be listening after a refusal"
-    );
 }
 
 #[tokio::test]

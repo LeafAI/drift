@@ -114,13 +114,14 @@ pub struct DriftConfig {
 
     /// Whether a completed `file_write` / `file_edit` / `file_append` call
     /// carries the file's before-and-after text (ACP `diff` content) so a
-    /// client can render what changed. On by default; `false` makes those
-    /// tools run exactly as they did before this existed -- nothing is read
-    /// ahead of the write and no `changes.jsonl` is kept. Turn it off if a
-    /// client misbehaves on `diff` content, or to avoid holding file text in
-    /// the session directory.
+    /// client can render what changed.
     ///
-    /// `None` (unset) means on, so the derived `Default` needs no special case.
+    /// Unset means **off**, so a build without the web UI -- and every client
+    /// written before diffs existed -- sees exactly the stream it always did:
+    /// nothing is read ahead of the write and no `changes.jsonl` is kept. A
+    /// build that serves the bundled web UI turns it on for itself (the UI's
+    /// changes panel needs it) via [`DriftConfig::with_web_ui_defaults`]; an
+    /// explicit `true` or `false` here always wins, in every build.
     #[serde(default)]
     pub emit_file_diffs: Option<bool>,
 
@@ -820,9 +821,17 @@ impl DriftConfig {
     }
 
     /// Whether file-modifying tools report their changes. See
-    /// [`DriftConfig::emit_file_diffs`]; on unless explicitly `false`.
+    /// [`DriftConfig::emit_file_diffs`]; off unless set (or switched on for
+    /// the web UI by [`DriftConfig::with_web_ui_defaults`]).
     pub fn emits_file_diffs(&self) -> bool {
-        self.emit_file_diffs.unwrap_or(true)
+        self.emit_file_diffs.unwrap_or(false)
+    }
+
+    /// The configuration to run with when the bundled web UI is being served:
+    /// the UI's changes panel needs file diffs, so they default to on --
+    /// unless the operator chose either way explicitly.
+    pub fn with_web_ui_defaults(&self) -> DriftConfig {
+        DriftConfig { emit_file_diffs: self.emit_file_diffs.or(Some(true)), ..self.clone() }
     }
 
     /// How long a permission prompt nobody can currently answer waits for the
@@ -1140,14 +1149,26 @@ mod tests {
     }
 
     #[test]
-    fn file_diffs_are_on_by_default_and_can_be_turned_off() {
+    fn file_diffs_are_off_unless_asked_for() {
         let unset: DriftConfig = serde_yaml::from_str("{}").unwrap();
-        assert!(unset.emits_file_diffs());
-        assert!(DriftConfig::default().emits_file_diffs());
+        assert!(!unset.emits_file_diffs(), "an unset config must not change the wire");
+        assert!(!DriftConfig::default().emits_file_diffs());
         let off: DriftConfig = serde_yaml::from_str("emit_file_diffs: false\n").unwrap();
         assert!(!off.emits_file_diffs());
         let on: DriftConfig = serde_yaml::from_str("emit_file_diffs: true\n").unwrap();
         assert!(on.emits_file_diffs());
+    }
+
+    #[test]
+    fn serving_the_web_ui_turns_diffs_on_unless_the_operator_chose() {
+        let unset: DriftConfig = serde_yaml::from_str("{}").unwrap();
+        assert!(unset.with_web_ui_defaults().emits_file_diffs());
+        let off: DriftConfig = serde_yaml::from_str("emit_file_diffs: false\n").unwrap();
+        assert!(!off.with_web_ui_defaults().emits_file_diffs(), "an explicit false wins");
+        let on: DriftConfig = serde_yaml::from_str("emit_file_diffs: true\n").unwrap();
+        assert!(on.with_web_ui_defaults().emits_file_diffs());
+        // It is a derived copy: the original is not changed.
+        assert!(!unset.emits_file_diffs());
     }
 
     #[test]

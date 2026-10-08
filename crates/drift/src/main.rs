@@ -383,8 +383,11 @@ pub(crate) struct AcpArgs {
 
     /// PEM certificate chain to serve over TLS (`wss://`). Requires
     /// `--tls-key`. Without any TLS option the WebSocket transport is plain
-    /// `ws://`, which drift refuses to expose beyond loopback unless a
-    /// TLS-terminating proxy is declared with `--trust-proxy`.
+    /// `ws://`. A plain `--listen` on a non-loopback address still starts, as
+    /// it always did, but prints a warning; once any TLS, `--trust-proxy`,
+    /// `--allow-origin`, login or web-UI option is in use, drift instead
+    /// refuses to expose it beyond loopback without TLS (or a declared
+    /// TLS-terminating proxy) and authentication.
     #[arg(long, value_name = "FILE", requires_all = ["listen", "tls_key"], conflicts_with = "tls_self_signed")]
     tls_cert: Option<std::path::PathBuf>,
 
@@ -825,7 +828,13 @@ async fn run_acp(args: AcpArgs) -> Result<(), Box<dyn Error>> {
         cfg.resolved_tool_result_max_inline_bytes(),
         hooks_config,
         std::time::Duration::from_secs(cfg.resolved_tool_timeout_secs()),
-        std::sync::Arc::new(cfg.clone()),
+        // The UI's changes panel needs file diffs; a process that does not serve
+        // the UI keeps the pre-diff behaviour unless the operator opts in.
+        std::sync::Arc::new(if serves_web_ui(args.listen) {
+            cfg.with_web_ui_defaults()
+        } else {
+            cfg.clone()
+        }),
     )
     .map_err(|e| format!("Failed to create ACP server: {}", e))?;
 
@@ -902,16 +911,29 @@ fn build_serve_options(
         .map_err(|e| format!("TLS setup failed: {e}"))?;
 
     let gate = build_gate(cfg)?;
+    let web = build_web_app();
 
-    ws_access::check_listen_safety(&ws_access::ListenConfig {
+    let assessment = ws_access::check_listen_safety(&ws_access::ListenConfig {
         addr,
         tls: tls.is_some(),
         // Either kind of credential counts: the shared `--listen-secret`, or a
         // configured user table for cookie login.
         has_secret: args.listen_secret.is_some() || gate.is_some(),
         behind_trusted_proxy: !trusted_proxies.is_empty(),
+        // Anything that did not exist before the web transport work switches the
+        // strict rules on; a bare `--listen [--listen-secret]` keeps working as
+        // it always has (with a warning if it is exposed).
+        web_features: web.is_some()
+            || gate.is_some()
+            || tls.is_some()
+            || !trusted_proxies.is_empty()
+            || !args.allow_origin.is_empty(),
     })
     .map_err(|e| e.to_string())?;
+    if let Some(warning) = assessment.warning(&addr) {
+        tracing::warn!("{warning}");
+        eprintln!("warning: {warning}");
+    }
 
     Ok(acp_ws::ServeOptions {
         addr,
@@ -921,8 +943,14 @@ fn build_serve_options(
         origin_policy: ws_access::OriginPolicy::new(&args.allow_origin),
         keepalive: acp_ws::KeepaliveConfig::default(),
         gate,
-        web: build_web_app(),
+        web,
     })
+}
+
+/// Whether this process will serve the bundled web UI: the binary has it and a
+/// WebSocket listener is requested.
+fn serves_web_ui(listen: Option<std::net::SocketAddr>) -> bool {
+    cfg!(feature = "web") && listen.is_some()
 }
 
 /// The bundled browser UI, when this binary was built with it.
