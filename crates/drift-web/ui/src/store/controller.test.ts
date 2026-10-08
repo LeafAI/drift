@@ -1,0 +1,400 @@
+import { describe, expect, test } from "bun:test";
+import type { SocketHandlers } from "../acp/socket";
+import { CLOSE_SESSION_ENDED, Controller, type Clock } from "./controller";
+
+/** A manually driven clock: nothing happens until `advance` says so. */
+class FakeClock implements Clock {
+  t = 1_000;
+  private timers = new Map<number, { at: number; fn: () => void }>();
+  private next = 1;
+  now() { return this.t; }
+  setTimeout(fn: () => void, ms: number) { const id = this.next++; this.timers.set(id, { at: this.t + ms, fn }); return id; }
+  clearTimeout(h: unknown) { this.timers.delete(h as number); }
+  advance(ms: number) {
+    const end = this.t + ms;
+    for (;;) {
+      const due = [...this.timers.entries()].filter(([, v]) => v.at <= end).sort((a, b) => a[1].at - b[1].at)[0];
+      if (!due) break;
+      this.timers.delete(due[0]);
+      this.t = due[1].at;
+      due[1].fn();
+    }
+    this.t = end;
+  }
+  get pending() { return this.timers.size; }
+}
+
+/** A server the test plays by hand. */
+class FakeServer {
+  sockets: Array<{ url: string; handlers: SocketHandlers; sent: any[]; closed: boolean }> = [];
+  open = (url: string, handlers: SocketHandlers) => {
+    const s = { url, handlers, sent: [] as any[], closed: false };
+    this.sockets.push(s);
+    return { send: (t: string) => s.sent.push(JSON.parse(t)), close: () => { s.closed = true; } };
+  };
+  get last() { return this.sockets[this.sockets.length - 1]!; }
+  /** Opens the newest socket and answers initialize + session/list. */
+  async connect(sessions: unknown[] = [], idx = this.sockets.length - 1) {
+    const s = this.sockets[idx]!;
+    s.handlers.onOpen();
+    await tick();
+    this.answer(s, "initialize", { protocolVersion: 1 });
+    await tick();
+    this.answer(s, "session/list", { sessions });
+    await tick();
+  }
+  answer(s: { handlers: SocketHandlers; sent: any[] }, method: string, result: unknown) {
+    const req = [...s.sent].reverse().find((m) => m.method === method && m.id !== undefined);
+    if (!req) throw new Error(`no pending ${method}; saw ${s.sent.map((m) => m.method)}`);
+    s.handlers.onMessage(JSON.stringify({ jsonrpc: "2.0", id: req.id, result }));
+  }
+  push(s: { handlers: SocketHandlers }, method: string, params: unknown) {
+    s.handlers.onMessage(JSON.stringify({ jsonrpc: "2.0", method, params }));
+  }
+  request(s: { handlers: SocketHandlers }, id: number, method: string, params: unknown) {
+    s.handlers.onMessage(JSON.stringify({ jsonrpc: "2.0", id, method, params }));
+  }
+}
+const tick = () => new Promise((r) => setTimeout(r, 0));
+
+function rig(token: string | null = null) {
+  const server = new FakeServer();
+  const clock = new FakeClock();
+  const c = new Controller({ location: { protocol: "http:", host: "h:1", hash: "" }, token, openSocket: server.open, clock, cwd: "/work" });
+  return { c, server, clock, state: () => c.store.get() };
+}
+const chunk = (sid: string, text: string) => ({ sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } } });
+const SESSION = { sessionId: "s1", cwd: "/p", title: "First", updatedAt: "2026-10-08T00:00:00Z" };
+
+describe("connecting", () => {
+  test("new sessions default to an empty cwd, leaving the choice to the server", async () => {
+    const server = new FakeServer();
+    const c = new Controller({ location: { protocol: "http:", host: "h:1", hash: "" }, token: null, openSocket: server.open, clock: new FakeClock() });
+    c.start();
+    await server.connect([]);
+    void c.newSession(); await tick();
+    expect(server.last.sent.find((m) => m.method === "session/new").params.cwd).toBe("");
+  });
+
+  test("opens the socket at /acp on the page's host, carrying the token if there is one", () => {
+    const a = rig(); a.c.start();
+    expect(a.server.last.url).toBe("ws://h:1/acp");
+    const b = rig("tok en"); b.c.start();
+    expect(b.server.last.url).toBe("ws://h:1/acp?token=tok%20en");
+  });
+
+  test("initialises, then lists sessions, then reports connected", async () => {
+    const { c, server, state } = rig(); c.start();
+    expect(state().status.kind).toBe("connecting");
+    await server.connect([SESSION]);
+    expect(state().status.kind).toBe("connected");
+    expect(state().app.sessions.map((s) => s.id)).toEqual(["s1"]);
+    expect(server.last.sent.map((m) => m.method)).toEqual(["initialize", "session/list"]);
+  });
+});
+
+describe("reconnecting", () => {
+  test("a dropped connection reconnects with growing delays, and resets once it works again", async () => {
+    const { c, server, clock, state } = rig(); c.start();
+    await server.connect();
+    server.last.handlers.onClose(1006, "");
+    expect(state().status).toEqual({ kind: "reconnecting", attempt: 1 });
+    expect(server.sockets).toHaveLength(1);
+    clock.advance(499); expect(server.sockets).toHaveLength(1);
+    clock.advance(1); expect(server.sockets).toHaveLength(2);
+    server.last.handlers.onClose(1006, ""); // the retry is refused too (never opened)
+    clock.advance(1000); expect(server.sockets).toHaveLength(3);
+    await server.connect([], 2);
+    expect(state().status.kind).toBe("connected");
+    server.last.handlers.onClose(1006, "");
+    clock.advance(500); // back to the first delay, not the grown one
+    expect(server.sockets).toHaveLength(4);
+  });
+
+  test("the delay is capped", async () => {
+    const { c, server, clock } = rig(); c.start();
+    await server.connect();
+    for (let i = 0; i < 12; i++) { server.last.handlers.onClose(1006, ""); clock.advance(15_000); }
+    expect(server.sockets.length).toBe(13);
+    server.last.handlers.onClose(1006, "");
+    clock.advance(14_999); expect(server.sockets).toHaveLength(13);
+    clock.advance(1); expect(server.sockets).toHaveLength(14);
+  });
+
+  test("a login session ending is not retried in a loop: it asks for a new login", async () => {
+    const { c, server, clock, state } = rig(); c.start();
+    await server.connect();
+    server.last.handlers.onClose(CLOSE_SESSION_ENDED, "session ended");
+    expect(state().status.kind).toBe("session_ended");
+    clock.advance(60_000);
+    expect(server.sockets).toHaveLength(1);
+  });
+
+  test("being refused before the socket ever opens is surfaced as unauthorized, not retried forever", () => {
+    const { c, server, clock, state } = rig(); c.start();
+    server.last.handlers.onClose(1006, "");
+    expect(state().status.kind).toBe("unauthorized");
+    clock.advance(60_000);
+    expect(server.sockets).toHaveLength(1);
+  });
+
+  test("retryNow (after signing in) reconnects at once and forgets the failures", () => {
+    const { c, server, state } = rig(); c.start();
+    server.last.handlers.onClose(1006, "");
+    c.retryNow();
+    expect(server.sockets).toHaveLength(2);
+    expect(state().status.kind).toBe("connecting");
+  });
+
+  test("a reconnect reloads the session that was open, and keeps nothing from the dead socket", async () => {
+    const { c, server, clock, state } = rig(); c.start();
+    await server.connect([SESSION]);
+    void c.load("s1"); await tick();
+    server.answer(server.last, "session/load", { modes: { currentModeId: "ask", availableModes: [] } });
+    await tick();
+    server.last.handlers.onClose(1006, "");
+    clock.advance(500);
+    await server.connect([SESSION], 1);
+    const sent = server.sockets[1]!.sent.map((m) => m.method);
+    expect(sent).toContain("session/load");
+    expect(state().app.activeId).toBe("s1");
+  });
+
+  test("messages from a socket that has been replaced are ignored", async () => {
+    const { c, server, clock, state } = rig(); c.start();
+    await server.connect([SESSION]);
+    void c.load("s1"); await tick();
+    server.answer(server.last, "session/load", {});
+    const old = server.sockets[0]!;
+    old.handlers.onClose(1006, "");
+    clock.advance(500);
+    server.push(old, "session/update", chunk("s1", "STALE"));
+    expect(JSON.stringify(state().app)).not.toContain("STALE");
+  });
+});
+
+describe("loading a session", () => {
+  test("history is replayed after the load response, and 'replaying' ends after a quiet period", async () => {
+    const { c, server, clock, state } = rig(); c.start();
+    await server.connect([SESSION]);
+    const loading = c.load("s1"); await tick();
+    expect(state().app.open["s1"]!.replaying).toBe(true);
+    server.answer(server.last, "session/load", { modes: null });
+    await loading;
+    // The response is not the end: history keeps arriving after it.
+    server.push(server.last, "session/update", { sessionId: "s1", update: { sessionUpdate: "user_message_chunk", content: { type: "text", text: "q" } } });
+    clock.advance(200);
+    server.push(server.last, "session/update", chunk("s1", "a"));
+    expect(state().app.open["s1"]!.replaying).toBe(true);
+    clock.advance(249);
+    expect(state().app.open["s1"]!.replaying).toBe(true);
+    clock.advance(1);
+    expect(state().app.open["s1"]!.replaying).toBe(false);
+    expect(state().app.open["s1"]!.items.map((i) => i.kind)).toEqual(["user", "assistant"]);
+  });
+
+  test("loading the same session again does not duplicate its messages", async () => {
+    const { c, server, clock, state } = rig(); c.start();
+    await server.connect([SESSION]);
+    for (let i = 0; i < 3; i++) {
+      const p = c.load("s1"); await tick();
+      server.answer(server.last, "session/load", {});
+      await p;
+      server.push(server.last, "session/update", chunk("s1", "history"));
+      clock.advance(300);
+    }
+    expect(state().app.open["s1"]!.items).toHaveLength(1);
+  });
+
+  test("an empty session still finishes replaying", async () => {
+    const { c, server, clock, state } = rig(); c.start();
+    await server.connect([SESSION]);
+    const p = c.load("s1"); await tick();
+    server.answer(server.last, "session/load", {});
+    await p;
+    clock.advance(250);
+    expect(state().app.open["s1"]!.replaying).toBe(false);
+  });
+
+  test("a failed load is shown, not thrown", async () => {
+    const { c, server, state } = rig(); c.start();
+    await server.connect([SESSION]);
+    const p = c.load("nope"); await tick();
+    const req = server.last.sent.find((m) => m.method === "session/load")!;
+    server.last.handlers.onMessage(JSON.stringify({ id: req.id, error: { code: -32602, message: "session not found: nope" } }));
+    await p;
+    expect(state().error).toContain("session not found");
+  });
+});
+
+describe("prompting", () => {
+  async function ready() {
+    const r = rig(); r.c.start();
+    await r.server.connect([SESSION]);
+    const p = r.c.load("s1"); await tick();
+    r.server.answer(r.server.last, "session/load", {});
+    await p;
+    return r;
+  }
+
+  test("the user's message appears at once, the session is busy until the turn ends", async () => {
+    const { c, server, state } = await ready();
+    const sending = c.send("s1", "  hello  "); await tick();
+    expect(state().app.open["s1"]!.busy).toBe(true);
+    expect(state().app.open["s1"]!.items.at(-1)).toMatchObject({ kind: "user", text: "hello" });
+    server.push(server.last, "session/update", chunk("s1", "hi!"));
+    server.answer(server.last, "session/prompt", { stopReason: "end_turn" });
+    await sending;
+    expect(state().app.open["s1"]!.busy).toBe(false);
+    expect(state().app.open["s1"]!.items.map((i) => i.kind)).toEqual(["user", "assistant"]);
+  });
+
+  test("an empty or blank message sends nothing", async () => {
+    const { c, server } = await ready();
+    const before = server.last.sent.length;
+    await c.send("s1", "   \n ");
+    expect(server.last.sent.length).toBe(before);
+  });
+
+  test("a failed prompt clears busy and shows the error", async () => {
+    const { c, server, state } = await ready();
+    const p = c.send("s1", "x"); await tick();
+    const req = server.last.sent.find((m) => m.method === "session/prompt")!;
+    server.last.handlers.onMessage(JSON.stringify({ id: req.id, error: { code: -32603, message: "provider failed" } }));
+    await p;
+    expect(state().app.open["s1"]!.busy).toBe(false);
+    expect(state().error).toContain("provider failed");
+  });
+
+  test("stop sends a cancel for that session", async () => {
+    const { c, server } = await ready();
+    c.stop("s1");
+    expect(server.last.sent.at(-1)).toEqual({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: "s1" } });
+  });
+
+  test("actions while disconnected are shown as an error and do not throw", async () => {
+    const { c, server, state } = await ready();
+    server.last.handlers.onClose(1006, "");
+    await expect(c.send("s1", "x")).resolves.toBeUndefined();
+    expect(state().error).toBe("not connected");
+  });
+});
+
+describe("new sessions and modes", () => {
+  test("a new session opens, becomes active, and carries its modes", async () => {
+    const { c, server, state } = rig(); c.start();
+    await server.connect([]);
+    const p = c.newSession(); await tick();
+    const req = server.last.sent.find((m) => m.method === "session/new")!;
+    expect(req.params).toMatchObject({ cwd: "/work" });
+    server.answer(server.last, "session/new", { sessionId: "n1", modes: { currentModeId: "ask", availableModes: [{ id: "ask", name: "Ask" }] } });
+    await tick();
+    server.answer(server.last, "session/list", { sessions: [{ sessionId: "n1", cwd: "/work", title: "ACP Session" }] });
+    expect(await p).toBe("n1");
+    expect(state().app.activeId).toBe("n1");
+    expect(state().app.open["n1"]!.modes?.current).toBe("ask");
+  });
+
+  test("changing the mode updates it once the server accepts", async () => {
+    const { c, server, state } = rig(); c.start();
+    await server.connect([SESSION]);
+    const l = c.load("s1"); await tick();
+    server.answer(server.last, "session/load", { modes: { currentModeId: "ask", availableModes: [{ id: "ask", name: "Ask" }, { id: "plan", name: "Plan" }] } });
+    await l;
+    const p = c.setMode("s1", "plan"); await tick();
+    expect(state().app.open["s1"]!.modes?.current).toBe("ask");
+    server.answer(server.last, "session/set_mode", {});
+    await p;
+    expect(state().app.open["s1"]!.modes?.current).toBe("plan");
+  });
+});
+
+describe("approvals", () => {
+  const params = (id: string, approvalId: string | undefined = "appr-1") => ({
+    sessionId: "s1", toolCall: { toolCallId: "c1", title: "shell_exec requires permission", kind: "execute" },
+    options: [{ optionId: "allow-once", name: "Allow once", kind: "allow_once" }, { optionId: "reject-once", name: "Reject once", kind: "reject_once" }],
+    ...(approvalId ? { _meta: { approvalId } } : {}),
+  });
+
+  test("a request shows up, is answered under its own id, and clears", async () => {
+    const { c, server, state } = rig(); c.start();
+    await server.connect([SESSION]);
+    server.request(server.last, 41, "session/request_permission", params("41"));
+    await tick();
+    expect(state().approvals).toHaveLength(1);
+    c.answerApproval(state().approvals[0]!.request, { outcome: "selected", optionId: "allow-once" });
+    await tick();
+    expect(server.last.sent.at(-1)).toEqual({ jsonrpc: "2.0", id: 41, result: { outcome: { outcome: "selected", optionId: "allow-once" } } });
+    expect(state().approvals).toHaveLength(0);
+  });
+
+  test("another device answering first closes the dialog and releases our reply", async () => {
+    const { c, server, state } = rig(); c.start();
+    await server.connect([SESSION]);
+    server.request(server.last, 41, "session/request_permission", params("41"));
+    await tick();
+    server.push(server.last, "session/update", { sessionId: "s1", update: { sessionUpdate: "session_info_update" },
+      _meta: { permissionResolved: { approvalId: "appr-1", outcome: "answered", optionId: "allow-once" } } });
+    await tick();
+    expect(state().approvals).toHaveLength(0);
+    expect(server.last.sent.at(-1)).toMatchObject({ id: 41, result: { outcome: { outcome: "cancelled" } } });
+    expect(state().app.approvalsSettled["appr-1"]).toMatchObject({ outcome: "answered", optionId: "allow-once" });
+  });
+
+  test("a late answer to an already-settled approval is ignored, not sent twice", async () => {
+    const { c, server, state } = rig(); c.start();
+    await server.connect([SESSION]);
+    server.request(server.last, 41, "session/request_permission", params("41"));
+    await tick();
+    const req = state().approvals[0]!.request;
+    server.push(server.last, "session/update", { sessionId: "s1", update: { sessionUpdate: "session_info_update" },
+      _meta: { permissionResolved: { approvalId: "appr-1", outcome: "answered" } } });
+    await tick();
+    const sentBefore = server.last.sent.length;
+    c.answerApproval(req, { outcome: "selected", optionId: "allow-once" });
+    await tick();
+    expect(server.last.sent.length).toBe(sentBefore);
+  });
+
+  test("the same approval re-sent (a reconnect) keeps one dialog", async () => {
+    const { c, server, state } = rig(); c.start();
+    await server.connect([SESSION]);
+    server.request(server.last, 41, "session/request_permission", params("41"));
+    server.request(server.last, 42, "session/request_permission", params("42"));
+    await tick();
+    expect(state().approvals).toHaveLength(1);
+    c.answerApproval(state().approvals[0]!.request, { outcome: "selected", optionId: "reject-once" });
+    await tick();
+    expect(server.last.sent.some((m) => m.id === 42 && m.result?.outcome?.optionId === "reject-once")).toBe(true);
+  });
+
+  test("a dropped connection closes open dialogs: nothing can be answered over a dead socket", async () => {
+    const { c, server, state } = rig(); c.start();
+    await server.connect([SESSION]);
+    server.request(server.last, 41, "session/request_permission", params("41"));
+    await tick();
+    server.last.handlers.onClose(1006, "");
+    expect(state().approvals).toHaveLength(0);
+  });
+
+  test("two different approvals are both kept, oldest first", async () => {
+    const { c, server, state, clock } = rig(); c.start();
+    await server.connect([SESSION]);
+    server.request(server.last, 1, "session/request_permission", params("1", "appr-1"));
+    clock.advance(5);
+    server.request(server.last, 2, "session/request_permission", params("2", "appr-2"));
+    await tick();
+    expect(state().approvals.map((a) => a.request.approvalId)).toEqual(["appr-1", "appr-2"]);
+  });
+});
+
+describe("disposal", () => {
+  test("a disposed controller stops reconnecting and ignores late messages", async () => {
+    const { c, server, clock } = rig(); c.start();
+    await server.connect();
+    server.last.handlers.onClose(1006, "");
+    c.dispose();
+    clock.advance(60_000);
+    expect(server.sockets).toHaveLength(1);
+  });
+});

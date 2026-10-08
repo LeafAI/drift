@@ -29,6 +29,12 @@ name = "acp_ws_web_e2e"
 path = "tests/acp_ws_web_e2e.rs"
 required-features = ["web"]
 
+# Drives the real UI in a real browser; needs the UI, and Chrome (`--ignored`).
+[[test]]
+name = "web_ui_e2e"
+path = "tests/web_ui_e2e.rs"
+required-features = ["web"]
+
 [package.metadata.deb]
 maintainer = "Drift Contributors <noreply@users.noreply.github.com>"
 copyright = "2026, Drift Contributors"
@@ -127,6 +133,8 @@ web = ["dep:drift-web"]
 
 [dev-dependencies]
 flate2 = "1"
+# Drives a real browser through the web UI in the opt-in (`--ignored`) tests.
+headless_chrome = "1"
 wiremock = "0.6"
 tempfile = "3"
 serde_yaml = { workspace = true }
