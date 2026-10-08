@@ -147,6 +147,39 @@ mod tests {
     }
 
     #[test]
+    fn a_tool_call_update_carrying_a_diff_renders_exactly_like_one_without() {
+        // Chat mode shows a tool call as one status line. A `diff` content block
+        // (added so editors can render file changes) must not make the terminal
+        // print the file text, or print the call twice.
+        use agent_client_protocol::schema::v1::{
+            Content, ContentBlock, Diff, TextContent, ToolCallContent,
+        };
+        let plain =
+            ToolCallUpdateFields::new().status(ToolCallStatus::Completed).title("file_write");
+        let with_diff = ToolCallUpdateFields::new()
+            .status(ToolCallStatus::Completed)
+            .title("file_write")
+            .content(vec![
+                ToolCallContent::Diff(
+                    Diff::new("/p/f.rs", "SECRET NEW TEXT").old_text("SECRET OLD TEXT"),
+                ),
+                ToolCallContent::Content(Content::new(ContentBlock::Text(TextContent::new("{}")))),
+            ]);
+        let a = render_notification(
+            &notif(SessionUpdate::ToolCallUpdate(ToolCallUpdate::new("c", plain))),
+            false,
+        );
+        let b = render_notification(
+            &notif(SessionUpdate::ToolCallUpdate(ToolCallUpdate::new("c", with_diff))),
+            false,
+        );
+        assert_eq!(a, b);
+        let rendered = b.unwrap();
+        assert!(!rendered.contains("SECRET"), "file text leaked into the terminal: {rendered}");
+        assert_eq!(rendered.matches("file_write").count(), 1, "printed more than once: {rendered}");
+    }
+
+    #[test]
     fn renders_failed_tool_call_update_with_cross() {
         let fields = ToolCallUpdateFields::new().status(ToolCallStatus::Failed);
         let update = ToolCallUpdate::new("call-1", fields);

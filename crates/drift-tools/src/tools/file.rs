@@ -1,6 +1,9 @@
 //! File system tools for the Drift AI agent.
 
-use crate::{Tool, ToolError, fs_read_perm, fs_write_perm, normalize_path_lexically, resolve_path};
+use crate::{
+    ChangeReport, Tool, ToolError, fs_read_perm, fs_write_perm, normalize_path_lexically,
+    pre_image, resolve_path,
+};
 use drift_core::SessionContext;
 use drift_core::permissions::{Permission, PermissionSet};
 use grep_regex::RegexMatcher;
@@ -127,6 +130,57 @@ impl Tool for FileReadTool {
 /// Writes content to a file at the given path.
 pub struct FileWriteTool;
 
+impl FileWriteTool {
+    /// The one implementation behind both `execute` and
+    /// `execute_reporting_change`, so they cannot drift apart. `capture`
+    /// says whether the caller wants the change reported; the previous
+    /// content is only read when it does, so the plain `execute` path does
+    /// exactly the I/O it always did.
+    fn run(
+        input: &serde_json::Value,
+        ctx: &SessionContext,
+        capture: bool,
+    ) -> Result<(serde_json::Value, Option<ChangeReport>), Box<dyn std::error::Error + Send + Sync>>
+    {
+        let path = input["path"]
+            .as_str()
+            .ok_or_else(|| ToolError::InvalidInput("missing 'path' field".into()))?;
+
+        let content = input["content"]
+            .as_str()
+            .ok_or_else(|| ToolError::InvalidInput("missing 'content' field".into()))?;
+
+        let path = resolve_path(ctx, path);
+        let path = path.as_path();
+        // An unreadable or non-UTF-8 previous version means there is nothing
+        // trustworthy to compare against; the write itself is unaffected and
+        // simply reports no change.
+        let before = capture.then(|| pre_image(path));
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                ToolError::ExecutionError(format!(
+                    "failed to create parent directories for {}: {}",
+                    path.display(),
+                    e
+                ))
+            })?;
+        }
+
+        std::fs::write(path, content).map_err(|e| {
+            ToolError::ExecutionError(format!("failed to write {}: {}", path.display(), e))
+        })?;
+
+        let change = before.and_then(|pre| pre.report_replacement(path, content));
+        Ok((
+            serde_json::json!({
+                "path": path.display().to_string(),
+                "bytes_written": content.len()
+            }),
+            change,
+        ))
+    }
+}
+
 impl Tool for FileWriteTool {
     fn name(&self) -> &str {
         "file_write"
@@ -168,34 +222,18 @@ impl Tool for FileWriteTool {
         input: &serde_json::Value,
         ctx: &SessionContext,
     ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
-        let path = input["path"]
-            .as_str()
-            .ok_or_else(|| ToolError::InvalidInput("missing 'path' field".into()))?;
+        FileWriteTool::run(input, ctx, false).map(|(value, _)| value)
+    }
 
-        let content = input["content"]
-            .as_str()
-            .ok_or_else(|| ToolError::InvalidInput("missing 'content' field".into()))?;
-
-        let path = resolve_path(ctx, path);
-        let path = path.as_path();
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                ToolError::ExecutionError(format!(
-                    "failed to create parent directories for {}: {}",
-                    path.display(),
-                    e
-                ))
-            })?;
-        }
-
-        std::fs::write(path, content).map_err(|e| {
-            ToolError::ExecutionError(format!("failed to write {}: {}", path.display(), e))
-        })?;
-
-        Ok(serde_json::json!({
-            "path": path.display().to_string(),
-            "bytes_written": content.len()
-        }))
+    fn execute_reporting_change(
+        &self,
+        input: &serde_json::Value,
+        _permissions: Option<&PermissionSet>,
+        ctx: &SessionContext,
+        _progress: Option<crate::ProgressSink<'_>>,
+    ) -> Result<(serde_json::Value, Option<ChangeReport>), Box<dyn std::error::Error + Send + Sync>>
+    {
+        FileWriteTool::run(input, ctx, true)
     }
 }
 

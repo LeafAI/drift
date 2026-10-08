@@ -28,6 +28,7 @@ pub mod provider_set;
 pub mod run;
 pub mod shell_escape;
 pub mod slash;
+pub mod tool_diff;
 pub mod ws_access;
 pub mod ws_tls;
 

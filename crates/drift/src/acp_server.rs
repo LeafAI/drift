@@ -992,28 +992,52 @@ fn send_tool_call_started(
 
 /// Emits a `tool_call_update` session update reporting the outcome of a tool
 /// invocation. No-op when no notification sink is wired.
+///
+/// `change` is the file change the call made, if it made one. It is shown
+/// *beside* the result text -- a `diff` content block ahead of it, or `_meta`
+/// naming the sizes when the change was too large to send -- and never alters
+/// `raw_output`, which is what the model was given.
 fn send_tool_call_completed(
     session_id: &DriftSessionId,
     result: &ToolResult,
+    change: Option<&drift_tools::ChangeReport>,
     sink: &Option<tokio::sync::mpsc::UnboundedSender<SessionNotification>>,
 ) {
     let Some(sink) = sink else { return };
-    let status = if result.is_error { ToolCallStatus::Failed } else { ToolCallStatus::Completed };
-    let content = vec![ToolCallContent::Content(AcpContent::new(create_text_content_block(
-        tool_result_text(&result.content),
-    )))];
-    let fields = ToolCallUpdateFields::new()
-        .status(status)
-        .title(result.name.clone())
-        .content(content)
-        .raw_output(result.content.clone());
-    let update = ToolCallUpdate::new(acp_tool_call_id(&result.id, &result.name), fields)
-        .meta(tool_call_meta(&result.name));
+    let update = completed_tool_call_update(result, change);
     let notification = SessionNotification::new(
         SessionId::new(session_id.0.clone()),
         SessionUpdate::ToolCallUpdate(update),
     );
     let _ = sink.send(notification);
+}
+
+/// Builds the completed `tool_call_update` for `result`; see
+/// [`send_tool_call_completed`].
+fn completed_tool_call_update(
+    result: &ToolResult,
+    change: Option<&drift_tools::ChangeReport>,
+) -> ToolCallUpdate {
+    let status = if result.is_error { ToolCallStatus::Failed } else { ToolCallStatus::Completed };
+    let mut content = Vec::with_capacity(2);
+    // A failed call changed nothing, so a diff on it would be a lie.
+    let change = change.filter(|_| !result.is_error);
+    if let Some(diff) = change.and_then(crate::tool_diff::diff_content) {
+        content.push(diff);
+    }
+    content.push(ToolCallContent::Content(AcpContent::new(create_text_content_block(
+        tool_result_text(&result.content),
+    ))));
+    let fields = ToolCallUpdateFields::new()
+        .status(status)
+        .title(result.name.clone())
+        .content(content)
+        .raw_output(result.content.clone());
+    let mut meta = tool_call_meta(&result.name);
+    if let Some(extra) = change.and_then(crate::tool_diff::diff_meta) {
+        meta.extend(extra);
+    }
+    ToolCallUpdate::new(acp_tool_call_id(&result.id, &result.name), fields).meta(meta)
 }
 
 /// Emits a `session_info_update` session update reporting a new title for
@@ -1582,6 +1606,7 @@ impl AcpServer {
         };
 
         state.connections.approvals().set_grace(state.config.approval_grace());
+        state.tool_registry.changes().set_enabled(state.config.emits_file_diffs());
 
         Ok(Self { state })
     }
@@ -2328,6 +2353,17 @@ impl AcpServer {
             }
         };
 
+        // File changes persisted when the calls ran, keyed by tool-call id, so a
+        // reloaded session shows the same diffs the live one did. Loaded once; a
+        // missing or damaged file just means replay without diffs.
+        let mut changes: std::collections::HashMap<String, drift_tools::ChangeReport> = state
+            .session_manager
+            .load_changes(session_id)
+            .await
+            .iter()
+            .filter_map(crate::tool_diff::from_record)
+            .collect();
+
         for message in &messages {
             match StoredMessage::from(message) {
                 StoredMessage::System { .. } => {}
@@ -2377,19 +2413,28 @@ impl AcpServer {
                         }
                         None => (ToolCallStatus::Completed, output),
                     };
-                    let content = vec![ToolCallContent::Content(AcpContent::new(
+                    let acp_id = acp_tool_call_id(&Some(tool_call_id), &tool_name);
+                    // A failed call changed nothing, whatever may be on file.
+                    let change = changes
+                        .remove(acp_id.0.as_ref())
+                        .filter(|_| status != ToolCallStatus::Failed);
+                    let mut content = Vec::with_capacity(2);
+                    if let Some(diff) = change.as_ref().and_then(crate::tool_diff::diff_content) {
+                        content.push(diff);
+                    }
+                    content.push(ToolCallContent::Content(AcpContent::new(
                         create_text_content_block(tool_result_text(&content_value)),
-                    ))];
+                    )));
                     let fields = ToolCallUpdateFields::new()
                         .status(status)
                         .title(tool_name.clone())
                         .content(content)
                         .raw_output(content_value);
-                    let update = ToolCallUpdate::new(
-                        acp_tool_call_id(&Some(tool_call_id), &tool_name),
-                        fields,
-                    )
-                    .meta(tool_call_meta(&tool_name));
+                    let mut meta = tool_call_meta(&tool_name);
+                    if let Some(extra) = change.as_ref().and_then(crate::tool_diff::diff_meta) {
+                        meta.extend(extra);
+                    }
+                    let update = ToolCallUpdate::new(acp_id, fields).meta(meta);
                     send(SessionUpdate::ToolCallUpdate(update));
                 }
             }
@@ -4526,9 +4571,41 @@ impl AcpServer {
                     );
                 }
 
+                // The change this call made, if any (recorded by the registry
+                // when the tool ran). Claimed unconditionally so a failed or
+                // unannounced call can never leave one behind to be mistaken
+                // for a later identical call's.
+                let change =
+                    Self::claim_file_change(&state, session_id, result, &response.tool_calls);
+
                 // Report the tool outcome (completed/failed) to the client.
-                send_tool_call_completed(session_id, result, &usage_sink);
+                send_tool_call_completed(session_id, result, change.as_ref(), &usage_sink);
+
+                // Kept so a reloaded session can show the same diff.
+                if let Some(report) = change.as_ref().filter(|_| !result.is_error) {
+                    let id = acp_tool_call_id(&result.id, &result.name);
+                    if let Err(e) = state
+                        .session_manager
+                        .record_change(
+                            session_id,
+                            crate::tool_diff::to_record(id.0.as_ref(), report),
+                        )
+                        .await
+                    {
+                        tracing::warn!(
+                            "Failed to persist file change for session {}: {}",
+                            session_id.0,
+                            e
+                        );
+                    }
+                }
             }
+
+            // Whatever the registry recorded for this batch and nobody claimed
+            // (a hook-rewritten call, say) is stale now. Turns of one session
+            // never overlap, so nothing live is dropped; this keeps the
+            // recorder from carrying one batch's leftovers into the next.
+            state.tool_registry.changes().discard_session(&session_id.0);
 
             // Appended as a single atomic batch (not one `add_message` call
             // per message): a background task's completion message (e.g.
@@ -4546,6 +4623,31 @@ impl AcpServer {
             turn_messages.extend(tool_results.iter().map(Self::create_tool_message));
             state.session_manager.add_messages(session_id, turn_messages).await?;
         }
+    }
+
+    /// Claims the file change the registry recorded for `result`'s call.
+    ///
+    /// The registry records a change when a tool runs, keyed by session, tool
+    /// name and the exact input it ran with; the input is recovered here from
+    /// the tool call this result answers.
+    ///
+    /// A call whose arguments a `PreToolUse` hook rewrote ran with the rewritten
+    /// input, which this does not see, so it finds nothing and that call simply
+    /// shows no diff. Falling back to "the nearest report for the same tool"
+    /// would risk attaching one parallel call's diff to another's, and a wrong
+    /// diff is worse than a missing one. `None` when the call changed no file.
+    fn claim_file_change(
+        state: &ServerState,
+        session_id: &DriftSessionId,
+        result: &ToolResult,
+        calls: &[ToolCall],
+    ) -> Option<drift_tools::ChangeReport> {
+        let recorder = state.tool_registry.changes();
+        let call = calls.iter().find(|c| match (&c.id, &result.id) {
+            (Some(a), Some(b)) => a == b,
+            _ => c.name == result.name,
+        })?;
+        recorder.claim(&session_id.0, &call.name, &call.arguments)
     }
 
     /// Whether a tool call must go through ask-aware resolution in ask mode.
@@ -17359,6 +17461,92 @@ steps:
             next.delay_seconds
         );
         assert!(matches!(next.interval, WakeupInterval::FixedInterval(_)));
+    }
+
+    // ========================================================================
+    // completed_tool_call_update: file diffs on the wire
+    // ========================================================================
+
+    fn tool_result(name: &str, is_error: bool) -> ToolResult {
+        ToolResult {
+            name: name.to_string(),
+            content: serde_json::json!({"bytes_written": 3}),
+            is_error,
+            id: Some("call-7".to_string()),
+        }
+    }
+
+    fn small_change() -> drift_tools::ChangeReport {
+        drift_tools::ChangeReport::Text {
+            path: "/p/f.txt".into(),
+            old: Some("a".into()),
+            new: "abc".into(),
+        }
+    }
+
+    #[test]
+    fn a_completed_call_with_a_change_puts_the_diff_first_then_the_text() {
+        let u =
+            completed_tool_call_update(&tool_result("file_write", false), Some(&small_change()));
+        let content = u.fields.content.expect("content");
+        assert_eq!(content.len(), 2);
+        assert!(matches!(content[0], ToolCallContent::Diff(_)));
+        assert!(matches!(content[1], ToolCallContent::Content(_)));
+    }
+
+    #[test]
+    fn a_failed_call_never_carries_a_diff_even_if_a_change_was_found() {
+        // Nothing was changed by a failed call, so a diff on it would be a lie.
+        let u = completed_tool_call_update(&tool_result("file_write", true), Some(&small_change()));
+        let content = u.fields.content.expect("content");
+        assert_eq!(content.len(), 1);
+        assert!(matches!(content[0], ToolCallContent::Content(_)));
+        assert!(u.meta.as_ref().is_none_or(|m| !m.contains_key("diff")));
+    }
+
+    #[test]
+    fn a_failed_call_carries_no_size_note_either() {
+        let big = drift_tools::ChangeReport::TooLarge {
+            path: "/p/big".into(),
+            old_bytes: None,
+            new_bytes: 9_999_999,
+        };
+        let u = completed_tool_call_update(&tool_result("file_write", true), Some(&big));
+        assert!(u.meta.as_ref().is_none_or(|m| !m.contains_key("diff")));
+    }
+
+    #[test]
+    fn without_a_change_the_update_is_exactly_what_it_always_was() {
+        let u = completed_tool_call_update(&tool_result("file_read", false), None);
+        let content = u.fields.content.expect("content");
+        assert_eq!(content.len(), 1);
+        let meta = u.meta.expect("meta");
+        assert_eq!(meta.len(), 1, "only the existing toolName entry: {meta:?}");
+        assert_eq!(meta["toolName"], "file_read");
+    }
+
+    #[test]
+    fn an_oversized_change_adds_a_size_note_to_meta_and_keeps_toolname() {
+        let big = drift_tools::ChangeReport::TooLarge {
+            path: "/p/big".into(),
+            old_bytes: Some(10),
+            new_bytes: 300_000,
+        };
+        let u = completed_tool_call_update(&tool_result("file_write", false), Some(&big));
+        assert_eq!(u.fields.content.expect("content").len(), 1, "no diff block");
+        let meta = u.meta.expect("meta");
+        assert_eq!(meta["toolName"], "file_write");
+        assert_eq!(meta["diff"]["truncated"], true);
+        assert_eq!(meta["diff"]["newBytes"], 300_000);
+    }
+
+    #[test]
+    fn the_models_raw_output_is_never_touched_by_a_change() {
+        let r = tool_result("file_write", false);
+        let with = completed_tool_call_update(&r, Some(&small_change()));
+        let without = completed_tool_call_update(&r, None);
+        assert_eq!(with.fields.raw_output, without.fields.raw_output);
+        assert_eq!(with.fields.raw_output, Some(r.content.clone()));
     }
 
     // ========================================================================

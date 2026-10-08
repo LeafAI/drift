@@ -442,6 +442,7 @@ pub struct SessionStore {
     messages_path: PathBuf,
     plan_path: PathBuf,
     io_log_path: PathBuf,
+    changes_path: PathBuf,
 }
 
 impl SessionStore {
@@ -469,7 +470,16 @@ impl SessionStore {
         let messages_path = session_dir.join("messages.json");
         let plan_path = session_dir.join("plan.jsonl");
         let io_log_path = session_dir.join("io.jsonl");
-        Self { session_dir, trajectory_path, metadata_path, messages_path, plan_path, io_log_path }
+        let changes_path = session_dir.join("changes.jsonl");
+        Self {
+            session_dir,
+            trajectory_path,
+            metadata_path,
+            messages_path,
+            plan_path,
+            io_log_path,
+            changes_path,
+        }
     }
 
     /// Opens the path layout for a session WITHOUT creating its directory --
@@ -581,6 +591,50 @@ impl SessionStore {
         writeln!(file, "{}", line)
             .map_err(|e| CoreError::MemoryError(format!("Failed to write io event: {}", e)))?;
         Ok(())
+    }
+
+    /// Appends one file-change record as a JSON line to `changes.jsonl`.
+    ///
+    /// A separate file from `trajectory.jsonl` on purpose: a change carries up
+    /// to ~512 KB of file text, and the trajectory is read back in full on
+    /// every resume, so mixing them would make every reload pay for every diff
+    /// ever shown. Created owner-only (`0600`) because it holds file contents.
+    pub fn append_change(&self, record: &serde_json::Value) -> Result<(), CoreError> {
+        use std::io::Write as _;
+        let line = serde_json::to_string(record)
+            .map_err(|e| CoreError::MemoryError(format!("Failed to serialize change: {}", e)))?;
+        let mut opts = fs::OpenOptions::new();
+        opts.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&self.changes_path).map_err(|e| {
+            CoreError::MemoryError(format!(
+                "Failed to open changes file {:?}: {}",
+                self.changes_path, e
+            ))
+        })?;
+        writeln!(file, "{}", line)
+            .map_err(|e| CoreError::MemoryError(format!("Failed to write change: {}", e)))?;
+        Ok(())
+    }
+
+    /// Reads every record from `changes.jsonl`, oldest first. A missing file is
+    /// an empty list, and a line that does not parse is skipped rather than
+    /// failing the whole read: a half-written last line (a crash mid-append)
+    /// must not stop an old session from reloading.
+    pub fn load_changes(&self) -> Vec<serde_json::Value> {
+        let Ok(content) = fs::read_to_string(&self.changes_path) else {
+            return Vec::new();
+        };
+        content
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .collect()
     }
 
     /// Reads all events from `trajectory.jsonl`. Returns an empty Vec if the file does not exist.
@@ -911,6 +965,69 @@ fn atomic_write(path: &Path, contents: &[u8]) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    // ---- changes.jsonl ----------------------------------------------------
+
+    fn store_in(dir: &Path) -> SessionStore {
+        SessionStore::new(dir, "proj", "sess-changes").unwrap()
+    }
+
+    #[test]
+    fn changes_round_trip_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_in(dir.path());
+        for n in 0..3 {
+            store
+                .append_change(&serde_json::json!({"toolCallId": format!("c{n}"), "n": n}))
+                .unwrap();
+        }
+        let loaded = store.load_changes();
+        assert_eq!(loaded.len(), 3);
+        assert_eq!(loaded[0]["toolCallId"], "c0");
+        assert_eq!(loaded[2]["n"], 2);
+    }
+
+    #[test]
+    fn a_session_with_no_changes_loads_an_empty_list() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(store_in(dir.path()).load_changes().is_empty());
+    }
+
+    #[test]
+    fn a_torn_last_line_does_not_stop_the_rest_loading() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_in(dir.path());
+        store.append_change(&serde_json::json!({"toolCallId": "ok"})).unwrap();
+        // A crash mid-append leaves a partial line.
+        let mut f = std::fs::OpenOptions::new().append(true).open(&store.changes_path).unwrap();
+        std::io::Write::write_all(&mut f, b"{\"toolCallId\": \"half").unwrap();
+        let loaded = store.load_changes();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0]["toolCallId"], "ok");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_changes_file_holds_file_contents_so_it_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_in(dir.path());
+        store.append_change(&serde_json::json!({"x": 1})).unwrap();
+        let mode = std::fs::metadata(&store.changes_path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o077, 0, "group/other must have no access, got {mode:o}");
+    }
+
+    #[test]
+    fn changes_are_kept_out_of_the_trajectory() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_in(dir.path());
+        store.append_change(&serde_json::json!({"big": "x".repeat(10_000)})).unwrap();
+        assert!(store.load_trajectory().unwrap().is_empty());
+        assert!(
+            !store.trajectory_path.exists()
+                || std::fs::metadata(&store.trajectory_path).unwrap().len() == 0
+        );
+    }
+
     use super::*;
     use tempfile::tempdir;
 

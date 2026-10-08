@@ -112,6 +112,18 @@ pub struct DriftConfig {
     #[serde(default)]
     pub tool_result_max_inline_bytes: Option<usize>,
 
+    /// Whether a completed `file_write` / `file_edit` / `file_append` call
+    /// carries the file's before-and-after text (ACP `diff` content) so a
+    /// client can render what changed. On by default; `false` makes those
+    /// tools run exactly as they did before this existed -- nothing is read
+    /// ahead of the write and no `changes.jsonl` is kept. Turn it off if a
+    /// client misbehaves on `diff` content, or to avoid holding file text in
+    /// the session directory.
+    ///
+    /// `None` (unset) means on, so the derived `Default` needs no special case.
+    #[serde(default)]
+    pub emit_file_diffs: Option<bool>,
+
     /// Wall-clock timeout, in seconds, applied to every tool/MCP call in the
     /// ACP tool-calling loop. `None` (default) uses
     /// [`DEFAULT_TOOL_TIMEOUT_SECS`] (30s).
@@ -807,6 +819,12 @@ impl DriftConfig {
         self.permissions.as_ref().map(|p| p.mode).unwrap_or_default()
     }
 
+    /// Whether file-modifying tools report their changes. See
+    /// [`DriftConfig::emit_file_diffs`]; on unless explicitly `false`.
+    pub fn emits_file_diffs(&self) -> bool {
+        self.emit_file_diffs.unwrap_or(true)
+    }
+
     /// How long a permission prompt nobody can currently answer waits for the
     /// session owner to reconnect before it is denied. See
     /// [`PermissionsConfig::approval_grace_seconds`].
@@ -1119,6 +1137,17 @@ mod tests {
             let cfg: DriftConfig = serde_yaml::from_str(yaml).unwrap();
             assert!(!cfg.web.auth_users_configured(), "{yaml}");
         }
+    }
+
+    #[test]
+    fn file_diffs_are_on_by_default_and_can_be_turned_off() {
+        let unset: DriftConfig = serde_yaml::from_str("{}").unwrap();
+        assert!(unset.emits_file_diffs());
+        assert!(DriftConfig::default().emits_file_diffs());
+        let off: DriftConfig = serde_yaml::from_str("emit_file_diffs: false\n").unwrap();
+        assert!(!off.emits_file_diffs());
+        let on: DriftConfig = serde_yaml::from_str("emit_file_diffs: true\n").unwrap();
+        assert!(on.emits_file_diffs());
     }
 
     #[test]
