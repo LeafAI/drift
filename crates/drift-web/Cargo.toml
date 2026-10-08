@@ -1,0 +1,24 @@
+[package]
+name = "drift-web"
+version = "0.1.0"
+edition = "2024"
+description = "drift's bundled browser UI (bun + React), served by the WebSocket transport."
+license = "MIT"
+# `build.rs` only does anything with the `embed` feature, which is the only
+# thing that needs bun. Without it this crate is a plain Rust library.
+build = "build.rs"
+
+[dependencies]
+drift-core = { path = "../drift-core" }
+sha2 = "0.10"
+
+[build-dependencies]
+flate2 = "1"
+sha2 = "0.10"
+
+[features]
+default = []
+# Bundle the front end: run `bun` at build time, pre-gzip the result and embed
+# it. Off by default so `cargo build --workspace` never needs bun; the `web`
+# feature of the `drift` binary turns it on.
+embed = []

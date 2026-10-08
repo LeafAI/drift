@@ -23,6 +23,12 @@ name = "acp_ws_approval_auth_e2e"
 path = "tests/acp_ws_approval_auth_e2e.rs"
 required-features = ["web-auth"]
 
+# Serving the bundled UI only exists in a build that has it.
+[[test]]
+name = "acp_ws_web_e2e"
+path = "tests/acp_ws_web_e2e.rs"
+required-features = ["web"]
+
 [package.metadata.deb]
 maintainer = "Drift Contributors <noreply@users.noreply.github.com>"
 copyright = "2026, Drift Contributors"
@@ -47,6 +53,8 @@ tokio-util = { workspace = true }
 futures = "0.3"
 drift-core = { path = "../drift-core" }
 drift-approval = { path = "../drift-approval" }
+# The bundled browser UI, built with bun. Only with `--features web`.
+drift-web = { path = "../drift-web", optional = true, features = ["embed"] }
 drift-provider = { path = "../drift-provider" }
 drift-tools = { path = "../drift-tools", default-features = false }
 drift-script = { git = "https://github.com/LeafAI/drift-dsl.git", rev = "7bdb13205fda1b944c141bbd913ba5fd17f0c681" }
@@ -111,8 +119,14 @@ headless-browser = ["drift-tools/headless-browser"]
 # refuses to start if `web.auth.users` is configured, rather than serving
 # without the login the operator asked for.
 web-auth = ["dep:drift-web-auth", "dep:rpassword"]
+# Serve the bundled browser UI (`GET /`) from the WebSocket listener. Off by
+# default: it needs `bun` at build time, and a default build serves no pages at
+# all. The UI is built from crates/drift-web/ui by that crate's build script and
+# compiled into the binary; nothing is read from disk at run time.
+web = ["dep:drift-web"]
 
 [dev-dependencies]
+flate2 = "1"
 wiremock = "0.6"
 tempfile = "3"
 serde_yaml = { workspace = true }

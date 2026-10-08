@@ -1197,7 +1197,9 @@ dependencies = [
  "drift-script-signing",
  "drift-script-stdlib",
  "drift-tools",
+ "drift-web",
  "drift-web-auth",
+ "flate2",
  "futures",
  "glob",
  "ipnet",
@@ -1408,6 +1410,15 @@ dependencies = [
  "tracing",
  "ureq 2.12.1",
  "url",
+]
+
+[[package]]
+name = "drift-web"
+version = "0.1.0"
+dependencies = [
+ "drift-core",
+ "flate2",
+ "sha2",
 ]
 
 [[package]]

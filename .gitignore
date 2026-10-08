@@ -26,3 +26,7 @@
 .superpowers/
 docs/superpowers/*
 !docs/superpowers/specs/
+# drift-web: bun dependencies. The built bundle is never committed either: it is
+# produced by crates/drift-web/build.rs (feature `embed`) into OUT_DIR.
+crates/drift-web/ui/node_modules/
+crates/drift-web/ui/dist/
