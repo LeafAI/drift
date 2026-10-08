@@ -1,0 +1,12 @@
+:root {
+  color-scheme: light dark;
+  font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+body {
+  margin: 0;
+}
+.shell {
+  display: grid;
+  place-items: center;
+  min-height: 100vh;
+}

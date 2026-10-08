@@ -921,7 +921,20 @@ fn build_serve_options(
         origin_policy: ws_access::OriginPolicy::new(&args.allow_origin),
         keepalive: acp_ws::KeepaliveConfig::default(),
         gate,
+        web: build_web_app(),
     })
+}
+
+/// The bundled browser UI, when this binary was built with it.
+#[cfg(feature = "web")]
+fn build_web_app() -> Option<std::sync::Arc<dyn drift_core::web_app::WebApp>> {
+    Some(std::sync::Arc::new(drift_web::embedded::site()))
+}
+
+/// Without the `web` feature there is no UI to serve.
+#[cfg(not(feature = "web"))]
+fn build_web_app() -> Option<std::sync::Arc<dyn drift_core::web_app::WebApp>> {
+    None
 }
 
 /// Builds the connection gate from `web.auth`.

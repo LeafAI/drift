@@ -25,6 +25,7 @@ use crate::acp_server::{AcpServer, AcpServerError, AcpServerResult, ServerState}
 use crate::ws_access::{OriginDecision, OriginPolicy, TrustedProxies, resolve_client};
 use crate::ws_tls::TlsMaterial;
 use agent_client_protocol::{ConnectTo, Lines};
+use drift_core::web_app::{WebApp, WebRequest, WebResponse};
 use drift_core::web_gate::{
     Admission, ClientInfo, ConnectionGate, GateRequest, LiveSession, RouteKind,
 };
@@ -131,6 +132,9 @@ pub(crate) struct ServeOptions {
     /// `drift-web-auth` crate when drift is built with `web-auth`). `None`
     /// leaves the transport on its historical `?token=`-only authentication.
     pub gate: Option<Arc<dyn ConnectionGate>>,
+    /// Optional bundled browser UI (the `drift-web` crate, with drift's `web`
+    /// feature). `None` leaves every plain `GET` unanswered, as it always was.
+    pub web: Option<Arc<dyn WebApp>>,
 }
 
 /// Serves the ACP protocol over WebSocket, accepting concurrent connections
@@ -246,6 +250,23 @@ where
             write_http_response(&mut stream, "403 Forbidden", "text/plain", "origin not allowed")
                 .await?;
             return Ok(());
+        }
+    }
+
+    // The bundled UI: a plain `GET`/`HEAD` for a page or asset. A WebSocket
+    // upgrade is never a page request, and with no UI installed this does not
+    // run at all, so such a build behaves exactly as before.
+    if let Some(app) = &options.web
+        && is_page_request(&head, &headers)
+    {
+        let request = WebRequest {
+            path,
+            accept_encoding: headers.get("accept-encoding").map(String::as_str),
+            if_none_match: headers.get("if-none-match").map(String::as_str),
+        };
+        if let Some(response) = app.serve(&request) {
+            let method = request_method(&head).unwrap_or_default();
+            return write_web_response(&mut stream, &method, response).await;
         }
     }
 
@@ -780,10 +801,56 @@ where
     write_json_response(stream, &status_line(response.status), &response.body, &extra).await
 }
 
+/// True for a request a browser makes to load a page or asset: `GET` or `HEAD`
+/// that is not asking to upgrade to a WebSocket.
+fn is_page_request(head: &[u8], headers: &std::collections::HashMap<String, String>) -> bool {
+    let is_read = request_method(head)
+        .is_some_and(|m| m.eq_ignore_ascii_case("GET") || m.eq_ignore_ascii_case("HEAD"));
+    let wants_upgrade = headers
+        .get("upgrade")
+        .is_some_and(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case("websocket")));
+    is_read && !wants_upgrade
+}
+
+/// Writes a [`WebResponse`]. A `HEAD` gets the headers (and the length the body
+/// would have) but no body, and a `304` has neither, as HTTP requires.
+async fn write_web_response<S>(
+    stream: &mut S,
+    method: &str,
+    response: WebResponse,
+) -> AcpServerResult<()>
+where
+    S: AsyncWrite + Unpin,
+{
+    let mut head = format!("HTTP/1.1 {}\r\n", status_line(response.status));
+    for (name, value) in &response.headers {
+        // Values are built from fixed templates, never client input; refuse
+        // anything with CR/LF anyway rather than trust that.
+        if value.contains(['\r', '\n']) {
+            continue;
+        }
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    if response.status != 304 {
+        head.push_str(&format!("Content-Length: {}\r\n", response.body.len()));
+    }
+    head.push_str("Connection: close\r\n\r\n");
+    let write = |e: std::io::Error| {
+        AcpServerError::InvalidRequest(format!("failed to write HTTP response: {e}"))
+    };
+    stream.write_all(head.as_bytes()).await.map_err(write)?;
+    if !method.eq_ignore_ascii_case("HEAD") && response.status != 304 {
+        stream.write_all(&response.body).await.map_err(write)?;
+    }
+    stream.shutdown().await.ok();
+    Ok(())
+}
+
 /// `"429 Too Many Requests"`-style status text for the codes a gate may use.
 fn status_line(code: u16) -> String {
     let reason = match code {
         200 => "OK",
+        304 => "Not Modified",
         400 => "Bad Request",
         401 => "Unauthorized",
         403 => "Forbidden",
