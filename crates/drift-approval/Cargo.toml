@@ -1,0 +1,15 @@
+[package]
+name = "drift-approval"
+version = "0.1.0"
+edition = "2024"
+description = "Broadcasts an approval prompt to every channel of one owner and accepts the first answer."
+license = "MIT"
+
+[dependencies]
+async-trait = "0.1"
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

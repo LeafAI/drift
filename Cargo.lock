@@ -1189,6 +1189,7 @@ dependencies = [
  "clap",
  "constant_time_eq 0.5.0",
  "dirs",
+ "drift-approval",
  "drift-core",
  "drift-provider",
  "drift-script",
@@ -1221,6 +1222,16 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "wiremock",
+]
+
+[[package]]
+name = "drift-approval"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "tokio",
+ "tokio-util",
+ "tracing",
 ]
 
 [[package]]
