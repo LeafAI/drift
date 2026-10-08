@@ -400,9 +400,13 @@ async fn a_real_browser_runs_the_bundle_under_the_strict_csp() {
     let r = rig(&[]).await;
     let (dom, log) = chrome_dom(&chrome, &format!("http://{}/", r.addr)).await;
 
-    // The shell is an empty `<div id="root">`; this text exists only if the
-    // script was fetched, was allowed to run by the CSP, and rendered React.
-    assert!(dom.contains("drift web UI"), "the app did not render; DOM was:\n{dom}\n\nlog:\n{log}");
+    // The shell is an empty `<div id="root">`; the sidebar brand and the "select
+    // a session" hint exist only if the script was fetched, was allowed to run by
+    // the CSP, and rendered React.
+    assert!(
+        dom.contains("class=\"sidebar\"") && dom.contains("Select a session"),
+        "the app did not render; DOM was:\n{dom}\n\nlog:\n{log}"
+    );
     let violations: Vec<&str> = log
         .lines()
         .filter(|l| l.contains("Content Security Policy") || l.contains("Refused to"))
@@ -419,5 +423,5 @@ async fn a_real_browser_loads_a_client_side_route_through_the_shell() {
     };
     let r = rig(&[]).await;
     let (dom, _) = chrome_dom(&chrome, &format!("http://{}/chat/20261008", r.addr)).await;
-    assert!(dom.contains("drift web UI"), "a deep link must reach the app:\n{dom}");
+    assert!(dom.contains("class=\"sidebar\""), "a deep link must reach the app:\n{dom}");
 }

@@ -1,0 +1,185 @@
+/**
+ * The ACP client: the calls the UI makes, and routing of what the server sends.
+ *
+ * Built on `RpcConnection` and a tiny `Socket` interface, so it runs unchanged
+ * against a fake socket in tests and against the browser's `WebSocket` in the
+ * page.
+ */
+
+import { RpcConnection, RpcError } from "./rpc";
+import {
+  isRecord,
+  parseModes,
+  parseSessionList,
+  parseSessionUpdate,
+  type ModeState,
+  type SessionSummary,
+  type SessionUpdate,
+} from "./types";
+
+/** What the client needs from a transport. */
+export interface Socket {
+  send(text: string): void;
+  close(): void;
+}
+
+export type StopReason = "end_turn" | "max_tokens" | "max_turn_requests" | "refusal" | "cancelled" | string;
+
+export interface ClientEvents {
+  /** A parsed `session/update`. Unknown kinds are not delivered. */
+  onUpdate(sessionId: string, update: SessionUpdate): void;
+  /**
+   * The server asked a question that needs an answer from the user
+   * (`session/request_permission`). Resolve with the ACP outcome, or reject to
+   * answer with an error.
+   */
+  onPermissionRequest?(request: PermissionRequest): Promise<PermissionOutcome>;
+  onProtocolWarning?(message: string): void;
+}
+
+export interface PermissionOption {
+  readonly optionId: string;
+  readonly name: string;
+  readonly kind: string;
+}
+
+export interface PermissionRequest {
+  readonly sessionId: string;
+  readonly toolCallId: string;
+  readonly title: string;
+  readonly toolKind: string;
+  readonly rawInput?: unknown;
+  readonly options: readonly PermissionOption[];
+  /** drift's id for the approval, shared by every copy sent to the user's connections. */
+  readonly approvalId: string | null;
+}
+
+export type PermissionOutcome =
+  | { readonly outcome: "cancelled" }
+  | { readonly outcome: "selected"; readonly optionId: string; readonly reason?: string };
+
+export interface LoadedSession {
+  readonly modes: ModeState | null;
+}
+
+export class AcpClient {
+  private readonly rpc: RpcConnection;
+
+  constructor(
+    socket: Socket,
+    private readonly events: ClientEvents,
+  ) {
+    this.rpc = new RpcConnection((t) => socket.send(t), {
+      onNotification: (method, params) => this.onNotification(method, params),
+      onRequest: (method, params) => this.onRequest(method, params),
+      onMalformed: (_text, why) => this.events.onProtocolWarning?.(`ignored a malformed frame: ${why}`),
+    });
+  }
+
+  /** Feed a received text frame. */
+  receive(text: string): void {
+    this.rpc.receive(text);
+  }
+
+  /** The transport closed. */
+  closed(reason: Error): void {
+    this.rpc.close(reason);
+  }
+
+  get isClosed(): boolean {
+    return this.rpc.isClosed;
+  }
+
+  async initialize(): Promise<void> {
+    await this.rpc.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
+  }
+
+  async listSessions(): Promise<SessionSummary[]> {
+    return parseSessionList(await this.rpc.request("session/list", {}));
+  }
+
+  async newSession(cwd: string): Promise<{ id: string; modes: ModeState | null }> {
+    const r = await this.rpc.request("session/new", { cwd, mcpServers: [] });
+    if (!isRecord(r) || typeof r.sessionId !== "string") throw new Error("the server did not return a session id");
+    return { id: r.sessionId, modes: parseModes(r.modes) };
+  }
+
+  /**
+   * Loads a session. Its history is replayed as `session/update` notifications
+   * that arrive *after* this resolves -- there is no end marker -- so the
+   * caller must treat the transcript as still filling in.
+   */
+  async loadSession(id: string, cwd: string): Promise<LoadedSession> {
+    const r = await this.rpc.request("session/load", { sessionId: id, cwd, mcpServers: [] });
+    return { modes: isRecord(r) ? parseModes(r.modes) : null };
+  }
+
+  /** Sends a prompt and resolves when the turn ends. */
+  async prompt(sessionId: string, text: string): Promise<StopReason> {
+    const r = await this.rpc.request("session/prompt", { sessionId, prompt: [{ type: "text", text }] });
+    return isRecord(r) && typeof r.stopReason === "string" ? r.stopReason : "end_turn";
+  }
+
+  cancel(sessionId: string): void {
+    this.rpc.notify("session/cancel", { sessionId });
+  }
+
+  async setMode(sessionId: string, modeId: string): Promise<void> {
+    await this.rpc.request("session/set_mode", { sessionId, modeId });
+  }
+
+  async deleteSession(sessionId: string): Promise<void> {
+    await this.rpc.request("session/delete", { sessionId });
+  }
+
+  // ---- inbound -----------------------------------------------------------------
+
+  private onNotification(method: string, params: unknown): void {
+    if (method !== "session/update") return; // unknown notifications are ignored
+    const parsed = parseSessionUpdate(params);
+    if (parsed) this.events.onUpdate(parsed.sessionId, parsed.update);
+  }
+
+  private async onRequest(method: string, params: unknown): Promise<unknown> {
+    if (method !== "session/request_permission" || !this.events.onPermissionRequest) {
+      throw new RpcError(-32601, `method not found: ${method}`);
+    }
+    const request = parsePermissionRequest(params);
+    if (!request) throw new RpcError(-32602, "malformed session/request_permission");
+    const outcome = await this.events.onPermissionRequest(request);
+    return outcome.outcome === "cancelled"
+      ? { outcome: { outcome: "cancelled" } }
+      : {
+          outcome: { outcome: "selected", optionId: outcome.optionId },
+          // drift reads a typed reason from `_meta.prompt` on the response.
+          ...(outcome.reason?.trim() ? { _meta: { prompt: outcome.reason.trim() } } : {}),
+        };
+  }
+}
+
+export function parsePermissionRequest(params: unknown): PermissionRequest | null {
+  if (!isRecord(params) || typeof params.sessionId !== "string" || !isRecord(params.toolCall)) return null;
+  const call = params.toolCall;
+  const options: PermissionOption[] = [];
+  if (Array.isArray(params.options)) {
+    for (const o of params.options) {
+      if (!isRecord(o) || typeof o.optionId !== "string") continue;
+      options.push({
+        optionId: o.optionId,
+        name: typeof o.name === "string" ? o.name : o.optionId,
+        kind: typeof o.kind === "string" ? o.kind : "allow_once",
+      });
+    }
+  }
+  if (options.length === 0) return null;
+  const approvalId = isRecord(params._meta) && typeof params._meta.approvalId === "string" ? params._meta.approvalId : null;
+  return {
+    sessionId: params.sessionId,
+    toolCallId: typeof call.toolCallId === "string" ? call.toolCallId : "",
+    title: typeof call.title === "string" ? call.title : "Permission requested",
+    toolKind: typeof call.kind === "string" ? call.kind : "other",
+    rawInput: call.rawInput,
+    options,
+    approvalId,
+  };
+}

@@ -1,0 +1,287 @@
+/**
+ * The slice of the Agent Client Protocol this UI understands, plus drift's own
+ * `_meta` conventions.
+ *
+ * Everything is parsed defensively into these shapes by hand rather than
+ * validated against a strict schema: a field we do not know is ignored and an
+ * update kind we do not know is skipped, so a newer server never breaks an
+ * older page. Anything missing or mistyped degrades to a default instead of
+ * throwing.
+ */
+
+export type Json = null | boolean | number | string | Json[] | { [k: string]: Json };
+
+export function isRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+const str = (v: unknown): string | undefined => (typeof v === "string" ? v : undefined);
+
+// ---- sessions ---------------------------------------------------------------
+
+export interface SessionSummary {
+  readonly id: string;
+  readonly title: string;
+  readonly cwd: string;
+  /** ISO-8601, or "" when the server did not say. */
+  readonly updatedAt: string;
+}
+
+export function parseSessionList(result: unknown): SessionSummary[] {
+  if (!isRecord(result) || !Array.isArray(result.sessions)) return [];
+  const out: SessionSummary[] = [];
+  for (const raw of result.sessions) {
+    if (!isRecord(raw)) continue;
+    const id = str(raw.sessionId);
+    if (!id) continue;
+    out.push({
+      id,
+      title: str(raw.title)?.trim() || "Untitled",
+      cwd: str(raw.cwd) ?? "",
+      updatedAt: str(raw.updatedAt) ?? "",
+    });
+  }
+  return out;
+}
+
+// ---- modes ------------------------------------------------------------------
+
+export interface ModeInfo {
+  readonly id: string;
+  readonly name: string;
+  readonly description: string;
+}
+
+export interface ModeState {
+  readonly current: string;
+  readonly available: readonly ModeInfo[];
+}
+
+export function parseModes(raw: unknown): ModeState | null {
+  if (!isRecord(raw)) return null;
+  const current = str(raw.currentModeId);
+  if (!current || !Array.isArray(raw.availableModes)) return null;
+  const available: ModeInfo[] = [];
+  for (const m of raw.availableModes) {
+    if (!isRecord(m)) continue;
+    const id = str(m.id);
+    if (id) available.push({ id, name: str(m.name) ?? id, description: str(m.description) ?? "" });
+  }
+  return { current, available };
+}
+
+// ---- tool calls ---------------------------------------------------------------
+
+export type ToolStatus = "pending" | "in_progress" | "completed" | "failed";
+
+export type ToolContent =
+  | { readonly type: "text"; readonly text: string }
+  | {
+      readonly type: "diff";
+      readonly path: string;
+      /** Absent for a file the call created. */
+      readonly oldText?: string;
+      readonly newText: string;
+    };
+
+/** drift's note that a change was too large to send (`_meta.diff`). */
+export interface DiffTruncation {
+  readonly path: string;
+  readonly oldBytes: number | null;
+  readonly newBytes: number;
+}
+
+export function parseToolStatus(v: unknown): ToolStatus | undefined {
+  return v === "pending" || v === "in_progress" || v === "completed" || v === "failed" ? v : undefined;
+}
+
+export function parseToolContent(raw: unknown): ToolContent[] {
+  if (!Array.isArray(raw)) return [];
+  const out: ToolContent[] = [];
+  for (const c of raw) {
+    if (!isRecord(c)) continue;
+    if (c.type === "diff") {
+      const path = str(c.path);
+      const newText = str(c.newText);
+      if (path === undefined || newText === undefined) continue;
+      const oldText = str(c.oldText);
+      out.push(oldText === undefined ? { type: "diff", path, newText } : { type: "diff", path, oldText, newText });
+    } else if (c.type === "content" && isRecord(c.content) && c.content.type === "text") {
+      const text = str(c.content.text);
+      if (text !== undefined) out.push({ type: "text", text });
+    }
+  }
+  return out;
+}
+
+export function parseDiffTruncation(meta: unknown): DiffTruncation | undefined {
+  if (!isRecord(meta) || !isRecord(meta.diff) || meta.diff.truncated !== true) return undefined;
+  const path = str(meta.diff.path);
+  const newBytes = meta.diff.newBytes;
+  if (path === undefined || typeof newBytes !== "number") return undefined;
+  const oldBytes = typeof meta.diff.oldBytes === "number" ? meta.diff.oldBytes : null;
+  return { path, oldBytes, newBytes };
+}
+
+/**
+ * The model-facing result of a tool call. drift sends `rawOutput` as the tool's
+ * JSON *encoded as a string*; decode it when it is JSON, show it as text when
+ * it is not.
+ */
+export function decodeRawOutput(raw: unknown): unknown {
+  if (typeof raw !== "string") return raw;
+  try {
+    return JSON.parse(raw) as unknown;
+  } catch {
+    return raw;
+  }
+}
+
+// ---- session updates ------------------------------------------------------------
+
+export type SessionUpdate =
+  | { readonly kind: "user_chunk"; readonly text: string }
+  | { readonly kind: "agent_chunk"; readonly text: string }
+  | { readonly kind: "thought_chunk"; readonly text: string }
+  | {
+      readonly kind: "tool_call";
+      readonly id: string;
+      readonly title: string;
+      readonly toolKind: string;
+      readonly status: ToolStatus;
+      readonly rawInput?: unknown;
+    }
+  | {
+      readonly kind: "tool_call_update";
+      readonly id: string;
+      readonly title?: string;
+      readonly status?: ToolStatus;
+      readonly content?: ToolContent[];
+      readonly rawOutput?: unknown;
+      readonly truncation?: DiffTruncation;
+    }
+  | { readonly kind: "commands"; readonly commands: readonly SlashCommand[] }
+  | { readonly kind: "mode"; readonly modeId: string }
+  | { readonly kind: "title"; readonly title: string }
+  | { readonly kind: "usage"; readonly used: number; readonly size: number }
+  | { readonly kind: "permission_resolved"; readonly resolved: PermissionResolved };
+
+export interface SlashCommand {
+  readonly name: string;
+  readonly description: string;
+  readonly hint?: string;
+}
+
+/** drift's `_meta.permissionResolved`: an approval prompt was settled. */
+export interface PermissionResolved {
+  readonly approvalId: string;
+  readonly outcome: "answered" | "cancelled" | "expired" | "dismissed";
+  readonly optionId?: string;
+}
+
+function textOf(content: unknown): string {
+  return isRecord(content) && content.type === "text" ? (str(content.text) ?? "") : "";
+}
+
+export function parsePermissionResolved(meta: unknown): PermissionResolved | undefined {
+  if (!isRecord(meta) || !isRecord(meta.permissionResolved)) return undefined;
+  const r = meta.permissionResolved;
+  const approvalId = str(r.approvalId);
+  const outcome = r.outcome;
+  if (!approvalId) return undefined;
+  if (outcome !== "answered" && outcome !== "cancelled" && outcome !== "expired" && outcome !== "dismissed") {
+    return undefined;
+  }
+  const optionId = str(r.optionId);
+  return optionId === undefined ? { approvalId, outcome } : { approvalId, outcome, optionId };
+}
+
+/**
+ * Parses a `session/update` notification's params. `null` for a kind this UI
+ * does not know (so it is skipped) or for params with no usable update.
+ *
+ * `_meta.permissionResolved` rides on the *notification* (not the update) and
+ * takes precedence: it carries no other information, and a client must not
+ * mistake the empty `session_info_update` carrying it for a title change.
+ */
+export function parseSessionUpdate(params: unknown): { sessionId: string; update: SessionUpdate } | null {
+  if (!isRecord(params)) return null;
+  const sessionId = str(params.sessionId);
+  const u = params.update;
+  if (!sessionId || !isRecord(u)) return null;
+
+  const resolved = parsePermissionResolved(params._meta);
+  if (resolved) return { sessionId, update: { kind: "permission_resolved", resolved } };
+
+  switch (u.sessionUpdate) {
+    case "user_message_chunk":
+      return { sessionId, update: { kind: "user_chunk", text: textOf(u.content) } };
+    case "agent_message_chunk":
+      return { sessionId, update: { kind: "agent_chunk", text: textOf(u.content) } };
+    case "agent_thought_chunk":
+      return { sessionId, update: { kind: "thought_chunk", text: textOf(u.content) } };
+    case "tool_call": {
+      const id = str(u.toolCallId);
+      if (!id) return null;
+      return {
+        sessionId,
+        update: {
+          kind: "tool_call",
+          id,
+          title: str(u.title) ?? id,
+          toolKind: str(u.kind) ?? "other",
+          status: parseToolStatus(u.status) ?? "in_progress",
+          rawInput: u.rawInput,
+        },
+      };
+    }
+    case "tool_call_update": {
+      const id = str(u.toolCallId);
+      if (!id) return null;
+      const status = parseToolStatus(u.status);
+      const truncation = parseDiffTruncation(u._meta);
+      return {
+        sessionId,
+        update: {
+          kind: "tool_call_update",
+          id,
+          ...(str(u.title) !== undefined && { title: str(u.title) as string }),
+          ...(status && { status }),
+          ...(Array.isArray(u.content) && { content: parseToolContent(u.content) }),
+          ...(u.rawOutput !== undefined && { rawOutput: u.rawOutput }),
+          ...(truncation && { truncation }),
+        },
+      };
+    }
+    case "available_commands_update": {
+      const commands: SlashCommand[] = [];
+      if (Array.isArray(u.availableCommands)) {
+        for (const c of u.availableCommands) {
+          if (!isRecord(c)) continue;
+          const name = str(c.name);
+          if (!name) continue;
+          const hint = isRecord(c.input) ? str(c.input.hint) : undefined;
+          commands.push({ name, description: str(c.description) ?? "", ...(hint && { hint }) });
+        }
+      }
+      return { sessionId, update: { kind: "commands", commands } };
+    }
+    case "current_mode_update": {
+      const modeId = str(u.currentModeId);
+      return modeId ? { sessionId, update: { kind: "mode", modeId } } : null;
+    }
+    case "session_info_update": {
+      const title = str(u.title);
+      return title !== undefined ? { sessionId, update: { kind: "title", title } } : null;
+    }
+    case "usage_update": {
+      const used = u.used;
+      const size = u.size;
+      return typeof used === "number" && typeof size === "number"
+        ? { sessionId, update: { kind: "usage", used, size } }
+        : null;
+    }
+    default:
+      return null;
+  }
+}

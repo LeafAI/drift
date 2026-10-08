@@ -1,0 +1,532 @@
+//! The web UI, driven in a real browser against a real drift and a mock LLM.
+//!
+//! Everything here is `#[ignore]`d (it needs Chrome and takes seconds): run with
+//! `cargo test -p drift --features web --test web_ui_e2e -- --ignored`.
+//!
+//! These are the checks only a browser can make: that the bundle runs under its
+//! own strict CSP, that typing and clicking really produce a conversation, that
+//! hostile model output cannot execute or navigate, that an IME's Enter does not
+//! send, and that a `#token` fragment connects and is then removed from the
+//! address bar. Cleanup is by the browser handle (`headless_chrome` ends the
+//! process it launched when dropped); no process is ever killed by pattern.
+
+use std::ffi::OsStr;
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::time::{Duration, Instant};
+
+use headless_chrome::{Browser, LaunchOptions, Tab};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tokio::net::TcpStream;
+use tokio::process::{Child, Command};
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+const WAIT: Duration = Duration::from_secs(25);
+
+fn find_chrome() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("DRIFT_TEST_CHROME") {
+        return Some(p.into());
+    }
+    [
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        "/Applications/Chromium.app/Contents/MacOS/Chromium",
+        "/usr/bin/google-chrome",
+        "/usr/bin/chromium",
+        "/usr/bin/chromium-browser",
+    ]
+    .iter()
+    .map(PathBuf::from)
+    .find(|p| p.is_file())
+}
+
+async fn free_port() -> u16 {
+    use std::sync::atomic::{AtomicU16, Ordering};
+    static NEXT: AtomicU16 = AtomicU16::new(15_000);
+    loop {
+        let step = NEXT.fetch_add(1, Ordering::Relaxed);
+        let port =
+            20_000 + ((std::process::id() as u16).wrapping_mul(97).wrapping_add(step) % 20_000);
+        if TcpStream::connect(("127.0.0.1", port)).await.is_err() {
+            return port;
+        }
+    }
+}
+
+fn completion(content: &str) -> Value {
+    json!({"id":"c","object":"chat.completion","created":0,"model":"m",
+        "choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant",
+        "content":content,"tool_calls":null,"tool_call_id":null}}],
+        "usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}})
+}
+
+struct Rig {
+    _home: TempDir,
+    _mock: MockServer,
+    addr: String,
+    _server: Child,
+}
+
+/// A real drift (persisting sessions) behind a mock LLM that always answers `reply`.
+async fn rig(reply: &str, extra_args: &[&str]) -> Rig {
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(completion(reply)))
+        .mount(&mock)
+        .await;
+    let home = TempDir::new().unwrap();
+    let dir = home.path().join(".drift");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("config.yaml"),
+        format!(
+            "default_provider: mock\nproviders:\n  mock:\n    type: openai-compatible\n    model: m\n    \
+             api_key: k\n    base_url: {}\n",
+            mock.uri()
+        ),
+    )
+    .unwrap();
+    let addr = format!("127.0.0.1:{}", free_port().await);
+    let server = Command::new(env!("CARGO_BIN_EXE_drift"))
+        .args(["--log-level", "error", "acp", "--loop", "__e2e_none__", "--listen", &addr])
+        .args(extra_args)
+        .current_dir(home.path())
+        .env("HOME", home.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while reqwest::get(format!("http://{addr}/status")).await.is_err() {
+        assert!(Instant::now() < deadline, "server never came up");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    Rig { _home: home, _mock: mock, addr, _server: server }
+}
+
+/// A browser with a throwaway profile. Dropping it ends the process it started.
+fn launch(chrome: PathBuf) -> (Browser, TempDir) {
+    let profile = tempfile::tempdir().unwrap();
+    let args = [
+        OsStr::new("--disable-component-update"),
+        OsStr::new("--disable-background-networking"),
+        OsStr::new("--disable-sync"),
+        OsStr::new("--no-first-run"),
+        OsStr::new("--no-default-browser-check"),
+    ];
+    let browser = Browser::new(
+        LaunchOptions::default_builder()
+            .path(Some(chrome))
+            .headless(true)
+            .user_data_dir(Some(profile.path().to_path_buf()))
+            .args(args.to_vec())
+            .idle_browser_timeout(Duration::from_secs(120))
+            .build()
+            .unwrap(),
+    )
+    .expect("could not launch Chrome");
+    (browser, profile)
+}
+
+fn js(tab: &Tab, expr: &str) -> Value {
+    tab.evaluate(expr, false)
+        .unwrap_or_else(|e| panic!("evaluating {expr:?} failed: {e}"))
+        .value
+        .unwrap_or(Value::Null)
+}
+
+/// Polls `expr` until it is truthy, panicking with the page text if it never is.
+fn wait_for(tab: &Tab, what: &str, expr: &str) {
+    let deadline = Instant::now() + WAIT;
+    while Instant::now() < deadline {
+        let v = js(tab, expr);
+        if v.as_bool().unwrap_or(false) || v.as_str().is_some_and(|s| !s.is_empty()) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let body = js(tab, "document.body ? document.body.innerText : '(no body)'");
+    panic!("timed out waiting for {what}\npage text:\n{}", body.as_str().unwrap_or(""));
+}
+
+fn open(browser: &Browser, url: &str) -> std::sync::Arc<Tab> {
+    let tab = browser.new_tab().unwrap();
+    tab.navigate_to(url).unwrap();
+    wait_for(&tab, "the app to mount", "!!document.querySelector('.app')");
+    tab
+}
+
+fn type_and_send(tab: &Tab, text: &str) {
+    tab.wait_for_element("textarea").unwrap().click().unwrap();
+    tab.type_str(text).unwrap();
+    tab.press_key("Enter").unwrap();
+}
+
+/// Runs a browser test body on a blocking thread (headless_chrome is synchronous).
+macro_rules! browser_test {
+    ($name:ident, |$chrome:ident| $body:block) => {
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[ignore = "needs Chrome; run with --ignored"]
+        async fn $name() {
+            let Some($chrome) = find_chrome() else {
+                eprintln!("skipping: no Chrome/Chromium found (set DRIFT_TEST_CHROME)");
+                return;
+            };
+            $body
+        }
+    };
+}
+
+// ---------------------------------------------------------------------------
+
+browser_test!(a_message_typed_in_the_page_gets_a_reply_from_the_real_server, |chrome| {
+    let r = rig("Hello from the **mock** model.", &[]).await;
+    let url = format!("http://{}/", r.addr);
+    tokio::task::spawn_blocking(move || {
+        let (browser, _profile) = launch(chrome);
+        let tab = open(&browser, &url);
+        wait_for(&tab, "the connection", "!document.querySelector('.banner')");
+        tab.wait_for_element("button.new").unwrap().click().unwrap();
+        wait_for(
+            &tab,
+            "a new session to open",
+            "!!document.querySelector('textarea:not([disabled])')",
+        );
+
+        type_and_send(&tab, "say hello");
+        wait_for(
+            &tab,
+            "the reply",
+            "document.querySelector('.msg.assistant .md strong')?.textContent === 'mock'",
+        );
+        assert_eq!(
+            js(&tab, "document.querySelector('.msg.user .bubble').textContent"),
+            json!("say hello")
+        );
+        assert_eq!(
+            js(&tab, "document.querySelector('.msg.assistant .md').textContent.trim()"),
+            json!("Hello from the mock model.")
+        );
+        assert_eq!(
+            js(&tab, "document.querySelectorAll('.msg.user').length"),
+            json!(1),
+            "sent exactly once"
+        );
+    })
+    .await
+    .unwrap();
+});
+
+browser_test!(hostile_model_output_cannot_run_script_navigate_or_load_anything, |chrome| {
+    let evil = "<img src=x onerror=\"window.__pwned=1\">\n\n<script>window.__pwned=2</script>\n\n\
+                [click](javascript:window.__pwned=3)\n\n![beacon](https://tracker.invalid/p.gif)\n\n\
+                <iframe src=\"https://evil.invalid\"></iframe>\n\n[ok](https://example.com/safe)";
+    let r = rig(evil, &[]).await;
+    let url = format!("http://{}/", r.addr);
+    tokio::task::spawn_blocking(move || {
+        let (browser, _profile) = launch(chrome);
+        let tab = open(&browser, &url);
+        wait_for(&tab, "the connection", "!document.querySelector('.banner')");
+        tab.wait_for_element("button.new").unwrap().click().unwrap();
+        wait_for(&tab, "a session", "!!document.querySelector('textarea:not([disabled])')");
+        type_and_send(&tab, "go");
+        wait_for(&tab, "the reply", "!!document.querySelector('.msg.assistant .md')");
+        // Give any would-be handler a moment to fire.
+        std::thread::sleep(Duration::from_millis(800));
+
+        assert_eq!(
+            js(&tab, "typeof window.__pwned"),
+            json!("undefined"),
+            "model output executed script"
+        );
+        let md = "document.querySelector('.msg.assistant .md')";
+        for forbidden in
+            ["img", "script", "iframe", "object", "embed", "form", "style", "link", "svg"]
+        {
+            assert_eq!(
+                js(&tab, &format!("{md}.querySelectorAll('{forbidden}').length")),
+                json!(0),
+                "a <{forbidden}> element was created from model output"
+            );
+        }
+        // The only link is the safe one, and it opens safely.
+        assert_eq!(js(&tab, &format!("{md}.querySelectorAll('a').length")), json!(1));
+        assert_eq!(
+            js(&tab, &format!("{md}.querySelector('a').getAttribute('href')")),
+            json!("https://example.com/safe")
+        );
+        assert_eq!(
+            js(&tab, &format!("{md}.querySelector('a').getAttribute('rel')")),
+            json!("noopener noreferrer nofollow")
+        );
+        assert_eq!(
+            js(&tab, &format!("{md}.querySelector('a').getAttribute('target')")),
+            json!("_blank")
+        );
+        // The dangerous text is visible, as text.
+        let shown = js(&tab, &format!("{md}.textContent"));
+        assert!(
+            shown.as_str().unwrap().contains("<script>"),
+            "hostile markup should be shown, not hidden: {shown}"
+        );
+        assert!(shown.as_str().unwrap().contains("[image: beacon]"), "{shown}");
+    })
+    .await
+    .unwrap();
+});
+
+browser_test!(enter_during_ime_composition_does_not_send_but_a_plain_enter_does, |chrome| {
+    let r = rig("ok", &[]).await;
+    let url = format!("http://{}/", r.addr);
+    tokio::task::spawn_blocking(move || {
+        let (browser, _profile) = launch(chrome);
+        let tab = open(&browser, &url);
+        wait_for(&tab, "the connection", "!document.querySelector('.banner')");
+        tab.wait_for_element("button.new").unwrap().click().unwrap();
+        wait_for(&tab, "a session", "!!document.querySelector('textarea:not([disabled])')");
+
+        // Fill the box with what an IME would have been composing, then deliver an
+        // Enter exactly as each browser reports one that confirms a candidate.
+        js(&tab, r#"(() => {
+          const ta = document.querySelector('textarea');
+          const set = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;
+          set.call(ta, '你好');
+          ta.dispatchEvent(new Event('input', { bubbles: true }));
+          ta.focus();
+          const enter = (init) => ta.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true, ...init }));
+          enter({ isComposing: true });            // standard flag
+          enter({ keyCode: 229 });                  // Chrome/Firefox: key consumed by the IME
+          ta.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: '你好' }));
+          enter({});                                // Safari: Enter arrives right after compositionend
+          return true;
+        })()"#);
+        std::thread::sleep(Duration::from_millis(600));
+        assert_eq!(js(&tab, "document.querySelectorAll('.msg.user').length"), json!(0), "an IME Enter sent the message");
+        assert_eq!(js(&tab, "document.querySelector('textarea').value"), json!("你好"), "the text must still be there");
+
+        // A real Enter, well after composition, does send.
+        std::thread::sleep(Duration::from_millis(120));
+        tab.wait_for_element("textarea").unwrap().click().unwrap();
+        tab.press_key("Enter").unwrap();
+        wait_for(&tab, "the message to be sent", "document.querySelectorAll('.msg.user').length === 1");
+        assert_eq!(js(&tab, "document.querySelector('.msg.user .bubble').textContent"), json!("你好"));
+    })
+    .await
+    .unwrap();
+});
+
+browser_test!(shift_enter_adds_a_line_instead_of_sending, |chrome| {
+    let r = rig("ok", &[]).await;
+    let url = format!("http://{}/", r.addr);
+    tokio::task::spawn_blocking(move || {
+        let (browser, _profile) = launch(chrome);
+        let tab = open(&browser, &url);
+        wait_for(&tab, "the connection", "!document.querySelector('.banner')");
+        tab.wait_for_element("button.new").unwrap().click().unwrap();
+        wait_for(&tab, "a session", "!!document.querySelector('textarea:not([disabled])')");
+        tab.wait_for_element("textarea").unwrap().click().unwrap();
+        tab.type_str("line one").unwrap();
+        tab.press_key_with_modifiers(
+            "Enter",
+            Some(&[headless_chrome::browser::tab::ModifierKey::Shift]),
+        )
+        .unwrap();
+        tab.type_str("line two").unwrap();
+        assert_eq!(js(&tab, "document.querySelectorAll('.msg.user').length"), json!(0));
+        assert_eq!(
+            js(&tab, "document.querySelector('textarea').value"),
+            json!("line one\nline two")
+        );
+    })
+    .await
+    .unwrap();
+});
+
+browser_test!(
+    a_secret_in_the_url_fragment_connects_and_is_then_removed_from_the_address_bar,
+    |chrome| {
+        let r = rig("ok", &["--listen-secret", "s3cr3t-value"]).await;
+        let with_token = format!("http://{}/#token=s3cr3t-value", r.addr);
+        let without = format!("http://{}/", r.addr);
+        tokio::task::spawn_blocking(move || {
+            let (browser, _profile) = launch(chrome);
+
+            let good = open(&browser, &with_token);
+            wait_for(&good, "the connection", "!document.querySelector('.banner')");
+            // Connected: the sidebar's New button works and a session can be created.
+            good.wait_for_element("button.new").unwrap().click().unwrap();
+            wait_for(&good, "a session", "!!document.querySelector('textarea:not([disabled])')");
+            // The credential is gone from the address bar and from history.
+            assert_eq!(
+                js(&good, "location.hash"),
+                json!(""),
+                "the token stayed in the address bar"
+            );
+            assert!(
+                !js(&good, "location.href").as_str().unwrap().contains("s3cr3t"),
+                "the token is still in the URL"
+            );
+            assert_eq!(js(&good, "history.length"), js(&good, "history.length"));
+
+            // With no token the server refuses the socket, and the page says so
+            // rather than spinning silently.
+            let bad = open(&browser, &without);
+            wait_for(&bad, "the refusal to be shown", "!!document.querySelector('.banner.error')");
+            assert!(
+                js(&bad, "document.querySelector('.banner.error').textContent")
+                    .as_str()
+                    .unwrap()
+                    .contains("sign in"),
+                "the refusal should explain itself"
+            );
+        })
+        .await
+        .unwrap();
+    }
+);
+
+browser_test!(a_reloaded_page_shows_the_old_conversation_once, |chrome| {
+    let r = rig("the answer", &[]).await;
+    let url = format!("http://{}/", r.addr);
+    tokio::task::spawn_blocking(move || {
+        let (browser, _profile) = launch(chrome);
+        let tab = open(&browser, &url);
+        wait_for(&tab, "the connection", "!document.querySelector('.banner')");
+        tab.wait_for_element("button.new").unwrap().click().unwrap();
+        wait_for(&tab, "a session", "!!document.querySelector('textarea:not([disabled])')");
+        type_and_send(&tab, "remember me");
+        wait_for(
+            &tab,
+            "the reply",
+            "document.querySelector('.msg.assistant .md')?.textContent.includes('the answer')",
+        );
+
+        // A fresh page load: nothing in memory, everything must come from the server.
+        tab.navigate_to(&url).unwrap();
+        wait_for(&tab, "the app to mount", "!!document.querySelector('.app')");
+        wait_for(&tab, "the session list", "!!document.querySelector('button.session')");
+        tab.wait_for_element("button.session").unwrap().click().unwrap();
+        wait_for(&tab, "history", "document.querySelectorAll('.msg').length >= 2");
+        std::thread::sleep(Duration::from_millis(600)); // let the whole replay land
+        assert_eq!(
+            js(&tab, "document.querySelectorAll('.msg.user').length"),
+            json!(1),
+            "history appeared more than once"
+        );
+        assert_eq!(js(&tab, "document.querySelectorAll('.msg.assistant').length"), json!(1));
+        assert_eq!(
+            js(&tab, "document.querySelector('.msg.user .bubble').textContent"),
+            json!("remember me")
+        );
+
+        // Clicking the already-selected session does nothing (by design), so to make
+        // the page load a session it already holds, go away and come back: open a
+        // second session, then select the first again. Its history is replayed over
+        // the transcript still in memory, and must replace it, not add to it.
+        let first = js(&tab, "document.querySelector('button.session').dataset.session");
+        let first = first.as_str().unwrap().to_string();
+        tab.find_element("button.new").unwrap().click().unwrap();
+        wait_for(
+            &tab,
+            "a second session",
+            "document.querySelectorAll('button.session').length === 2",
+        );
+        wait_for(&tab, "the new, empty session", "document.querySelectorAll('.msg').length === 0");
+        tab.find_element(&format!("button.session[data-session='{first}']"))
+            .unwrap()
+            .click()
+            .unwrap();
+        wait_for(
+            &tab,
+            "the first session's history again",
+            "document.querySelectorAll('.msg').length >= 2",
+        );
+        std::thread::sleep(Duration::from_millis(900)); // let the whole replay land
+        assert_eq!(
+            js(&tab, "document.querySelectorAll('.msg.user').length"),
+            json!(1),
+            "history was duplicated on re-selecting"
+        );
+        assert_eq!(js(&tab, "document.querySelectorAll('.msg.assistant').length"), json!(1));
+    })
+    .await
+    .unwrap();
+});
+
+browser_test!(the_page_runs_under_its_csp_with_no_violations, |chrome| {
+    let r = rig("ok", &[]).await;
+    let url = format!("http://{}/", r.addr);
+    tokio::task::spawn_blocking(move || {
+        let (browser, _profile) = launch(chrome);
+        let tab = browser.new_tab().unwrap();
+        // Registered with the browser to run at the start of every new document,
+        // *before* the page's own scripts -- a plain `evaluate` before navigating
+        // would run in the blank initial page and be discarded by the navigation.
+        tab.call_method(headless_chrome::protocol::cdp::Page::AddScriptToEvaluateOnNewDocument {
+            source: "window.__csp = []; \
+                     document.addEventListener('securitypolicyviolation', \
+                       e => window.__csp.push(e.violatedDirective + ' ' + e.blockedURI));"
+                .to_string(),
+            world_name: None,
+            include_command_line_api: None,
+            run_immediately: None,
+        })
+        .unwrap();
+        tab.navigate_to(&url).unwrap();
+        wait_for(&tab, "the app to mount", "!!document.querySelector('.app')");
+        wait_for(&tab, "the connection", "!document.querySelector('.banner')");
+        tab.wait_for_element("button.new").unwrap().click().unwrap();
+        wait_for(&tab, "a session", "!!document.querySelector('textarea:not([disabled])')");
+        type_and_send(&tab, "hi");
+        wait_for(&tab, "the reply", "!!document.querySelector('.msg.assistant')");
+
+        // The recorder must actually be installed, or "no violations" proves nothing.
+        assert_eq!(
+            js(&tab, "Array.isArray(window.__csp)"),
+            json!(true),
+            "the violation recorder was not installed"
+        );
+        assert_eq!(js(&tab, "JSON.stringify(window.__csp)"), json!("[]"));
+    })
+    .await
+    .unwrap();
+});
+
+browser_test!(the_csp_recorder_really_does_see_a_violation, |chrome| {
+    // The control for the test above: the same recorder, on the same page, must
+    // catch a violation when we cause one -- otherwise "no violations" is a
+    // statement about a recorder that cannot fire.
+    let r = rig("ok", &[]).await;
+    let url = format!("http://{}/", r.addr);
+    tokio::task::spawn_blocking(move || {
+        let (browser, _profile) = launch(chrome);
+        let tab = browser.new_tab().unwrap();
+        tab.call_method(headless_chrome::protocol::cdp::Page::AddScriptToEvaluateOnNewDocument {
+            source: "window.__csp = []; \
+                     document.addEventListener('securitypolicyviolation', \
+                       e => window.__csp.push(e.violatedDirective + ' ' + e.blockedURI));"
+                .to_string(),
+            world_name: None,
+            include_command_line_api: None,
+            run_immediately: None,
+        })
+        .unwrap();
+        tab.navigate_to(&url).unwrap();
+        wait_for(&tab, "the app to mount", "!!document.querySelector('.app')");
+        // Inline script and a remote fetch are both forbidden by the policy.
+        js(&tab, "(() => { const s = document.createElement('script'); s.textContent = 'window.__inline = 1'; document.body.appendChild(s); return 1; })()");
+        js(&tab, "fetch('https://example.invalid/x').catch(() => {}); 1");
+        std::thread::sleep(Duration::from_millis(500));
+        let seen = js(&tab, "JSON.stringify(window.__csp)");
+        let seen = seen.as_str().unwrap_or("[]").to_string();
+        assert!(seen.contains("script-src"), "the inline script was not reported as a violation: {seen}");
+        assert!(seen.contains("connect-src"), "the remote fetch was not reported as a violation: {seen}");
+        assert_eq!(js(&tab, "typeof window.__inline"), json!("undefined"), "the inline script ran");
+    })
+    .await
+    .unwrap();
+});

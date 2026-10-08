@@ -1202,6 +1202,7 @@ dependencies = [
  "flate2",
  "futures",
  "glob",
+ "headless_chrome",
  "ipnet",
  "rcgen",
  "reqwest 0.12.28",

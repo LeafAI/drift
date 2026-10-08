@@ -1,0 +1,253 @@
+/**
+ * The UI's state, and the pure function that folds protocol updates into it.
+ *
+ * Everything here is data in, data out: no sockets, no React, no clocks. The
+ * transport feeds `applyUpdate`; the components only read the result. That is
+ * what makes the hard part -- a session being replayed on load, then updated
+ * live, without anything appearing twice or out of order -- testable.
+ */
+
+import type {
+  DiffTruncation,
+  ModeState,
+  PermissionResolved,
+  SessionSummary,
+  SessionUpdate,
+  SlashCommand,
+  ToolContent,
+  ToolStatus,
+} from "../acp/types";
+
+export type ChatItem =
+  | { readonly kind: "user"; readonly key: string; readonly text: string }
+  | { readonly kind: "assistant"; readonly key: string; readonly text: string; readonly thought: string }
+  | { readonly kind: "tool"; readonly key: string; readonly id: string };
+
+export interface ToolRecord {
+  readonly id: string;
+  readonly title: string;
+  readonly toolKind: string;
+  readonly status: ToolStatus;
+  readonly input?: unknown;
+  readonly output?: unknown;
+  readonly content: readonly ToolContent[];
+  readonly truncation?: DiffTruncation;
+  /** Wall-clock ms when the call was first seen, for a running timer. */
+  readonly startedAt: number;
+}
+
+export interface Usage {
+  readonly used: number;
+  readonly size: number;
+}
+
+export interface SessionState {
+  readonly id: string;
+  readonly title: string;
+  readonly items: readonly ChatItem[];
+  readonly tools: Readonly<Record<string, ToolRecord>>;
+  readonly modes: ModeState | null;
+  readonly commands: readonly SlashCommand[];
+  readonly usage: Usage | null;
+  /** True from loading a session until its history has finished replaying. */
+  readonly replaying: boolean;
+  /** True while a prompt is in flight. */
+  readonly busy: boolean;
+  readonly nextKey: number;
+}
+
+export interface AppState {
+  readonly sessions: readonly SessionSummary[];
+  readonly activeId: string | null;
+  /** Open sessions by id. */
+  readonly open: Readonly<Record<string, SessionState>>;
+  readonly approvalsSettled: Readonly<Record<string, PermissionResolved>>;
+}
+
+export const emptyApp: AppState = { sessions: [], activeId: null, open: {}, approvalsSettled: {} };
+
+export function newSession(id: string, title = "Untitled"): SessionState {
+  return {
+    id,
+    title,
+    items: [],
+    tools: {},
+    modes: null,
+    commands: [],
+    usage: null,
+    replaying: false,
+    busy: false,
+    nextKey: 1,
+  };
+}
+
+function withKey(s: SessionState, make: (key: string) => ChatItem): SessionState {
+  const key = `${s.id}:${s.nextKey}`;
+  return { ...s, items: [...s.items, make(key)], nextKey: s.nextKey + 1 };
+}
+
+function lastItem(s: SessionState): ChatItem | undefined {
+  return s.items[s.items.length - 1];
+}
+
+/**
+ * Appends streamed text to the last assistant message, or starts one.
+ * A chunk after a tool call or a user message starts a new message, so the
+ * transcript keeps the order things happened in.
+ */
+function appendAssistant(s: SessionState, text: string, field: "text" | "thought"): SessionState {
+  const last = lastItem(s);
+  if (last?.kind === "assistant") {
+    const grown: ChatItem = { ...last, [field]: last[field] + text };
+    return { ...s, items: [...s.items.slice(0, -1), grown] };
+  }
+  return withKey(s, (key) => ({
+    kind: "assistant",
+    key,
+    text: field === "text" ? text : "",
+    thought: field === "thought" ? text : "",
+  }));
+}
+
+function appendUser(s: SessionState, text: string): SessionState {
+  const last = lastItem(s);
+  // A user message arrives as one or more chunks; consecutive chunks are one
+  // message. (Two separate prompts are separated by the reply between them.)
+  if (last?.kind === "user") {
+    return { ...s, items: [...s.items.slice(0, -1), { ...last, text: last.text + text }] };
+  }
+  return withKey(s, (key) => ({ kind: "user", key, text }));
+}
+
+/**
+ * Folds one update into a session.
+ *
+ * Tool calls are keyed by id: a `tool_call` for an id already known (as happens
+ * when a session's history is replayed over a connection that already showed
+ * it live) updates the existing record instead of adding a second row, and a
+ * `tool_call_update` can arrive before or without its `tool_call`.
+ */
+export function applyUpdate(s: SessionState, update: SessionUpdate, now: number): SessionState {
+  switch (update.kind) {
+    case "user_chunk":
+      return appendUser(s, update.text);
+    case "agent_chunk":
+      return appendAssistant(s, update.text, "text");
+    case "thought_chunk":
+      return appendAssistant(s, update.text, "thought");
+
+    case "tool_call": {
+      const known = s.tools[update.id];
+      const record: ToolRecord = {
+        id: update.id,
+        title: update.title,
+        toolKind: update.toolKind,
+        // A later `completed` must not be undone by a replayed `in_progress`.
+        status: known && known.status !== "in_progress" ? known.status : update.status,
+        input: update.rawInput,
+        output: known?.output,
+        content: known?.content ?? [],
+        ...(known?.truncation && { truncation: known.truncation }),
+        startedAt: known?.startedAt ?? now,
+      };
+      const next = { ...s, tools: { ...s.tools, [update.id]: record } };
+      return known ? next : withKey(next, (key) => ({ kind: "tool", key, id: update.id }));
+    }
+
+    case "tool_call_update": {
+      const known = s.tools[update.id];
+      const record: ToolRecord = {
+        id: update.id,
+        title: update.title ?? known?.title ?? update.id,
+        toolKind: known?.toolKind ?? "other",
+        status: update.status ?? known?.status ?? "in_progress",
+        input: known?.input,
+        output: update.rawOutput !== undefined ? update.rawOutput : known?.output,
+        content: update.content ?? known?.content ?? [],
+        ...((update.truncation ?? known?.truncation) && { truncation: (update.truncation ?? known?.truncation) as DiffTruncation }),
+        startedAt: known?.startedAt ?? now,
+      };
+      const next = { ...s, tools: { ...s.tools, [update.id]: record } };
+      return known ? next : withKey(next, (key) => ({ kind: "tool", key, id: update.id }));
+    }
+
+    case "commands":
+      return { ...s, commands: update.commands };
+    case "mode":
+      return s.modes ? { ...s, modes: { ...s.modes, current: update.modeId } } : s;
+    case "title":
+      return update.title.trim() ? { ...s, title: update.title } : s;
+    case "usage":
+      return { ...s, usage: { used: update.used, size: update.size } };
+    case "permission_resolved":
+      return s; // handled at the app level
+  }
+}
+
+// ---- app level ------------------------------------------------------------------
+
+export function setSessionList(app: AppState, sessions: readonly SessionSummary[]): AppState {
+  const sorted = [...sessions].sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : a.updatedAt > b.updatedAt ? -1 : 0));
+  return { ...app, sessions: sorted };
+}
+
+export function openSession(app: AppState, id: string, title?: string): AppState {
+  const existing = app.open[id];
+  const known = app.sessions.find((x) => x.id === id);
+  const base = existing ?? newSession(id, title ?? known?.title ?? "Untitled");
+  return { ...app, activeId: id, open: { ...app.open, [id]: base } };
+}
+
+/** Starts a load: history is about to be replayed, so start from a clean transcript. */
+export function beginReplay(app: AppState, id: string): AppState {
+  const existing = app.open[id] ?? newSession(id, app.sessions.find((x) => x.id === id)?.title);
+  // History is replayed in full, so drop what we had rather than merge into it.
+  const fresh: SessionState = { ...newSession(id, existing.title), modes: existing.modes, commands: existing.commands, replaying: true };
+  return { ...app, activeId: id, open: { ...app.open, [id]: fresh } };
+}
+
+export function endReplay(app: AppState, id: string): AppState {
+  const s = app.open[id];
+  return s ? { ...app, open: { ...app.open, [id]: { ...s, replaying: false } } } : app;
+}
+
+export function applyToSession(app: AppState, id: string, update: SessionUpdate, now: number): AppState {
+  if (update.kind === "permission_resolved") {
+    return { ...app, approvalsSettled: { ...app.approvalsSettled, [update.resolved.approvalId]: update.resolved } };
+  }
+  const s = app.open[id];
+  if (!s) return app; // an update for a session we are not showing
+  const next = applyUpdate(s, update, now);
+  const withTitle =
+    update.kind === "title"
+      ? { ...app, sessions: app.sessions.map((x) => (x.id === id ? { ...x, title: next.title } : x)) }
+      : app;
+  return { ...withTitle, open: { ...withTitle.open, [id]: next } };
+}
+
+export function setBusy(app: AppState, id: string, busy: boolean): AppState {
+  const s = app.open[id];
+  return s ? { ...app, open: { ...app.open, [id]: { ...s, busy } } } : app;
+}
+
+export function setModes(app: AppState, id: string, modes: ModeState | null): AppState {
+  const s = app.open[id];
+  return s && modes ? { ...app, open: { ...app.open, [id]: { ...s, modes } } } : app;
+}
+
+/** Adds the user's own message the moment it is sent, before the server echoes anything. */
+export function addLocalUserMessage(app: AppState, id: string, text: string): AppState {
+  const s = app.open[id];
+  if (!s) return app;
+  return { ...app, open: { ...app.open, [id]: withKey(s, (key) => ({ kind: "user", key, text })) } };
+}
+
+export function removeSession(app: AppState, id: string): AppState {
+  const { [id]: _gone, ...open } = app.open;
+  return {
+    ...app,
+    sessions: app.sessions.filter((s) => s.id !== id),
+    open,
+    activeId: app.activeId === id ? null : app.activeId,
+  };
+}
