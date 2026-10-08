@@ -687,3 +687,18 @@ async fn a_misspelled_web_auth_key_stops_startup_instead_of_being_ignored() {
     let stderr = std::fs::read_to_string(&log_path).unwrap();
     assert!(stderr.contains("session_idle_secs"), "got: {stderr}");
 }
+
+/// A login table makes this a web deployment, so the strict listen rules apply
+/// even with no other new flag: passwords must not cross the network in clear.
+#[tokio::test]
+async fn a_remote_bind_with_logins_and_no_tls_is_refused_at_startup() {
+    let hash = hash_with_cli("alice-pw").await;
+    let home = TempDir::new().unwrap();
+    write_config(home.path(), &[("alice", &hash)], "");
+    let port = free_port().await;
+    let mut child = spawn(home.path(), &format!("0.0.0.0:{port}"));
+    let status = timeout(IO_TIMEOUT, child.wait()).await.expect("drift did not exit").unwrap();
+    assert!(!status.success(), "must refuse to start");
+    let log = std::fs::read_to_string(home.path().join("drift-stderr.log")).unwrap_or_default();
+    assert!(log.contains("without TLS"), "got: {log}");
+}

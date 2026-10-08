@@ -254,6 +254,44 @@ pub struct ListenConfig {
     pub tls: bool,
     pub has_secret: bool,
     pub behind_trusted_proxy: bool,
+    /// Whether anything introduced with the web transport work is in play: the
+    /// bundled UI, a login table, TLS, a declared proxy, or an origin list.
+    /// When none is, this is the plain `--listen [--listen-secret]` invocation
+    /// that has always existed, and it keeps behaving as it always did.
+    pub web_features: bool,
+}
+
+/// The outcome of an accepted listen configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListenAssessment {
+    /// Loopback-only, or encrypted and authenticated.
+    Safe,
+    /// An established-style invocation that is exposed beyond this machine
+    /// without the protections the newer options provide. It is allowed -- it
+    /// always was -- but the operator must be told, loudly.
+    LegacyExposed { clear_text: bool, unauthenticated: bool },
+}
+
+impl ListenAssessment {
+    /// What to tell the operator at startup, if anything.
+    pub fn warning(&self, addr: &SocketAddr) -> Option<String> {
+        let Self::LegacyExposed { clear_text, unauthenticated } = *self else {
+            return None;
+        };
+        let mut problems = Vec::new();
+        if clear_text {
+            problems.push("traffic is unencrypted (plain ws://)");
+        }
+        if unauthenticated {
+            problems.push("there is no --listen-secret, so anyone who can reach the port can run tools on this machine");
+        }
+        Some(format!(
+            "listening on non-loopback address {addr}: {}. This is allowed for compatibility with \
+             earlier releases; use --tls-cert/--tls-key (or --tls-self-signed), or --trust-proxy \
+             behind a TLS-terminating proxy, plus --listen-secret, to protect it",
+            problems.join("; ")
+        ))
+    }
 }
 
 /// Why a listen configuration was refused.
@@ -282,22 +320,38 @@ pub fn is_loopback(addr: &SocketAddr) -> bool {
 /// Decides whether it is safe to start listening with this configuration.
 ///
 /// A loopback-only listener is always allowed -- it cannot be reached from
-/// another host, which is the historical `--listen 127.0.0.1:...` use. Any
-/// other address must be both encrypted (own TLS, or a declared trusted
-/// proxy in front) and authenticated. This returns an error instead of
-/// logging a warning because a warning at startup is routinely missed, and the
-/// failure mode here is a remotely reachable shell.
-pub fn check_listen_safety(cfg: &ListenConfig) -> Result<(), ListenSafetyError> {
+/// another host, which is the historical `--listen 127.0.0.1:...` use.
+///
+/// Beyond loopback, once any of the web transport options is in use the
+/// listener must be both encrypted (own TLS, or a declared trusted proxy in
+/// front) and authenticated, and anything less is an error rather than a
+/// warning: a warning at startup is routinely missed, and the failure mode is
+/// a remotely reachable shell.
+///
+/// A bare `--listen <non-loopback> [--listen-secret ...]` -- no option that
+/// did not exist before the web transport -- is the one thing that must keep
+/// working exactly as it did, so it is accepted and reported as
+/// [`ListenAssessment::LegacyExposed`] for the caller to warn about.
+pub fn check_listen_safety(cfg: &ListenConfig) -> Result<ListenAssessment, ListenSafetyError> {
     if is_loopback(&cfg.addr) {
-        return Ok(());
+        return Ok(ListenAssessment::Safe);
     }
-    if !cfg.tls && !cfg.behind_trusted_proxy {
+    let clear_text = !cfg.tls && !cfg.behind_trusted_proxy;
+    let unauthenticated = !cfg.has_secret;
+    if !cfg.web_features {
+        return Ok(if clear_text || unauthenticated {
+            ListenAssessment::LegacyExposed { clear_text, unauthenticated }
+        } else {
+            ListenAssessment::Safe
+        });
+    }
+    if clear_text {
         return Err(ListenSafetyError::RemoteWithoutTransportSecurity(cfg.addr));
     }
-    if !cfg.has_secret {
+    if unauthenticated {
         return Err(ListenSafetyError::RemoteWithoutAuth(cfg.addr));
     }
-    Ok(())
+    Ok(ListenAssessment::Safe)
 }
 
 #[cfg(test)]
@@ -525,18 +579,41 @@ mod tests {
 
     // ---- check_listen_safety --------------------------------------------
 
+    /// A configuration that uses the web transport options (the strict case).
     fn listen(addr: &str, tls: bool, secret: bool, proxy: bool) -> ListenConfig {
-        ListenConfig { addr: sa(addr), tls, has_secret: secret, behind_trusted_proxy: proxy }
+        ListenConfig {
+            addr: sa(addr),
+            tls,
+            has_secret: secret,
+            behind_trusted_proxy: proxy,
+            web_features: true,
+        }
+    }
+
+    /// The plain `--listen [--listen-secret]` invocation of earlier releases.
+    fn legacy(addr: &str, secret: bool) -> ListenConfig {
+        ListenConfig {
+            addr: sa(addr),
+            tls: false,
+            has_secret: secret,
+            behind_trusted_proxy: false,
+            web_features: false,
+        }
     }
 
     #[test]
     fn loopback_is_always_allowed_even_bare() {
-        assert!(check_listen_safety(&listen("127.0.0.1:8700", false, false, false)).is_ok());
-        assert!(check_listen_safety(&listen("[::1]:8700", false, false, false)).is_ok());
+        for web in [false, true] {
+            for a in ["127.0.0.1:8700", "[::1]:8700"] {
+                let mut c = listen(a, false, false, false);
+                c.web_features = web;
+                assert_eq!(check_listen_safety(&c), Ok(ListenAssessment::Safe), "{a} web={web}");
+            }
+        }
     }
 
     #[test]
-    fn remote_without_tls_or_proxy_is_refused() {
+    fn remote_without_tls_or_proxy_is_refused_once_web_options_are_used() {
         assert_eq!(
             check_listen_safety(&listen("0.0.0.0:8700", false, true, false)),
             Err(ListenSafetyError::RemoteWithoutTransportSecurity(sa("0.0.0.0:8700")))
@@ -553,12 +630,18 @@ mod tests {
 
     #[test]
     fn remote_with_tls_and_auth_is_allowed() {
-        assert!(check_listen_safety(&listen("0.0.0.0:8700", true, true, false)).is_ok());
+        assert_eq!(
+            check_listen_safety(&listen("0.0.0.0:8700", true, true, false)),
+            Ok(ListenAssessment::Safe)
+        );
     }
 
     #[test]
     fn remote_behind_declared_proxy_with_auth_is_allowed_without_own_tls() {
-        assert!(check_listen_safety(&listen("10.0.0.5:8700", false, true, true)).is_ok());
+        assert_eq!(
+            check_listen_safety(&listen("10.0.0.5:8700", false, true, true)),
+            Ok(ListenAssessment::Safe)
+        );
     }
 
     #[test]
@@ -567,6 +650,43 @@ mod tests {
             check_listen_safety(&listen("10.0.0.5:8700", false, false, true)),
             Err(ListenSafetyError::RemoteWithoutAuth(sa("10.0.0.5:8700")))
         );
+    }
+
+    #[test]
+    fn a_bare_legacy_remote_listen_still_starts_but_is_reported() {
+        assert_eq!(
+            check_listen_safety(&legacy("0.0.0.0:8700", true)),
+            Ok(ListenAssessment::LegacyExposed { clear_text: true, unauthenticated: false })
+        );
+        assert_eq!(
+            check_listen_safety(&legacy("0.0.0.0:8700", false)),
+            Ok(ListenAssessment::LegacyExposed { clear_text: true, unauthenticated: true })
+        );
+    }
+
+    #[test]
+    fn the_legacy_warning_names_every_problem_and_the_remedy() {
+        let both = ListenAssessment::LegacyExposed { clear_text: true, unauthenticated: true };
+        let w = both.warning(&sa("0.0.0.0:8700")).unwrap();
+        assert!(w.contains("0.0.0.0:8700") && w.contains("unencrypted"), "{w}");
+        assert!(w.contains("no --listen-secret"), "{w}");
+        assert!(w.contains("--tls-cert") && w.contains("--trust-proxy"), "{w}");
+
+        let only_clear =
+            ListenAssessment::LegacyExposed { clear_text: true, unauthenticated: false };
+        let w = only_clear.warning(&sa("0.0.0.0:8700")).unwrap();
+        assert!(w.contains("unencrypted") && !w.contains("no --listen-secret"), "{w}");
+        assert_eq!(ListenAssessment::Safe.warning(&sa("127.0.0.1:1")), None);
+    }
+
+    #[test]
+    fn using_any_web_option_turns_the_strict_rules_on() {
+        // Same address and credentials as the legacy case above; only the
+        // web_features flag differs.
+        let mut c = legacy("0.0.0.0:8700", true);
+        assert!(check_listen_safety(&c).is_ok());
+        c.web_features = true;
+        assert!(check_listen_safety(&c).is_err());
     }
 
     #[test]

@@ -53,15 +53,23 @@ async fn one_call_llm(call_id: &str, tool: &str, args: &Value) -> MockServer {
     mock
 }
 
+/// Diffs are off unless configured, so these tests (which are about the diffs)
+/// switch them on, unless `extra` sets `emit_file_diffs` itself.
 fn write_config(home: &std::path::Path, base_url: &str, extra: &str) {
+    let diffs = if extra.contains("emit_file_diffs") { "" } else { "emit_file_diffs: true\n" };
+    write_config_raw(home, base_url, &format!("{diffs}{extra}"));
+}
+
+/// The config exactly as given: no diffs setting unless `top` has one.
+fn write_config_raw(home: &std::path::Path, base_url: &str, top: &str) {
     let dir = home.join(".drift");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
         dir.join("config.yaml"),
         format!(
-            "default_provider: mock\nproviders:\n  mock:\n    type: openai-compatible\n    \
+            "{top}default_provider: mock\nproviders:\n  mock:\n    type: openai-compatible\n    \
              model: m\n    api_key: k\n    base_url: {base_url}\n\
-             permissions:\n  mode: bypass\n{extra}"
+             permissions:\n  mode: bypass\n"
         ),
     )
     .unwrap();
@@ -348,11 +356,7 @@ async fn turning_the_feature_off_restores_the_old_wire_exactly() {
     std::fs::write(&file, "before\n").unwrap();
     let args = json!({"path": file, "content": "after\n"});
     let mock = one_call_llm("call_off", "file_write", &args).await;
-    write_config(home.path(), &mock.uri(), "");
-    // config.yaml's top-level key, appended after the permissions block.
-    let mut yaml = std::fs::read_to_string(home.path().join(".drift/config.yaml")).unwrap();
-    yaml = format!("emit_file_diffs: false\n{yaml}");
-    std::fs::write(home.path().join(".drift/config.yaml"), yaml).unwrap();
+    write_config_raw(home.path(), &mock.uri(), "emit_file_diffs: false\n");
 
     let mut c = spawn(home.path(), false);
     c.initialize().await;
@@ -444,4 +448,54 @@ fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
         }
     }
     out
+}
+
+/// The compatibility guarantee: with no `emit_file_diffs` setting, the stream is
+/// the one clients saw before diffs existed, and no extra file is written.
+#[tokio::test]
+async fn with_nothing_configured_the_wire_and_the_session_directory_are_the_old_ones() {
+    let home = TempDir::new().unwrap();
+    let file = home.path().join("u.txt");
+    std::fs::write(&file, "before\n").unwrap();
+    let args = json!({"path": file, "content": "after\n"});
+    let mock = one_call_llm("call_unset", "file_write", &args).await;
+    write_config_raw(home.path(), &mock.uri(), "");
+
+    let mut c = spawn(home.path(), true);
+    c.initialize().await;
+    let session = c.new_session(home.path().to_str().unwrap()).await;
+    let update = c.prompt_and_get_completed_update(&session).await;
+    assert!(diff_block(&update).is_none(), "an unconfigured server must not send diff content");
+    assert_eq!(update["content"].as_array().unwrap().len(), 1, "just the text block, as before");
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "after\n",
+        "the write itself still happens"
+    );
+
+    let dirs: Vec<_> = walk(&home.path().join(".drift/sessions"));
+    assert!(
+        dirs.iter().any(|p| p.ends_with("messages.json")),
+        "sessions are still persisted: {dirs:?}"
+    );
+    assert!(
+        !dirs.iter().any(|p| p.ends_with("changes.jsonl")),
+        "no changes.jsonl may appear when diffs are off: {dirs:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_explicit_true_turns_diffs_on_for_a_stdio_server() {
+    let home = TempDir::new().unwrap();
+    let file = home.path().join("e.txt");
+    std::fs::write(&file, "before\n").unwrap();
+    let args = json!({"path": file, "content": "after\n"});
+    let mock = one_call_llm("call_on", "file_write", &args).await;
+    write_config_raw(home.path(), &mock.uri(), "emit_file_diffs: true\n");
+
+    let mut c = spawn(home.path(), false);
+    c.initialize().await;
+    let session = c.new_session(home.path().to_str().unwrap()).await;
+    let update = c.prompt_and_get_completed_update(&session).await;
+    assert!(diff_block(&update).is_some(), "an explicit true must enable diffs");
 }
