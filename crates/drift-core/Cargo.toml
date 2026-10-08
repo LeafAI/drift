@@ -3,6 +3,12 @@ name = "drift-core"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+# Exposes the storage conformance suite and the in-memory backend to other
+# crates' tests (a new SessionBackend implementation proves itself against the
+# same cases the filesystem one does). Not used by any shipped binary.
+test-support = []
+
 [dependencies]
 tokio = { workspace = true }
 tokio-util = { workspace = true }

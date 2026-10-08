@@ -16,6 +16,7 @@ pub mod permissions;
 pub mod persistence;
 pub mod plan;
 pub mod session;
+pub mod storage;
 pub mod web_app;
 pub mod web_gate;
 pub mod workflow;
@@ -32,6 +33,7 @@ pub use persistence::{
 };
 pub use plan::{PlanItem, PlanItemStatus, PlanOp};
 pub use session::{NudgeCondition, NudgeConfig, Session, SessionManager, SessionTokenUsage};
+pub use storage::{FsBackend, LoadedMessages, SessionBackend, SessionStorage};
 pub use workflow::{WorkflowDefinition, WorkflowEngine, WorkflowLoader, WorkflowSource};
 pub use workflow_validation::validate_workflow;
 
