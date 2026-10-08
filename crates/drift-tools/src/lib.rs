@@ -251,6 +251,30 @@ pub trait Tool: Sync + Send {
     ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
         self.execute_with_permissions(input, permissions, ctx)
     }
+
+    /// Executes the tool and also reports the file change it made, if any.
+    ///
+    /// The returned JSON is *exactly* what [`Tool::execute_with_progress`]
+    /// returns -- it is what the model reads, and attaching a change to it
+    /// must never alter it. The [`FileChange`] is a side report for a client
+    /// that wants to render a diff -- already size-capped, see [`ChangeReport`];
+    /// it is `None` for every tool that does not modify a file, which is why this defaults to delegating and reporting
+    /// nothing: existing tools and plugins are unaffected.
+    ///
+    /// A tool that does override this must still do exactly what `execute`
+    /// does. If it cannot capture the change (an unreadable previous version,
+    /// say) it returns `None` rather than guessing. [`ChangeReport`] is
+    /// already size-capped, so nothing downstream holds a large file's text.
+    fn execute_reporting_change(
+        &self,
+        input: &serde_json::Value,
+        permissions: Option<&PermissionSet>,
+        ctx: &SessionContext,
+        progress: Option<ProgressSink<'_>>,
+    ) -> Result<(serde_json::Value, Option<ChangeReport>), Box<dyn std::error::Error + Send + Sync>>
+    {
+        self.execute_with_progress(input, permissions, ctx, progress).map(|v| (v, None))
+    }
 }
 
 #[derive(Error, Debug)]
@@ -285,6 +309,7 @@ pub struct ToolOutput {
 }
 
 pub mod client_tools;
+pub mod file_change;
 pub mod hooks_config;
 pub mod hooks_engine;
 pub mod mcp_client;
@@ -297,6 +322,9 @@ pub mod user_prompt;
 pub use client_tools::{
     CANONICAL_CLIENT_TOOLS, CanonicalClientTool, ClientCapabilityGate, ClientExtTool,
     ClientToolInvoker, canonical_client_tool, canonical_client_tool_schema, parse_client_ext_tools,
+};
+pub use file_change::{
+    ChangeRecorder, ChangeReport, FileChange, MAX_DIFF_SIDE_BYTES, PreImage, pre_image,
 };
 pub use mcp_client::{McpClientManager, McpClientProvider, McpError, McpToolInfo};
 pub use mcp_config::{
@@ -334,12 +362,16 @@ pub struct ToolRegistry {
     tools: std::collections::BTreeMap<String, Box<dyn Tool + Sync + Send>>,
     permissions: Option<PermissionSet>,
     canonicalize_paths: bool,
+    /// File changes made by tools run through this registry, held until the
+    /// call's completion is announced. See [`ChangeRecorder`].
+    changes: std::sync::Arc<ChangeRecorder>,
 }
 
 impl ToolRegistry {
     pub fn new() -> Self {
         Self {
             tools: std::collections::BTreeMap::new(),
+            changes: std::sync::Arc::default(),
             permissions: None,
             canonicalize_paths: false,
         }
@@ -430,13 +462,53 @@ impl ToolRegistry {
         ctx: &SessionContext,
         progress: Option<ProgressSink<'_>>,
     ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+        self.execute_checked_detailed(name, input, check_set, ctx, progress).map(|(value, _)| value)
+    }
+
+    /// Like [`execute_checked_with_progress`](Self::execute_checked_with_progress)
+    /// but also returns the [`ChangeReport`] a file-modifying tool made, if any.
+    ///
+    /// This is the one place a tool is authorized and run; the other
+    /// `execute_checked*` methods wrap it and drop the change, so the checks a
+    /// call goes through are the same whichever entry point a caller uses. The
+    /// JSON half of the result is identical to what they return.
+    pub fn execute_checked_detailed(
+        &self,
+        name: &str,
+        input: &serde_json::Value,
+        check_set: Option<&PermissionSet>,
+        ctx: &SessionContext,
+        progress: Option<ProgressSink<'_>>,
+    ) -> Result<(serde_json::Value, Option<ChangeReport>), Box<dyn std::error::Error + Send + Sync>>
+    {
         let tool = self.get(name).ok_or_else(|| {
             Box::new(ToolError::ToolNotFound(name.to_string()))
                 as Box<dyn std::error::Error + Send + Sync>
         })?;
         self.check_tool_permissions_with(name, input, check_set, ctx)
             .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
-        tool.execute_with_progress(input, self.permissions.as_ref(), ctx, progress)
+        // With reporting off the tool runs exactly as it always did: nothing is
+        // read before a write, so the feature costs nothing when unused.
+        if !self.changes.is_enabled() {
+            let value =
+                tool.execute_with_progress(input, self.permissions.as_ref(), ctx, progress)?;
+            return Ok((value, None));
+        }
+        let (value, change) =
+            tool.execute_reporting_change(input, self.permissions.as_ref(), ctx, progress)?;
+        // Recorded here, in the one place every execution path runs a tool, so
+        // the callers (aisdk's inline pass, the hooks path, the ask path) need
+        // no knowledge of it. Held for whoever announces the call's completion.
+        if let Some(report) = &change {
+            self.changes.record(&ctx.session_id.0, name, input, report.clone());
+        }
+        Ok((value, change))
+    }
+
+    /// The file changes this registry's tools have made and not yet had
+    /// announced.
+    pub fn changes(&self) -> &std::sync::Arc<ChangeRecorder> {
+        &self.changes
     }
 
     /// Returns the permissions a tool requires for `input`, or an empty vec when

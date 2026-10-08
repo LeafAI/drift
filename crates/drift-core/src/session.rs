@@ -1047,6 +1047,44 @@ impl SessionManager {
         Ok(())
     }
 
+    /// Records a file-change record to the session's `changes.jsonl`.
+    /// Silently succeeds if persistence is not configured for this session.
+    pub async fn record_change(
+        &self,
+        id: &SessionId,
+        record: serde_json::Value,
+    ) -> Result<(), CoreError> {
+        let store = {
+            let sessions = self.sessions.read().await;
+            let session =
+                sessions.get(id).ok_or_else(|| CoreError::SessionNotFound(id.0.clone()))?;
+            session.store.clone()
+        };
+        if let Some(store) = store {
+            let persist_guard = self.persist_guard(id).await;
+            let _held = persist_guard.lock().await;
+            Self::persist_blocking(move || store.append_change(&record)).await?;
+        }
+        Ok(())
+    }
+
+    /// Every file-change record persisted for `id`, oldest first. Empty when
+    /// the session has no store or no changes. Reads the store directly (and
+    /// does not require the session to be loaded) so replaying history never
+    /// fails because of it.
+    pub async fn load_changes(&self, id: &SessionId) -> Vec<serde_json::Value> {
+        let store = {
+            let sessions = self.sessions.read().await;
+            sessions.get(id).and_then(|s| s.store.clone())
+        };
+        match store {
+            Some(store) => {
+                tokio::task::spawn_blocking(move || store.load_changes()).await.unwrap_or_default()
+            }
+            None => Vec::new(),
+        }
+    }
+
     /// Records a provider I/O event to the session's persistent store.
     /// Silently succeeds if persistence is not configured for this session.
     pub async fn record_io_event(

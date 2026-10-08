@@ -1,6 +1,9 @@
 //! File operation tools for the Drift AI agent.
 
-use crate::{Tool, ToolError, fs_read_perm, fs_write_perm, normalize_path_lexically, resolve_path};
+use crate::{
+    ChangeReport, FileChange, Tool, ToolError, fs_read_perm, fs_write_perm,
+    normalize_path_lexically, pre_image, resolve_path,
+};
 use drift_core::SessionContext;
 use drift_core::permissions::{Permission, PermissionSet};
 use glob::glob;
@@ -217,6 +220,74 @@ impl Tool for FileDeleteTool {
 /// Appends content to a file at the given path.
 pub struct FileAppendTool;
 
+impl FileAppendTool {
+    /// The one implementation behind both `execute` and
+    /// `execute_reporting_change`, so they cannot drift apart. `capture`
+    /// says whether the caller wants the change reported; the previous
+    /// content is only read when it does, so the plain `execute` path does
+    /// exactly the I/O it always did.
+    fn run(
+        input: &serde_json::Value,
+        ctx: &SessionContext,
+        capture: bool,
+    ) -> Result<(serde_json::Value, Option<ChangeReport>), Box<dyn std::error::Error + Send + Sync>>
+    {
+        let path = input["path"]
+            .as_str()
+            .ok_or_else(|| ToolError::InvalidInput("missing 'path' field".into()))?;
+
+        let content = input["content"]
+            .as_str()
+            .ok_or_else(|| ToolError::InvalidInput("missing 'content' field".into()))?;
+
+        let path = resolve_path(ctx, path);
+        let path = path.as_path();
+
+        if path.is_dir() {
+            return Err(Box::new(ToolError::ExecutionError(format!(
+                "path is a directory, not a file: {}",
+                path.display()
+            ))));
+        }
+
+        // Looked at just before appending. This is the one tool where the report
+        // is derived (previous text + appended text) rather than read back:
+        // another process appending in the instant between the look and the
+        // write would make the report miss its bytes. Reading back afterwards
+        // would double the I/O and still race, so the derivation is the honest
+        // choice.
+        let before = capture.then(|| pre_image(path));
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                ToolError::ExecutionError(format!(
+                    "failed to create parent directories for {}: {}",
+                    path.display(),
+                    e
+                ))
+            })?;
+        }
+
+        use std::io::Write;
+        let mut file =
+            std::fs::OpenOptions::new().create(true).append(true).open(path).map_err(|e| {
+                ToolError::ExecutionError(format!("failed to open {}: {}", path.display(), e))
+            })?;
+
+        file.write_all(content.as_bytes()).map_err(|e| {
+            ToolError::ExecutionError(format!("failed to append to {}: {}", path.display(), e))
+        })?;
+
+        let change = before.and_then(|pre| pre.report_append(path, content));
+        Ok((
+            serde_json::json!({
+                "path": path.display().to_string(),
+                "bytes_appended": content.len()
+            }),
+            change,
+        ))
+    }
+}
+
 impl Tool for FileAppendTool {
     fn name(&self) -> &str {
         "file_append"
@@ -258,48 +329,18 @@ impl Tool for FileAppendTool {
         input: &serde_json::Value,
         ctx: &SessionContext,
     ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
-        let path = input["path"]
-            .as_str()
-            .ok_or_else(|| ToolError::InvalidInput("missing 'path' field".into()))?;
+        FileAppendTool::run(input, ctx, false).map(|(value, _)| value)
+    }
 
-        let content = input["content"]
-            .as_str()
-            .ok_or_else(|| ToolError::InvalidInput("missing 'content' field".into()))?;
-
-        let path = resolve_path(ctx, path);
-        let path = path.as_path();
-
-        if path.is_dir() {
-            return Err(Box::new(ToolError::ExecutionError(format!(
-                "path is a directory, not a file: {}",
-                path.display()
-            ))));
-        }
-
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                ToolError::ExecutionError(format!(
-                    "failed to create parent directories for {}: {}",
-                    path.display(),
-                    e
-                ))
-            })?;
-        }
-
-        use std::io::Write;
-        let mut file =
-            std::fs::OpenOptions::new().create(true).append(true).open(path).map_err(|e| {
-                ToolError::ExecutionError(format!("failed to open {}: {}", path.display(), e))
-            })?;
-
-        file.write_all(content.as_bytes()).map_err(|e| {
-            ToolError::ExecutionError(format!("failed to append to {}: {}", path.display(), e))
-        })?;
-
-        Ok(serde_json::json!({
-            "path": path.display().to_string(),
-            "bytes_appended": content.len()
-        }))
+    fn execute_reporting_change(
+        &self,
+        input: &serde_json::Value,
+        _permissions: Option<&PermissionSet>,
+        ctx: &SessionContext,
+        _progress: Option<crate::ProgressSink<'_>>,
+    ) -> Result<(serde_json::Value, Option<ChangeReport>), Box<dyn std::error::Error + Send + Sync>>
+    {
+        FileAppendTool::run(input, ctx, true)
     }
 }
 
@@ -594,67 +635,18 @@ impl Tool for FileExistsTool {
 /// Edits a file by replacing a range of lines with new content.
 pub struct FileEditTool;
 
-impl Tool for FileEditTool {
-    fn name(&self) -> &str {
-        "file_edit"
-    }
-
-    fn description(&self) -> &str {
-        "Edits a file by pattern matching (preferred) or line range. PRIMARY: provide old_string + new_string — old_string must be unique unless replace_all is true. FALLBACK: provide start_line/end_line/content for line-based edits."
-    }
-
-    fn required_permissions(
-        &self,
+impl FileEditTool {
+    /// The one implementation behind both `execute` and
+    /// `execute_reporting_change`, so they cannot drift apart. `capture`
+    /// says whether the caller wants the change reported; the previous
+    /// content is only read when it does, so the plain `execute` path does
+    /// exactly the I/O it always did.
+    fn run(
         input: &serde_json::Value,
         ctx: &SessionContext,
-    ) -> Vec<Permission> {
-        fs_write_perm(input, "path", ctx)
-    }
-
-    fn parameters_schema(&self) -> schemars::Schema {
-        serde_json::from_value(serde_json::json!({
-            "type": "object",
-            "properties": {
-                "path": {
-                    "type": "string",
-                    "description": "Path to the file to edit"
-                },
-                "start_line": {
-                    "type": "integer",
-                    "description": "Start line number (1-based, inclusive). Use with end_line/content for line-based edits."
-                },
-                "end_line": {
-                    "type": "integer",
-                    "description": "End line number (1-based, inclusive). Use with start_line/content for line-based edits."
-                },
-                "content": {
-                    "type": "string",
-                    "description": "New content for line-based mode."
-                },
-                "old_string": {
-                    "type": "string",
-                    "description": "Exact text to find and replace. Must match uniquely unless replace_all is true."
-                },
-                "new_string": {
-                    "type": "string",
-                    "description": "Replacement text (use empty string to delete)."
-                },
-                "replace_all": {
-                    "type": "boolean",
-                    "description": "Replace all occurrences of old_string. Default false."
-                }
-            },
-            "required": ["path"],
-            "additionalProperties": false
-        }))
-        .unwrap()
-    }
-
-    fn execute(
-        &self,
-        input: &serde_json::Value,
-        ctx: &SessionContext,
-    ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+        capture: bool,
+    ) -> Result<(serde_json::Value, Option<ChangeReport>), Box<dyn std::error::Error + Send + Sync>>
+    {
         let path = input["path"]
             .as_str()
             .ok_or_else(|| ToolError::InvalidInput("missing 'path' field".into()))?;
@@ -718,11 +710,18 @@ impl Tool for FileEditTool {
                 ToolError::ExecutionError(format!("failed to write {}: {}", path.display(), e))
             })?;
 
-            return Ok(serde_json::json!({
-                "path": path.display().to_string(),
-                "mode": "pattern",
-                "replacements": if replace_all { occurrences.len() } else { 1 }
-            }));
+            let change = capture.then(|| {
+                FileChange { path: path.to_path_buf(), old: Some(file_content), new: new_content }
+                    .into_report()
+            });
+            return Ok((
+                serde_json::json!({
+                    "path": path.display().to_string(),
+                    "mode": "pattern",
+                    "replacements": if replace_all { occurrences.len() } else { 1 }
+                }),
+                change,
+            ));
         }
 
         // ── Line-based mode (existing logic) ───────────────────────
@@ -790,15 +789,98 @@ impl Tool for FileEditTool {
             ToolError::ExecutionError(format!("failed to write {}: {}", path.display(), e))
         })?;
 
-        Ok(serde_json::json!({
-            "path": path.display().to_string(),
-            "start_line": start_line,
-            "end_line": end_line,
-            "actual_end_line": std::cmp::min(end_line, total_lines),
-            "total_lines_before": total_lines,
-            "total_lines_after": lines.len(),
-            "edited": true
+        let change = capture.then(|| {
+            FileChange { path: path.to_path_buf(), old: Some(file_content), new: new_content }
+                .into_report()
+        });
+        Ok((
+            serde_json::json!({
+                "path": path.display().to_string(),
+                "start_line": start_line,
+                "end_line": end_line,
+                "actual_end_line": std::cmp::min(end_line, total_lines),
+                "total_lines_before": total_lines,
+                "total_lines_after": lines.len(),
+                "edited": true
+            }),
+            change,
+        ))
+    }
+}
+
+impl Tool for FileEditTool {
+    fn name(&self) -> &str {
+        "file_edit"
+    }
+
+    fn description(&self) -> &str {
+        "Edits a file by pattern matching (preferred) or line range. PRIMARY: provide old_string + new_string — old_string must be unique unless replace_all is true. FALLBACK: provide start_line/end_line/content for line-based edits."
+    }
+
+    fn required_permissions(
+        &self,
+        input: &serde_json::Value,
+        ctx: &SessionContext,
+    ) -> Vec<Permission> {
+        fs_write_perm(input, "path", ctx)
+    }
+
+    fn parameters_schema(&self) -> schemars::Schema {
+        serde_json::from_value(serde_json::json!({
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Path to the file to edit"
+                },
+                "start_line": {
+                    "type": "integer",
+                    "description": "Start line number (1-based, inclusive). Use with end_line/content for line-based edits."
+                },
+                "end_line": {
+                    "type": "integer",
+                    "description": "End line number (1-based, inclusive). Use with start_line/content for line-based edits."
+                },
+                "content": {
+                    "type": "string",
+                    "description": "New content for line-based mode."
+                },
+                "old_string": {
+                    "type": "string",
+                    "description": "Exact text to find and replace. Must match uniquely unless replace_all is true."
+                },
+                "new_string": {
+                    "type": "string",
+                    "description": "Replacement text (use empty string to delete)."
+                },
+                "replace_all": {
+                    "type": "boolean",
+                    "description": "Replace all occurrences of old_string. Default false."
+                }
+            },
+            "required": ["path"],
+            "additionalProperties": false
         }))
+        .unwrap()
+    }
+
+    fn execute(
+        &self,
+        input: &serde_json::Value,
+        ctx: &SessionContext,
+    ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+        FileEditTool::run(input, ctx, false).map(|(value, _)| value)
+    }
+
+    fn execute_reporting_change(
+        &self,
+        input: &serde_json::Value,
+        _permissions: Option<&PermissionSet>,
+        ctx: &SessionContext,
+        _progress: Option<crate::ProgressSink<'_>>,
+    ) -> Result<(serde_json::Value, Option<ChangeReport>), Box<dyn std::error::Error + Send + Sync>>
+    {
+        FileEditTool::run(input, ctx, true)
     }
 }
 

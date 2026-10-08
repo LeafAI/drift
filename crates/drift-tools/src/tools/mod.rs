@@ -1,6 +1,8 @@
 pub mod claude;
 pub mod directory;
 pub mod file;
+#[cfg(test)]
+mod file_change_tests;
 pub mod file_ops;
 pub mod media;
 pub mod plugin_tools;
