@@ -27,6 +27,11 @@ const WAIT: Duration = Duration::from_secs(25);
 
 /// A path inside the project the server runs in. Tool paths are resolved against
 /// the session's working directory, so a bare name lands in the project.
+fn project_dir_placeholder() -> String {
+    // Resolved by the server against its own working directory.
+    ".".to_string()
+}
+
 fn project_path(name: &str) -> String {
     name.to_string()
 }
@@ -144,6 +149,15 @@ impl wiremock::Respond for Script {
 /// Like [`rig`], but the model makes the scripted tool calls (in `bypass` mode so
 /// nothing prompts), against a project directory the test controls.
 async fn scripted_rig(calls: Vec<(String, Value)>, final_reply: &str) -> (Rig, PathBuf) {
+    scripted_rig_in_mode(calls, final_reply, "bypass").await
+}
+
+/// [`scripted_rig`] with a chosen permission mode (`ask` makes tool calls prompt).
+async fn scripted_rig_in_mode(
+    calls: Vec<(String, Value)>,
+    final_reply: &str,
+    mode: &str,
+) -> (Rig, PathBuf) {
     let mock = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/chat/completions"))
@@ -159,7 +173,7 @@ async fn scripted_rig(calls: Vec<(String, Value)>, final_reply: &str) -> (Rig, P
         dir.join("config.yaml"),
         format!(
             "default_provider: mock\nproviders:\n  mock:\n    type: openai-compatible\n    model: m\n    \
-             api_key: k\n    base_url: {}\npermissions:\n  mode: bypass\n",
+             api_key: k\n    base_url: {}\npermissions:\n  mode: {mode}\n  allow: []\n  deny: []\n",
             mock.uri()
         ),
     )
@@ -805,6 +819,356 @@ browser_test!(file_content_that_looks_like_markup_is_shown_as_text_in_the_diff, 
         );
         let shown = js(&tab, "document.querySelector('.changes .diff').textContent");
         assert!(shown.as_str().unwrap().contains("<script>window.__pwned=2</script>"), "{shown}");
+    })
+    .await
+    .unwrap();
+});
+
+// ---------------------------------------------------------------------------
+// The approval dialog
+// ---------------------------------------------------------------------------
+
+/// True once the approval dialog is on screen.
+const DIALOG: &str = "!!document.querySelector('.dialog')";
+
+fn start_session(tab: &Tab) {
+    wait_for(tab, "the connection", "!document.querySelector('.banner')");
+    tab.wait_for_element("button.new").unwrap().click().unwrap();
+    wait_for(tab, "a session", "!!document.querySelector('textarea:not([disabled])')");
+}
+
+browser_test!(
+    an_ask_mode_tool_call_shows_a_dialog_and_nothing_runs_until_a_choice_is_made,
+    |chrome| {
+        let (r, project) = scripted_rig_in_mode(
+            vec![("file_write".into(), json!({"path": "made.txt", "content": "hello\n"}))],
+            "finished",
+            "ask",
+        )
+        .await;
+        let url = format!("http://{}/", r.addr);
+        tokio::task::spawn_blocking(move || {
+        let (browser, _profile) = launch(chrome);
+        let tab = open(&browser, &url);
+        start_session(&tab);
+        type_and_send(&tab, "make a file");
+        wait_for(&tab, "the approval dialog", DIALOG);
+
+        // What is being approved is on screen, exactly.
+        assert_eq!(js(&tab, "document.querySelector('.dialog h2').textContent"), json!("Permission requested"));
+        let what = js(&tab, "document.querySelector('.dialog').textContent");
+        assert!(what.as_str().unwrap().contains("file_write"), "{what}");
+        assert!(what.as_str().unwrap().contains("made.txt"), "the target must be visible: {what}");
+        assert_eq!(js(&tab, "document.querySelectorAll('.dialog .choice').length"), json!(4));
+        let options = js(&tab, "[...document.querySelectorAll('.dialog .choice')].map(b => b.dataset.option).join(',')");
+        assert_eq!(options, json!("allow-once,allow-always,reject-once,reject-always"));
+
+        // Nothing has run, and the page behind is not interactive.
+        std::thread::sleep(Duration::from_millis(700));
+        assert!(!project.join("made.txt").exists(), "the call ran before anyone approved it");
+        assert_eq!(js(&tab, "document.querySelector('.layer').inert"), json!(true));
+        // Nothing is pre-focused: focus is on the dialog, not on a button.
+        assert_eq!(js(&tab, "document.activeElement === document.querySelector('.dialog')"), json!(true));
+        assert_eq!(js(&tab, "document.activeElement.tagName"), json!("DIV"));
+
+        // Allow once: the call runs and the turn finishes.
+        tab.find_element(".dialog .choice[data-option='allow-once']").unwrap().click().unwrap();
+        wait_for(&tab, "the reply", "document.querySelector('.msg.assistant .md')?.textContent.includes('finished')");
+        assert_eq!(std::fs::read_to_string(project.join("made.txt")).unwrap(), "hello\n");
+        assert_eq!(js(&tab, "!!document.querySelector('.dialog')"), json!(false), "dialog should be gone");
+        assert_eq!(js(&tab, "document.querySelector('.layer').inert"), json!(false));
+    })
+    .await
+    .unwrap();
+    }
+);
+
+browser_test!(rejecting_with_a_reason_stops_the_call_and_gives_the_model_the_reason, |chrome| {
+    let (r, project) = scripted_rig_in_mode(
+        vec![("file_write".into(), json!({"path": "nope.txt", "content": "x"}))],
+        "ok, not doing that",
+        "ask",
+    )
+    .await;
+    let url = format!("http://{}/", r.addr);
+    tokio::task::spawn_blocking(move || {
+        let (browser, _profile) = launch(chrome);
+        let tab = open(&browser, &url);
+        start_session(&tab);
+        type_and_send(&tab, "write it");
+        wait_for(&tab, "the approval dialog", DIALOG);
+        tab.wait_for_element(".dialog .note-field textarea").unwrap().click().unwrap();
+        tab.type_str("use the other directory").unwrap();
+        tab.find_element(".dialog .choice[data-option='reject-once']").unwrap().click().unwrap();
+        wait_for(
+            &tab,
+            "the reply",
+            "document.querySelector('.msg.assistant .md')?.textContent.includes('not doing that')",
+        );
+        assert!(!project.join("nope.txt").exists(), "a rejected call ran anyway");
+        // The reason reached the model as part of the tool result.
+        let tool_text = js(
+            &tab,
+            "[...document.querySelectorAll('.tool pre')].map(p => p.textContent).join(' ')",
+        );
+        assert!(
+            tool_text.as_str().unwrap().contains("use the other directory"),
+            "the reason was lost: {tool_text}"
+        );
+    })
+    .await
+    .unwrap();
+});
+
+browser_test!(keys_cannot_answer_the_dialog_enter_space_and_escape_do_nothing, |chrome| {
+    let (r, project) = scripted_rig_in_mode(
+        vec![("file_write".into(), json!({"path": "guarded.txt", "content": "x"}))],
+        "done",
+        "ask",
+    )
+    .await;
+    let url = format!("http://{}/", r.addr);
+    tokio::task::spawn_blocking(move || {
+        let (browser, _profile) = launch(chrome);
+        let tab = open(&browser, &url);
+        start_session(&tab);
+        // Keep typing while the dialog appears: the keystrokes of someone mid-sentence.
+        type_and_send(&tab, "write it");
+        wait_for(&tab, "the approval dialog", DIALOG);
+
+        // Focus is on the dialog itself. These are delivered to it as keyboard
+        // events dispatched from script rather than as real key presses: Chrome
+        // 147's headless mode answers a *real* Enter on a focused non-editable
+        // element with tens of thousands of keydowns (reproducible on a bare
+        // page with no drift code at all), which would hang the browser, not
+        // test the dialog. The dialog has no default action for these keys, so
+        // what is under test -- that nothing in the page turns one into an
+        // answer -- is the same.
+        assert_eq!(js(&tab, "document.activeElement === document.querySelector('.dialog')"), json!(true));
+        let outcome = js(&tab, r#"(() => {
+          const d = document.querySelector('.dialog');
+          const sent = [];
+          for (const [key, code] of [['Enter','Enter'], [' ','Space'], ['Escape','Escape'], ['Enter','NumpadEnter'], ['y','KeyY'], ['a','KeyA'], ['Y','KeyY']]) {
+            const ev = new KeyboardEvent('keydown', { key, code, bubbles: true, cancelable: true });
+            d.dispatchEvent(ev);
+            d.dispatchEvent(new KeyboardEvent('keyup', { key, code, bubbles: true, cancelable: true }));
+            sent.push(key);
+          }
+          return sent.length;
+        })()"#);
+        assert_eq!(outcome, json!(7));
+        std::thread::sleep(Duration::from_millis(800));
+        assert_eq!(js(&tab, DIALOG), json!(true), "a key press dismissed the dialog");
+        assert!(!project.join("guarded.txt").exists(), "a key press approved the call");
+
+        // Tab is trapped. With focus on the last button, Tab must wrap to the first
+        // control; with focus on the first, Shift+Tab must wrap to the last.
+        js(&tab, r#"(() => {
+          const els = [...document.querySelectorAll('.dialog button, .dialog textarea')];
+          window.__first = els[0]; window.__last = els[els.length - 1];
+          window.__last.focus();
+          return els.length;
+        })()"#);
+        js(&tab, "window.__last.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true })); 1");
+        assert_eq!(js(&tab, "document.activeElement === window.__first"), json!(true), "Tab did not wrap forwards");
+        js(&tab, "window.__first.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', shiftKey: true, bubbles: true, cancelable: true })); 1");
+        assert_eq!(js(&tab, "document.activeElement === window.__last"), json!(true), "Shift+Tab did not wrap backwards");
+        assert_eq!(js(&tab, "document.querySelector('.dialog').contains(document.activeElement)"), json!(true));
+
+        // A real, trusted click is the only thing that answers.
+        tab.find_element(".dialog .choice[data-option='reject-once']").unwrap().click().unwrap();
+        wait_for(&tab, "the dialog to close", "!document.querySelector('.dialog')");
+        assert!(!project.join("guarded.txt").exists(), "a rejected call ran");
+    })
+    .await
+    .unwrap();
+});
+
+browser_test!(an_ask_user_question_is_shown_as_a_question_with_neutral_answers, |chrome| {
+    let (r, _project) = scripted_rig_in_mode(
+        vec![("ask_user".into(), json!({"question": "Which colour?", "options": ["Red", "Blue"]}))],
+        "noted",
+        "ask",
+    )
+    .await;
+    let url = format!("http://{}/", r.addr);
+    tokio::task::spawn_blocking(move || {
+        let (browser, _profile) = launch(chrome);
+        let tab = open(&browser, &url);
+        start_session(&tab);
+        type_and_send(&tab, "ask me something");
+        wait_for(&tab, "the dialog", DIALOG);
+        assert_eq!(
+            js(&tab, "document.querySelector('.dialog h2').textContent"),
+            json!("drift is asking")
+        );
+        assert_eq!(
+            js(&tab, "document.querySelector('.dialog .q').textContent"),
+            json!("Which colour?")
+        );
+        let labels = js(
+            &tab,
+            "[...document.querySelectorAll('.dialog .choice')].map(b => b.textContent).join('|')",
+        );
+        assert_eq!(labels, json!("Red|Blue"));
+        // drift marks question answers allow_once; they must not look like "Allow".
+        assert_eq!(js(&tab, "document.querySelectorAll('.dialog .choice.allow').length"), json!(0));
+        assert_eq!(
+            js(&tab, "document.querySelectorAll('.dialog .choice.neutral').length"),
+            json!(2)
+        );
+        tab.find_element(".dialog .choice[data-option='opt-1']").unwrap().click().unwrap();
+        wait_for(
+            &tab,
+            "the reply",
+            "document.querySelector('.msg.assistant .md')?.textContent.includes('noted')",
+        );
+        // The model received the chosen answer.
+        let tools = js(
+            &tab,
+            "[...document.querySelectorAll('.tool pre')].map(p => p.textContent).join(' ')",
+        );
+        assert!(
+            tools.as_str().unwrap().contains("Blue"),
+            "the model should have been told 'Blue': {tools}"
+        );
+    })
+    .await
+    .unwrap();
+});
+
+browser_test!(a_prompt_answered_in_a_second_tab_closes_in_the_first_and_says_so, |chrome| {
+    let (r, project) = scripted_rig_in_mode(
+        vec![("file_write".into(), json!({"path": "two-tabs.txt", "content": "x\n"}))],
+        "done",
+        "ask",
+    )
+    .await;
+    let url = format!("http://{}/", r.addr);
+    tokio::task::spawn_blocking(move || {
+        let (browser, _profile) = launch(chrome);
+        let first = open(&browser, &url);
+        start_session(&first);
+        let session = js(
+            &first,
+            "document.querySelector('.sessions li.active button.session').dataset.session",
+        );
+        let session = session.as_str().unwrap().to_string();
+        // A second tab (the same person, another device) opens the same session.
+        let second = open(&browser, &url);
+        wait_for(&second, "the second tab's connection", "!document.querySelector('.banner')");
+        wait_for(&second, "the session list", "!!document.querySelector('button.session')");
+        second.activate().unwrap();
+        second
+            .find_element(&format!("button.session[data-session='{session}']"))
+            .unwrap()
+            .click()
+            .unwrap();
+        wait_for(
+            &second,
+            "the session to load",
+            "!!document.querySelector('textarea:not([disabled])')",
+        );
+
+        // Clicks and key presses only reach the tab that is in front.
+        first.activate().unwrap();
+        type_and_send(&first, "write it");
+        // Both tabs are asked the same question.
+        wait_for(&first, "the dialog in the first tab", DIALOG);
+        wait_for(&second, "the dialog in the second tab", DIALOG);
+        let id1 = js(&first, "document.querySelector('.dialog').dataset.approval");
+        let id2 = js(&second, "document.querySelector('.dialog').dataset.approval");
+        assert_eq!(id1, id2, "both tabs must be shown the same approval");
+        assert!(!id1.as_str().unwrap().is_empty());
+
+        // The second tab answers.
+        second.activate().unwrap();
+        second.find_element(".dialog .choice[data-option='allow-once']").unwrap().click().unwrap();
+
+        // The first tab's dialog closes by itself, and tells the person why.
+        wait_for(&first, "the first tab's dialog to close", "!document.querySelector('.dialog')");
+        wait_for(&first, "the notice", "!!document.querySelector('.notice')");
+        let notice = js(&first, "document.querySelector('.notice').textContent");
+        assert!(notice.as_str().unwrap().contains("another device"), "{notice}");
+        assert!(notice.as_str().unwrap().contains("Allow once"), "{notice}");
+        // The call ran exactly once, as the second tab decided.
+        wait_for(
+            &first,
+            "the reply",
+            "document.querySelector('.msg.assistant .md')?.textContent.includes('done')",
+        );
+        assert_eq!(std::fs::read_to_string(project.join("two-tabs.txt")).unwrap(), "x\n");
+    })
+    .await
+    .unwrap();
+});
+
+browser_test!(a_command_is_shown_exactly_as_it_will_run_and_marked_risky, |chrome| {
+    let command = "echo 'a b' && ls -la /tmp | head -3";
+    let (r, project) = scripted_rig_in_mode(
+        vec![("shell_exec".into(), json!({"command": command, "cwd": project_dir_placeholder()}))],
+        "ran",
+        "ask",
+    )
+    .await;
+    let url = format!("http://{}/", r.addr);
+    tokio::task::spawn_blocking(move || {
+        let _keep = &project;
+        let (browser, _profile) = launch(chrome);
+        let tab = open(&browser, &url);
+        start_session(&tab);
+        type_and_send(&tab, "run it");
+        wait_for(&tab, "the dialog", DIALOG);
+        let shown = js(&tab, "document.querySelector('.dialog .cmd').textContent");
+        assert!(
+            shown.as_str().unwrap().starts_with(command),
+            "the command must be shown verbatim: {shown}"
+        );
+        assert_eq!(
+            js(&tab, "document.querySelector('.dialog').classList.contains('risky')"),
+            json!(true)
+        );
+        assert!(
+            js(&tab, "document.querySelector('.dialog .risk')?.textContent ?? ''")
+                .as_str()
+                .unwrap()
+                .contains("run commands"),
+            "a command should carry the risk note"
+        );
+        tab.find_element(".dialog .choice[data-option='reject-once']").unwrap().click().unwrap();
+    })
+    .await
+    .unwrap();
+});
+
+browser_test!(a_dialog_carrying_markup_in_its_text_shows_it_as_text, |chrome| {
+    let evil = "<img src=x onerror=\"window.__pwned=1\"><script>window.__pwned=2</script>";
+    let (r, _project) = scripted_rig_in_mode(
+        vec![("shell_exec".into(), json!({"command": format!("echo {evil}")}))],
+        "ok",
+        "ask",
+    )
+    .await;
+    let url = format!("http://{}/", r.addr);
+    tokio::task::spawn_blocking(move || {
+        let (browser, _profile) = launch(chrome);
+        let tab = open(&browser, &url);
+        start_session(&tab);
+        type_and_send(&tab, "go");
+        wait_for(&tab, "the dialog", DIALOG);
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(
+            js(&tab, "typeof window.__pwned"),
+            json!("undefined"),
+            "a command's text executed in the page"
+        );
+        assert_eq!(
+            js(&tab, "document.querySelectorAll('.dialog img, .dialog script').length"),
+            json!(0)
+        );
+        let shown = js(&tab, "document.querySelector('.dialog .cmd').textContent");
+        assert!(shown.as_str().unwrap().contains("<script>"), "{shown}");
+        tab.find_element(".dialog .choice[data-option='reject-once']").unwrap().click().unwrap();
     })
     .await
     .unwrap();

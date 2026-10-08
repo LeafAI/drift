@@ -3,9 +3,11 @@ import type { Controller } from "../store/controller";
 import { t } from "../strings";
 import { formatTokens } from "./format";
 import { useStore } from "./hooks";
+import { ApprovalDialog } from "./ApprovalDialog";
 import { Chat } from "./Chat";
 import { Composer } from "./Composer";
 import { DiffPanel, useLedger } from "./DiffPanel";
+import { Notices } from "./Notices";
 import { Sidebar } from "./Sidebar";
 
 function Banner({ controller }: { controller: Controller }) {
@@ -27,7 +29,7 @@ function Banner({ controller }: { controller: Controller }) {
 }
 
 export function App({ controller }: { controller: Controller }) {
-  const { app, status, error } = useStore(controller.store);
+  const { app, status, error, approvals, notices } = useStore(controller.store);
   const session = app.activeId ? app.open[app.activeId] : undefined;
   const connected = status.kind === "connected";
   const commands = useMemo(() => session?.commands ?? [], [session?.commands]);
@@ -35,6 +37,8 @@ export function App({ controller }: { controller: Controller }) {
 
   return (
     <div className={`app${session && panelOpen ? " with-panel" : ""}`}>
+      {/* While a decision is pending, nothing behind it can be clicked or typed into. */}
+      <div className="layer" inert={approvals.length > 0}>
       <Sidebar
         sessions={app.sessions}
         activeId={app.activeId}
@@ -79,6 +83,15 @@ export function App({ controller }: { controller: Controller }) {
         )}
       </main>
       {session && panelOpen && <DiffPanel session={session} base={baseOf(session.id, app.sessions)} onClose={() => setPanelOpen(false)} />}
+      </div>
+      <Notices notices={notices} controller={controller} />
+      {approvals[0] && (
+        <ApprovalDialog
+          request={approvals[0].request}
+          waiting={approvals.length - 1}
+          onAnswer={(req, outcome) => controller.answerApproval(req, outcome)}
+        />
+      )}
     </div>
   );
 }

@@ -48,6 +48,8 @@ export interface PermissionRequest {
   readonly toolCallId: string;
   readonly title: string;
   readonly toolKind: string;
+  /** drift's `_meta.toolName`: `ask_user` marks a question rather than a permission. */
+  readonly toolName: string;
   readonly rawInput?: unknown;
   readonly options: readonly PermissionOption[];
   /** drift's id for the approval, shared by every copy sent to the user's connections. */
@@ -178,6 +180,7 @@ export function parsePermissionRequest(params: unknown): PermissionRequest | nul
     toolCallId: typeof call.toolCallId === "string" ? call.toolCallId : "",
     title: typeof call.title === "string" ? call.title : "Permission requested",
     toolKind: typeof call.kind === "string" ? call.kind : "other",
+    toolName: isRecord(call._meta) && typeof call._meta.toolName === "string" ? call._meta.toolName : "",
     rawInput: call.rawInput,
     options,
     approvalId,

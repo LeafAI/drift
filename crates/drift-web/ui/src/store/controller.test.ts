@@ -398,3 +398,135 @@ describe("disposal", () => {
     expect(server.sockets).toHaveLength(1);
   });
 });
+
+describe("notices about approvals decided elsewhere", () => {
+  const params = (approvalId = "appr-1") => ({
+    sessionId: "s1", toolCall: { toolCallId: "c1", title: "shell_exec requires permission", kind: "execute", _meta: { toolName: "shell_exec" } },
+    options: [
+      { optionId: "allow-once", name: "Allow once", kind: "allow_once" },
+      { optionId: "reject-once", name: "Reject once", kind: "reject_once" },
+    ],
+    _meta: { approvalId },
+  });
+  const resolved = (approvalId: string, outcome: string, optionId?: string) => ({
+    sessionId: "s1", update: { sessionUpdate: "session_info_update" },
+    _meta: { permissionResolved: { approvalId, outcome, ...(optionId ? { optionId } : {}) } },
+  });
+
+  test("a prompt closed by another device's answer says so, naming the answer", async () => {
+    const { c, server, state } = rig(); c.start();
+    await server.connect([SESSION]);
+    server.request(server.last, 7, "session/request_permission", params());
+    await tick();
+    server.push(server.last, "session/update", resolved("appr-1", "answered", "allow-once"));
+    await tick();
+    expect(state().approvals).toHaveLength(0);
+    expect(state().notices.map((n) => n.text)).toEqual(["Answered on another device: Allow once"]);
+  });
+
+  test("a cancelled turn closes the prompt and says it was cancelled", async () => {
+    const { c, server, state } = rig(); c.start();
+    await server.connect([SESSION]);
+    server.request(server.last, 7, "session/request_permission", params());
+    await tick();
+    server.push(server.last, "session/update", resolved("appr-1", "cancelled"));
+    await tick();
+    expect(state().notices[0]!.text).toContain("cancelled");
+  });
+
+  test("a timeout is reported as a denial, not left unexplained", async () => {
+    const { c, server, state } = rig(); c.start();
+    await server.connect([SESSION]);
+    server.request(server.last, 7, "session/request_permission", params());
+    await tick();
+    server.push(server.last, "session/update", resolved("appr-1", "expired"));
+    await tick();
+    expect(state().notices[0]!.text).toContain("denied");
+  });
+
+  test("when our own answer lost the race to a different one, we are told it was not used", async () => {
+    const { c, server, state } = rig(); c.start();
+    await server.connect([SESSION]);
+    server.request(server.last, 7, "session/request_permission", params());
+    await tick();
+    c.answerApproval(state().approvals[0]!.request, { outcome: "selected", optionId: "allow-once" });
+    await tick();
+    // The other device answered at the same moment and its answer won.
+    server.push(server.last, "session/update", resolved("appr-1", "answered", "reject-once"));
+    await tick();
+    const text = state().notices.map((n) => n.text).join("|");
+    expect(text).toContain("Allow once");
+    expect(text).toContain("not used");
+    expect(text).toContain("Reject once");
+    expect(state().notices[0]!.tone).toBe("warn");
+  });
+
+  test("when our answer is the one that counted there is nothing to report", async () => {
+    const { c, server, state } = rig(); c.start();
+    await server.connect([SESSION]);
+    server.request(server.last, 7, "session/request_permission", params());
+    await tick();
+    c.answerApproval(state().approvals[0]!.request, { outcome: "selected", optionId: "allow-once" });
+    await tick();
+    server.push(server.last, "session/update", resolved("appr-1", "answered", "allow-once"));
+    await tick();
+    expect(state().notices).toEqual([]);
+  });
+
+  test("a notice goes away by itself and can be dismissed", async () => {
+    const { c, server, state, clock } = rig(); c.start();
+    await server.connect([SESSION]);
+    server.request(server.last, 7, "session/request_permission", params("a"));
+    server.request(server.last, 8, "session/request_permission", params("b"));
+    await tick();
+    server.push(server.last, "session/update", resolved("a", "cancelled"));
+    server.push(server.last, "session/update", resolved("b", "cancelled"));
+    await tick();
+    expect(state().notices).toHaveLength(2);
+    c.dismissNotice(state().notices[0]!.id);
+    expect(state().notices).toHaveLength(1);
+    clock.advance(8000);
+    expect(state().notices).toEqual([]);
+  });
+
+  test("only a bounded number of our own answers are remembered, oldest first", async () => {
+    const { c, server, state } = rig(); c.start();
+    await server.connect([SESSION]);
+    // Answer far more approvals than the limit, each as the winner (so nothing ever clears them).
+    const total = 120;
+    for (let i = 0; i < total; i++) {
+      server.request(server.last, 1000 + i, "session/request_permission", params(`bulk-${i}`));
+      await tick();
+      c.answerApproval(state().approvals[0]!.request, { outcome: "selected", optionId: "allow-once" });
+      await tick();
+    }
+    // The newest answer is still remembered (so a lost race on it is reported)...
+    server.push(server.last, "session/update", resolved(`bulk-${total - 1}`, "answered", "reject-once"));
+    await tick();
+    expect(state().notices.some((n) => n.text.includes("not used"))).toBe(true);
+    // ...and the oldest was forgotten (nothing to report: we no longer know we answered).
+    const before = state().notices.length;
+    server.push(server.last, "session/update", resolved("bulk-0", "answered", "reject-once"));
+    await tick();
+    expect(state().notices.length).toBe(before);
+  });
+
+  test("an approval we never saw produces no notice", async () => {
+    const { c, server, state } = rig(); c.start();
+    await server.connect([SESSION]);
+    server.push(server.last, "session/update", resolved("unknown", "answered", "allow-once"));
+    await tick();
+    expect(state().notices).toEqual([]);
+  });
+
+  test("a question keeps its tool name, so the dialog can tell it from a permission", async () => {
+    const { c, server, state } = rig(); c.start();
+    await server.connect([SESSION]);
+    server.request(server.last, 9, "session/request_permission", {
+      sessionId: "s1", toolCall: { toolCallId: "ask_user", title: "Which colour?", kind: "other", _meta: { toolName: "ask_user" } },
+      options: [{ optionId: "opt-0", name: "Red", kind: "allow_once" }], _meta: { approvalId: "appr-9" },
+    });
+    await tick();
+    expect(state().approvals[0]!.request.toolName).toBe("ask_user");
+  });
+});

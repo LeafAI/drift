@@ -8,8 +8,9 @@
  */
 
 import { AcpClient, type PermissionRequest, type PermissionOutcome } from "../acp/client";
+import { settledText } from "../approval/model";
 import type { OpenSocket } from "../acp/socket";
-import type { SessionUpdate } from "../acp/types";
+import type { PermissionResolved, SessionUpdate } from "../acp/types";
 import { endpointFor, type Endpoint, type Location } from "../lib/connection-url";
 import {
   addLocalUserMessage, applyToSession, beginReplay, emptyApp, endReplay, openSession,
@@ -33,12 +34,20 @@ export interface PendingApproval {
   readonly received: number;
 }
 
+/** A short message about something that happened elsewhere, shown for a few seconds. */
+export interface Notice {
+  readonly id: number;
+  readonly text: string;
+  readonly tone: "info" | "warn";
+}
+
 export interface UiState {
   readonly app: AppState;
   readonly status: ConnectionStatus;
   readonly error: string | null;
   /** Approvals waiting for the user, oldest first. */
   readonly approvals: readonly PendingApproval[];
+  readonly notices: readonly Notice[];
 }
 
 export interface Clock {
@@ -59,6 +68,9 @@ export interface ControllerOptions {
 /** WebSocket close code drift uses when a login session ends (Policy). */
 export const CLOSE_SESSION_ENDED = 1008;
 const REPLAY_QUIET_MS = 250;
+const NOTICE_MS = 8000;
+/** How many of our own answers to remember, to tell the user if another device's won. */
+const MAX_REMEMBERED_ANSWERS = 50;
 const BACKOFF_MS = [500, 1000, 2000, 4000, 8000, 15000];
 
 const realClock: Clock = {
@@ -78,11 +90,14 @@ export class Controller {
   private disposed = false;
   private generation = 0;
   private resolvers = new Map<string, (outcome: PermissionOutcome) => void>();
+  /** What we answered, by approval id, so a different winner can be reported. */
+  private answered = new Map<string, { optionId: string; label: string; names: ReadonlyMap<string, string> }>();
+  private noticeSeq = 0;
 
   constructor(private readonly opts: ControllerOptions) {
     this.clock = opts.clock ?? realClock;
     this.endpoint = endpointFor(opts.location, opts.token);
-    this.store = createStore<UiState>({ app: emptyApp, status: { kind: "connecting" }, error: null, approvals: [] });
+    this.store = createStore<UiState>({ app: emptyApp, status: { kind: "connecting" }, error: null, approvals: [], notices: [] });
   }
 
   // ---- lifecycle -----------------------------------------------------------------
@@ -196,6 +211,7 @@ export class Controller {
     this.setApp((app) => applyToSession(app, sessionId, update, this.clock.now()));
     // A `permission_resolved` for an approval we are showing closes its dialog.
     if (update.kind === "permission_resolved") {
+      this.explainSettled(update.resolved);
       this.dropApproval(update.resolved.approvalId);
       return;
     }
@@ -233,11 +249,58 @@ export class Controller {
     });
   }
 
+  /** Tells the user what happened to a prompt they were shown or had answered. */
+  private explainSettled(resolved: PermissionResolved): void {
+    const label = (request: PermissionRequest | undefined) =>
+      request?.options.find((o) => o.optionId === resolved.optionId)?.name;
+    const pending = this.store.get().approvals.find((a) => a.request.approvalId === resolved.approvalId);
+    if (pending) {
+      // We were still showing it: say why it went away.
+      this.addNotice(settledText(resolved.outcome, label(pending.request)), "info");
+      return;
+    }
+    const mine = this.answered.get(resolved.approvalId);
+    if (mine) {
+      this.answered.delete(resolved.approvalId);
+      // We answered, but another device was first and its answer is the one that
+      // counted. Only worth saying if they differ -- otherwise nothing is surprising.
+      if (resolved.outcome === "answered" && resolved.optionId !== undefined && resolved.optionId !== mine.optionId) {
+        const theirs = mine.names.get(resolved.optionId) ?? resolved.optionId;
+        this.addNotice(`Your answer (${mine.label}) was not used: another device answered first (${theirs}).`, "warn");
+      }
+    }
+  }
+
+  private addNotice(text: string, tone: "info" | "warn"): void {
+    const id = ++this.noticeSeq;
+    this.set({ notices: [...this.store.get().notices, { id, text, tone }] });
+    this.clock.setTimeout(() => this.dismissNotice(id), NOTICE_MS);
+  }
+
+  dismissNotice(id: number): void {
+    const current = this.store.get().notices;
+    if (current.some((n) => n.id === id)) this.set({ notices: current.filter((n) => n.id !== id) });
+  }
+
+  private remember(request: PermissionRequest, outcome: PermissionOutcome): void {
+    if (request.approvalId === null || outcome.outcome !== "selected") return;
+    const label = request.options.find((o) => o.optionId === outcome.optionId)?.name ?? outcome.optionId;
+    const names = new Map(request.options.map((o) => [o.optionId, o.name] as const));
+    this.answered.set(request.approvalId, { optionId: outcome.optionId, label, names });
+    // Winners are never told anything, so entries would otherwise pile up.
+    while (this.answered.size > MAX_REMEMBERED_ANSWERS) {
+      const oldest = this.answered.keys().next().value;
+      if (oldest === undefined) break;
+      this.answered.delete(oldest);
+    }
+  }
+
   /** The user answered an approval. */
   answerApproval(request: PermissionRequest, outcome: PermissionOutcome): void {
     const key = request.approvalId ?? this.keyFor(request);
     const resolve = key ? this.resolvers.get(key) : undefined;
     if (!resolve) return; // already settled (answered elsewhere, or the socket dropped)
+    this.remember(request, outcome);
     this.resolvers.delete(key!);
     this.dropApproval(request.approvalId, request);
     resolve(outcome);
