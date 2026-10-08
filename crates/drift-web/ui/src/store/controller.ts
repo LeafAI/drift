@@ -8,6 +8,7 @@
  */
 
 import { AcpClient, type PermissionRequest, type PermissionOutcome } from "../acp/client";
+import type { AuthApi, LoginResult, Probe } from "../auth/api";
 import { settledText } from "../approval/model";
 import type { OpenSocket } from "../acp/socket";
 import type { PermissionResolved, SessionUpdate } from "../acp/types";
@@ -23,11 +24,17 @@ export type ConnectionStatus =
   | { readonly kind: "connected" }
   /** Between attempts; `attempt` counts consecutive failures. */
   | { readonly kind: "reconnecting"; readonly attempt: number }
-  /** The server refused us (no valid login / bad token): reconnecting would loop. */
+  /**
+   * The server refused us and login is not enabled there, so the likely cause is a
+   * missing or wrong access token. Reconnecting would only be refused again.
+   */
   | { readonly kind: "unauthorized" }
-  /** The login session ended while we were connected. */
-  | { readonly kind: "session_ended" }
+  /** The server wants a sign-in; `reason` says how we got here. */
+  | { readonly kind: "login_required"; readonly reason: LoginReason }
   | { readonly kind: "failed"; readonly message: string };
+
+/** Why the sign-in form is showing. */
+export type LoginReason = "refused" | "session_ended" | "signed_out";
 
 export interface PendingApproval {
   readonly request: PermissionRequest;
@@ -43,6 +50,8 @@ export interface Notice {
 
 export interface UiState {
   readonly app: AppState;
+  /** Whether this server uses passwords: shows "Sign out". `null` until known. */
+  readonly loginEnabled: boolean | null;
   readonly status: ConnectionStatus;
   readonly error: string | null;
   /** Approvals waiting for the user, oldest first. */
@@ -61,6 +70,11 @@ export interface ControllerOptions {
   readonly token: string | null;
   readonly openSocket: OpenSocket;
   readonly clock?: Clock;
+  /**
+   * The login endpoints. Absent means "this page cannot sign in", so a refused
+   * connection is treated as a token problem.
+   */
+  readonly auth?: AuthApi;
   /** Working directory for new sessions; empty lets the server choose its own. */
   readonly cwd?: string;
 }
@@ -97,7 +111,9 @@ export class Controller {
   constructor(private readonly opts: ControllerOptions) {
     this.clock = opts.clock ?? realClock;
     this.endpoint = endpointFor(opts.location, opts.token);
-    this.store = createStore<UiState>({ app: emptyApp, status: { kind: "connecting" }, error: null, approvals: [], notices: [] });
+    this.store = createStore<UiState>({
+      app: emptyApp, loginEnabled: null, status: { kind: "connecting" }, error: null, approvals: [], notices: [],
+    });
   }
 
   // ---- lifecycle -----------------------------------------------------------------
@@ -152,6 +168,7 @@ export class Controller {
       if (gen !== this.generation) return;
       this.attempt = 0;
       this.set({ status: { kind: "connected" }, error: null });
+      void this.learnWhetherLoginIsEnabled();
       await this.refreshSessions();
       // After a reconnect, bring back whatever was open: its history is replayed
       // and any approval that was waiting is re-sent by the server.
@@ -166,21 +183,110 @@ export class Controller {
     this.client = null;
     // Nothing waiting on the user can be answered over a dead socket.
     this.failPendingApprovals();
-    if (code === CLOSE_SESSION_ENDED && wasOpen) {
+    if (wasOpen && code === CLOSE_SESSION_ENDED) {
       // A login session that ends is not a network blip; reconnecting would just
-      // be refused again. Let the UI ask the user to sign in.
-      this.set({ status: { kind: "session_ended" } });
+      // be refused again.
+      this.requireLogin("session_ended");
       return;
     }
-    if (!wasOpen && this.attempt === 0 && code === 1006) {
-      // Refused before ever opening. For a server with login, the handshake is
-      // answered 401, which the browser reports only as an abnormal close; the
-      // login screen decides what to do, so surface it rather than spin.
-      this.attempt = 1;
-      this.set({ status: { kind: "unauthorized" } });
+    if (!wasOpen) {
+      // Refused (or never reached) before opening. A browser reports every failed
+      // handshake the same way, so ask the server what is going on.
+      void this.diagnoseRefusal();
       return;
     }
     this.scheduleReconnect();
+  }
+
+  /** Decides what a handshake that never opened means. */
+  private async diagnoseRefusal(): Promise<void> {
+    const gen = this.generation;
+    const first = this.attempt === 0;
+    const probe: Probe = this.opts.auth ? await this.opts.auth.probe() : "disabled";
+    // A newer connection attempt (or disposal) has superseded this one.
+    if (this.disposed || gen !== this.generation) return;
+    switch (probe) {
+      case "enabled":
+        this.set({ loginEnabled: true });
+        // Refused on a reconnect means a session that had been working has ended
+        // (the close frame can be lost on the way); only a first attempt is a plain refusal.
+        this.requireLogin(first ? "refused" : "session_ended");
+        return;
+      case "disabled":
+        // No login here: a refusal on the first try means a missing or wrong token.
+        // Later failures are more likely the server going away, so keep trying.
+        if (first) {
+          this.attempt = 1;
+          this.set({ status: { kind: "unauthorized" } });
+        } else {
+          this.scheduleReconnect();
+        }
+        return;
+      case "forbidden":
+        this.set({ status: { kind: "failed", message: "The server refused this page: it is being opened from an address the server does not allow." } });
+        return;
+      case "unreachable":
+        this.scheduleReconnect();
+        return;
+    }
+  }
+
+  /**
+   * Shows the sign-in form. Everything from the signed-in session is dropped
+   * first: a sign-in screen must not sit in front of someone else's transcripts,
+   * sessions or pending questions, and the next person to sign in may not be the
+   * same one.
+   */
+  private requireLogin(reason: LoginReason): void {
+    this.attempt = 1;
+    this.failPendingApprovals();
+    for (const t of this.replayTimers.values()) this.clock.clearTimeout(t);
+    this.replayTimers.clear();
+    this.answered.clear();
+    this.set({ app: emptyApp, error: null, notices: [], status: { kind: "login_required", reason } });
+  }
+
+  /** Learns once per connection whether to offer "Sign out". Never throws. */
+  private async learnWhetherLoginIsEnabled(): Promise<void> {
+    const auth = this.opts.auth;
+    if (!auth) {
+      this.set({ loginEnabled: false });
+      return;
+    }
+    const gen = this.generation;
+    const probe = await auth.probe();
+    if (this.disposed || gen !== this.generation) return;
+    if (probe === "enabled") this.set({ loginEnabled: true });
+    else if (probe === "disabled") this.set({ loginEnabled: false });
+  }
+
+  /** Submits the sign-in form. The password is passed straight through and never kept. */
+  async signIn(username: string, password: string): Promise<LoginResult> {
+    const auth = this.opts.auth;
+    if (!auth) return { kind: "disabled" };
+    const result = await auth.login(username, password);
+    if (result.kind === "ok" && !this.disposed) {
+      this.set({ loginEnabled: true });
+      this.retryNow();
+    }
+    return result;
+  }
+
+  /** Ends the login session and returns to the sign-in form. */
+  async signOut(): Promise<void> {
+    const auth = this.opts.auth;
+    if (!auth || this.disposed) return;
+    // Take the socket down ourselves first, so the server's own close (it closes
+    // a socket whose session was revoked) is not mistaken for an expiry.
+    this.generation++;
+    if (this.reconnectTimer !== null) {
+      this.clock.clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    this.client?.closed(new Error("signed out"));
+    this.client = null;
+    this.requireLogin("signed_out");
+    await auth.logout();
   }
 
   private scheduleReconnect(): void {

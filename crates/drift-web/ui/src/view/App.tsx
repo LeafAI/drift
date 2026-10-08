@@ -7,6 +7,7 @@ import { ApprovalDialog } from "./ApprovalDialog";
 import { Chat } from "./Chat";
 import { Composer } from "./Composer";
 import { DiffPanel, useLedger } from "./DiffPanel";
+import { LoginView } from "./LoginView";
 import { Notices } from "./Notices";
 import { Sidebar } from "./Sidebar";
 
@@ -21,19 +22,25 @@ function Banner({ controller }: { controller: Controller }) {
       return <div className="banner warn">{t.reconnecting(status.attempt)} <button type="button" onClick={() => controller.retryNow()}>{t.retryNow}</button></div>;
     case "unauthorized":
       return <div className="banner error">{t.unauthorized} <button type="button" onClick={() => controller.retryNow()}>{t.retryNow}</button></div>;
-    case "session_ended":
-      return <div className="banner error">{t.sessionEnded} <button type="button" onClick={() => controller.retryNow()}>{t.retryNow}</button></div>;
+    case "login_required":
+      return null; // the sign-in form replaces the whole page
     case "failed":
       return <div className="banner error">{status.message}</div>;
   }
 }
 
 export function App({ controller }: { controller: Controller }) {
-  const { app, status, error, approvals, notices } = useStore(controller.store);
+  const { app, status, error, approvals, notices, loginEnabled } = useStore(controller.store);
   const session = app.activeId ? app.open[app.activeId] : undefined;
   const connected = status.kind === "connected";
   const commands = useMemo(() => session?.commands ?? [], [session?.commands]);
   const [panelOpen, setPanelOpen] = useState(true);
+
+  // A server that wants a sign-in replaces the whole page with the form: nothing
+  // else is rendered, so there is nothing of a previous user's to show or click.
+  if (status.kind === "login_required") {
+    return <LoginView reason={status.reason} onSubmit={(u, p) => controller.signIn(u, p)} />;
+  }
 
   return (
     <div className={`app${session && panelOpen ? " with-panel" : ""}`}>
@@ -45,6 +52,7 @@ export function App({ controller }: { controller: Controller }) {
         onSelect={(id) => controller.select(id)}
         onNew={() => void controller.newSession()}
         onDelete={(id) => void controller.remove(id)}
+        onSignOut={loginEnabled ? () => void controller.signOut() : undefined}
       />
       <main className="main">
         <Banner controller={controller} />

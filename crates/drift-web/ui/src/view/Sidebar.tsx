@@ -8,9 +8,11 @@ interface Props {
   onSelect(id: string): void;
   onNew(): void;
   onDelete(id: string): void;
+  /** Present only when the server uses logins; sign-out is an account action, so it lives here, always in reach. */
+  onSignOut?: (() => void) | undefined;
 }
 
-export function Sidebar({ sessions, activeId, onSelect, onNew, onDelete }: Props) {
+export function Sidebar({ sessions, activeId, onSelect, onNew, onDelete, onSignOut }: Props) {
   const [query, setQuery] = useState("");
   const shown = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -46,6 +48,9 @@ export function Sidebar({ sessions, activeId, onSelect, onNew, onDelete }: Props
           </li>
         ))}
       </ul>
+      {onSignOut && (
+        <button type="button" className="signout" onClick={onSignOut}>{t.signOut}</button>
+      )}
     </nav>
   );
 }
