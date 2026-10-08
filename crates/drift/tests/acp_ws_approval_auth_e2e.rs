@@ -1,0 +1,373 @@
+//! Owner isolation for approval broadcast, with two real logged-in users.
+//!
+//! Broadcasting a prompt to every connection of a session is only safe among
+//! connections of the *same person*. If user B could be shown (or could answer)
+//! user A's "run this shell command?" prompt, broadcast would be a privilege
+//! escalation. These tests log two users in through the real HTTP login, attach
+//! both to one session id, and check that only the owner is ever asked and only
+//! the owner's answer counts.
+
+use std::process::Stdio;
+use std::time::Duration;
+
+use futures::{SinkExt, StreamExt};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::process::{Child, Command};
+use tokio::time::timeout;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use wiremock::matchers::{body_string_contains, method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+const READ_TIMEOUT: Duration = Duration::from_secs(20);
+const FETCH_MARKER: &str = "APPROVAL_AUTH_E2E_BODY_55e0";
+
+async fn free_port() -> u16 {
+    use std::sync::atomic::{AtomicU16, Ordering};
+    const LOW: u16 = 20_000;
+    const SPAN: u16 = 20_000;
+    static NEXT: AtomicU16 = AtomicU16::new(7_000);
+    loop {
+        let step = NEXT.fetch_add(1, Ordering::Relaxed);
+        let offset = (std::process::id() as u16).wrapping_mul(97).wrapping_add(step) % SPAN;
+        let port = LOW + offset;
+        if TcpStream::connect(("127.0.0.1", port)).await.is_err() {
+            return port;
+        }
+    }
+}
+
+async fn hash(password: &str) -> String {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_drift"))
+        .args(["auth", "hash-password"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(format!("{password}\n").as_bytes()).await.unwrap();
+    let out = child.wait_with_output().await.unwrap();
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
+async fn mock_llm() -> MockServer {
+    let mock = MockServer::start().await;
+    let url = format!("{}/fetched", mock.uri());
+    Mock::given(method("GET"))
+        .and(path("/fetched"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(FETCH_MARKER))
+        .mount(&mock)
+        .await;
+    let done = json!({"id":"c","object":"chat.completion","created":0,"model":"m",
+        "choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant",
+        "content":"DONE","tool_calls":null,"tool_call_id":null}}],
+        "usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}});
+    let call = json!({"id":"c","object":"chat.completion","created":0,"model":"m",
+        "choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant",
+        "content":null,"tool_calls":[{"id":"call_x","type":"function",
+        "function":{"name":"web_fetch","arguments":json!({"url":url}).to_string()}}]}}],
+        "usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}});
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .and(body_string_contains("call_x"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(done))
+        .with_priority(1)
+        .mount(&mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(call))
+        .mount(&mock)
+        .await;
+    mock
+}
+
+async fn fetch_hits(mock: &MockServer) -> usize {
+    mock.received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .filter(|r| r.method.as_str() == "GET" && r.url.path() == "/fetched")
+        .count()
+}
+
+struct Rig {
+    _home: TempDir,
+    cwd: String,
+    addr: String,
+    mock: MockServer,
+    _server: Child,
+}
+
+async fn rig() -> Rig {
+    let mock = mock_llm().await;
+    let home = TempDir::new().unwrap();
+    let (alice, mallory) = (hash("alice-pw").await, hash("mallory-pw").await);
+    let dir = home.path().join(".drift");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("config.yaml"),
+        format!(
+            "default_provider: mock\nproviders:\n  mock:\n    type: openai-compatible\n    \
+             model: m\n    api_key: k\n    base_url: {}\npermissions:\n  mode: ask\n  allow: []\n  \
+             deny: []\nweb:\n  auth:\n    users:\n      alice: \"{alice}\"\n      mallory: \"{mallory}\"\n",
+            mock.uri()
+        ),
+    )
+    .unwrap();
+    let addr = format!("127.0.0.1:{}", free_port().await);
+    let server = Command::new(env!("CARGO_BIN_EXE_drift"))
+        .args(["--log-level", "error", "acp", "--no-session-persistence", "--loop", "__e2e_none__"])
+        .args(["--listen", &addr])
+        .env("HOME", home.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let url = format!("http://{addr}/status");
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while reqwest::get(&url).await.is_err() {
+        assert!(std::time::Instant::now() < deadline, "server never came up");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    Rig { cwd: home.path().to_str().unwrap().into(), _home: home, addr, mock, _server: server }
+}
+
+async fn login(addr: &str, user: &str, pw: &str) -> String {
+    let body = json!({"username":user,"password":pw}).to_string();
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    s.write_all(
+        format!(
+            "POST /auth/login HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\n\
+             X-Drift-Csrf: 1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
+    let mut buf = Vec::new();
+    let _ = timeout(Duration::from_secs(10), s.read_to_end(&mut buf)).await;
+    let text = String::from_utf8_lossy(&buf).into_owned();
+    assert!(text.contains(" 200 "), "login failed: {text}");
+    text.lines()
+        .find(|l| l.to_ascii_lowercase().starts_with("set-cookie:"))
+        .and_then(|l| l.split_once(':'))
+        .map(|(_, v)| v.trim().split(';').next().unwrap().to_string())
+        .expect("session cookie")
+}
+
+type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>;
+
+async fn connect(addr: &str, cookie: &str) -> Ws {
+    let mut req = format!("ws://{addr}/acp").into_client_request().unwrap();
+    req.headers_mut().insert("Cookie", cookie.parse().unwrap());
+    timeout(READ_TIMEOUT, tokio_tungstenite::connect_async(req))
+        .await
+        .expect("connect timed out")
+        .expect("connect failed")
+        .0
+}
+
+async fn send(ws: &mut Ws, v: Value) {
+    ws.send(Message::text(v.to_string())).await.unwrap();
+}
+
+async fn read_until<R>(ws: &mut Ws, mut pred: impl FnMut(&Value) -> Option<R>) -> R {
+    timeout(READ_TIMEOUT, async {
+        loop {
+            if let Message::Text(t) = ws.next().await.expect("stream ended").expect("ws error")
+                && let Ok(v) = serde_json::from_str::<Value>(&t)
+                && let Some(found) = pred(&v)
+            {
+                return found;
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for a message")
+}
+
+async fn silent_for<R>(
+    ws: &mut Ws,
+    window: Duration,
+    mut pred: impl FnMut(&Value) -> Option<R>,
+) -> Option<R> {
+    timeout(window, async {
+        loop {
+            match ws.next().await {
+                Some(Ok(Message::Text(t))) => {
+                    if let Ok(v) = serde_json::from_str::<Value>(&t)
+                        && let Some(found) = pred(&v)
+                    {
+                        return found;
+                    }
+                }
+                Some(Ok(_)) => {}
+                _ => std::future::pending::<()>().await,
+            }
+        }
+    })
+    .await
+    .ok()
+}
+
+async fn initialize(ws: &mut Ws) {
+    send(
+        ws,
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize",
+        "params":{"protocolVersion":1,"clientCapabilities":{}}}),
+    )
+    .await;
+    read_until(ws, |v| (v.get("id") == Some(&json!(1))).then_some(())).await;
+}
+
+fn permission_request(v: &Value) -> Option<(Value, Value)> {
+    (v.get("method").and_then(Value::as_str) == Some("session/request_permission"))
+        .then(|| (v["id"].clone(), v["params"].clone()))
+}
+
+async fn answer(ws: &mut Ws, id: Value, option: &str) {
+    send(
+        ws,
+        json!({"jsonrpc":"2.0","id":id,
+        "result":{"outcome":{"outcome":"selected","optionId":option}}}),
+    )
+    .await;
+}
+
+async fn create_session(ws: &mut Ws, cwd: &str) -> String {
+    send(
+        ws,
+        json!({"jsonrpc":"2.0","id":2,"method":"session/new",
+        "params":{"cwd":cwd,"mcpServers":[]}}),
+    )
+    .await;
+    read_until(ws, |v| {
+        (v.get("id") == Some(&json!(2)))
+            .then(|| v["result"]["sessionId"].as_str().map(String::from))?
+    })
+    .await
+}
+
+async fn load(ws: &mut Ws, session: &str, cwd: &str) {
+    send(
+        ws,
+        json!({"jsonrpc":"2.0","id":20,"method":"session/load",
+        "params":{"sessionId":session,"cwd":cwd,"mcpServers":[]}}),
+    )
+    .await;
+    read_until(ws, |v| (v.get("id") == Some(&json!(20))).then_some(())).await;
+}
+
+async fn prompt(ws: &mut Ws, session: &str) {
+    send(
+        ws,
+        json!({"jsonrpc":"2.0","id":3,"method":"session/prompt",
+        "params":{"sessionId":session,"prompt":[{"type":"text","text":"fetch it"}]}}),
+    )
+    .await;
+}
+
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn another_users_connection_on_the_same_session_is_never_asked() {
+    let r = rig().await;
+    let (alice, mallory) =
+        (login(&r.addr, "alice", "alice-pw").await, login(&r.addr, "mallory", "mallory-pw").await);
+
+    let mut a = connect(&r.addr, &alice).await;
+    initialize(&mut a).await;
+    let session = create_session(&mut a, &r.cwd).await;
+
+    // Mallory attaches to alice's session id.
+    let mut m = connect(&r.addr, &mallory).await;
+    initialize(&mut m).await;
+    load(&mut m, &session, &r.cwd).await;
+
+    prompt(&mut a, &session).await;
+    read_until(&mut a, permission_request).await;
+    let seen = silent_for(&mut m, Duration::from_secs(2), permission_request).await;
+    assert!(seen.is_none(), "alice's approval prompt was shown to mallory: {seen:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn another_users_forged_answer_does_not_approve_the_call() {
+    let r = rig().await;
+    let (alice, mallory) =
+        (login(&r.addr, "alice", "alice-pw").await, login(&r.addr, "mallory", "mallory-pw").await);
+    let mut a = connect(&r.addr, &alice).await;
+    initialize(&mut a).await;
+    let session = create_session(&mut a, &r.cwd).await;
+    let mut m = connect(&r.addr, &mallory).await;
+    initialize(&mut m).await;
+    load(&mut m, &session, &r.cwd).await;
+
+    prompt(&mut a, &session).await;
+    let (a_req_id, _) = read_until(&mut a, permission_request).await;
+
+    // Mallory never saw the request, but can guess JSON-RPC ids: the server's
+    // outgoing request ids are small integers. Try a spread of them.
+    for guess in 0..40 {
+        answer(&mut m, json!(guess), "allow-once").await;
+    }
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert_eq!(fetch_hits(&r.mock).await, 0, "a guessed answer from another user ran the call");
+
+    // The real owner can still decide, and the call then runs exactly once.
+    answer(&mut a, a_req_id, "allow-once").await;
+    read_until(&mut a, |v| (v.get("id") == Some(&json!(3))).then_some(())).await;
+    assert_eq!(fetch_hits(&r.mock).await, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_owners_second_connection_is_asked_and_can_answer() {
+    let r = rig().await;
+    let alice = login(&r.addr, "alice", "alice-pw").await;
+    let mut a1 = connect(&r.addr, &alice).await;
+    initialize(&mut a1).await;
+    let session = create_session(&mut a1, &r.cwd).await;
+    // The same user, a second device -- the case broadcast exists for.
+    let mut a2 = connect(&r.addr, &alice).await;
+    initialize(&mut a2).await;
+    load(&mut a2, &session, &r.cwd).await;
+
+    prompt(&mut a1, &session).await;
+    read_until(&mut a1, permission_request).await;
+    let (req_id, _) = read_until(&mut a2, permission_request).await;
+    answer(&mut a2, req_id, "allow-once").await;
+    read_until(&mut a1, |v| (v.get("id") == Some(&json!(3))).then_some(())).await;
+    assert_eq!(fetch_hits(&r.mock).await, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_belongs_to_its_creator_even_if_someone_else_attaches_first() {
+    let r = rig().await;
+    let (alice, mallory) =
+        (login(&r.addr, "alice", "alice-pw").await, login(&r.addr, "mallory", "mallory-pw").await);
+    let mut a = connect(&r.addr, &alice).await;
+    initialize(&mut a).await;
+    let session = create_session(&mut a, &r.cwd).await;
+
+    // Mallory attaches in the gap before alice has prompted anything. If the
+    // first connection to attach claimed the session, mallory would own it now.
+    let mut m = connect(&r.addr, &mallory).await;
+    initialize(&mut m).await;
+    load(&mut m, &session, &r.cwd).await;
+
+    prompt(&mut a, &session).await;
+    let (a_req_id, _) = read_until(&mut a, permission_request).await;
+    assert!(
+        silent_for(&mut m, Duration::from_secs(1), permission_request).await.is_none(),
+        "mallory claimed alice's session by attaching first"
+    );
+    answer(&mut a, a_req_id, "allow-once").await;
+    read_until(&mut a, |v| (v.get("id") == Some(&json!(3))).then_some(())).await;
+    assert_eq!(fetch_hits(&r.mock).await, 1);
+}

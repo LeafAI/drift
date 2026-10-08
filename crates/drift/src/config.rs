@@ -289,7 +289,7 @@ impl PermissionMode {
 /// Allow/deny rules for the tool permission system. Patterns use the same
 /// syntax as [`drift_core::permissions`] (e.g. `fs:read:*`, `shell:exec:git*`,
 /// `http:fetch:https://api.example.com/*`).
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PermissionsConfig {
     /// Enforcement mode. Default `enforce` (gaps deny). `ask` prompts the
     /// client on gaps via ACP.
@@ -303,6 +303,30 @@ pub struct PermissionsConfig {
     /// Denied permission patterns. Deny takes priority over allow.
     #[serde(default)]
     pub deny: Vec<String>,
+
+    /// How long, in seconds, a permission prompt that nobody can currently
+    /// answer waits for one of the session owner's connections to (re)attach
+    /// -- a browser reload, a dropped network -- before it is denied. The
+    /// reattaching connection is shown the prompt again. `0` denies at once,
+    /// which is how a single dropped connection behaved before prompts were
+    /// broadcast.
+    #[serde(default = "default_approval_grace_seconds")]
+    pub approval_grace_seconds: u64,
+}
+
+fn default_approval_grace_seconds() -> u64 {
+    60
+}
+
+impl Default for PermissionsConfig {
+    fn default() -> Self {
+        Self {
+            mode: PermissionMode::default(),
+            allow: Vec::new(),
+            deny: Vec::new(),
+            approval_grace_seconds: default_approval_grace_seconds(),
+        }
+    }
 }
 
 /// Settings for the browser-facing WebSocket/HTTP transport.
@@ -781,6 +805,17 @@ impl DriftConfig {
     /// section is present.
     pub fn permission_mode(&self) -> PermissionMode {
         self.permissions.as_ref().map(|p| p.mode).unwrap_or_default()
+    }
+
+    /// How long a permission prompt nobody can currently answer waits for the
+    /// session owner to reconnect before it is denied. See
+    /// [`PermissionsConfig::approval_grace_seconds`].
+    pub fn approval_grace(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(
+            self.permissions
+                .as_ref()
+                .map_or_else(default_approval_grace_seconds, |p| p.approval_grace_seconds),
+        )
     }
 
     /// The effective inline byte budget for tool results, applying

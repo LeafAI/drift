@@ -16,6 +16,13 @@ name = "acp_ws_auth_e2e"
 path = "tests/acp_ws_auth_e2e.rs"
 required-features = ["web-auth"]
 
+# Owner isolation needs two real logged-in users, so it only exists in a build
+# that has login.
+[[test]]
+name = "acp_ws_approval_auth_e2e"
+path = "tests/acp_ws_approval_auth_e2e.rs"
+required-features = ["web-auth"]
+
 [package.metadata.deb]
 maintainer = "Drift Contributors <noreply@users.noreply.github.com>"
 copyright = "2026, Drift Contributors"
@@ -39,6 +46,7 @@ tokio = { workspace = true }
 tokio-util = { workspace = true }
 futures = "0.3"
 drift-core = { path = "../drift-core" }
+drift-approval = { path = "../drift-approval" }
 drift-provider = { path = "../drift-provider" }
 drift-tools = { path = "../drift-tools", default-features = false }
 drift-script = { git = "https://github.com/LeafAI/drift-dsl.git", rev = "7bdb13205fda1b944c141bbd913ba5fd17f0c681" }

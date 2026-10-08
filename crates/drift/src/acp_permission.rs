@@ -8,9 +8,13 @@ use crate::acp_server::{acp_tool_call_id, map_tool_kind, tool_call_meta};
 use crate::config::PermissionMode;
 use agent_client_protocol::schema::v1::{
     PermissionOption, PermissionOptionKind, RequestPermissionOutcome, RequestPermissionRequest,
-    RequestPermissionResponse, SessionId, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields,
+    RequestPermissionResponse, SessionId, SessionInfoUpdate, SessionNotification, SessionUpdate,
+    ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields,
 };
 use agent_client_protocol::{Client, ConnectionTo};
+use drift_approval::{
+    ApprovalBroker, ApprovalId, AskMode, Channel, Outcome as ApprovalOutcome, Withdrawal,
+};
 use drift_core::permissions::{Permission, PermissionSet};
 use drift_tools::{
     PermissionPrompter, PromptDecision, PromptedCall, SessionPermissionOverlay, UserAnswer,
@@ -102,16 +106,117 @@ async fn request_permission_detached(
     }
 }
 
-/// A [`PermissionPrompter`] that asks the connected ACP client via
-/// `session/request_permission`.
-pub struct AcpPermissionPrompter {
-    session_id: String,
+/// Routes approval prompts to every connection of a session's owner.
+pub(crate) type ApprovalBrokerHandle =
+    ApprovalBroker<RequestPermissionRequest, RequestPermissionResponse>;
+
+/// Key under which a prompt carries its approval id in `_meta`, so a client
+/// can match a later [`PERMISSION_RESOLVED_KEY`] notice to the dialog it
+/// belongs to.
+const APPROVAL_ID_KEY: &str = "approvalId";
+
+/// `_meta` key on a `session/update` telling a client that a prompt it was
+/// shown has been settled elsewhere (another connection answered, the turn was
+/// cancelled, or nobody was left to answer) and its dialog should close.
+///
+/// ACP has no message for retracting a request, so this is a convention; a
+/// client that does not know it simply keeps the dialog, and any answer it
+/// then gives is discarded -- the call has already been decided.
+pub(crate) const PERMISSION_RESOLVED_KEY: &str = "permissionResolved";
+
+/// A copy of `request` whose `_meta` carries `approval` under
+/// [`APPROVAL_ID_KEY`], keeping whatever `_meta` it already had.
+pub(crate) fn request_with_approval_id(
+    request: &RequestPermissionRequest,
+    approval: &ApprovalId,
+) -> RequestPermissionRequest {
+    let mut meta = request.meta.clone().unwrap_or_default();
+    meta.insert(APPROVAL_ID_KEY.into(), approval.as_str().into());
+    request.clone().meta(Some(meta))
+}
+
+/// The `_meta` map of a withdrawal notice.
+pub(crate) fn resolved_meta(
+    approval: &ApprovalId,
+    reason: &Withdrawal<RequestPermissionResponse>,
+) -> serde_json::Map<String, serde_json::Value> {
+    let (outcome, option_id) = match reason {
+        Withdrawal::Answered(response) => match &response.outcome {
+            RequestPermissionOutcome::Selected(sel) => {
+                ("answered", Some(sel.option_id.0.to_string()))
+            }
+            _ => ("dismissed", None),
+        },
+        Withdrawal::Cancelled => ("cancelled", None),
+        Withdrawal::NoChannel => ("expired", None),
+    };
+    let mut resolved = serde_json::Map::new();
+    resolved.insert(APPROVAL_ID_KEY.into(), approval.as_str().into());
+    resolved.insert("outcome".into(), outcome.into());
+    if let Some(option_id) = option_id {
+        resolved.insert("optionId".into(), option_id.into());
+    }
+    let mut meta = serde_json::Map::new();
+    meta.insert(PERMISSION_RESOLVED_KEY.into(), serde_json::Value::Object(resolved));
+    meta
+}
+
+/// One ACP connection as an approval channel.
+pub(crate) struct AcpChannel {
     connection: ConnectionTo<Client>,
 }
 
+impl AcpChannel {
+    pub(crate) fn new(connection: ConnectionTo<Client>) -> Self {
+        Self { connection }
+    }
+}
+
+#[async_trait::async_trait]
+impl Channel<RequestPermissionRequest, RequestPermissionResponse> for AcpChannel {
+    async fn ask(
+        &self,
+        _session: &str,
+        approval: ApprovalId,
+        request: RequestPermissionRequest,
+    ) -> Option<RequestPermissionResponse> {
+        request_permission_detached(&self.connection, request_with_approval_id(&request, &approval))
+            .await
+    }
+
+    fn withdraw(
+        &self,
+        session: &str,
+        approval: &ApprovalId,
+        reason: &Withdrawal<RequestPermissionResponse>,
+    ) {
+        // Carried on a `session_info_update` with no fields set: it changes
+        // nothing for a client that ignores `_meta`, and needs no new method.
+        let notification = SessionNotification::new(
+            SessionId::new(session.to_string()),
+            SessionUpdate::SessionInfoUpdate(SessionInfoUpdate::new()),
+        )
+        .meta(Some(resolved_meta(approval, reason)));
+        if let Err(e) = self.connection.send_notification(notification) {
+            tracing::debug!("could not tell a client approval {approval} was settled: {e}");
+        }
+    }
+}
+
+/// A [`PermissionPrompter`] that asks every connection of the session's owner
+/// via `session/request_permission`; the first answer decides.
+pub struct AcpPermissionPrompter {
+    session_id: String,
+    approvals: ApprovalBrokerHandle,
+    mode: AskMode,
+}
+
 impl AcpPermissionPrompter {
-    pub fn new(session_id: String, connection: ConnectionTo<Client>) -> Self {
-        Self { session_id, connection }
+    /// `mode` is [`AskMode::Blocking`] when the call waits for the answer, or
+    /// [`AskMode::Informational`] under `auto_approve`, where the call has
+    /// already proceeded and the prompt is only a notice.
+    pub(crate) fn new(session_id: String, approvals: ApprovalBrokerHandle, mode: AskMode) -> Self {
+        Self { session_id, approvals, mode }
     }
 }
 
@@ -132,14 +237,14 @@ impl PermissionPrompter for AcpPermissionPrompter {
             permission_options(),
         );
 
-        // Any transport/capability failure (or connection close) denies once
-        // (fail safe).
-        match request_permission_detached(&self.connection, request).await {
-            Some(response) => {
+        // No answer from anyone (every connection failed or closed and none
+        // came back in time) denies once (fail safe).
+        match self.approvals.ask(&self.session_id, request, self.mode).await {
+            ApprovalOutcome::Answered(response) => {
                 let reason = reason_from_meta(response.meta.as_ref());
                 decision_from_outcome(&response.outcome, reason)
             }
-            None => PromptDecision::RejectOnce(None),
+            ApprovalOutcome::NoChannel => PromptDecision::RejectOnce(None),
         }
     }
 }
@@ -178,17 +283,18 @@ pub(crate) fn label_from_outcome(
     }
 }
 
-/// A [`UserPrompter`] that asks the connected ACP client a clarifying
-/// question via `session/request_permission`, reusing the only mid-turn
-/// input channel stock ACP clients expose.
+/// A [`UserPrompter`] that asks the session owner's connected ACP clients a
+/// clarifying question via `session/request_permission`, reusing the only
+/// mid-turn input channel stock ACP clients expose. Like a permission prompt,
+/// it goes to every connection and the first answer wins.
 pub struct AcpUserPrompter {
     session_id: String,
-    connection: ConnectionTo<Client>,
+    approvals: ApprovalBrokerHandle,
 }
 
 impl AcpUserPrompter {
-    pub fn new(session_id: String, connection: ConnectionTo<Client>) -> Self {
-        Self { session_id, connection }
+    pub(crate) fn new(session_id: String, approvals: ApprovalBrokerHandle) -> Self {
+        Self { session_id, approvals }
     }
 }
 
@@ -208,7 +314,11 @@ impl UserPrompter for AcpUserPrompter {
             user_prompt_options(options),
         );
 
-        let response = request_permission_detached(&self.connection, request).await?;
+        let ApprovalOutcome::Answered(response) =
+            self.approvals.ask(&self.session_id, request, AskMode::Blocking).await
+        else {
+            return None;
+        };
         let label = label_from_outcome(&response.outcome, options)?;
         // Reuses the same `_meta.prompt` free-text convention a permission
         // prompt's `Reject*` decisions already carry (see `reason_from_meta`)
@@ -390,6 +500,70 @@ mod tests {
         let mut numeric = serde_json::Map::new();
         numeric.insert("prompt".into(), serde_json::json!(42));
         assert_eq!(reason_from_meta(Some(&numeric)), None);
+    }
+
+    // ---- approval broadcast wire shapes ----------------------------------
+
+    fn sample_request() -> RequestPermissionRequest {
+        let fields = ToolCallUpdateFields::new().title("t");
+        RequestPermissionRequest::new(
+            SessionId::new("s"),
+            ToolCallUpdate::new("call-1", fields),
+            permission_options(),
+        )
+    }
+
+    fn approval(n: &str) -> ApprovalId {
+        ApprovalId::from_str_for_tests(n)
+    }
+
+    #[test]
+    fn the_approval_id_is_added_to_meta_without_disturbing_existing_meta() {
+        let mut existing = serde_json::Map::new();
+        existing.insert("client".into(), serde_json::json!("keep-me"));
+        let request = sample_request().meta(Some(existing));
+        let tagged = request_with_approval_id(&request, &approval("appr-9"));
+        let meta = tagged.meta.expect("meta");
+        assert_eq!(meta["approvalId"], "appr-9");
+        assert_eq!(meta["client"], "keep-me", "pre-existing _meta must survive");
+        // The original is untouched (the broker reuses it for replays).
+        assert!(request.meta.unwrap().get("approvalId").is_none());
+    }
+
+    #[test]
+    fn a_request_without_meta_still_gets_an_approval_id() {
+        let tagged = request_with_approval_id(&sample_request(), &approval("appr-1"));
+        assert_eq!(tagged.meta.unwrap()["approvalId"], "appr-1");
+    }
+
+    #[test]
+    fn the_resolved_notice_names_the_approval_and_who_won() {
+        let selected = RequestPermissionResponse::new(RequestPermissionOutcome::Selected(
+            SelectedPermissionOutcome::new("allow-once".to_string()),
+        ));
+        let meta = resolved_meta(&approval("appr-3"), &Withdrawal::Answered(selected));
+        let resolved = &meta[PERMISSION_RESOLVED_KEY];
+        assert_eq!(resolved["approvalId"], "appr-3");
+        assert_eq!(resolved["outcome"], "answered");
+        assert_eq!(resolved["optionId"], "allow-once");
+    }
+
+    #[test]
+    fn the_resolved_notice_distinguishes_cancelled_expired_and_dismissed() {
+        let outcome = |w: Withdrawal<RequestPermissionResponse>| {
+            resolved_meta(&approval("a"), &w)[PERMISSION_RESOLVED_KEY]["outcome"].clone()
+        };
+        assert_eq!(outcome(Withdrawal::Cancelled), "cancelled");
+        assert_eq!(outcome(Withdrawal::NoChannel), "expired");
+        assert_eq!(
+            outcome(Withdrawal::Answered(RequestPermissionResponse::new(
+                RequestPermissionOutcome::Cancelled
+            ))),
+            "dismissed"
+        );
+        // Only an answer names an option.
+        let none = resolved_meta(&approval("a"), &Withdrawal::Cancelled);
+        assert!(none[PERMISSION_RESOLVED_KEY].get("optionId").is_none());
     }
 
     #[tokio::test]

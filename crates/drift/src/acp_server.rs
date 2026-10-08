@@ -145,18 +145,31 @@ pub(crate) type ConnectionEpoch = Arc<ConnectionMeta>;
 /// authenticated user whose session admitted the connection. Features that
 /// must only ever act among one user's own connections (approval prompts, and
 /// later per-user storage) key off this rather than re-deriving identity.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct ConnectionMeta {
     owner: Option<String>,
+    /// This connection's identity to the approval broker. One per connection,
+    /// however many sessions it attaches to.
+    channel: drift_approval::ChannelId,
+}
+
+impl Default for ConnectionMeta {
+    fn default() -> Self {
+        Self::new(None)
+    }
 }
 
 impl ConnectionMeta {
     pub(crate) fn new(owner: Option<String>) -> Self {
-        Self { owner }
+        Self { owner, channel: drift_approval::ChannelId::fresh() }
     }
 
     pub(crate) fn owner(&self) -> Option<&str> {
         self.owner.as_deref()
+    }
+
+    pub(crate) fn channel(&self) -> drift_approval::ChannelId {
+        self.channel
     }
 }
 
@@ -202,6 +215,10 @@ type ConnectionEntries = Vec<(ConnectionEpoch, ConnectionTo<Client>)>;
 #[derive(Clone, Default)]
 pub struct ConnectionRegistry {
     inner: Arc<Mutex<HashMap<String, ConnectionEntries>>>,
+    /// Who may answer an approval prompt for each session. Kept beside the
+    /// connection list because both change at the same moments: a connection
+    /// attaching to a session, and a connection closing.
+    approvals: crate::acp_permission::ApprovalBrokerHandle,
 }
 
 impl ConnectionRegistry {
@@ -218,10 +235,36 @@ impl ConnectionRegistry {
         epoch: ConnectionEpoch,
         connection: ConnectionTo<Client>,
     ) {
+        self.approvals.attach(
+            &session_id,
+            epoch.channel(),
+            epoch.owner().map(str::to_string),
+            Arc::new(crate::acp_permission::AcpChannel::new(connection.clone())),
+        );
         let mut map = self.inner.lock().await;
         let entries = map.entry(session_id).or_default();
         entries.retain(|(existing_epoch, _)| !Arc::ptr_eq(existing_epoch, &epoch));
         entries.push((epoch, connection));
+    }
+
+    /// The broker that routes approval prompts for this registry's sessions.
+    pub(crate) fn approvals(&self) -> &crate::acp_permission::ApprovalBrokerHandle {
+        &self.approvals
+    }
+
+    /// Makes `epoch`'s user the owner of `session_id`, unless it already has
+    /// one. Called when a session is created, so its creator owns it from the
+    /// first instant rather than whoever happens to attach first.
+    pub(crate) fn claim(&self, session_id: &str, epoch: &ConnectionEpoch) -> bool {
+        self.approvals.claim(session_id, &epoch.owner().map(str::to_string))
+    }
+
+    /// True when some connection that may answer for `session_id` is attached.
+    /// What a background turn (a wakeup, a finished delegation) asks before
+    /// building an interactive prompter: with nobody to ask there is no point
+    /// in one, and the turn must fall back to its no-client behaviour.
+    pub(crate) fn has_approver(&self, session_id: &str) -> bool {
+        self.approvals.has_eligible(session_id)
     }
 
     /// Returns every connection currently attached to `session_id`, oldest
@@ -253,6 +296,8 @@ impl ConnectionRegistry {
     /// long-lived process doesn't accumulate one zombie `ConnectionTo`
     /// handle per session ever prompted over that connection.
     pub(crate) async fn remove_epoch(&self, epoch: &ConnectionEpoch) {
+        // First, so no approval is sent to a connection that is already gone.
+        self.approvals.detach(epoch.channel());
         let mut map = self.inner.lock().await;
         let mut removed = 0usize;
         map.retain(|_, entries| {
@@ -1536,6 +1581,8 @@ impl AcpServer {
             config,
         };
 
+        state.connections.approvals().set_grace(state.config.approval_grace());
+
         Ok(Self { state })
     }
 
@@ -1628,6 +1675,7 @@ impl AcpServer {
     ) -> impl ConnectTo<Client> + 'static {
         let state_init = state.clone();
         let state_session = state.clone();
+        let epoch_session = epoch.clone();
         let state_load = state.clone();
         let state_resume = state.clone();
         let state_close = state.clone();
@@ -1661,8 +1709,10 @@ impl AcpServer {
                       responder,
                       connection: ConnectionTo<Client>| {
                     let state = state_session.clone();
+                    let epoch = epoch_session.clone();
                     async move {
-                        Self::handle_new_session(state, new_session, responder, connection).await;
+                        Self::handle_new_session(state, new_session, responder, connection, epoch)
+                            .await;
                         Ok(())
                     }
                 },
@@ -2409,6 +2459,7 @@ impl AcpServer {
         req: NewSessionRequest,
         responder: agent_client_protocol::Responder<NewSessionResponse>,
         connection: ConnectionTo<Client>,
+        epoch: ConnectionEpoch,
     ) {
         Self::connect_acp_mcp_servers(&state, &req.mcp_servers).await;
 
@@ -2466,6 +2517,12 @@ impl AcpServer {
             .await
             .ok();
         info!("Creating new session: {}", session.id.0);
+
+        // The creator owns the session from this instant. Leaving it to
+        // whichever connection attaches first would let another user claim a
+        // session in the gap between its creation and its creator's first
+        // prompt, and from then on receive (and answer) its approvals.
+        state.connections.claim(&session.id.0, &epoch);
 
         run_session_start_hook(&state.hooks, &DriftSessionId(session.id.0.clone()), "new").await;
 
@@ -2727,6 +2784,7 @@ impl AcpServer {
             tracing::warn!("Failed to close session {}: {}", session_id.0, e);
         }
         state.permissions.remove(&session_id.0).await;
+        state.connections.approvals().forget(&session_id.0);
         state.provider_overrides.lock().await.remove(&session_id.0);
         let _ = responder.respond(CloseSessionResponse::new());
     }
@@ -2875,6 +2933,7 @@ impl AcpServer {
             token.cancel();
         }
         state.permissions.remove(&session_id.0).await;
+        state.connections.approvals().forget(&session_id.0);
         state.provider_overrides.lock().await.remove(&session_id.0);
         match state.session_manager.delete_persisted_session(&session_id).await {
             Ok(()) => {
@@ -3349,9 +3408,11 @@ impl AcpServer {
         // "continue or clear?" prompt on resume -- `/plan` lists open items
         // on request, and clearing is a manual action (a `plan` tool call
         // with `op: "close"`, or restarting the session).
-        let user_prompter: Option<Arc<dyn drift_tools::UserPrompter>> = Some(Arc::new(
-            crate::acp_permission::AcpUserPrompter::new(raw_id.clone(), connection.clone()),
-        ));
+        let user_prompter: Option<Arc<dyn drift_tools::UserPrompter>> =
+            Some(Arc::new(crate::acp_permission::AcpUserPrompter::new(
+                raw_id.clone(),
+                state.connections.approvals().clone(),
+            )));
 
         // A resolved `/skill:`/`/cmd:`/`/agent:<...> <description>` invocation
         // replaces the effective prompt text with its resolved content; a
@@ -3629,7 +3690,7 @@ impl AcpServer {
                 Some(Self::build_permission_prompter(
                     effective_permission_mode,
                     raw_id.clone(),
-                    connection.clone(),
+                    state.connections.approvals().clone(),
                 ))
             } else {
                 None
@@ -5209,6 +5270,51 @@ impl AcpServer {
         mode.wants_interactive_prompter()
     }
 
+    /// The prompters for a turn nobody just started: a `schedule_wakeup`
+    /// re-entry or a follow-up after a background task finishes.
+    ///
+    /// Such a turn used to bind to the oldest attached connection and ask it.
+    /// Now it asks every connection of the session's owner, so the question is
+    /// "is anyone who may answer attached?" rather than "is anyone attached?":
+    /// a connection belonging to somebody else would only ever be refused.
+    ///
+    /// With nobody to ask there is no interactive prompter at all (not one
+    /// that waits out the reconnect grace period for every permission gap), so
+    /// an unattended turn behaves exactly as it did before: gaps deny at once.
+    /// `plan` mode still gets a [`drift_tools::NullPermissionPrompter`] so its
+    /// mutation block applies even with no client -- falling through to no
+    /// prompter would route calls through the registry's static permission
+    /// set, which has no concept of `plan_mode` and could let an explicitly
+    /// allowed mutation through. It is never actually invoked in that mode
+    /// (mutations deny outright, non-mutating gaps auto-allow).
+    fn background_turn_prompters(
+        state: &ServerState,
+        session_id: &str,
+        mode: crate::config::PermissionMode,
+    ) -> TurnPrompters {
+        if state.connections.has_approver(session_id) {
+            if Self::wakeup_should_prompt(mode) {
+                let approvals = state.connections.approvals().clone();
+                return (
+                    Some(Self::build_permission_prompter(
+                        mode,
+                        session_id.to_string(),
+                        approvals.clone(),
+                    )),
+                    Some(Arc::new(crate::acp_permission::AcpUserPrompter::new(
+                        session_id.to_string(),
+                        approvals,
+                    ))),
+                );
+            }
+            return (None, None);
+        }
+        if mode.blocks_mutations() {
+            return (Some(Arc::new(drift_tools::NullPermissionPrompter) as Arc<_>), None);
+        }
+        (None, None)
+    }
+
     /// Builds the live [`drift_tools::PermissionPrompter`] for `session_id`
     /// over `connection`, wrapped in [`drift_tools::AutoApprovingPrompter`]
     /// when `mode` is `AutoApprove` -- the real `session/request_permission`
@@ -5220,9 +5326,20 @@ impl AcpServer {
     fn build_permission_prompter(
         mode: crate::config::PermissionMode,
         session_id: String,
-        connection: ConnectionTo<Client>,
+        approvals: crate::acp_permission::ApprovalBrokerHandle,
     ) -> Arc<dyn drift_tools::PermissionPrompter> {
-        let base = crate::acp_permission::AcpPermissionPrompter::new(session_id, connection);
+        // Under `auto_approve` the call has already been allowed by the time
+        // the prompt is shown, so it is only a notice: it must not be replayed
+        // to a connection that attaches later (it would look like a pending
+        // question about something that already ran) and must not keep the
+        // turn waiting for a reader.
+        let ask_mode = if mode.auto_approves() {
+            drift_approval::AskMode::Informational
+        } else {
+            drift_approval::AskMode::Blocking
+        };
+        let base =
+            crate::acp_permission::AcpPermissionPrompter::new(session_id, approvals, ask_mode);
         if mode.auto_approves() {
             Arc::new(drift_tools::AutoApprovingPrompter::new(Arc::new(base)))
         } else {
@@ -5285,25 +5402,9 @@ impl AcpServer {
                 return;
             }
 
-            let connection = state.connections.pick_one(&session_id.0).await;
             let permission_mode = state.permissions.effective_mode(&session_id.0).await;
-            let (prompter, user_prompter): TurnPrompters = match &connection {
-                Some(conn) if Self::wakeup_should_prompt(permission_mode) => (
-                    Some(Self::build_permission_prompter(
-                        permission_mode,
-                        session_id.0.clone(),
-                        conn.clone(),
-                    )),
-                    Some(Arc::new(crate::acp_permission::AcpUserPrompter::new(
-                        session_id.0.clone(),
-                        conn.clone(),
-                    ))),
-                ),
-                None if permission_mode.blocks_mutations() => {
-                    (Some(Arc::new(drift_tools::NullPermissionPrompter) as Arc<_>), None)
-                }
-                _ => (None, None),
-            };
+            let (prompter, user_prompter) =
+                Self::background_turn_prompters(&state, &session_id.0, permission_mode);
 
             let turn = Self::run_tool_calling_loop(
                 state.clone(),
@@ -5540,35 +5641,9 @@ impl AcpServer {
             // without ever asking. If the client has disconnected, there is
             // nothing to prompt against anyway — the loop proceeds without a
             // prompter (gaps deny, same fail-safe behavior as before).
-            let wakeup_connection = state.connections.pick_one(&session_id.0).await;
             let wakeup_permission_mode = state.permissions.effective_mode(&session_id.0).await;
-            let (prompter, user_prompter): TurnPrompters = match &wakeup_connection {
-                Some(conn) if Self::wakeup_should_prompt(wakeup_permission_mode) => (
-                    Some(Self::build_permission_prompter(
-                        wakeup_permission_mode,
-                        session_id.0.clone(),
-                        conn.clone(),
-                    )),
-                    Some(Arc::new(crate::acp_permission::AcpUserPrompter::new(
-                        session_id.0.clone(),
-                        conn.clone(),
-                    ))),
-                ),
-                // No live connection, but `plan` mode's mutation block must
-                // still apply -- falling through to `(None, None)` here
-                // would route the call through the tool registry's static
-                // permission set instead, which has no concept of
-                // `plan_mode` and could let an explicitly `allow`ed mutating
-                // permission through. A `NullPermissionPrompter` keeps the
-                // call on the `AskResolution`/`plan_mode` path regardless;
-                // it is never actually invoked in this mode (mutations deny
-                // outright, non-mutating gaps auto-allow), so its own
-                // fail-safe-deny behavior never comes into play here.
-                None if wakeup_permission_mode.blocks_mutations() => {
-                    (Some(Arc::new(drift_tools::NullPermissionPrompter) as Arc<_>), None)
-                }
-                _ => (None, None),
-            };
+            let (prompter, user_prompter) =
+                Self::background_turn_prompters(&state, &session_id.0, wakeup_permission_mode);
 
             // Race the wakeup turn against its cancel token, exactly like a
             // foreground prompt turn: a preempting `session/prompt` (fresh
@@ -17284,6 +17359,101 @@ steps:
             next.delay_seconds
         );
         assert!(matches!(next.interval, WakeupInterval::FixedInterval(_)));
+    }
+
+    // ========================================================================
+    // background_turn_prompters: who a wakeup / follow-up turn may ask
+    // ========================================================================
+
+    use crate::config::PermissionMode;
+
+    /// Registers an approver for `session` the way a real connection does, but
+    /// without a transport: only the broker's bookkeeping matters here.
+    fn attach_test_approver(state: &ServerState, session: &str, owner: Option<&str>) {
+        struct Silent;
+        #[async_trait::async_trait]
+        impl
+            drift_approval::Channel<
+                agent_client_protocol::schema::v1::RequestPermissionRequest,
+                agent_client_protocol::schema::v1::RequestPermissionResponse,
+            > for Silent
+        {
+            async fn ask(
+                &self,
+                _: &str,
+                _: drift_approval::ApprovalId,
+                _: agent_client_protocol::schema::v1::RequestPermissionRequest,
+            ) -> Option<agent_client_protocol::schema::v1::RequestPermissionResponse> {
+                std::future::pending().await
+            }
+            fn withdraw(
+                &self,
+                _: &str,
+                _: &drift_approval::ApprovalId,
+                _: &drift_approval::Withdrawal<
+                    agent_client_protocol::schema::v1::RequestPermissionResponse,
+                >,
+            ) {
+            }
+        }
+        state.connections.approvals().attach(
+            session,
+            drift_approval::ChannelId::fresh(),
+            owner.map(str::to_string),
+            std::sync::Arc::new(Silent),
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unattended_ask_mode_turn_gets_no_prompter_so_gaps_deny_at_once() {
+        // The behaviour that must not regress: nobody connected means no
+        // interactive prompter, NOT one that waits out the reconnect grace
+        // period on every permission gap of an unattended turn.
+        let state = make_timeout_server_state();
+        let (prompter, user) =
+            AcpServer::background_turn_prompters(&state, "nobody-home", PermissionMode::Ask);
+        assert!(prompter.is_none() && user.is_none());
+    }
+
+    #[tokio::test]
+    async fn an_attached_owner_gets_both_prompters_in_ask_mode() {
+        let state = make_timeout_server_state();
+        attach_test_approver(&state, "s1", None);
+        let (prompter, user) =
+            AcpServer::background_turn_prompters(&state, "s1", PermissionMode::Ask);
+        assert!(prompter.is_some() && user.is_some());
+    }
+
+    #[tokio::test]
+    async fn another_users_connection_alone_does_not_count_as_someone_to_ask() {
+        let state = make_timeout_server_state();
+        state.connections.approvals().claim("s2", &Some("alice".to_string()));
+        attach_test_approver(&state, "s2", Some("mallory"));
+        let (prompter, user) =
+            AcpServer::background_turn_prompters(&state, "s2", PermissionMode::Ask);
+        assert!(
+            prompter.is_none() && user.is_none(),
+            "a connection that could only ever be refused must not make the turn wait"
+        );
+    }
+
+    #[tokio::test]
+    async fn plan_mode_keeps_its_mutation_block_even_with_nobody_attached() {
+        let state = make_timeout_server_state();
+        let (prompter, user) =
+            AcpServer::background_turn_prompters(&state, "nobody-home", PermissionMode::Plan);
+        assert!(prompter.is_some(), "plan mode must still route through its mutation block");
+        assert!(user.is_none());
+    }
+
+    #[tokio::test]
+    async fn modes_that_do_not_prompt_get_no_prompter_even_when_someone_is_attached() {
+        let state = make_timeout_server_state();
+        attach_test_approver(&state, "s3", None);
+        for mode in [PermissionMode::Enforce, PermissionMode::Bypass] {
+            let (prompter, user) = AcpServer::background_turn_prompters(&state, "s3", mode);
+            assert!(prompter.is_none() && user.is_none(), "{mode:?}");
+        }
     }
 
     #[test]
