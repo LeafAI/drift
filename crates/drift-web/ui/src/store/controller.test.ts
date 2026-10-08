@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { SocketHandlers } from "../acp/socket";
+import type { AuthApi, LoginResult, Probe } from "../auth/api";
 import { CLOSE_SESSION_ENDED, Controller, type Clock } from "./controller";
 
 /** A manually driven clock: nothing happens until `advance` says so. */
@@ -57,10 +58,21 @@ class FakeServer {
 }
 const tick = () => new Promise((r) => setTimeout(r, 0));
 
-function rig(token: string | null = null) {
+/** A scripted login API: `probe` answers in order (then repeats the last), `login` answers from a queue. */
+function fakeAuth(probes: Probe[] = ["disabled"], logins: LoginResult[] = []) {
+  const calls = { probe: 0, login: [] as Array<[string, string]>, logout: 0 };
+  const api: AuthApi = {
+    probe: async () => probes[Math.min(calls.probe++, probes.length - 1)]!,
+    login: async (u, p) => { calls.login.push([u, p]); return logins.shift() ?? { kind: "invalid" }; },
+    logout: async () => { calls.logout++; },
+  };
+  return { api, calls };
+}
+
+function rig(token: string | null = null, auth?: AuthApi) {
   const server = new FakeServer();
   const clock = new FakeClock();
-  const c = new Controller({ location: { protocol: "http:", host: "h:1", hash: "" }, token, openSocket: server.open, clock, cwd: "/work" });
+  const c = new Controller({ location: { protocol: "http:", host: "h:1", hash: "" }, token, openSocket: server.open, clock, cwd: "/work", ...(auth && { auth }) });
   return { c, server, clock, state: () => c.store.get() };
 }
 const chunk = (sid: string, text: string) => ({ sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } } });
@@ -121,21 +133,91 @@ describe("reconnecting", () => {
     clock.advance(1); expect(server.sockets).toHaveLength(14);
   });
 
-  test("a login session ending is not retried in a loop: it asks for a new login", async () => {
-    const { c, server, clock, state } = rig(); c.start();
+  test("a login session ending is not retried in a loop: it shows the sign-in form", async () => {
+    const { c, server, clock, state } = rig(null, fakeAuth(["enabled"]).api); c.start();
     await server.connect();
     server.last.handlers.onClose(CLOSE_SESSION_ENDED, "session ended");
-    expect(state().status.kind).toBe("session_ended");
+    expect(state().status).toEqual({ kind: "login_required", reason: "session_ended" });
     clock.advance(60_000);
     expect(server.sockets).toHaveLength(1);
   });
 
-  test("being refused before the socket ever opens is surfaced as unauthorized, not retried forever", () => {
-    const { c, server, clock, state } = rig(); c.start();
+  test("being refused with no login on the server is a token problem, not retried forever", async () => {
+    const { c, server, clock, state } = rig(null, fakeAuth(["disabled"]).api); c.start();
     server.last.handlers.onClose(1006, "");
+    await tick();
     expect(state().status.kind).toBe("unauthorized");
     clock.advance(60_000);
     expect(server.sockets).toHaveLength(1);
+  });
+
+  test("being refused by a server that has login shows the sign-in form", async () => {
+    const { c, server, clock, state } = rig(null, fakeAuth(["enabled"]).api); c.start();
+    server.last.handlers.onClose(1006, "");
+    await tick();
+    expect(state().status).toEqual({ kind: "login_required", reason: "refused" });
+    expect(state().loginEnabled).toBe(true);
+    clock.advance(60_000);
+    expect(server.sockets).toHaveLength(1);
+  });
+
+  test("a reconnect refused by a server with login means the session ended, even if the close frame was lost", async () => {
+    const { c, server, clock, state } = rig(null, fakeAuth(["enabled"]).api); c.start();
+    await server.connect();
+    server.last.handlers.onClose(1006, "");        // dropped with no close frame
+    clock.advance(500);
+    server.last.handlers.onClose(1006, "");        // the retry is refused: cookie gone
+    await tick();
+    expect(state().status).toEqual({ kind: "login_required", reason: "session_ended" });
+  });
+
+  test("a refusal because the server is unreachable keeps retrying rather than asking for a login", async () => {
+    const { c, server, clock, state } = rig(null, fakeAuth(["unreachable"]).api); c.start();
+    server.last.handlers.onClose(1006, "");
+    await tick();
+    expect(state().status.kind).toBe("reconnecting");
+    clock.advance(500);
+    expect(server.sockets).toHaveLength(2);
+  });
+
+  test("a refusal because the page's origin is not allowed says so and does not retry", async () => {
+    const { c, server, clock, state } = rig(null, fakeAuth(["forbidden"]).api); c.start();
+    server.last.handlers.onClose(1006, "");
+    await tick();
+    expect(state().status.kind).toBe("failed");
+    clock.advance(60_000);
+    expect(server.sockets).toHaveLength(1);
+  });
+
+  test("with no way to sign in at all, a refusal is treated as a token problem", async () => {
+    const { c, server, state } = rig(); c.start();
+    server.last.handlers.onClose(1006, "");
+    await tick();
+    expect(state().status.kind).toBe("unauthorized");
+  });
+
+  test("a probe that finishes after a newer attempt began is ignored", async () => {
+    let release!: (p: Probe) => void;
+    const slow: AuthApi = {
+      probe: () => new Promise<Probe>((r) => { release = r; }),
+      login: async () => ({ kind: "invalid" }), logout: async () => {},
+    };
+    const { c, server, state } = rig(null, slow); c.start();
+    server.last.handlers.onClose(1006, "");
+    c.retryNow(); // a newer attempt starts while the probe is still out
+    release("enabled");
+    await tick();
+    expect(state().status.kind).toBe("connecting");
+  });
+
+  test("a repeated refusal after the server had worked is retried, not blamed on a token", async () => {
+    const { c, server, clock, state } = rig(null, fakeAuth(["disabled"]).api); c.start();
+    await server.connect();
+    server.last.handlers.onClose(1006, "");        // drops once opened -> reconnect path
+    clock.advance(500);
+    server.last.handlers.onClose(1006, "");        // refused on the retry (never opened)
+    await tick();
+    expect(state().status.kind).toBe("reconnecting");
   });
 
   test("retryNow (after signing in) reconnects at once and forgets the failures", () => {
@@ -528,5 +610,159 @@ describe("notices about approvals decided elsewhere", () => {
     });
     await tick();
     expect(state().approvals[0]!.request.toolName).toBe("ask_user");
+  });
+});
+
+describe("signing in and out", () => {
+  const ENABLED: Probe[] = ["enabled"];
+
+  async function connectedWithLogin(logins: LoginResult[] = []) {
+    const a = fakeAuth(ENABLED, logins);
+    const r = rig(null, a.api); r.c.start();
+    await r.server.connect([SESSION]);
+    return { ...r, auth: a };
+  }
+
+  test("a connected server with login is noticed, so 'Sign out' can be offered", async () => {
+    const { state } = await connectedWithLogin();
+    await tick();
+    expect(state().loginEnabled).toBe(true);
+  });
+
+  test("a connected server without login is noticed too", async () => {
+    const r = rig(null, fakeAuth(["disabled"]).api); r.c.start();
+    await r.server.connect([SESSION]);
+    await tick();
+    expect(r.state().loginEnabled).toBe(false);
+  });
+
+  test("a successful sign-in reconnects at once", async () => {
+    const { c, server, state } = rig(null, fakeAuth(["enabled"], [{ kind: "ok" }]).api); c.start();
+    server.last.handlers.onClose(1006, "");
+    await tick();
+    expect(state().status.kind).toBe("login_required");
+    const before = server.sockets.length;
+    expect(await c.signIn("alice", "pw")).toEqual({ kind: "ok" });
+    expect(server.sockets.length).toBe(before + 1);
+    expect(state().status.kind).toBe("connecting");
+  });
+
+  test("a failed sign-in keeps the form up and does not reconnect", async () => {
+    const { c, server, state } = rig(null, fakeAuth(["enabled"], [{ kind: "invalid" }]).api); c.start();
+    server.last.handlers.onClose(1006, "");
+    await tick();
+    const before = server.sockets.length;
+    expect(await c.signIn("alice", "wrong")).toEqual({ kind: "invalid" });
+    expect(server.sockets.length).toBe(before);
+    expect(state().status.kind).toBe("login_required");
+  });
+
+  test("the password is handed to the login call and kept nowhere in the state", async () => {
+    const { c, server, state } = rig(null, fakeAuth(["enabled"], [{ kind: "invalid" }]).api); c.start();
+    server.last.handlers.onClose(1006, "");
+    await tick();
+    await c.signIn("alice", "hunter2-SECRET");
+    expect(JSON.stringify(state())).not.toContain("hunter2-SECRET");
+  });
+
+  test("with no auth api, signing in reports that it is not possible", async () => {
+    const { c } = rig();
+    expect(await c.signIn("a", "b")).toEqual({ kind: "disabled" });
+  });
+
+  test("when the session ends, the previous user's data is gone from the page", async () => {
+    const { c, server, state } = await connectedWithLogin();
+    const l = c.load("s1"); await tick();
+    server.answer(server.last, "session/load", {});
+    await l;
+    server.push(server.last, "session/update", chunk("s1", "PRIVATE-TRANSCRIPT"));
+    server.request(server.last, 5, "session/request_permission", {
+      sessionId: "s1", toolCall: { toolCallId: "c", title: "SECRET-COMMAND", kind: "execute", _meta: { toolName: "shell_exec" } },
+      options: [{ optionId: "allow-once", name: "Allow once", kind: "allow_once" }], _meta: { approvalId: "appr-x" },
+    });
+    await tick();
+    expect(JSON.stringify(state())).toContain("PRIVATE-TRANSCRIPT");
+
+    server.last.handlers.onClose(CLOSE_SESSION_ENDED, "session ended");
+    const after = JSON.stringify(state());
+    expect(after).not.toContain("PRIVATE-TRANSCRIPT");
+    expect(after).not.toContain("SECRET-COMMAND");
+    expect(state().app.sessions).toEqual([]);
+    expect(state().approvals).toEqual([]);
+    expect(state().app.activeId).toBeNull();
+  });
+
+  test("signing out ends the session at the server and shows the form, with nothing left behind", async () => {
+    const { c, server, state, auth } = await connectedWithLogin();
+    const l = c.load("s1"); await tick();
+    server.answer(server.last, "session/load", {});
+    await l;
+    server.push(server.last, "session/update", chunk("s1", "PRIVATE"));
+    await c.signOut();
+    expect(auth.calls.logout).toBe(1);
+    expect(state().status).toEqual({ kind: "login_required", reason: "signed_out" });
+    expect(JSON.stringify(state())).not.toContain("PRIVATE");
+  });
+
+  test("signing out does not reconnect, even though the server then closes the socket", async () => {
+    const { c, server, clock, state } = await connectedWithLogin();
+    const sockets = server.sockets.length;
+    await c.signOut();
+    // The server closes the socket of a revoked session; that must not be taken
+    // for an expiry or a network drop.
+    server.sockets[0]!.handlers.onClose(CLOSE_SESSION_ENDED, "session ended");
+    clock.advance(60_000);
+    expect(server.sockets.length).toBe(sockets);
+    expect(state().status).toEqual({ kind: "login_required", reason: "signed_out" });
+  });
+
+  test("a question still waiting when the user signs out is dropped and does not come back after the next sign-in", async () => {
+    const { c, server, state } = await connectedWithLogin([{ kind: "ok" }]);
+    server.request(server.last, 5, "session/request_permission", {
+      sessionId: "s1", toolCall: { toolCallId: "c", title: "t", kind: "execute", _meta: { toolName: "shell_exec" } },
+      options: [{ optionId: "allow-once", name: "Allow once", kind: "allow_once" }], _meta: { approvalId: "appr-w" },
+    });
+    await tick();
+    expect(state().approvals).toHaveLength(1);
+    await c.signOut();
+    expect(state().approvals).toEqual([]);
+    await c.signIn("bob", "pw");
+    expect(state().approvals).toEqual([]);
+  });
+
+  test("signing out closes the client so nothing more can be sent on the old socket", async () => {
+    const { c, server } = await connectedWithLogin();
+    const sent = server.last.sent.length;
+    await c.signOut();
+    c.stop("s1");
+    await c.send("s1", "late message");
+    expect(server.last.sent.length).toBe(sent);
+  });
+
+  test("answers given to the previous user's questions cannot leak to the next user", async () => {
+    const { c, server, state } = await connectedWithLogin([{ kind: "ok" }]);
+    server.request(server.last, 5, "session/request_permission", {
+      sessionId: "s1", toolCall: { toolCallId: "c", title: "t", kind: "execute", _meta: { toolName: "shell_exec" } },
+      options: [{ optionId: "allow-once", name: "Allow once", kind: "allow_once" }], _meta: { approvalId: "appr-x" },
+    });
+    await tick();
+    c.answerApproval(state().approvals[0]!.request, { outcome: "selected", optionId: "allow-once" });
+    await tick();
+    await c.signOut();
+    // A new person signs in; the old answer must not produce a notice for them.
+    await c.signIn("bob", "pw");
+    await server.connect([SESSION]);
+    server.push(server.last, "session/update", {
+      sessionId: "s1", update: { sessionUpdate: "session_info_update" },
+      _meta: { permissionResolved: { approvalId: "appr-x", outcome: "answered", optionId: "reject-once" } },
+    });
+    await tick();
+    expect(state().notices).toEqual([]);
+  });
+
+  test("signing out with no auth api does nothing", async () => {
+    const { c, state } = rig();
+    await c.signOut();
+    expect(state().status.kind).toBe("connecting");
   });
 });

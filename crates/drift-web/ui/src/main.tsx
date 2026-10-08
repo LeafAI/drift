@@ -1,6 +1,7 @@
 import { createRoot } from "react-dom/client";
 import { openBrowserSocket } from "./acp/socket";
 import { tokenFromHash, withoutToken } from "./lib/connection-url";
+import { browserAuthApi } from "./auth/api";
 import { Controller } from "./store/controller";
 import { App } from "./view/App";
 
@@ -17,6 +18,7 @@ const controller = new Controller({
   location: { protocol: location.protocol, host: location.host, hash: "" },
   token,
   openSocket: openBrowserSocket,
+  auth: browserAuthApi(),
   // Empty: the server resolves it to its own working directory, which is the
   // project a session on this server belongs to. A browser has no cwd of its own.
   cwd: "",
