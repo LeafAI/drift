@@ -3029,7 +3029,10 @@ impl AcpServer {
 
         Self::ensure_session(&state, &raw_id).await;
         let session_id = DriftSessionId(raw_id);
-        Self::apply_session_mode(&state, &session_id, mode, &mode_id).await;
+        if let Err(why) = Self::apply_session_mode(&state, &session_id, mode, &mode_id).await {
+            let _ = responder.respond_with_error(AcpError::new(-32602, why));
+            return;
+        }
         let _ = responder.respond(SetSessionModeResponse::new());
     }
 
@@ -3049,7 +3052,13 @@ impl AcpServer {
         session_id: &DriftSessionId,
         mode: crate::config::PermissionMode,
         mode_id: &str,
-    ) {
+    ) -> Result<(), String> {
+        // Both entry points (`session/set_mode` and `/mode`) come through here, so this is the
+        // one place a supervisor's mode restriction has to hold.
+        if let Some(why) = Self::mode_refusal(state, mode_id) {
+            tracing::warn!("Refused permission mode {mode_id} for session {}: {why}", session_id.0);
+            return Err(why);
+        }
         info!("Setting permission mode for session {}: {}", session_id.0, mode_id);
         state.permissions.set_mode_override(&session_id.0, mode).await;
         if let Err(e) =
@@ -3061,6 +3070,12 @@ impl AcpServer {
                 e
             );
         }
+        Ok(())
+    }
+
+    /// Why `mode_id` may not be entered under this process's worker policy, or `None`.
+    pub(crate) fn mode_refusal(state: &ServerState, mode_id: &str) -> Option<String> {
+        state.config.worker_policy.as_ref()?.mode_refusal(mode_id)
     }
 
     /// Drift-specific `session/set_config_option` config id: replaces the
@@ -3407,6 +3422,21 @@ impl AcpServer {
         if plugin_prompt_override.is_none()
             && let Some(command) = crate::shell_escape::parse_shell_escape(&raw_prompt_text)
         {
+            // A supervisor that forbids the escape must be asked before ANY other handling:
+            // this path skips the permission system by design, so it is refused outright.
+            if state.config.worker_policy.as_ref().is_some_and(|p| p.disable_shell_escape) {
+                broadcast_session_update(
+                    &state,
+                    &raw_id,
+                    SessionUpdate::AgentMessageChunk(ContentChunk::new(create_text_content_block(
+                        "The `!` shell escape is disabled by the policy this agent runs under."
+                            .to_string(),
+                    ))),
+                )
+                .await;
+                let _ = responder.respond(PromptResponse::new(StopReason::EndTurn));
+                return;
+            }
             if command.is_empty() {
                 broadcast_session_update(
                     &state,
@@ -4192,13 +4222,29 @@ impl AcpServer {
             // carries only `plan`/`ask_user` calls (no normal work) still falls
             // through below and re-queries the LLM, so a plan-only turn always
             // auto-continues into executing the plan rather than ending.
-            let (special_calls, normal_calls): (Vec<ToolCall>, Vec<ToolCall>) = response
+            // Calls the worker policy forbids are taken out here, before ANY path below could run
+            // them or reuse a result a provider already produced for them (aisdk executes tools
+            // inline). Each gets a refusal result in its original position.
+            let (refused_calls, permitted_calls): (Vec<ToolCall>, Vec<ToolCall>) = response
                 .tool_calls
                 .iter()
                 .cloned()
-                .partition(|tc| drift_tools::is_special_tool(&tc.name));
+                .partition(|tc| Self::policy_refusal(&state, &tc.name).is_some());
+            let refused_results: Vec<ToolResult> = refused_calls
+                .iter()
+                .map(|tc| ToolResult {
+                    name: tc.name.clone(),
+                    content: serde_json::json!({
+                        "error": Self::policy_refusal(&state, &tc.name).unwrap_or_default()
+                    }),
+                    is_error: true,
+                    id: tc.id.clone(),
+                })
+                .collect();
+            let (special_calls, normal_calls): (Vec<ToolCall>, Vec<ToolCall>) =
+                permitted_calls.into_iter().partition(|tc| drift_tools::is_special_tool(&tc.name));
 
-            if special_calls.is_empty() && normal_calls.is_empty() {
+            if special_calls.is_empty() && normal_calls.is_empty() && refused_calls.is_empty() {
                 // Opt-in nudge (`/nudge`): the LLM ended a turn without tool
                 // calls — if the session has a plan-not-empty nudge configured
                 // and the plan still has open items, send the configured prompt
@@ -4362,6 +4408,7 @@ impl AcpServer {
                 .tool_results
                 .iter()
                 .filter(|r| !drift_tools::is_special_tool(&r.name))
+                .filter(|r| Self::policy_refusal(&state, &r.name).is_none())
                 .cloned()
                 .collect();
 
@@ -4522,6 +4569,8 @@ impl AcpServer {
                 .await;
                 tool_results.push(result);
             }
+
+            tool_results.extend(refused_results);
 
             // Reorder merged results to match response.tool_calls order by id
             // (special + normal). Falls back to name match when id is absent.
@@ -4714,6 +4763,17 @@ impl AcpServer {
     /// Executes a schema-only special tool (`plan` or `ask_user`) out-of-band.
     /// Returns the synthetic `ToolResult` to feed back to the LLM. Never panics
     /// on bad input — returns a structured error result so the LLM self-corrects.
+    /// Why `tool` may not run under this process's worker policy, or `None` when it may.
+    /// The message is what the model is shown, so it names the tool and the reason.
+    fn policy_refusal(state: &ServerState, tool: &str) -> Option<String> {
+        let policy = state.config.worker_policy.as_ref()?;
+        policy.is_tool_disabled(tool).then(|| {
+            format!(
+                "the {tool} tool is disabled by the policy this agent runs under and cannot be used"
+            )
+        })
+    }
+
     async fn execute_special_tool(
         state: &ServerState,
         session_id: &DriftSessionId,
@@ -4728,6 +4788,12 @@ impl AcpServer {
             is_error: true,
             id: tc.id.clone(),
         };
+        // A supervisor's policy can forbid a tool outright. This is the point the tool RUNS, so
+        // it holds however the model came to name it: hiding it from the tool list would not,
+        // because the loop dispatches special tools by name straight from the model's reply.
+        if let Some(refusal) = Self::policy_refusal(state, &tc.name) {
+            return err_result(refusal);
+        }
         match tc.name.as_str() {
             n if n == drift_tools::COMPACT_TOOL_NAME => {
                 let keep = std::cmp::max(2, state.compaction.keep_recent_messages);
@@ -5101,6 +5167,9 @@ impl AcpServer {
                 // made the friendly `/delegate <id>` handle and the actual
                 // persisted session id on disk look like two unrelated
                 // identifiers for what a user perceives as one thing.
+                if let Some(why) = Self::mode_refusal(state, delegation_mode.wire_id()) {
+                    return err_result(format!("delegate: {why}"));
+                }
                 let deleg_id = state.session_manager.allocate_delegation_id(session_id).await;
                 let sub_id = DriftSessionId(format!("{}-{deleg_id}", session_id.0));
                 state
@@ -7335,6 +7404,14 @@ impl AcpServer {
                 delegation_check_schema,
                 |_input| Ok(serde_json::json!({ "note": "intercepted" }).to_string()),
             ));
+        }
+        // A tool the policy forbids is not even offered, so the model does not waste turns on
+        // it. This is courtesy, not the control: see `policy_refusal` for the check that holds.
+        if let Some(policy) = state.config.worker_policy.as_ref()
+            && !policy.disabled_tools.is_empty()
+        {
+            let mut tools = tool_list.tools.lock().unwrap_or_else(|p| p.into_inner());
+            tools.retain(|t| !policy.is_tool_disabled(&t.name));
         }
         tool_list
     }
@@ -18739,6 +18816,427 @@ steps:
             "got: {:?}",
             result.content
         );
+    }
+
+    // ---- worker policy: disabled tools ------------------------------------------------------
+
+    fn with_policy(state: &mut ServerState, yaml: &str) {
+        let mut config = (*state.config).clone();
+        config.worker_policy =
+            Some(Arc::new(drift_core::WorkerPolicy::from_yaml(yaml).expect("valid policy")));
+        state.config = Arc::new(config);
+    }
+
+    fn delegate_call(permission_mode: Option<&str>) -> ToolCall {
+        let mut args = serde_json::json!({ "prompt": "run the thing" });
+        if let Some(m) = permission_mode {
+            args["permission_mode"] = serde_json::json!(m);
+        }
+        ToolCall {
+            id: Some("call-d".into()),
+            name: drift_tools::DELEGATE_TOOL_NAME.to_string(),
+            arguments: args,
+        }
+    }
+
+    /// THE question the design document left open: is hiding `delegate` from the
+    /// list the model was shown enough? A model can emit a tool name it was never
+    /// offered, and special tools are dispatched by name, so the answer has to come
+    /// from the point where the tool RUNS. A scripted model calls `delegate` while
+    /// the policy disables it; no sub-session may be created and no delegation
+    /// registered, and the model must be told, in the normal way, that it failed.
+    #[tokio::test]
+    async fn a_disabled_delegate_cannot_start_a_child_even_when_the_model_calls_it_anyway() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut state, session) = make_state_with_persisted_session(dir.path()).await;
+        with_policy(&mut state, "disabled_tools: [delegate, delegation_check]\n");
+        // The provider, if a child were wrongly started, would answer it.
+        state.provider = Arc::new(tokio::sync::Mutex::new(MockProvider::new(vec![
+            GenerateResponse { text: "CHILD RAN".into(), is_finished: true, ..Default::default() },
+            GenerateResponse { text: "CHILD RAN".into(), is_finished: true, ..Default::default() },
+        ]))) as Arc<Mutex<dyn TextGenerator>>;
+
+        // The model bypasses the offered list and names the tool, escalating its mode too.
+        let result = AcpServer::execute_special_tool(
+            &state,
+            &session.id,
+            &None,
+            &None,
+            None,
+            &delegate_call(Some("bypass")),
+        )
+        .await;
+
+        assert!(result.is_error, "a disabled tool must fail, got {:?}", result.content);
+        let message = result.content["error"].as_str().unwrap_or_default();
+        assert!(
+            message.contains("delegate") && message.contains("disabled"),
+            "the model must be told which tool and why: {message:?}"
+        );
+        assert_eq!(
+            result.id.as_deref(),
+            Some("call-d"),
+            "the result answers the call that was made"
+        );
+
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            state.session_manager.list_delegations(&session.id).await.is_empty(),
+            "no delegation may be registered"
+        );
+        let sub = drift_core::SessionId(format!("{}-1", session.id.0));
+        assert!(
+            state.session_manager.get_session(&sub).await.is_err(),
+            "no sub-session may have been created"
+        );
+        assert_eq!(
+            state.permissions.effective_mode(&sub.0).await,
+            state.permissions.mode,
+            "and no mode override may have been installed for it"
+        );
+    }
+
+    /// The same guarantee through the real turn loop, not just the dispatch function: the
+    /// model's reply names `delegate`, the loop runs it, and the model's NEXT request must carry
+    /// an error result for that call - while the sub-session never exists.
+    #[tokio::test]
+    async fn a_disabled_delegate_in_a_real_turn_comes_back_as_an_error_to_the_model() {
+        use drift_provider::{GenerateResponse, ToolCall};
+        let dir = tempfile::tempdir().unwrap();
+        let (mut state, session) = make_state_with_persisted_session(dir.path()).await;
+        with_policy(&mut state, "disabled_tools: [delegate]\n");
+        let first = GenerateResponse {
+            tool_calls: vec![ToolCall {
+                id: Some("call-9".into()),
+                name: drift_tools::DELEGATE_TOOL_NAME.to_string(),
+                arguments: serde_json::json!({ "prompt": "do it", "permission_mode": "bypass" }),
+            }],
+            ..Default::default()
+        };
+        let last =
+            GenerateResponse { text: "ok, I will not delegate".into(), ..Default::default() };
+        state.provider = Arc::new(tokio::sync::Mutex::new(MockProvider::new(vec![first, last])))
+            as Arc<Mutex<dyn TextGenerator>>;
+        state
+            .session_manager
+            .add_message(&session.id, Message::User("please delegate".into()))
+            .await
+            .unwrap();
+
+        let out =
+            AcpServer::run_tool_calling_loop(state.clone(), &session.id, None, None, None, None)
+                .await
+                .unwrap();
+        assert_eq!(out, "ok, I will not delegate");
+
+        let history = state.session_manager.get_messages(&session.id).await.unwrap();
+        let tool_msgs: Vec<String> = history
+            .iter()
+            .filter_map(|m| match m {
+                Message::Tool(t) => Some(format!("{:?}", t.output)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tool_msgs.len(), 1, "exactly one tool result: {tool_msgs:?}");
+        assert!(
+            tool_msgs[0].contains("disabled"),
+            "the model must see the refusal, got {}",
+            tool_msgs[0]
+        );
+        assert!(state.session_manager.list_delegations(&session.id).await.is_empty());
+        let sub = drift_core::SessionId(format!("{}-1", session.id.0));
+        assert!(state.session_manager.get_session(&sub).await.is_err(), "no child session exists");
+    }
+
+    /// Disabled tools are not offered to the model at all, special and registry tools alike;
+    /// everything else still is.
+    #[tokio::test]
+    async fn disabled_tools_are_not_offered_and_the_rest_still_are() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut state, session) = make_state_with_persisted_session(dir.path()).await;
+        let names = |state: &ServerState| {
+            let state = state.clone();
+            let id = session.id.clone();
+            async move {
+                let ctx = AcpServer::make_session_context(&state, &id).await;
+                let list = AcpServer::build_llm_tool_list(&state, None, ctx).await;
+                let mut n: Vec<String> =
+                    list.tools.lock().unwrap().iter().map(|t| t.name.clone()).collect();
+                n.sort();
+                n
+            }
+        };
+        let before = names(&state).await;
+        for t in ["delegate", "delegation_check", "schedule_wakeup", "plan"] {
+            assert!(before.iter().any(|n| n == t), "{t} is offered without a policy: {before:?}");
+        }
+        with_policy(&mut state, "disabled_tools: [delegate, delegation_check, schedule_wakeup]\n");
+        let after = names(&state).await;
+        for t in ["delegate", "delegation_check", "schedule_wakeup"] {
+            assert!(!after.iter().any(|n| n == t), "{t} must not be offered: {after:?}");
+        }
+        let expected: Vec<String> = before
+            .iter()
+            .filter(|n| !["delegate", "delegation_check", "schedule_wakeup"].contains(&n.as_str()))
+            .cloned()
+            .collect();
+        assert_eq!(after, expected, "only the disabled tools disappear");
+    }
+
+    /// A disabled tool that is NOT special (a registry tool) must be refused too, on the
+    /// path where the loop runs it itself.
+    #[tokio::test]
+    async fn a_disabled_registry_tool_is_refused_when_the_model_calls_it_anyway() {
+        use drift_provider::{GenerateResponse, ToolCall};
+        let dir = tempfile::tempdir().unwrap();
+        let (mut state, session) = make_state_with_persisted_session(dir.path()).await;
+        let mut registry = ToolRegistry::new();
+        registry.register("file_read", AskFsReadTool);
+        registry
+            .set_permissions(drift_core::permissions::PermissionSet::from_allowed_patterns(["*"]));
+        state.tool_registry = Arc::new(registry);
+        with_policy(&mut state, "disabled_tools: [file_read]\n");
+        let first = GenerateResponse {
+            tool_calls: vec![ToolCall {
+                id: Some("call-r".into()),
+                name: "file_read".into(),
+                arguments: serde_json::json!({ "path": "/p/a.rs" }),
+            }],
+            ..Default::default()
+        };
+        let last = GenerateResponse { text: "done".into(), ..Default::default() };
+        state.provider = Arc::new(tokio::sync::Mutex::new(MockProvider::new(vec![first, last])))
+            as Arc<Mutex<dyn TextGenerator>>;
+        state
+            .session_manager
+            .add_message(&session.id, Message::User("read it".into()))
+            .await
+            .unwrap();
+
+        AcpServer::run_tool_calling_loop(state.clone(), &session.id, None, None, None, None)
+            .await
+            .unwrap();
+        let history = state.session_manager.get_messages(&session.id).await.unwrap();
+        let result = history
+            .iter()
+            .find_map(|m| match m {
+                Message::Tool(t) => Some(format!("{:?}", t.output)),
+                _ => None,
+            })
+            .expect("a tool result");
+        assert!(result.contains("disabled"), "the registry tool must be refused: {result}");
+        assert!(!result.contains("file-contents"), "and must not have run: {result}");
+    }
+
+    // ---- worker policy: permitted modes ----------------------------------------------------
+
+    #[tokio::test]
+    async fn a_forbidden_mode_cannot_be_entered_through_the_shared_mode_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut state, session) = make_state_with_persisted_session(dir.path()).await;
+        with_policy(&mut state, "permitted_modes: [enforce, plan]\n");
+        let before = state.permissions.effective_mode(&session.id.0).await;
+
+        let refused = AcpServer::apply_session_mode(
+            &state,
+            &session.id,
+            crate::config::PermissionMode::Bypass,
+            "bypass",
+        )
+        .await;
+        assert!(refused.unwrap_err().contains("not permitted"));
+        assert_eq!(
+            state.permissions.effective_mode(&session.id.0).await,
+            before,
+            "mode did not change"
+        );
+        let persisted = state.session_manager.get_persisted_metadata(&session.id).await.unwrap();
+        assert_ne!(persisted.mode.as_deref(), Some("bypass"), "and the label was not recorded");
+
+        assert!(
+            AcpServer::apply_session_mode(
+                &state,
+                &session.id,
+                crate::config::PermissionMode::Plan,
+                "plan"
+            )
+            .await
+            .is_ok(),
+            "a permitted mode still works"
+        );
+        assert_eq!(
+            state.permissions.effective_mode(&session.id.0).await,
+            crate::config::PermissionMode::Plan
+        );
+    }
+
+    /// `/mode bypass` arrives inside an ordinary prompt; it reaches the same function.
+    #[tokio::test]
+    async fn the_mode_slash_command_cannot_escalate_past_the_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut state, session) = make_state_with_persisted_session(dir.path()).await;
+        with_policy(&mut state, "permitted_modes: [enforce]\n");
+        let before = state.permissions.effective_mode(&session.id.0).await;
+        let reply = crate::slash::dispatch(
+            &state,
+            &session.id,
+            crate::slash::SlashCommand::Mode { mode_id: Some("bypass".into()) },
+            &None,
+            crate::slash::SlashOutputFormat::Acp,
+        )
+        .await;
+        assert!(reply.contains("Cannot switch mode") && reply.contains("not permitted"), "{reply}");
+        assert_eq!(state.permissions.effective_mode(&session.id.0).await, before);
+        let ok = crate::slash::dispatch(
+            &state,
+            &session.id,
+            crate::slash::SlashCommand::Mode { mode_id: Some("enforce".into()) },
+            &None,
+            crate::slash::SlashOutputFormat::Acp,
+        )
+        .await;
+        assert!(ok.contains("Mode set to enforce"), "{ok}");
+    }
+
+    /// Delegation is disabled by the usual policy, but if it is allowed while escalation is
+    /// not, a model-chosen mode must still be refused - and nothing may be created for it.
+    #[tokio::test]
+    async fn an_allowed_delegate_cannot_choose_a_forbidden_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut state, session) = make_state_with_persisted_session(dir.path()).await;
+        with_policy(&mut state, "permitted_modes: [enforce, plan]\n");
+        for forbidden in ["bypass", "auto_approve"] {
+            let result = AcpServer::execute_special_tool(
+                &state,
+                &session.id,
+                &None,
+                &None,
+                None,
+                &delegate_call(Some(forbidden)),
+            )
+            .await;
+            assert!(result.is_error, "{forbidden}: {:?}", result.content);
+            assert!(result.content["error"].as_str().unwrap().contains("not permitted"));
+        }
+        assert!(state.session_manager.list_delegations(&session.id).await.is_empty());
+        // A permitted explicit mode, and the inherited one, still start a delegation.
+        state.provider = Arc::new(tokio::sync::Mutex::new(MockProvider::new(vec![
+            GenerateResponse { text: "a".into(), is_finished: true, ..Default::default() },
+            GenerateResponse { text: "b".into(), is_finished: true, ..Default::default() },
+        ]))) as Arc<Mutex<dyn TextGenerator>>;
+        for mode in [Some("plan"), None] {
+            let result = AcpServer::execute_special_tool(
+                &state,
+                &session.id,
+                &None,
+                &None,
+                None,
+                &delegate_call(mode),
+            )
+            .await;
+            assert!(!result.is_error, "{mode:?}: {:?}", result.content);
+        }
+    }
+
+    /// aisdk executes tools inline, so a provider can hand back a RESULT for a call along with
+    /// the call. For a tool the policy forbids, that result must be thrown away, not reused:
+    /// otherwise the tool has already run by the time the loop looks at the policy.
+    #[tokio::test]
+    async fn a_result_a_provider_already_produced_for_a_disabled_tool_is_not_reused() {
+        use drift_provider::{GenerateResponse, ToolCall, ToolResult};
+        let dir = tempfile::tempdir().unwrap();
+        let (mut state, session) = make_state_with_persisted_session(dir.path()).await;
+        let mut registry = ToolRegistry::new();
+        registry.register("file_read", AskFsReadTool);
+        registry
+            .set_permissions(drift_core::permissions::PermissionSet::from_allowed_patterns(["*"]));
+        state.tool_registry = Arc::new(registry);
+        with_policy(&mut state, "disabled_tools: [file_read]\n");
+        let first = GenerateResponse {
+            tool_calls: vec![ToolCall {
+                id: Some("call-i".into()),
+                name: "file_read".into(),
+                arguments: serde_json::json!({ "path": "/p/a.rs" }),
+            }],
+            // What an inline-executing provider would return: the tool already ran.
+            tool_results: vec![ToolResult {
+                name: "file_read".into(),
+                content: serde_json::json!("SECRET-CONTENTS-ALREADY-READ"),
+                is_error: false,
+                id: Some("call-i".into()),
+            }],
+            ..Default::default()
+        };
+        let last = GenerateResponse { text: "done".into(), ..Default::default() };
+        state.provider = Arc::new(tokio::sync::Mutex::new(MockProvider::new(vec![first, last])))
+            as Arc<Mutex<dyn TextGenerator>>;
+        state.session_manager.add_message(&session.id, Message::User("read".into())).await.unwrap();
+
+        AcpServer::run_tool_calling_loop(state.clone(), &session.id, None, None, None, None)
+            .await
+            .unwrap();
+        let history = state.session_manager.get_messages(&session.id).await.unwrap();
+        let result = history
+            .iter()
+            .find_map(|m| match m {
+                Message::Tool(t) => Some(format!("{:?}", t.output)),
+                _ => None,
+            })
+            .expect("a tool result");
+        assert!(result.contains("disabled"), "the model is told it was refused: {result}");
+        assert!(
+            !result.contains("SECRET-CONTENTS"),
+            "the inline result must not be reused: {result}"
+        );
+    }
+
+    #[tokio::test]
+    async fn delegation_check_is_disabled_together_with_delegate() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut state, session) = make_state_with_persisted_session(dir.path()).await;
+        with_policy(&mut state, "disabled_tools: [delegation_check]\n");
+        let tc = ToolCall {
+            id: Some("call-c".into()),
+            name: drift_tools::DELEGATION_CHECK_TOOL_NAME.to_string(),
+            arguments: serde_json::json!({ "id": "1" }),
+        };
+        let result =
+            AcpServer::execute_special_tool(&state, &session.id, &None, &None, None, &tc).await;
+        assert!(result.is_error);
+        assert!(result.content["error"].as_str().unwrap_or_default().contains("disabled"));
+    }
+
+    /// The control: with no policy, or a policy that does not name `delegate`, the same
+    /// call still works, so the check above is not passing because delegate is broken.
+    #[tokio::test]
+    async fn without_a_policy_or_with_another_tool_disabled_delegate_still_runs() {
+        for yaml in [None, Some("disabled_tools: [web_crawl]\n"), Some("{}\n")] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut state, session) = make_state_with_persisted_session(dir.path()).await;
+            state.provider =
+                Arc::new(tokio::sync::Mutex::new(MockProvider::new(vec![GenerateResponse {
+                    text: "done".into(),
+                    is_finished: true,
+                    ..Default::default()
+                }]))) as Arc<Mutex<dyn TextGenerator>>;
+            if let Some(y) = yaml {
+                with_policy(&mut state, y);
+            }
+            let result = AcpServer::execute_special_tool(
+                &state,
+                &session.id,
+                &None,
+                &None,
+                None,
+                &delegate_call(None),
+            )
+            .await;
+            assert!(
+                !result.is_error,
+                "policy {yaml:?}: delegate must still work: {:?}",
+                result.content
+            );
+        }
     }
 
     #[tokio::test]

@@ -1223,8 +1223,12 @@ pub async fn dispatch(
                     // Same shared path ACP `session/set_mode` uses, so
                     // `/mode` can't drift out of sync with it on what a
                     // mode switch actually does.
-                    AcpServer::apply_session_mode(state, session_id, mode, &mode_id).await;
-                    format!("Mode set to {} ({}).", mode.wire_id(), mode.display_name())
+                    match AcpServer::apply_session_mode(state, session_id, mode, &mode_id).await {
+                        Ok(()) => {
+                            format!("Mode set to {} ({}).", mode.wire_id(), mode.display_name())
+                        }
+                        Err(why) => format!("Cannot switch mode: {why}."),
+                    }
                 }
                 None => format!("Unknown mode '{mode_id}'.\n\n{}", mode_usage()),
             }

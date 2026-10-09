@@ -125,6 +125,13 @@ pub struct DriftConfig {
     #[serde(default)]
     pub emit_file_diffs: Option<bool>,
 
+    /// Restrictions a supervisor imposes on this process's agent, if any. Never read
+    /// from `config.yaml` (the user's volume is writable by the agent): a worker
+    /// loads it from a separate, read-only file the supervisor wrote. `None` for a
+    /// plain `drift`, which then behaves exactly as it always has.
+    #[serde(skip)]
+    pub worker_policy: Option<std::sync::Arc<drift_core::WorkerPolicy>>,
+
     /// Wall-clock timeout, in seconds, applied to every tool/MCP call in the
     /// ACP tool-calling loop. `None` (default) uses
     /// [`DEFAULT_TOOL_TIMEOUT_SECS`] (30s).
