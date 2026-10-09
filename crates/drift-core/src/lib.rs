@@ -6,6 +6,7 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub mod agent_link;
 pub mod background_task;
 pub mod compaction;
 pub mod delegation;

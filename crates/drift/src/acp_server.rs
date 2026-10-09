@@ -1960,7 +1960,11 @@ impl AcpServer {
         if std::env::var_os("DRIFT_WS_FAST_KEEPALIVE").is_some() {
             options.keepalive = crate::acp_ws::KeepaliveConfig::for_testing();
         }
-        crate::acp_ws::serve(options, state).await
+        crate::acp_ws::serve(
+            options,
+            std::sync::Arc::new(crate::agent_link::InProcessLink::new(state)),
+        )
+        .await
     }
 
     /// Resolves which `_meta` map an `initialize` request's declared
@@ -8548,6 +8552,58 @@ impl AcpServer {
                 text: format!("script error: {}", e),
                 data: serde_json::json!({"error": e.to_string()}),
             }),
+        }
+    }
+}
+
+/// A small ready-made [`ServerState`] with a scripted provider, for tests of
+/// things built on top of the server (see `agent_link`).
+#[cfg(test)]
+pub(crate) mod tests_support {
+    use super::*;
+
+    pub(crate) fn state() -> ServerState {
+        let provider: Arc<Mutex<dyn TextGenerator>> =
+            Arc::new(Mutex::new(drift_provider::MockProvider::new(vec![
+                drift_provider::GenerateResponse {
+                    text: "ok".to_string(),
+                    tool_calls: vec![],
+                    tool_results: vec![],
+                    is_finished: true,
+                    reasoning_content: None,
+                    usage: None,
+                    model_used: None,
+                },
+            ])));
+        let session_manager = SessionManager::new();
+        ServerState {
+            provider,
+            tool_registry: Arc::new(ToolRegistry::new()),
+            mcp_client_manager: Arc::new(McpClientManager::new()),
+            session_manager: session_manager.clone(),
+            acp_binding: AcpBinding::new(session_manager),
+            workflow_definition: None,
+            preload_session_id: None,
+            stream: false,
+            compaction: CompactionConfig::default(),
+            context_window: 0,
+            cancellations: Default::default(),
+            connections: Default::default(),
+            turn_timeout: None,
+            model: Arc::new(tokio::sync::RwLock::new(String::new())),
+            api_key_suffix: Arc::new(tokio::sync::RwLock::new(None)),
+            permissions: Default::default(),
+            system_prompt: String::new(),
+            memory: MemoryBinding::empty(),
+            tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
+            hooks: Default::default(),
+            requires_reasoning_content_field: false,
+            default_tool_timeout: Duration::from_secs(30),
+            client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
+            client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            active_wakeups: Default::default(),
+            provider_overrides: Default::default(),
+            config: Arc::new(crate::config::DriftConfig::default()),
         }
     }
 }
