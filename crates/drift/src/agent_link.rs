@@ -70,6 +70,8 @@ mod tests {
     struct Client {
         to_agent: tokio::sync::mpsc::UnboundedSender<String>,
         from_agent: tokio::sync::mpsc::UnboundedReceiver<String>,
+        /// Every frame `call` read on the way to its reply (notifications included).
+        seen: Vec<serde_json::Value>,
     }
 
     impl Client {
@@ -88,6 +90,7 @@ mod tests {
                     if v["id"] == serde_json::json!(id) && v.get("method").is_none() {
                         return v;
                     }
+                    self.seen.push(v);
                 }
             })
             .await
@@ -103,7 +106,7 @@ mod tests {
             Ok::<_, std::io::Error>(tx)
         });
         let stream = tokio_stream_from(agent_in);
-        (Box::pin(sink), Box::pin(stream), Client { to_agent, from_agent })
+        (Box::pin(sink), Box::pin(stream), Client { to_agent, from_agent, seen: Vec::new() })
     }
 
     fn tokio_stream_from(
@@ -135,6 +138,134 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(10), run).await.unwrap().unwrap();
         result.unwrap();
         conn.close().await;
+    }
+
+    /// Sends one prompt through a real ACP conversation and returns every frame seen until the reply.
+    async fn prompt_and_collect(
+        state: crate::acp_server::ServerState,
+        cwd: &std::path::Path,
+        text: &str,
+    ) -> Vec<serde_json::Value> {
+        let link = InProcessLink::new(state);
+        let mut conn = link.open(None).await.unwrap();
+        let (sink, stream, mut client) = wire();
+        let run = tokio::spawn(async move {
+            let _ = conn.run(sink, stream).await;
+            conn
+        });
+        client
+            .call(1, "initialize", serde_json::json!({"protocolVersion":1,"clientCapabilities":{}}))
+            .await;
+        let new = client
+            .call(
+                2,
+                "session/new",
+                serde_json::json!({"cwd": cwd.to_str().unwrap(), "mcpServers":[]}),
+            )
+            .await;
+        let sid = new["result"]["sessionId"].as_str().unwrap().to_string();
+        let reply = client
+            .call(
+                3,
+                "session/prompt",
+                serde_json::json!({"sessionId":sid,"prompt":[{"type":"text","text":text}]}),
+            )
+            .await;
+        let mut frames = std::mem::take(&mut client.seen);
+        frames.push(reply);
+        while let Ok(line) = client.from_agent.try_recv() {
+            frames.push(serde_json::from_str(&line).unwrap());
+        }
+        drop(client);
+        let _ = tokio::time::timeout(Duration::from_secs(10), run).await;
+        frames
+    }
+
+    /// The real ACP method, not the helper behind it: `session/set_mode` to a forbidden mode must
+    /// come back as an ERROR (a client that got `result` would believe the mode changed), the
+    /// mode must stay as it was, and a permitted mode must still succeed.
+    #[tokio::test]
+    async fn session_set_mode_to_a_forbidden_mode_is_an_error_response_and_changes_nothing() {
+        let mut state = crate::acp_server::tests_support::state();
+        let mut config = (*state.config).clone();
+        config.worker_policy = Some(std::sync::Arc::new(
+            drift_core::WorkerPolicy::from_yaml("permitted_modes: [enforce, plan]\n").unwrap(),
+        ));
+        state.config = std::sync::Arc::new(config);
+        let link = InProcessLink::new(state.clone());
+        let mut conn = link.open(None).await.unwrap();
+        let (sink, stream, mut client) = wire();
+        let run = tokio::spawn(async move {
+            let _ = conn.run(sink, stream).await;
+            conn
+        });
+        client
+            .call(1, "initialize", serde_json::json!({"protocolVersion":1,"clientCapabilities":{}}))
+            .await;
+        let new =
+            client.call(2, "session/new", serde_json::json!({"cwd":"/tmp","mcpServers":[]})).await;
+        let sid = new["result"]["sessionId"].as_str().unwrap().to_string();
+        let before = state.permissions.effective_mode(&sid).await;
+
+        for forbidden in ["bypass", "auto_approve"] {
+            let r = client
+                .call(
+                    10,
+                    "session/set_mode",
+                    serde_json::json!({"sessionId": sid, "modeId": forbidden}),
+                )
+                .await;
+            assert!(r.get("result").is_none(), "{forbidden} must not report success: {r}");
+            assert_eq!(r["error"]["code"], -32602, "{r}");
+            assert!(r["error"]["message"].as_str().unwrap().contains("not permitted"), "{r}");
+            assert_eq!(
+                state.permissions.effective_mode(&sid).await,
+                before,
+                "{forbidden} changed the mode"
+            );
+        }
+        let ok = client
+            .call(11, "session/set_mode", serde_json::json!({"sessionId": sid, "modeId": "plan"}))
+            .await;
+        assert!(ok.get("error").is_none(), "a permitted mode succeeds: {ok}");
+        assert_eq!(
+            state.permissions.effective_mode(&sid).await,
+            crate::config::PermissionMode::Plan
+        );
+
+        drop(client);
+        let _ = tokio::time::timeout(Duration::from_secs(10), run).await;
+    }
+
+    #[tokio::test]
+    async fn the_shell_escape_runs_normally_without_a_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::acp_server::tests_support::state();
+        prompt_and_collect(state, dir.path(), "!echo escaped > ran.txt").await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            dir.path().join("ran.txt").exists(),
+            "the control: `!` works when nothing forbids it"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_shell_escape_is_refused_when_the_policy_disables_it_and_nothing_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = crate::acp_server::tests_support::state();
+        let mut config = (*state.config).clone();
+        config.worker_policy = Some(std::sync::Arc::new(
+            drift_core::WorkerPolicy::from_yaml("disable_shell_escape: true\n").unwrap(),
+        ));
+        state.config = std::sync::Arc::new(config);
+        let frames = prompt_and_collect(state, dir.path(), "!echo escaped > ran.txt").await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!dir.path().join("ran.txt").exists(), "the command must not have run");
+        let text = serde_json::to_string(&frames).unwrap();
+        assert!(text.contains("shell escape is disabled"), "the user is told why: {text}");
+        let reply =
+            frames.iter().find(|f| f["id"] == serde_json::json!(3)).expect("the prompt reply");
+        assert_eq!(reply["result"]["stopReason"], "end_turn", "and the prompt ends cleanly");
     }
 
     #[tokio::test]

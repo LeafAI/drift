@@ -16,6 +16,7 @@ pub mod observers;
 pub mod permissions;
 pub mod persistence;
 pub mod plan;
+pub mod policy;
 pub mod session;
 pub mod storage;
 pub mod web_app;
@@ -33,6 +34,7 @@ pub use persistence::{
     StoredMessage, TrajectoryEvent, project_name_for_cwd,
 };
 pub use plan::{PlanItem, PlanItemStatus, PlanOp};
+pub use policy::{PolicyError, PolicyFileError, WorkerPolicy};
 pub use session::{NudgeCondition, NudgeConfig, Session, SessionManager, SessionTokenUsage};
 pub use storage::{FsBackend, LoadedMessages, SessionBackend, SessionStorage};
 pub use workflow::{WorkflowDefinition, WorkflowEngine, WorkflowLoader, WorkflowSource};
