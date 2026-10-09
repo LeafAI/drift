@@ -21,10 +21,10 @@
 //!   secret is configured, the `token` query parameter must match or the
 //!   upgrade is rejected with HTTP 401 before the WS handshake completes.
 
-use crate::acp_server::{AcpServer, AcpServerError, AcpServerResult, ServerState};
+use crate::acp_server::{AcpServerError, AcpServerResult};
 use crate::ws_access::{OriginDecision, OriginPolicy, TrustedProxies, resolve_client};
 use crate::ws_tls::TlsMaterial;
-use agent_client_protocol::{ConnectTo, Lines};
+use drift_core::agent_link::{AgentLink, LineSink, LineStream};
 use drift_core::web_app::{WebApp, WebRequest, WebResponse};
 use drift_core::web_gate::{
     Admission, ClientInfo, ConnectionGate, GateRequest, LiveSession, RouteKind,
@@ -138,10 +138,11 @@ pub(crate) struct ServeOptions {
 }
 
 /// Serves the ACP protocol over WebSocket, accepting concurrent connections
-/// until the process is terminated. Each accepted connection gets its own
-/// fully wired agent component sharing `state` (so sessions are visible
-/// across connections, like consecutive stdio runs with persistence).
-pub(crate) async fn serve(options: ServeOptions, state: ServerState) -> AcpServerResult<()> {
+/// until the process is terminated. Every admitted connection is handed to
+/// `link`, which decides what serves it -- in a plain `drift acp --listen`, the
+/// agent in this process, so sessions are visible across connections like
+/// consecutive stdio runs with persistence.
+pub(crate) async fn serve(options: ServeOptions, link: Arc<dyn AgentLink>) -> AcpServerResult<()> {
     let addr = options.addr;
     let listener = TcpListener::bind(addr).await.map_err(|e| {
         AcpServerError::ToolError(format!("failed to bind WebSocket listener on {addr}: {e}"))
@@ -157,12 +158,13 @@ pub(crate) async fn serve(options: ServeOptions, state: ServerState) -> AcpServe
         match listener.accept().await {
             Ok((stream, peer)) => {
                 let options = Arc::clone(&options);
-                let state = state.clone();
+                let link = Arc::clone(&link);
                 tokio::spawn(async move {
                     let result = match options.tls.as_ref().map(|t| t.acceptor.clone()) {
                         Some(acceptor) => match acceptor.accept(stream).await {
                             Ok(tls_stream) => {
-                                handle_connection(tls_stream, peer, true, &options, state).await
+                                handle_connection(tls_stream, peer, true, &options, link.as_ref())
+                                    .await
                             }
                             Err(e) => {
                                 // A failed handshake is routine (port scanners,
@@ -172,7 +174,9 @@ pub(crate) async fn serve(options: ServeOptions, state: ServerState) -> AcpServe
                                 return;
                             }
                         },
-                        None => handle_connection(stream, peer, false, &options, state).await,
+                        None => {
+                            handle_connection(stream, peer, false, &options, link.as_ref()).await
+                        }
                     };
                     if let Err(e) = result {
                         warn!("WebSocket connection from {peer} ended with error: {e}");
@@ -196,7 +200,7 @@ async fn handle_connection<S>(
     peer: SocketAddr,
     tls_here: bool,
     options: &ServeOptions,
-    state: ServerState,
+    link: &dyn AgentLink,
 ) -> AcpServerResult<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -444,23 +448,30 @@ where
         })
     };
 
-    // A fresh epoch per connection lets `ConnectionRegistry` entries this
-    // connection inserts (one per session it's prompted) be told apart from
-    // entries any other connection inserts for the same session id, so the
-    // cleanup below removes exactly this connection's own entries -- see
-    // `ConnectionRegistry`'s doc comment in `acp_server`.
-    //
-    // The epoch also carries who the connection belongs to (the authenticated
-    // user, when a gate admitted it), so everything holding the epoch can tell
-    // one user's connections from another's.
-    let epoch: crate::acp_server::ConnectionEpoch = Arc::new(
-        crate::acp_server::ConnectionMeta::new(session.as_ref().map(|s| s.owner().to_string())),
-    );
-
-    match epoch.owner() {
+    // Hand the connection to the agent link, saying whom it belongs to (the
+    // authenticated user, when a gate admitted it) so everything behind the
+    // link can tell one user's connections from another's.
+    let owner = session.as_ref().map(|s| s.owner().to_string());
+    match owner.as_deref() {
         Some(owner) => info!("WebSocket connection from {peer} belongs to user {owner:?}"),
         None => info!("WebSocket connection from {peer} has no authenticated owner"),
     }
+    let mut agent = match link.open(owner.as_deref()).await {
+        Ok(agent) => agent,
+        Err(e) => {
+            // The upgrade is already done, so the refusal is a close frame.
+            warn!("No agent available for the connection from {peer}: {e}");
+            let _ =
+                control_tx
+                    .send(Message::Close(Some(tokio_tungstenite::tungstenite::protocol::CloseFrame {
+                    code: tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Error,
+                    reason: "agent unavailable".into(),
+                })));
+            drop(control_tx);
+            let _ = forward_handle.await;
+            return Err(AcpServerError::Internal(format!("no agent for {peer}: {e}")));
+        }
+    };
 
     // Keepalive task: pings on a fixed interval and signals `idle_cancel`
     // once too long has passed with no frame received from the peer at
@@ -532,9 +543,11 @@ where
                 "WebSocket connection from {peer} closed: idle timeout with no frames received"
             )))
         }
-        r = AcpServer::agent_component(state.clone(), epoch.clone())
-            .connect_to(Lines::new(outgoing, incoming)) => {
-            r.map_err(AcpServerError::ProtocolError)
+        r = agent.run(Box::pin(outgoing) as LineSink, Box::pin(incoming) as LineStream) => {
+            r.map_err(|e| match e {
+                drift_core::agent_link::LinkError::Protocol(e) => AcpServerError::ProtocolError(e),
+                other => AcpServerError::Internal(other.to_string()),
+            })
         }
     };
 
@@ -547,13 +560,10 @@ where
     drop(control_tx);
     let _ = forward_handle.await;
 
-    // The connection is fully done (handshake, message loop, and any
-    // spawned prompt tasks have all wound down by the time `connect_to`
-    // resolves), so it's now safe to drop every registry entry it created --
-    // otherwise a long-lived WS server process accumulates one zombie
-    // `ConnectionTo` handle per session ever prompted, since a session has
-    // no other "disconnected" signal to prune on.
-    AcpServer::remove_connections_for_epoch(&state, &epoch).await;
+    // However the connection ended -- finished, failed, or dropped by the
+    // `select!` above because its login ended or the peer went silent -- the
+    // link gets to release what it holds for it.
+    agent.close().await;
 
     info!("WebSocket connection from {peer} closed");
     result
@@ -1039,6 +1049,237 @@ mod tests {
     }
 
     // ---- check_csrf -----------------------------------------------------
+
+    // ---- the agent link seam ----------------------------------------------
+
+    use drift_core::agent_link::{LinkConnection, LinkError};
+    use drift_core::web_gate::{
+        Admission, ClientInfo, ConnectionGate, GateRequest, GateResponse, LiveSession, RouteKind,
+    };
+    use futures::{SinkExt, StreamExt};
+    use std::sync::Mutex as StdMutex;
+    use tokio_util::sync::CancellationToken;
+
+    /// What a [`RecordingLink`] saw, shared with the test.
+    #[derive(Default)]
+    struct LinkLog {
+        opened_for: StdMutex<Vec<Option<String>>>,
+        closed: std::sync::atomic::AtomicUsize,
+        run_started: std::sync::atomic::AtomicUsize,
+    }
+
+    /// A link whose agent echoes every line back, prefixed `echo:`.
+    struct RecordingLink {
+        log: Arc<LinkLog>,
+        fail_open: bool,
+    }
+
+    struct RecordingConnection {
+        log: Arc<LinkLog>,
+    }
+
+    #[async_trait::async_trait]
+    impl AgentLink for RecordingLink {
+        async fn open(&self, owner: Option<&str>) -> Result<Box<dyn LinkConnection>, LinkError> {
+            self.log.opened_for.lock().unwrap().push(owner.map(str::to_string));
+            if self.fail_open {
+                return Err(LinkError::Unavailable("no worker for this user".into()));
+            }
+            Ok(Box::new(RecordingConnection { log: self.log.clone() }))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl LinkConnection for RecordingConnection {
+        async fn run(&mut self, mut out: LineSink, mut inc: LineStream) -> Result<(), LinkError> {
+            self.log.run_started.fetch_add(1, Ordering::SeqCst);
+            while let Some(Ok(line)) = inc.next().await {
+                out.send(format!("echo:{line}"))
+                    .await
+                    .map_err(|e| LinkError::Transport(e.to_string()))?;
+            }
+            Ok(())
+        }
+
+        async fn close(self: Box<Self>) {
+            self.log.closed.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// A gate that admits everyone as `alice` and lets the test end her session.
+    #[derive(Debug)]
+    struct AliceSession(CancellationToken);
+    impl LiveSession for AliceSession {
+        fn owner(&self) -> &str {
+            "alice"
+        }
+        fn closed(&self) -> CancellationToken {
+            self.0.clone()
+        }
+        fn record_activity(&self) {}
+    }
+    struct AliceGate(CancellationToken);
+    #[async_trait::async_trait]
+    impl ConnectionGate for AliceGate {
+        fn route(&self, _path: &str) -> Option<RouteKind> {
+            None
+        }
+        async fn handle(&self, _r: GateRequest<'_>) -> GateResponse {
+            GateResponse { status: 404, body: serde_json::json!({}), headers: vec![] }
+        }
+        async fn admit(&self, _c: Option<&str>, _i: ClientInfo) -> Admission {
+            Admission::Allowed(Arc::new(AliceSession(self.0.clone())))
+        }
+    }
+
+    /// A port nothing is listening on, found without ever holding a socket (a
+    /// held probe socket can leak into a child process spawned by a parallel test).
+    async fn unused_port() -> u16 {
+        use std::sync::atomic::AtomicU16;
+        static NEXT: AtomicU16 = AtomicU16::new(0);
+        loop {
+            let step = NEXT.fetch_add(1, Ordering::Relaxed);
+            let port =
+                41_000 + ((std::process::id() as u16).wrapping_mul(131).wrapping_add(step) % 9_000);
+            if tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_err() {
+                return port;
+            }
+        }
+    }
+
+    async fn serve_with(link: Arc<dyn AgentLink>, gate: Option<Arc<dyn ConnectionGate>>) -> u16 {
+        let port = unused_port().await;
+        let options = ServeOptions {
+            addr: format!("127.0.0.1:{port}").parse().unwrap(),
+            secret: None,
+            tls: None,
+            trusted_proxies: Default::default(),
+            // As `main` builds it: no allow-list, and no `Origin` is fine (a CLI client).
+            origin_policy: OriginPolicy::new(Vec::<String>::new()),
+            keepalive: KeepaliveConfig::default(),
+            gate,
+            web: None,
+        };
+        tokio::spawn(async move {
+            let _ = serve(options, link).await;
+        });
+        for _ in 0..100 {
+            if tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
+                return port;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("listener never came up");
+    }
+
+    async fn connect(
+        port: u16,
+    ) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>
+    {
+        let (ws, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/acp"))
+            .await
+            .expect("websocket connects");
+        ws
+    }
+
+    async fn wait_until(what: &str, mut cond: impl FnMut() -> bool) {
+        for _ in 0..200 {
+            if cond() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("timed out waiting for {what}");
+    }
+
+    #[tokio::test]
+    async fn lines_flow_both_ways_through_the_link_and_close_runs_once_when_the_client_leaves() {
+        let log = Arc::new(LinkLog::default());
+        let port =
+            serve_with(Arc::new(RecordingLink { log: log.clone(), fail_open: false }), None).await;
+        let mut ws = connect(port).await;
+        ws.send(Message::text("hello")).await.unwrap();
+        let reply = ws.next().await.unwrap().unwrap();
+        assert_eq!(reply.into_text().unwrap().as_str(), "echo:hello");
+        assert_eq!(log.closed.load(Ordering::SeqCst), 0, "still connected");
+
+        ws.close(None).await.unwrap();
+        wait_until("close()", || log.closed.load(Ordering::SeqCst) == 1).await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(log.closed.load(Ordering::SeqCst), 1, "exactly once");
+        assert_eq!(log.run_started.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_connection_with_no_login_is_opened_with_no_owner() {
+        let log = Arc::new(LinkLog::default());
+        let port =
+            serve_with(Arc::new(RecordingLink { log: log.clone(), fail_open: false }), None).await;
+        let mut ws = connect(port).await;
+        ws.send(Message::text("x")).await.unwrap();
+        let _ = ws.next().await;
+        assert_eq!(*log.opened_for.lock().unwrap(), vec![None]);
+    }
+
+    #[tokio::test]
+    async fn the_owner_the_gate_admitted_is_the_owner_the_link_is_opened_for() {
+        let log = Arc::new(LinkLog::default());
+        let gate: Arc<dyn ConnectionGate> = Arc::new(AliceGate(CancellationToken::new()));
+        let port =
+            serve_with(Arc::new(RecordingLink { log: log.clone(), fail_open: false }), Some(gate))
+                .await;
+        let mut ws = connect(port).await;
+        ws.send(Message::text("x")).await.unwrap();
+        let _ = ws.next().await;
+        assert_eq!(*log.opened_for.lock().unwrap(), vec![Some("alice".to_string())]);
+    }
+
+    #[tokio::test]
+    async fn close_still_runs_when_the_login_session_ends_and_drops_a_running_connection() {
+        let log = Arc::new(LinkLog::default());
+        let ended = CancellationToken::new();
+        let gate: Arc<dyn ConnectionGate> = Arc::new(AliceGate(ended.clone()));
+        let port =
+            serve_with(Arc::new(RecordingLink { log: log.clone(), fail_open: false }), Some(gate))
+                .await;
+        let mut ws = connect(port).await;
+        ws.send(Message::text("x")).await.unwrap();
+        let _ = ws.next().await;
+        assert_eq!(log.closed.load(Ordering::SeqCst), 0);
+
+        ended.cancel(); // logout: run() is dropped mid-flight by the select!
+        wait_until("close() after the session ended", || log.closed.load(Ordering::SeqCst) == 1)
+            .await;
+        // And the client is told why.
+        let mut saw_policy_close = false;
+        while let Some(Ok(m)) = ws.next().await {
+            if let Message::Close(Some(frame)) = m {
+                saw_policy_close = frame.reason.as_str() == "session ended";
+                break;
+            }
+        }
+        assert!(saw_policy_close, "the socket is closed with the session-ended reason");
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(log.closed.load(Ordering::SeqCst), 1, "exactly once");
+    }
+
+    #[tokio::test]
+    async fn an_unavailable_agent_closes_the_socket_cleanly_and_never_runs() {
+        let log = Arc::new(LinkLog::default());
+        let port =
+            serve_with(Arc::new(RecordingLink { log: log.clone(), fail_open: true }), None).await;
+        let mut ws = connect(port).await;
+        let mut reason = None;
+        while let Some(Ok(m)) = ws.next().await {
+            if let Message::Close(frame) = m {
+                reason = frame.map(|f| f.reason.to_string());
+                break;
+            }
+        }
+        assert_eq!(reason.as_deref(), Some("agent unavailable"));
+        assert_eq!(log.run_started.load(Ordering::SeqCst), 0);
+        assert_eq!(log.closed.load(Ordering::SeqCst), 0, "nothing was opened, so nothing to close");
+    }
 
     #[test]
     fn csrf_accepts_post_with_header_and_same_host_origin() {

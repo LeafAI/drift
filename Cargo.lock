@@ -1247,6 +1247,7 @@ dependencies = [
  "async-trait",
  "chrono",
  "dirs",
+ "futures",
  "regex",
  "serde",
  "serde_json",

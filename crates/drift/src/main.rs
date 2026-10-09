@@ -6,6 +6,7 @@
 pub mod acp_permission;
 pub mod acp_server;
 pub mod acp_ws;
+pub mod agent_link;
 pub mod agents;
 #[cfg(feature = "chat")]
 pub mod chat;
