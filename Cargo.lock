@@ -1261,6 +1261,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "drift-link"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "constant_time_eq 0.3.1",
+ "drift-core",
+ "futures",
+ "rand 0.8.6",
+ "rcgen",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 1.0.69",
+ "time",
+ "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
 name = "drift-lsp"
 version = "0.1.0"
 dependencies = [
