@@ -1155,6 +1155,28 @@ mod tests {
         }
     }
 
+    /// The policy restricts the agent, and the agent can write `config.yaml`. If the config file could
+    /// carry a policy, a user (or the model) could set one that restricts nothing - or, worse for a
+    /// supervisor, appear to have one that was never applied. So the file is not a source: a
+    /// `worker_policy` key in it is ignored, and `DriftConfig` has no policy unless the worker role
+    /// installs one from its own read-only file.
+    #[test]
+    fn a_policy_cannot_come_from_config_yaml() {
+        let cfg: DriftConfig = serde_yaml::from_str(
+            "worker_policy:\n  disabled_tools: [delegate]\npermitted_modes: [enforce]\n",
+        )
+        .unwrap();
+        assert!(cfg.worker_policy.is_none(), "config.yaml must not be able to install a policy");
+        assert!(DriftConfig::default().worker_policy.is_none());
+        // And it never round-trips out either (it is not part of the file format).
+        let written = serde_yaml::to_string(&DriftConfig {
+            worker_policy: Some(std::sync::Arc::new(drift_core::WorkerPolicy::default())),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(!written.contains("worker_policy"), "{written}");
+    }
+
     #[test]
     fn file_diffs_are_off_unless_asked_for() {
         let unset: DriftConfig = serde_yaml::from_str("{}").unwrap();

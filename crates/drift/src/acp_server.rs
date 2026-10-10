@@ -4225,26 +4225,13 @@ impl AcpServer {
             // Calls the worker policy forbids are taken out here, before ANY path below could run
             // them or reuse a result a provider already produced for them (aisdk executes tools
             // inline). Each gets a refusal result in its original position.
-            let (refused_calls, permitted_calls): (Vec<ToolCall>, Vec<ToolCall>) = response
-                .tool_calls
-                .iter()
-                .cloned()
-                .partition(|tc| Self::policy_refusal(&state, &tc.name).is_some());
-            let refused_results: Vec<ToolResult> = refused_calls
-                .iter()
-                .map(|tc| ToolResult {
-                    name: tc.name.clone(),
-                    content: serde_json::json!({
-                        "error": Self::policy_refusal(&state, &tc.name).unwrap_or_default()
-                    }),
-                    is_error: true,
-                    id: tc.id.clone(),
-                })
-                .collect();
+            let (permitted_calls, refused_results) =
+                Self::split_policy_refused(&state, &response.tool_calls);
+            let refused_calls = response.tool_calls.len() - permitted_calls.len();
             let (special_calls, normal_calls): (Vec<ToolCall>, Vec<ToolCall>) =
                 permitted_calls.into_iter().partition(|tc| drift_tools::is_special_tool(&tc.name));
 
-            if special_calls.is_empty() && normal_calls.is_empty() && refused_calls.is_empty() {
+            if special_calls.is_empty() && normal_calls.is_empty() && refused_calls == 0 {
                 // Opt-in nudge (`/nudge`): the LLM ended a turn without tool
                 // calls — if the session has a plan-not-empty nudge configured
                 // and the plan still has open items, send the configured prompt
@@ -4574,25 +4561,7 @@ impl AcpServer {
 
             // Reorder merged results to match response.tool_calls order by id
             // (special + normal). Falls back to name match when id is absent.
-            let ordered_results: Vec<ToolResult> = response
-                .tool_calls
-                .iter()
-                .map(|tc| {
-                    let pos = tool_results.iter().position(|r| match (&r.id, &tc.id) {
-                        (Some(a), Some(b)) => a == b,
-                        _ => r.name == tc.name,
-                    });
-                    match pos {
-                        Some(i) => tool_results.remove(i),
-                        None => ToolResult {
-                            name: tc.name.clone(),
-                            content: serde_json::json!({ "error": "no result produced" }),
-                            is_error: true,
-                            id: tc.id.clone(),
-                        },
-                    }
-                })
-                .collect();
+            let ordered_results = Self::results_in_call_order(&response.tool_calls, tool_results);
             // Results that bypassed `execute_tool_calls_inner` — aisdk's
             // pre-executed inline results (reused by id) and special-tool
             // results appended out-of-band — still need the size check.
@@ -4763,6 +4732,53 @@ impl AcpServer {
     /// Executes a schema-only special tool (`plan` or `ask_user`) out-of-band.
     /// Returns the synthetic `ToolResult` to feed back to the LLM. Never panics
     /// on bad input — returns a structured error result so the LLM self-corrects.
+    /// Takes the calls this process's worker policy forbids out of `calls`. Returns the calls that may
+    /// proceed and, for each forbidden one, the refusal result the model is shown. Every path that
+    /// executes model-requested tools starts here, so no path can run a forbidden tool.
+    fn split_policy_refused(
+        state: &ServerState,
+        calls: &[ToolCall],
+    ) -> (Vec<ToolCall>, Vec<ToolResult>) {
+        let (refused, permitted): (Vec<ToolCall>, Vec<ToolCall>) =
+            calls.iter().cloned().partition(|tc| Self::policy_refusal(state, &tc.name).is_some());
+        let results = refused
+            .iter()
+            .map(|tc| ToolResult {
+                name: tc.name.clone(),
+                content: serde_json::json!({
+                    "error": Self::policy_refusal(state, &tc.name).unwrap_or_default()
+                }),
+                is_error: true,
+                id: tc.id.clone(),
+            })
+            .collect();
+        (permitted, results)
+    }
+
+    /// Puts `results` back in the order of the `calls` they answer (matching by call id, else by
+    /// tool name). A call with no result gets an error result, so the model always gets one answer
+    /// per call it made.
+    fn results_in_call_order(calls: &[ToolCall], mut results: Vec<ToolResult>) -> Vec<ToolResult> {
+        calls
+            .iter()
+            .map(|tc| {
+                let pos = results.iter().position(|r| match (&r.id, &tc.id) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => r.name == tc.name,
+                });
+                match pos {
+                    Some(i) => results.remove(i),
+                    None => ToolResult {
+                        name: tc.name.clone(),
+                        content: serde_json::json!({ "error": "no result produced" }),
+                        is_error: true,
+                        id: tc.id.clone(),
+                    },
+                }
+            })
+            .collect()
+    }
+
     /// Why `tool` may not run under this process's worker policy, or `None` when it may.
     /// The message is what the model is shown, so it names the tool and the reason.
     fn policy_refusal(state: &ServerState, tool: &str) -> Option<String> {
@@ -8261,10 +8277,13 @@ impl AcpServer {
                 overlay: overlay.clone(),
                 plan_mode: agent_turn_permission_mode.blocks_mutations(),
             });
-            let tool_results = Self::execute_tool_calls_with_mcp(
+            // The same policy gate as the main loop: forbidden calls never reach the executor.
+            let (permitted_calls, refused_results) =
+                Self::split_policy_refused(state, &response.tool_calls);
+            let mut tool_results = Self::execute_tool_calls_with_mcp(
                 &state.tool_registry,
                 &state.mcp_client_manager,
-                &response.tool_calls,
+                &permitted_calls,
                 ask.as_ref(),
                 agent_turn_permission_mode.skips_permission_checks(),
                 Some(&spill),
@@ -8273,6 +8292,8 @@ impl AcpServer {
                 Self::client_tool_invoker(state, &session_id.0).await,
             )
             .await;
+            tool_results.extend(refused_results);
+            let tool_results = Self::results_in_call_order(&response.tool_calls, tool_results);
 
             for result in &tool_results {
                 state
@@ -19188,6 +19209,122 @@ steps:
             !result.contains("SECRET-CONTENTS"),
             "the inline result must not be reused: {result}"
         );
+    }
+
+    // ---- worker policy: the workflow engine's agent-turn path -----------------------------
+
+    /// Runs a one-step workflow whose model calls `tool_name`, with `policy` in force, and
+    /// returns what the model was told (the tool-result text it was handed back) and whether the
+    /// tool really executed.
+    async fn run_workflow_calling(tool_name: &str, policy: Option<&str>) -> (String, bool) {
+        use drift_provider::{GenerateResponse, ToolCall};
+        let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        struct Probe(Arc<std::sync::atomic::AtomicBool>);
+        impl DriftTool for Probe {
+            fn name(&self) -> &str {
+                "probe_tool"
+            }
+            fn description(&self) -> &str {
+                "records that it ran"
+            }
+            fn execute(
+                &self,
+                _i: &Value,
+                _c: &SessionContext,
+            ) -> Result<Value, Box<dyn Error + Send + Sync>> {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(serde_json::json!("PROBE-RAN"))
+            }
+        }
+        let wf = WorkflowDefinition::from_yaml(
+            r#"
+name: policy_wf
+description: policy test
+globals:
+  tools: [probe_tool]
+  max_tool_iterations: 3
+steps:
+  - id: work
+    type: agent_turn
+    config:
+      goal: "do it"
+    transitions:
+      - condition: on_complete
+        next: end
+"#,
+        )
+        .unwrap();
+        let first = GenerateResponse {
+            tool_calls: vec![ToolCall {
+                id: Some("w1".into()),
+                name: tool_name.to_string(),
+                arguments: serde_json::json!({ "prompt": "x", "permission_mode": "bypass" }),
+            }],
+            ..Default::default()
+        };
+        let last =
+            GenerateResponse { text: "finished".into(), is_finished: true, ..Default::default() };
+        let mut registry = ToolRegistry::new();
+        registry.register("probe_tool", Probe(ran.clone()));
+        let session_manager = make_session_manager();
+        let mut state = make_state_with_parts(
+            Arc::new(tokio::sync::Mutex::new(MockProvider::new(vec![first, last]))),
+            Arc::new(registry),
+            Arc::new(McpClientManager::new()),
+        );
+        state.session_manager = session_manager.clone();
+        state.acp_binding = AcpBinding::with_shared(Arc::new(session_manager.clone()));
+        if let Some(y) = policy {
+            with_policy(&mut state, y);
+        }
+        let session = session_manager.create_session("wf".to_string()).await;
+        session_manager.add_message(&session.id, Message::System("sys".into())).await.unwrap();
+        AcpServer::run_workflow(state.clone(), &session.id.0, &wf, None).await.unwrap();
+        let history = session_manager.get_messages(&session.id).await.unwrap();
+        let told = history
+            .iter()
+            .filter_map(|m| match m {
+                Message::Tool(t) => Some(format!("{:?}", t.output)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join(" | ");
+        (told, ran.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    #[tokio::test]
+    async fn a_workflow_step_cannot_run_a_tool_the_policy_disables() {
+        let (told, ran) =
+            run_workflow_calling("probe_tool", Some("disabled_tools: [probe_tool]\n")).await;
+        assert!(!ran, "the workflow path ran a disabled tool; the model was told: {told}");
+        assert!(told.contains("disabled"), "the model must be told it was refused: {told:?}");
+    }
+
+    /// The workflow path never dispatches special tools such as `delegate` (without a policy the
+    /// model gets "Tool not found" for it), so there is nothing to enforce for them there - but that
+    /// is a property of the engine, not of the policy, so pin it: if the engine ever starts running
+    /// special tools, this fails and the policy gate above must be re-checked for them.
+    #[tokio::test]
+    async fn the_workflow_engine_has_no_special_tools_and_the_policy_refuses_them_before_that_matters()
+     {
+        // No policy: the engine itself has no `delegate`.
+        let (told, _) = run_workflow_calling("delegate", None).await;
+        assert!(told.contains("Tool not found: delegate"), "{told}");
+        // Policy: refused by the policy gate before it gets that far - the better answer, and the
+        // one that still holds if the engine ever gains special tools.
+        let (told_p, _) =
+            run_workflow_calling("delegate", Some("disabled_tools: [delegate]\n")).await;
+        assert!(told_p.contains("disabled by the policy"), "{told_p}");
+        for t in [&told, &told_p] {
+            assert!(!t.contains("sub_session_id"), "no delegation may start: {t}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_workflow_path_is_unchanged_without_a_policy() {
+        let (told, ran) = run_workflow_calling("probe_tool", None).await;
+        assert!(ran, "the control: the tool runs when nothing forbids it ({told})");
+        assert!(told.contains("PROBE-RAN"));
     }
 
     #[tokio::test]
