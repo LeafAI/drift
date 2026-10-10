@@ -1,0 +1,33 @@
+[package]
+name = "drift-confine"
+version = "0.1.0"
+edition = "2024"
+description = "Irreversible self-confinement for a drift worker: Landlock (files + TCP), a seccomp denylist, no_new_privs, non-dumpable, capabilities cleared. Linux only."
+license = "MIT"
+
+[features]
+# Lets tests apply one layer at a time, to prove each does its own job. Weakens confinement by
+# design, so it must never be enabled in a build that runs real workers.
+test-layers = []
+
+[dependencies]
+thiserror = "1"
+tracing = "0.1"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock = "0.4.7"
+seccompiler = "0.5.0"
+caps = "0.5.6"
+libc = "0.2"
+nix = { version = "0.31", default-features = false, features = ["process", "user"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# Each layer must be provable on its own, so the tests need `Layers`; production code never sees it.
+drift-confine = { path = ".", features = ["test-layers"] }
+nix = { version = "0.31", default-features = false, features = ["process", "user", "ptrace", "uio", "socket", "mount", "sched", "signal", "fs", "net"] }
+tempfile = "3"
+libc = "0.2"
+
+[[test]]
+name = "confine"
+harness = false
