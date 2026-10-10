@@ -661,6 +661,11 @@ pub(crate) fn create_text_content_block(text: String) -> ContentBlock {
 /// Disabled by default -- never sent unless that nudge is set. Phrased to
 /// let a model that's genuinely waiting on the user say so explicitly,
 /// rather than assuming it simply lost track of the plan.
+/// Appended, when needed, before a background-completion follow-up turn so the history ends with a
+/// user message (see `AcpServer::ensure_history_ends_with_user`).
+pub(crate) const BACKGROUND_REPORT_REMINDER: &str = "(A background task finished while you were \
+     answering; its report is in the conversation above. Please act on it.)";
+
 pub(crate) const DEFAULT_PLAN_CONTINUATION_PROMPT: &str = "You have open plan items remaining. If you're intentionally waiting for \
      user input or a decision, say so explicitly; otherwise continue working \
      through the plan.";
@@ -5538,6 +5543,31 @@ impl AcpServer {
         }
     }
 
+    /// Makes the session's history end with a user-role message, appending `reminder` as a user
+    /// message when it ends with anything else (an assistant message, or nothing).
+    ///
+    /// Call it under the session's turn guard, immediately before asking the model: providers such
+    /// as Anthropic's reject a request whose last message is an assistant message. A history
+    /// already ending in a user message or a tool result is left alone. Returns whether a message
+    /// was appended.
+    async fn ensure_history_ends_with_user(
+        state: &ServerState,
+        session_id: &DriftSessionId,
+        reminder: &str,
+    ) -> AcpServerResult<bool> {
+        let history = state.session_manager.get_messages(session_id).await?;
+        match history.last() {
+            Some(Message::User(_)) | Some(Message::Tool(_)) => Ok(false),
+            _ => {
+                state
+                    .session_manager
+                    .add_message(session_id, Message::User(reminder.to_string().into()))
+                    .await?;
+                Ok(true)
+            }
+        }
+    }
+
     /// Launches a follow-up turn on `session_id` after a background
     /// completion (a `web_crawl`/`delegate` finishing) has already silently
     /// appended its summary to the session's own history -- without this,
@@ -5590,6 +5620,28 @@ impl AcpServer {
                      yielding (the just-appended summary stays in history for that turn)",
                     session_id.0,
                 );
+                return;
+            }
+
+            // The report was appended BEFORE this task could take the turn guard, so a turn that
+            // was already running may have finished in between and appended its own assistant
+            // reply after it - a reply written without seeing the report. The history then ends in
+            // an assistant message, which Anthropic rejects ("does not support assistant message
+            // prefill"). The report still needs an answer, so rather than skip the turn, end the
+            // history with a user message that points the model at it. Decided here, under the
+            // guard, so nothing can land between this check and the model call.
+            if let Err(e) =
+                Self::ensure_history_ends_with_user(&state, &session_id, BACKGROUND_REPORT_REMINDER)
+                    .await
+            {
+                tracing::warn!(
+                    "background completion follow-up: could not prepare session {}: {}",
+                    session_id.0,
+                    e
+                );
+                remove_cancel_token_if_same(&state.cancellations, &session_id.0, &cancel_token)
+                    .await;
+                drop(turn_guard);
                 return;
             }
 
@@ -18669,6 +18721,222 @@ steps:
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert!(saw_it, "spawn_followup_turn must actually run a turn and record its response");
+    }
+
+    /// A mock model that records the role of the LAST message of every request it receives, so a
+    /// test can see exactly what the provider would have been sent.
+    struct TailRecorder {
+        tails: Arc<std::sync::Mutex<Vec<&'static str>>>,
+        replies: std::sync::Mutex<std::collections::VecDeque<String>>,
+    }
+    impl TailRecorder {
+        fn role_of(m: &Message) -> &'static str {
+            match m {
+                Message::System(_) => "system",
+                Message::User(_) => "user",
+                Message::Assistant(_) => "assistant",
+                Message::Tool(_) => "tool",
+                _ => "other",
+            }
+        }
+    }
+    #[async_trait]
+    impl TextGenerator for TailRecorder {
+        async fn generate_text(
+            &mut self,
+            messages: Messages,
+        ) -> DriftProviderResult<GenerateResponse> {
+            self.generate_text_with_tools(messages, None).await
+        }
+        async fn generate_text_with_tools(
+            &mut self,
+            messages: Messages,
+            _tools: Option<ToolList>,
+        ) -> DriftProviderResult<GenerateResponse> {
+            self.tails.lock().unwrap().push(messages.last().map(Self::role_of).unwrap_or("none"));
+            let text = self.replies.lock().unwrap().pop_front().unwrap_or_else(|| "ok".into());
+            Ok(GenerateResponse { text, is_finished: true, ..Default::default() })
+        }
+    }
+
+    /// THE BUG: a background completion appends its summary (a user message) and starts a follow-up
+    /// turn. Between those two steps another turn - a wakeup or an earlier follow-up that already
+    /// held the session - can finish and append its own assistant reply. The follow-up then wins
+    /// the turn guard with the history ENDING IN AN ASSISTANT MESSAGE, and sends exactly that to the
+    /// provider. Anthropic rejects it ("does not support assistant message prefill").
+    #[tokio::test]
+    async fn a_followup_never_sends_the_provider_a_history_that_ends_with_an_assistant_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut state, session) = make_state_with_persisted_session(dir.path()).await;
+        let tails = Arc::new(std::sync::Mutex::new(Vec::new()));
+        state.provider = Arc::new(tokio::sync::Mutex::new(TailRecorder {
+            tails: tails.clone(),
+            replies: Default::default(),
+        })) as Arc<Mutex<dyn TextGenerator>>;
+
+        // Hold the turn guard, as the earlier turn would be.
+        let guard_lock = state.session_manager.turn_guard(&session.id).await;
+        let held = guard_lock.lock().await;
+
+        // 1. the background task finishes and appends its report (what spawn_web_crawl does) ...
+        state
+            .session_manager
+            .add_message(&session.id, Message::User("[background task 1] crawl finished".into()))
+            .await
+            .unwrap();
+        // 2. ... and asks for a follow-up, which queues behind the guard.
+        AcpServer::spawn_followup_turn(state.clone(), session.id.clone(), Duration::ZERO);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // 3. The earlier turn, which already read the history before the report landed, ends and
+        //    appends its own assistant reply AFTER the report.
+        state
+            .session_manager
+            .add_message(
+                &session.id,
+                Message::Assistant("earlier turn's late reply".to_string().into()),
+            )
+            .await
+            .unwrap();
+        drop(held);
+
+        // The follow-up now runs.
+        for _ in 0..100 {
+            if !tails.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let seen = tails.lock().unwrap().clone();
+        assert!(!seen.is_empty(), "the follow-up should have called the provider");
+        assert!(
+            seen.iter().all(|r| *r == "user" || *r == "tool"),
+            "the provider was sent a conversation ending in {seen:?}; \
+             Anthropic rejects an assistant-final request with a 400"
+        );
+    }
+
+    /// The common case must be untouched: when the report is the tail (nothing finished in between)
+    /// no reminder is added, so the model sees exactly the report and nothing else.
+    #[tokio::test]
+    async fn a_followup_adds_no_reminder_when_the_history_already_ends_with_the_report() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut state, session) = make_state_with_persisted_session(dir.path()).await;
+        let tails = Arc::new(std::sync::Mutex::new(Vec::new()));
+        state.provider = Arc::new(tokio::sync::Mutex::new(TailRecorder {
+            tails: tails.clone(),
+            replies: Default::default(),
+        })) as Arc<Mutex<dyn TextGenerator>>;
+        state
+            .session_manager
+            .add_message(&session.id, Message::User("[background task 1] done".into()))
+            .await
+            .unwrap();
+        AcpServer::spawn_followup_turn(state.clone(), session.id.clone(), Duration::ZERO);
+        for _ in 0..100 {
+            if !tails.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let users: Vec<String> = state
+            .session_manager
+            .get_messages(&session.id)
+            .await
+            .unwrap()
+            .iter()
+            .filter_map(|m| match m {
+                Message::User(u) => Some(u.content.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(users, ["[background task 1] done"], "no reminder was added: {users:?}");
+    }
+
+    /// The report must still be answerable after the fix: the late assistant reply stays in
+    /// history, the report stays before it, and the model is asked once more at the end.
+    #[tokio::test]
+    async fn after_the_fix_the_report_and_the_late_reply_are_both_kept_and_the_model_is_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut state, session) = make_state_with_persisted_session(dir.path()).await;
+        let tails = Arc::new(std::sync::Mutex::new(Vec::new()));
+        state.provider = Arc::new(tokio::sync::Mutex::new(TailRecorder {
+            tails: tails.clone(),
+            replies: std::sync::Mutex::new(["handled the report".to_string()].into()),
+        })) as Arc<Mutex<dyn TextGenerator>>;
+        let lock = state.session_manager.turn_guard(&session.id).await;
+        let held = lock.lock().await;
+        state
+            .session_manager
+            .add_message(&session.id, Message::User("[background task 1] done".into()))
+            .await
+            .unwrap();
+        AcpServer::spawn_followup_turn(state.clone(), session.id.clone(), Duration::ZERO);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        state
+            .session_manager
+            .add_message(&session.id, Message::Assistant("late reply".to_string().into()))
+            .await
+            .unwrap();
+        drop(held);
+        for _ in 0..100 {
+            if state.session_manager.get_messages(&session.id).await.unwrap().len() >= 5 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let roles: Vec<&'static str> = state
+            .session_manager
+            .get_messages(&session.id)
+            .await
+            .unwrap()
+            .iter()
+            .map(TailRecorder::role_of)
+            .collect();
+        assert_eq!(
+            roles,
+            ["user", "assistant", "user", "assistant"],
+            "report, late reply, reminder, then the model's answer: {roles:?}"
+        );
+        assert_eq!(
+            tails.lock().unwrap().as_slice(),
+            ["user"],
+            "the model was asked exactly once, on a user tail"
+        );
+    }
+
+    #[tokio::test]
+    async fn ensure_history_ends_with_user_leaves_user_and_tool_tails_alone_and_fixes_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, session) = make_state_with_persisted_session(dir.path()).await;
+        let sm = &state.session_manager;
+        // empty -> needs one
+        assert!(AcpServer::ensure_history_ends_with_user(&state, &session.id, "r").await.unwrap());
+        // now ends with user -> untouched
+        assert!(!AcpServer::ensure_history_ends_with_user(&state, &session.id, "r").await.unwrap());
+        sm.add_message(&session.id, Message::Assistant("a".to_string().into())).await.unwrap();
+        // assistant tail -> fixed
+        assert!(AcpServer::ensure_history_ends_with_user(&state, &session.id, "r2").await.unwrap());
+        let last = sm.get_messages(&session.id).await.unwrap().pop().unwrap();
+        assert!(matches!(&last, Message::User(u) if u.content == "r2"));
+
+        // A tool-result tail is a valid thing to answer (the model asked for it): leave it alone.
+        // Appending a user message there would split a tool call from the turn that consumes it.
+        let tool = AcpServer::create_tool_message(&ToolResult {
+            name: "file_read".into(),
+            content: serde_json::json!("x"),
+            is_error: false,
+            id: Some("c1".into()),
+        });
+        sm.add_message(&session.id, tool).await.unwrap();
+        let before = sm.get_messages(&session.id).await.unwrap().len();
+        assert!(
+            !AcpServer::ensure_history_ends_with_user(&state, &session.id, "r3").await.unwrap()
+        );
+        assert_eq!(
+            sm.get_messages(&session.id).await.unwrap().len(),
+            before,
+            "nothing was appended"
+        );
     }
 
     #[tokio::test]
