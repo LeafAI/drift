@@ -35,6 +35,13 @@ pub(crate) struct SupervisorArgs {
     #[arg(long, value_name = "FILE")]
     pub registry: PathBuf,
 
+    /// The policy workers run under (the same file each worker is given with `--policy`). The
+    /// supervisor enforces it too: it refuses forbidden requests before they reach a worker, and
+    /// stops a worker that announces something the policy forbids. Required: a supervisor with no
+    /// policy of its own would be a pipe, and a multi-user deployment must not be one.
+    #[arg(long, value_name = "FILE")]
+    pub policy: PathBuf,
+
     /// PEM certificate chain for browsers (`wss://`). Requires `--tls-key`.
     #[arg(long, value_name = "FILE", requires = "tls_key", conflicts_with = "tls_self_signed")]
     pub tls_cert: Option<PathBuf>,
@@ -99,6 +106,8 @@ mod tests {
             "/var/lib/drift/ca",
             "--registry",
             "/var/lib/drift/workers.yaml",
+            "--policy",
+            "/etc/drift/policy.yaml",
         ];
         v.extend_from_slice(extra);
         SupervisorArgs::try_parse_from(v)
@@ -107,12 +116,13 @@ mod tests {
     #[test]
     fn the_required_options_are_required() {
         assert!(sup(&[]).is_ok());
-        for missing in ["--listen", "--worker-listen", "--ca-dir", "--registry"] {
+        for missing in ["--listen", "--worker-listen", "--ca-dir", "--registry", "--policy"] {
             let all = [
                 ("--listen", "127.0.0.1:1"),
                 ("--worker-listen", "127.0.0.1:2"),
                 ("--ca-dir", "c"),
                 ("--registry", "r"),
+                ("--policy", "p"),
             ];
             let mut argv = vec!["supervisor".to_string()];
             for (k, v) in all.iter().filter(|(k, _)| *k != missing) {

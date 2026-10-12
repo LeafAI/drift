@@ -4,12 +4,11 @@
 use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::Duration;
 
 use drift_link::protocol::LinkTimings;
 use drift_link::tls::{PrivateCa, TlsError};
-use drift_link::{ListenerHandle, RemoteLink, Supervisor, UserId};
+use drift_link::{ListenerHandle, Supervisor, UserId};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
@@ -46,12 +45,6 @@ pub(crate) struct WorkerEndpoint {
     pub local_addr: SocketAddr,
     _listener: ListenerHandle,
     stop: CancellationToken,
-}
-
-impl WorkerEndpoint {
-    pub(crate) fn link(&self) -> Arc<RemoteLink> {
-        Arc::new(RemoteLink::new(self.supervisor.clone()))
-    }
 }
 
 impl Drop for WorkerEndpoint {

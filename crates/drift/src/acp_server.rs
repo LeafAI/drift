@@ -583,7 +583,7 @@ pub(crate) struct SessionProviderOverride {
 pub(crate) type ProviderOverrides = Arc<Mutex<HashMap<String, SessionProviderOverride>>>;
 
 /// Extracts text content from a list of ContentBlocks.
-fn extract_text_from_prompt(blocks: &[ContentBlock]) -> String {
+pub(crate) fn extract_text_from_prompt(blocks: &[ContentBlock]) -> String {
     blocks
         .iter()
         .filter_map(|block| match block {

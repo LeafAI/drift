@@ -25,8 +25,8 @@ use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const WAIT: Duration = Duration::from_secs(30);
-const POLICY: &str =
-    "disabled_tools: [delegate, delegation_check]\npermitted_modes: [enforce, plan]\n";
+const POLICY: &str = "disabled_tools: [delegate, delegation_check]\npermitted_modes: [enforce, plan]\n\
+                      disable_shell_escape: true\n";
 
 /// A port nothing is listening on, found without holding a socket (see `acp_ws_e2e.rs` for why).
 async fn free_port() -> u16 {
@@ -225,6 +225,8 @@ async fn deploy(names: &[&str]) -> Deployment {
         .arg(&ca_dir)
         .arg("--registry")
         .arg(&registry)
+        .arg("--policy")
+        .arg(&policy_file)
         .env("HOME", &home)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -588,6 +590,8 @@ async fn the_supervisor_itself_never_calls_a_model_even_when_it_is_given_one() {
         .arg(&ca)
         .arg("--registry")
         .arg(&d.registry)
+        .arg("--policy")
+        .arg(&d.policy_file)
         .env("HOME", &home)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -626,6 +630,8 @@ async fn a_supervisor_refuses_to_face_the_network_without_tls_or_a_proxy_and_bin
         format!("web:\n  auth:\n    users:\n      alice: \"{hash}\"\n"),
     )
     .unwrap();
+    let policy = dir.path().join("policy.yaml");
+    std::fs::write(&policy, POLICY).unwrap();
     let (browser, workers) =
         (format!("0.0.0.0:{}", free_port().await), format!("127.0.0.1:{}", free_port().await));
     let out = timeout(
@@ -636,6 +642,8 @@ async fn a_supervisor_refuses_to_face_the_network_without_tls_or_a_proxy_and_bin
             .arg(dir.path().join("ca"))
             .arg("--registry")
             .arg(dir.path().join("w.yaml"))
+            .arg("--policy")
+            .arg(&policy)
             .env("HOME", &home)
             .stdin(Stdio::null())
             .output(),
@@ -650,4 +658,271 @@ async fn a_supervisor_refuses_to_face_the_network_without_tls_or_a_proxy_and_bin
     assert!(TcpStream::connect(browser.replace("0.0.0.0", "127.0.0.1")).await.is_err());
     assert!(TcpStream::connect(&workers).await.is_err());
     assert!(!dir.path().join("ca").exists(), "a refused start must not have created a CA");
+}
+
+// ---- the supervisor's own policy enforcement ---------------------------------------------------
+//
+// The worker enforces the policy too (see worker_e2e.rs). To show the SUPERVISOR is a line of
+// defence in its own right, these tests give the worker a policy that forbids nothing, so the only
+// thing that can stop an attack is the supervisor's filter.
+
+impl Deployment {
+    /// Rewrites the worker-side policy file the next worker will read.
+    fn set_worker_policy(&self, yaml: &str) -> PathBuf {
+        let path = self.etc().join("permissive-policy.yaml");
+        std::fs::set_permissions(self.etc(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        private_file(&path, yaml, 0o444);
+        std::fs::set_permissions(self.etc(), std::fs::Permissions::from_mode(0o555)).unwrap();
+        path
+    }
+
+    /// Like `add_user` with a running worker, but the worker is given `policy` instead of the
+    /// supervisor's.
+    async fn add_user_with_worker_policy(&mut self, name: &str, reply: &str, policy: &Path) {
+        self.add_user(name, reply, false).await;
+        let user = self.users.iter().position(|u| u.name == name).expect("just added");
+        let log =
+            std::fs::File::create(self.dir.path().join(format!("worker-{name}.log"))).unwrap();
+        let child = drift()
+            .args(["worker", "--confinement", "off", "--supervisor", &self.workers])
+            .arg("--ca")
+            .arg(&self.ca_file)
+            .arg("--secret-file")
+            .arg(&self.users[user].secret_file)
+            .arg("--policy")
+            .arg(policy)
+            .arg("--volume")
+            .arg(&self.users[user].volume)
+            .args(["--user", name])
+            .env("HOME", &self.users[user].volume)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(log))
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn worker");
+        self.users[user].worker = Some(child);
+    }
+}
+
+/// A conversation up to a ready session; returns the socket and session id.
+async fn ready_session(d: &Deployment, name: &str) -> (Ws, String) {
+    let cookie = login(&d.browser, name, &format!("{name}-pw")).await.expect("login");
+    let mut ws = open_ws(&d.browser, &cookie).await.expect("connect");
+    call(&mut ws, 1, "initialize", init_params()).await.expect("initialize");
+    let cwd = d.user(name).volume.display().to_string();
+    let new = call(&mut ws, 2, "session/new", json!({"cwd": cwd, "mcpServers": []}))
+        .await
+        .expect("session/new");
+    let sid = new["result"]["sessionId"].as_str().expect("session id").to_string();
+    (ws, sid)
+}
+
+/// What mode the worker says the session is in.
+async fn mode_of(ws: &mut Ws, sid: &str, cwd: &Path, id: i64) -> String {
+    let load = call(
+        ws,
+        id,
+        "session/load",
+        json!({"sessionId": sid, "cwd": cwd.display().to_string(), "mcpServers": []}),
+    )
+    .await
+    .expect("session/load");
+    load["result"]["modes"]["currentModeId"].as_str().unwrap_or("?").to_string()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_supervisor_refuses_a_forbidden_mode_switch_even_when_the_worker_would_allow_it() {
+    let mut d = deploy(&["alice"]).await;
+    let permissive = d.set_worker_policy("disabled_tools: []\n");
+    d.add_user_with_worker_policy("alice", "m", &permissive).await;
+    wait_for_worker(&d, "alice").await;
+    let (mut ws, sid) = ready_session(&d, "alice").await;
+    let cwd = d.user("alice").volume.clone();
+
+    // Control: this very worker, asked directly, WOULD switch to bypass. Prove it through the
+    // permitted route first, otherwise "refused" below could just mean "the worker refuses".
+    let probe = call(&mut ws, 10, "session/set_mode", json!({"sessionId": sid, "modeId": "plan"}))
+        .await
+        .unwrap();
+    assert!(probe.get("error").is_none(), "a permitted mode must work: {probe}");
+
+    let refused =
+        call(&mut ws, 11, "session/set_mode", json!({"sessionId": sid, "modeId": "bypass"}))
+            .await
+            .unwrap();
+    assert_eq!(refused["error"]["code"], -32602, "{refused}");
+    assert!(refused["error"]["message"].as_str().unwrap().contains("bypass"), "{refused}");
+    assert_eq!(mode_of(&mut ws, &sid, &cwd, 12).await, "plan", "the mode must not have changed");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_supervisor_refuses_slash_mode_and_shell_escape_in_a_prompt_before_the_worker_sees_them()
+ {
+    let mut d = deploy(&["alice"]).await;
+    let permissive = d.set_worker_policy("disabled_tools: []\n");
+    d.add_user_with_worker_policy("alice", "m", &permissive).await;
+    wait_for_worker(&d, "alice").await;
+    let (mut ws, sid) = ready_session(&d, "alice").await;
+    let cwd = d.user("alice").volume.clone();
+    let marker = cwd.join("ESCAPED");
+
+    for (id, text) in [
+        (20, "/mode bypass"),
+        (21, "/mode auto_approve"),
+        (22, "!touch ESCAPED"),
+        (23, "  /mode bypass"),
+    ] {
+        let params = json!({"sessionId": sid, "prompt": [{"type": "text", "text": text}]});
+        let reply = call(&mut ws, id, "session/prompt", params).await.unwrap();
+        // Whether a text is an attack is exactly what the worker's own parsers say; a leading
+        // space after `!` or `/` makes it ordinary text, which is allowed through.
+        let attack = text.trim_start().starts_with("/mode") || text.starts_with('!');
+        assert_eq!(reply.get("error").is_some(), attack, "{text:?}: {reply}");
+    }
+    assert!(!marker.exists(), "the shell escape ran: the supervisor let `!` through");
+    assert_eq!(mode_of(&mut ws, &sid, &cwd, 24).await, "enforce", "`/mode bypass` took effect");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn without_the_supervisors_filter_the_same_attacks_succeed_which_is_what_makes_the_test_mean_something()
+ {
+    // The control: a supervisor whose policy forbids nothing, in front of the same permissive
+    // worker. Every attack that was refused above now works.
+    let dir_policy = "disabled_tools: []\n";
+    let mut d = deploy(&["alice"]).await;
+    // Restart the supervisor with a permissive policy of its own.
+    let permissive = d.set_worker_policy(dir_policy);
+    d.supervisor.kill().await.unwrap();
+    let home = d.dir.path().join("supervisor-home");
+    d.supervisor = drift()
+        .args(["supervisor", "--listen", &d.browser, "--worker-listen", &d.workers])
+        .arg("--ca-dir")
+        .arg(d.dir.path().join("ca"))
+        .arg("--registry")
+        .arg(&d.registry)
+        .arg("--policy")
+        .arg(&permissive)
+        .env("HOME", &home)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    wait_http(&d.browser).await;
+    d.add_user_with_worker_policy("alice", "m", &permissive).await;
+    wait_for_worker(&d, "alice").await;
+    let (mut ws, sid) = ready_session(&d, "alice").await;
+    let cwd = d.user("alice").volume.clone();
+
+    let ok = call(&mut ws, 30, "session/set_mode", json!({"sessionId": sid, "modeId": "bypass"}))
+        .await
+        .unwrap();
+    assert!(ok.get("error").is_none(), "with no filter anywhere, bypass is reachable: {ok}");
+    assert_eq!(mode_of(&mut ws, &sid, &cwd, 31).await, "bypass");
+    let params = json!({"sessionId": sid, "prompt": [{"type": "text", "text": "!touch ESCAPED"}]});
+    call(&mut ws, 32, "session/prompt", params).await.unwrap();
+    assert!(cwd.join("ESCAPED").exists(), "and the shell escape runs");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_way_of_writing_the_attack_is_refused_over_the_wire() {
+    let mut d = deploy(&["alice"]).await;
+    let permissive = d.set_worker_policy("disabled_tools: []\n");
+    d.add_user_with_worker_policy("alice", "m", &permissive).await;
+    wait_for_worker(&d, "alice").await;
+    // Held open for the whole test: the session must exist while the attacks are tried on others.
+    let (_session_socket, sid) = ready_session(&d, "alice").await;
+    let cwd = d.user("alice").volume.clone();
+    let s = &sid;
+    // Each of these switched the mode on the real worker (measured), so each must now end the
+    // connection or be answered with an error - never reach the worker.
+    let attacks: Vec<String> = vec![
+        json!([{"jsonrpc":"2.0","id":40,"method":"session/set_mode","params":{"sessionId":s,"modeId":"bypass"}}]).to_string(),
+        format!(r#"{{"jsonrpc":"2.0","id":41,"method":"session/set_mode","params":{{"sessionId":"{s}","modeId":"plan","modeId":"bypass"}}}}"#),
+        format!(r#"{{"jsonrpc":"2.0","id":42,"method":"session/cancel","method":"session/set_mode","params":{{"sessionId":"{s}","modeId":"bypass"}}}}"#),
+        format!(r#"{{"jsonrpc":"2.0","id":43,"method":"session\/set_mode","params":{{"sessionId":"{s}","modeId":"b\u0079pass"}}}}"#),
+        json!({"jsonrpc":"2.0","id":44,"method":"session/set_mode","params":[s,"bypass"]}).to_string(),
+        json!({"jsonrpc":"2.0","id":45,"method":"session/prompt","params":[s,[{"type":"text","text":"/mode bypass"}]]}).to_string(),
+    ];
+    for (i, attack) in attacks.iter().enumerate() {
+        // Each attack may end the connection, so use a fresh one each time and check the mode on
+        // yet another.
+        let cookie = login(&d.browser, "alice", "alice-pw").await.unwrap();
+        let mut attacker = open_ws(&d.browser, &cookie).await.unwrap();
+        attacker.send(Message::text(attack.clone())).await.unwrap();
+        // Give a (wrongly) forwarded frame time to take effect.
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        drop(attacker);
+        let cookie = login(&d.browser, "alice", "alice-pw").await.unwrap();
+        let mut checker = open_ws(&d.browser, &cookie).await.unwrap();
+        call(&mut checker, 100, "initialize", init_params()).await.expect("initialize");
+        assert_eq!(
+            mode_of(&mut checker, s, &cwd, 101).await,
+            "enforce",
+            "attack #{i} changed the mode: {attack}"
+        );
+    }
+    drop(_session_socket);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_worker_that_does_not_honour_the_policy_is_cut_off_and_asked_to_stop() {
+    // The worker is given a policy that forbids nothing, so it will happily report `bypass`; the
+    // supervisor's policy forbids it. A worker that reports a mode the policy forbids has shown
+    // its own enforcement failed, which is exactly what the backstop exists to catch.
+    let mut d = deploy(&["alice"]).await;
+    let permissive = d.set_worker_policy("disabled_tools: []\n");
+    // Start the worker in bypass by its own configuration, which only a permissive policy allows.
+    d.add_user("alice", "m", false).await;
+    let cfg = d.user("alice").volume.join(".drift/config.yaml");
+    let mut text = std::fs::read_to_string(&cfg).unwrap();
+    text.push_str("permissions:\n  mode: bypass\n");
+    std::fs::write(&cfg, text).unwrap();
+    let user = d.users.iter().position(|u| u.name == "alice").unwrap();
+    let log = std::fs::File::create(d.dir.path().join("worker-alice.log")).unwrap();
+    let worker = drift()
+        .args(["worker", "--confinement", "off", "--supervisor", &d.workers])
+        .arg("--ca")
+        .arg(&d.ca_file)
+        .arg("--secret-file")
+        .arg(&d.users[user].secret_file)
+        .arg("--policy")
+        .arg(&permissive)
+        .arg("--volume")
+        .arg(&d.users[user].volume)
+        .args(["--user", "alice"])
+        .env("HOME", &d.users[user].volume)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(log))
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn worker");
+    d.users[user].worker = Some(worker);
+    // `initialize` carries no mode, so it is answered as soon as the worker is connected and does
+    // not trip the violation (wait_for_worker would, by also creating a session).
+    let cookie = login(&d.browser, "alice", "alice-pw").await.unwrap();
+    let deadline = std::time::Instant::now() + WAIT;
+    let mut ws = loop {
+        let mut ws = open_ws(&d.browser, &cookie).await.unwrap();
+        if call(&mut ws, 1, "initialize", init_params()).await.is_some() {
+            break ws;
+        }
+        assert!(std::time::Instant::now() < deadline, "the worker never connected");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    let cwd = d.user("alice").volume.display().to_string();
+    // The worker's reply to session/new reports its effective mode: bypass. The supervisor must
+    // cut the connection rather than hand that reply to the browser.
+    let new = ask(&mut ws, 2, "session/new", json!({"cwd": cwd, "mcpServers": []})).await;
+    assert!(
+        matches!(new, Answer::Closed),
+        "the browser must not be shown a session the policy forbids: {new:?}"
+    );
+
+    // And the worker was told to stop: it exits (a stop request is a clean shutdown).
+    let exited = timeout(WAIT, d.users[user].worker.as_mut().unwrap().wait()).await;
+    assert!(exited.is_ok(), "the worker that broke the policy was left running");
 }

@@ -6,6 +6,7 @@
 
 pub(crate) mod args;
 pub(crate) mod cli;
+pub(crate) mod filter;
 pub(crate) mod link;
 pub(crate) mod registry;
 pub(crate) mod run;
