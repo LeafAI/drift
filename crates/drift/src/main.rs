@@ -30,6 +30,8 @@ pub mod run;
 pub mod shell_escape;
 pub mod slash;
 pub mod tool_diff;
+#[cfg(feature = "multiuser")]
+pub(crate) mod worker;
 pub mod ws_access;
 pub mod ws_tls;
 
@@ -107,6 +109,10 @@ enum Commands {
 
     /// Manage authentication credentials (e.g. ChatGPT subscription login)
     Auth(AuthArgs),
+
+    /// Run a per-user worker for a multi-user supervisor (dials out; has no listening port)
+    #[cfg(feature = "multiuser")]
+    Worker(worker::WorkerArgs),
 
     /// Generate Ed25519 key pair for script signing
     Keygen,
@@ -452,6 +458,13 @@ struct LoopsArgs {
 }
 
 fn main() {
+    // The worker confines the whole process, which only covers threads started afterwards, so it
+    // runs before the async runtime is built.
+    #[cfg(feature = "multiuser")]
+    if let Some(Commands::Worker(args)) = Cli::parse().command {
+        std::process::exit(worker::run_if_requested(Some(args)).unwrap_or(0));
+    }
+
     // Drift Script recurses on the native stack at ~125 KB per call frame, so a
     // default 2 MB worker stack overflows after ~15 levels — well before the
     // interpreter's MAX_CALL_DEPTH guard can convert runaway recursion into a
@@ -528,6 +541,12 @@ async fn run_main() -> Result<(), Box<dyn Error>> {
         Some(Commands::Auth(args)) => run_auth(args).await,
         Some(Commands::Keygen) => run_keygen().await,
         Some(Commands::Sign(args)) => run_sign(args).await,
+        // `main` runs the worker before the async runtime exists (confinement only covers threads
+        // started after it), so reaching here means something skipped that.
+        #[cfg(feature = "multiuser")]
+        Some(Commands::Worker(_)) => {
+            Err("`drift worker` must start before the async runtime; this is a bug".into())
+        }
         None => {
             if should_use_chat_mode() {
                 tracing::info!("Starting Drift AI Agent in chat mode (stdin is a terminal)...");
@@ -695,29 +714,18 @@ pub async fn auto_connect_mcp_servers(mcp_client_manager: &McpClientManager) {
     }
 }
 
-async fn run_acp(args: AcpArgs) -> Result<(), Box<dyn Error>> {
-    // If `--cwd` is provided, switch to it before anything else so that
-    // `derive_project_name()` (used to scope session storage on disk) resolves
-    // to the directory the session was originally created under. This matters
-    // for `--session <id>` resume when that session lives in a different
-    // project folder than the one drift was launched from.
-    if let Some(ref cwd) = args.cwd {
-        std::env::set_current_dir(cwd)
-            .map_err(|e| format!("Failed to change to --cwd '{}': {}", cwd, e))?;
-        tracing::info!("Changed working directory to --cwd: {}", cwd);
-    }
-    // `--claude` is chat-mode only: ACP clients drive sessions via
-    // `session/new`, which would create a fresh session and never resume the
-    // migrated one — a confusing silent no-op. Migrate in chat mode first,
-    // then resume the printed id here with `--session`.
-    if args.claude.is_some() {
-        return Err("--claude is supported in chat mode only. \
-                    Run `drift chat --claude <uuid>` to migrate (it prints the new session id), \
-                    then resume it in ACP mode with `--session <id>`."
-            .into());
-    }
+/// Builds the ACP server: provider, tools, sessions, permissions - everything that does not depend
+/// on which transport will carry it. `web_ui` says the bundled UI will be in front of it, which
+/// switches on the file diffs its changes panel needs.
+///
+/// Shared by `drift acp` and `drift worker`, so a worker's agent is built exactly like the one a
+/// single-user process runs.
+async fn build_acp_server(
+    args: &AcpArgs,
+    cfg: &config::DriftConfig,
+    web_ui: bool,
+) -> Result<acp_server::AcpServer, Box<dyn Error>> {
     let resume_session = args.session.clone();
-    let cfg = config::DriftConfig::load()?;
     let cwd = std::env::current_dir()?;
     let discovered = crate::agents::discover_agents(&cwd, dirs::home_dir().as_deref());
     let active_agent = crate::agents::resolve_active_agent(
@@ -784,7 +792,7 @@ async fn run_acp(args: AcpArgs) -> Result<(), Box<dyn Error>> {
     let memory_binding = MemoryBinding::new(&cwd).unwrap_or_else(MemoryBinding::empty);
     memory_binding.load().await.ok();
     let memory_arc = Arc::new(memory_binding.clone());
-    let tool_registry = build_tool_registry(&cfg, Some(Arc::clone(&memory_arc)));
+    let tool_registry = build_tool_registry(cfg, Some(Arc::clone(&memory_arc)));
     let mut tool_names = tool_registry.list();
     tool_names.sort();
     tracing::info!("Available tools ({}): {}", tool_names.len(), tool_names.join(", "));
@@ -831,15 +839,37 @@ async fn run_acp(args: AcpArgs) -> Result<(), Box<dyn Error>> {
         std::time::Duration::from_secs(cfg.resolved_tool_timeout_secs()),
         // The UI's changes panel needs file diffs; a process that does not serve
         // the UI keeps the pre-diff behaviour unless the operator opts in.
-        std::sync::Arc::new(if serves_web_ui(args.listen) {
-            cfg.with_web_ui_defaults()
-        } else {
-            cfg.clone()
-        }),
+        std::sync::Arc::new(if web_ui { cfg.with_web_ui_defaults() } else { cfg.clone() }),
     )
     .map_err(|e| format!("Failed to create ACP server: {}", e))?;
 
     server.start_mcp_config_polling().await;
+    Ok(server)
+}
+
+async fn run_acp(args: AcpArgs) -> Result<(), Box<dyn Error>> {
+    // If `--cwd` is provided, switch to it before anything else so that
+    // `derive_project_name()` (used to scope session storage on disk) resolves
+    // to the directory the session was originally created under. This matters
+    // for `--session <id>` resume when that session lives in a different
+    // project folder than the one drift was launched from.
+    if let Some(ref cwd) = args.cwd {
+        std::env::set_current_dir(cwd)
+            .map_err(|e| format!("Failed to change to --cwd '{}': {}", cwd, e))?;
+        tracing::info!("Changed working directory to --cwd: {}", cwd);
+    }
+    // `--claude` is chat-mode only: ACP clients drive sessions via
+    // `session/new`, which would create a fresh session and never resume the
+    // migrated one — a confusing silent no-op. Migrate in chat mode first,
+    // then resume the printed id here with `--session`.
+    if args.claude.is_some() {
+        return Err("--claude is supported in chat mode only. \
+                    Run `drift chat --claude <uuid>` to migrate (it prints the new session id), \
+                    then resume it in ACP mode with `--session <id>`."
+            .into());
+    }
+    let cfg = config::DriftConfig::load()?;
+    let server = build_acp_server(&args, &cfg, serves_web_ui(args.listen)).await?;
 
     match args.listen {
         // Dual-transport mode: `--listen` is additive, not exclusive. Both
