@@ -42,6 +42,7 @@ async fn serve(args: WorkerArgs, ready: Ready) -> Result<(), WorkerStartError> {
 
     let stop = CancellationToken::new();
     spawn_signal_handler(stop.clone());
+    spawn_busy_reporter(Arc::clone(&client), server.state().clone(), stop.clone());
     info!("worker for {} serving from {}", args.user, ready.volume.display());
 
     let owner = Arc::new(args.user.clone());
@@ -82,6 +83,28 @@ async fn serve_connection(
         info!("connection ended: {e}");
     }
     conn.close().await;
+}
+
+/// Keeps the supervisor told what the agent is doing, so its idle reaper never stops a worker that
+/// is mid-turn, running a task, or waiting on a wakeup.
+fn spawn_busy_reporter(
+    client: Arc<WorkerClient>,
+    state: crate::acp_server::ServerState,
+    stop: CancellationToken,
+) {
+    tokio::spawn(async move {
+        let sample = || {
+            let state = state.clone();
+            async move { super::busy::snapshot(&state).await }
+        };
+        super::busy::run_reporter(
+            sample,
+            |busy| client.report_busy(busy),
+            super::busy::SAMPLE_INTERVAL,
+            stop,
+        )
+        .await;
+    });
 }
 
 /// SIGTERM and SIGINT ask the worker to stop; it then finishes by returning from `run_forever`.

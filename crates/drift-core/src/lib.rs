@@ -35,7 +35,10 @@ pub use persistence::{
 };
 pub use plan::{PlanItem, PlanItemStatus, PlanOp};
 pub use policy::{PolicyError, PolicyFileError, WorkerPolicy};
-pub use session::{NudgeCondition, NudgeConfig, Session, SessionManager, SessionTokenUsage};
+pub use session::{
+    NudgeCondition, NudgeConfig, RunningWork, SCHEDULE_WAKEUP_KIND, Session, SessionManager,
+    SessionTokenUsage,
+};
 pub use storage::{FsBackend, LoadedMessages, SessionBackend, SessionStorage};
 pub use workflow::{WorkflowDefinition, WorkflowEngine, WorkflowLoader, WorkflowSource};
 pub use workflow_validation::validate_workflow;
