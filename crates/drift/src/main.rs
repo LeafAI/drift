@@ -29,6 +29,8 @@ pub mod provider_set;
 pub mod run;
 pub mod shell_escape;
 pub mod slash;
+#[cfg(feature = "multiuser")]
+pub(crate) mod supervisor;
 pub mod tool_diff;
 #[cfg(feature = "multiuser")]
 pub(crate) mod worker;
@@ -113,6 +115,14 @@ enum Commands {
     /// Run a per-user worker for a multi-user supervisor (dials out; has no listening port)
     #[cfg(feature = "multiuser")]
     Worker(worker::WorkerArgs),
+
+    /// Serve browsers and route each to its user's worker (runs no agent of its own)
+    #[cfg(feature = "multiuser")]
+    Supervisor(supervisor::args::SupervisorArgs),
+
+    /// Manage the users who have a worker: add, rotate, remove, list
+    #[cfg(feature = "multiuser")]
+    Workers(supervisor::args::WorkersArgs),
 
     /// Generate Ed25519 key pair for script signing
     Keygen,
@@ -541,6 +551,10 @@ async fn run_main() -> Result<(), Box<dyn Error>> {
         Some(Commands::Auth(args)) => run_auth(args).await,
         Some(Commands::Keygen) => run_keygen().await,
         Some(Commands::Sign(args)) => run_sign(args).await,
+        #[cfg(feature = "multiuser")]
+        Some(Commands::Supervisor(args)) => run_supervisor(args).await,
+        #[cfg(feature = "multiuser")]
+        Some(Commands::Workers(args)) => run_workers(args),
         // `main` runs the worker before the async runtime exists (confinement only covers threads
         // started after it), so reaching here means something skipped that.
         #[cfg(feature = "multiuser")]
@@ -557,6 +571,16 @@ async fn run_main() -> Result<(), Box<dyn Error>> {
             }
         }
     }
+}
+
+#[cfg(feature = "multiuser")]
+async fn run_supervisor(args: supervisor::args::SupervisorArgs) -> Result<(), Box<dyn Error>> {
+    supervisor::run::run(args).await.map_err(Into::into)
+}
+
+#[cfg(feature = "multiuser")]
+fn run_workers(args: supervisor::args::WorkersArgs) -> Result<(), Box<dyn Error>> {
+    supervisor::cli::run(&args, &mut std::io::stdout().lock()).map_err(Into::into)
 }
 
 /// True when stdin is a real terminal (a human is typing) *and* this build
@@ -907,6 +931,32 @@ async fn run_acp(args: AcpArgs) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// The browser-facing options shared by `drift acp --listen` and `drift supervisor`, so both are
+/// held to the same exposure rules.
+pub(crate) struct BrowserOptions<'a> {
+    pub tls_cert: Option<&'a std::path::PathBuf>,
+    pub tls_key: Option<&'a std::path::PathBuf>,
+    pub tls_self_signed: bool,
+    pub tls_name: &'a [String],
+    pub trust_proxy: &'a [String],
+    pub allow_origin: &'a [String],
+    pub listen_secret: Option<&'a String>,
+}
+
+impl<'a> BrowserOptions<'a> {
+    fn from_acp(args: &'a AcpArgs) -> Self {
+        Self {
+            tls_cert: args.tls_cert.as_ref(),
+            tls_key: args.tls_key.as_ref(),
+            tls_self_signed: args.tls_self_signed,
+            tls_name: &args.tls_name,
+            trust_proxy: &args.trust_proxy,
+            allow_origin: &args.allow_origin,
+            listen_secret: args.listen_secret.as_ref(),
+        }
+    }
+}
+
 /// Turns the `--listen`/`--tls-*`/`--trust-proxy`/`--allow-origin` flags into
 /// the transport's [`acp_ws::ServeOptions`], refusing an unsafe combination
 /// (see [`ws_access::check_listen_safety`]) *before* anything binds a port.
@@ -915,10 +965,18 @@ fn build_serve_options(
     args: &AcpArgs,
     cfg: &config::DriftConfig,
 ) -> Result<acp_ws::ServeOptions, String> {
-    let trusted_proxies = ws_access::TrustedProxies::parse(&args.trust_proxy)
+    build_browser_serve_options(addr, &BrowserOptions::from_acp(args), cfg)
+}
+
+pub(crate) fn build_browser_serve_options(
+    addr: std::net::SocketAddr,
+    args: &BrowserOptions<'_>,
+    cfg: &config::DriftConfig,
+) -> Result<acp_ws::ServeOptions, String> {
+    let trusted_proxies = ws_access::TrustedProxies::parse(args.trust_proxy)
         .map_err(|e| format!("--trust-proxy: {e}"))?;
 
-    let tls_source = if let (Some(cert), Some(key)) = (&args.tls_cert, &args.tls_key) {
+    let tls_source = if let (Some(cert), Some(key)) = (args.tls_cert, args.tls_key) {
         Some(ws_tls::TlsSource::Files { cert: cert.clone(), key: key.clone() })
     } else if args.tls_self_signed {
         let dir = dirs::home_dir()
@@ -927,7 +985,7 @@ fn build_serve_options(
             .join("tls");
         // The listen address itself is always a valid name for the cert when
         // it is a concrete IP; a wildcard bind address is not.
-        let mut names = args.tls_name.clone();
+        let mut names = args.tls_name.to_vec();
         if !addr.ip().is_unspecified() {
             names.push(addr.ip().to_string());
         }
@@ -968,10 +1026,10 @@ fn build_serve_options(
 
     Ok(acp_ws::ServeOptions {
         addr,
-        secret: args.listen_secret.clone(),
+        secret: args.listen_secret.cloned(),
         tls,
         trusted_proxies,
-        origin_policy: ws_access::OriginPolicy::new(&args.allow_origin),
+        origin_policy: ws_access::OriginPolicy::new(args.allow_origin),
         keepalive: acp_ws::KeepaliveConfig::default(),
         gate,
         web,
