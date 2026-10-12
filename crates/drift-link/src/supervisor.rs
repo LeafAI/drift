@@ -110,11 +110,21 @@ impl Supervisor {
     }
 
     /// Declares that whoever presents the secret with this digest is `user`'s worker. Provisioning a
-    /// second secret for the same user replaces the first.
+    /// second secret for the same user replaces the first, and **ends the connection of a worker
+    /// that authenticated with the old one**: a secret is rotated because it may have leaked, and
+    /// leaving its holder connected would make the rotation do nothing until that worker happened
+    /// to drop. Provisioning the digest the user already has changes nothing.
     pub fn provision(&self, user: UserId, digest: SecretDigest) {
         let mut r = lock(&self.reg);
+        let unchanged = r.provisioned.iter().any(|(d, u)| *u == user && *d == digest);
+        if unchanged {
+            return;
+        }
         r.provisioned.retain(|(_, u)| *u != user);
-        r.provisioned.push((digest, user));
+        r.provisioned.push((digest, user.clone()));
+        if let Some(old_worker) = r.workers.remove(&user) {
+            old_worker.dead.cancel();
+        }
     }
 
     /// Forgets a user's secret and ends their worker's connection, if any.
