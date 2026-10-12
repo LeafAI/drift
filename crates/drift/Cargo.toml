@@ -40,6 +40,12 @@ name = "web_ui_e2e"
 path = "tests/web_ui_e2e.rs"
 required-features = ["web"]
 
+# Starts a real supervisor and the real `drift worker` binary; only exists in a build that has it.
+[[test]]
+name = "worker_e2e"
+path = "tests/worker_e2e.rs"
+required-features = ["multiuser"]
+
 [package.metadata.deb]
 maintainer = "Drift Contributors <noreply@users.noreply.github.com>"
 copyright = "2026, Drift Contributors"
@@ -87,6 +93,7 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 glob = "0.3"
 serde_yaml = { workspace = true }
 async-trait = "0.1"
+libc = "0.2"
 rustyline = { workspace = true, optional = true }
 tokio-tungstenite = "0.30.0"
 constant_time_eq = "0.5.0"
@@ -107,6 +114,11 @@ time = { version = "0.3", default-features = false }
 # web-auth`. A default build links none of it, and carries none of its
 # dependencies (argon2, session handling, throttling).
 drift-web-auth = { path = "../drift-web-auth", optional = true }
+# Multi-user worker role (`drift worker`): dials out to a supervisor and serves one user's agent
+# over the link. Off by default; the implementation lives in the separate `drift-link` and
+# `drift-confine` crates, and a build without it has no `worker` subcommand at all.
+drift-link = { path = "../drift-link", optional = true }
+drift-confine = { path = "../drift-confine", optional = true }
 # No-echo password prompt for `drift auth hash-password` (web-auth only).
 rpassword = { version = "7", optional = true }
 
@@ -135,6 +147,8 @@ web-auth = ["dep:drift-web-auth", "dep:rpassword"]
 # all. The UI is built from crates/drift-web/ui by that crate's build script and
 # compiled into the binary; nothing is read from disk at run time.
 web = ["dep:drift-web"]
+# `drift worker`: the per-user agent process of a multi-user deployment. Off by default.
+multiuser = ["dep:drift-link", "dep:drift-confine"]
 
 [dev-dependencies]
 flate2 = "1"
@@ -142,6 +156,9 @@ flate2 = "1"
 headless_chrome = "1"
 wiremock = "0.6"
 tempfile = "3"
+# The worker end-to-end test plays the supervisor in-process.
+drift-link = { path = "../drift-link" }
+async-trait = "0.1"
 serde_yaml = { workspace = true }
 # `start_paused` tests (virtual-time backoff) need tokio's test-util feature
 # even when this crate is built alone (`cargo test -p drift`).
