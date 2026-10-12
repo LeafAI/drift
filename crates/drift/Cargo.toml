@@ -46,6 +46,12 @@ name = "worker_e2e"
 path = "tests/worker_e2e.rs"
 required-features = ["multiuser"]
 
+# Real `drift supervisor`, real `drift worker`s, and browsers that log in. Needs both features.
+[[test]]
+name = "supervisor_e2e"
+path = "tests/supervisor_e2e.rs"
+required-features = ["multiuser", "web-auth"]
+
 [package.metadata.deb]
 maintainer = "Drift Contributors <noreply@users.noreply.github.com>"
 copyright = "2026, Drift Contributors"
