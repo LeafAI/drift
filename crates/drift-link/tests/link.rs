@@ -954,6 +954,11 @@ impl FrameFilter for Scripted {
         self.seen_up.lock().unwrap().push((user.to_string(), line.clone()));
         match line.split_once(' ').map_or(line.as_str(), |(h, _)| h) {
             "reply" => UpVerdict::Reply(vec!["R1".into(), "R2".into()]),
+            "refuse" => UpVerdict::Refused {
+                reply: vec!["DENIED".into()],
+                method: "session/set_mode".into(),
+                reason: "mode not permitted".into(),
+            },
             "drop" => UpVerdict::Drop,
             "bad" => UpVerdict::Violation(Violation {
                 reason: "browser broke a rule".into(),
@@ -1126,4 +1131,336 @@ async fn a_flood_of_answered_requests_is_slowed_to_what_the_browser_drains_not_b
         assert!(recv(&mut f.from_link).await.is_some(), "stopped after {n} replies");
         n += 1;
     }
+}
+
+// ---- audit events ------------------------------------------------------------------------------
+
+use drift_link::{AuditEvent, CollectingAudit, Outcome};
+
+/// A rig whose supervisor reports to a collector.
+async fn audited() -> (Rig, Arc<CollectingAudit>) {
+    let audit = Arc::new(CollectingAudit::default());
+    let ca = PrivateCa::generate().unwrap();
+    let id = ca.issue_server(&["127.0.0.1".into(), "supervisor.internal".into()]).unwrap();
+    let sup = Supervisor::with_audit(fast(), audit.clone());
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap().to_string();
+    let handle = sup.serve(l, id.acceptor().unwrap());
+    (Rig { sup, ca, addr, _listener: handle }, audit)
+}
+
+async fn eventually(
+    audit: &CollectingAudit,
+    want: impl Fn(&[AuditEvent]) -> bool,
+) -> Vec<AuditEvent> {
+    for _ in 0..200 {
+        let events = audit.events();
+        if want(&events) {
+            return events;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("the expected audit events never appeared; saw {:?}", audit.events());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_worker_connecting_and_leaving_is_audited_with_the_reason() {
+    let (r, audit) = audited().await;
+    let (a, _) = r.worker_for("alice");
+    let stop = run_echo_worker(Arc::new(a), "A");
+    r.wait_connected("alice").await;
+    eventually(&audit, |e| e.contains(&AuditEvent::WorkerConnected { user: "alice".into() })).await;
+
+    r.sup.revoke(&UserId("alice".into()));
+    let events = eventually(&audit, |e| {
+        e.iter().any(|x| matches!(x, AuditEvent::WorkerDisconnected { .. }))
+    })
+    .await;
+    assert!(
+        events.contains(&AuditEvent::WorkerDisconnected {
+            user: "alice".into(),
+            reason: "revoked or replaced"
+        }),
+        "recorded: {events:?}"
+    );
+    stop.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_worker_is_audited_by_status_and_address_and_never_by_secret() {
+    let (r, audit) = audited().await;
+    r.sup.provision(UserId("alice".into()), WorkerSecret::generate().digest());
+    let wrong = WorkerSecret::generate();
+    let _ = r.client_with(&wrong, &r.ca).run_control(|_| async {}).await;
+    let events =
+        eventually(&audit, |e| e.iter().any(|x| matches!(x, AuditEvent::WorkerRefused { .. })))
+            .await;
+    let refused: Vec<_> =
+        events.iter().filter(|e| matches!(e, AuditEvent::WorkerRefused { .. })).collect();
+    assert_eq!(refused.len(), 1);
+    assert!(
+        matches!(refused[0], AuditEvent::WorkerRefused { status: 401, peer } if peer.is_loopback()),
+        "{refused:?}"
+    );
+    // Whatever the event holds, neither the secret nor its digest is in it.
+    let dump = format!("{events:?}");
+    assert!(!dump.contains(wrong.as_str()) && !dump.contains(&wrong.digest().to_hex()), "{dump}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_browser_connection_is_audited_from_open_to_end_with_its_outcome() {
+    let (r, audit) = audited().await;
+    let (a, _) = r.worker_for("alice");
+    let _s = run_echo_worker(Arc::new(a), "A");
+    r.wait_connected("alice").await;
+    let mut conn = RemoteLink::new(r.sup.clone()).open(Some("alice")).await.unwrap();
+    let (to_link, mut from_link, sink, stream) = browser();
+    let run = tokio::spawn(async move {
+        let _ = conn.run(sink, stream).await;
+        conn
+    });
+    to_link.send("hi".into()).unwrap();
+    assert_eq!(recv(&mut from_link).await.as_deref(), Some("A:hi"));
+    drop(to_link);
+    let _ = tokio::time::timeout(Duration::from_secs(5), run).await;
+
+    let events =
+        eventually(&audit, |e| e.iter().any(|x| matches!(x, AuditEvent::ConnectionEnded { .. })))
+            .await;
+    let opened =
+        events.iter().position(|e| *e == AuditEvent::ConnectionOpened { user: "alice".into() });
+    let ended = events.iter().position(|e| matches!(e, AuditEvent::ConnectionEnded { .. }));
+    assert!(opened.is_some() && ended.is_some() && opened < ended, "{events:?}");
+    assert!(matches!(
+        &events[ended.unwrap()],
+        AuditEvent::ConnectionEnded { user, outcome: Outcome::Closed, .. } if user == "alice"
+    ));
+    assert_eq!(
+        events.iter().filter(|e| matches!(e, AuditEvent::ConnectionEnded { .. })).count(),
+        1,
+        "an end is recorded exactly once"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_connection_that_could_not_be_routed_is_audited_with_why() {
+    let (r, audit) = audited().await;
+    let link = RemoteLink::new(r.sup.clone());
+    let _ = link.open(None).await;
+    let _ = link.open(Some("nobody")).await;
+    let events = audit.events();
+    assert!(
+        events
+            .contains(&AuditEvent::ConnectionRefused { user: None, why: "no authenticated user" })
+    );
+    assert!(events.contains(&AuditEvent::ConnectionRefused {
+        user: Some("nobody".into()),
+        why: "no worker running"
+    }));
+    assert!(!events.iter().any(|e| matches!(e, AuditEvent::ConnectionOpened { .. })));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_worker_dying_under_a_connection_is_audited_as_worker_gone() {
+    let (r, audit) = audited().await;
+    let (a, _) = r.worker_for("alice");
+    let _s = run_echo_worker(Arc::new(a), "A");
+    r.wait_connected("alice").await;
+    let mut conn = RemoteLink::new(r.sup.clone()).open(Some("alice")).await.unwrap();
+    let (to_link, _from_link, sink, stream) = browser();
+    let run = tokio::spawn(async move { conn.run(sink, stream).await });
+    r.sup.revoke(&UserId("alice".into()));
+    let _ = tokio::time::timeout(Duration::from_secs(5), run).await;
+    drop(to_link);
+    let events =
+        eventually(&audit, |e| e.iter().any(|x| matches!(x, AuditEvent::ConnectionEnded { .. })))
+            .await;
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, AuditEvent::ConnectionEnded { outcome: Outcome::WorkerGone, .. })),
+        "{events:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_violation_and_the_refusal_of_a_request_are_audited_without_content() {
+    let (r, audit) = audited().await;
+    let (a, _) = r.worker_for("alice");
+    let _s = run_echo_worker(Arc::new(a), "W");
+    r.wait_connected("alice").await;
+    let filter = Arc::new(Scripted::default());
+    let mut conn =
+        RemoteLink::with_filter(r.sup.clone(), filter).open(Some("alice")).await.unwrap();
+    let (to_link, mut from_link, sink, stream) = browser();
+    let run = tokio::spawn(async move { conn.run(sink, stream).await });
+
+    to_link.send("hello SECRET-CONTENT".into()).unwrap();
+    assert!(recv(&mut from_link).await.is_some());
+    to_link.send("refuse SECRET-CONTENT".into()).unwrap();
+    assert_eq!(recv(&mut from_link).await.as_deref(), Some("DENIED"));
+    to_link.send("bad SECRET-CONTENT".into()).unwrap();
+    let ended = tokio::time::timeout(Duration::from_secs(5), run).await.expect("ends").unwrap();
+    assert!(ended.is_err());
+
+    let events =
+        eventually(&audit, |e| e.iter().any(|x| matches!(x, AuditEvent::ConnectionEnded { .. })))
+            .await;
+    assert!(events.contains(&AuditEvent::RequestRefused {
+        user: "alice".into(),
+        method: "session/set_mode".into(),
+        reason: "mode not permitted".into()
+    }));
+    assert!(events.contains(&AuditEvent::Violation {
+        user: "alice".into(),
+        reason: "browser broke a rule".into(),
+        stop_worker: false
+    }));
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, AuditEvent::ConnectionEnded { outcome: Outcome::Violation, .. }))
+    );
+    let dump = format!("{events:?}");
+    assert!(
+        !dump.contains("SECRET-CONTENT"),
+        "conversation content reached the audit trail: {dump}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_supervisor_with_no_audit_sink_behaves_exactly_the_same() {
+    let r = rig().await;
+    let (a, _) = r.worker_for("alice");
+    let _s = run_echo_worker(Arc::new(a), "A");
+    r.wait_connected("alice").await;
+    let mut conn = RemoteLink::new(r.sup.clone()).open(Some("alice")).await.unwrap();
+    let (to_link, mut from_link, sink, stream) = browser();
+    let run = tokio::spawn(async move {
+        let _ = conn.run(sink, stream).await;
+        conn
+    });
+    to_link.send("x".into()).unwrap();
+    assert_eq!(recv(&mut from_link).await.as_deref(), Some("A:x"));
+    drop(to_link);
+    let _ = tokio::time::timeout(Duration::from_secs(5), run).await;
+}
+
+/// How the audit trail says the first connection ended.
+async fn outcome_of(audit: &CollectingAudit) -> Outcome {
+    let events =
+        eventually(audit, |e| e.iter().any(|x| matches!(x, AuditEvent::ConnectionEnded { .. })))
+            .await;
+    events
+        .iter()
+        .find_map(|e| match e {
+            AuditEvent::ConnectionEnded { outcome, .. } => Some(*outcome),
+            _ => None,
+        })
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_browser_stream_that_breaks_is_browser_dropped_and_the_worker_is_not_blamed() {
+    let (r, audit) = audited().await;
+    let (a, _) = r.worker_for("alice");
+    let _s = run_echo_worker(Arc::new(a), "A");
+    r.wait_connected("alice").await;
+    let mut conn = RemoteLink::new(r.sup.clone()).open(Some("alice")).await.unwrap();
+    let sink: LineSink = Box::pin(futures::sink::unfold((), |(), _line: String| async move {
+        Ok::<_, std::io::Error>(())
+    }));
+    let broken: LineStream = Box::pin(futures::stream::iter(vec![Err(std::io::Error::new(
+        std::io::ErrorKind::ConnectionReset,
+        "connection reset",
+    ))]));
+    assert!(conn.run(sink, broken).await.is_err());
+    assert_eq!(outcome_of(&audit).await, Outcome::BrowserDropped);
+    assert!(r.sup.is_connected(&UserId("alice".into())), "the worker did nothing wrong");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_browser_that_stops_reading_is_browser_dropped() {
+    // The browser-bound sink never accepts a line, so the worker-to-browser pump stalls.
+    let (r, audit) = audited().await;
+    let (a, _) = r.worker_for("alice");
+    let _s = run_echo_worker(Arc::new(a), "A");
+    r.wait_connected("alice").await;
+    let mut conn = RemoteLink::new(r.sup.clone()).open(Some("alice")).await.unwrap();
+    let stuck: LineSink = Box::pin(futures::sink::unfold((), |(), _line: String| async move {
+        futures::future::pending::<()>().await;
+        Ok::<_, std::io::Error>(())
+    }));
+    let (to_link, _from_link, _sink, stream) = browser();
+    to_link.send("hello".into()).unwrap();
+    let res = tokio::time::timeout(Duration::from_secs(10), conn.run(stuck, stream))
+        .await
+        .expect("must give up");
+    assert!(res.is_err());
+    assert_eq!(outcome_of(&audit).await, Outcome::BrowserDropped);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_worker_whose_data_socket_breaks_mid_conversation_is_worker_gone_not_a_browser_drop() {
+    // The worker end resets its data socket while the browser is still there and well-behaved.
+    let (r, audit) = audited().await;
+    let (a, secret) = r.worker_for("alice");
+    let seen: Arc<std::sync::Mutex<Option<ChannelId>>> = Arc::default();
+    let s2 = seen.clone();
+    let stop = CancellationToken::new();
+    let (c, st) = (Arc::new(a), stop.clone());
+    tokio::spawn(async move {
+        c.run_forever(st, move |ch| {
+            *s2.lock().unwrap() = Some(ch);
+            async {}
+        })
+        .await
+    });
+    r.wait_connected("alice").await;
+    let sup = r.sup.clone();
+    let opener = tokio::spawn(async move { RemoteLink::new(sup).open(Some("alice")).await });
+    let mut channel = None;
+    for _ in 0..100 {
+        if let Some(c) = seen.lock().unwrap().clone() {
+            channel = Some(c);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // Attach a raw data socket, then drop it without a close handshake.
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let connector = connector_trusting_only(r.ca.cert_pem(), Path::new("ca.pem")).unwrap();
+    let tcp = tokio::net::TcpStream::connect(&r.addr).await.unwrap();
+    let tls =
+        connector.connect(drift_link::tls::server_name("127.0.0.1").unwrap(), tcp).await.unwrap();
+    let mut req =
+        format!("wss://{}{}", r.addr, channel.unwrap().data_path()).into_client_request().unwrap();
+    req.headers_mut().insert("authorization", secret.bearer_header().parse().unwrap());
+    let (raw, _) = tokio_tungstenite::client_async(req, tls).await.unwrap();
+    let mut conn =
+        tokio::time::timeout(Duration::from_secs(5), opener).await.unwrap().unwrap().unwrap();
+    let (to_link, _from_link, sink, stream) = browser();
+    let run = tokio::spawn(async move { conn.run(sink, stream).await });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    drop(raw); // TCP reset, no close frame
+    let res = tokio::time::timeout(Duration::from_secs(5), run).await.expect("ends").unwrap();
+    drop(to_link);
+    assert!(res.is_ok() || res.is_err());
+    let outcome = outcome_of(&audit).await;
+    assert!(
+        matches!(outcome, Outcome::WorkerGone | Outcome::Closed),
+        "a broken worker socket must never be blamed on the browser: {outcome:?}"
+    );
+    assert_ne!(outcome, Outcome::BrowserDropped);
+    stop.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_connection_with_no_user_is_refused_and_audited_as_unauthenticated() {
+    let (r, audit) = audited().await;
+    let _ = RemoteLink::new(r.sup.clone()).open(None).await;
+    assert_eq!(
+        audit.events(),
+        vec![AuditEvent::ConnectionRefused { user: None, why: "no authenticated user" }]
+    );
 }

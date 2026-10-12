@@ -109,9 +109,11 @@ impl PolicyFilter {
 #[derive(Debug, PartialEq, Eq)]
 enum Verdict {
     Allow,
-    /// Refuse with this explanation. `id` is the request id to answer, if it has one.
+    /// Refuse with this explanation. `id` is the request id to answer, if it has one; `method` is
+    /// the request refused, for the audit trail.
     Refuse {
         id: Option<Value>,
+        method: String,
         why: String,
     },
     /// Not something that can be judged; the connection is ended.
@@ -153,7 +155,8 @@ impl PolicyFilter {
         let Some(method) = obj.get("method").and_then(Value::as_str) else {
             return Verdict::Allow; // a response to a request the worker made, not a request
         };
-        let refuse = |why: String| Verdict::Refuse { id: id.clone(), why };
+        let refuse =
+            |why: String| Verdict::Refuse { id: id.clone(), method: method.to_string(), why };
         let params = obj.get("params").unwrap_or(&Value::Null);
         // The worker also accepts positional (array) params for these two. Nothing real sends them,
         // and a policy that cannot read the arguments cannot judge them, so they are refused.
@@ -168,14 +171,15 @@ impl PolicyFilter {
                 },
                 None => refuse("session/set_mode needs a modeId".into()),
             },
-            "session/prompt" => self.judge_prompt(params, id),
+            "session/prompt" => self.judge_prompt(params, id, method),
             _ => Verdict::Allow,
         }
     }
 
-    fn judge_prompt(&self, params: &Value, id: Option<Value>) -> Verdict {
+    fn judge_prompt(&self, params: &Value, id: Option<Value>, method: &str) -> Verdict {
         let text = prompt_text(params);
-        let refuse = |why: String| Verdict::Refuse { id: id.clone(), why };
+        let refuse =
+            |why: String| Verdict::Refuse { id: id.clone(), method: method.to_string(), why };
         if self.policy.disable_shell_escape
             && crate::shell_escape::parse_shell_escape(&text).is_some()
         {
@@ -216,7 +220,9 @@ impl FrameFilter for PolicyFilter {
     fn judge_up(&self, _user: &str, line: String) -> UpVerdict {
         match self.judge_line(&line) {
             Verdict::Allow => UpVerdict::Forward(line),
-            Verdict::Refuse { id: Some(id), why } => UpVerdict::Reply(vec![refusal_line(id, &why)]),
+            Verdict::Refuse { id: Some(id), method, why } => {
+                UpVerdict::Refused { reply: vec![refusal_line(id, &why)], method, reason: why }
+            }
             // A refused notification has no id to answer; dropping it is all that can be done.
             Verdict::Refuse { id: None, .. } => UpVerdict::Drop,
             Verdict::Malformed(why) => {
@@ -354,9 +360,10 @@ mod tests {
         for id in [json!(7), json!("abc"), json!(0), json!(-1), json!(1.5), json!(null)] {
             let line =
                 req(id.clone(), "session/set_mode", json!({"sessionId": "s", "modeId": "bypass"}));
-            let UpVerdict::Reply(lines) = f.judge_up("u", line) else {
-                panic!("expected a reply for id {id}")
+            let UpVerdict::Refused { reply: lines, method, .. } = f.judge_up("u", line) else {
+                panic!("expected a refusal for id {id}")
             };
+            assert_eq!(method, "session/set_mode", "the audit trail names the request refused");
             let v: Value = serde_json::from_str(&lines[0]).unwrap();
             assert_eq!(v["id"], id);
             assert_eq!(v["error"]["code"], REFUSED);

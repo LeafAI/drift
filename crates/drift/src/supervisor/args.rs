@@ -42,6 +42,12 @@ pub(crate) struct SupervisorArgs {
     #[arg(long, value_name = "FILE")]
     pub policy: PathBuf,
 
+    /// Where to append the audit trail: one JSON object per line recording who connected, what was
+    /// refused and why, and every change to who has a worker - never what anyone said. Created
+    /// owner-only. Optional, but a multi-user deployment should have one.
+    #[arg(long, value_name = "FILE")]
+    pub audit_log: Option<PathBuf>,
+
     /// PEM certificate chain for browsers (`wss://`). Requires `--tls-key`.
     #[arg(long, value_name = "FILE", requires = "tls_key", conflicts_with = "tls_self_signed")]
     pub tls_cert: Option<PathBuf>,

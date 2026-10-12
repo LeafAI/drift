@@ -29,6 +29,13 @@ pub enum UpVerdict {
     Forward(String),
     /// Send these lines to the browser instead; the worker never sees the original.
     Reply(Vec<String>),
+    /// As [`UpVerdict::Reply`], and also record that a request was refused. `method` and `reason`
+    /// go to the audit trail; what the request said never does.
+    Refused {
+        reply: Vec<String>,
+        method: String,
+        reason: String,
+    },
     /// Say nothing to anyone.
     Drop,
     Violation(Violation),
