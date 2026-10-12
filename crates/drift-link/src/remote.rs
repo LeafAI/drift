@@ -13,8 +13,8 @@ use drift_core::agent_link::{AgentLink, LineSink, LineStream, LinkConnection, Li
 use futures::StreamExt;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
-use tracing::warn;
 
+use crate::audit::{AuditEvent, Outcome};
 use crate::filter::{DownVerdict, FrameFilter, UpVerdict, Violation};
 use crate::protocol::LinkTimings;
 use crate::pump::{PumpEnd, pump};
@@ -44,22 +44,35 @@ impl AgentLink for RemoteLink {
     async fn open(&self, owner: Option<&str>) -> Result<Box<dyn LinkConnection>, LinkError> {
         // A connection with no authenticated owner has no worker to go to. Guessing one - say, "the
         // only worker" - would hand an anonymous browser somebody's agent.
+        let audit = self.supervisor.audit();
         let Some(owner) = owner else {
+            audit
+                .record(AuditEvent::ConnectionRefused { user: None, why: "no authenticated user" });
             return Err(LinkError::Unavailable("this connection has no authenticated user".into()));
         };
         let user = UserId(owner.to_string());
-        let (ws, dead) = self.supervisor.open_channel(&user).await.map_err(|e| match e {
-            OpenError::NoWorker => LinkError::Unavailable("your workspace is not running".into()),
-            OpenError::Timeout => {
-                LinkError::Unavailable("your workspace did not start in time".into())
+        let (ws, dead) = match self.supervisor.open_channel(&user).await {
+            Ok(opened) => opened,
+            Err(e) => {
+                let (why, message) = match e {
+                    OpenError::NoWorker => ("no worker running", "your workspace is not running"),
+                    OpenError::Timeout => {
+                        ("worker did not attach in time", "your workspace did not start in time")
+                    }
+                    OpenError::WorkerGone => (
+                        "worker went away while connecting",
+                        "your workspace went away while connecting",
+                    ),
+                    OpenError::TooManyPending => (
+                        "too many connections starting",
+                        "too many connections are starting; try again",
+                    ),
+                };
+                audit.record(AuditEvent::ConnectionRefused { user: Some(user.0.clone()), why });
+                return Err(LinkError::Unavailable(message.into()));
             }
-            OpenError::WorkerGone => {
-                LinkError::Unavailable("your workspace went away while connecting".into())
-            }
-            OpenError::TooManyPending => {
-                LinkError::Unavailable("too many connections are starting; try again".into())
-            }
-        })?;
+        };
+        audit.record(AuditEvent::ConnectionOpened { user: user.0.clone() });
         Ok(Box::new(RemoteConnection {
             ws: Some(ws),
             dead,
@@ -152,12 +165,15 @@ fn apply_filter(
     filter: Arc<dyn FrameFilter>,
     user: &str,
     slot: &Arc<ViolationSlot>,
+    audit: Arc<dyn crate::audit::AuditSink>,
 ) -> (LineStream, LineStream) {
     let (reply_tx, reply_rx) = mpsc::channel::<String>(REPLY_QUEUE);
 
-    let (f, u, s) = (Arc::clone(&filter), user.to_string(), Arc::clone(slot));
+    let (f, u, s, a) =
+        (Arc::clone(&filter), user.to_string(), Arc::clone(slot), Arc::clone(&audit));
     let up = from_browser.filter_map(move |item| {
-        let (f, u, s, tx) = (Arc::clone(&f), u.clone(), Arc::clone(&s), reply_tx.clone());
+        let (f, u, s, tx, a) =
+            (Arc::clone(&f), u.clone(), Arc::clone(&s), reply_tx.clone(), Arc::clone(&a));
         async move {
             let line = match item {
                 Ok(line) => line,
@@ -167,6 +183,15 @@ fn apply_filter(
                 UpVerdict::Forward(line) => Some(Ok(line)),
                 UpVerdict::Reply(lines) => {
                     for line in lines {
+                        if tx.send(line).await.is_err() {
+                            break;
+                        }
+                    }
+                    None
+                }
+                UpVerdict::Refused { reply, method, reason } => {
+                    a.record(AuditEvent::RequestRefused { user: u.clone(), method, reason });
+                    for line in reply {
                         if tx.send(line).await.is_err() {
                             break;
                         }
@@ -206,18 +231,50 @@ fn apply_filter(
 #[async_trait]
 impl LinkConnection for RemoteConnection {
     async fn run(&mut self, outgoing: LineSink, incoming: LineStream) -> Result<(), LinkError> {
-        let ws = self
-            .ws
-            .take()
-            .ok_or_else(|| LinkError::Transport("this connection was already run".into()))?;
+        let started = std::time::Instant::now();
+        let (result, outcome) = self.serve(outgoing, incoming).await;
+        // Recorded here, once, so every way `serve` can end is audited and none twice.
+        self.supervisor.audit().record(AuditEvent::ConnectionEnded {
+            user: self.user.0.clone(),
+            outcome,
+            duration: started.elapsed(),
+        });
+        result
+    }
+
+    async fn close(self: Box<Self>) {
+        self.stop.cancel();
+        // Dropping `ws` (if `run` never took it) closes the worker's socket, which is what tells
+        // the worker its connection is over.
+    }
+}
+
+impl RemoteConnection {
+    /// Serves the connection and says how it ended, as a [`Result`] for the caller and an
+    /// [`Outcome`] for the audit trail. The outcome comes from which side failed, never from the
+    /// wording of an error message.
+    async fn serve(
+        &mut self,
+        outgoing: LineSink,
+        incoming: LineStream,
+    ) -> (Result<(), LinkError>, Outcome) {
+        let Some(ws) = self.ws.take() else {
+            let e = LinkError::Transport("this connection was already run".into());
+            return (Err(e), Outcome::Error);
+        };
         let (to_worker, from_worker) = ws_into_lines(ws);
         let t = self.timings;
 
         let slot = Arc::new(ViolationSlot::default());
         let (incoming, from_worker) = match &self.filter {
-            Some(filter) => {
-                apply_filter(incoming, from_worker, Arc::clone(filter), &self.user.0, &slot)
-            }
+            Some(filter) => apply_filter(
+                incoming,
+                from_worker,
+                Arc::clone(filter),
+                &self.user.0,
+                &slot,
+                Arc::clone(self.supervisor.audit()),
+            ),
             None => (incoming, from_worker),
         };
 
@@ -231,35 +288,55 @@ impl LinkConnection for RemoteConnection {
         // final reply right before the worker closed), then stop. Only the pump that has not
         // completed is awaited again.
         let grace = t.write_timeout.min(std::time::Duration::from_secs(2));
-        let (first, which) = tokio::select! {
+        enum Side {
+            BrowserToWorker,
+            WorkerToBrowser,
+        }
+        let (first, side) = tokio::select! {
             r = &mut up => {
                 let _ = tokio::time::timeout(grace, &mut down).await;
-                (r, "browser to worker")
+                (r, Side::BrowserToWorker)
             }
             r = &mut down => {
                 let _ = tokio::time::timeout(grace, &mut up).await;
-                (r, "worker to browser")
+                (r, Side::WorkerToBrowser)
             }
-            () = self.dead.cancelled() => return Err(LinkError::Transport("the worker went away".into())),
-            () = self.stop.cancelled() => return Ok(()),
+            () = self.dead.cancelled() => {
+                let e = LinkError::Transport("the worker went away".into());
+                return (Err(e), Outcome::WorkerGone);
+            }
+            () = self.stop.cancelled() => return (Ok(()), Outcome::Closed),
             () = slot.token.cancelled() => {
                 let v = slot.take().unwrap_or(Violation { reason: "policy violation".into(), stop_worker: false });
-                warn!(target: "drift::audit", user = %self.user.0, stop_worker = v.stop_worker, "connection ended: {}", v.reason);
+                self.supervisor.audit().record(AuditEvent::Violation {
+                    user: self.user.0.clone(),
+                    reason: v.reason.clone(),
+                    stop_worker: v.stop_worker,
+                });
                 if v.stop_worker {
                     self.supervisor.request_shutdown(&self.user);
                 }
-                return Err(LinkError::Transport(format!("policy violation: {}", v.reason)));
+                let e = LinkError::Transport(format!("policy violation: {}", v.reason));
+                return (Err(e), Outcome::Violation);
             }
         };
-        match first {
-            PumpEnd::Closed => Ok(()),
-            other => other.into_result(which).map_err(LinkError::Transport),
-        }
-    }
-
-    async fn close(self: Box<Self>) {
-        self.stop.cancel();
-        // Dropping `ws` (if `run` never took it) closes the worker's socket, which is what tells
-        // the worker its connection is over.
+        // Which end broke decides who is to blame: the browser-to-worker pump reads the browser and
+        // writes the worker, the other pump the reverse.
+        let outcome = match (&first, &side) {
+            (PumpEnd::Closed, _) => Outcome::Closed,
+            (PumpEnd::SourceFailed(_), Side::BrowserToWorker)
+            | (PumpEnd::SinkFailed(_), Side::WorkerToBrowser)
+            | (PumpEnd::Stalled | PumpEnd::Overflow, Side::WorkerToBrowser) => {
+                Outcome::BrowserDropped
+            }
+            (PumpEnd::SourceFailed(_), Side::WorkerToBrowser)
+            | (PumpEnd::SinkFailed(_), Side::BrowserToWorker)
+            | (PumpEnd::Stalled | PumpEnd::Overflow, Side::BrowserToWorker) => Outcome::WorkerGone,
+        };
+        let which = match side {
+            Side::BrowserToWorker => "browser to worker",
+            Side::WorkerToBrowser => "worker to browser",
+        };
+        (first.into_result(which).map_err(LinkError::Transport), outcome)
     }
 }

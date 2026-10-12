@@ -227,6 +227,8 @@ async fn deploy(names: &[&str]) -> Deployment {
         .arg(&registry)
         .arg("--policy")
         .arg(&policy_file)
+        .arg("--audit-log")
+        .arg(dir.path().join("audit.log"))
         .env("HOME", &home)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -410,7 +412,28 @@ async fn wait_for_worker(d: &Deployment, user: &str) {
         {
             return;
         }
-        assert!(std::time::Instant::now() < deadline, "worker for {user} never became reachable");
+        if std::time::Instant::now() >= deadline {
+            let keep = d.dir.path().to_path_buf();
+            let dump = |name: &str| std::fs::read_to_string(keep.join(name)).unwrap_or_default();
+            let sup_log = std::fs::read_to_string(keep.join("supervisor-home/.drift/drift.log"))
+                .unwrap_or_default();
+            let tail = |t: &str| {
+                t.lines()
+                    .rev()
+                    .take(25)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            panic!(
+                "worker for {user} never became reachable\n--- supervisor log tail ---\n{}\n--- worker log ---\n{}\n--- audit ---\n{}",
+                tail(&sup_log),
+                tail(&dump(&format!("worker-{user}.log"))),
+                tail(&dump("audit.log"))
+            );
+        }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
@@ -705,6 +728,34 @@ impl Deployment {
     }
 }
 
+impl Deployment {
+    /// Starts the already-registered user's worker under `policy`.
+    async fn add_user_with_worker_policy_started(&mut self, name: &str, policy: &Path) {
+        let user = self.users.iter().position(|u| u.name == name).expect("registered");
+        let log =
+            std::fs::File::create(self.dir.path().join(format!("worker-{name}.log"))).unwrap();
+        let child = drift()
+            .args(["worker", "--confinement", "off", "--supervisor", &self.workers])
+            .arg("--ca")
+            .arg(&self.ca_file)
+            .arg("--secret-file")
+            .arg(&self.users[user].secret_file)
+            .arg("--policy")
+            .arg(policy)
+            .arg("--volume")
+            .arg(&self.users[user].volume)
+            .args(["--user", name])
+            .env("HOME", &self.users[user].volume)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(log))
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn worker");
+        self.users[user].worker = Some(child);
+    }
+}
+
 /// A conversation up to a ready session; returns the socket and session id.
 async fn ready_session(d: &Deployment, name: &str) -> (Ws, String) {
     let cookie = login(&d.browser, name, &format!("{name}-pw")).await.expect("login");
@@ -925,4 +976,309 @@ async fn a_worker_that_does_not_honour_the_policy_is_cut_off_and_asked_to_stop()
     // And the worker was told to stop: it exits (a stop request is a clean shutdown).
     let exited = timeout(WAIT, d.users[user].worker.as_mut().unwrap().wait()).await;
     assert!(exited.is_ok(), "the worker that broke the policy was left running");
+}
+
+// ---- the audit trail ---------------------------------------------------------------------------
+
+impl Deployment {
+    /// Every record in the supervisor's audit log so far.
+    fn audit(&self) -> Vec<Value> {
+        std::fs::read_to_string(self.dir.path().join("audit.log"))
+            .unwrap_or_default()
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("every audit line is JSON"))
+            .collect()
+    }
+
+    fn audit_text(&self) -> String {
+        std::fs::read_to_string(self.dir.path().join("audit.log")).unwrap_or_default()
+    }
+
+    async fn wait_audit(&self, what: &str, want: impl Fn(&[Value]) -> bool) -> Vec<Value> {
+        let deadline = std::time::Instant::now() + WAIT;
+        loop {
+            let records = self.audit();
+            if want(&records) {
+                return records;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "audit never showed {what}; saw {records:#?}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+}
+
+fn has(records: &[Value], event: &str, user: &str) -> bool {
+    records.iter().any(|r| r["event"] == event && r["user"] == user)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_audit_log_tells_the_story_of_a_session_and_never_what_was_said() {
+    let mut d = deploy(&["alice"]).await;
+    d.add_user("alice", "THE-MODELS-REPLY-CANARY", true).await;
+    wait_for_worker(&d, "alice").await;
+    let cookie = login(&d.browser, "alice", "alice-pw").await.unwrap();
+    let mut ws = open_ws(&d.browser, &cookie).await.unwrap();
+    call(&mut ws, 1, "initialize", init_params()).await.unwrap();
+    let cwd = d.user("alice").volume.display().to_string();
+    let new = call(&mut ws, 2, "session/new", json!({"cwd": cwd, "mcpServers": []})).await.unwrap();
+    let sid = new["result"]["sessionId"].as_str().unwrap().to_string();
+    // A prompt carrying text that must never reach the log, and a refused attack carrying more.
+    let secret_prompt = "my password is PROMPT-CANARY-7731";
+    let params = json!({"sessionId": sid, "prompt": [{"type": "text", "text": secret_prompt}]});
+    call(&mut ws, 3, "session/prompt", params).await.unwrap();
+    let attack =
+        json!({"sessionId": sid, "prompt": [{"type": "text", "text": "!echo ATTACK-CANARY-9902"}]});
+    let refused = call(&mut ws, 4, "session/prompt", attack).await.unwrap();
+    assert!(refused.get("error").is_some(), "{refused}");
+    let bad_mode =
+        call(&mut ws, 5, "session/set_mode", json!({"sessionId": sid, "modeId": "bypass"}))
+            .await
+            .unwrap();
+    assert!(bad_mode.get("error").is_some());
+    // A proper WebSocket close, as a browser tab closing normally sends.
+    ws.close(None).await.unwrap();
+    while ws.next().await.is_some() {}
+
+    let records = d
+        .wait_audit("the whole story", |r| {
+            has(r, "worker_connected", "alice")
+                && has(r, "connection_opened", "alice")
+                && has(r, "connection_ended", "alice")
+                && r.iter().filter(|x| x["event"] == "request_refused").count() >= 2
+        })
+        .await;
+    assert!(
+        has(&records, "registry_changed", "")
+            || records.iter().any(|r| r["event"] == "registry_changed"),
+        "{records:#?}"
+    );
+
+    // The refusals name the request and the reason, and nothing the user typed.
+    let refusals: Vec<&Value> =
+        records.iter().filter(|r| r["event"] == "request_refused").collect();
+    assert!(refusals.iter().all(|r| r["user"] == "alice"));
+    let methods: Vec<&str> = refusals.iter().map(|r| r["method"].as_str().unwrap()).collect();
+    assert!(
+        methods.contains(&"session/prompt") && methods.contains(&"session/set_mode"),
+        "{methods:?}"
+    );
+    // Records appear in the order things happened.
+    let order: Vec<&str> = records.iter().filter_map(|r| r["event"].as_str()).collect();
+    let pos = |name: &str| order.iter().position(|e| *e == name).unwrap();
+    assert!(
+        pos("worker_connected") < pos("connection_opened")
+            && pos("connection_opened") < pos("connection_ended"),
+        "{order:?}"
+    );
+    let ended = records.iter().find(|r| r["event"] == "connection_ended").unwrap();
+    assert_eq!(ended["outcome"], "closed");
+    assert!(ended["duration_ms"].as_u64().is_some());
+
+    let text = d.audit_text();
+    for canary in
+        ["PROMPT-CANARY-7731", "ATTACK-CANARY-9902", "THE-MODELS-REPLY-CANARY", "alice-pw"]
+    {
+        assert!(!text.contains(canary), "{canary} reached the audit log:\n{text}");
+    }
+    // Neither the worker secret, nor its digest, nor the login cookie.
+    let secret = std::fs::read_to_string(&d.user("alice").secret_file).unwrap();
+    let cookie_value = cookie.split('=').nth(1).unwrap_or("").to_string();
+    assert!(!text.contains(secret.trim()), "the worker secret is in the audit log");
+    assert!(
+        !text
+            .contains(&drift_link::secret::WorkerSecret::parse(&secret).unwrap().digest().to_hex()),
+        "its digest is in the audit log"
+    );
+    assert!(
+        cookie_value.len() < 8 || !text.contains(&cookie_value),
+        "the session cookie is in the audit log"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_worker_with_a_wrong_secret_and_a_user_with_no_worker_are_both_in_the_audit_log() {
+    let mut d = deploy(&["alice", "bob"]).await;
+    d.add_user("alice", "m", true).await;
+    d.add_user("bob", "m", false).await; // registered, never started
+    wait_for_worker(&d, "alice").await;
+
+    // A worker presenting a secret nobody was given.
+    let bogus = drift_link::secret::WorkerSecret::generate();
+    let f = d.etc().join("secret-bogus");
+    std::fs::set_permissions(d.etc(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    private_file(&f, bogus.as_str(), 0o400);
+    std::fs::set_permissions(d.etc(), std::fs::Permissions::from_mode(0o555)).unwrap();
+    let _impostor = drift()
+        .args(["worker", "--confinement", "off", "--supervisor", &d.workers])
+        .arg("--ca")
+        .arg(&d.ca_file)
+        .arg("--secret-file")
+        .arg(&f)
+        .arg("--policy")
+        .arg(&d.policy_file)
+        .arg("--volume")
+        .arg(&d.user("alice").volume)
+        .args(["--user", "alice"])
+        .env("HOME", &d.user("alice").volume)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+
+    // Bob logs in; his worker is down.
+    let cookie = login(&d.browser, "bob", "bob-pw").await.unwrap();
+    let mut ws = open_ws(&d.browser, &cookie).await.unwrap();
+    assert!(call(&mut ws, 1, "initialize", init_params()).await.is_none());
+
+    let records = d
+        .wait_audit("the refusals", |r| {
+            r.iter().any(|x| x["event"] == "worker_refused")
+                && r.iter().any(|x| x["event"] == "connection_refused" && x["user"] == "bob")
+        })
+        .await;
+    let refused = records.iter().find(|r| r["event"] == "worker_refused").unwrap();
+    assert_eq!(refused["status"], 401);
+    assert_eq!(refused["ip"], "127.0.0.1");
+    let bob =
+        records.iter().find(|r| r["event"] == "connection_refused" && r["user"] == "bob").unwrap();
+    assert_eq!(bob["why"], "no worker running");
+    assert!(!d.audit_text().contains(bogus.as_str()), "the wrong secret reached the audit log");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn adding_rotating_and_removing_users_is_audited_by_name() {
+    let mut d = deploy(&["alice"]).await;
+    d.add_user("alice", "m", false).await;
+    d.wait_audit("alice added", |r| {
+        r.iter().any(|x| {
+            x["event"] == "registry_changed"
+                && x["added"].as_array().is_some_and(|a| a.contains(&json!("alice")))
+        })
+    })
+    .await;
+    let (ok, new_secret) = d.workers_cmd(&["rotate", "alice"]).await;
+    assert!(ok);
+    d.wait_audit("alice rotated", |r| {
+        r.iter().any(|x| {
+            x["event"] == "registry_changed"
+                && x["rotated"].as_array().is_some_and(|a| a.contains(&json!("alice")))
+        })
+    })
+    .await;
+    let (ok, _) = d.workers_cmd(&["remove", "alice"]).await;
+    assert!(ok);
+    let records = d
+        .wait_audit("alice removed", |r| {
+            r.iter().any(|x| {
+                x["event"] == "registry_changed"
+                    && x["removed"].as_array().is_some_and(|a| a.contains(&json!("alice")))
+            })
+        })
+        .await;
+    assert_eq!(
+        records.iter().filter(|r| r["event"] == "registry_changed").count(),
+        3,
+        "one record per real change: {records:#?}"
+    );
+    assert!(!d.audit_text().contains(&new_secret), "a rotated secret reached the audit log");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_worker_that_breaks_the_policy_is_in_the_audit_log_as_a_violation_that_stopped_it() {
+    let mut d = deploy(&["alice"]).await;
+    let permissive = d.set_worker_policy("disabled_tools: []\n");
+    d.add_user("alice", "m", false).await;
+    let cfg = d.user("alice").volume.join(".drift/config.yaml");
+    let mut text = std::fs::read_to_string(&cfg).unwrap();
+    text.push_str("permissions:\n  mode: bypass\n");
+    std::fs::write(&cfg, text).unwrap();
+    d.add_user_with_worker_policy_started("alice", &permissive).await;
+    let cookie = login(&d.browser, "alice", "alice-pw").await.unwrap();
+    let deadline = std::time::Instant::now() + WAIT;
+    let mut ws = loop {
+        let mut ws = open_ws(&d.browser, &cookie).await.unwrap();
+        if call(&mut ws, 1, "initialize", init_params()).await.is_some() {
+            break ws;
+        }
+        assert!(std::time::Instant::now() < deadline, "the worker never connected");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    let cwd = d.user("alice").volume.display().to_string();
+    let _ = ask(&mut ws, 2, "session/new", json!({"cwd": cwd, "mcpServers": []})).await;
+    let records =
+        d.wait_audit("the violation", |r| r.iter().any(|x| x["event"] == "violation")).await;
+    let v = records.iter().find(|r| r["event"] == "violation").unwrap();
+    assert_eq!((v["user"].as_str(), v["stop_worker"].as_bool()), (Some("alice"), Some(true)));
+    assert!(v["reason"].as_str().unwrap().contains("bypass"), "{v}");
+    assert!(
+        records.iter().any(|r| r["event"] == "connection_ended" && r["outcome"] == "violation"),
+        "{records:#?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_supervisor_whose_audit_log_cannot_be_written_refuses_to_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("h");
+    std::fs::create_dir_all(home.join(".drift")).unwrap();
+    let policy = dir.path().join("policy.yaml");
+    std::fs::write(&policy, POLICY).unwrap();
+    let blocker = dir.path().join("a-file");
+    std::fs::write(&blocker, "x").unwrap();
+    let (browser, workers) =
+        (format!("127.0.0.1:{}", free_port().await), format!("127.0.0.1:{}", free_port().await));
+    let out = timeout(
+        WAIT,
+        drift()
+            .args(["supervisor", "--listen", &browser, "--worker-listen", &workers])
+            .arg("--ca-dir")
+            .arg(dir.path().join("ca"))
+            .arg("--registry")
+            .arg(dir.path().join("w.yaml"))
+            .arg("--policy")
+            .arg(&policy)
+            .arg("--audit-log")
+            .arg(blocker.join("audit.log"))
+            .env("HOME", &home)
+            .stdin(Stdio::null())
+            .output(),
+    )
+    .await
+    .expect("must exit")
+    .unwrap();
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("audit log"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        TcpStream::connect(&browser).await.is_err(),
+        "nothing may be serving without its audit trail"
+    );
+    assert!(!dir.path().join("ca").exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_browser_that_vanishes_without_closing_is_audited_as_dropped_not_as_an_error() {
+    let mut d = deploy(&["alice"]).await;
+    d.add_user("alice", "m", true).await;
+    wait_for_worker(&d, "alice").await;
+    let before = d.audit().iter().filter(|r| r["event"] == "connection_ended").count();
+    let cookie = login(&d.browser, "alice", "alice-pw").await.unwrap();
+    let mut ws = open_ws(&d.browser, &cookie).await.unwrap();
+    call(&mut ws, 1, "initialize", init_params()).await.unwrap();
+    drop(ws); // no close frame: a closed laptop, a dropped network
+    let records = d
+        .wait_audit("the drop", |r| {
+            r.iter().filter(|x| x["event"] == "connection_ended").count() > before
+        })
+        .await;
+    let ended: Vec<&Value> = records.iter().filter(|r| r["event"] == "connection_ended").collect();
+    assert_eq!(ended.last().unwrap()["outcome"], "browser_dropped", "{ended:?}");
 }

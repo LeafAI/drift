@@ -17,6 +17,8 @@ pub(crate) enum SupervisorError {
     Serve(String),
     #[error("the policy {path}: {detail}")]
     Policy { path: String, detail: String },
+    #[error("cannot open the audit log {path}: {source}")]
+    Audit { path: String, source: std::io::Error },
 }
 
 /// Reads the policy file. Unlike a worker, the supervisor does not insist that the file be
@@ -73,6 +75,14 @@ pub(crate) async fn run(args: SupervisorArgs) -> Result<(), SupervisorError> {
     let options = crate::build_browser_serve_options(args.listen, &browser, &cfg)
         .map_err(SupervisorError::Config)?;
 
+    // Opened before anything binds: a log that can never be written is a start-up error, not a
+    // line in a log nobody reads.
+    let audit: Arc<dyn drift_link::AuditSink> = match &args.audit_log {
+        Some(path) => Arc::new(super::audit::FileAudit::open(path).map_err(|source| {
+            SupervisorError::Audit { path: path.display().to_string(), source }
+        })?),
+        None => Arc::new(drift_link::NoAudit),
+    };
     let endpoint = link::start(
         LinkConfig {
             listen: args.worker_listen,
@@ -81,6 +91,7 @@ pub(crate) async fn run(args: SupervisorArgs) -> Result<(), SupervisorError> {
             registry: args.registry.clone(),
         },
         LinkTimings::default(),
+        audit,
     )
     .await?;
     tracing::info!(

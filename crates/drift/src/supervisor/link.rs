@@ -1,7 +1,7 @@
 //! The supervisor's link to its workers: a private CA, a listener for workers, and a registry that
 //! is re-read while running so a rotated or removed secret takes effect without a restart.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -64,23 +64,60 @@ pub(crate) fn load_or_create_ca(dir: &Path) -> Result<PrivateCa, TlsError> {
     Ok(ca)
 }
 
+/// What `sync` changed.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Changes {
+    pub added: Vec<String>,
+    pub removed: Vec<String>,
+    pub rotated: Vec<String>,
+}
+
+impl Changes {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.added.is_empty() && self.removed.is_empty() && self.rotated.is_empty()
+    }
+}
+
 /// Brings `supervisor`'s provisioned secrets in line with `registry`: new users added, changed
-/// secrets replaced, removed users revoked (which also ends their worker's connection).
-pub(crate) fn sync(supervisor: &Supervisor, registry: &Registry, known: &mut BTreeSet<String>) {
+/// secrets replaced, removed users revoked (which also ends their worker's connection). `known`
+/// maps each user to the digest last applied, so a rotation can be told from "nothing changed".
+pub(crate) fn sync(
+    supervisor: &Supervisor,
+    registry: &Registry,
+    known: &mut std::collections::BTreeMap<String, String>,
+) -> Changes {
     let wanted = registry.entries();
-    let wanted_users: BTreeSet<String> = wanted.iter().map(|(u, _)| u.clone()).collect();
+    let mut changes = Changes::default();
+    let mut next = std::collections::BTreeMap::new();
     for (user, digest) in wanted {
-        supervisor.provision(UserId(user), digest);
+        let hex = digest.to_hex();
+        match known.get(&user) {
+            None => changes.added.push(user.clone()),
+            Some(prev) if *prev != hex => changes.rotated.push(user.clone()),
+            Some(_) => {}
+        }
+        supervisor.provision(UserId(user.clone()), digest);
+        next.insert(user, hex);
     }
-    for gone in known.difference(&wanted_users) {
+    for gone in known.keys().filter(|u| !next.contains_key(*u)) {
         supervisor.revoke(&UserId(gone.clone()));
+        changes.removed.push(gone.clone());
     }
-    *known = wanted_users;
+    *known = next;
+    if !changes.is_empty() {
+        supervisor.audit().record(drift_link::AuditEvent::RegistryChanged {
+            added: changes.added.clone(),
+            removed: changes.removed.clone(),
+            rotated: changes.rotated.clone(),
+        });
+    }
+    changes
 }
 
 pub(crate) async fn start(
     cfg: LinkConfig,
     timings: LinkTimings,
+    audit: std::sync::Arc<dyn drift_link::AuditSink>,
 ) -> Result<WorkerEndpoint, LinkSetupError> {
     let ca = load_or_create_ca(&cfg.ca_dir)?;
     let acceptor = ca.issue_server(&cfg.names)?.acceptor()?;
@@ -89,8 +126,8 @@ pub(crate) async fn start(
         .map_err(|source| LinkSetupError::Bind { addr: cfg.listen, source })?;
     let local_addr = listener.local_addr().unwrap_or(cfg.listen);
 
-    let supervisor = Supervisor::new(timings);
-    let mut known = BTreeSet::new();
+    let supervisor = Supervisor::with_audit(timings, audit);
+    let mut known = BTreeMap::new();
     sync(&supervisor, &Registry::load(&cfg.registry)?, &mut known);
     let handle = supervisor.serve(listener, acceptor);
 
@@ -103,7 +140,11 @@ pub(crate) async fn start(
 /// Re-reads the registry and applies it. A registry that cannot be read right now changes nothing:
 /// keeping the last good one is safer than revoking everybody because of a half-written file.
 /// Returns whether the registry was applied.
-pub(crate) fn reload(supervisor: &Supervisor, path: &Path, known: &mut BTreeSet<String>) -> bool {
+pub(crate) fn reload(
+    supervisor: &Supervisor,
+    path: &Path,
+    known: &mut BTreeMap<String, String>,
+) -> bool {
     match Registry::load(path) {
         Ok(registry) => {
             sync(supervisor, &registry, known);
@@ -119,7 +160,7 @@ pub(crate) fn reload(supervisor: &Supervisor, path: &Path, known: &mut BTreeSet<
 fn spawn_registry_watch(
     supervisor: Supervisor,
     path: PathBuf,
-    mut known: BTreeSet<String>,
+    mut known: BTreeMap<String, String>,
     stop: CancellationToken,
 ) {
     tokio::spawn(async move {
@@ -165,14 +206,14 @@ mod tests {
         let mut reg = Registry::load(&path).unwrap();
         reg.add("alice").unwrap();
         reg.add("bob").unwrap();
-        let mut known = BTreeSet::new();
+        let mut known = BTreeMap::new();
         assert!(reload(&sup, &path, &mut known));
         assert_eq!(known.len(), 2);
 
         // Half-written / corrupted: nobody may be revoked because of it.
         std::fs::write(&path, "workers: [unclosed").unwrap();
         assert!(!reload(&sup, &path, &mut known));
-        assert_eq!(known.iter().map(String::as_str).collect::<Vec<_>>(), ["alice", "bob"]);
+        assert_eq!(known.keys().map(String::as_str).collect::<Vec<_>>(), ["alice", "bob"]);
 
         // An empty-but-valid file IS a real instruction: nobody has a worker.
         std::fs::write(&path, "workers: {}\n").unwrap();
@@ -181,17 +222,74 @@ mod tests {
     }
 
     #[test]
+    fn sync_reports_exactly_what_changed_and_nothing_when_nothing_did() {
+        let d = tempfile::tempdir().unwrap();
+        let audit = std::sync::Arc::new(drift_link::CollectingAudit::default());
+        let sup = Supervisor::with_audit(LinkTimings::default(), audit.clone());
+        let (mut reg, _) = registry_with(d.path(), &["alice", "bob"]);
+        let mut known = BTreeMap::new();
+
+        let first = sync(&sup, &reg, &mut known);
+        assert_eq!(
+            (first.added.as_slice(), first.removed.len(), first.rotated.len()),
+            (&["alice".to_string(), "bob".to_string()][..], 0, 0)
+        );
+
+        let unchanged = sync(&sup, &reg, &mut known);
+        assert!(unchanged.is_empty(), "{unchanged:?}");
+
+        reg.rotate("alice").unwrap();
+        reg.remove("bob").unwrap();
+        reg.add("carol").unwrap();
+        let c = sync(&sup, &reg, &mut known);
+        assert_eq!(
+            c,
+            Changes {
+                added: vec!["carol".into()],
+                removed: vec!["bob".into()],
+                rotated: vec!["alice".into()]
+            }
+        );
+
+        // One audit record per real change, none for the no-op.
+        let events = audit.events();
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert_eq!(
+            events[1],
+            drift_link::AuditEvent::RegistryChanged {
+                added: vec!["carol".into()],
+                removed: vec!["bob".into()],
+                rotated: vec!["alice".into()],
+            }
+        );
+    }
+
+    #[test]
+    fn the_audit_record_of_a_registry_change_holds_names_only() {
+        let d = tempfile::tempdir().unwrap();
+        let audit = std::sync::Arc::new(drift_link::CollectingAudit::default());
+        let sup = Supervisor::with_audit(LinkTimings::default(), audit.clone());
+        let (reg, secrets) = registry_with(d.path(), &["alice"]);
+        sync(&sup, &reg, &mut BTreeMap::new());
+        let dump = format!("{:?}", audit.events());
+        assert!(
+            !dump.contains(secrets[0].as_str()) && !dump.contains(&secrets[0].digest().to_hex()),
+            "{dump}"
+        );
+    }
+
+    #[test]
     fn sync_provisions_new_users_and_revokes_removed_ones() {
         let d = tempfile::tempdir().unwrap();
         let sup = Supervisor::new(LinkTimings::default());
         let (mut reg, _) = registry_with(d.path(), &["alice", "bob"]);
-        let mut known = BTreeSet::new();
+        let mut known = BTreeMap::new();
         sync(&sup, &reg, &mut known);
-        assert_eq!(known.iter().map(String::as_str).collect::<Vec<_>>(), ["alice", "bob"]);
+        assert_eq!(known.keys().map(String::as_str).collect::<Vec<_>>(), ["alice", "bob"]);
 
         reg.remove("alice").unwrap();
         reg.add("carol").unwrap();
         sync(&sup, &reg, &mut known);
-        assert_eq!(known.iter().map(String::as_str).collect::<Vec<_>>(), ["bob", "carol"]);
+        assert_eq!(known.keys().map(String::as_str).collect::<Vec<_>>(), ["bob", "carol"]);
     }
 }

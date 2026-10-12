@@ -24,6 +24,7 @@ use tokio_tungstenite::{WebSocketStream, accept_hdr_async_with_config};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
+use crate::audit::{AuditEvent, AuditSink, NoAudit};
 use crate::protocol::{
     Busy, CONTROL_PATH, ChannelId, ControlMsg, DATA_PREFIX, LinkTimings, MAX_CONTROL_BYTES,
     MAX_PENDING_OPENS,
@@ -81,6 +82,7 @@ struct Registry {
 pub struct Supervisor {
     reg: Arc<Mutex<Registry>>,
     timings: LinkTimings,
+    audit: Arc<dyn AuditSink>,
 }
 
 /// A running listener; dropping it (or calling [`ListenerHandle::stop`]) stops accepting.
@@ -102,7 +104,16 @@ impl Drop for ListenerHandle {
 
 impl Supervisor {
     pub fn new(timings: LinkTimings) -> Self {
-        Self { reg: Arc::default(), timings }
+        Self::with_audit(timings, Arc::new(NoAudit))
+    }
+
+    /// A supervisor that reports what happens to `audit`.
+    pub fn with_audit(timings: LinkTimings, audit: Arc<dyn AuditSink>) -> Self {
+        Self { reg: Arc::default(), timings, audit }
+    }
+
+    pub fn audit(&self) -> &Arc<dyn AuditSink> {
+        &self.audit
     }
 
     pub fn timings(&self) -> LinkTimings {
@@ -229,6 +240,8 @@ impl Supervisor {
         // processed as WebSocket traffic.
         let verdict: Arc<Mutex<Option<Route>>> = Arc::default();
         let v2 = verdict.clone();
+        let refused: Arc<Mutex<Option<StatusCode>>> = Arc::default();
+        let r2 = refused.clone();
         let sup = self.clone();
         // The error type is fixed by tungstenite's `Callback` trait.
         #[allow(clippy::result_large_err)]
@@ -238,7 +251,10 @@ impl Supervisor {
                     *lock(&v2) = Some(route);
                     Ok(resp)
                 }
-                Err(status) => Err(refusal(status)),
+                Err(status) => {
+                    *lock(&r2) = Some(status);
+                    Err(refusal(status))
+                }
             }
         };
         let ws = match timeout(t, accept_hdr_async_with_config(tls, callback, Some(ws_config())))
@@ -247,6 +263,12 @@ impl Supervisor {
             Ok(Ok(ws)) => ws,
             Ok(Err(e)) => {
                 debug!("worker link: refused or failed handshake from {peer}: {e}");
+                if let Some(status) = lock(&refused).take() {
+                    self.audit.record(AuditEvent::WorkerRefused {
+                        peer: peer.ip(),
+                        status: status.as_u16(),
+                    });
+                }
                 return;
             }
             Err(_) => return,
@@ -334,6 +356,7 @@ impl Supervisor {
             id
         };
         info!("worker link: worker for {:?} connected", user.0);
+        self.audit.record(AuditEvent::WorkerConnected { user: user.0.clone() });
 
         let (mut tx, mut rx) = ws.split();
         let t = self.timings;
@@ -342,6 +365,11 @@ impl Supervisor {
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let end: &str = loop {
             tokio::select! {
+                // Checked first, always. Revoking a user both cancels `dead` and drops the control
+                // channel's sender, so two branches are ready at once; without a fixed order the
+                // reason in the audit trail would be a coin flip between the cause (revoked) and a
+                // symptom (the channel closed).
+                biased;
                 () = dead.cancelled() => break "revoked or replaced",
                 _ = tick.tick() => {
                     if last_heard.elapsed() > t.dead_after() {
@@ -383,6 +411,7 @@ impl Supervisor {
             }
         };
         info!("worker link: worker for {:?} gone: {end}", user.0);
+        self.audit.record(AuditEvent::WorkerDisconnected { user: user.0.clone(), reason: end });
         {
             // Scoped: this lock must never be held across the await below.
             let mut r = lock(&self.reg);

@@ -5,6 +5,7 @@
 //! belongs to the logged-in user, through [`drift_link`].
 
 pub(crate) mod args;
+pub(crate) mod audit;
 pub(crate) mod cli;
 pub(crate) mod filter;
 pub(crate) mod link;

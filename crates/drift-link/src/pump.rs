@@ -31,8 +31,10 @@ pub(crate) enum PumpEnd {
     Overflow,
     /// A single write to the destination did not complete in time.
     Stalled,
-    /// Reading or writing failed.
-    Failed(String),
+    /// Reading from the source failed (the peer that feeds this pump went away or broke).
+    SourceFailed(String),
+    /// Writing to the destination failed (the peer this pump feeds went away or broke).
+    SinkFailed(String),
 }
 
 impl PumpEnd {
@@ -43,7 +45,7 @@ impl PumpEnd {
                 "{what}: the receiver stopped draining a full queue of {QUEUE_FRAMES} frames"
             )),
             Self::Stalled => Err(format!("{what}: the receiver stopped accepting data")),
-            Self::Failed(e) => Err(format!("{what}: {e}")),
+            Self::SourceFailed(e) | Self::SinkFailed(e) => Err(format!("{what}: {e}")),
         }
     }
 }
@@ -57,7 +59,7 @@ pub(crate) async fn pump(mut from: LineStream, mut to: LineSink, t: LinkTimings)
         while let Some(line) = rx.recv().await {
             match timeout(write_timeout, to.send(line)).await {
                 Ok(Ok(())) => {}
-                Ok(Err(e)) => return PumpEnd::Failed(e.to_string()),
+                Ok(Err(e)) => return PumpEnd::SinkFailed(e.to_string()),
                 Err(_) => return PumpEnd::Stalled,
             }
         }
@@ -71,12 +73,12 @@ pub(crate) async fn pump(mut from: LineStream, mut to: LineSink, t: LinkTimings)
         tokio::select! {
             biased;
             // The writer ended first (stalled or failed): nothing more can be delivered.
-            ended = &mut writer => return ended.unwrap_or_else(|e| PumpEnd::Failed(e.to_string())),
+            ended = &mut writer => return ended.unwrap_or_else(|e| PumpEnd::SinkFailed(e.to_string())),
             item = from.next() => match item {
                 None => break,
                 Some(Err(e)) => {
                     writer.abort();
-                    return PumpEnd::Failed(e.to_string());
+                    return PumpEnd::SourceFailed(e.to_string());
                 }
                 Some(Ok(line)) => {
                     // Wait for room - but not forever: a queue that stays full means the
@@ -85,7 +87,7 @@ pub(crate) async fn pump(mut from: LineStream, mut to: LineSink, t: LinkTimings)
                         Ok(Ok(())) => {}
                         Ok(Err(_)) => {
                             // The writer is gone; its own result says why.
-                            return writer.await.unwrap_or_else(|e| PumpEnd::Failed(e.to_string()));
+                            return writer.await.unwrap_or_else(|e| PumpEnd::SinkFailed(e.to_string()));
                         }
                         Err(_) => {
                             writer.abort();
@@ -100,7 +102,7 @@ pub(crate) async fn pump(mut from: LineStream, mut to: LineSink, t: LinkTimings)
     // Let the writer finish what was queued, but not forever.
     let drain_budget = write_timeout.saturating_mul(2).max(Duration::from_millis(50));
     match timeout(drain_budget, &mut writer).await {
-        Ok(ended) => ended.unwrap_or_else(|e| PumpEnd::Failed(e.to_string())),
+        Ok(ended) => ended.unwrap_or_else(|e| PumpEnd::SinkFailed(e.to_string())),
         Err(_) => {
             writer.abort();
             PumpEnd::Stalled
@@ -257,7 +259,10 @@ mod tests {
         ]));
         let (sink, _, closed) = recording();
         let end = pump(src, sink, timings(1000)).await;
-        assert!(matches!(&end, PumpEnd::Failed(m) if m.contains("connection reset")), "{end:?}");
+        assert!(
+            matches!(&end, PumpEnd::SourceFailed(m) if m.contains("connection reset")),
+            "{end:?}"
+        );
         assert!(
             !*closed.lock().unwrap(),
             "an errored connection is not closed as if it had finished"
@@ -270,6 +275,6 @@ mod tests {
             Err::<(), _>(std::io::Error::other("broken pipe"))
         }));
         let end = pump(lines((0..10).map(|i| i.to_string()).collect()), sink, timings(1000)).await;
-        assert!(matches!(&end, PumpEnd::Failed(m) if m.contains("broken pipe")), "{end:?}");
+        assert!(matches!(&end, PumpEnd::SinkFailed(m) if m.contains("broken pipe")), "{end:?}");
     }
 }
