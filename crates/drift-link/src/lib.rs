@@ -4,6 +4,7 @@
 //! secret; the supervisor routes each browser connection of that worker's user to it over a fresh
 //! data socket. Everything is TLS, and a worker trusts one private CA only.
 
+pub mod filter;
 pub mod protocol;
 mod pump;
 pub mod remote;
@@ -12,6 +13,7 @@ pub mod supervisor;
 pub mod tls;
 pub mod worker;
 mod ws_io;
+pub use filter::{DownVerdict, FrameFilter, PassThrough, UpVerdict, Violation};
 pub use remote::RemoteLink;
 pub use supervisor::{ListenerHandle, OpenError, Supervisor, UserId};
 pub use worker::{WorkerClient, WorkerConfig, WorkerError};

@@ -938,3 +938,192 @@ async fn provisioning_a_user_with_no_worker_connected_just_records_the_secret() 
     r.sup.provision(u.clone(), WorkerSecret::generate().digest());
     assert!(!r.sup.is_connected(&u));
 }
+
+// ---- frame filter ------------------------------------------------------------------------------
+
+use drift_link::{DownVerdict, FrameFilter, UpVerdict, Violation};
+
+/// Judges lines by prefix, so each test can pick the verdict it wants with the text it sends.
+#[derive(Default)]
+struct Scripted {
+    seen_up: std::sync::Mutex<Vec<(String, String)>>,
+}
+
+impl FrameFilter for Scripted {
+    fn judge_up(&self, user: &str, line: String) -> UpVerdict {
+        self.seen_up.lock().unwrap().push((user.to_string(), line.clone()));
+        match line.split_once(' ').map_or(line.as_str(), |(h, _)| h) {
+            "reply" => UpVerdict::Reply(vec!["R1".into(), "R2".into()]),
+            "drop" => UpVerdict::Drop,
+            "bad" => UpVerdict::Violation(Violation {
+                reason: "browser broke a rule".into(),
+                stop_worker: false,
+            }),
+            "rewrite" => UpVerdict::Forward("REWRITTEN".into()),
+            _ => UpVerdict::Forward(line),
+        }
+    }
+
+    fn judge_down(&self, _user: &str, line: String) -> DownVerdict {
+        // The echo worker prefixes what it got, so these are the worker's answers.
+        if line.contains("hide") {
+            DownVerdict::Drop
+        } else if line.contains("worker-bad") {
+            DownVerdict::Violation(Violation {
+                reason: "worker broke a rule".into(),
+                stop_worker: true,
+            })
+        } else {
+            DownVerdict::Forward(line)
+        }
+    }
+}
+
+struct Filtered {
+    r: Rig,
+    filter: Arc<Scripted>,
+    to_link: mpsc::UnboundedSender<String>,
+    from_link: mpsc::UnboundedReceiver<String>,
+    run: tokio::task::JoinHandle<Result<(), LinkError>>,
+    _stop: CancellationToken,
+}
+
+async fn filtered() -> Filtered {
+    let r = rig().await;
+    let (a, _) = r.worker_for("alice");
+    let stop = run_echo_worker(Arc::new(a), "W");
+    r.wait_connected("alice").await;
+    let filter = Arc::new(Scripted::default());
+    let link = RemoteLink::with_filter(r.sup.clone(), filter.clone());
+    let mut conn = link.open(Some("alice")).await.expect("open");
+    let (to_link, from_link, sink, stream) = browser();
+    let run = tokio::spawn(async move { conn.run(sink, stream).await });
+    Filtered { r, filter, to_link, from_link, run, _stop: stop }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_forwarded_line_reaches_the_worker_and_the_filter_is_told_who_it_is_for() {
+    let mut f = filtered().await;
+    f.to_link.send("hello".into()).unwrap();
+    assert_eq!(recv(&mut f.from_link).await.as_deref(), Some("W:hello"));
+    assert_eq!(*f.filter.seen_up.lock().unwrap(), vec![("alice".to_string(), "hello".to_string())]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_filter_may_rewrite_what_the_worker_receives() {
+    let mut f = filtered().await;
+    f.to_link.send("rewrite me".into()).unwrap();
+    assert_eq!(recv(&mut f.from_link).await.as_deref(), Some("W:REWRITTEN"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_answered_line_never_reaches_the_worker_and_the_browser_gets_the_answers_in_order() {
+    let mut f = filtered().await;
+    f.to_link.send("reply please".into()).unwrap();
+    assert_eq!(recv(&mut f.from_link).await.as_deref(), Some("R1"));
+    assert_eq!(recv(&mut f.from_link).await.as_deref(), Some("R2"));
+    // The worker echoes everything it receives, so if it had seen the line a "W:reply please"
+    // would follow. Send a probe after it to prove the line before it was swallowed.
+    f.to_link.send("probe".into()).unwrap();
+    assert_eq!(recv(&mut f.from_link).await.as_deref(), Some("W:probe"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dropped_line_vanishes_without_a_trace() {
+    let mut f = filtered().await;
+    f.to_link.send("drop this".into()).unwrap();
+    f.to_link.send("after".into()).unwrap();
+    assert_eq!(recv(&mut f.from_link).await.as_deref(), Some("W:after"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_worker_line_the_filter_drops_never_reaches_the_browser() {
+    let mut f = filtered().await;
+    f.to_link.send("please hide this".into()).unwrap();
+    f.to_link.send("visible".into()).unwrap();
+    assert_eq!(recv(&mut f.from_link).await.as_deref(), Some("W:visible"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn order_is_kept_across_forwarded_and_answered_lines() {
+    let mut f = filtered().await;
+    for l in ["one", "reply", "two", "three"] {
+        f.to_link.send(l.into()).unwrap();
+    }
+    let mut got = Vec::new();
+    while got.len() < 5 {
+        got.push(recv(&mut f.from_link).await.expect("a line"));
+    }
+    let worker: Vec<&String> = got.iter().filter(|l| l.starts_with("W:")).collect();
+    assert_eq!(worker, ["W:one", "W:two", "W:three"], "forwarded lines keep their order: {got:?}");
+    let replies: Vec<&String> = got.iter().filter(|l| l.starts_with('R')).collect();
+    assert_eq!(replies, ["R1", "R2"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_violation_by_the_browser_ends_the_connection_but_leaves_the_worker_running() {
+    let f = filtered().await;
+    f.to_link.send("bad request".into()).unwrap();
+    let ended =
+        tokio::time::timeout(Duration::from_secs(5), f.run).await.expect("must end").unwrap();
+    assert!(
+        matches!(&ended, Err(LinkError::Transport(m)) if m.contains("browser broke a rule")),
+        "{ended:?}"
+    );
+    assert!(f.r.sup.is_connected(&UserId("alice".into())), "the worker was not at fault");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_violation_by_the_worker_ends_the_connection_and_stops_the_worker() {
+    let f = filtered().await;
+    f.to_link.send("trigger worker-bad".into()).unwrap();
+    let ended =
+        tokio::time::timeout(Duration::from_secs(5), f.run).await.expect("must end").unwrap();
+    assert!(
+        matches!(&ended, Err(LinkError::Transport(m)) if m.contains("worker broke a rule")),
+        "{ended:?}"
+    );
+    // stop_worker asked the worker to shut down; the echo worker's loop treats Shutdown as final.
+    let u = UserId("alice".into());
+    for _ in 0..100 {
+        if !f.r.sup.is_connected(&u) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("a worker that broke the rules must be told to stop");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn without_a_filter_every_line_goes_through_untouched() {
+    let r = rig().await;
+    let (a, _) = r.worker_for("alice");
+    let _s = run_echo_worker(Arc::new(a), "W");
+    r.wait_connected("alice").await;
+    let mut conn = RemoteLink::new(r.sup.clone()).open(Some("alice")).await.unwrap();
+    let (to_link, mut from_link, sink, stream) = browser();
+    let run = tokio::spawn(async move {
+        let _ = conn.run(sink, stream).await;
+        conn
+    });
+    for l in ["reply", "drop", "bad", "rewrite", "hide"] {
+        to_link.send(l.into()).unwrap();
+        assert_eq!(recv(&mut from_link).await.as_deref(), Some(format!("W:{l}").as_str()));
+    }
+    drop(to_link);
+    let _ = tokio::time::timeout(Duration::from_secs(5), run).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_flood_of_answered_requests_is_slowed_to_what_the_browser_drains_not_buffered() {
+    let mut f = filtered().await;
+    // 2000 requests, each answered with 2 lines: 4000 replies through a 64-line queue.
+    for _ in 0..2000 {
+        f.to_link.send("reply".into()).unwrap();
+    }
+    let mut n = 0;
+    while n < 4000 {
+        assert!(recv(&mut f.from_link).await.is_some(), "stopped after {n} replies");
+        n += 1;
+    }
+}

@@ -15,6 +15,20 @@ pub(crate) enum SupervisorError {
     Link(#[from] LinkSetupError),
     #[error("the browser listener failed: {0}")]
     Serve(String),
+    #[error("the policy {path}: {detail}")]
+    Policy { path: String, detail: String },
+}
+
+/// Reads the policy file. Unlike a worker, the supervisor does not insist that the file be
+/// unwritable by its own process: it is the party that owns the policy, and the file is the
+/// operator's. It does insist that the policy parses and is something this version can enforce.
+pub(crate) fn load_policy(
+    path: &std::path::Path,
+) -> Result<drift_core::WorkerPolicy, SupervisorError> {
+    let fail =
+        |detail: String| SupervisorError::Policy { path: path.display().to_string(), detail };
+    let text = std::fs::read_to_string(path).map_err(|e| fail(e.to_string()))?;
+    drift_core::WorkerPolicy::from_yaml(&text).map_err(|e| fail(e.to_string()))
 }
 
 /// The names the supervisor's worker-facing certificate is valid for: those given, plus the worker
@@ -43,6 +57,7 @@ pub(crate) fn require_cert_names(args: &SupervisorArgs) -> Result<Vec<String>, S
 
 pub(crate) async fn run(args: SupervisorArgs) -> Result<(), SupervisorError> {
     let names = require_cert_names(&args)?;
+    let policy = load_policy(&args.policy)?;
     let cfg =
         crate::config::DriftConfig::load().map_err(|e| SupervisorError::Config(e.to_string()))?;
     let browser = crate::BrowserOptions {
@@ -75,7 +90,9 @@ pub(crate) async fn run(args: SupervisorArgs) -> Result<(), SupervisorError> {
         args.ca_dir.display()
     );
 
-    let remote: Arc<dyn drift_core::agent_link::AgentLink> = endpoint.link();
+    let filter = Arc::new(super::filter::PolicyFilter::new(policy));
+    let remote: Arc<dyn drift_core::agent_link::AgentLink> =
+        Arc::new(drift_link::RemoteLink::with_filter(endpoint.supervisor.clone(), filter));
     crate::acp_ws::serve(options, remote).await.map_err(|e| SupervisorError::Serve(e.to_string()))
 }
 
@@ -86,10 +103,41 @@ mod tests {
     use super::*;
 
     fn args(extra: &[&str]) -> SupervisorArgs {
-        let mut v =
-            vec!["supervisor", "--listen", "127.0.0.1:8443", "--ca-dir", "/c", "--registry", "/r"];
+        let mut v = vec![
+            "supervisor",
+            "--listen",
+            "127.0.0.1:8443",
+            "--ca-dir",
+            "/c",
+            "--registry",
+            "/r",
+            "--policy",
+            "/p",
+        ];
         v.extend_from_slice(extra);
         SupervisorArgs::try_parse_from(v).unwrap()
+    }
+
+    #[test]
+    fn a_policy_that_is_missing_or_unusable_is_refused_before_anything_starts() {
+        let d = tempfile::tempdir().unwrap();
+        let w = |name: &str, body: &str| {
+            let p = d.path().join(name);
+            std::fs::write(&p, body).unwrap();
+            p
+        };
+        assert!(load_policy(&d.path().join("missing")).is_err());
+        assert!(load_policy(&w("junk", "disabled_tools: [unclosed")).is_err());
+        assert!(load_policy(&w("typo", "disabled_tool: [delegate]\n")).is_err());
+        assert!(
+            load_policy(&w("promise", "allow_always: false\n")).is_err(),
+            "cannot promise what is not enforced"
+        );
+        let ok = load_policy(&w("ok", "permitted_modes: [enforce]\ndisable_shell_escape: true\n"))
+            .unwrap();
+        assert!(ok.disable_shell_escape);
+        // Unlike a worker, the supervisor accepts a policy file it could itself rewrite.
+        assert!(std::fs::OpenOptions::new().write(true).open(d.path().join("ok")).is_ok());
     }
 
     #[test]
