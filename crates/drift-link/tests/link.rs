@@ -878,3 +878,63 @@ async fn a_supervisor_that_goes_silent_is_given_up_on_by_the_worker() {
     assert!(matches!(&e, WorkerError::Control(m) if m.contains("stopped answering")), "{e}");
     assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
 }
+
+// ---- rotation ----------------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn provisioning_a_different_secret_for_a_connected_user_ends_the_old_workers_connection() {
+    let r = rig().await;
+    let (a, _old) = r.worker_for("alice");
+    let _s = run_echo_worker(Arc::new(a), "OLD");
+    r.wait_connected("alice").await;
+    let u = UserId("alice".into());
+
+    r.sup.provision(u.clone(), WorkerSecret::generate().digest()); // rotation
+    for _ in 0..100 {
+        if !r.sup.is_connected(&u) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(!r.sup.is_connected(&u), "a worker holding a rotated-out secret must be disconnected");
+    // ...and a browser is told so at once instead of waiting out the open timeout.
+    let started = std::time::Instant::now();
+    let e = RemoteLink::new(r.sup.clone()).open(Some("alice")).await.err().expect("no worker");
+    assert!(matches!(&e, LinkError::Unavailable(m) if m.contains("not running")), "{e}");
+    assert!(started.elapsed() < Duration::from_millis(500), "{:?}", started.elapsed());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn provisioning_the_same_secret_again_leaves_a_connected_worker_alone() {
+    // The supervisor re-reads its registry every couple of seconds and provisions everyone each
+    // time; that must not bounce healthy workers.
+    let r = rig().await;
+    let (a, secret) = r.worker_for("alice");
+    let _s = run_echo_worker(Arc::new(a), "A");
+    r.wait_connected("alice").await;
+    let u = UserId("alice".into());
+    for _ in 0..5 {
+        r.sup.provision(u.clone(), secret.digest());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(r.sup.is_connected(&u));
+    let mut conn = RemoteLink::new(r.sup.clone()).open(Some("alice")).await.expect("still served");
+    let (to_link, mut from_link, sink, stream) = browser();
+    let run = tokio::spawn(async move {
+        let _ = conn.run(sink, stream).await;
+        conn
+    });
+    to_link.send("hi".into()).unwrap();
+    assert_eq!(recv(&mut from_link).await.as_deref(), Some("A:hi"));
+    drop(to_link);
+    let _ = tokio::time::timeout(Duration::from_secs(5), run).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn provisioning_a_user_with_no_worker_connected_just_records_the_secret() {
+    let r = rig().await;
+    let u = UserId("zed".into());
+    r.sup.provision(u.clone(), WorkerSecret::generate().digest());
+    r.sup.provision(u.clone(), WorkerSecret::generate().digest());
+    assert!(!r.sup.is_connected(&u));
+}

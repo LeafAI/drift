@@ -193,14 +193,13 @@ impl WorkerClient {
                 () = stop.cancelled() => return WorkerError::Shutdown,
                 r = self.run_control(&mut on_open) => r,
             };
-            let refused = matches!(result, Err(WorkerError::Refused(_)));
             match &result {
                 Err(WorkerError::Shutdown) => return WorkerError::Shutdown,
                 Err(e @ WorkerError::Refused(_)) => warn!("worker link: {e}"),
                 Err(e) => info!("worker link: {e}; reconnecting"),
                 Ok(()) => {}
             }
-            let wait = reconnect_wait(backoff, started.elapsed(), refused);
+            let wait = reconnect_wait(backoff, started.elapsed());
             backoff = grow(wait);
             debug!("worker link: reconnecting in {wait:?}");
             tokio::select! {
@@ -221,16 +220,15 @@ fn grow(wait: Duration) -> Duration {
 }
 
 /// How long to wait before the next attempt, given the running backoff `current`. A connection
-/// that lasted starts over at the minimum; a refused secret waits the maximum (retrying fast will
-/// not make it valid); anything else waits `current`, which the caller then doubles.
-fn reconnect_wait(current: Duration, lasted: Duration, refused: bool) -> Duration {
-    if refused {
-        RECONNECT_MAX
-    } else if lasted >= STABLE_AFTER {
-        RECONNECT_MIN
-    } else {
-        current
-    }
+/// that lasted starts over at the minimum; anything else waits `current`, which the caller then
+/// doubles up to the ceiling.
+///
+/// A refused secret is deliberately treated like any other failure. It is often not wrong at all,
+/// only not provisioned yet (a worker started a moment after its user was registered), and
+/// sitting out the maximum wait would add that long to every first start. A secret that really is
+/// wrong still reaches the ceiling within a few attempts, so it is not hammered.
+fn reconnect_wait(current: Duration, lasted: Duration) -> Duration {
+    if lasted >= STABLE_AFTER { RECONNECT_MIN } else { current }
 }
 
 #[cfg(test)]
@@ -246,8 +244,8 @@ mod tests {
         let mut backoff = RECONNECT_MIN;
         outcomes
             .iter()
-            .map(|&(lasted, refused)| {
-                let wait = reconnect_wait(backoff, s(lasted), refused);
+            .map(|&(lasted, _refused)| {
+                let wait = reconnect_wait(backoff, s(lasted));
                 backoff = grow(wait);
                 wait.as_secs()
             })
@@ -269,7 +267,15 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_secret_waits_the_maximum_even_after_a_long_connection() {
-        assert_eq!(waits(&[(0, true), (600, true)]), [15, 15]);
+    fn a_refused_secret_is_retried_soon_because_it_may_simply_not_be_provisioned_yet() {
+        // A worker started right after its user was registered is refused until the supervisor
+        // has read the registry; waiting the maximum would add 15 s to every first start.
+        assert_eq!(waits(&[(0, true)])[0], 1);
+        assert_eq!(waits(&[(0, true); 4]), [1, 2, 4, 8]);
+    }
+
+    #[test]
+    fn a_refused_secret_still_backs_off_up_to_the_ceiling_so_a_wrong_secret_is_not_hammered() {
+        assert_eq!(waits(&[(0, true); 8]), [1, 2, 4, 8, 15, 15, 15, 15]);
     }
 }

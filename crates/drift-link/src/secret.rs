@@ -82,6 +82,21 @@ impl SecretDigest {
     pub fn to_hex(&self) -> String {
         self.0.iter().map(|b| format!("{b:02x}")).collect()
     }
+
+    /// Reads a digest written by [`Self::to_hex`] (64 lower-case hex digits). This is how a
+    /// registry file stores a worker's credential: the digest, never the secret.
+    pub fn from_hex(text: &str) -> Result<Self, SecretError> {
+        let t = text.trim();
+        if t.len() != 64 || !t.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            return Err(SecretError::Malformed);
+        }
+        let mut out = [0u8; 32];
+        for (i, byte) in out.iter_mut().enumerate() {
+            *byte =
+                u8::from_str_radix(&t[2 * i..2 * i + 2], 16).map_err(|_| SecretError::Malformed)?;
+        }
+        Ok(Self(out))
+    }
 }
 
 impl std::fmt::Debug for SecretDigest {
@@ -145,5 +160,34 @@ mod tests {
         assert!(!s.digest().to_hex().contains(s.as_str()));
         assert!(!format!("{s:?}").contains(s.as_str()));
         assert!(!format!("{:?}", s.digest()).contains(&s.digest().to_hex()));
+    }
+
+    #[test]
+    fn a_digest_round_trips_through_hex() {
+        let d = WorkerSecret::generate().digest();
+        assert_eq!(SecretDigest::from_hex(&d.to_hex()).unwrap(), d);
+        assert_eq!(SecretDigest::from_hex(&format!("{}\n", d.to_hex())).unwrap(), d);
+    }
+
+    #[test]
+    fn a_malformed_digest_is_refused() {
+        let good = WorkerSecret::generate().digest().to_hex();
+        for bad in [
+            "".to_string(),
+            "abc".to_string(),
+            good[..63].to_string(),
+            format!("{good}0"),
+            good.to_uppercase(),
+            format!("{}g", &good[..63]),
+        ] {
+            assert_eq!(SecretDigest::from_hex(&bad), Err(SecretError::Malformed), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn different_secrets_give_different_digests_and_a_digest_is_not_the_secret() {
+        let (a, b) = (WorkerSecret::generate(), WorkerSecret::generate());
+        assert_ne!(a.digest(), b.digest());
+        assert_ne!(a.digest().to_hex(), a.as_str());
     }
 }
