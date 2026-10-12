@@ -707,3 +707,95 @@ async fn a_worker_prepares_its_volume_a_private_temp_directory_and_resolves_a_sy
     r.wait_connected("alice").await;
     assert!(alice.volume.join(".tmp").is_dir(), "the volume's temp directory must exist");
 }
+
+/// Polls until the supervisor's view of `user`'s worker satisfies `want`, or fails with the last
+/// value it saw.
+async fn wait_busy(r: &Rig, user: &str, want: impl Fn(drift_link::protocol::Busy) -> bool) {
+    let u = UserId(user.into());
+    let deadline = std::time::Instant::now() + WAIT;
+    let mut last = None;
+    while std::time::Instant::now() < deadline {
+        last = r.sup.busy(&u);
+        if last.is_some_and(&want) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the supervisor never saw the expected busy state; last seen: {last:?}");
+}
+
+/// A model that, asked to `CALL schedule_wakeup ...`, schedules one; see [`Scripted`].
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_supervisor_sees_a_workers_pending_wakeup() {
+    if skip_as_root("the_supervisor_sees_a_workers_pending_wakeup") {
+        return;
+    }
+    let llm = scripted_llm().await;
+    let r = rig().await;
+    let alice = r.add_user("alice", Some(&llm));
+    let _worker = r.command(&alice).spawn().expect("spawn worker");
+    r.wait_connected("alice").await;
+
+    // Idle to begin with: the worker reports its starting state without anyone asking.
+    wait_busy(&r, "alice", |b| b.is_idle()).await;
+
+    // A wakeup an hour away is "pending", and keeps the worker from being idle.
+    let mut c = converse(&r, &alice).await;
+    let args = json!({"delay_seconds": 3600, "reason": "poll", "prompt": "check again"});
+    let reply = c.prompt(&format!("CALL schedule_wakeup {args}")).await;
+    assert_eq!(reply["result"]["stopReason"], "end_turn", "{reply}");
+    wait_busy(&r, "alice", |b| b.pending_wakeups == 1 && b.turns == 0).await;
+
+    // Closing the browser tab does not clear it: the wakeup is the worker's, not the tab's.
+    c.finish().await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let still = r.sup.busy(&UserId("alice".into())).expect("still connected");
+    assert_eq!(still.pending_wakeups, 1, "a wakeup outlives the tab that scheduled it: {still:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_supervisor_sees_a_turn_while_it_runs_and_idle_again_after_it_ends() {
+    if skip_as_root("the_supervisor_sees_a_turn_while_it_runs") {
+        return;
+    }
+    // A model that takes 3 seconds to answer, so the turn is observably in flight.
+    let slow = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(completion("late"))
+                .set_delay(Duration::from_secs(3)),
+        )
+        .mount(&slow)
+        .await;
+    let r = rig().await;
+    let alice = r.add_user("alice", Some(&slow));
+    let _worker = r.command(&alice).spawn().expect("spawn worker");
+    r.wait_connected("alice").await;
+    wait_busy(&r, "alice", |b| b.is_idle()).await;
+
+    let mut c = converse(&r, &alice).await;
+    let params = json!({"sessionId": c.session, "prompt": [{"type": "text", "text": "slow"}]});
+    c.client
+        .to_agent
+        .send(json!({"jsonrpc":"2.0","id":3,"method":"session/prompt","params":params}).to_string())
+        .unwrap();
+
+    wait_busy(&r, "alice", |b| b.turns == 1).await;
+    // ...and it returns to idle once the reply has come back.
+    let reply = tokio::time::timeout(WAIT, async {
+        loop {
+            let line = c.client.from_agent.recv().await.expect("link open");
+            let v: Value = serde_json::from_str(&line).unwrap();
+            if v["id"] == json!(3) && v.get("method").is_none() {
+                return v;
+            }
+        }
+    })
+    .await
+    .expect("turn finished");
+    assert_eq!(reply["result"]["stopReason"], "end_turn", "{reply}");
+    wait_busy(&r, "alice", |b| b.is_idle()).await;
+    c.finish().await;
+}

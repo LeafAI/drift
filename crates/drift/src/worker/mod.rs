@@ -16,6 +16,7 @@
 //! run as configured" from "this worker crashed" and not restart-loop on the former.
 
 mod args;
+mod busy;
 mod env;
 mod prepare;
 mod serve;

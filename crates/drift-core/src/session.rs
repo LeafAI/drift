@@ -131,6 +131,18 @@ pub struct NudgeConfig {
     pub timeout_secs: Option<u64>,
 }
 
+/// The `kind` a scheduled wakeup registers its background task under.
+pub const SCHEDULE_WAKEUP_KIND: &str = "schedule_wakeup";
+
+/// What is running in a [`SessionManager`], as counted by [`SessionManager::running_work`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RunningWork {
+    /// Background tasks (`web_crawl`, ...) and delegations that have not finished.
+    pub background_tasks: u32,
+    /// Scheduled wakeups that have not fired (or, if recurring, not been cancelled).
+    pub pending_wakeups: u32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Session {
     pub id: SessionId,
@@ -1991,6 +2003,28 @@ impl SessionManager {
     pub async fn list_delegations(&self, parent_id: &SessionId) -> Vec<DelegationInfo> {
         let delegations = self.delegations.read().await;
         delegations.get(parent_id).cloned().unwrap_or_default()
+    }
+
+    /// Counts what is still running across **every** session, for a process that must decide
+    /// whether it is idle (a multi-user worker's heartbeat). Finished and cancelled entries do not
+    /// count; a scheduled wakeup that has not fired yet is a running task of kind
+    /// `schedule_wakeup`, counted separately because it is waiting rather than working.
+    pub async fn running_work(&self) -> RunningWork {
+        let mut work = RunningWork::default();
+        for list in self.background_tasks.read().await.values() {
+            for task in list.iter().filter(|t| t.status == BackgroundTaskStatus::Running) {
+                if task.kind == SCHEDULE_WAKEUP_KIND {
+                    work.pending_wakeups += 1;
+                } else {
+                    work.background_tasks += 1;
+                }
+            }
+        }
+        for list in self.delegations.read().await.values() {
+            work.background_tasks +=
+                list.iter().filter(|d| d.status == BackgroundTaskStatus::Running).count() as u32;
+        }
+        work
     }
 
     /// Returns one delegation of `parent_id`'s by id, if it exists.
@@ -4136,5 +4170,73 @@ steps:
             aisdk::core::messages::Message::User(u) => assert_eq!(u.content, "follow-up"),
             other => panic!("expected a User message, got {other:?}"),
         }
+    }
+
+    // ---- running_work: what a worker reports as "busy" -------------------------------------
+
+    #[tokio::test]
+    async fn running_work_is_empty_for_a_fresh_manager() {
+        assert_eq!(SessionManager::new().running_work().await, RunningWork::default());
+    }
+
+    #[tokio::test]
+    async fn running_work_separates_wakeups_from_other_background_tasks() {
+        let mgr = SessionManager::new();
+        let s = mgr.create_session("t".to_string()).await;
+        mgr.register_background_task(&s.id, "web_crawl", "a".into()).await;
+        mgr.register_background_task(&s.id, "web_crawl", "b".into()).await;
+        mgr.register_background_task(&s.id, SCHEDULE_WAKEUP_KIND, "w".into()).await;
+        assert_eq!(
+            mgr.running_work().await,
+            RunningWork { background_tasks: 2, pending_wakeups: 1 }
+        );
+    }
+
+    #[tokio::test]
+    async fn running_work_counts_across_sessions_and_stops_counting_what_finished() {
+        let mgr = SessionManager::new();
+        let (a, b) =
+            (mgr.create_session("a".to_string()).await, mgr.create_session("b".to_string()).await);
+        let (ta, _, _) = mgr.register_background_task(&a.id, "web_crawl", "x".into()).await;
+        let (wb, _, _) =
+            mgr.register_background_task(&b.id, SCHEDULE_WAKEUP_KIND, "w".into()).await;
+        assert_eq!(
+            mgr.running_work().await,
+            RunningWork { background_tasks: 1, pending_wakeups: 1 }
+        );
+
+        mgr.complete_background_task(&a.id, &ta, BackgroundTaskStatus::Completed, None).await;
+        assert_eq!(
+            mgr.running_work().await,
+            RunningWork { background_tasks: 0, pending_wakeups: 1 }
+        );
+        mgr.complete_background_task(&b.id, &wb, BackgroundTaskStatus::Completed, None).await;
+        assert_eq!(mgr.running_work().await, RunningWork::default());
+    }
+
+    #[tokio::test]
+    async fn a_failed_or_cancelled_task_is_not_running() {
+        let mgr = SessionManager::new();
+        let s = mgr.create_session("t".to_string()).await;
+        let (failed, _, _) = mgr.register_background_task(&s.id, "web_crawl", "x".into()).await;
+        let (wake, _, _) =
+            mgr.register_background_task(&s.id, SCHEDULE_WAKEUP_KIND, "w".into()).await;
+        mgr.complete_background_task(&s.id, &failed, BackgroundTaskStatus::Failed, None).await;
+        mgr.cancel_background_task(&s.id, &wake).await.unwrap();
+        assert_eq!(mgr.running_work().await, RunningWork::default());
+    }
+
+    #[tokio::test]
+    async fn a_running_delegation_counts_as_a_background_task_until_it_completes() {
+        let mgr = SessionManager::new();
+        let s = mgr.create_session("t".to_string()).await;
+        let sub = mgr.create_delegation_session(&s.id, "sub-1", "d".into()).await;
+        mgr.register_delegation(&s.id, "1".into(), sub.id.clone(), "p".into(), None).await;
+        assert_eq!(
+            mgr.running_work().await,
+            RunningWork { background_tasks: 1, pending_wakeups: 0 }
+        );
+        mgr.complete_delegation(&s.id, "1", BackgroundTaskStatus::Completed, None).await;
+        assert_eq!(mgr.running_work().await, RunningWork::default());
     }
 }
