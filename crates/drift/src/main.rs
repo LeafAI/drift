@@ -32,6 +32,7 @@ pub mod slash;
 #[cfg(feature = "multiuser")]
 pub(crate) mod supervisor;
 pub mod tool_diff;
+mod usage;
 #[cfg(feature = "multiuser")]
 pub(crate) mod worker;
 pub mod ws_access;
@@ -111,6 +112,9 @@ enum Commands {
 
     /// Manage authentication credentials (e.g. ChatGPT subscription login)
     Auth(AuthArgs),
+
+    /// Query account-level usage limits for a configured provider
+    Usage(usage::UsageArgs),
 
     /// Run a per-user worker for a multi-user supervisor (dials out; has no listening port)
     #[cfg(feature = "multiuser")]
@@ -549,6 +553,7 @@ async fn run_main() -> Result<(), Box<dyn Error>> {
         Some(Commands::Run(args)) => run::run_script(args).await,
         Some(Commands::Session(args)) => run_session(args).await,
         Some(Commands::Auth(args)) => run_auth(args).await,
+        Some(Commands::Usage(args)) => usage::run(args).await,
         Some(Commands::Keygen) => run_keygen().await,
         Some(Commands::Sign(args)) => run_sign(args).await,
         #[cfg(feature = "multiuser")]
