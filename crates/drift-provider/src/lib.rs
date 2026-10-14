@@ -29,6 +29,7 @@ pub mod chatgpt_auth;
 mod concurrency_lock;
 pub mod rate_limiter;
 pub mod retry;
+pub mod usage;
 pub use rate_limiter::{RateLimitError, RateLimiter};
 pub use retry::{RetryConfig, with_retry};
 use std::collections::HashMap;
