@@ -203,6 +203,7 @@ fn convert_assistant(
                         text: String::new(),
                         reasoning,
                         tool_calls: vec![StoredToolCall { tool_name, tool_call_id, input }],
+                        replay: None,
                     },
                     None => StoredMessage::ToolCall { tool_name, tool_call_id, input },
                 };

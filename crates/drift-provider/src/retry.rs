@@ -95,12 +95,9 @@ where
 /// resolution, TCP connect refused/reset, a timed-out connection, or a
 /// request that never made it out (reqwest's `Kind::Request`, which renders
 /// as "error sending request for url (...)") — as opposed to an HTTP-level
-/// rejection. `reqwest::RequestBuilder::send()` only ever returns `Err` for
-/// failures of this kind: any response the server actually sent, including
-/// 4xx/5xx statuses, comes back as `Ok(Response)` for the caller to inspect
-/// via `.status()`. That makes it safe to retry every `send()` error here
-/// without risking a retry of a non-idempotent request that already reached
-/// the server and produced a response.
+/// rejection. This legacy policy also retries ambiguous failures after a request may have been
+/// accepted upstream. Subscription generation uses the stricter `send_generation_with_retry`
+/// instead; a missing response does not establish that a POST was never processed.
 fn is_retryable_transport_error(err: &reqwest::Error) -> bool {
     err.is_connect() || err.is_timeout() || err.is_request()
 }
@@ -123,11 +120,34 @@ pub(crate) async fn send_with_retry<F>(
 where
     F: Fn() -> reqwest::RequestBuilder,
 {
+    send_with_policy(config, build_request, is_retryable_transport_error).await
+}
+
+/// Generation POSTs may already be running when a connection resets before headers arrive.
+/// Retry only failures known to occur while connecting, not ambiguous post-send failures.
+pub(crate) async fn send_generation_with_retry<F>(
+    config: &RetryConfig,
+    build_request: F,
+) -> Result<reqwest::Response, reqwest::Error>
+where
+    F: Fn() -> reqwest::RequestBuilder,
+{
+    send_with_policy(config, build_request, reqwest::Error::is_connect).await
+}
+
+async fn send_with_policy<F>(
+    config: &RetryConfig,
+    build_request: F,
+    retryable: impl Fn(&reqwest::Error) -> bool,
+) -> Result<reqwest::Response, reqwest::Error>
+where
+    F: Fn() -> reqwest::RequestBuilder,
+{
     let mut attempt = 0;
     loop {
         match build_request().send().await {
             Ok(resp) => return Ok(resp),
-            Err(e) if is_retryable_transport_error(&e) && attempt < config.max_retries => {
+            Err(e) if retryable(&e) && attempt < config.max_retries => {
                 let delay = config.calculate_delay(attempt);
                 tracing::warn!(
                     "HTTP request failed with retryable transport error (attempt {}/{}): {e}. \
@@ -243,5 +263,35 @@ mod tests {
         assert_eq!(config.calculate_delay(2), Duration::from_millis(400));
         assert_eq!(config.calculate_delay(3), Duration::from_millis(500));
         assert_eq!(config.calculate_delay(4), Duration::from_millis(500));
+    }
+}
+
+#[cfg(test)]
+mod generation_retry_tests {
+    use super::*;
+    use tokio::io::AsyncReadExt;
+
+    #[tokio::test]
+    async fn a_post_accepted_then_reset_is_not_submitted_again() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let accepted = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let count = accepted.clone();
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut bytes = [0u8; 4096];
+                let _read = stream.read(&mut bytes).await.unwrap();
+                // Drop after receiving the request, before sending response headers.
+            }
+        });
+        let client = reqwest::Client::new();
+        let result = send_generation_with_retry(&RetryConfig::new(3, 1, 1), || {
+            client.post(format!("http://{address}/responses")).body("generation")
+        })
+        .await;
+        assert!(result.is_err());
+        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 1);
+        server.abort();
     }
 }

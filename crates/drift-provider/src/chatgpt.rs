@@ -44,7 +44,7 @@ pub(crate) struct ChatGptClient {
     pub http_proxy: Option<String>,
     pub https_proxy: Option<String>,
     pub custom_headers: std::collections::HashMap<String, String>,
-    session_id: String,
+    pub reasoning_effort: Option<String>,
 }
 
 impl ChatGptClient {
@@ -56,8 +56,13 @@ impl ChatGptClient {
             http_proxy: None,
             https_proxy: None,
             custom_headers: std::collections::HashMap::new(),
-            session_id: uuid::Uuid::new_v4().to_string(),
+            reasoning_effort: None,
         }
+    }
+
+    pub fn with_reasoning_effort(mut self, effort: Option<String>) -> Self {
+        self.reasoning_effort = effort;
+        self
     }
 
     pub fn with_http_proxy(mut self, url: String) -> Self {
@@ -126,6 +131,7 @@ impl ChatGptClient {
         &self,
         req: reqwest::RequestBuilder,
         credential: &crate::chatgpt_auth::ChatGptCredential,
+        cache_key: &str,
     ) -> reqwest::RequestBuilder {
         // Content-Type is deliberately NOT set here: the caller already
         // attaches the JSON body via `RequestBuilder::json(...)`, which
@@ -140,7 +146,7 @@ impl ChatGptClient {
             .header("Authorization", format!("Bearer {}", credential.access_token))
             .header("Accept", "text/event-stream")
             .header("originator", ORIGINATOR)
-            .header("session_id", &self.session_id)
+            .header("session_id", cache_key)
             .header("OpenAI-Beta", "responses=experimental");
         if let Some(account_id) = credential.account_id.as_deref() {
             req = req.header("chatgpt-account-id", account_id);
@@ -154,6 +160,18 @@ impl ChatGptClient {
         messages: &Messages,
         tools: Option<&ToolList>,
         stream: bool,
+    ) -> ResponsesRequest {
+        self.build_request_with(messages, tools, stream, true)
+    }
+
+    /// `replay` controls whether stored reasoning items are sent back. Turning it off is the
+    /// recovery path when the backend rejects them.
+    pub(crate) fn build_request_with(
+        &self,
+        messages: &Messages,
+        tools: Option<&ToolList>,
+        stream: bool,
+        replay: bool,
     ) -> ResponsesRequest {
         let mut instructions = String::new();
         let mut input: Vec<ResponsesInputItem> = Vec::new();
@@ -189,6 +207,13 @@ impl ChatGptClient {
                     input.push(ResponsesInputItem::message("user".to_string(), content));
                 }
                 Message::Assistant(a) => {
+                    if replay {
+                        input.extend(
+                            replayed_reasoning_items(&a.content, &self.model)
+                                .into_iter()
+                                .map(ResponsesInputItem::Raw),
+                        );
+                    }
                     input.extend(assistant_content_to_input_items(
                         &a.content,
                         &mut synth_counter,
@@ -205,14 +230,20 @@ impl ChatGptClient {
                         Ok(v) => serde_json::to_string(v).unwrap_or_default(),
                         Err(e) => format!("Error: {e}"),
                     };
-                    input.push(ResponsesInputItem::function_call_output(call_id, text));
+                    input.push(ResponsesInputItem::function_call_output(
+                        call_id,
+                        function_output(text, &t.media),
+                    ));
                 }
             }
         }
 
+        // Sorted by name: the backend caches the request prefix byte for byte, and the order MCP
+        // tools arrive in depends on which server finished connecting first. A different order
+        // after a restart or a resume would otherwise make the whole cached conversation cold.
         let tools: Option<Vec<ResponsesTool>> = tools.map(|tool_list| {
             let guard = tool_list.tools.lock().unwrap_or_else(|p| p.into_inner());
-            guard
+            let mut tools: Vec<ResponsesTool> = guard
                 .iter()
                 .map(|t| ResponsesTool {
                     kind: "function".to_string(),
@@ -221,9 +252,12 @@ impl ChatGptClient {
                     parameters: t.input_schema.clone().to_value(),
                     strict: false,
                 })
-                .collect()
+                .collect();
+            tools.sort_by(|a, b| a.name.cmp(&b.name));
+            tools
         });
 
+        let prompt_cache_key = conversation_key(messages);
         ResponsesRequest {
             model: self.model.clone(),
             stream,
@@ -232,8 +266,13 @@ impl ChatGptClient {
             tools,
             tool_choice: "auto".to_string(),
             parallel_tool_calls: true,
+            reasoning: self
+                .reasoning_effort
+                .as_ref()
+                .map(|effort| ReasoningParams { effort: effort.clone() }),
             store: false,
-            include: Vec::new(),
+            include: vec!["reasoning.encrypted_content".to_string()],
+            prompt_cache_key,
         }
     }
 
@@ -245,47 +284,63 @@ impl ChatGptClient {
         tools: Option<&ToolList>,
         sink: tokio::sync::mpsc::UnboundedSender<crate::StreamDelta>,
     ) -> DriftProviderResult<GenerateResponse> {
-        let request = self.build_request(messages, tools, true);
-        let url = self.responses_url();
         let client = self.build_http_client()?;
         // Fetched once per call, not per retry attempt -- see
         // `credential`'s doc for why this is safe and correct.
         let credential = self.credential(&client).await?;
 
-        // Retries a transient transport-level failure (DNS hiccup, TCP
-        // connect refused/reset, connection timeout -- reqwest's own
-        // `Kind::Request`, rendered as "error sending request for url
-        // (...)") with backoff before giving up. Previously this client
-        // called `.send()` directly with no retry at all, unlike drift's
-        // other native HTTP clients (`anthropic_native`, `anthropic_compat`)
-        // which already route every request through this same helper --
-        // an omission that turned a one-off network blip into a hard turn
-        // failure every time, observed recurring multiple times per
-        // session in practice.
-        let resp = crate::retry::send_with_retry(&crate::RetryConfig::default(), || {
-            self.add_headers(client.post(&url).json(&request), &credential)
+        let mut request = self.build_request(messages, tools, true);
+        let resp = match self.post(&client, &credential, &request).await {
+            Err(e) if request.replays_reasoning() && is_bad_request(&e) => {
+                tracing::warn!(
+                    "ChatGPT backend rejected replayed reasoning items; retrying this call without them"
+                );
+                request = self.build_request_with(messages, tools, true, false);
+                self.post(&client, &credential, &request).await?
+            }
+            other => other?,
+        };
+
+        let model_used = request.model.clone();
+        let byte_stream = resp.bytes_stream().map(|r| {
+            r.map_err(|e| DriftProviderError::InitializationError(format!("Stream error: {e}")))
+        });
+        let mut out = Self::aggregate_sse_stream(Box::pin(byte_stream), &sink).await?;
+        out.model_used = Some(model_used.clone());
+        if let Some(replay) = out.provider_replay.as_mut() {
+            replay.model = model_used;
+        }
+        Ok(out)
+    }
+
+    /// Sends one request. Only definite connection-establishment failures are retried: a reset
+    /// after the POST may mean the backend already started generating, and resubmitting it would
+    /// pay for the same work twice.
+    async fn post(
+        &self,
+        client: &reqwest::Client,
+        credential: &crate::chatgpt_auth::ChatGptCredential,
+        request: &ResponsesRequest,
+    ) -> DriftProviderResult<reqwest::Response> {
+        let url = self.responses_url();
+        let cache_key = request.prompt_cache_key.clone().unwrap_or_default();
+        let resp = crate::retry::send_generation_with_retry(&crate::RetryConfig::default(), || {
+            self.add_headers(client.post(&url).json(request), credential, &cache_key)
         })
         .await
         .map_err(|e| DriftProviderError::InitializationError(format!("HTTP error: {e}")))?;
 
         let status = resp.status();
-        let model_used = request.model.clone();
-        if !status.is_success() {
-            let body = resp.text().await.map_err(|e| {
-                DriftProviderError::InitializationError(format!("Failed to read response: {e}"))
-            })?;
-            return Err(DriftProviderError::AiSdkError(aisdk::error::Error::ApiError {
-                details: format!("API error: {status} - {body}"),
-                status_code: Some(status),
-            }));
+        if status.is_success() {
+            return Ok(resp);
         }
-
-        let byte_stream = resp.bytes_stream().map(|r| {
-            r.map_err(|e| DriftProviderError::InitializationError(format!("Stream error: {e}")))
-        });
-        let mut out = Self::aggregate_sse_stream(Box::pin(byte_stream), &sink).await?;
-        out.model_used = Some(model_used);
-        Ok(out)
+        let body = resp.text().await.map_err(|e| {
+            DriftProviderError::InitializationError(format!("Failed to read response: {e}"))
+        })?;
+        Err(DriftProviderError::AiSdkError(aisdk::error::Error::ApiError {
+            details: format!("API error: {status} - {body}"),
+            status_code: Some(status),
+        }))
     }
 
     /// Non-streaming generation (used when the caller has no streaming
@@ -313,17 +368,30 @@ impl ChatGptClient {
         let mut text = String::new();
         let mut tool_calls: Vec<ToolCall> = Vec::new();
         let mut usage: Option<crate::TokenUsage> = None;
+        let mut reasoning_items: Vec<serde_json::Value> = Vec::new();
 
         while let Some(bytes) = byte_stream.next().await {
             let bytes = bytes?;
             state.buffer.extend_from_slice(&bytes);
             while let Some((event, data)) = parse_next_sse_event(&mut state.buffer) {
+                if matches!(
+                    event.as_str(),
+                    "response.function_call_arguments.delta"
+                        | "response.reasoning_summary_text.delta"
+                        | "response.reasoning_text.delta"
+                ) {
+                    let _ = sink.send(crate::StreamDelta::Activity);
+                }
                 if event == "response.output_text.delta"
                     && let Ok(delta) = serde_json::from_str::<TextDeltaEvent>(&data)
                     && !delta.delta.is_empty()
                 {
                     let _ = sink.send(crate::StreamDelta::Text(delta.delta.clone()));
                     text.push_str(&delta.delta);
+                } else if event == "response.output_item.done"
+                    && let Some(item) = completed_reasoning_item(&data)
+                {
+                    reasoning_items.push(item);
                 } else if event == "response.output_item.done"
                     && let Ok(item_evt) = serde_json::from_str::<OutputItemDoneEvent>(&data)
                     && item_evt.item.item_type == "function_call"
@@ -340,15 +408,16 @@ impl ChatGptClient {
                     && let Ok(completed) = serde_json::from_str::<ResponseCompletedEvent>(&data)
                 {
                     if let Some(u) = completed.response.usage {
-                        usage = Some(crate::TokenUsage {
-                            input_tokens: u
-                                .input_tokens
-                                .saturating_sub(u.input_tokens_details.cached_tokens)
-                                as u64,
-                            output_tokens: u.output_tokens as u64,
-                            cache_read_tokens: u.input_tokens_details.cached_tokens as u64,
-                            cache_creation_tokens: 0,
-                        });
+                        tracing::info!(
+                            target: "drift::usage_diagnostics",
+                            input_tokens_total = u.input_tokens,
+                            input_tokens = u.token_usage().input_tokens,
+                            cache_read_tokens = u.input_tokens_details.cached_tokens,
+                            output_tokens = u.output_tokens,
+                            reasoning_tokens = u.reasoning_tokens(),
+                            "chatgpt_response_completed"
+                        );
+                        usage = Some(u.token_usage());
                     }
                 } else if event == "response.failed" || event == "error" {
                     return Err(DriftProviderError::InitializationError(describe_sse_error_event(
@@ -366,8 +435,92 @@ impl ChatGptClient {
             reasoning_content: None,
             usage,
             model_used: None,
+            provider_replay: (!reasoning_items.is_empty()).then(|| drift_core::ProviderReplay {
+                provider: PROVIDER_ID.to_string(),
+                model: String::new(),
+                items: reasoning_items,
+            }),
         })
     }
+}
+
+const PROVIDER_ID: &str = "openai-chatgpt";
+
+/// The finished reasoning item of an `output_item.done` event, when it carries encrypted state
+/// worth sending back.
+fn completed_reasoning_item(data: &str) -> Option<serde_json::Value> {
+    let event: serde_json::Value = serde_json::from_str(data).ok()?;
+    let item = event.get("item")?;
+    let is_reasoning = item.get("type").and_then(|t| t.as_str()) == Some("reasoning");
+    let encrypted =
+        item.get("encrypted_content").and_then(|c| c.as_str()).is_some_and(|c| !c.is_empty());
+    (is_reasoning && encrypted).then(|| item.clone())
+}
+
+fn is_bad_request(error: &DriftProviderError) -> bool {
+    matches!(
+        error,
+        DriftProviderError::AiSdkError(aisdk::error::Error::ApiError {
+            status_code: Some(status), ..
+        }) if *status == reqwest::StatusCode::BAD_REQUEST
+    )
+}
+
+/// Identifies one conversation for the backend's prompt cache. The first user message never
+/// changes while a conversation grows, so every request of it shares a key; a fresh client id per
+/// process (the previous behaviour) made each restart and each resumed session start cold.
+fn conversation_key(messages: &Messages) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let first = messages.iter().find_map(|m| match m {
+        Message::User(u) => Some(u.content.as_str()),
+        _ => None,
+    })?;
+    let digest = Sha256::digest(first.as_bytes());
+    let hex: String = digest.iter().take(16).map(|b| format!("{b:02x}")).collect();
+    Some(format!("drift-{hex}"))
+}
+
+/// Images a tool returned (a screenshot, a media read) travel with its text; dropping them made
+/// the model ask for the same image again.
+fn function_output(text: String, media: &[aisdk::core::messages::MediaContent]) -> FunctionOutput {
+    let images: Vec<ResponsesContentItem> = media
+        .iter()
+        .filter(|m| m.is_image())
+        .map(|m| ResponsesContentItem::InputImage {
+            image_url: format!("data:{};base64,{}", m.mime_type, m.data),
+        })
+        .collect();
+    if images.is_empty() {
+        return FunctionOutput::Text(text);
+    }
+    let mut items = vec![ResponsesContentItem::InputText { text }];
+    items.extend(images);
+    FunctionOutput::Items(items)
+}
+
+/// Reasoning items stored with this turn that the current model may be sent back.
+fn replayed_reasoning_items(
+    content: &LanguageModelResponseContentType,
+    model: &str,
+) -> Vec<serde_json::Value> {
+    match content {
+        LanguageModelResponseContentType::ReasonedResponse { extensions, .. } => extensions
+            .get::<drift_core::ProviderReplay>()
+            .items_for(PROVIDER_ID, model)
+            .iter()
+            .map(strip_server_ids)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// `store:false` keeps nothing server-side, so a server item id can only point at nothing.
+fn strip_server_ids(item: &serde_json::Value) -> serde_json::Value {
+    let mut item = item.clone();
+    if let Some(object) = item.as_object_mut() {
+        object.remove("id");
+    }
+    item
 }
 
 /// Converts an assistant message's content into zero or more Responses API
@@ -446,8 +599,24 @@ pub(crate) struct ResponsesRequest {
     pub tools: Option<Vec<ResponsesTool>>,
     pub tool_choice: String,
     pub parallel_tool_calls: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<ReasoningParams>,
     pub store: bool,
     pub include: Vec<String>,
+    /// Groups requests of one conversation so the backend can reuse its cached prefix.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt_cache_key: Option<String>,
+}
+
+impl ResponsesRequest {
+    fn replays_reasoning(&self) -> bool {
+        self.input.iter().any(|item| matches!(item, ResponsesInputItem::Raw(_)))
+    }
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub(crate) struct ReasoningParams {
+    pub effort: String,
 }
 
 /// One item of the Responses API's flat `input` array. Serialized
@@ -479,8 +648,18 @@ pub(crate) enum ResponsesInputItem {
         #[serde(rename = "type")]
         kind: FunctionCallOutputItemType,
         call_id: String,
-        output: String,
+        output: FunctionOutput,
     },
+    /// An item the provider produced and expects back unchanged (a reasoning item).
+    Raw(serde_json::Value),
+}
+
+/// A tool result: plain text, or text plus images when the tool returned any.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(untagged)]
+pub(crate) enum FunctionOutput {
+    Text(String),
+    Items(Vec<ResponsesContentItem>),
 }
 
 impl ResponsesInputItem {
@@ -492,7 +671,7 @@ impl ResponsesInputItem {
         Self::FunctionCall { kind: FunctionCallItemType, call_id, name, arguments }
     }
 
-    fn function_call_output(call_id: String, output: String) -> Self {
+    fn function_call_output(call_id: String, output: FunctionOutput) -> Self {
         Self::FunctionCallOutput { kind: FunctionCallOutputItemType, call_id, output }
     }
 }
@@ -525,7 +704,7 @@ impl Serialize for FunctionCallOutputItemType {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(tag = "type")]
 pub(crate) enum ResponsesContentItem {
     #[serde(rename = "input_text")]
@@ -588,6 +767,30 @@ struct ResponsesUsage {
     input_tokens_details: ResponsesInputTokenDetails,
     #[serde(default)]
     output_tokens: u32,
+    #[serde(default)]
+    output_tokens_details: Option<ResponsesOutputTokenDetails>,
+}
+
+impl ResponsesUsage {
+    fn reasoning_tokens(&self) -> Option<u64> {
+        self.output_tokens_details.as_ref().and_then(|details| details.reasoning_tokens)
+    }
+
+    fn token_usage(&self) -> crate::TokenUsage {
+        crate::TokenUsage {
+            input_tokens: self.input_tokens.saturating_sub(self.input_tokens_details.cached_tokens)
+                as u64,
+            output_tokens: self.output_tokens as u64,
+            cache_read_tokens: self.input_tokens_details.cached_tokens as u64,
+            cache_creation_tokens: 0,
+        }
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ResponsesOutputTokenDetails {
+    #[serde(default)]
+    reasoning_tokens: Option<u64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -750,6 +953,80 @@ mod tests {
     }
 
     #[test]
+    fn completed_usage_extracts_reasoning_without_changing_token_totals() {
+        let event: ResponseCompletedEvent = serde_json::from_value(serde_json::json!({
+            "response": {"usage": {
+                "input_tokens": 100, "input_tokens_details": {"cached_tokens": 60},
+                "output_tokens": 30, "output_tokens_details": {"reasoning_tokens": 20}
+            }}
+        }))
+        .unwrap();
+        let usage = event.response.usage.unwrap();
+        assert_eq!(usage.reasoning_tokens(), Some(20));
+        assert_eq!(
+            usage.token_usage(),
+            crate::TokenUsage {
+                input_tokens: 40,
+                output_tokens: 30,
+                cache_read_tokens: 60,
+                cache_creation_tokens: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn completed_usage_defaults_preserve_legacy_payloads() {
+        for details in [serde_json::json!({}), serde_json::json!({"output_tokens_details": null})] {
+            let usage: ResponsesUsage = serde_json::from_value(details).unwrap();
+            assert_eq!(usage.reasoning_tokens(), None);
+            assert_eq!(usage.token_usage(), crate::TokenUsage::default());
+        }
+        let event: ResponseCompletedEvent = serde_json::from_str(r#"{"response":{}}"#).unwrap();
+        assert!(event.response.usage.is_none());
+    }
+
+    #[test]
+    fn completed_usage_zero_reasoning_and_saturating_cache() {
+        let usage: ResponsesUsage = serde_json::from_value(serde_json::json!({
+            "input_tokens": 2, "input_tokens_details": {"cached_tokens": 3},
+            "output_tokens_details": {"reasoning_tokens": 0}
+        }))
+        .unwrap();
+        assert_eq!(usage.reasoning_tokens(), Some(0));
+        assert_eq!(usage.token_usage().input_tokens, 0);
+        let usage: ResponsesUsage = serde_json::from_value(serde_json::json!({
+            "output_tokens_details": {"future_field": true}
+        }))
+        .unwrap();
+        assert_eq!(usage.reasoning_tokens(), None);
+    }
+
+    #[tokio::test]
+    async fn completed_usage_mock_stream_preserves_response_usage() {
+        let payload = b"event: response.completed\ndata: {\"response\":{\"usage\":{\"input_tokens\":100,\"input_tokens_details\":{\"cached_tokens\":60},\"output_tokens\":30,\"output_tokens_details\":{\"reasoning_tokens\":20}}}}\n\n";
+        let stream = futures::stream::iter(vec![Ok(bytes::Bytes::from_static(payload))]);
+        let (sink, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let response = ChatGptClient::aggregate_sse_stream(Box::pin(stream), &sink).await.unwrap();
+        let usage = response.usage.unwrap();
+        assert_eq!(usage.context_total(), 130);
+        assert_eq!(usage.input_tokens, 40);
+        assert_eq!(usage.output_tokens, 30);
+    }
+
+    #[tokio::test]
+    async fn tool_argument_progress_is_reported_as_invisible_activity() {
+        let payload = b"event: response.function_call_arguments.delta\ndata: {\"delta\":\"{\\\"a\\\"\"}\n\nevent: response.function_call_arguments.delta\ndata: {\"delta\":\":1}\"}\n\n";
+        let stream = futures::stream::iter(vec![Ok(bytes::Bytes::from_static(payload))]);
+        let (sink, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        ChatGptClient::aggregate_sse_stream(Box::pin(stream), &sink).await.unwrap();
+        let mut got = Vec::new();
+        while let Ok(d) = rx.try_recv() {
+            got.push(d);
+        }
+        assert_eq!(got, vec![crate::StreamDelta::Activity, crate::StreamDelta::Activity]);
+    }
+
+    #[test]
     fn parse_next_sse_event_single() {
         let mut buf = b"event: response.completed\ndata: {\"a\":1}\n\n".to_vec();
         let (event, data) = parse_next_sse_event(&mut buf).unwrap();
@@ -831,9 +1108,188 @@ mod tests {
         match &request.input[1] {
             ResponsesInputItem::FunctionCallOutput { call_id, output, .. } => {
                 assert_eq!(call_id, "call_1");
-                assert!(output.contains("true"));
+                assert_eq!(output, &FunctionOutput::Text("{\"ok\":true}".to_string()));
             }
             other => panic!("expected FunctionCallOutput, got {other:?}"),
         }
+    }
+
+    fn client(model: &str) -> ChatGptClient {
+        ChatGptClient::new(
+            "https://chatgpt.com/backend-api/codex".into(),
+            model.into(),
+            PathBuf::from("/tmp/nonexistent-auth.json"),
+        )
+    }
+
+    fn reasoning_item() -> serde_json::Value {
+        serde_json::json!({"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "enc"})
+    }
+
+    fn reasoned_call(model: &str) -> Message {
+        let mut call = aisdk::core::tools::ToolCallInfo::new("t");
+        call.id("call_1");
+        call.input(serde_json::json!({}));
+        let extensions = aisdk::extensions::Extensions::default();
+        extensions.insert(drift_core::ProviderReplay {
+            provider: PROVIDER_ID.into(),
+            model: model.into(),
+            items: vec![reasoning_item()],
+        });
+        Message::Assistant(aisdk::core::AssistantMessage::new(
+            LanguageModelResponseContentType::ReasonedResponse {
+                reasoning: String::new(),
+                text: String::new(),
+                tool_calls: vec![call],
+                extensions,
+            },
+            None,
+        ))
+    }
+
+    fn tool_turn(model: &str) -> Messages {
+        vec![
+            Message::User("go".into()),
+            reasoned_call(model),
+            Message::Tool(aisdk::core::tools::ToolResultInfo {
+                tool: aisdk::core::tools::ToolDetails { name: "t".into(), id: "call_1".into() },
+                output: Ok(serde_json::json!("ok")),
+                media: vec![],
+            }),
+        ]
+    }
+
+    #[test]
+    fn tools_are_sent_in_name_order_whatever_order_they_were_registered_in() {
+        let tool = |name: &str| {
+            crate::create_aisdk_tool(
+                name.to_string(),
+                "d".to_string(),
+                schemars::schema_for!(serde_json::Value),
+                |_| Ok(String::new()),
+            )
+        };
+        let names = |order: &[&str]| -> Vec<String> {
+            let list = ToolList::new(order.iter().map(|n| tool(n)).collect());
+            let body = serde_json::to_value(client("m").build_request(
+                &vec![Message::User("x".into())],
+                Some(&list),
+                true,
+            ))
+            .unwrap();
+            body["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["name"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let one = names(&["zeta__b", "file_read", "alpha__a"]);
+        assert_eq!(one, vec!["alpha__a", "file_read", "zeta__b"]);
+        assert_eq!(one, names(&["alpha__a", "zeta__b", "file_read"]));
+    }
+
+    #[test]
+    fn requests_ask_for_encrypted_reasoning_so_it_can_be_replayed() {
+        let body =
+            serde_json::to_value(client("m").build_request(&tool_turn("m"), None, true)).unwrap();
+        assert_eq!(body["include"], serde_json::json!(["reasoning.encrypted_content"]));
+        assert_eq!(body["store"], false);
+    }
+
+    #[test]
+    fn stored_reasoning_precedes_its_function_call_without_a_server_id() {
+        let body =
+            serde_json::to_value(client("m").build_request(&tool_turn("m"), None, true)).unwrap();
+        let input = body["input"].as_array().unwrap();
+        assert_eq!(input[1]["type"], "reasoning");
+        assert_eq!(input[1]["encrypted_content"], "enc");
+        assert!(input[1].get("id").is_none(), "store:false has nothing to point an id at");
+        assert_eq!(input[2]["type"], "function_call");
+        assert_eq!(input[3]["type"], "function_call_output");
+    }
+
+    #[test]
+    fn reasoning_produced_by_another_model_is_not_sent() {
+        let request = client("m2").build_request(&tool_turn("m"), None, true);
+        assert!(!request.replays_reasoning());
+    }
+
+    #[test]
+    fn replay_can_be_turned_off_for_the_recovery_call() {
+        let request = client("m").build_request_with(&tool_turn("m"), None, true, false);
+        assert!(!request.replays_reasoning());
+        assert_eq!(request.input.len(), 3, "user, function_call, output");
+    }
+
+    #[test]
+    fn tool_result_images_are_sent_with_the_result() {
+        let mut messages = tool_turn("m");
+        if let Some(Message::Tool(t)) = messages.last_mut() {
+            t.media = vec![aisdk::core::messages::MediaContent::new("QUJD", "image/png")];
+        }
+        let body = serde_json::to_value(client("m").build_request(&messages, None, true)).unwrap();
+        let output = &body["input"][3]["output"];
+        assert_eq!(output[0]["type"], "input_text");
+        assert_eq!(output[1]["type"], "input_image");
+        assert_eq!(output[1]["image_url"], "data:image/png;base64,QUJD");
+    }
+
+    #[test]
+    fn a_result_without_images_stays_a_plain_string() {
+        let body =
+            serde_json::to_value(client("m").build_request(&tool_turn("m"), None, true)).unwrap();
+        assert!(body["input"][3]["output"].is_string());
+    }
+
+    #[test]
+    fn reasoning_effort_is_sent_only_when_configured() {
+        let none =
+            serde_json::to_value(client("m").build_request(&tool_turn("m"), None, true)).unwrap();
+        assert!(none.get("reasoning").is_none());
+        let low = client("m").with_reasoning_effort(Some("low".into()));
+        let body = serde_json::to_value(low.build_request(&tool_turn("m"), None, true)).unwrap();
+        assert_eq!(body["reasoning"], serde_json::json!({"effort": "low"}));
+    }
+
+    #[test]
+    fn the_cache_key_is_stable_across_a_growing_conversation_and_differs_between_conversations() {
+        let c = client("m");
+        let key = |m: &Messages| c.build_request(m, None, true).prompt_cache_key;
+        let short = vec![Message::User("task A".into())];
+        let mut long = short.clone();
+        long.push(Message::Assistant("working".to_string().into()));
+        long.push(Message::User("more".into()));
+        assert!(key(&short).is_some());
+        assert_eq!(key(&short), key(&long));
+        assert_ne!(key(&short), key(&vec![Message::User("task B".into())]));
+        assert_eq!(key(&Vec::new()), None);
+    }
+
+    #[test]
+    fn only_a_finished_reasoning_item_with_encrypted_state_is_captured() {
+        let done = |item: serde_json::Value| {
+            serde_json::json!({"type": "response.output_item.done", "item": item}).to_string()
+        };
+        assert_eq!(completed_reasoning_item(&done(reasoning_item())), Some(reasoning_item()));
+        let plain = serde_json::json!({"type": "reasoning", "encrypted_content": ""});
+        assert_eq!(completed_reasoning_item(&done(plain)), None);
+        let call = serde_json::json!({"type": "function_call", "encrypted_content": "x"});
+        assert_eq!(completed_reasoning_item(&done(call)), None);
+        assert_eq!(completed_reasoning_item("not json"), None);
+    }
+
+    #[tokio::test]
+    async fn streamed_reasoning_items_come_back_on_the_response() {
+        let payload = format!(
+            "event: response.output_item.done\ndata: {}\n\n",
+            serde_json::json!({"item": reasoning_item()})
+        );
+        let stream = futures::stream::iter(vec![Ok(bytes::Bytes::from(payload))]);
+        let (sink, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let response = ChatGptClient::aggregate_sse_stream(Box::pin(stream), &sink).await.unwrap();
+        let replay = response.provider_replay.expect("reasoning captured");
+        assert_eq!(replay.provider, PROVIDER_ID);
+        assert_eq!(replay.items, vec![reasoning_item()]);
     }
 }

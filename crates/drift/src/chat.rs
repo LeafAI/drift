@@ -450,7 +450,8 @@ pub(crate) async fn run_chat(args: AcpArgs) -> Result<(), Box<dyn Error>> {
                     biased;
                     delta = async { sd_rx.as_mut().unwrap().recv().await }, if stream_open => {
                         match delta {
-                            Some(drift_provider::StreamDelta::Reasoning(r)) => {
+                            Some(drift_provider::StreamDelta::Activity) => continue,
+                        Some(drift_provider::StreamDelta::Reasoning(r)) => {
                                 thinking.push_str(&r);
                                 flush_deadline = Some(
                                     tokio::time::Instant::now() + std::time::Duration::from_secs(1),
