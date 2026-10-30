@@ -70,10 +70,15 @@ The server communicates over stdio using the [Agent Client Protocol](https://git
 
 ## Agents
 
-An *agent* is a named system prompt that gives drift its persona. Two are built in:
+An *agent* is a named system prompt that gives drift its persona. Four are built in:
 
-- `coding` (default) — software-engineering assistant tuned for drift's tools.
+- `coding` (default) — language-neutral software-engineering assistant tuned for drift's tools.
+- `coding-rust` — `coding` plus Rust and cargo guidance (compiler errors, clippy, cargo workflow).
+- `coding-drift` — `coding-rust` plus this workspace's own layout and conventions.
 - `general` — general-purpose assistant.
+
+Every request resends the system prompt, so a session that does not need the Rust or repository
+material is cheaper on the neutral `coding` agent.
 
 Select the active agent for a session:
 
@@ -108,7 +113,7 @@ drift discovers agent files from these locations (highest precedence first):
 2. `./.claude/agents/*.md` (project, Claude Code)
 3. `~/.agents/*.md` (user, vendor-neutral)
 4. `~/.claude/agents/*.md` (user, Claude Code)
-5. Built-in (`coding`, `general`)
+5. Built-in (`coding`, `coding-rust`, `coding-drift`, `general`)
 
 When two files share a `name`, the higher-precedence location wins; a user file
 named `coding` overrides the built-in. Selecting an agent that does not exist is a

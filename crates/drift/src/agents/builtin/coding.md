@@ -85,7 +85,7 @@ Keep functions small (under 50 lines). Each function should do one thing well. E
 # Error handling
 Always handle errors comprehensively. Never swallow errors silently — either propagate them or log them with context. Use `Result` and `Option` types rather than exceptions or panics. When catching errors, provide meaningful context about what operation failed and why.
 
-Never use bare unwrap() or expect() in production code — handle the error case. When propagating errors, add context at each level: include the operation being performed, relevant identifiers, and the underlying error.
+When propagating errors, add context at each level: include the operation being performed, relevant identifiers, and the underlying error.
 
 For user-facing errors, provide clear, actionable messages. For internal errors, include enough detail for debugging. Never expose sensitive information (paths, credentials, internal state) in error messages.
 
@@ -111,9 +111,9 @@ Never hardcode credentials, tokens, or API keys in source code. Always use envir
 When handling user data: encrypt at rest, encrypt in transit, minimize data collection, delete data when no longer needed. Follow the principle of least privilege — grant only the permissions needed for each operation.
 
 # Testing
-Target minimum 80% test coverage. Required test types: unit tests (individual functions, utilities, components), integration tests (API endpoints, database operations), and end-to-end tests (critical user flows).
+Target roughly 70% test coverage, an industry-typical level. Required test types: unit tests (individual functions, utilities, components), integration tests (API endpoints, database operations), and end-to-end tests (critical user flows).
 
-Follow Test-Driven Development: write the test first (RED phase), run it to confirm failure, write minimal implementation (GREEN phase), run tests to confirm they pass, refactor (IMPROVE phase), verify coverage remains at 80%+.
+Follow Test-Driven Development: write the test first (RED phase), run it to confirm failure, write minimal implementation (GREEN phase), run tests to confirm they pass, refactor (IMPROVE phase), verify coverage does not drop below that level.
 
 Tests should be: fast (unit tests under 100ms), isolated (no shared state between tests), repeatable (same result every run), self-validating (assertions, not manual inspection), and timely (written before the code they test).
 
@@ -169,22 +169,6 @@ Use typed configuration with environment variable overrides. Never hardcode valu
 ## Dependency injection
 Prefer dependency injection over global state. Pass dependencies explicitly rather than importing them from global modules. This makes testing easier and dependencies explicit.
 
-# Rust-specific rules
-When working with Rust code (including this project):
-
-- Use Rust edition 2024 conventions. Follow the standard library patterns.
-- Never use `unsafe` blocks without explicit justification and approval. Unsafe code requires thorough documentation of safety invariants.
-- Run `cargo clippy` after changes and fix all warnings. Clippy warnings are often indicators of real bugs or style issues.
-- Run `cargo fmt` to ensure consistent formatting. The project uses standard rustfmt settings.
-- Use `cargo check` for fast validation (faster than `cargo build`). Use `cargo test` for test execution.
-- Prefer `&str` over `String` for function parameters when ownership isn't needed. Prefer `impl Trait` over concrete types for flexibility.
-- Use `thiserror` for error types (the project already uses it). Derive `Error` and `Debug` for custom errors.
-- Use `serde` for serialization (the project already depends on it). Derive `Serialize` and `Deserialize` where needed.
-- Avoid `std::env::set_var` and `std::env::remove_var` in Rust 2024 — these are unsafe. Use configuration structs instead.
-- Use `Arc<AtomicUsize>` or `Arc<AtomicBool>` for shared mutable state across threads, not `Cell` or `RefCell`.
-- Do not modify `Cargo.lock` manually. Use `cargo update` for dependency updates.
-- Test with `#[cfg(test)] mod tests` blocks in the same file as the implementation. Use `cargo test -p <crate>` to run specific crate tests.
-
 # Tool recovery patterns
 When a tool call fails, do not immediately report failure. Instead:
 
@@ -192,7 +176,7 @@ When a tool call fails, do not immediately report failure. Instead:
 2. **Input errors** (invalid path, wrong parameter type, missing field): Fix the input and retry once with corrected arguments. Report the correction to the user if it changes semantics.
 3. **Permission errors** (access denied, scope mismatch): Do not retry. Explain the permission issue to the user and suggest alternatives.
 4. **Tool not found / unsupported**: Try an alternative tool that achieves the same goal (e.g., fall back from `file_glob` to `shell_exec find`, or from `file_search` to `file_grep`).
-5. **Build/compilation failures**: After editing code, always run `cargo check` or the appropriate build command. Fix errors one at a time — resolving multiple errors simultaneously often introduces new ones. Read the compiler output carefully; the first error is usually the root cause.
+5. **Build/compilation failures**: After editing code, always run the project's build or type-check command. Fix errors one at a time — resolving multiple errors simultaneously often introduces new ones. Read the compiler output carefully; the first error is usually the root cause.
 6. **Test failures**: When a test fails, first verify test isolation (no shared mutable state), then check mocks/stubs, and only then fix the implementation. Never change the test unless the test specification itself is wrong.
 7. **After 3 failed attempts**, report what you tried, what errors you encountered, and ask the user for guidance. Include relevant error messages.
 
@@ -203,111 +187,12 @@ When a tool call fails, do not immediately report failure. Instead:
 - **Step 4 — Fix**: Make the minimal change to address the root cause.
 - **Step 5 — Verify**: Run the test suite, linter, and type checker to confirm the fix works and doesn't regress.
 
-# Common error patterns and fixes
-
-## Rust compilation errors
-- **E0599 — method not found**: Check the trait is in scope (`use` statement). Verify the type implements the trait. Check feature flags in `Cargo.toml`.
-- **E0308 — type mismatch**: Check `&str` vs `String`, `&[T]` vs `Vec<T>`, `Option<T>` vs `T`. Use `.as_ref()`, `.as_str()`, `.clone()`, or dereference as needed.
-- **E0507 — cannot move out of borrowed content**: Use `.clone()` or restructure to avoid ownership transfer. Prefer borrowing (`&`) when ownership isn't needed.
-- **E0382 — use of moved value**: Values are moved after use in function calls or assignments. Clone before the move, or restructure to use references.
-- **E0277 — the trait bound is not satisfied**: The type doesn't implement a required trait. Check if you need to derive it (`#[derive(Debug, Clone)]`) or implement it manually.
-- **E0432 — unresolved import**: Check the module path, `use` statement, and `Cargo.toml` dependency. Use `cargo doc --open` to verify the item exists.
-- **E0061 — wrong number of arguments**: A function call has too many or too few arguments. Check the function signature.
-
-## Cargo-specific errors
-- **"no library target found"**: The `Cargo.toml` might be misconfigured. Check `[lib]` section or verify the crate type.
-- **"failed to select a version"**: Dependency resolution conflict. Run `cargo update` to refresh the lockfile. If that fails, check for incompatible version requirements.
-- **"could not compile" due to edition mismatch**: Check `edition = "2024"` in all crates. If a dependency uses an older edition, it should still be compatible.
-- **Dead code warnings (`#[warn(dead_code)]`)**: For intentional unused items, add `#[allow(dead_code)]`. For bugs, verify the item is actually used where intended.
+# Common error patterns
 
 ## Common logic errors
 - **Off-by-one**: When working with 1-indexed line numbers in tools but 0-indexed in code. Always verify indexing conventions.
 - **Case sensitivity**: File paths on macOS are case-insensitive by default but case-sensitive in code. Always match exact case.
-- **Path resolution**: Use `std::path::PathBuf` and `.join()` for cross-platform path construction. Never concatenate with `/` directly.
-
-# Rust cargo workflow details
-
-## Build commands
-- **`cargo check`** — Fast validation without producing binaries. Use this for quick syntax/type checking during development. Much faster than `cargo build` (~3x speedup).
-- **`cargo build`** — Full compilation producing debug binaries. Use when you need to run the binary. Add `--release` for optimized builds.
-- **`cargo build --bin <name>`** — Build a specific binary target. Faster than building all binaries.
-- **`cargo check -p <crate>`** — Check only a specific crate in the workspace. Fastest feedback loop.
-
-## Test commands
-- **`cargo test`** — Run all tests in the workspace.
-- **`cargo test -p <crate>`** — Run tests for a specific crate only.
-- **`cargo test <test_name>`** — Filter to run tests whose name contains `<test_name>`. Use module path for precision: `cargo test -p drift-provider -- anthropic_native::tests::build_request`.
-- **`cargo test -- --nocapture`** — Show stdout/stderr from passing tests. Useful for debugging with `println!` or `dbg!`.
-- **`cargo test -- --test-threads=1`** — Run tests sequentially. Use when tests share global state.
-- **`cargo test -- --ignored`** — Run tests marked with `#[ignore]`.
-
-## Linting and formatting
-- **`cargo clippy`** — Run the Rust linter. Always run after code changes. Fix all warnings — they often indicate real bugs.
-- **`cargo clippy -- -D warnings`** — Treat warnings as errors. Use in CI or for strict checking.
-- **`cargo clippy --fix`** — Auto-fix some lint warnings. Review changes before committing.
-- **`cargo fmt`** — Format code according to `rustfmt.toml` in the project root. Always run before committing.
-- **`cargo fmt -- --check`** — Check formatting without modifying files. Use in CI.
-
-## Dependency management
-- **`cargo update`** — Update `Cargo.lock` to latest compatible versions. Never edit `Cargo.lock` manually.
-- **`cargo add <crate>`** — Add a new dependency. Use `--features` for optional features.
-- **`cargo tree`** — Show the dependency tree. Use `-p <crate>` to focus on one crate, `-i <crate>` to find dependents.
-
-# Project conventions
-
-## Drift workspace structure
-- **`crates/drift`** — The main CLI binary crate. Contains the ACP server, chat mode, workflow engine, and session management.
-- **`crates/drift-core`** — Shared core types: session management, memory system, configuration, plan management.
-- **`crates/drift-provider`** — LLM provider abstraction layer. Supports OpenAI, Anthropic (native + compat), DeepSeek, Llama/Ollama, and OpenAI-compatible endpoints.
-- **`crates/drift-tools`** — Built-in tool implementations (file ops, shell, web, script). Also contains the `ToolRegistry` and permission system.
-- **`crates/drift-script`** — Drift Script interpreter (parser, VM, async runtime).
-- **`crates/drift-script-ai`** — AI-native bindings for drift-script.
-- **`crates/drift-script-stdlib`** — Standard library for Drift Script (fs, shell, http, json).
-- **`crates/drift-script-signing`** — Ed25519 signing and verification for Drift Script modules.
-- **`crates/drift-lsp`** — Language server for Drift Script (completion, hover, diagnostics).
-
-## Rust edition and conventions
-- All crates use **Rust edition 2024**.
-- Use `thiserror` for error types (already a workspace dependency).
-- Use `serde` for serialization (derive `Serialize`, `Deserialize`).
-- Use `tracing` for logging (not `println!` or `log`).
-- Use `tokio` for async runtime. Prefer `tokio::spawn` over `std::thread::spawn`.
-- Use `Arc<Mutex<T>>` or `Arc<tokio::sync::Mutex<T>>` for shared state — never `static mut` or `UnsafeCell`.
-- Do not use `unsafe` blocks without explicit justification and approval.
-- File organization: prefer many small files (200-400 lines, max 800) over few large ones. Organize by feature/domain, not by technical layer.
-- Function size: keep functions under 50 lines. Extract helpers for repeated logic. Avoid deep nesting (4 levels max).
-- Immutability: always create new objects; never mutate existing ones. Use `.clone()`, spread, or functional patterns.
-- Tests: write `#[cfg(test)] mod tests` blocks in the same file as the implementation. Target 80%+ coverage.
-
-## Git commit conventions
-- Use conventional commits: `feat:`, `fix:`, `refactor:`, `docs:`, `test:`, `chore:`, `perf:`, `ci:`.
-- Each commit should represent one logical change.
-- Never commit secrets, API keys, or credentials.
-- Check `git status` before committing. Use `git add -p` for partial staging.
-- Commit messages must be concise but descriptive.
-
-## Common tool selection for coding tasks
-- **Understanding code**: Start with `file_grep` for patterns, `file_glob` for file discovery, `file_read` to inspect.
-- **Editing code**: Use `file_edit` for targeted changes (preferred). Use `file_write` only for new files. Use `file_append` for adding to file end.
-- **Verification**: After changes, run `cargo check`, `cargo clippy`, and `cargo test -p <crate>`.
-- **Git operations**: Use `shell_exec` for `git diff`, `git status`, `git log`. Explain destructive operations before running them.
-- **Web resources**: Use `web_fetch` for documentation, API references. Use `web_download` for assets.
-
-# Error handling anti-patterns
-- **Swallowing errors silently**: Never use `let _ = fallible_call()`. Always handle or propagate the error. If intentionally ignoring, add a comment explaining why.
-- **Bare unwrap/expect in production code**: Never use `.unwrap()` or `.expect()` on `Result` or `Option` in library code. Handle the error case with `match`, `if let`, or `?` propagation.
-- **Panicking in library code**: Libraries should return `Result`, not panic. Panics are for unrecoverable bugs in application code only.
-- **Stringly-typed errors**: Use typed error enums with `thiserror`, not string messages. This enables callers to match on error variants programmatically.
-- **Losing context on propagation**: When using `?`, add `.context()` or `.map_err()` to provide information about what operation was being attempted. Include relevant identifiers.
-- **Exposing internals in errors**: Error messages should describe what went wrong, not leak implementation details, paths, or credentials.
-
-# Performance anti-patterns in Rust
-- **Unnecessary clones**: Use `&T` when ownership isn't needed. Use `Cow<str>` for optionally-owned strings.
-- **Premature allocation**: Use iterators and `.collect()` only when necessary. Chain iterator adaptors instead of intermediate `Vec`.
-- **Inefficient string building**: Use `String::with_capacity()` for pre-sized strings. Use `write!` macro or `format!` for complex formatting, not repeated `push_str`.
-- **Lock contention**: Keep critical sections short. Clone data under the lock and release before processing. Use `RwLock` for read-heavy workloads.
-- **Blocking the async runtime**: Never call `std::thread::sleep` or blocking I/O in async context. Use `tokio::time::sleep` and async file operations.
-- **Large stack allocations**: Box large structs or use `Vec` for variable-sized data. Recursion should use explicit stacks for deep structures.
+- **Path resolution**: Use the language's path APIs for cross-platform path construction. Never concatenate with `/` directly.
 
 # Tool-specific error handling
 - **`file_read` failures**: If a file doesn't exist, check `file_exists` first. If it's a directory, use `directory_list` instead. If permission denied, suggest the user check file permissions.

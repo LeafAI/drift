@@ -39,13 +39,19 @@ pub fn parse_agent(contents: &str) -> Option<Agent> {
     Some(Agent { name, system_prompt: body.to_string() })
 }
 
-/// The two agents compiled into the binary. Embedded `.md` files are parsed by
+/// The agents compiled into the binary. Embedded `.md` files are parsed by
 /// the same path as user files, so the format has one implementation. A panic
 /// here means a built-in file is malformed — caught by the unit test.
+///
+/// `coding` is language-neutral. `coding-rust` adds Rust and cargo guidance and `coding-drift`
+/// adds this workspace's own conventions on top of that, so a session only carries the language
+/// and repository material it needs. Every request resends the system prompt.
 pub fn builtin_agents() -> Vec<Agent> {
     const CODING: &str = include_str!("agents/builtin/coding.md");
+    const CODING_RUST: &str = include_str!("agents/builtin/coding-rust.md");
+    const CODING_DRIFT: &str = include_str!("agents/builtin/coding-drift.md");
     const GENERAL: &str = include_str!("agents/builtin/general.md");
-    [CODING, GENERAL]
+    [CODING, CODING_RUST, CODING_DRIFT, GENERAL]
         .iter()
         .map(|src| parse_agent(src).expect("built-in agent file must be valid"))
         .collect()
@@ -143,8 +149,85 @@ mod tests {
         let cwd = tempdir().unwrap();
         let home = tempdir().unwrap();
         let map = discover_agents(cwd.path(), Some(home.path()));
-        assert!(map.contains_key("coding"));
-        assert!(map.contains_key("general"));
+        for name in ["coding", "coding-rust", "coding-drift", "general"] {
+            assert!(map.contains_key(name), "missing built-in {name}");
+        }
+    }
+
+    fn builtin(name: &str) -> String {
+        builtin_agents()
+            .into_iter()
+            .find(|a| a.name == name)
+            .unwrap_or_else(|| panic!("built-in agent {name} exists"))
+            .system_prompt
+    }
+
+    #[test]
+    fn the_generic_coding_agent_carries_no_language_or_repository_material() {
+        let coding = builtin("coding");
+        for word in [
+            "cargo",
+            "Cargo",
+            "clippy",
+            "rustfmt",
+            "thiserror",
+            "tokio",
+            "E0599",
+            "unwrap",
+            "drift-core",
+        ] {
+            assert!(!coding.contains(word), "coding mentions {word:?}");
+        }
+    }
+
+    #[test]
+    fn the_rust_agent_is_the_generic_one_plus_rust_guidance() {
+        let (coding, rust) = (builtin("coding"), builtin("coding-rust"));
+        assert!(rust.starts_with(coding.trim_end()), "everything generic comes first, unchanged");
+        for need in ["cargo clippy", "E0599", "unwrap", "thiserror"] {
+            assert!(rust.contains(need), "coding-rust lacks {need:?}");
+        }
+        assert!(!rust.contains("crates/drift-core"), "no repository layout in the Rust agent");
+    }
+
+    #[test]
+    fn the_drift_agent_adds_this_workspaces_conventions_to_the_rust_one() {
+        let (rust, drift) = (builtin("coding-rust"), builtin("coding-drift"));
+        assert!(drift.starts_with(rust.trim_end()));
+        assert!(drift.contains("crates/drift-core"));
+        assert!(drift.contains("Drift workspace structure"));
+    }
+
+    #[test]
+    fn the_coverage_target_is_the_industry_level_not_eighty_percent() {
+        for name in ["coding", "coding-rust", "coding-drift"] {
+            let prompt = builtin(name);
+            assert!(!prompt.contains("80%"), "{name} still asks for 80%");
+            assert!(prompt.contains("70% test coverage"), "{name} lost the coverage target");
+        }
+    }
+
+    #[test]
+    fn the_process_rules_that_were_not_asked_to_change_are_still_there() {
+        let coding = builtin("coding");
+        for rule in [
+            "Test-Driven Development",
+            "Planning and clarifying",
+            "Code review",
+            "run the project's build or type-check command",
+            "Never swallow errors silently",
+        ] {
+            assert!(coding.contains(rule), "coding lost {rule:?}");
+        }
+    }
+
+    #[test]
+    fn splitting_keeps_the_generic_prompt_well_under_the_old_single_prompt() {
+        assert!(
+            builtin("coding").len() < 24_000,
+            "generic prompt is {} bytes",
+            builtin("coding").len()
+        );
     }
 
     #[test]
