@@ -17,6 +17,7 @@ pub mod permissions;
 pub mod persistence;
 pub mod plan;
 pub mod policy;
+pub mod replay;
 pub mod session;
 pub mod storage;
 pub mod web_app;
@@ -35,6 +36,7 @@ pub use persistence::{
 };
 pub use plan::{PlanItem, PlanItemStatus, PlanOp};
 pub use policy::{PolicyError, PolicyFileError, WorkerPolicy};
+pub use replay::ProviderReplay;
 pub use session::{
     NudgeCondition, NudgeConfig, RunningWork, SCHEDULE_WAKEUP_KIND, Session, SessionManager,
     SessionTokenUsage,

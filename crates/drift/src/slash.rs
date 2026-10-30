@@ -1969,6 +1969,7 @@ mod tests {
         fn test_state() -> (ServerState, DriftSessionId) {
             let session_manager = SessionManager::new();
             let state = ServerState {
+                max_generations_per_turn: None,
                 provider: Arc::new(Mutex::new(MockProvider::new(vec![])))
                     as Arc<Mutex<dyn TextGenerator>>,
                 tool_registry: Arc::new(ToolRegistry::new()),
@@ -2038,6 +2039,7 @@ mod tests {
             let session = session_manager.create_session("t".to_string()).await;
             let sid = session.id.clone();
             let state = ServerState {
+                max_generations_per_turn: None,
                 provider: Arc::new(Mutex::new(MockProvider::new(vec![])))
                     as Arc<Mutex<dyn TextGenerator>>,
                 tool_registry: Arc::new(ToolRegistry::new()),
@@ -2192,6 +2194,7 @@ mod tests {
             let session = session_manager.create_session("Metadata Test".to_string()).await;
             let sid = session.id.clone();
             let state = ServerState {
+                max_generations_per_turn: None,
                 provider: Arc::new(Mutex::new(MockProvider::new(vec![])))
                     as Arc<Mutex<dyn TextGenerator>>,
                 tool_registry: Arc::new(ToolRegistry::new()),
@@ -2336,6 +2339,7 @@ mod tests {
             let session = session_manager.create_session("Mode Test".to_string()).await;
             let sid = session.id.clone();
             let state = ServerState {
+                max_generations_per_turn: None,
                 provider: Arc::new(Mutex::new(MockProvider::new(vec![])))
                     as Arc<Mutex<dyn TextGenerator>>,
                 tool_registry: Arc::new(ToolRegistry::new()),
@@ -2489,6 +2493,7 @@ mod tests {
                 .await
                 .unwrap();
             let state = ServerState {
+                max_generations_per_turn: None,
                 provider: Arc::new(Mutex::new(MockProvider::new(vec![])))
                     as Arc<Mutex<dyn TextGenerator>>,
                 tool_registry: Arc::new(ToolRegistry::new()),
@@ -2687,6 +2692,7 @@ mod tests {
         fn test_state() -> (ServerState, DriftSessionId) {
             let session_manager = SessionManager::new();
             let state = ServerState {
+                max_generations_per_turn: None,
                 provider: Arc::new(Mutex::new(MockProvider::new(vec![])))
                     as Arc<Mutex<dyn TextGenerator>>,
                 tool_registry: Arc::new(ToolRegistry::new()),

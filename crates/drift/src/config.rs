@@ -561,6 +561,16 @@ pub struct ProviderConfig {
     /// -- see [`drift_provider::DriftProviderConfig::chatgpt_auth_path`].
     #[serde(default)]
     pub chatgpt_auth_path: Option<String>,
+
+    /// `type: "openai-chatgpt"` only: `reasoning.effort` sent with every request (for example
+    /// `low`). See [`drift_provider::DriftProviderConfig::reasoning_effort`].
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
+
+    /// Model calls one user turn may make before drift pauses; `0` is unlimited. See
+    /// [`drift_provider::DriftProviderConfig::max_generations_per_turn`].
+    #[serde(default)]
+    pub max_generations_per_turn: Option<u32>,
 }
 
 impl ProviderConfig {
@@ -634,6 +644,12 @@ pub struct CompactionDefaults {
     /// Compaction summary shape. Default `structured`.
     #[serde(default)]
     pub summary_style: SummaryStyle,
+    /// Working-context ceiling in tokens. When set below the model's `context_window`, the
+    /// thresholds above are measured against this instead, so a very large window is not filled
+    /// before compaction runs. Every model call resends the whole context, so each token kept in
+    /// it is billed again on every later call. Unset measures against the full window.
+    #[serde(default)]
+    pub max_context_tokens: Option<u64>,
 }
 
 fn default_compaction_enabled() -> bool {
@@ -665,6 +681,7 @@ impl Default for CompactionDefaults {
             auto_compact_threshold: default_auto_compact_threshold(),
             auto_compact_warn_threshold: default_auto_compact_warn_threshold(),
             summary_style: SummaryStyle::default(),
+            max_context_tokens: None,
         }
     }
 }
@@ -689,6 +706,8 @@ pub struct CompactionOverride {
     pub auto_compact_warn_threshold: Option<f32>,
     #[serde(default)]
     pub summary_style: Option<SummaryStyle>,
+    #[serde(default)]
+    pub max_context_tokens: Option<u64>,
 }
 
 /// Resolved, concrete compaction policy for one provider — the merge of the
@@ -704,6 +723,20 @@ pub struct CompactionConfig {
     pub auto_compact_threshold: f32,
     pub auto_compact_warn_threshold: f32,
     pub summary_style: SummaryStyle,
+    pub max_context_tokens: Option<u64>,
+}
+
+impl CompactionConfig {
+    /// The token count the compaction thresholds are measured against: the working budget when it
+    /// is smaller than the model's window, otherwise the window. `0` when neither is known.
+    pub fn effective_context_window(&self, context_window: u64) -> u64 {
+        match self.max_context_tokens {
+            Some(budget) if budget > 0 && (context_window == 0 || budget < context_window) => {
+                budget
+            }
+            _ => context_window,
+        }
+    }
 }
 
 impl Default for CompactionConfig {
@@ -717,6 +750,7 @@ impl Default for CompactionConfig {
             auto_compact_threshold: d.auto_compact_threshold,
             auto_compact_warn_threshold: d.auto_compact_warn_threshold,
             summary_style: d.summary_style,
+            max_context_tokens: d.max_context_tokens,
         }
     }
 }
@@ -886,6 +920,9 @@ impl DriftConfig {
                 .and_then(|o| o.auto_compact_warn_threshold)
                 .unwrap_or(global.auto_compact_warn_threshold),
             summary_style: over.and_then(|o| o.summary_style).unwrap_or(global.summary_style),
+            max_context_tokens: over
+                .and_then(|o| o.max_context_tokens)
+                .or(global.max_context_tokens),
         }
     }
 
@@ -1094,6 +1131,14 @@ impl DriftConfig {
         if let Some(path) = provider_entry.and_then(|p| p.chatgpt_auth_path.clone()) {
             config = config.with_chatgpt_auth_path(path);
         }
+        if let Some(effort) = provider_entry.and_then(|p| p.reasoning_effort.clone()) {
+            drift_provider::DriftProviderConfig::validate_reasoning_effort(&effort)
+                .map_err(|e| format!("provider {provider_name:?}: {e}"))?;
+            config = config.with_reasoning_effort(effort);
+        }
+        if let Some(limit) = provider_entry.and_then(|p| p.max_generations_per_turn) {
+            config = config.with_max_generations_per_turn(limit);
+        }
         if let Some((key, max_concurrency)) = self.resolve_concurrency(provider_name) {
             config = config.with_concurrency(key, max_concurrency);
         }
@@ -1269,6 +1314,73 @@ providers:
         assert!(config.stream_include_usage);
         assert!(config.flatten_tool_messages);
         assert_eq!(config.requires_reasoning_content, Some(true));
+    }
+
+    #[test]
+    fn quota_controls_parse_and_apply_for_a_chatgpt_provider() {
+        let yaml = r#"
+compaction:
+  max_context_tokens: 400000
+providers:
+  cg:
+    type: openai-chatgpt
+    model: gpt-5
+    reasoning_effort: low
+    max_generations_per_turn: 40
+  plain:
+    type: openai-chatgpt
+    model: gpt-5
+    compaction:
+      max_context_tokens: 250000
+  off:
+    type: openai-chatgpt
+    model: gpt-5
+    max_generations_per_turn: 0
+"#;
+        let cfg = parse(yaml);
+        let build = |n: &str| {
+            cfg.build_provider_config_for_named_provider(n, None, None, None, &[]).unwrap()
+        };
+        assert_eq!(build("cg").reasoning_effort.as_deref(), Some("low"));
+        assert_eq!(build("cg").effective_max_generations_per_turn(), Some(40));
+        assert_eq!(build("plain").reasoning_effort, None);
+        assert_eq!(
+            build("plain").effective_max_generations_per_turn(),
+            Some(drift_provider::DriftProviderConfig::DEFAULT_CHATGPT_GENERATIONS_PER_TURN),
+            "a subscription is capped unless the user says otherwise"
+        );
+        assert_eq!(build("off").effective_max_generations_per_turn(), None);
+        assert_eq!(cfg.resolve_compaction("cg").max_context_tokens, Some(400_000));
+        assert_eq!(cfg.resolve_compaction("plain").max_context_tokens, Some(250_000));
+    }
+
+    #[test]
+    fn only_a_chatgpt_provider_gets_a_default_generation_budget() {
+        let cfg = parse("providers:\n  a:\n    type: anthropic\n    model: m\n");
+        let config =
+            cfg.build_provider_config_for_named_provider("a", None, None, None, &[]).unwrap();
+        assert_eq!(config.effective_max_generations_per_turn(), None);
+    }
+
+    #[test]
+    fn a_malformed_reasoning_effort_is_rejected_at_startup_with_the_provider_named() {
+        let cfg = parse(
+            "providers:\n  cg:\n    type: openai-chatgpt\n    model: m\n    reasoning_effort: \"low\\nx\"\n",
+        );
+        let err =
+            cfg.build_provider_config_for_named_provider("cg", None, None, None, &[]).unwrap_err();
+        assert!(err.contains("cg") && err.contains("reasoning_effort"), "{err}");
+    }
+
+    #[test]
+    fn the_effective_window_is_the_smaller_of_budget_and_model_window() {
+        let with = |m| CompactionConfig { max_context_tokens: m, ..CompactionConfig::default() };
+        assert_eq!(with(None).effective_context_window(1_000), 1_000);
+        assert_eq!(with(Some(400)).effective_context_window(1_000), 400);
+        assert_eq!(with(Some(5_000)).effective_context_window(1_000), 1_000);
+        assert_eq!(with(Some(400)).effective_context_window(0), 400);
+        assert_eq!(with(Some(0)).effective_context_window(1_000), 1_000);
+        assert_eq!(with(None).effective_context_window(0), 0);
     }
 
     #[test]

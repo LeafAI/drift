@@ -309,6 +309,10 @@ pub struct GenerateResponse {
     /// Anthropic client to distinguish warmup (Haiku) from primary (Sonnet).
     #[serde(default)]
     pub model_used: Option<String>,
+    /// Opaque provider reasoning state (for example encrypted Responses reasoning items) that
+    /// must accompany this turn's tool calls when they are sent back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_replay: Option<drift_core::ProviderReplay>,
 }
 
 /// Per-turn token usage. `total()` is defined as cache_read + cache_creation +
@@ -395,6 +399,8 @@ pub enum StreamDelta {
     Text(String),
     /// A chunk of model reasoning / thinking.
     Reasoning(String),
+    /// Provider made progress without user-visible text (for example tool arguments).
+    Activity,
 }
 
 /// Common wrapper for creating aisdk Tool from execute function and metadata.
@@ -1086,9 +1092,53 @@ pub struct DriftProviderConfig {
     /// [`crate::chatgpt_auth::default_auth_path`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chatgpt_auth_path: Option<String>,
+
+    /// `provider_type: "openai-chatgpt"` only: the `reasoning.effort` sent with every request
+    /// (for example `low`, `medium`, `high`). Unset sends nothing and the model's own default
+    /// applies. Reasoning is output you are billed for, so this is the main quota control.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+
+    /// Model calls one user turn may make before drift pauses and asks the user to continue.
+    /// Every call resends the whole conversation. `0` means unlimited; unset uses
+    /// [`Self::DEFAULT_CHATGPT_GENERATIONS_PER_TURN`] for `openai-chatgpt` and no limit elsewhere.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_generations_per_turn: Option<u32>,
 }
 
 impl DriftProviderConfig {
+    /// A subscription is a shared quota, so a runaway tool loop is capped by default.
+    pub const DEFAULT_CHATGPT_GENERATIONS_PER_TURN: u32 = 150;
+
+    /// The per-turn model-call ceiling in force, `None` when unlimited.
+    pub fn effective_max_generations_per_turn(&self) -> Option<u32> {
+        match self.max_generations_per_turn {
+            Some(0) => None,
+            Some(n) => Some(n),
+            None if self.provider_type == "openai-chatgpt" => {
+                Some(Self::DEFAULT_CHATGPT_GENERATIONS_PER_TURN)
+            }
+            None => None,
+        }
+    }
+
+    /// Rejects an effort value the request body could not carry. The backend owns the list of
+    /// accepted names (it has grown over time), so only the shape is checked here.
+    pub fn validate_reasoning_effort(effort: &str) -> Result<(), String> {
+        let ok = !effort.is_empty()
+            && effort.len() <= 32
+            && effort
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-');
+        if ok {
+            Ok(())
+        } else {
+            Err(format!(
+                "reasoning_effort {effort:?} must be 1-32 characters of a-z, 0-9, '-' or '_' (for example \"low\" or \"high\")"
+            ))
+        }
+    }
+
     /// Creates a new DriftProviderConfig with the minimal required fields.
     pub fn new(provider_type: impl Into<String>, model: impl Into<String>) -> Self {
         Self {
@@ -1111,6 +1161,8 @@ impl DriftProviderConfig {
             concurrency_key: None,
             max_concurrency: 0,
             chatgpt_auth_path: None,
+            reasoning_effort: None,
+            max_generations_per_turn: None,
         }
     }
 
@@ -1198,6 +1250,18 @@ impl DriftProviderConfig {
     pub fn with_concurrency(mut self, key: impl Into<String>, max_concurrency: u32) -> Self {
         self.concurrency_key = Some(key.into());
         self.max_concurrency = max_concurrency;
+        self
+    }
+
+    /// See [`Self::reasoning_effort`]'s doc.
+    pub fn with_reasoning_effort(mut self, effort: impl Into<String>) -> Self {
+        self.reasoning_effort = Some(effort.into());
+        self
+    }
+
+    /// See [`Self::max_generations_per_turn`]'s doc.
+    pub fn with_max_generations_per_turn(mut self, limit: u32) -> Self {
+        self.max_generations_per_turn = Some(limit);
         self
     }
 
@@ -1465,7 +1529,8 @@ impl DriftProvider {
             None => chatgpt_auth::default_auth_path()?,
         };
 
-        let mut client = ChatGptClient::new(base_url, config.model.clone(), auth_path);
+        let mut client = ChatGptClient::new(base_url, config.model.clone(), auth_path)
+            .with_reasoning_effort(config.reasoning_effort.clone());
         if let Some(ref url) = config.http_proxy {
             client = client.with_http_proxy(url.clone());
         }
@@ -1929,6 +1994,7 @@ impl DriftProvider {
         let usage = Some(token_usage_from_aisdk(&aisdk_usage, input_includes_cached));
 
         Ok(GenerateResponse {
+            provider_replay: None,
             text,
             tool_calls,
             tool_results,
@@ -2034,6 +2100,7 @@ impl DriftProvider {
         }
 
         Ok(GenerateResponse {
+            provider_replay: None,
             text,
             tool_calls,
             tool_results,
@@ -2113,7 +2180,7 @@ impl DriftProvider {
                     |delta| async move {
                         match delta {
                             StreamDelta::Text(t) => Some(Ok(t)),
-                            StreamDelta::Reasoning(_) => None,
+                            StreamDelta::Reasoning(_) | StreamDelta::Activity => None,
                         }
                     },
                 );

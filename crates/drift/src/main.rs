@@ -21,11 +21,16 @@ pub mod claude_import;
 pub mod client_tool_invoker;
 pub mod config;
 pub mod debug_proxy;
+mod followup;
+mod generation_watch;
 pub mod log_writer;
+mod loop_diagnostics;
 pub mod memory_tools;
 pub mod plugin_invoke;
 pub mod plugin_manager;
 pub mod provider_set;
+#[cfg(test)]
+mod quota_regression;
 pub mod run;
 pub mod shell_escape;
 pub mod slash;
@@ -33,6 +38,7 @@ pub mod slash;
 pub(crate) mod supervisor;
 pub mod tool_diff;
 mod usage;
+mod usage_diagnostics;
 #[cfg(feature = "multiuser")]
 pub(crate) mod worker;
 pub mod ws_access;

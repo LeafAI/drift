@@ -664,6 +664,7 @@ impl AnthropicNativeClient {
             .is_some_and(|r| r == "end_turn" || r == "stop_sequence");
 
         GenerateResponse {
+            provider_replay: None,
             text,
             tool_calls,
             tool_results: Vec::new(),
@@ -898,6 +899,7 @@ impl AnthropicNativeClient {
                         open_tool = Some((id, name, String::new()));
                     }
                     Some(SseDelta::ToolInputJson(partial)) => {
+                        let _ = sink.send(crate::StreamDelta::Activity);
                         if let Some((_, _, ref mut json)) = open_tool {
                             json.push_str(&partial);
                         }
@@ -937,6 +939,7 @@ impl AnthropicNativeClient {
         }
 
         Ok(GenerateResponse {
+            provider_replay: None,
             text,
             tool_calls,
             tool_results: Vec::new(),
@@ -2309,6 +2312,7 @@ event: content_block_stop\ndata: {}\n\n";
             vec![
                 crate::StreamDelta::Reasoning("reason".into()),
                 crate::StreamDelta::Text("hi".into()),
+                crate::StreamDelta::Activity,
             ]
         );
     }

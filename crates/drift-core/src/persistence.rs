@@ -238,7 +238,15 @@ pub enum StoredMessage {
     /// for the same reason as [`StoredMessage::ToolCall`] — otherwise a resumed
     /// reasoning-model session orphans the following `tool` results (HTTP 400).
     #[serde(rename = "reasoned_tool_call")]
-    ReasonedToolCall { text: String, reasoning: String, tool_calls: Vec<StoredToolCall> },
+    ReasonedToolCall {
+        text: String,
+        reasoning: String,
+        tool_calls: Vec<StoredToolCall>,
+        /// Opaque provider reasoning state for this turn. Absent in sessions written before
+        /// replay existed, which load unchanged.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        replay: Option<crate::ProviderReplay>,
+    },
     #[serde(rename = "tool")]
     Tool {
         tool_name: String,
@@ -295,7 +303,7 @@ impl From<&Message> for StoredMessage {
                     text,
                     reasoning,
                     tool_calls,
-                    ..
+                    extensions,
                 } => {
                     if tool_calls.is_empty() {
                         StoredMessage::Assistant {
@@ -314,6 +322,8 @@ impl From<&Message> for StoredMessage {
                                     input: c.input.clone(),
                                 })
                                 .collect(),
+                            replay: Some(extensions.get::<crate::ProviderReplay>().clone())
+                                .filter(|r| !r.is_empty()),
                         }
                     }
                 }
@@ -379,7 +389,11 @@ impl StoredMessage {
                     None,
                 ))
             }
-            StoredMessage::ReasonedToolCall { text, reasoning, tool_calls } => {
+            StoredMessage::ReasonedToolCall { text, reasoning, tool_calls, replay } => {
+                let extensions = aisdk::extensions::Extensions::default();
+                if let Some(replay) = replay {
+                    extensions.insert(replay.clone());
+                }
                 let calls = tool_calls
                     .iter()
                     .map(|c| {
@@ -394,7 +408,7 @@ impl StoredMessage {
                         reasoning: reasoning.clone(),
                         text: text.clone(),
                         tool_calls: calls,
-                        extensions: Default::default(),
+                        extensions,
                     },
                     None,
                 ))
@@ -2080,6 +2094,60 @@ mod tests {
             Message::Tool(t) => assert_eq!(t.tool.id, tool_call_id),
             _ => panic!("expected Tool result at index 2"),
         }
+    }
+
+    fn reasoned_turn_with(replay: Option<crate::ProviderReplay>) -> Message {
+        let mut call = ToolCallInfo::new("f");
+        call.id("call-1");
+        call.input(serde_json::json!({}));
+        let extensions = aisdk::extensions::Extensions::default();
+        if let Some(r) = replay {
+            extensions.insert(r);
+        }
+        Message::Assistant(AssistantMessage::new(
+            LanguageModelResponseContentType::ReasonedResponse {
+                reasoning: String::new(),
+                text: String::new(),
+                tool_calls: vec![call],
+                extensions,
+            },
+            None,
+        ))
+    }
+
+    fn replay_of(msg: &Message) -> Option<crate::ProviderReplay> {
+        match msg {
+            Message::Assistant(a) => match &a.content {
+                LanguageModelResponseContentType::ReasonedResponse { extensions, .. } => {
+                    Some(extensions.get::<crate::ProviderReplay>().clone())
+                        .filter(|r| !r.is_empty())
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn provider_reasoning_replay_survives_save_and_load() {
+        let replay = crate::ProviderReplay {
+            provider: "openai-chatgpt".into(),
+            model: "m".into(),
+            items: vec![serde_json::json!({"type": "reasoning", "encrypted_content": "abc"})],
+        };
+        let stored = StoredMessage::from(&reasoned_turn_with(Some(replay.clone())));
+        let json = serde_json::to_string(&stored).unwrap();
+        let loaded: StoredMessage = serde_json::from_str(&json).unwrap();
+        assert_eq!(replay_of(&loaded.to_aisdk_message()), Some(replay));
+    }
+
+    #[test]
+    fn sessions_written_before_replay_existed_still_load() {
+        let old = r#"{"role":"reasoned_tool_call","text":"","reasoning":"r","tool_calls":[{"tool_name":"f","tool_call_id":"c","input":{}}]}"#;
+        let loaded: StoredMessage = serde_json::from_str(old).unwrap();
+        assert_eq!(replay_of(&loaded.to_aisdk_message()), None);
+        let json = serde_json::to_string(&StoredMessage::from(&reasoned_turn_with(None))).unwrap();
+        assert!(!json.contains("replay"), "no replay means no field on disk: {json}");
     }
 
     #[test]

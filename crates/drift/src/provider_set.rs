@@ -209,6 +209,7 @@ async fn apply_provider_set(
     // provider-type-based default -- correct here for the same reason it's
     // correct as the fallback everywhere else.
     let requires_reasoning_content = config.effective_requires_reasoning_content();
+    let max_generations_per_turn = config.effective_max_generations_per_turn();
     let provider = DriftProvider::new(config)?;
     let api_key_suffix = mask_api_key_suffix(Some(&params.api_key));
     state.provider_overrides.lock().await.insert(
@@ -218,6 +219,7 @@ async fn apply_provider_set(
             model: params.model.clone(),
             api_key_suffix,
             requires_reasoning_content,
+            max_generations_per_turn,
         },
     );
     info!(

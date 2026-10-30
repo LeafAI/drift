@@ -329,9 +329,44 @@ pub struct SessionManager {
     /// Created lazily per session, never removed, same lifetime rationale
     /// as `turn_locks`.
     persist_locks: Arc<RwLock<HashMap<SessionId, Arc<tokio::sync::Mutex<()>>>>>,
+    /// Runtime-only report batches, shared by clones. Registration is synchronous so a
+    /// spawned waiter cannot miss a report merely because its task has not been polled.
+    pending_followups: Arc<std::sync::Mutex<std::collections::HashSet<SessionId>>>,
 }
 
 impl SessionManager {
+    /// Marks a report batch before spawning its follow-up task.
+    /// Call only after the report is appended to history. A snapshot that lands between the
+    /// append and this call leaves one redundant follow-up (bounded, one generation); marking
+    /// earlier would instead let that snapshot clear the marker without seeing the report and
+    /// lose the follow-up, which is worse.
+    pub fn mark_pending_followup(&self, session_id: &SessionId) {
+        let mut pending = self.pending_followups.lock().unwrap_or_else(|poisoned| {
+            tracing::warn!("recovering poisoned pending follow-up registry");
+            poisoned.into_inner()
+        });
+        pending.insert(session_id.clone());
+    }
+
+    /// Claims all reports registered so far. Call only while holding this session's turn guard.
+    /// Reports registered after this claim form the next batch, even while a turn is running.
+    pub fn take_pending_followup(&self, session_id: &SessionId) -> bool {
+        let mut pending = self.pending_followups.lock().unwrap_or_else(|poisoned| {
+            tracing::warn!("recovering poisoned pending follow-up registry");
+            poisoned.into_inner()
+        });
+        pending.remove(session_id)
+    }
+
+    /// Takes model input and consumes the pending batch under one read lock, so a report is
+    /// either in this snapshot (marker cleared) or appended later (marker kept).
+    pub async fn messages_for_generation(&self, id: &SessionId) -> Result<Vec<Message>, CoreError> {
+        let sessions = self.sessions.read().await;
+        let session = sessions.get(id).ok_or_else(|| CoreError::SessionNotFound(id.0.clone()))?;
+        self.take_pending_followup(id);
+        Ok(session.messages.clone())
+    }
+
     pub fn new() -> Self {
         Self {
             sessions: Arc::new(RwLock::new(HashMap::new())),
@@ -342,6 +377,7 @@ impl SessionManager {
             delegation_counters: Arc::new(RwLock::new(HashMap::new())),
             turn_locks: Arc::new(RwLock::new(HashMap::new())),
             persist_locks: Arc::new(RwLock::new(HashMap::new())),
+            pending_followups: Arc::default(),
         }
     }
 
@@ -355,6 +391,7 @@ impl SessionManager {
             delegation_counters: Arc::new(RwLock::new(HashMap::new())),
             turn_locks: Arc::new(RwLock::new(HashMap::new())),
             persist_locks: Arc::new(RwLock::new(HashMap::new())),
+            pending_followups: Arc::default(),
         }
     }
 
@@ -719,13 +756,33 @@ impl SessionManager {
         id: &SessionId,
         messages: Vec<Message>,
     ) -> Result<(), CoreError> {
+        self.append_messages(id, messages, false).await
+    }
+
+    /// Appends a background report and marks it pending in one step, under the same lock a
+    /// generation snapshot takes. A turn therefore either sees the report and consumes the
+    /// marker, or does not see it and leaves the marker for the follow-up.
+    pub async fn add_background_report(
+        &self,
+        id: &SessionId,
+        message: Message,
+    ) -> Result<(), CoreError> {
+        self.append_messages(id, vec![message], true).await
+    }
+
+    async fn append_messages(
+        &self,
+        id: &SessionId,
+        messages: Vec<Message>,
+        mark_followup: bool,
+    ) -> Result<(), CoreError> {
         if messages.is_empty() {
             return Ok(());
         }
         // Held across both the in-memory mutation and the disk write below
-        // (not just the write itself) so two concurrent `add_messages` calls
-        // for this session can never persist their snapshots out of order --
-        // see `persist_guard`'s and `persist_blocking`'s docs.
+        // (not just the write itself) so two concurrent appends for this session can never
+        // persist their snapshots out of order -- see `persist_guard`'s and `persist_blocking`'s
+        // docs.
         let persist_guard = self.persist_guard(id).await;
         let _held = persist_guard.lock().await;
 
@@ -739,6 +796,9 @@ impl SessionManager {
                 session.compactable.push(true);
                 session.message_times.push(now);
             }
+            if mark_followup {
+                self.mark_pending_followup(id);
+            }
             session.store.clone().map(|store| {
                 (
                     store,
@@ -748,9 +808,8 @@ impl SessionManager {
                 )
             })
         };
-        // The in-memory append above is already visible to every other
-        // caller; persisting it to disk happens after `self.sessions` is
-        // released (and off the async runtime thread) -- see
+        // The in-memory append above is already visible to every other caller; persisting it
+        // happens after `self.sessions` is released (and off the async runtime thread) -- see
         // `persist_blocking`'s doc for why.
         if let Some((store, messages, compactable, times)) = snapshot {
             Self::persist_blocking(move || store.save_messages(&messages, &compactable, &times))
@@ -2088,6 +2147,7 @@ impl Clone for SessionManager {
             delegation_counters: Arc::clone(&self.delegation_counters),
             turn_locks: Arc::clone(&self.turn_locks),
             persist_locks: Arc::clone(&self.persist_locks),
+            pending_followups: Arc::clone(&self.pending_followups),
         }
     }
 }

@@ -500,6 +500,10 @@ pub struct ServerState {
     /// message stays malformed in history until compacted away or the
     /// session ends.
     pub requires_reasoning_content_field: bool,
+    /// Model calls one user turn may make before pausing (`None` = unlimited). Resolved from the
+    /// startup provider's config; see
+    /// [`drift_provider::DriftProviderConfig::effective_max_generations_per_turn`].
+    pub max_generations_per_turn: Option<u32>,
     /// Default wall-clock timeout applied to every tool/MCP call in the ACP
     /// tool-calling loop (`config.rs`'s `tool_timeout_seconds`, default 30s).
     /// This is a floor, not a hard cap -- see
@@ -577,6 +581,9 @@ pub(crate) struct SessionProviderOverride {
     /// [`AcpServer::effective_requires_reasoning_content`] for the actual
     /// per-session resolution this field exists to support.
     pub requires_reasoning_content: bool,
+    /// This override's own per-turn model-call ceiling; see
+    /// [`ServerState::max_generations_per_turn`].
+    pub max_generations_per_turn: Option<u32>,
 }
 
 /// Map of session id -> that session's `provider/set` override, if any.
@@ -654,6 +661,16 @@ pub(crate) fn project_layout() -> String {
 /// Creates a Text ContentBlock from a string.
 pub(crate) fn create_text_content_block(text: String) -> ContentBlock {
     ContentBlock::Text(TextContent::new(text))
+}
+
+/// What the user is told when a turn stops at its model-call budget. Every call resends the whole
+/// conversation, so a long tool loop is the fastest way through a subscription's quota.
+fn generation_budget_message(limit: u32) -> String {
+    format!(
+        "Paused after {limit} model calls in this turn to protect your quota. Send any message \
+         (for example \"continue\") to carry on, or raise `max_generations_per_turn` for this \
+         provider in config.yaml (0 removes the limit)."
+    )
 }
 
 /// One-shot prompt sent when a no-tool-call turn ends with open plan items
@@ -1572,6 +1589,7 @@ impl AcpServer {
         let api_key_suffix = mask_api_key_suffix(provider_config.api_key.as_deref());
         let requires_reasoning_content_field =
             provider_config.effective_requires_reasoning_content();
+        let max_generations_per_turn = provider_config.effective_max_generations_per_turn();
         let provider = DriftProvider::new(provider_config)?;
         let acp_binding = AcpBinding::with_shared(Arc::new(session_manager.clone()));
 
@@ -1602,6 +1620,7 @@ impl AcpServer {
             tool_result_max_inline_bytes,
             hooks,
             requires_reasoning_content_field,
+            max_generations_per_turn,
             default_tool_timeout,
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -2396,7 +2415,7 @@ impl AcpServer {
                 StoredMessage::ToolCall { tool_name, tool_call_id, input } => {
                     send(Self::replay_tool_call_update(&tool_name, &tool_call_id, input));
                 }
-                StoredMessage::ReasonedToolCall { text, reasoning, tool_calls } => {
+                StoredMessage::ReasonedToolCall { text, reasoning, tool_calls, .. } => {
                     if !reasoning.is_empty() {
                         send(SessionUpdate::AgentThoughtChunk(ContentChunk::new(
                             create_text_content_block(reasoning),
@@ -3623,6 +3642,7 @@ impl AcpServer {
                     };
 
                     match delta {
+                        Some(drift_provider::StreamDelta::Activity) => continue,
                         Some(drift_provider::StreamDelta::Reasoning(r)) => {
                             thinking.push_str(&r);
                             // Reset the debounce: flush only once the model goes
@@ -3935,6 +3955,7 @@ impl AcpServer {
         // Consecutive generation timeouts. Reset on any completed generation.
         // Caps the retry-on-timeout loop so a persistently slow/stuck provider
         // can't spin forever when the plan still has open items.
+        let mut diagnostics = crate::loop_diagnostics::LoopDiagnostics::new(&session_id.0);
         let mut consecutive_timeouts: u32 = 0;
         const MAX_CONSECUTIVE_TIMEOUTS: u32 = 3;
         // Consecutive HTTP 429 rejections, reset by any completed generation.
@@ -3958,14 +3979,24 @@ impl AcpServer {
         // Spill policy for oversized tool results: computed once per turn, the
         // session's outputs dir is stable for the turn's lifetime.
         let spill = ToolResultSpill::for_session(&state, session_id).await;
+        let generation_budget = Self::effective_max_generations_per_turn(&state, session_id).await;
         loop {
+            if let Some(limit) = generation_budget
+                && diagnostics.counts.generation_iterations >= u64::from(limit)
+            {
+                tracing::warn!(
+                    session = %session_id.0,
+                    limit,
+                    "turn paused: per-turn model-call budget reached"
+                );
+                return Ok(generation_budget_message(limit));
+            }
+            diagnostics.counts.generation_iterations += 1;
             // Opt-in per-request window (`/nudge plan-not-empty:<sec>`): while
-            // the plan has open items, a generation that returns nothing within
-            // the window is cancelled (dropping the timed-out future aborts the
-            // in-flight request) and the configured prompt is sent as a fresh
-            // query instead. The window re-arms on every iteration with no
-            // retry cap, matching the other nudge conditions, and while armed
-            // it takes precedence over `turn_timeout` for the wrapped call.
+            // the plan has open items, a generation with no text/reasoning progress within
+            // the window is cancelled. Progress resets the timer; three consecutive silent
+            // attempts stop the loop. This inactivity window takes precedence over the
+            // ordinary total-generation timeout.
             let nudge_window = match state
                 .session_manager
                 .get_nudge(session_id, drift_core::NudgeCondition::PlanNotEmpty)
@@ -3985,20 +4016,36 @@ impl AcpServer {
             // if the plan still has open items we re-query to keep working;
             // only a user cancel stops a turn with work remaining.
             let result = if let Some((window, prompt)) = nudge_window {
-                match tokio::time::timeout(
+                match crate::generation_watch::until_idle(
                     window,
-                    Self::generate_with_compaction(&state, session_id, &stream_sink, &usage_sink),
+                    stream_sink.as_ref(),
+                    |progress| {
+                        Self::generate_with_compaction_progress(
+                            &state,
+                            session_id,
+                            progress,
+                            &usage_sink,
+                        )
+                    },
                 )
                 .await
                 {
-                    Ok(result) => {
+                    Some(result) => {
                         consecutive_timeouts = 0;
                         result
                     }
-                    Err(_) => {
+                    None => {
+                        diagnostics.counts.inactivity_timeouts += 1;
+                        consecutive_timeouts += 1;
+                        if consecutive_timeouts >= MAX_CONSECUTIVE_TIMEOUTS {
+                            return Ok(format!(
+                                "(Response generation stopped after {MAX_CONSECUTIVE_TIMEOUTS} consecutive inactivity timeouts; plan items remain open.)"
+                            ));
+                        }
+                        tokio::time::sleep(transient_backoff(consecutive_timeouts)).await;
                         tracing::warn!(
                             "LLM generation for session {} produced no response within {:?}; \
-                             cancelling it and re-prompting with the plan-not-empty nudge",
+                             cancelling it after inactivity and re-prompting with the plan-not-empty nudge",
                             session_id.0,
                             window
                         );
@@ -4006,6 +4053,7 @@ impl AcpServer {
                             .session_manager
                             .add_message(session_id, Message::User(prompt.into()))
                             .await?;
+                        diagnostics.counts.nudge_continuations += 1;
                         continue; // re-query the LLM with the nudge prompt
                     }
                 }
@@ -4028,6 +4076,7 @@ impl AcpServer {
                                 result
                             }
                             Err(_) => {
+                                diagnostics.counts.inactivity_timeouts += 1;
                                 consecutive_timeouts += 1;
                                 let has_open =
                                     state.session_manager.has_open_plan_items(session_id).await;
@@ -4092,6 +4141,7 @@ impl AcpServer {
                     if drift_provider::is_transient(pe)
                         && consecutive_transients < MAX_TRANSIENT_RETRIES =>
                 {
+                    diagnostics.counts.transient_retries += 1;
                     consecutive_transients += 1;
                     let backoff = transient_backoff(consecutive_transients);
                     tracing::warn!(
@@ -4156,6 +4206,7 @@ impl AcpServer {
                     if !rate_limited {
                         return Err(err);
                     }
+                    diagnostics.counts.rate_limit_retries += 1;
                     consecutive_rate_limits += 1;
                     tracing::warn!(
                         "Provider rate-limited session {} (HTTP 429, {} consecutive): {}",
@@ -4178,6 +4229,7 @@ impl AcpServer {
                                 .session_manager
                                 .add_message(session_id, Message::User(nudge.prompt.into()))
                                 .await?;
+                            diagnostics.counts.nudge_continuations += 1;
                             continue; // re-query the LLM
                         }
                         None => return Err(err),
@@ -4232,71 +4284,12 @@ impl AcpServer {
             // inline). Each gets a refusal result in its original position.
             let (permitted_calls, refused_results) =
                 Self::split_policy_refused(&state, &response.tool_calls);
+            diagnostics.record_usage(response.usage.as_ref());
             let refused_calls = response.tool_calls.len() - permitted_calls.len();
             let (special_calls, normal_calls): (Vec<ToolCall>, Vec<ToolCall>) =
                 permitted_calls.into_iter().partition(|tc| drift_tools::is_special_tool(&tc.name));
 
             if special_calls.is_empty() && normal_calls.is_empty() && refused_calls == 0 {
-                // Opt-in nudge (`/nudge`): the LLM ended a turn without tool
-                // calls — if the session has a plan-not-empty nudge configured
-                // and the plan still has open items, send the configured prompt
-                // and re-query, repeating on every consecutive stall. (The
-                // `429` nudge reacts to provider errors above, never to a
-                // model that stopped calling tools.)
-                if let Some(nudge) = state
-                    .session_manager
-                    .get_nudge(session_id, drift_core::NudgeCondition::PlanNotEmpty)
-                    .await
-                    && state.session_manager.has_open_plan_items(session_id).await
-                {
-                    state
-                        .session_manager
-                        .add_message(session_id, Message::User(nudge.prompt.into()))
-                        .await?;
-                    continue; // re-query the LLM
-                }
-
-                // Opt-in one-shot continuation (`/nudge plan-not-empty-once`):
-                // drift cannot tell a model that simply lost track of its
-                // plan from one legitimately waiting on the user (e.g. a
-                // confirmation), so this re-prompts at most once per turn,
-                // explicitly inviting the model to say so if it's waiting on
-                // purpose, rather than silently ending with work left undone.
-                // Disabled unless the user explicitly configures it -- with
-                // no `/nudge` set up, a stalled turn simply ends.
-                if !default_plan_continuation_used
-                    && state
-                        .session_manager
-                        .get_nudge(session_id, drift_core::NudgeCondition::PlanNotEmptyOnce)
-                        .await
-                        .is_some()
-                    && state.session_manager.has_open_plan_items(session_id).await
-                {
-                    default_plan_continuation_used = true;
-                    state
-                        .session_manager
-                        .add_message(
-                            session_id,
-                            Message::User(DEFAULT_PLAN_CONTINUATION_PROMPT.into()),
-                        )
-                        .await?;
-                    continue; // re-query the LLM, once
-                }
-
-                // `Stop` hooks: the turn is about to end with no more tool
-                // calls queued and no nudge configured to keep it going. A
-                // hook `deny` (Claude Code's exit-2/`block` contract) means
-                // "don't stop yet" -- reuse the same nudge-continuation
-                // mechanism as `/nudge plan-not-empty` to re-query with the
-                // hook's reason as a fresh user message, rather than ending.
-                if let Some(reason) = run_stop_hook(&state.hooks, session_id).await {
-                    state
-                        .session_manager
-                        .add_message(session_id, Message::User(reason.into()))
-                        .await?;
-                    continue; // re-query the LLM per the hook's request
-                }
-
                 // A response with no text, no reasoning, no tool calls AND no
                 // usage almost certainly means the provider stream produced
                 // zero parseable events (e.g. an SSE framing mismatch) — a
@@ -4356,6 +4349,69 @@ impl AcpServer {
                         session_id.0,
                         e
                     );
+                }
+
+                // Opt-in nudge (`/nudge`): the LLM ended a turn without tool
+                // calls — if the session has a plan-not-empty nudge configured
+                // and the plan still has open items, send the configured prompt
+                // and re-query, repeating on every consecutive stall. (The
+                // `429` nudge reacts to provider errors above, never to a
+                // model that stopped calling tools.)
+                if let Some(nudge) = state
+                    .session_manager
+                    .get_nudge(session_id, drift_core::NudgeCondition::PlanNotEmpty)
+                    .await
+                    && state.session_manager.has_open_plan_items(session_id).await
+                {
+                    state
+                        .session_manager
+                        .add_message(session_id, Message::User(nudge.prompt.into()))
+                        .await?;
+                    diagnostics.counts.nudge_continuations += 1;
+                    continue; // re-query the LLM
+                }
+
+                // Opt-in one-shot continuation (`/nudge plan-not-empty-once`):
+                // drift cannot tell a model that simply lost track of its
+                // plan from one legitimately waiting on the user (e.g. a
+                // confirmation), so this re-prompts at most once per turn,
+                // explicitly inviting the model to say so if it's waiting on
+                // purpose, rather than silently ending with work left undone.
+                // Disabled unless the user explicitly configures it -- with
+                // no `/nudge` set up, a stalled turn simply ends.
+                if !default_plan_continuation_used
+                    && state
+                        .session_manager
+                        .get_nudge(session_id, drift_core::NudgeCondition::PlanNotEmptyOnce)
+                        .await
+                        .is_some()
+                    && state.session_manager.has_open_plan_items(session_id).await
+                {
+                    default_plan_continuation_used = true;
+                    state
+                        .session_manager
+                        .add_message(
+                            session_id,
+                            Message::User(DEFAULT_PLAN_CONTINUATION_PROMPT.into()),
+                        )
+                        .await?;
+                    diagnostics.counts.nudge_continuations += 1;
+                    continue; // re-query the LLM, once
+                }
+
+                // `Stop` hooks: the turn is about to end with no more tool
+                // calls queued and no nudge configured to keep it going. A
+                // hook `deny` (Claude Code's exit-2/`block` contract) means
+                // "don't stop yet" -- reuse the same nudge-continuation
+                // mechanism as `/nudge plan-not-empty` to re-query with the
+                // hook's reason as a fresh user message, rather than ending.
+                if let Some(reason) = run_stop_hook(&state.hooks, session_id).await {
+                    state
+                        .session_manager
+                        .add_message(session_id, Message::User(reason.into()))
+                        .await?;
+                    diagnostics.counts.stop_hook_continuations += 1;
+                    continue; // re-query the LLM per the hook's request
                 }
 
                 return Ok(response.text);
@@ -4646,6 +4702,7 @@ impl AcpServer {
                 &response.tool_calls,
                 response.reasoning_content.as_deref(),
                 Self::effective_requires_reasoning_content(&state, session_id).await,
+                response.provider_replay.as_ref(),
             );
             turn_messages.extend(tool_results.iter().map(Self::create_tool_message));
             state.session_manager.add_messages(session_id, turn_messages).await?;
@@ -5260,6 +5317,7 @@ impl AcpServer {
                     // `SessionProviderOverride::requires_reasoning_content`'s
                     // doc for the corruption this prevents.
                     let requires_reasoning_content = config.effective_requires_reasoning_content();
+                    let max_generations_per_turn = config.effective_max_generations_per_turn();
                     let provider = match DriftProvider::new(config) {
                         Ok(provider) => {
                             Arc::new(Mutex::new(provider)) as Arc<Mutex<dyn TextGenerator>>
@@ -5277,6 +5335,7 @@ impl AcpServer {
                             model,
                             api_key_suffix,
                             requires_reasoning_content,
+                            max_generations_per_turn,
                         },
                     );
                 }
@@ -5601,6 +5660,9 @@ impl AcpServer {
 
             let turn_lock = state.session_manager.turn_guard(&session_id).await;
             let turn_guard = turn_lock.lock().await;
+            if !crate::followup::claim(&state.session_manager, &session_id) {
+                return;
+            }
 
             let cancel_token = CancelToken::default();
             let registered = {
@@ -6200,7 +6262,7 @@ impl AcpServer {
             // entirely if a real prompt is already queued behind it).
             if let Err(e) = state
                 .session_manager
-                .add_message(
+                .add_background_report(
                     &session_id,
                     Message::User(format!("[background task {task_id}] {summary}").into()),
                 )
@@ -6407,7 +6469,10 @@ impl AcpServer {
             if final_status != drift_core::BackgroundTaskStatus::Cancelled {
                 if let Err(e) = state
                     .session_manager
-                    .add_message(&parent_session_id, Message::User(final_summary.clone().into()))
+                    .add_background_report(
+                        &parent_session_id,
+                        Message::User(final_summary.clone().into()),
+                    )
                     .await
                 {
                     tracing::warn!(
@@ -6531,6 +6596,18 @@ impl AcpServer {
         match state.provider_overrides.lock().await.get(&session_id.0) {
             Some(over) => over.provider.clone(),
             None => state.provider.clone(),
+        }
+    }
+
+    /// The per-turn model-call ceiling of `session_id`'s currently effective provider, resolved
+    /// like [`Self::effective_provider`]: a `provider/set` or `delegate` override wins.
+    pub(crate) async fn effective_max_generations_per_turn(
+        state: &ServerState,
+        session_id: &DriftSessionId,
+    ) -> Option<u32> {
+        match state.provider_overrides.lock().await.get(&session_id.0) {
+            Some(over) => over.max_generations_per_turn,
+            None => state.max_generations_per_turn,
         }
     }
 
@@ -7012,6 +7089,7 @@ impl AcpServer {
         tool_calls: &[ToolCall],
         reasoning_content: Option<&str>,
         requires_reasoning_content: bool,
+        replay: Option<&drift_core::ProviderReplay>,
     ) -> Vec<Message> {
         // Builds a ToolCallInfo, defaulting non-object arguments to `{}`:
         // MCP tools can produce null inputs (e.g. contexts__status with no
@@ -7032,7 +7110,8 @@ impl AcpServer {
         // `reasoning_content` field at all. A thinking-mode provider treats
         // that as malformed regardless of whether this turn reasoned, so
         // such providers always take the `ReasonedResponse` branch instead.
-        let use_simple_shape = !has_reasoning && !requires_reasoning_content;
+        let replay = replay.filter(|r| !r.is_empty());
+        let use_simple_shape = !has_reasoning && !requires_reasoning_content && replay.is_none();
 
         // A single plain tool call stays the simple `ToolCall` variant; text
         // (when present) precedes it as its own message. Anthropic-side
@@ -7082,12 +7161,20 @@ impl AcpServer {
         // assistant's `reasoning_content` to be replayed alongside its tool
         // calls — without it the continuation fails with HTTP 400
         // ("reasoning_content in the thinking mode must be passed back").
+        //
+        // A provider's own reasoning state for this turn (`replay`) rides along in the message's
+        // extensions, so the next call of the same turn can send it back instead of paying for
+        // the model to reason again.
+        let extensions = aisdk::extensions::Extensions::default();
+        if let Some(replay) = replay {
+            extensions.insert(replay.clone());
+        }
         vec![Message::Assistant(aisdk::core::AssistantMessage {
             content: LanguageModelResponseContentType::ReasonedResponse {
                 reasoning: reasoning_content.unwrap_or_default().to_string(),
                 text: text.to_string(),
                 tool_calls: tool_calls.iter().map(to_info).collect(),
-                extensions: aisdk::extensions::Extensions::default(),
+                extensions,
             },
             usage: None,
         })]
@@ -7484,6 +7571,16 @@ impl AcpServer {
         tool_list
     }
 
+    async fn generate_with_compaction_progress(
+        state: &ServerState,
+        session_id: &DriftSessionId,
+        progress: tokio::sync::mpsc::UnboundedSender<drift_provider::StreamDelta>,
+        usage_sink: &Option<tokio::sync::mpsc::UnboundedSender<SessionNotification>>,
+    ) -> AcpServerResult<drift_provider::GenerateResponse> {
+        let streaming = ServerState { stream: true, ..state.clone() };
+        Self::generate_with_compaction(&streaming, session_id, &Some(progress), usage_sink).await
+    }
+
     pub(crate) async fn generate_with_compaction(
         state: &ServerState,
         session_id: &DriftSessionId,
@@ -7494,7 +7591,7 @@ impl AcpServer {
 
         let ctx = Self::make_session_context(state, session_id).await;
         let tool_list = Self::build_llm_tool_list(state, None, ctx).await;
-        let mut messages = state.session_manager.get_messages(session_id).await?;
+        let mut messages = state.session_manager.messages_for_generation(session_id).await?;
 
         let mut last_err = match Self::call_provider_logged(
             state,
@@ -7562,14 +7659,15 @@ impl AcpServer {
         session_id: &DriftSessionId,
         usage_sink: &Option<tokio::sync::mpsc::UnboundedSender<SessionNotification>>,
     ) {
-        if !state.compaction.auto_compact || state.context_window == 0 {
+        let window = state.compaction.effective_context_window(state.context_window);
+        if !state.compaction.auto_compact || window == 0 {
             return;
         }
         let last_context_tokens = match state.session_manager.get_session(session_id).await {
             Ok(s) => s.last_context_tokens,
             Err(_) => return,
         };
-        let ratio = last_context_tokens as f32 / state.context_window as f32;
+        let ratio = last_context_tokens as f32 / window as f32;
 
         if ratio >= state.compaction.auto_compact_threshold {
             let keep = std::cmp::max(2, state.compaction.keep_recent_messages);
@@ -7803,7 +7901,14 @@ impl AcpServer {
                     let mut seq: u64 = 0;
                     while let Some(delta) = interposer_rx.recv().await {
                         seq += 1;
+                        if matches!(delta, drift_provider::StreamDelta::Activity) {
+                            if forward_to.send(delta).is_err() {
+                                break;
+                            }
+                            continue;
+                        }
                         let (delta_type, content) = match &delta {
+                            drift_provider::StreamDelta::Activity => continue,
                             drift_provider::StreamDelta::Text(t) => ("text_delta", t.clone()),
                             drift_provider::StreamDelta::Reasoning(r) => {
                                 ("reasoning_delta", r.clone())
@@ -7830,7 +7935,13 @@ impl AcpServer {
             None => (None, None),
         };
 
-        let result = Self::call_provider(state, session_id, messages, tool_list, &interposer).await;
+        let diagnostic = crate::usage_diagnostics::GenerationDiagnostic::start(&session_id.0);
+        let result = tracing::Instrument::instrument(
+            Self::call_provider(state, session_id, messages, tool_list, &interposer),
+            diagnostic.span(),
+        )
+        .await;
+        diagnostic.finish(&result);
 
         // Drop the interposer sender so the forwarding task drains and exits.
         drop(interposer);
@@ -8369,6 +8480,7 @@ impl AcpServer {
                 &response.tool_calls,
                 response.reasoning_content.as_deref(),
                 Self::effective_requires_reasoning_content(state, session_id).await,
+                response.provider_replay.as_ref(),
             );
             turn_messages.extend(tool_results.iter().map(Self::create_tool_message));
             state.session_manager.add_messages(session_id, turn_messages).await?;
@@ -8716,6 +8828,7 @@ pub(crate) mod tests_support {
         let provider: Arc<Mutex<dyn TextGenerator>> =
             Arc::new(Mutex::new(drift_provider::MockProvider::new(vec![
                 drift_provider::GenerateResponse {
+                    provider_replay: None,
                     text: "ok".to_string(),
                     tool_calls: vec![],
                     tool_results: vec![],
@@ -8748,6 +8861,7 @@ pub(crate) mod tests_support {
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             requires_reasoning_content_field: false,
+            max_generations_per_turn: None,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -8942,6 +9056,7 @@ mod tests {
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             requires_reasoning_content_field: false,
+            max_generations_per_turn: None,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -9017,6 +9132,7 @@ mod tests {
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             requires_reasoning_content_field: false,
+            max_generations_per_turn: None,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -9101,6 +9217,7 @@ mod tests {
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             requires_reasoning_content_field: false,
+            max_generations_per_turn: None,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -9192,6 +9309,7 @@ mod tests {
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             requires_reasoning_content_field: false,
+            max_generations_per_turn: None,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -9277,6 +9395,7 @@ mod tests {
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             requires_reasoning_content_field: false,
+            max_generations_per_turn: None,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -9337,6 +9456,7 @@ mod tests {
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             requires_reasoning_content_field: false,
+            max_generations_per_turn: None,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -9359,6 +9479,7 @@ mod tests {
         let provider = QueueProvider { results: std::sync::Mutex::new(q) };
 
         let compaction = CompactionConfig {
+            max_context_tokens: None,
             enabled: true,
             keep_recent_messages: 1,
             max_rounds: 2,
@@ -9384,6 +9505,104 @@ mod tests {
         );
     }
 
+    fn prose_compaction(max_context_tokens: Option<u64>) -> CompactionConfig {
+        CompactionConfig {
+            max_context_tokens,
+            enabled: true,
+            keep_recent_messages: 1,
+            max_rounds: 2,
+            auto_compact: true,
+            auto_compact_threshold: 0.9,
+            auto_compact_warn_threshold: 0.7,
+            summary_style: crate::config::SummaryStyle::Prose,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_working_context_budget_compacts_long_before_a_huge_window_fills() {
+        use drift_core::compaction::COMPACTION_MARKER;
+        let compacted = |msgs: &[Message]| {
+            msgs.iter()
+                .any(|m| matches!(m, Message::User(u) if u.content.starts_with(COMPACTION_MARKER)))
+        };
+        let queue = || {
+            let mut q = std::collections::VecDeque::new();
+            q.push_back(Ok(ok_text("SUMMARY")));
+            q.push_back(Ok(ok_text("final answer")));
+            QueueProvider { results: std::sync::Mutex::new(q) }
+        };
+
+        // 95 tokens of a 10_000-token window is 1%: nothing to do without a budget ...
+        let (state, sid) =
+            state_with_context_usage(queue(), prose_compaction(None), 10_000, 95).await;
+        let manager = state.session_manager.clone();
+        let out =
+            AcpServer::run_tool_calling_loop(state, &sid, None, None, None, None).await.unwrap();
+        assert_eq!(out, "SUMMARY", "no compaction ran, so the first reply is the answer");
+        assert!(!compacted(&manager.get_messages(&sid).await.unwrap()));
+
+        // ... but 95 of a 100-token working budget is 95%, so it compacts first.
+        let (state, sid) =
+            state_with_context_usage(queue(), prose_compaction(Some(100)), 10_000, 95).await;
+        let manager = state.session_manager.clone();
+        let out =
+            AcpServer::run_tool_calling_loop(state, &sid, None, None, None, None).await.unwrap();
+        assert_eq!(out, "final answer");
+        assert!(compacted(&manager.get_messages(&sid).await.unwrap()));
+    }
+
+    fn calls_a_missing_tool() -> GenerateResponse {
+        GenerateResponse {
+            tool_calls: vec![ToolCall {
+                name: "no_such_tool".into(),
+                arguments: serde_json::json!({}),
+                id: Some("c".into()),
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_runaway_tool_loop_stops_at_the_per_turn_model_call_budget() {
+        // Exactly three responses are queued: a fourth model call would panic on the empty queue.
+        let queue = (0..3).map(|_| Ok(calls_a_missing_tool())).collect();
+        let provider = QueueProvider { results: std::sync::Mutex::new(queue) };
+        let (mut state, sid) =
+            state_with_context_usage(provider, prose_compaction(None), 0, 0).await;
+        state.max_generations_per_turn = Some(3);
+
+        let out =
+            AcpServer::run_tool_calling_loop(state, &sid, None, None, None, None).await.unwrap();
+        assert!(out.contains("Paused after 3 model calls"), "{out}");
+        assert!(out.contains("max_generations_per_turn"), "tells the user how to lift it: {out}");
+    }
+
+    #[tokio::test]
+    async fn the_per_turn_budget_does_not_cut_a_turn_that_finishes_within_it() {
+        let mut queue: std::collections::VecDeque<_> =
+            (0..2).map(|_| Ok(calls_a_missing_tool())).collect();
+        queue.push_back(Ok(ok_text("done")));
+        let provider = QueueProvider { results: std::sync::Mutex::new(queue) };
+        let (mut state, sid) =
+            state_with_context_usage(provider, prose_compaction(None), 0, 0).await;
+        state.max_generations_per_turn = Some(3);
+        let out =
+            AcpServer::run_tool_calling_loop(state, &sid, None, None, None, None).await.unwrap();
+        assert_eq!(out, "done");
+    }
+
+    #[tokio::test]
+    async fn no_budget_means_the_loop_is_not_limited() {
+        let mut queue: std::collections::VecDeque<_> =
+            (0..200).map(|_| Ok(calls_a_missing_tool())).collect();
+        queue.push_back(Ok(ok_text("done")));
+        let provider = QueueProvider { results: std::sync::Mutex::new(queue) };
+        let (state, sid) = state_with_context_usage(provider, prose_compaction(None), 0, 0).await;
+        let out =
+            AcpServer::run_tool_calling_loop(state, &sid, None, None, None, None).await.unwrap();
+        assert_eq!(out, "done");
+    }
+
     #[tokio::test]
     async fn proactive_compaction_below_threshold_does_not_mutate_history() {
         let mut q = std::collections::VecDeque::new();
@@ -9391,6 +9610,7 @@ mod tests {
         let provider = QueueProvider { results: std::sync::Mutex::new(q) };
 
         let compaction = CompactionConfig {
+            max_context_tokens: None,
             enabled: true,
             keep_recent_messages: 1,
             max_rounds: 2,
@@ -9427,6 +9647,7 @@ mod tests {
         let provider = QueueProvider { results: std::sync::Mutex::new(q) };
 
         let compaction = CompactionConfig {
+            max_context_tokens: None,
             enabled: true,
             keep_recent_messages: 1,
             max_rounds: 2,
@@ -9457,6 +9678,7 @@ mod tests {
         let provider = QueueProvider { results: std::sync::Mutex::new(q) };
 
         let compaction = CompactionConfig {
+            max_context_tokens: None,
             enabled: true,
             keep_recent_messages: 1,
             max_rounds: 2,
@@ -9522,8 +9744,13 @@ mod tests {
             arguments: serde_json::json!({ "city": "NYC" }),
             id: Some("call-abc".to_string()),
         }];
-        let messages =
-            AcpServer::create_assistant_tool_call_messages("Let me check.", &calls, None, false);
+        let messages = AcpServer::create_assistant_tool_call_messages(
+            "Let me check.",
+            &calls,
+            None,
+            false,
+            None,
+        );
 
         // One text message + one tool-call message.
         assert_eq!(messages.len(), 2);
@@ -9548,7 +9775,8 @@ mod tests {
             arguments: serde_json::json!({}),
             id: Some("call-1".to_string()),
         }];
-        let messages = AcpServer::create_assistant_tool_call_messages("", &calls, None, false);
+        let messages =
+            AcpServer::create_assistant_tool_call_messages("", &calls, None, false, None);
         // Empty text must not produce a stray empty assistant text message.
         assert_eq!(messages.len(), 1);
     }
@@ -9573,7 +9801,8 @@ mod tests {
                 id: Some("call-b".to_string()),
             },
         ];
-        let messages = AcpServer::create_assistant_tool_call_messages("", &calls, None, false);
+        let messages =
+            AcpServer::create_assistant_tool_call_messages("", &calls, None, false, None);
         assert_eq!(messages.len(), 1, "parallel calls must be one message");
         match &messages[0] {
             Message::Assistant(a) => match &a.content {
@@ -9609,8 +9838,13 @@ mod tests {
                 id: Some("c2".to_string()),
             },
         ];
-        let messages =
-            AcpServer::create_assistant_tool_call_messages("checking both", &calls, None, false);
+        let messages = AcpServer::create_assistant_tool_call_messages(
+            "checking both",
+            &calls,
+            None,
+            false,
+            None,
+        );
         assert_eq!(messages.len(), 1);
         match &messages[0] {
             Message::Assistant(a) => match &a.content {
@@ -9638,6 +9872,7 @@ mod tests {
             &calls,
             Some("The user wants jvm files, so I will glob."),
             false,
+            None,
         );
 
         // Reasoning collapses text + tool calls into a single assistant message.
@@ -9663,6 +9898,37 @@ mod tests {
     }
 
     #[test]
+    fn a_provider_replay_forces_the_message_shape_that_can_carry_it() {
+        let calls = vec![ToolCall {
+            name: "t".into(),
+            arguments: serde_json::json!({}),
+            id: Some("c1".into()),
+        }];
+        let replay = drift_core::ProviderReplay {
+            provider: "p".into(),
+            model: "m".into(),
+            items: vec![serde_json::json!({"type": "reasoning", "encrypted_content": "x"})],
+        };
+        let with =
+            AcpServer::create_assistant_tool_call_messages("", &calls, None, false, Some(&replay));
+        assert_eq!(with.len(), 1);
+        match &with[0] {
+            Message::Assistant(a) => match &a.content {
+                LanguageModelResponseContentType::ReasonedResponse { extensions, .. } => {
+                    assert_eq!(*extensions.get::<drift_core::ProviderReplay>(), replay);
+                }
+                other => panic!("expected ReasonedResponse, got {other:?}"),
+            },
+            other => panic!("expected assistant, got {other:?}"),
+        }
+        let without = AcpServer::create_assistant_tool_call_messages("", &calls, None, false, None);
+        assert!(matches!(
+            &without[0],
+            Message::Assistant(a) if matches!(a.content, LanguageModelResponseContentType::ToolCall(_))
+        ));
+    }
+
+    #[test]
     fn requires_reasoning_content_forces_reasoned_response_even_without_reasoning() {
         // DeepSeek's thinking mode rejects a replayed assistant message that
         // omits `reasoning_content` entirely, even on a turn that produced
@@ -9675,7 +9941,7 @@ mod tests {
             arguments: serde_json::json!({ "city": "NYC" }),
             id: Some("call-dr1".to_string()),
         }];
-        let messages = AcpServer::create_assistant_tool_call_messages("", &calls, None, true);
+        let messages = AcpServer::create_assistant_tool_call_messages("", &calls, None, true, None);
 
         assert_eq!(messages.len(), 1, "must collapse into one ReasonedResponse message");
         match &messages[0] {
@@ -9704,7 +9970,8 @@ mod tests {
             arguments: serde_json::json!({ "city": "NYC" }),
             id: Some("call-dr2".to_string()),
         }];
-        let messages = AcpServer::create_assistant_tool_call_messages("", &calls, None, false);
+        let messages =
+            AcpServer::create_assistant_tool_call_messages("", &calls, None, false, None);
 
         assert_eq!(messages.len(), 1);
         match &messages[0] {
@@ -10984,6 +11251,7 @@ mod tests {
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             requires_reasoning_content_field: false,
+            max_generations_per_turn: None,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -11050,6 +11318,7 @@ mod tests {
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             requires_reasoning_content_field: false,
+            max_generations_per_turn: None,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -11116,6 +11385,7 @@ mod tests {
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             requires_reasoning_content_field: false,
+            max_generations_per_turn: None,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -11185,6 +11455,7 @@ mod tests {
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             requires_reasoning_content_field: false,
+            max_generations_per_turn: None,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -11253,6 +11524,7 @@ mod tests {
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             requires_reasoning_content_field: false,
+            max_generations_per_turn: None,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -11351,6 +11623,7 @@ mod tests {
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             requires_reasoning_content_field: false,
+            max_generations_per_turn: None,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -11481,6 +11754,7 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             requires_reasoning_content_field: false,
+            max_generations_per_turn: None,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -11534,6 +11808,7 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             requires_reasoning_content_field: false,
+            max_generations_per_turn: None,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -11630,6 +11905,7 @@ steps:
         state.provider_overrides.lock().await.insert(
             session_with_override.0.clone(),
             SessionProviderOverride {
+                max_generations_per_turn: None,
                 provider: Arc::new(Mutex::new(override_provider)) as Arc<Mutex<dyn TextGenerator>>,
                 model: "overridden-model".to_string(),
                 api_key_suffix: None,
@@ -11691,6 +11967,7 @@ steps:
         state.provider_overrides.lock().await.insert(
             session_with_override.0.clone(),
             SessionProviderOverride {
+                max_generations_per_turn: None,
                 provider: Arc::new(Mutex::new(override_provider)) as Arc<Mutex<dyn TextGenerator>>,
                 model: "overridden-model".to_string(),
                 api_key_suffix: None,
@@ -11835,6 +12112,7 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             requires_reasoning_content_field: false,
+            max_generations_per_turn: None,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -11884,6 +12162,7 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             requires_reasoning_content_field: false,
+            max_generations_per_turn: None,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -11955,6 +12234,7 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             requires_reasoning_content_field: false,
+            max_generations_per_turn: None,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -12153,6 +12433,7 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             requires_reasoning_content_field: false,
+            max_generations_per_turn: None,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -12269,6 +12550,7 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             requires_reasoning_content_field: false,
+            max_generations_per_turn: None,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -12401,6 +12683,7 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             requires_reasoning_content_field: false,
+            max_generations_per_turn: None,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -12487,6 +12770,7 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             requires_reasoning_content_field: false,
+            max_generations_per_turn: None,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -12576,6 +12860,7 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             requires_reasoning_content_field: false,
+            max_generations_per_turn: None,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -12660,6 +12945,7 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             requires_reasoning_content_field: false,
+            max_generations_per_turn: None,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -12724,6 +13010,7 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             requires_reasoning_content_field: false,
+            max_generations_per_turn: None,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -12868,6 +13155,7 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             requires_reasoning_content_field: false,
+            max_generations_per_turn: None,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -13548,6 +13836,7 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             requires_reasoning_content_field: false,
+            max_generations_per_turn: None,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -13690,6 +13979,7 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             requires_reasoning_content_field: false,
+            max_generations_per_turn: None,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -13748,6 +14038,7 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             requires_reasoning_content_field: false,
+            max_generations_per_turn: None,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -15209,6 +15500,7 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: drift_tools::hooks_config::HooksConfig { hooks: hooks_map },
             requires_reasoning_content_field: false,
+            max_generations_per_turn: None,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -15385,6 +15677,7 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             requires_reasoning_content_field: false,
+            max_generations_per_turn: None,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -15768,6 +16061,7 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             requires_reasoning_content_field: false,
+            max_generations_per_turn: None,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -15828,6 +16122,7 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             requires_reasoning_content_field: false,
+            max_generations_per_turn: None,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -15880,6 +16175,7 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             requires_reasoning_content_field: false,
+            max_generations_per_turn: None,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -15931,6 +16227,7 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             requires_reasoning_content_field: false,
+            max_generations_per_turn: None,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -15985,6 +16282,7 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             requires_reasoning_content_field: false,
+            max_generations_per_turn: None,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -16101,6 +16399,7 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             requires_reasoning_content_field: false,
+            max_generations_per_turn: None,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -16160,6 +16459,7 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             requires_reasoning_content_field: false,
+            max_generations_per_turn: None,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -16220,6 +16520,7 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             requires_reasoning_content_field: false,
+            max_generations_per_turn: None,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -16282,6 +16583,7 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             requires_reasoning_content_field: false,
+            max_generations_per_turn: None,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -16341,6 +16643,7 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             requires_reasoning_content_field: false,
+            max_generations_per_turn: None,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -16395,6 +16698,7 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             requires_reasoning_content_field: false,
+            max_generations_per_turn: None,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -16437,6 +16741,7 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             requires_reasoning_content_field: false,
+            max_generations_per_turn: None,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -16473,6 +16778,7 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             requires_reasoning_content_field: false,
+            max_generations_per_turn: None,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -16524,6 +16830,7 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             requires_reasoning_content_field: false,
+            max_generations_per_turn: None,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -16566,6 +16873,7 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             requires_reasoning_content_field: false,
+            max_generations_per_turn: None,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -16672,6 +16980,7 @@ steps:
         registry.register("noop", CounterTool { counter: counter.clone() });
 
         let first = GenerateResponse {
+            provider_replay: None,
             text: String::new(),
             tool_calls: vec![ToolCall {
                 name: "noop".into(),
@@ -16717,6 +17026,7 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             requires_reasoning_content_field: false,
+            max_generations_per_turn: None,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -16753,6 +17063,7 @@ steps:
         // forwards the tool result without re-executing, then calls the
         // provider a second time to get `final_resp`.
         let first = GenerateResponse {
+            provider_replay: None,
             text: String::new(),
             tool_calls: vec![ToolCall {
                 name: "noop".into(),
@@ -16802,6 +17113,7 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             requires_reasoning_content_field: false,
+            max_generations_per_turn: None,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -16886,6 +17198,7 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             requires_reasoning_content_field: false,
+            max_generations_per_turn: None,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -16958,6 +17271,7 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             requires_reasoning_content_field: false,
+            max_generations_per_turn: None,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -17004,6 +17318,7 @@ steps:
         // without touching the registry, then calls the provider again to get
         // `final_resp`.
         let first = GenerateResponse {
+            provider_replay: None,
             text: String::new(),
             tool_calls: vec![ToolCall {
                 name: "file_read".into(),
@@ -17048,6 +17363,7 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             requires_reasoning_content_field: false,
+            max_generations_per_turn: None,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -17130,6 +17446,7 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             requires_reasoning_content_field: false,
+            max_generations_per_turn: None,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -17215,6 +17532,7 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             requires_reasoning_content_field: false,
+            max_generations_per_turn: None,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -17907,6 +18225,7 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             requires_reasoning_content_field: false,
+            max_generations_per_turn: None,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -17971,6 +18290,7 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             requires_reasoning_content_field: false,
+            max_generations_per_turn: None,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -18054,6 +18374,7 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             requires_reasoning_content_field: false,
+            max_generations_per_turn: None,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -18113,6 +18434,7 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             requires_reasoning_content_field: false,
+            max_generations_per_turn: None,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -18176,6 +18498,7 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             requires_reasoning_content_field: false,
+            max_generations_per_turn: None,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -18699,7 +19022,7 @@ steps:
             }]))) as Arc<Mutex<dyn TextGenerator>>;
         state
             .session_manager
-            .add_message(&session.id, Message::User("background completion".into()))
+            .add_background_report(&session.id, Message::User("background completion".into()))
             .await
             .unwrap();
 
@@ -18781,7 +19104,10 @@ steps:
         // 1. the background task finishes and appends its report (what spawn_web_crawl does) ...
         state
             .session_manager
-            .add_message(&session.id, Message::User("[background task 1] crawl finished".into()))
+            .add_background_report(
+                &session.id,
+                Message::User("[background task 1] crawl finished".into()),
+            )
             .await
             .unwrap();
         // 2. ... and asks for a follow-up, which queues behind the guard.
@@ -18828,7 +19154,7 @@ steps:
         })) as Arc<Mutex<dyn TextGenerator>>;
         state
             .session_manager
-            .add_message(&session.id, Message::User("[background task 1] done".into()))
+            .add_background_report(&session.id, Message::User("[background task 1] done".into()))
             .await
             .unwrap();
         AcpServer::spawn_followup_turn(state.clone(), session.id.clone(), Duration::ZERO);
@@ -18867,7 +19193,7 @@ steps:
         let held = lock.lock().await;
         state
             .session_manager
-            .add_message(&session.id, Message::User("[background task 1] done".into()))
+            .add_background_report(&session.id, Message::User("[background task 1] done".into()))
             .await
             .unwrap();
         AcpServer::spawn_followup_turn(state.clone(), session.id.clone(), Duration::ZERO);
@@ -19208,7 +19534,7 @@ steps:
             as Arc<Mutex<dyn TextGenerator>>;
         state
             .session_manager
-            .add_message(&session.id, Message::User("please delegate".into()))
+            .add_background_report(&session.id, Message::User("please delegate".into()))
             .await
             .unwrap();
 
@@ -19298,7 +19624,7 @@ steps:
             as Arc<Mutex<dyn TextGenerator>>;
         state
             .session_manager
-            .add_message(&session.id, Message::User("read it".into()))
+            .add_background_report(&session.id, Message::User("read it".into()))
             .await
             .unwrap();
 
@@ -19961,6 +20287,7 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             requires_reasoning_content_field: false,
+            max_generations_per_turn: None,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -20096,6 +20423,7 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             requires_reasoning_content_field: false,
+            max_generations_per_turn: None,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -20210,6 +20538,7 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             requires_reasoning_content_field: false,
+            max_generations_per_turn: None,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -20305,6 +20634,7 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             requires_reasoning_content_field: false,
+            max_generations_per_turn: None,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -20388,6 +20718,7 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             requires_reasoning_content_field: false,
+            max_generations_per_turn: None,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -20446,6 +20777,7 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             requires_reasoning_content_field: false,
+            max_generations_per_turn: None,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -20698,6 +21030,7 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             requires_reasoning_content_field: false,
+            max_generations_per_turn: None,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -20778,6 +21111,7 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             requires_reasoning_content_field: false,
+            max_generations_per_turn: None,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -20835,6 +21169,7 @@ steps:
         use drift_provider::{GenerateResponse, ToolCall};
 
         let first = GenerateResponse {
+            provider_replay: None,
             text: String::new(),
             tool_calls: vec![ToolCall {
                 name: "file_read".into(),
@@ -20885,6 +21220,7 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             requires_reasoning_content_field: false,
+            max_generations_per_turn: None,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -20931,6 +21267,7 @@ steps:
 
         let mcp_output = json!({ "pages": ["about:blank"] });
         let first = GenerateResponse {
+            provider_replay: None,
             text: String::new(),
             tool_calls: vec![ToolCall {
                 name: "contexts__execute_tool".into(),
@@ -20987,6 +21324,7 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             requires_reasoning_content_field: false,
+            max_generations_per_turn: None,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -21045,6 +21383,7 @@ steps:
         use drift_provider::{GenerateResponse, ToolCall};
 
         let first = GenerateResponse {
+            provider_replay: None,
             text: String::new(),
             tool_calls: vec![ToolCall {
                 name: "file_read".into(),
@@ -21098,6 +21437,7 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             requires_reasoning_content_field: false,
+            max_generations_per_turn: None,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -21196,6 +21536,7 @@ steps:
         // turn ends the turn because the condition no longer holds. This
         // proves nudging repeats (not once) and stops once the plan empties.
         let close = GenerateResponse {
+            provider_replay: None,
             text: String::new(),
             tool_calls: vec![ToolCall {
                 name: drift_tools::PLAN_TOOL_NAME.into(),
@@ -21267,6 +21608,7 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             requires_reasoning_content_field: false,
+            max_generations_per_turn: None,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -21337,6 +21679,7 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             requires_reasoning_content_field: false,
+            max_generations_per_turn: None,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -21413,6 +21756,7 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             requires_reasoning_content_field: false,
+            max_generations_per_turn: None,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -21631,6 +21975,7 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             requires_reasoning_content_field: false,
+            max_generations_per_turn: None,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -21717,6 +22062,7 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             requires_reasoning_content_field: false,
+            max_generations_per_turn: None,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -21756,6 +22102,7 @@ steps:
         // waits are 1s (total 2s), not 1s + 2s. The mid-turn success is a plan
         // `close` call, which keeps the same turn running.
         let close = GenerateResponse {
+            provider_replay: None,
             text: String::new(),
             tool_calls: vec![ToolCall {
                 name: drift_tools::PLAN_TOOL_NAME.into(),
@@ -21826,6 +22173,7 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             requires_reasoning_content_field: false,
+            max_generations_per_turn: None,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -21851,6 +22199,7 @@ steps:
     /// item 1 so the plan-not-empty condition stops holding.
     fn plan_close_response() -> GenerateResponse {
         GenerateResponse {
+            provider_replay: None,
             text: String::new(),
             tool_calls: vec![ToolCall {
                 name: drift_tools::PLAN_TOOL_NAME.into(),
@@ -21902,6 +22251,7 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             requires_reasoning_content_field: false,
+            max_generations_per_turn: None,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -21909,6 +22259,46 @@ steps:
             provider_overrides: Default::default(),
             config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn timeout_nudges_stop_after_three_silent_attempts() {
+        let queue = (0..3)
+            .map(|_| (Duration::from_secs(3600), Ok(ok_text("discarded"))))
+            .collect::<std::collections::VecDeque<_>>();
+        let provider = DelayedQueueProvider { results: std::sync::Mutex::new(queue) };
+        let manager = SessionManager::new();
+        let sid = manager.create_session("bounded nudge".into()).await.id;
+        manager
+            .apply_plan_op(
+                &sid,
+                drift_core::plan::PlanOp::Add { content: "unfinished".into(), order: None },
+            )
+            .await
+            .unwrap();
+        manager
+            .set_nudge(
+                &sid,
+                drift_core::NudgeConfig {
+                    condition: drift_core::NudgeCondition::PlanNotEmpty,
+                    prompt: "continue".into(),
+                    timeout_secs: Some(10),
+                },
+            )
+            .await;
+        let state = nudge_test_state(Arc::new(tokio::sync::Mutex::new(provider)), &manager);
+        let result =
+            AcpServer::run_tool_calling_loop(state, &sid, None, None, None, None).await.unwrap();
+        assert!(result.contains("3 consecutive inactivity timeouts"), "{result}");
+        assert!(manager.has_open_plan_items(&sid).await);
+        let messages = manager.get_messages(&sid).await.unwrap();
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|m| matches!(m, Message::User(u) if u.content == "continue"))
+                .count(),
+            2
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -22098,6 +22488,7 @@ steps:
         // Turn 1: provider returns a `plan` tool call with op=add, content="do X"
         // along with a pre-executed placeholder result (simulating aisdk behavior).
         let first = GenerateResponse {
+            provider_replay: None,
             text: String::new(),
             tool_calls: vec![ToolCall {
                 name: drift_tools::PLAN_TOOL_NAME.into(),
@@ -22118,6 +22509,7 @@ steps:
         // Turn 2: close the item (id 1) so no open items remain. This keeps
         // the test focused on interception + persistence.
         let close = GenerateResponse {
+            provider_replay: None,
             text: String::new(),
             tool_calls: vec![ToolCall {
                 name: drift_tools::PLAN_TOOL_NAME.into(),
@@ -22172,6 +22564,7 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             requires_reasoning_content_field: false,
+            max_generations_per_turn: None,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -22276,6 +22669,7 @@ steps:
         //   3. final turn returns text "done".
         let mut q = std::collections::VecDeque::new();
         q.push_back(Ok(GenerateResponse {
+            provider_replay: None,
             text: String::new(),
             tool_calls: vec![ToolCall {
                 name: drift_tools::COMPACT_TOOL_NAME.into(),
@@ -22341,6 +22735,7 @@ steps:
             tool_result_max_inline_bytes: crate::config::DEFAULT_TOOL_RESULT_MAX_INLINE_BYTES,
             hooks: Default::default(),
             requires_reasoning_content_field: false,
+            max_generations_per_turn: None,
             default_tool_timeout: Duration::from_secs(30),
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -22366,5 +22761,116 @@ steps:
             .iter()
             .any(|m| matches!(m, Message::User(u) if u.content == "u1" || u.content == "u2"));
         assert!(originals_gone, "summarized originals must be dropped from history");
+    }
+
+    fn tool_free_continuation_fixture() -> (ServerState, Arc<Mutex<MockProvider>>) {
+        let mock = Arc::new(Mutex::new(MockProvider::new(vec![
+            text_only_response("answer before continuation"),
+            text_only_response("final answer"),
+        ])));
+        let state = make_state_with_parts(
+            Arc::new(Mutex::new(mock.clone())),
+            Arc::new(ToolRegistry::new()),
+            Arc::new(McpClientManager::new()),
+        );
+        (state, mock)
+    }
+
+    async fn assert_tool_free_continuation_history(
+        state: ServerState,
+        mock: Arc<Mutex<MockProvider>>,
+        sid: DriftSessionId,
+        continuation: &str,
+    ) {
+        let manager = state.session_manager.clone();
+        let out =
+            AcpServer::run_tool_calling_loop(state, &sid, None, None, None, None).await.unwrap();
+        assert_eq!(out, "final answer");
+        let request = mock.lock().await.last_messages().cloned().unwrap();
+        let prior = request.iter().position(|message| {
+            matches!(message, Message::Assistant(a) if matches!(&a.content, LanguageModelResponseContentType::Text(t) if t == "answer before continuation"))
+        }).expect("next request must contain the prior assistant answer");
+        assert!(
+            matches!(&request[prior + 1], Message::User(u) if u.content == continuation),
+            "continuation must follow the saved assistant answer: {request:?}"
+        );
+        let saved = manager.get_messages(&sid).await.unwrap();
+        for answer in ["answer before continuation", "final answer"] {
+            assert_eq!(
+                saved.iter().filter(|message| {
+                    matches!(message, Message::Assistant(a) if matches!(&a.content, LanguageModelResponseContentType::Text(t) if t == answer))
+                }).count(),
+                1,
+                "each assistant answer must be saved exactly once: {saved:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn tool_free_answer_saved_before_plan_once_continuation() {
+        let (state, mock) = tool_free_continuation_fixture();
+        let sid = session_with_user_message(&state, "tool-free-plan-once-history").await;
+        state
+            .session_manager
+            .apply_plan_op(
+                &sid,
+                drift_core::plan::PlanOp::Add { content: "unfinished task".into(), order: None },
+            )
+            .await
+            .unwrap();
+        state
+            .session_manager
+            .set_nudge(
+                &sid,
+                drift_core::NudgeConfig {
+                    condition: drift_core::NudgeCondition::PlanNotEmptyOnce,
+                    prompt: DEFAULT_PLAN_CONTINUATION_PROMPT.into(),
+                    timeout_secs: None,
+                },
+            )
+            .await;
+        assert_tool_free_continuation_history(state, mock, sid, DEFAULT_PLAN_CONTINUATION_PROMPT)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn tool_free_answer_saved_before_stop_hook_continuation() {
+        let marker_dir = tempfile::tempdir().unwrap();
+        let marker = marker_dir.path().join("stop-ran");
+        let (base, mock) = tool_free_continuation_fixture();
+        let state = ServerState {
+            hooks: hooks_config_for(
+                "Stop",
+                None,
+                &format!(
+                    "cat >/dev/null; if [ ! -e '{}' ]; then touch '{}'; \
+                     echo 'finish the answer' >&2; exit 2; fi",
+                    marker.display(),
+                    marker.display(),
+                ),
+            ),
+            ..base
+        };
+        let sid = session_with_user_message(&state, "tool-free-stop-history").await;
+        assert_tool_free_continuation_history(state, mock, sid, "finish the answer").await;
+    }
+
+    #[tokio::test]
+    async fn tool_free_normal_answer_saved_exactly_once() {
+        let mock = MockProvider::new(vec![text_only_response("normal final answer")]);
+        let state = make_state_with_parts(
+            Arc::new(Mutex::new(mock)),
+            Arc::new(ToolRegistry::new()),
+            Arc::new(McpClientManager::new()),
+        );
+        let sid = session_with_user_message(&state, "tool-free-normal-history").await;
+        let manager = state.session_manager.clone();
+        let out =
+            AcpServer::run_tool_calling_loop(state, &sid, None, None, None, None).await.unwrap();
+        assert_eq!(out, "normal final answer");
+        let saved = manager.get_messages(&sid).await.unwrap();
+        assert_eq!(saved.iter().filter(|message| {
+            matches!(message, Message::Assistant(a) if matches!(&a.content, LanguageModelResponseContentType::Text(t) if t == "normal final answer"))
+        }).count(), 1);
     }
 }
