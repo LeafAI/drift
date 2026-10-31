@@ -504,6 +504,10 @@ pub struct ServerState {
     /// startup provider's config; see
     /// [`drift_provider::DriftProviderConfig::effective_max_generations_per_turn`].
     pub max_generations_per_turn: Option<u32>,
+    /// The startup provider's configuration, kept so `session/set_model` can rebuild the same
+    /// provider (type, credential, address) around a different model. `None` where no config
+    /// exists to rebuild from, which makes `session/set_model` answer with an error.
+    pub provider_config: Option<Arc<DriftProviderConfig>>,
     /// Default wall-clock timeout applied to every tool/MCP call in the ACP
     /// tool-calling loop (`config.rs`'s `tool_timeout_seconds`, default 30s).
     /// This is a floor, not a hard cap -- see
@@ -584,6 +588,9 @@ pub(crate) struct SessionProviderOverride {
     /// This override's own per-turn model-call ceiling; see
     /// [`ServerState::max_generations_per_turn`].
     pub max_generations_per_turn: Option<u32>,
+    /// The configuration this override's provider was built from, so `session/set_model` can
+    /// change only the model and keep everything else.
+    pub config: Arc<DriftProviderConfig>,
 }
 
 /// Map of session id -> that session's `provider/set` override, if any.
@@ -1590,6 +1597,7 @@ impl AcpServer {
         let requires_reasoning_content_field =
             provider_config.effective_requires_reasoning_content();
         let max_generations_per_turn = provider_config.effective_max_generations_per_turn();
+        let startup_config = Arc::new(provider_config.clone());
         let provider = DriftProvider::new(provider_config)?;
         let acp_binding = AcpBinding::with_shared(Arc::new(session_manager.clone()));
 
@@ -1621,6 +1629,7 @@ impl AcpServer {
             hooks,
             requires_reasoning_content_field,
             max_generations_per_turn,
+            provider_config: Some(startup_config),
             default_tool_timeout,
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -5318,6 +5327,7 @@ impl AcpServer {
                     // doc for the corruption this prevents.
                     let requires_reasoning_content = config.effective_requires_reasoning_content();
                     let max_generations_per_turn = config.effective_max_generations_per_turn();
+                    let override_config = Arc::new(config.clone());
                     let provider = match DriftProvider::new(config) {
                         Ok(provider) => {
                             Arc::new(Mutex::new(provider)) as Arc<Mutex<dyn TextGenerator>>
@@ -5336,6 +5346,7 @@ impl AcpServer {
                             api_key_suffix,
                             requires_reasoning_content,
                             max_generations_per_turn,
+                            config: override_config,
                         },
                     );
                 }
@@ -8840,6 +8851,7 @@ pub(crate) mod tests_support {
             ])));
         let session_manager = SessionManager::new();
         ServerState {
+            provider_config: None,
             provider,
             tool_registry: Arc::new(ToolRegistry::new()),
             mcp_client_manager: Arc::new(McpClientManager::new()),
@@ -9029,6 +9041,7 @@ mod tests {
         let sid = session.id;
         session_manager.add_message(&sid, Message::User("hi".into())).await.unwrap();
         let state = ServerState {
+            provider_config: None,
             provider: std::sync::Arc::new(tokio::sync::Mutex::new(provider))
                 as std::sync::Arc<tokio::sync::Mutex<dyn TextGenerator>>,
             tool_registry: std::sync::Arc::new(ToolRegistry::new()),
@@ -9105,6 +9118,7 @@ mod tests {
             session_manager.add_message(&sid, m).await.unwrap();
         }
         let state = ServerState {
+            provider_config: None,
             provider: std::sync::Arc::new(tokio::sync::Mutex::new(provider))
                 as std::sync::Arc<tokio::sync::Mutex<dyn TextGenerator>>,
             tool_registry: std::sync::Arc::new(ToolRegistry::new()),
@@ -9190,6 +9204,7 @@ mod tests {
         session_manager.set_message_compactable(&sid, 2, false).await.unwrap();
 
         let state = ServerState {
+            provider_config: None,
             provider: std::sync::Arc::new(tokio::sync::Mutex::new(provider))
                 as std::sync::Arc<tokio::sync::Mutex<dyn TextGenerator>>,
             tool_registry: std::sync::Arc::new(ToolRegistry::new()),
@@ -9282,6 +9297,7 @@ mod tests {
         }
 
         let state = ServerState {
+            provider_config: None,
             provider: std::sync::Arc::new(tokio::sync::Mutex::new(provider))
                 as std::sync::Arc<tokio::sync::Mutex<dyn TextGenerator>>,
             tool_registry: std::sync::Arc::new(ToolRegistry::new()),
@@ -9368,6 +9384,7 @@ mod tests {
         session_manager.add_message(&sid, Message::User(UserMessage::new("u1"))).await.unwrap();
 
         let state = ServerState {
+            provider_config: None,
             provider: std::sync::Arc::new(tokio::sync::Mutex::new(provider))
                 as std::sync::Arc<tokio::sync::Mutex<dyn TextGenerator>>,
             tool_registry: std::sync::Arc::new(ToolRegistry::new()),
@@ -9434,6 +9451,7 @@ mod tests {
         session_manager.add_token_usage(&sid, last_context_tokens, 0, 0, 0).await;
 
         let state = ServerState {
+            provider_config: None,
             provider: std::sync::Arc::new(tokio::sync::Mutex::new(provider))
                 as std::sync::Arc<tokio::sync::Mutex<dyn TextGenerator>>,
             tool_registry: std::sync::Arc::new(ToolRegistry::new()),
@@ -11230,6 +11248,7 @@ mod tests {
             Arc::new(tokio::sync::Mutex::new(mock));
 
         let state = ServerState {
+            provider_config: None,
             provider,
             tool_registry: Arc::new(ToolRegistry::new()),
             mcp_client_manager: Arc::new(McpClientManager::new()),
@@ -11297,6 +11316,7 @@ mod tests {
             Arc::new(tokio::sync::Mutex::new(mock));
 
         let state = ServerState {
+            provider_config: None,
             provider,
             tool_registry: Arc::new(ToolRegistry::new()),
             mcp_client_manager: Arc::new(McpClientManager::new()),
@@ -11364,6 +11384,7 @@ mod tests {
             Arc::new(tokio::sync::Mutex::new(mock));
 
         let state = ServerState {
+            provider_config: None,
             provider,
             tool_registry: Arc::new(ToolRegistry::new()),
             mcp_client_manager: Arc::new(McpClientManager::new()),
@@ -11434,6 +11455,7 @@ mod tests {
             Arc::new(tokio::sync::Mutex::new(mock));
 
         let state = ServerState {
+            provider_config: None,
             provider,
             tool_registry: Arc::new(ToolRegistry::new()),
             mcp_client_manager: Arc::new(McpClientManager::new()),
@@ -11503,6 +11525,7 @@ mod tests {
             Arc::new(tokio::sync::Mutex::new(mock));
 
         let state = ServerState {
+            provider_config: None,
             provider,
             tool_registry: Arc::new(ToolRegistry::new()),
             mcp_client_manager: Arc::new(McpClientManager::new()),
@@ -11602,6 +11625,7 @@ mod tests {
         tool_registry.register("mock_tool", MockTool);
 
         let state = ServerState {
+            provider_config: None,
             provider,
             tool_registry: Arc::new(tool_registry),
             mcp_client_manager: Arc::new(McpClientManager::new()),
@@ -11733,6 +11757,7 @@ steps:
             .await;
 
         let state = ServerState {
+            provider_config: None,
             provider,
             tool_registry: Arc::new(tool_registry),
             mcp_client_manager: Arc::new(McpClientManager::new()),
@@ -11787,6 +11812,7 @@ steps:
         let provider: Arc<tokio::sync::Mutex<dyn TextGenerator>> =
             Arc::new(tokio::sync::Mutex::new(mock));
         ServerState {
+            provider_config: None,
             provider,
             tool_registry: Arc::new(ToolRegistry::new()),
             mcp_client_manager: Arc::new(McpClientManager::new()),
@@ -11905,6 +11931,9 @@ steps:
         state.provider_overrides.lock().await.insert(
             session_with_override.0.clone(),
             SessionProviderOverride {
+                config: std::sync::Arc::new(drift_provider::DriftProviderConfig::new(
+                    "openai", "m",
+                )),
                 max_generations_per_turn: None,
                 provider: Arc::new(Mutex::new(override_provider)) as Arc<Mutex<dyn TextGenerator>>,
                 model: "overridden-model".to_string(),
@@ -11967,6 +11996,9 @@ steps:
         state.provider_overrides.lock().await.insert(
             session_with_override.0.clone(),
             SessionProviderOverride {
+                config: std::sync::Arc::new(drift_provider::DriftProviderConfig::new(
+                    "openai", "m",
+                )),
                 max_generations_per_turn: None,
                 provider: Arc::new(Mutex::new(override_provider)) as Arc<Mutex<dyn TextGenerator>>,
                 model: "overridden-model".to_string(),
@@ -12091,6 +12123,7 @@ steps:
             Arc::new(tokio::sync::Mutex::new(mock));
         let session_manager = make_session_manager();
         let state = ServerState {
+            provider_config: None,
             provider,
             tool_registry: Arc::new(ToolRegistry::new()),
             mcp_client_manager: Arc::new(McpClientManager::new()),
@@ -12141,6 +12174,7 @@ steps:
             Arc::new(tokio::sync::Mutex::new(mock));
         let session_manager = make_session_manager();
         let state = ServerState {
+            provider_config: None,
             provider,
             tool_registry: Arc::new(ToolRegistry::new()),
             mcp_client_manager: Arc::new(McpClientManager::new()),
@@ -12213,6 +12247,7 @@ steps:
             Arc::new(tokio::sync::Mutex::new(mock));
         let session_manager = make_session_manager();
         let state = ServerState {
+            provider_config: None,
             provider,
             tool_registry: Arc::new(ToolRegistry::new()),
             mcp_client_manager: Arc::new(McpClientManager::new()),
@@ -12412,6 +12447,7 @@ steps:
             Arc::new(tokio::sync::Mutex::new(mock));
 
         let state = ServerState {
+            provider_config: None,
             provider,
             tool_registry: Arc::new(ToolRegistry::new()),
             mcp_client_manager: Arc::new(McpClientManager::new()),
@@ -12529,6 +12565,7 @@ steps:
             Arc::new(tokio::sync::Mutex::new(mock));
 
         let state = ServerState {
+            provider_config: None,
             provider,
             tool_registry: Arc::new(ToolRegistry::new()),
             mcp_client_manager: Arc::new(McpClientManager::new()),
@@ -12662,6 +12699,7 @@ steps:
         tool_registry.register("forbidden_tool", ForbiddenTool);
 
         let state = ServerState {
+            provider_config: None,
             provider,
             tool_registry: Arc::new(tool_registry),
             mcp_client_manager: Arc::new(McpClientManager::new()),
@@ -12749,6 +12787,7 @@ steps:
             Arc::new(tokio::sync::Mutex::new(mock));
 
         let state = ServerState {
+            provider_config: None,
             provider,
             tool_registry: Arc::new(ToolRegistry::new()),
             mcp_client_manager: Arc::new(McpClientManager::new()),
@@ -12839,6 +12878,7 @@ steps:
             Arc::new(tokio::sync::Mutex::new(mock));
 
         let state = ServerState {
+            provider_config: None,
             provider,
             tool_registry: Arc::new(ToolRegistry::new()),
             mcp_client_manager: Arc::new(McpClientManager::new()),
@@ -12924,6 +12964,7 @@ steps:
             Arc::new(tokio::sync::Mutex::new(mock));
 
         let state = ServerState {
+            provider_config: None,
             provider,
             tool_registry: Arc::new(ToolRegistry::new()),
             mcp_client_manager: Arc::new(McpClientManager::new()),
@@ -12989,6 +13030,7 @@ steps:
             Arc::new(tokio::sync::Mutex::new(mock));
 
         let state = ServerState {
+            provider_config: None,
             provider,
             tool_registry: Arc::new(ToolRegistry::new()),
             mcp_client_manager: Arc::new(McpClientManager::new()),
@@ -13134,6 +13176,7 @@ steps:
             Arc::new(tokio::sync::Mutex::new(mock));
 
         let state = ServerState {
+            provider_config: None,
             provider,
             tool_registry: Arc::new(ToolRegistry::new()),
             mcp_client_manager: Arc::new(McpClientManager::new()),
@@ -13815,6 +13858,7 @@ steps:
         let mock_provider = MockProvider::new(vec![]);
         let provider: Arc<Mutex<dyn TextGenerator>> = Arc::new(Mutex::new(mock_provider));
         ServerState {
+            provider_config: None,
             provider,
             tool_registry: Arc::new(ToolRegistry::new()),
             mcp_client_manager: Arc::new(mock),
@@ -13958,6 +14002,7 @@ steps:
         let provider: Arc<Mutex<dyn TextGenerator>> =
             Arc::new(Mutex::new(MockProvider::new(vec![])));
         let state = ServerState {
+            provider_config: None,
             provider,
             tool_registry: Arc::new(registry),
             mcp_client_manager: Arc::new(mock),
@@ -14017,6 +14062,7 @@ steps:
         mcp_client_manager: Arc<dyn McpClientProvider + Send + Sync>,
     ) -> ServerState {
         ServerState {
+            provider_config: None,
             provider,
             tool_registry,
             mcp_client_manager,
@@ -15479,6 +15525,7 @@ steps:
         );
 
         let state = ServerState {
+            provider_config: None,
             provider: Arc::new(Mutex::new(provider)) as Arc<Mutex<dyn TextGenerator>>,
             tool_registry: Arc::new(ToolRegistry::new()),
             mcp_client_manager: Arc::new(McpClientManager::new()),
@@ -15656,6 +15703,7 @@ steps:
         let provider: Arc<Mutex<dyn TextGenerator>> =
             Arc::new(Mutex::new(MockProvider::new(vec![])));
         let state = ServerState {
+            provider_config: None,
             provider,
             tool_registry: Arc::new(ToolRegistry::new()),
             mcp_client_manager: Arc::clone(&mock) as Arc<dyn McpClientProvider + Send + Sync>,
@@ -16040,6 +16088,7 @@ steps:
         let provider: Arc<Mutex<dyn TextGenerator>> = Arc::new(Mutex::new(mock));
 
         let state = ServerState {
+            provider_config: None,
             provider,
             tool_registry: Arc::new(ToolRegistry::new()),
             mcp_client_manager: Arc::new(McpClientManager::new()),
@@ -16101,6 +16150,7 @@ steps:
         let provider: Arc<Mutex<dyn TextGenerator>> = Arc::new(Mutex::new(mock));
 
         let state = ServerState {
+            provider_config: None,
             provider,
             tool_registry: Arc::new(ToolRegistry::new()),
             mcp_client_manager: Arc::new(McpClientManager::new()),
@@ -16154,6 +16204,7 @@ steps:
         let provider: Arc<Mutex<dyn TextGenerator>> = Arc::new(Mutex::new(mock));
 
         let state = ServerState {
+            provider_config: None,
             provider,
             tool_registry: Arc::new(ToolRegistry::new()),
             mcp_client_manager: Arc::new(McpClientManager::new()),
@@ -16206,6 +16257,7 @@ steps:
         let provider: Arc<Mutex<dyn TextGenerator>> = Arc::new(Mutex::new(mock));
 
         let state = ServerState {
+            provider_config: None,
             provider,
             tool_registry: Arc::new(ToolRegistry::new()),
             mcp_client_manager: Arc::new(McpClientManager::new()),
@@ -16261,6 +16313,7 @@ steps:
         let provider: Arc<Mutex<dyn TextGenerator>> = Arc::new(Mutex::new(slow_mock));
 
         let state = ServerState {
+            provider_config: None,
             provider,
             tool_registry: Arc::new(ToolRegistry::new()),
             mcp_client_manager: Arc::new(McpClientManager::new()),
@@ -16378,6 +16431,7 @@ steps:
         let provider: Arc<Mutex<dyn TextGenerator>> = Arc::new(Mutex::new(mock));
 
         let state = ServerState {
+            provider_config: None,
             provider,
             tool_registry: Arc::new(ToolRegistry::new()),
             mcp_client_manager: Arc::new(McpClientManager::new()),
@@ -16438,6 +16492,7 @@ steps:
         let provider: Arc<Mutex<dyn TextGenerator>> = Arc::new(Mutex::new(mock));
 
         let state = ServerState {
+            provider_config: None,
             provider,
             tool_registry: Arc::new(ToolRegistry::new()),
             mcp_client_manager: Arc::new(McpClientManager::new()),
@@ -16499,6 +16554,7 @@ steps:
         let provider: Arc<Mutex<dyn TextGenerator>> = Arc::new(Mutex::new(mock));
 
         let state = ServerState {
+            provider_config: None,
             provider,
             tool_registry: Arc::new(ToolRegistry::new()),
             mcp_client_manager: Arc::new(McpClientManager::new()),
@@ -16562,6 +16618,7 @@ steps:
         tool_registry.register("mock_tool", MockTool);
 
         let state = ServerState {
+            provider_config: None,
             provider,
             tool_registry: Arc::new(tool_registry),
             mcp_client_manager: Arc::new(McpClientManager::new()),
@@ -16622,6 +16679,7 @@ steps:
         let provider: Arc<Mutex<dyn TextGenerator>> = Arc::new(Mutex::new(mock));
 
         let state = ServerState {
+            provider_config: None,
             provider,
             tool_registry: Arc::new(ToolRegistry::new()),
             mcp_client_manager: Arc::new(McpClientManager::new()),
@@ -16677,6 +16735,7 @@ steps:
     #[tokio::test]
     async fn test_pre_restore_session_no_create_when_not_on_disk() {
         let state = ServerState {
+            provider_config: None,
             provider: Arc::new(Mutex::new(MockProvider::new(vec![]))),
             tool_registry: Arc::new(ToolRegistry::new()),
             mcp_client_manager: Arc::new(McpClientManager::new()),
@@ -16720,6 +16779,7 @@ steps:
     #[tokio::test]
     async fn test_pre_restore_session_none_is_noop() {
         let state = ServerState {
+            provider_config: None,
             provider: Arc::new(Mutex::new(MockProvider::new(vec![]))),
             tool_registry: Arc::new(ToolRegistry::new()),
             mcp_client_manager: Arc::new(McpClientManager::new()),
@@ -16757,6 +16817,7 @@ steps:
     #[tokio::test]
     async fn test_pre_restore_session_skips_when_already_in_memory() {
         let state = ServerState {
+            provider_config: None,
             provider: Arc::new(Mutex::new(MockProvider::new(vec![]))),
             tool_registry: Arc::new(ToolRegistry::new()),
             mcp_client_manager: Arc::new(McpClientManager::new()),
@@ -16809,6 +16870,7 @@ steps:
     #[tokio::test]
     async fn test_session_loadable_false_for_unknown_id_and_does_not_create() {
         let state = ServerState {
+            provider_config: None,
             provider: Arc::new(Mutex::new(MockProvider::new(vec![]))),
             tool_registry: Arc::new(ToolRegistry::new()),
             mcp_client_manager: Arc::new(McpClientManager::new()),
@@ -16852,6 +16914,7 @@ steps:
     #[tokio::test]
     async fn test_session_loadable_true_for_in_memory_session() {
         let state = ServerState {
+            provider_config: None,
             provider: Arc::new(Mutex::new(MockProvider::new(vec![]))),
             tool_registry: Arc::new(ToolRegistry::new()),
             mcp_client_manager: Arc::new(McpClientManager::new()),
@@ -17005,6 +17068,7 @@ steps:
             Arc::new(tokio::sync::Mutex::new(mock));
 
         let state = ServerState {
+            provider_config: None,
             provider,
             tool_registry: Arc::new(registry),
             mcp_client_manager: Arc::new(McpClientManager::new()),
@@ -17092,6 +17156,7 @@ steps:
         let provider: Arc<tokio::sync::Mutex<dyn TextGenerator>> =
             Arc::new(tokio::sync::Mutex::new(mock));
         let state = ServerState {
+            provider_config: None,
             provider,
             tool_registry: Arc::new(ToolRegistry::new()),
             mcp_client_manager: Arc::new(McpClientManager::new()),
@@ -17177,6 +17242,7 @@ steps:
         let provider: Arc<tokio::sync::Mutex<dyn TextGenerator>> =
             Arc::new(tokio::sync::Mutex::new(mock));
         let state = ServerState {
+            provider_config: None,
             provider,
             tool_registry: Arc::new(ToolRegistry::new()),
             mcp_client_manager: Arc::new(McpClientManager::new()),
@@ -17250,6 +17316,7 @@ steps:
             Arc::new(tokio::sync::Mutex::new(NeverProvider));
         let session_manager = make_session_manager();
         let state = ServerState {
+            provider_config: None,
             provider,
             tool_registry: Arc::new(ToolRegistry::new()),
             mcp_client_manager: Arc::new(McpClientManager::new()),
@@ -17342,6 +17409,7 @@ steps:
         let provider: Arc<tokio::sync::Mutex<dyn TextGenerator>> =
             Arc::new(tokio::sync::Mutex::new(mock));
         let state = ServerState {
+            provider_config: None,
             provider,
             tool_registry: Arc::new(ToolRegistry::new()),
             mcp_client_manager: Arc::new(McpClientManager::new()),
@@ -17425,6 +17493,7 @@ steps:
         let provider: Arc<tokio::sync::Mutex<dyn TextGenerator>> =
             Arc::new(tokio::sync::Mutex::new(MockProvider::new(vec![])));
         let state = ServerState {
+            provider_config: None,
             provider,
             tool_registry: Arc::new(ToolRegistry::new()),
             mcp_client_manager: Arc::new(McpClientManager::new()),
@@ -17511,6 +17580,7 @@ steps:
         let provider: Arc<tokio::sync::Mutex<dyn TextGenerator>> =
             Arc::new(tokio::sync::Mutex::new(MockProvider::new(vec![])));
         let state = ServerState {
+            provider_config: None,
             provider,
             tool_registry: Arc::new(ToolRegistry::new()),
             mcp_client_manager: Arc::new(McpClientManager::new()),
@@ -18204,6 +18274,7 @@ steps:
         let session_manager = make_session_manager();
         let session = session_manager.create_session("t".to_string()).await;
         let state = ServerState {
+            provider_config: None,
             provider,
             tool_registry: Arc::new(ToolRegistry::new()),
             mcp_client_manager: Arc::new(McpClientManager::new()),
@@ -18269,6 +18340,7 @@ steps:
         let session_manager = make_session_manager();
         let session = session_manager.create_session("t".to_string()).await;
         let state = ServerState {
+            provider_config: None,
             provider,
             tool_registry: Arc::new(ToolRegistry::new()),
             mcp_client_manager: Arc::new(McpClientManager::new()),
@@ -18353,6 +18425,7 @@ steps:
         let session_manager = make_session_manager();
         let session = session_manager.create_session("t".to_string()).await;
         let state = ServerState {
+            provider_config: None,
             provider,
             tool_registry: Arc::new(ToolRegistry::new()),
             mcp_client_manager: Arc::new(McpClientManager::new()),
@@ -18413,6 +18486,7 @@ steps:
         let session_manager = make_session_manager();
         let session = session_manager.create_session("t".to_string()).await;
         let state = ServerState {
+            provider_config: None,
             provider,
             tool_registry: Arc::new(ToolRegistry::new()),
             mcp_client_manager: Arc::new(McpClientManager::new()),
@@ -18477,6 +18551,7 @@ steps:
         let provider: Arc<tokio::sync::Mutex<dyn TextGenerator>> =
             Arc::new(tokio::sync::Mutex::new(MockProvider::new(vec![])));
         let state = ServerState {
+            provider_config: None,
             provider,
             tool_registry: Arc::new(ToolRegistry::new()),
             mcp_client_manager: Arc::new(McpClientManager::new()),
@@ -20266,6 +20341,7 @@ steps:
         let session_manager = make_session_manager();
         let session = session_manager.create_session("t".to_string()).await;
         let state = ServerState {
+            provider_config: None,
             provider,
             tool_registry: Arc::new(registry),
             mcp_client_manager: Arc::new(McpClientManager::new()),
@@ -20402,6 +20478,7 @@ steps:
             .await
             .unwrap();
         let state = ServerState {
+            provider_config: None,
             provider,
             tool_registry: Arc::new(ToolRegistry::new()),
             mcp_client_manager: Arc::new(McpClientManager::new()),
@@ -20517,6 +20594,7 @@ steps:
         let session = session_manager.create_session("t".to_string()).await;
         let session_id = session.id.clone();
         let state = ServerState {
+            provider_config: None,
             provider,
             tool_registry: Arc::new(ToolRegistry::new()),
             mcp_client_manager: Arc::new(McpClientManager::new()),
@@ -20613,6 +20691,7 @@ steps:
         let session = session_manager.create_session("t".to_string()).await;
         let session_id = session.id.clone();
         let state = ServerState {
+            provider_config: None,
             provider,
             tool_registry: Arc::new(ToolRegistry::new()),
             mcp_client_manager: Arc::new(McpClientManager::new()),
@@ -20697,6 +20776,7 @@ steps:
         let session_manager = make_session_manager();
         let session = session_manager.create_session("t".to_string()).await;
         let state = ServerState {
+            provider_config: None,
             provider,
             tool_registry: Arc::new(ToolRegistry::new()),
             mcp_client_manager: Arc::new(McpClientManager::new()),
@@ -20756,6 +20836,7 @@ steps:
         let session = session_manager.create_session("t".to_string()).await;
         let sid = session.id.clone();
         let state = ServerState {
+            provider_config: None,
             provider,
             tool_registry: Arc::new(ToolRegistry::new()),
             mcp_client_manager: Arc::new(McpClientManager::new()),
@@ -21009,6 +21090,7 @@ steps:
         let session = session_manager.create_session("t".to_string()).await;
         let session_id = session.id.clone();
         let state = ServerState {
+            provider_config: None,
             provider,
             tool_registry: Arc::new(ToolRegistry::new()),
             mcp_client_manager: Arc::new(McpClientManager::new()),
@@ -21090,6 +21172,7 @@ steps:
         let session = session_manager.create_session("t".to_string()).await;
         let session_id = session.id.clone();
         let state = ServerState {
+            provider_config: None,
             provider,
             tool_registry: Arc::new(ToolRegistry::new()),
             mcp_client_manager: Arc::new(McpClientManager::new()),
@@ -21196,6 +21279,7 @@ steps:
         });
 
         let state = ServerState {
+            provider_config: None,
             provider,
             tool_registry: registry,
             mcp_client_manager: Arc::new(McpClientManager::new()),
@@ -21300,6 +21384,7 @@ steps:
         });
 
         let state = ServerState {
+            provider_config: None,
             provider,
             tool_registry: registry,
             mcp_client_manager: Arc::new(McpClientManager::new()),
@@ -21413,6 +21498,7 @@ steps:
         });
 
         let state = ServerState {
+            provider_config: None,
             provider,
             tool_registry: registry,
             mcp_client_manager: Arc::new(McpClientManager::new()),
@@ -21581,6 +21667,7 @@ steps:
             .await;
 
         let state = ServerState {
+            provider_config: None,
             provider: std::sync::Arc::new(tokio::sync::Mutex::new(provider))
                 as std::sync::Arc<tokio::sync::Mutex<dyn TextGenerator>>,
             tool_registry: std::sync::Arc::new(ToolRegistry::new()),
@@ -21652,6 +21739,7 @@ steps:
             .unwrap();
 
         let state = ServerState {
+            provider_config: None,
             provider: std::sync::Arc::new(tokio::sync::Mutex::new(provider))
                 as std::sync::Arc<tokio::sync::Mutex<dyn TextGenerator>>,
             tool_registry: std::sync::Arc::new(ToolRegistry::new()),
@@ -21729,6 +21817,7 @@ steps:
             .await;
 
         let state = ServerState {
+            provider_config: None,
             provider: std::sync::Arc::new(tokio::sync::Mutex::new(provider))
                 as std::sync::Arc<tokio::sync::Mutex<dyn TextGenerator>>,
             tool_registry: std::sync::Arc::new(ToolRegistry::new()),
@@ -21948,6 +22037,7 @@ steps:
         let sid = session.id;
 
         let state = ServerState {
+            provider_config: None,
             provider: std::sync::Arc::new(tokio::sync::Mutex::new(provider))
                 as std::sync::Arc<tokio::sync::Mutex<dyn TextGenerator>>,
             tool_registry: std::sync::Arc::new(ToolRegistry::new()),
@@ -22035,6 +22125,7 @@ steps:
             .await;
 
         let state = ServerState {
+            provider_config: None,
             provider: std::sync::Arc::new(tokio::sync::Mutex::new(provider))
                 as std::sync::Arc<tokio::sync::Mutex<dyn TextGenerator>>,
             tool_registry: std::sync::Arc::new(ToolRegistry::new()),
@@ -22146,6 +22237,7 @@ steps:
             .await;
 
         let state = ServerState {
+            provider_config: None,
             provider: std::sync::Arc::new(tokio::sync::Mutex::new(provider))
                 as std::sync::Arc<tokio::sync::Mutex<dyn TextGenerator>>,
             tool_registry: std::sync::Arc::new(ToolRegistry::new()),
@@ -22225,6 +22317,7 @@ steps:
         session_manager: &SessionManager,
     ) -> ServerState {
         ServerState {
+            provider_config: None,
             provider,
             tool_registry: std::sync::Arc::new(ToolRegistry::new()),
             mcp_client_manager: std::sync::Arc::new(McpClientManager::new()),
@@ -22543,6 +22636,7 @@ steps:
             .unwrap();
 
         let state = ServerState {
+            provider_config: None,
             provider,
             tool_registry: Arc::new(ToolRegistry::new()),
             mcp_client_manager: Arc::new(McpClientManager::new()),
@@ -22706,6 +22800,7 @@ steps:
         }
 
         let state = ServerState {
+            provider_config: None,
             provider: std::sync::Arc::new(tokio::sync::Mutex::new(provider))
                 as std::sync::Arc<tokio::sync::Mutex<dyn TextGenerator>>,
             tool_registry: std::sync::Arc::new(ToolRegistry::new()),
