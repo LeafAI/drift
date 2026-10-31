@@ -44,6 +44,18 @@ use crate::acp_server::{ServerState, SessionProviderOverride, mask_api_key_suffi
 /// The ACP extension method this module handles.
 pub(crate) const PROVIDER_SET_METHOD: &str = "provider/set";
 
+/// ACP's standard method for changing the model of one session.
+pub(crate) const SET_MODEL_METHOD: &str = "session/set_model";
+
+/// Parameters of an ACP `session/set_model` request.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SetModelParams {
+    pub session_id: String,
+    /// The provider's own model name, for example `claude-sonnet-5-5`.
+    pub model_id: String,
+}
+
 /// Parameters of an ACP `provider/set` request.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -210,6 +222,7 @@ async fn apply_provider_set(
     // correct as the fallback everywhere else.
     let requires_reasoning_content = config.effective_requires_reasoning_content();
     let max_generations_per_turn = config.effective_max_generations_per_turn();
+    let override_config = std::sync::Arc::new(config.clone());
     let provider = DriftProvider::new(config)?;
     let api_key_suffix = mask_api_key_suffix(Some(&params.api_key));
     state.provider_overrides.lock().await.insert(
@@ -220,6 +233,7 @@ async fn apply_provider_set(
             api_key_suffix,
             requires_reasoning_content,
             max_generations_per_turn,
+            config: override_config,
         },
     );
     info!(
@@ -241,12 +255,14 @@ pub(crate) async fn handle_dispatch(state: &ServerState, message: Dispatch) -> b
     let Dispatch::Request(request, responder) = message else {
         return false;
     };
-    if request.method() != PROVIDER_SET_METHOD {
-        return false;
-    }
-    let result = handle_request(state, request).await;
+    let method = request.method().to_string();
+    let result = match method.as_str() {
+        PROVIDER_SET_METHOD => handle_request(state, request).await,
+        SET_MODEL_METHOD => handle_set_model(state, request).await,
+        _ => return false,
+    };
     if let Err(e) = responder.respond_with_result(result) {
-        warn!("provider/set: failed to send response: {e}");
+        warn!("{method}: failed to send response: {e}");
     }
     true
 }
@@ -276,6 +292,65 @@ pub(crate) async fn handle_request(
         "providerType": params.provider_type,
         "model": params.model,
     }))
+}
+
+/// Handles `session/set_model`: the session keeps its current provider (type, credential,
+/// address, headers) and only the model changes.
+///
+/// The session's own override is the base when it has one, because `provider/set` or an earlier
+/// `session/set_model` may already have moved it off the startup provider; otherwise the startup
+/// configuration is. Nothing is installed unless the new provider builds, so a refused request
+/// leaves the session exactly as it was. Every other session is untouched.
+pub(crate) async fn handle_set_model(
+    state: &ServerState,
+    request: UntypedMessage,
+) -> Result<serde_json::Value, AcpError> {
+    let params: SetModelParams = serde_json::from_value(request.params)
+        .map_err(|e| AcpError::invalid_params().data(e.to_string()))?;
+    let model = params.model_id.trim();
+    if model.is_empty() {
+        return Err(AcpError::invalid_params().data("modelId must be a non-empty string"));
+    }
+    let session = drift_core::SessionId(params.session_id.clone());
+    let known = state.session_manager.session_exists(&session).await
+        || state.session_manager.restore_session(&session).await.is_some();
+    if !known {
+        return Err(
+            AcpError::invalid_params().data(format!("session not found: {}", params.session_id))
+        );
+    }
+
+    let base = match state.provider_overrides.lock().await.get(&params.session_id) {
+        Some(over) => Some(over.config.clone()),
+        None => state.provider_config.clone(),
+    }
+    .ok_or_else(|| {
+        AcpError::invalid_params()
+            .data("cannot change the model: this server has no provider configuration to rebuild")
+    })?;
+
+    let mut config = (*base).clone();
+    config.model = model.to_string();
+    let requires_reasoning_content = config.effective_requires_reasoning_content();
+    let max_generations_per_turn = config.effective_max_generations_per_turn();
+    let api_key_suffix = mask_api_key_suffix(config.api_key.as_deref());
+    let override_config = std::sync::Arc::new(config.clone());
+    let provider = DriftProvider::new(config)
+        .map_err(|e| AcpError::invalid_params().data(format!("failed to build provider: {e}")))?;
+
+    state.provider_overrides.lock().await.insert(
+        params.session_id.clone(),
+        SessionProviderOverride {
+            provider: std::sync::Arc::new(tokio::sync::Mutex::new(provider)),
+            model: model.to_string(),
+            api_key_suffix,
+            requires_reasoning_content,
+            max_generations_per_turn,
+            config: override_config,
+        },
+    );
+    info!(session_id = %params.session_id, model, "session/set_model: session model changed");
+    Ok(serde_json::json!({}))
 }
 
 #[cfg(test)]
@@ -463,5 +538,133 @@ mod tests {
         assert_eq!(config.provider_type, "openai-compatible");
         assert!(config.base_url.is_none());
         assert!(DriftProvider::new(config).is_err());
+    }
+
+    // ----- session/set_model --------------------------------------------------------------
+
+    async fn model_state(model: &str) -> (ServerState, String) {
+        let mut state = crate::acp_server::tests_support::state();
+        state.provider_config = Some(std::sync::Arc::new(
+            DriftProviderConfig::new("deepseek", model)
+                .with_api_key("sk-startup-key")
+                .with_base_url("https://gateway.example.com/llm")
+                .with_reasoning_effort("low")
+                .with_max_generations_per_turn(7),
+        ));
+        let sid = state.session_manager.create_session("t".into()).await.id.0;
+        (state, sid)
+    }
+
+    fn set_model_request(session: &str, model: &str) -> UntypedMessage {
+        UntypedMessage::new(
+            SET_MODEL_METHOD,
+            serde_json::json!({"sessionId": session, "modelId": model}),
+        )
+        .expect("request")
+    }
+
+    #[tokio::test]
+    async fn set_model_answers_instead_of_going_unanswered() {
+        let (state, sid) = model_state("claude-sonnet-5").await;
+        let result = handle_set_model(&state, set_model_request(&sid, "claude-sonnet-5-5"))
+            .await
+            .expect("a known session and model is accepted");
+        assert_eq!(result, serde_json::json!({}), "ACP's SetSessionModelResponse is empty");
+    }
+
+    #[tokio::test]
+    async fn set_model_changes_only_the_model_of_this_session() {
+        let (state, sid) = model_state("claude-sonnet-5").await;
+        let other = state.session_manager.create_session("other".into()).await.id.0;
+        handle_set_model(&state, set_model_request(&sid, "claude-sonnet-5-5")).await.unwrap();
+
+        let overrides = state.provider_overrides.lock().await;
+        let over = overrides.get(&sid).expect("this session now has its own provider");
+        assert_eq!(over.model, "claude-sonnet-5-5");
+        assert_eq!(over.config.model, "claude-sonnet-5-5");
+        // Everything else is the startup provider's, untouched.
+        assert_eq!(over.config.provider_type, "deepseek");
+        assert_eq!(over.config.api_key.as_deref(), Some("sk-startup-key"));
+        assert_eq!(over.config.base_url.as_deref(), Some("https://gateway.example.com/llm"));
+        assert_eq!(over.config.reasoning_effort.as_deref(), Some("low"));
+        assert_eq!(over.max_generations_per_turn, Some(7));
+        assert!(!overrides.contains_key(&other), "another session is unaffected");
+    }
+
+    #[tokio::test]
+    async fn a_second_set_model_builds_on_the_sessions_current_provider() {
+        let (state, sid) = model_state("m0").await;
+        // The session first switched to a different provider entirely ...
+        let switched = ProviderSetParams {
+            session_id: sid.clone(),
+            provider_type: "openai".into(),
+            model: "gpt-x".into(),
+            api_key: "sk-switched".into(),
+            auth_type: None,
+            base_url: Some("https://switched.example.com/v1".into()),
+            headers: None,
+        };
+        apply_provider_set(&state, &switched).await.unwrap();
+        // ... so a later model change must keep THAT provider, not fall back to the startup one.
+        handle_set_model(&state, set_model_request(&sid, "gpt-y")).await.unwrap();
+        let overrides = state.provider_overrides.lock().await;
+        let over = &overrides[&sid];
+        assert_eq!(over.config.model, "gpt-y");
+        assert_eq!(over.config.api_key.as_deref(), Some("sk-switched"));
+        assert_eq!(over.config.base_url.as_deref(), Some("https://switched.example.com/v1"));
+    }
+
+    #[tokio::test]
+    async fn set_model_reports_the_new_model_in_session_metadata() {
+        let (state, sid) = model_state("m0").await;
+        handle_set_model(&state, set_model_request(&sid, "m1")).await.unwrap();
+        let overrides = state.provider_overrides.lock().await;
+        assert_eq!(overrides[&sid].model, "m1", "what /metadata and session/load read");
+    }
+
+    #[tokio::test]
+    async fn set_model_on_an_unknown_session_says_session_not_found() {
+        let (state, _) = model_state("m0").await;
+        let err = handle_set_model(&state, set_model_request("20200101000000", "m1"))
+            .await
+            .expect_err("no such session");
+        let text = format!("{err:?}").to_lowercase();
+        assert!(text.contains("session not found"), "multica matches this wording: {text}");
+        assert!(state.provider_overrides.lock().await.is_empty(), "nothing was installed");
+    }
+
+    #[tokio::test]
+    async fn an_empty_model_is_refused_and_changes_nothing() {
+        let (state, sid) = model_state("m0").await;
+        for bad in ["", "   "] {
+            handle_set_model(&state, set_model_request(&sid, bad)).await.unwrap_err();
+        }
+        assert!(state.provider_overrides.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn set_model_without_a_config_to_rebuild_from_is_an_error_not_silence() {
+        let (mut state, sid) = model_state("m0").await;
+        state.provider_config = None;
+        let err = handle_set_model(&state, set_model_request(&sid, "m1")).await.unwrap_err();
+        assert!(format!("{err:?}").contains("cannot"), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn a_provider_that_cannot_be_built_leaves_the_session_as_it_was() {
+        let (mut state, sid) = model_state("m0").await;
+        state.provider_config =
+            Some(std::sync::Arc::new(DriftProviderConfig::new("no-such-provider", "m0")));
+        handle_set_model(&state, set_model_request(&sid, "m1")).await.unwrap_err();
+        assert!(state.provider_overrides.lock().await.is_empty());
+    }
+
+    #[test]
+    fn set_model_params_use_the_acp_field_names() {
+        let p: SetModelParams = serde_json::from_value(
+            serde_json::json!({"sessionId": "s", "modelId": "claude-sonnet-5-5"}),
+        )
+        .unwrap();
+        assert_eq!((p.session_id.as_str(), p.model_id.as_str()), ("s", "claude-sonnet-5-5"));
     }
 }

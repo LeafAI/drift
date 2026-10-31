@@ -7429,3 +7429,84 @@ async fn acp_binary_two_sessions_with_different_cwds_list_their_own_directory() 
     drop(stdin);
     let _ = child.kill().await;
 }
+
+/// `session/set_model` is what multica (and any ACP client with a model picker) sends to choose a
+/// model. It used to be dropped without a reply, which left the client waiting until its own
+/// timeout. The reply, and the model the next prompt really uses, are checked on the shipped
+/// binary, since the "dropped" failure only exists at the dispatch layer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_binary_session_set_model_is_answered_and_applies_to_the_next_prompt() {
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(chat_completion_body(MOCK_REPLY)))
+        .mount(&mock)
+        .await;
+    let home = TempDir::new().unwrap();
+    write_config(home.path(), &mock.uri());
+
+    let mut child = spawn_drift(home.path());
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+
+    send(&mut stdin, 1, "initialize", json!({ "protocolVersion": 1, "clientCapabilities": {} }))
+        .await;
+    read_until(&mut reader, |v, _| (v.get("id") == Some(&json!(1))).then_some(())).await;
+    let cwd = home.path().to_str().expect("temp path is utf-8");
+    send(&mut stdin, 2, "session/new", json!({ "cwd": cwd, "mcpServers": [] })).await;
+    let session: Value = read_until(&mut reader, |v, _| {
+        (v.get("id") == Some(&json!(2))).then(|| v.get("result").cloned())?
+    })
+    .await;
+    let sid = session["sessionId"].as_str().expect("sessionId").to_string();
+
+    // Answered, with ACP's empty success result.
+    send(
+        &mut stdin,
+        3,
+        "session/set_model",
+        json!({ "sessionId": sid, "modelId": "chosen-model" }),
+    )
+    .await;
+    let reply: Value =
+        read_until(&mut reader, |v, _| (v.get("id") == Some(&json!(3))).then(|| v.clone())).await;
+    assert_eq!(reply["result"], json!({}), "set_model must be answered: {reply}");
+
+    // An unknown session gets the "session not found" error clients key their retry logic on.
+    send(
+        &mut stdin,
+        4,
+        "session/set_model",
+        json!({ "sessionId": "20200101000000", "modelId": "x" }),
+    )
+    .await;
+    let refused: Value =
+        read_until(&mut reader, |v, _| (v.get("id") == Some(&json!(4))).then(|| v.clone())).await;
+    assert!(
+        refused.to_string().to_lowercase().contains("session not found"),
+        "unknown session must be refused by name: {refused}"
+    );
+
+    // The next prompt goes to the chosen model.
+    send(
+        &mut stdin,
+        5,
+        "session/prompt",
+        json!({ "sessionId": sid, "prompt": [{ "type": "text", "text": "hi" }] }),
+    )
+    .await;
+    read_until(&mut reader, |v, _| (v.get("id") == Some(&json!(5))).then_some(())).await;
+    let requests = mock.received_requests().await.expect("recording is on");
+    let models: Vec<Value> = requests
+        .iter()
+        .filter_map(|r| serde_json::from_slice::<Value>(&r.body).ok())
+        .filter_map(|b| b.get("model").cloned())
+        .collect();
+    assert!(
+        models.iter().all(|m| m == "chosen-model") && !models.is_empty(),
+        "the prompt must use the chosen model, saw {models:?}"
+    );
+
+    drop(stdin);
+    let _ = child.kill().await;
+}
