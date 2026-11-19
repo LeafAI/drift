@@ -337,3 +337,80 @@ async fn a_runaway_loop_is_stopped_before_it_burns_the_quota() {
     assert!(reply.contains("Paused after 3 model calls"), "{reply}");
     assert!(reply.contains("continue"), "the user is told how to go on: {reply}");
 }
+
+/// The same six-step task, done both ways against the fake backend: one model call per step, and
+/// one `code_exec` script. The point of `code_exec` is the second number, so it is measured on the
+/// wire: model calls made, and how much of the conversation each of them had to resend.
+#[tokio::test]
+async fn code_exec_does_a_multi_step_task_in_one_model_call_instead_of_one_per_step() {
+    let dir = tempfile::tempdir().unwrap();
+    let auth = auth_file(dir.path());
+    const STEPS: usize = 6;
+
+    // Way 1: the model asks for one tool per step, then answers.
+    let mut step_by_step = (0..STEPS)
+        .map(|n| {
+            Step::Sse(
+                call_done(&format!("c{n}"), "alpha_echo", &format!("{{\"n\":{n}}}"))
+                    + &completed(1000, 900, 20),
+            )
+        })
+        .collect::<Vec<_>>();
+    step_by_step.push(Step::Sse(text_done("all six done")));
+    let (server, seen) = backend(step_by_step).await;
+    let state = server_state(&server.uri(), &auth, &dir.path().join("a"), None);
+    let sid = state.session_manager.create_session("a".into()).await.id;
+    assert_eq!(run_turn(&state, &sid, "do the six steps").await, "all six done");
+    let step_calls = recorded(&seen);
+
+    // Way 2: the model writes one script that does the same six steps and prints a summary.
+    let script = r#"
+        const seen = [];
+        for (let n = 0; n < 6; n++) {
+          const r = await tools.alpha_echo({ n: n });
+          seen.push(r.n);
+        }
+        text("steps: " + seen.join(","));
+        return seen.length;
+    "#;
+    let (server, seen) = backend(vec![
+        Step::Sse(
+            call_done("s1", "code_exec", &json!({ "source": script }).to_string())
+                + &completed(1000, 900, 60),
+        ),
+        Step::Sse(text_done("all six done")),
+    ])
+    .await;
+    let state = server_state(&server.uri(), &auth, &dir.path().join("b"), None);
+    let sid = state.session_manager.create_session("b".into()).await.id;
+    assert_eq!(run_turn(&state, &sid, "do the six steps").await, "all six done");
+    let script_calls = recorded(&seen);
+
+    assert_eq!(step_calls.len(), STEPS + 1, "one model call per step, plus the answer");
+    assert_eq!(script_calls.len(), 2, "one call to write the script, one to answer");
+
+    // What the model is sent after the script ran: the six results are NOT in the conversation, only
+    // the printed summary and the return value, so the follow-up request is small.
+    let after = input(&script_calls[1]);
+    let output = after
+        .iter()
+        .find(|i| i["type"] == "function_call_output")
+        .expect("the script's result was sent back");
+    let sent = output["output"].to_string();
+    assert!(sent.contains("steps: 0,1,2,3,4,5"), "{sent}");
+    assert!(sent.contains("\"tool_calls\":6") || sent.contains("tool_calls\\\":6"), "{sent}");
+
+    // The conversation the final answer was produced from is shorter with the script.
+    let step_final = input(step_calls.last().unwrap()).len();
+    let script_final = after.len();
+    assert!(
+        script_final < step_final,
+        "the script's final request has {script_final} items, step-by-step has {step_final}"
+    );
+    // And the tool is offered to the model by default.
+    assert!(
+        tool_names(&script_calls[0]).contains(&"code_exec".to_string()),
+        "{:?}",
+        tool_names(&script_calls[0])
+    );
+}

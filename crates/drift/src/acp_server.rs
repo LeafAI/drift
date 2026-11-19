@@ -1335,6 +1335,11 @@ pub(crate) struct ToolResultSpill {
 static SPILL_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 impl ToolResultSpill {
+    #[cfg(test)]
+    pub(crate) fn for_test(outputs_dir: std::path::PathBuf, max_inline_bytes: usize) -> Self {
+        Self { outputs_dir, max_inline_bytes }
+    }
+
     /// Builds the spill policy for a session: `<session_dir>/outputs/` when
     /// persistence is enabled. With `--no-session-persistence` there is no
     /// on-disk session directory, so outputs spill to a per-session directory
@@ -1360,7 +1365,7 @@ impl ToolResultSpill {
     /// content block, not read back as JSON text, so counting its base64
     /// bulk against the inline budget would spill (and destroy) the image
     /// on every real photo — undermining the whole point of attaching one.
-    fn apply(&self, result: ToolResult) -> ToolResult {
+    pub(crate) fn apply(&self, result: ToolResult) -> ToolResult {
         let (measured, media) = match &result.content {
             serde_json::Value::Object(obj) if obj.contains_key("media") => {
                 let mut rest = obj.clone();
@@ -4614,6 +4619,23 @@ impl AcpServer {
             };
 
             // Execute special calls out-of-band and append results.
+            let code_context =
+                if special_calls.iter().any(|tc| tc.name == drift_tools::CODE_EXEC_TOOL_NAME) {
+                    Some(crate::code_exec::CallContext {
+                        state: state.clone(),
+                        session_context: ctx.clone(),
+                        ask: ask_owned.as_ref().map(|(p, overlay)| crate::code_exec::AskOwned {
+                            prompter: Arc::clone(p),
+                            overlay: overlay.clone(),
+                            plan_mode: turn_permission_mode.blocks_mutations(),
+                        }),
+                        bypass: turn_bypass,
+                        spill: spill.clone(),
+                        client_invoker: turn_client_invoker.clone(),
+                    })
+                } else {
+                    None
+                };
             for tc in &special_calls {
                 let result = Self::execute_special_tool(
                     &state,
@@ -4621,6 +4643,7 @@ impl AcpServer {
                     &user_prompter,
                     &usage_sink,
                     ask_for_special.as_ref(),
+                    code_context.as_ref(),
                     tc,
                 )
                 .await;
@@ -4852,7 +4875,19 @@ impl AcpServer {
 
     /// Why `tool` may not run under this process's worker policy, or `None` when it may.
     /// The message is what the model is shown, so it names the tool and the reason.
-    fn policy_refusal(state: &ServerState, tool: &str) -> Option<String> {
+    /// Every tool a script may name: the registry's, MCP's, and the client-side ones, sorted so the
+    /// list is the same on every call.
+    async fn script_callable_tools(state: &ServerState) -> Vec<String> {
+        let mut names: Vec<String> = state.tool_registry.list();
+        if let Ok(mcp) = state.mcp_client_manager.list_tools_with_schema().await {
+            names.extend(mcp.into_iter().map(|t| t.name));
+        }
+        names.sort();
+        names.dedup();
+        names
+    }
+
+    pub(crate) fn policy_refusal(state: &ServerState, tool: &str) -> Option<String> {
         let policy = state.config.worker_policy.as_ref()?;
         policy.is_tool_disabled(tool).then(|| {
             format!(
@@ -4867,6 +4902,7 @@ impl AcpServer {
         user_prompter: &Option<Arc<dyn drift_tools::UserPrompter>>,
         usage_sink: &Option<tokio::sync::mpsc::UnboundedSender<SessionNotification>>,
         ask: Option<&AskResolution<'_>>,
+        code: Option<&crate::code_exec::CallContext>,
         tc: &ToolCall,
     ) -> ToolResult {
         let err_result = |msg: String| ToolResult {
@@ -4882,6 +4918,19 @@ impl AcpServer {
             return err_result(refusal);
         }
         match tc.name.as_str() {
+            n if n == drift_tools::CODE_EXEC_TOOL_NAME => {
+                let Some(code) = code else {
+                    return err_result("code_exec is not available here".to_string());
+                };
+                let Some(source) = tc.arguments.get("source").and_then(|v| v.as_str()) else {
+                    return err_result("code_exec needs a `source` string".to_string());
+                };
+                let tool_names = Self::script_callable_tools(state).await;
+                crate::code_exec::into_result(
+                    tc,
+                    crate::code_exec::run(code, source, &tool_names).await,
+                )
+            }
             n if n == drift_tools::COMPACT_TOOL_NAME => {
                 let keep = std::cmp::max(2, state.compaction.keep_recent_messages);
                 match Self::compact_once(state, session_id, keep, usage_sink).await {
@@ -6694,7 +6743,7 @@ impl AcpServer {
     /// hookless wrappers above. See [`Self::execute_tool_calls_with_mcp`]'s
     /// doc for what `bypass` means.
     #[allow(clippy::too_many_arguments)]
-    async fn execute_tool_calls_with_hooks(
+    pub(crate) async fn execute_tool_calls_with_hooks(
         registry: &Arc<ToolRegistry>,
         mcp: &Arc<dyn McpClientProvider + Send + Sync>,
         tool_calls: &[ToolCall],
@@ -7496,6 +7545,20 @@ impl AcpServer {
                 drift_tools::ASK_USER_TOOL_NAME.to_string(),
                 drift_tools::ask_user_tool_description().to_string(),
                 ask_user_schema,
+                |_input| Ok(serde_json::json!({ "note": "intercepted" }).to_string()),
+            ));
+        }
+        if state.config.code_mode_enabled()
+            && filter
+                .is_none_or(|names| names.iter().any(|n| n == drift_tools::CODE_EXEC_TOOL_NAME))
+        {
+            let code_exec_schema: schemars::Schema =
+                serde_json::from_value(drift_tools::code_exec_tool_schema())
+                    .expect("code_exec schema is valid");
+            tool_list.add_tool(drift_provider::create_aisdk_tool(
+                drift_tools::CODE_EXEC_TOOL_NAME.to_string(),
+                drift_tools::code_exec_tool_description(),
+                code_exec_schema,
                 |_input| Ok(serde_json::json!({ "note": "intercepted" }).to_string()),
             ));
         }
@@ -18307,7 +18370,8 @@ steps:
 
         let start = std::time::Instant::now();
         let result =
-            AcpServer::execute_special_tool(&state, &session.id, &None, &None, None, &tc).await;
+            AcpServer::execute_special_tool(&state, &session.id, &None, &None, None, None, &tc)
+                .await;
         let elapsed = start.elapsed();
 
         assert!(!result.is_error, "scheduling must succeed: {:?}", result.content);
@@ -18373,7 +18437,8 @@ steps:
 
         let start = std::time::Instant::now();
         let result =
-            AcpServer::execute_special_tool(&state, &session.id, &None, &None, None, &tc).await;
+            AcpServer::execute_special_tool(&state, &session.id, &None, &None, None, None, &tc)
+                .await;
         let elapsed = start.elapsed();
 
         assert!(!result.is_error, "scheduling via wakeup_at must succeed: {:?}", result.content);
@@ -18462,9 +18527,16 @@ steps:
                 extra: Some("but keep it under 500ms".to_string()),
             })));
 
-        let result =
-            AcpServer::execute_special_tool(&state, &session.id, &user_prompter, &None, None, &tc)
-                .await;
+        let result = AcpServer::execute_special_tool(
+            &state,
+            &session.id,
+            &user_prompter,
+            &None,
+            None,
+            None,
+            &tc,
+        )
+        .await;
 
         assert!(!result.is_error, "ask_user must succeed: {:?}", result.content);
         assert_eq!(result.content["answer"], "Accurate");
@@ -18523,9 +18595,16 @@ steps:
                 extra: None,
             })));
 
-        let result =
-            AcpServer::execute_special_tool(&state, &session.id, &user_prompter, &None, None, &tc)
-                .await;
+        let result = AcpServer::execute_special_tool(
+            &state,
+            &session.id,
+            &user_prompter,
+            &None,
+            None,
+            None,
+            &tc,
+        )
+        .await;
 
         assert!(!result.is_error, "ask_user must succeed: {:?}", result.content);
         assert_eq!(result.content["answer"], "Fast");
@@ -18822,7 +18901,8 @@ steps:
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<SessionNotification>();
 
         let result =
-            AcpServer::execute_special_tool(&state, &session.id, &None, &Some(tx), None, &tc).await;
+            AcpServer::execute_special_tool(&state, &session.id, &None, &Some(tx), None, None, &tc)
+                .await;
 
         assert!(!result.is_error, "session_info_update must succeed: {:?}", result.content);
         assert_eq!(result.content["updated"], serde_json::json!(["title"]));
@@ -18860,7 +18940,8 @@ steps:
         };
 
         let result =
-            AcpServer::execute_special_tool(&state, &session.id, &None, &None, None, &tc).await;
+            AcpServer::execute_special_tool(&state, &session.id, &None, &None, None, None, &tc)
+                .await;
 
         assert!(result.is_error, "an empty session_info_update call must be a structured error");
     }
@@ -18880,7 +18961,8 @@ steps:
         };
 
         let result =
-            AcpServer::execute_special_tool(&state, &session.id, &None, &None, None, &tc).await;
+            AcpServer::execute_special_tool(&state, &session.id, &None, &None, None, None, &tc)
+                .await;
 
         assert!(!result.is_error, "must succeed even with no notification sink: {result:?}");
         let listed = state.session_manager.list_persisted_sessions().await.unwrap();
@@ -18913,7 +18995,8 @@ steps:
         };
 
         let result =
-            AcpServer::execute_special_tool(&state, &session.id, &None, &None, None, &tc).await;
+            AcpServer::execute_special_tool(&state, &session.id, &None, &None, None, None, &tc)
+                .await;
 
         assert!(!result.is_error, "delegate must succeed: {:?}", result.content);
         let deleg_id = result.content["delegation_id"].as_str().unwrap().to_string();
@@ -19050,7 +19133,8 @@ steps:
             arguments: serde_json::json!({ "prompt": "summarize the repo" }),
         };
         let result =
-            AcpServer::execute_special_tool(&state, &session.id, &None, &None, None, &tc).await;
+            AcpServer::execute_special_tool(&state, &session.id, &None, &None, None, None, &tc)
+                .await;
         assert!(!result.is_error, "delegate must succeed: {:?}", result.content);
 
         // Wait for the delegation AND its follow-up turn to both complete:
@@ -19413,7 +19497,8 @@ steps:
             arguments: serde_json::json!({ "prompt": "summarize the repo" }),
         };
         let result =
-            AcpServer::execute_special_tool(&state, &session.id, &None, &None, None, &tc).await;
+            AcpServer::execute_special_tool(&state, &session.id, &None, &None, None, None, &tc)
+                .await;
         assert!(!result.is_error, "delegate must succeed: {:?}", result.content);
         let sub_session_id = result.content["sub_session_id"].as_str().unwrap().to_string();
 
@@ -19442,7 +19527,8 @@ steps:
             }),
         };
         let result =
-            AcpServer::execute_special_tool(&state, &session.id, &None, &None, None, &tc).await;
+            AcpServer::execute_special_tool(&state, &session.id, &None, &None, None, None, &tc)
+                .await;
         assert!(!result.is_error, "delegate must succeed: {:?}", result.content);
         let sub_session_id = result.content["sub_session_id"].as_str().unwrap().to_string();
 
@@ -19471,7 +19557,8 @@ steps:
             arguments: serde_json::json!({ "prompt": "summarize the repo" }),
         };
         let result =
-            AcpServer::execute_special_tool(&state, &session.id, &None, &None, None, &tc).await;
+            AcpServer::execute_special_tool(&state, &session.id, &None, &None, None, None, &tc)
+                .await;
         assert!(!result.is_error, "delegate must succeed: {:?}", result.content);
         let sub_session_id = result.content["sub_session_id"].as_str().unwrap().to_string();
 
@@ -19499,7 +19586,8 @@ steps:
             }),
         };
         let result =
-            AcpServer::execute_special_tool(&state, &session.id, &None, &None, None, &tc).await;
+            AcpServer::execute_special_tool(&state, &session.id, &None, &None, None, None, &tc)
+                .await;
         assert!(result.is_error, "an unknown permission_mode must be rejected");
         assert!(
             result.content.to_string().contains("not-a-real-mode"),
@@ -19552,6 +19640,7 @@ steps:
             &session.id,
             &None,
             &None,
+            None,
             None,
             &delegate_call(Some("bypass")),
         )
@@ -19802,6 +19891,7 @@ steps:
                 &None,
                 &None,
                 None,
+                None,
                 &delegate_call(Some(forbidden)),
             )
             .await;
@@ -19820,6 +19910,7 @@ steps:
                 &session.id,
                 &None,
                 &None,
+                None,
                 None,
                 &delegate_call(mode),
             )
@@ -20007,7 +20098,8 @@ steps:
             arguments: serde_json::json!({ "id": "1" }),
         };
         let result =
-            AcpServer::execute_special_tool(&state, &session.id, &None, &None, None, &tc).await;
+            AcpServer::execute_special_tool(&state, &session.id, &None, &None, None, None, &tc)
+                .await;
         assert!(result.is_error);
         assert!(result.content["error"].as_str().unwrap_or_default().contains("disabled"));
     }
@@ -20034,6 +20126,7 @@ steps:
                 &None,
                 &None,
                 None,
+                None,
                 &delegate_call(None),
             )
             .await;
@@ -20057,7 +20150,8 @@ steps:
         };
 
         let result =
-            AcpServer::execute_special_tool(&state, &session.id, &None, &None, None, &tc).await;
+            AcpServer::execute_special_tool(&state, &session.id, &None, &None, None, None, &tc)
+                .await;
 
         assert!(result.is_error, "an empty prompt must be a structured error");
         assert!(state.session_manager.list_delegations(&session.id).await.is_empty());
@@ -20078,7 +20172,8 @@ steps:
         };
 
         let result =
-            AcpServer::execute_special_tool(&state, &session.id, &None, &None, None, &tc).await;
+            AcpServer::execute_special_tool(&state, &session.id, &None, &None, None, None, &tc)
+                .await;
 
         // `build_provider_config_for_named_provider` never fails purely on an
         // unrecognized *name* (it falls back to treating the name itself as
@@ -20130,7 +20225,8 @@ steps:
             }),
         };
         let result =
-            AcpServer::execute_special_tool(&state, &session.id, &None, &None, None, &tc).await;
+            AcpServer::execute_special_tool(&state, &session.id, &None, &None, None, None, &tc)
+                .await;
         assert!(!result.is_error, "delegate must succeed: {:?}", result.content);
         let sub_session_id = result.content["sub_session_id"].as_str().unwrap().to_string();
         let sub_id = DriftSessionId(sub_session_id);
@@ -20184,7 +20280,8 @@ steps:
             arguments: serde_json::json!({ "id": deleg_id }),
         };
         let result =
-            AcpServer::execute_special_tool(&state, &session.id, &None, &None, None, &tc).await;
+            AcpServer::execute_special_tool(&state, &session.id, &None, &None, None, None, &tc)
+                .await;
 
         assert!(!result.is_error, "delegation_check must succeed: {:?}", result.content);
         assert_eq!(result.content["id"], deleg_id);
@@ -20219,7 +20316,8 @@ steps:
             arguments: serde_json::json!({ "id": deleg_id, "message": "please also check tests" }),
         };
         let result =
-            AcpServer::execute_special_tool(&state, &session.id, &None, &None, None, &tc).await;
+            AcpServer::execute_special_tool(&state, &session.id, &None, &None, None, None, &tc)
+                .await;
 
         assert!(!result.is_error, "delegation_check must succeed: {:?}", result.content);
         assert_eq!(result.content["message_sent"], serde_json::json!(true));
@@ -20269,7 +20367,8 @@ steps:
             arguments: serde_json::json!({ "id": deleg_id, "message": "keep going" }),
         };
         let result =
-            AcpServer::execute_special_tool(&state, &session.id, &None, &None, None, &tc).await;
+            AcpServer::execute_special_tool(&state, &session.id, &None, &None, None, None, &tc)
+                .await;
 
         assert!(!result.is_error, "checking a finished delegation is not itself an error");
         assert_eq!(result.content["status"], "completed");
@@ -20292,7 +20391,8 @@ steps:
             arguments: serde_json::json!({ "id": "" }),
         };
         let result =
-            AcpServer::execute_special_tool(&state, &session.id, &None, &None, None, &tc).await;
+            AcpServer::execute_special_tool(&state, &session.id, &None, &None, None, None, &tc)
+                .await;
         assert!(result.is_error, "an empty id must be a structured error");
     }
 
@@ -20307,7 +20407,8 @@ steps:
             arguments: serde_json::json!({ "id": "deleg-does-not-exist" }),
         };
         let result =
-            AcpServer::execute_special_tool(&state, &session.id, &None, &None, None, &tc).await;
+            AcpServer::execute_special_tool(&state, &session.id, &None, &None, None, None, &tc)
+                .await;
         assert!(result.is_error, "an unknown delegation id must be a structured error");
     }
 
@@ -20374,7 +20475,8 @@ steps:
 
         let start = std::time::Instant::now();
         let result =
-            AcpServer::execute_special_tool(&state, &session.id, &None, &None, None, &tc).await;
+            AcpServer::execute_special_tool(&state, &session.id, &None, &None, None, None, &tc)
+                .await;
         let elapsed = start.elapsed();
 
         assert!(!result.is_error, "starting a crawl must succeed: {:?}", result.content);
@@ -20433,7 +20535,8 @@ steps:
             }),
         };
         let result =
-            AcpServer::execute_special_tool(&state, &session.id, &None, &None, None, &tc).await;
+            AcpServer::execute_special_tool(&state, &session.id, &None, &None, None, None, &tc)
+                .await;
         assert!(!result.is_error, "starting a crawl must succeed: {:?}", result.content);
 
         let mut saw_followup = false;
@@ -20808,7 +20911,8 @@ steps:
         };
 
         let result =
-            AcpServer::execute_special_tool(&state, &session.id, &None, &None, None, &tc).await;
+            AcpServer::execute_special_tool(&state, &session.id, &None, &None, None, None, &tc)
+                .await;
 
         assert!(!result.is_error, "scheduling must succeed: {:?}", result.content);
         let task_id = result.content["task_id"]
@@ -20899,6 +21003,7 @@ steps:
             &None,
             &None,
             None,
+            None,
             &wakeup_call("c1", 900.0, "check the queue", true),
         )
         .await;
@@ -20912,6 +21017,7 @@ steps:
             &sid,
             &None,
             &None,
+            None,
             None,
             &wakeup_call("c2", 900.0, "also check CI", true),
         )
@@ -20941,6 +21047,7 @@ steps:
                 &None,
                 &None,
                 None,
+                None,
                 &wakeup_call(id, 900.0, "same prompt every turn", true),
             )
             .await;
@@ -20965,6 +21072,7 @@ steps:
             &None,
             &None,
             None,
+            None,
             &wakeup_call("c1", 900.0, "p1", true),
         )
         .await;
@@ -20974,6 +21082,7 @@ steps:
             &sid,
             &None,
             &None,
+            None,
             None,
             &wakeup_call("c2", 1800.0, "p2", true),
         )
@@ -20985,6 +21094,7 @@ steps:
             &sid,
             &None,
             &None,
+            None,
             None,
             &wakeup_call("c3", 900.0, "p3", false),
         )
@@ -21016,6 +21126,7 @@ steps:
             &None,
             &None,
             None,
+            None,
             &wakeup_call("c1", 900.0, "p1", true),
         )
         .await;
@@ -21029,6 +21140,7 @@ steps:
             &sid,
             &None,
             &None,
+            None,
             None,
             &wakeup_call("c2", 900.0, "p2", true),
         )
@@ -22692,9 +22804,16 @@ steps:
             arguments: json!({"op": "add", "content": "first task"}),
             id: Some("p1".into()),
         };
-        let add_result =
-            AcpServer::execute_special_tool(&state, &session_id, &None, &None, None, &add_call)
-                .await;
+        let add_result = AcpServer::execute_special_tool(
+            &state,
+            &session_id,
+            &None,
+            &None,
+            None,
+            None,
+            &add_call,
+        )
+        .await;
         assert!(!add_result.is_error);
         let obj = add_result.content.as_object().expect("object content");
         assert!(obj.contains_key("item"), "add must return {{item}}, got: {:?}", obj);
@@ -22709,9 +22828,16 @@ steps:
             arguments: json!({"op": "update", "id": 1, "status": "in_progress"}),
             id: Some("p2".into()),
         };
-        let update_result =
-            AcpServer::execute_special_tool(&state, &session_id, &None, &None, None, &update_call)
-                .await;
+        let update_result = AcpServer::execute_special_tool(
+            &state,
+            &session_id,
+            &None,
+            &None,
+            None,
+            None,
+            &update_call,
+        )
+        .await;
         assert!(!update_result.is_error);
         let obj = update_result.content.as_object().expect("object content");
         assert!(obj.contains_key("item"), "update must return {{item}}, got: {:?}", obj);
@@ -22723,9 +22849,16 @@ steps:
             arguments: json!({"op": "close", "id": 1}),
             id: Some("p3".into()),
         };
-        let close_result =
-            AcpServer::execute_special_tool(&state, &session_id, &None, &None, None, &close_call)
-                .await;
+        let close_result = AcpServer::execute_special_tool(
+            &state,
+            &session_id,
+            &None,
+            &None,
+            None,
+            None,
+            &close_call,
+        )
+        .await;
         assert!(!close_result.is_error);
         let obj = close_result.content.as_object().expect("object content");
         assert!(obj.contains_key("item"), "close must return {{item}}, got: {:?}", obj);
@@ -22741,9 +22874,16 @@ steps:
             arguments: json!({"op": "list"}),
             id: Some("p4".into()),
         };
-        let list_result =
-            AcpServer::execute_special_tool(&state, &session_id, &None, &None, None, &list_call)
-                .await;
+        let list_result = AcpServer::execute_special_tool(
+            &state,
+            &session_id,
+            &None,
+            &None,
+            None,
+            None,
+            &list_call,
+        )
+        .await;
         assert!(!list_result.is_error);
         let obj = list_result.content.as_object().expect("object content");
         assert!(obj.contains_key("plan"), "list must return {{plan}}, got: {:?}", obj);

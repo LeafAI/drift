@@ -112,6 +112,12 @@ pub struct DriftConfig {
     #[serde(default)]
     pub tool_result_max_inline_bytes: Option<usize>,
 
+    /// Whether the model is offered the `code_exec` tool, which runs a script that calls other
+    /// tools and returns only what the script prints. Unset means on; `false` removes the tool
+    /// from the model's tool list. Calls a script makes are checked like direct ones either way.
+    #[serde(default)]
+    pub code_mode: Option<bool>,
+
     /// Whether a completed `file_write` / `file_edit` / `file_append` call
     /// carries the file's before-and-after text (ACP `diff` content) so a
     /// client can render what changed.
@@ -864,6 +870,10 @@ impl DriftConfig {
     /// Whether file-modifying tools report their changes. See
     /// [`DriftConfig::emit_file_diffs`]; off unless set (or switched on for
     /// the web UI by [`DriftConfig::with_web_ui_defaults`]).
+    pub fn code_mode_enabled(&self) -> bool {
+        self.code_mode.unwrap_or(true)
+    }
+
     pub fn emits_file_diffs(&self) -> bool {
         self.emit_file_diffs.unwrap_or(false)
     }
