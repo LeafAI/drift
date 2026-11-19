@@ -13,6 +13,24 @@ const diff = (path: string, oldText: string | undefined, newText: string): ToolC
 const ledgerOf = (...tools: ToolRecord[]) =>
   buildLedger(tools.map((t) => t.id), Object.fromEntries(tools.map((t) => [t.id, t])));
 
+describe("files a script wrote", () => {
+  test("an edit made inside a code_exec script is in the ledger like any other, in order", () => {
+    const script = tool([], { id: "s", title: "code_exec", toolKind: "other" });
+    const inner = tool([diff("/p/a", "1\n", "2\n")], { id: "s.1", parentId: "s" });
+    const later = tool([diff("/p/a", "2\n", "3\n")]);
+    const l = ledgerOf(script, inner, later);
+    expect(l.files).toHaveLength(1);
+    expect(l.files[0]!.edits.map((e) => e.toolId)).toEqual(["s.1", later.id]);
+    expect(l.files[0]!.gaps ?? []).toEqual([]);
+  });
+
+  test("the script call itself adds no entry, so a change is never counted twice", () => {
+    const script = tool([], { id: "s", title: "code_exec", toolKind: "other" });
+    const inner = tool([diff("/p/a", undefined, "x\n")], { id: "s.1", parentId: "s" });
+    expect(ledgerOf(script, inner).files.flatMap((f) => f.edits)).toHaveLength(1);
+  });
+});
+
 describe("grouping", () => {
   test("edits to one file are one entry, in order", () => {
     const l = ledgerOf(tool([diff("/p/a", "1\n", "2\n")]), tool([diff("/p/a", "2\n", "3\n")]));

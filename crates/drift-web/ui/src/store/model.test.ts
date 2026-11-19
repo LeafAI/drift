@@ -47,6 +47,35 @@ describe("streaming text", () => {
   });
 });
 
+describe("calls made by a script", () => {
+  const inner = (id: string, parentId: string): SessionUpdate =>
+    ({ kind: "tool_call", id, title: "file_write", toolKind: "edit", status: "in_progress", parentId });
+
+  test("an inner call is its own row and remembers which script call it came from", () => {
+    const s = fold([call("s"), inner("s.1", "s"), done("s.1", { parentId: "s" }), done("s")]);
+    expect(s.tools["s.1"]).toMatchObject({ status: "completed", parentId: "s" });
+    expect(s.tools["s"]!.parentId).toBeUndefined();
+    expect(s.items.filter((i) => i.kind === "tool").map((i) => (i as any).id)).toEqual(["s", "s.1"]);
+  });
+
+  test("the parent survives an update that does not repeat it", () => {
+    const s = fold([inner("s.1", "s"), done("s.1")]);
+    expect(s.tools["s.1"]!.parentId).toBe("s");
+  });
+
+  test("a diff on an inner call is kept like any other", () => {
+    const diff = { type: "diff" as const, path: "/p/f", oldText: "a", newText: "b" };
+    const s = fold([inner("s.1", "s"), done("s.1", { parentId: "s", content: [diff] })]);
+    expect(s.tools["s.1"]!.content).toEqual([diff]);
+  });
+
+  test("replaying history over a live view does not add a second row for an inner call", () => {
+    const s = fold([inner("s.1", "s"), done("s.1", { parentId: "s" }), inner("s.1", "s")]);
+    expect(s.items.filter((i) => i.kind === "tool")).toHaveLength(1);
+    expect(s.tools["s.1"]!.status).toBe("completed");
+  });
+});
+
 describe("tool calls", () => {
   test("a call and its completion are one row, in order", () => {
     const s = fold([call("c1"), done("c1", { content: [{ type: "text", text: "ok" }], rawOutput: "{}" })]);

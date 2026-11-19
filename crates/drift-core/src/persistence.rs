@@ -110,6 +110,10 @@ pub enum TrajectoryEvent {
         tool_name: String,
         arguments: serde_json::Value,
         tool_call_id: Option<String>,
+        /// The `code_exec` call whose script made this call. Absent for a call the model made
+        /// itself, and then not written at all, so existing trajectories read and look the same.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_tool_call_id: Option<String>,
     },
     #[serde(rename = "tool_result")]
     ToolResult {
@@ -118,6 +122,9 @@ pub enum TrajectoryEvent {
         content: serde_json::Value,
         is_error: bool,
         tool_call_id: Option<String>,
+        /// See [`TrajectoryEvent::ToolUse::parent_tool_call_id`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_tool_call_id: Option<String>,
     },
     #[serde(rename = "error")]
     Error { timestamp: String, message: String },
@@ -896,10 +903,19 @@ impl SessionStore {
                     output.push_str(content);
                     output.push_str("\n\n");
                 }
-                TrajectoryEvent::ToolUse { timestamp, tool_name, arguments, tool_call_id } => {
+                TrajectoryEvent::ToolUse {
+                    timestamp,
+                    tool_name,
+                    arguments,
+                    tool_call_id,
+                    parent_tool_call_id,
+                } => {
                     output.push_str(&format!("### Tool Use: {} ({})\n\n", tool_name, timestamp));
                     if let Some(id) = tool_call_id {
                         output.push_str(&format!("**Call ID:** {}\n\n", id));
+                    }
+                    if let Some(parent) = parent_tool_call_id {
+                        output.push_str(&format!("**Made by script call:** {}\n\n", parent));
                     }
                     output.push_str("**Arguments:**\n\n```json\n");
                     output.push_str(&serde_json::to_string_pretty(arguments).map_err(|e| {
@@ -913,6 +929,7 @@ impl SessionStore {
                     content,
                     is_error,
                     tool_call_id,
+                    parent_tool_call_id,
                 } => {
                     let status = if *is_error { "Error" } else { "Result" };
                     output.push_str(&format!(
@@ -921,6 +938,9 @@ impl SessionStore {
                     ));
                     if let Some(id) = tool_call_id {
                         output.push_str(&format!("**Call ID:** {}\n\n", id));
+                    }
+                    if let Some(parent) = parent_tool_call_id {
+                        output.push_str(&format!("**Made by script call:** {}\n\n", parent));
                     }
                     output.push_str("**Content:**\n\n```\n");
                     let content_str = match content {
@@ -1157,6 +1177,7 @@ mod tests {
                 tool_name: "file_read".to_string(),
                 arguments: serde_json::json!({ "path": "/tmp/test.txt" }),
                 tool_call_id: Some("call-1".to_string()),
+                parent_tool_call_id: None,
             })
             .unwrap();
         store
@@ -1166,6 +1187,7 @@ mod tests {
                 content: serde_json::json!({ "content": "file contents" }),
                 is_error: false,
                 tool_call_id: Some("call-1".to_string()),
+                parent_tool_call_id: None,
             })
             .unwrap();
 
@@ -1185,6 +1207,43 @@ mod tests {
             }
             _ => panic!("Expected ToolResult event"),
         }
+    }
+
+    #[test]
+    fn a_call_the_model_made_serialises_exactly_as_before_and_an_old_line_still_loads() {
+        let use_event = TrajectoryEvent::ToolUse {
+            timestamp: "t".into(),
+            tool_name: "file_read".into(),
+            arguments: serde_json::json!({ "path": "/p" }),
+            tool_call_id: Some("c1".into()),
+            parent_tool_call_id: None,
+        };
+        assert_eq!(
+            serde_json::to_string(&use_event).unwrap(),
+            r#"{"type":"tool_use","timestamp":"t","tool_name":"file_read","arguments":{"path":"/p"},"tool_call_id":"c1"}"#,
+            "no parent key is written for a call the model made itself"
+        );
+        let old_line = r#"{"type":"tool_result","timestamp":"t","tool_name":"x","content":{},"is_error":false,"tool_call_id":"c1"}"#;
+        let loaded: TrajectoryEvent = serde_json::from_str(old_line).unwrap();
+        assert!(matches!(loaded, TrajectoryEvent::ToolResult { parent_tool_call_id: None, .. }));
+    }
+
+    #[test]
+    fn a_script_calls_parent_is_written_and_read_back() {
+        let event = TrajectoryEvent::ToolResult {
+            timestamp: "t".into(),
+            tool_name: "file_write".into(),
+            content: serde_json::json!({}),
+            is_error: false,
+            tool_call_id: Some("s.1".into()),
+            parent_tool_call_id: Some("s".into()),
+        };
+        let line = serde_json::to_string(&event).unwrap();
+        assert!(line.contains(r#""parent_tool_call_id":"s""#), "{line}");
+        let back: TrajectoryEvent = serde_json::from_str(&line).unwrap();
+        assert!(
+            matches!(back, TrajectoryEvent::ToolResult { parent_tool_call_id: Some(ref p), .. } if p == "s")
+        );
     }
 
     #[test]
@@ -1331,6 +1390,7 @@ mod tests {
             tool_name: "file_read".to_string(),
             arguments: serde_json::json!({ "path": "/test.txt" }),
             tool_call_id: Some("call-1".to_string()),
+            parent_tool_call_id: None,
         };
 
         store.append_event(&event1).unwrap();
@@ -1471,6 +1531,7 @@ mod tests {
                 tool_name: "file_read".to_string(),
                 arguments: serde_json::json!({ "path": "/tmp/test.txt" }),
                 tool_call_id: Some("call-1".to_string()),
+                parent_tool_call_id: None,
             })
             .unwrap();
         store
@@ -1480,6 +1541,7 @@ mod tests {
                 content: serde_json::json!({ "content": "file contents" }),
                 is_error: false,
                 tool_call_id: Some("call-1".to_string()),
+                parent_tool_call_id: None,
             })
             .unwrap();
 
@@ -1505,6 +1567,7 @@ mod tests {
                 content: serde_json::json!({ "error": "Permission denied" }),
                 is_error: true,
                 tool_call_id: Some("call-2".to_string()),
+                parent_tool_call_id: None,
             })
             .unwrap();
 

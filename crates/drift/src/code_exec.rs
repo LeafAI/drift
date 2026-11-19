@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use drift_core::TrajectoryEvent;
 use drift_provider::{ToolCall, ToolResult};
 use drift_script::{DriftValue, Interpreter, NativeFn, ScriptParser, THROW_KEY};
 use drift_script_stdlib::BindingRegistry;
@@ -39,6 +40,13 @@ pub(crate) struct CallContext {
     pub bypass: bool,
     pub spill: ToolResultSpill,
     pub client_invoker: Option<Arc<dyn drift_tools::ClientToolInvoker>>,
+    /// Where the client is told about each inner call; `None` with no live connection.
+    pub sink: Option<
+        tokio::sync::mpsc::UnboundedSender<agent_client_protocol::schema::v1::SessionNotification>,
+    >,
+    /// The id of the `code_exec` call this script belongs to. Each inner call's own id is derived
+    /// from it, and it is what a client nests the inner calls under.
+    pub parent_tool_call_id: Option<String>,
 }
 
 /// The owned parts of an [`AskResolution`], which borrows; rebuilt for each inner call.
@@ -114,16 +122,57 @@ fn display(value: &DriftValue) -> String {
 }
 
 impl CallContext {
-    /// Runs one tool call exactly as the turn loop would: policy first, then the shared execution
-    /// path with the turn's own approval, hook and bypass settings.
-    async fn call_tool(&self, name: &str, arguments: serde_json::Value) -> ToolResult {
-        let call = ToolCall { name: name.to_string(), arguments, id: None };
-        if let Some(refusal) = AcpServer::policy_refusal(&self.state, name) {
+    /// The id inner call number `index` (1-based) is known by: unique within the session, and
+    /// recognisably the script's.
+    fn inner_call_id(&self, index: usize) -> Option<String> {
+        self.parent_tool_call_id.as_ref().map(|parent| format!("{parent}.{index}"))
+    }
+
+    /// Runs one tool call exactly as the turn loop would, and reports it exactly as the turn loop
+    /// reports a direct one: the client sees it start and finish (with the diff, for a file
+    /// change), the trajectory records it, and a change is kept for a reloaded session. The only
+    /// difference is that every report names the script call it was made from.
+    async fn call_tool(
+        &self,
+        name: &str,
+        arguments: serde_json::Value,
+        index: usize,
+    ) -> ToolResult {
+        let call = ToolCall { name: name.to_string(), arguments, id: self.inner_call_id(index) };
+        let parent = self.parent_tool_call_id.as_deref();
+        let session_id = &self.session_context.session_id;
+        crate::acp_server::send_tool_call_started_under(session_id, &call, parent, &self.sink);
+        self.record_use(&call).await;
+
+        let result = self.execute(&call).await;
+
+        let change = AcpServer::claim_file_change(
+            &self.state,
+            session_id,
+            &result,
+            std::slice::from_ref(&call),
+        );
+        crate::acp_server::send_tool_call_completed_under(
+            session_id,
+            &result,
+            change.as_ref(),
+            parent,
+            &self.sink,
+        );
+        self.record_result(&result).await;
+        self.keep_change(&result, change.as_ref()).await;
+        result
+    }
+
+    /// The execution itself: policy first, then the shared path with the turn's own approval, hook
+    /// and bypass settings.
+    async fn execute(&self, call: &ToolCall) -> ToolResult {
+        if let Some(refusal) = AcpServer::policy_refusal(&self.state, &call.name) {
             return ToolResult {
-                name: call.name,
+                name: call.name.clone(),
                 content: serde_json::json!({ "error": refusal }),
                 is_error: true,
-                id: None,
+                id: call.id.clone(),
             };
         }
         let ask = self.ask.as_ref().map(|owned| AskResolution {
@@ -137,7 +186,7 @@ impl CallContext {
         let mut results = AcpServer::execute_tool_calls_with_hooks(
             &self.state.tool_registry,
             &self.state.mcp_client_manager,
-            std::slice::from_ref(&call),
+            std::slice::from_ref(call),
             ask.as_ref(),
             self.bypass,
             Some(&self.spill),
@@ -148,12 +197,65 @@ impl CallContext {
         )
         .await;
         results.pop().unwrap_or_else(|| ToolResult {
-            name: call.name,
+            name: call.name.clone(),
             content: serde_json::json!({ "error": "the tool produced no result" }),
             is_error: true,
-            id: None,
+            id: call.id.clone(),
         })
     }
+
+    async fn record_use(&self, call: &ToolCall) {
+        let event = TrajectoryEvent::ToolUse {
+            timestamp: chrono::Utc::now().to_rfc3339(),
+            tool_name: call.name.clone(),
+            arguments: call.arguments.clone(),
+            tool_call_id: call.id.clone(),
+            parent_tool_call_id: self.parent_tool_call_id.clone(),
+        };
+        self.record(event).await;
+    }
+
+    async fn record_result(&self, result: &ToolResult) {
+        let event = TrajectoryEvent::ToolResult {
+            timestamp: chrono::Utc::now().to_rfc3339(),
+            tool_name: result.name.clone(),
+            content: result.content.clone(),
+            is_error: result.is_error,
+            tool_call_id: result.id.clone(),
+            parent_tool_call_id: self.parent_tool_call_id.clone(),
+        };
+        self.record(event).await;
+    }
+
+    async fn record(&self, event: TrajectoryEvent) {
+        let session_id = &self.session_context.session_id;
+        if let Err(e) = self.state.session_manager.record_event(session_id, event).await {
+            tracing::warn!(
+                "Failed to record a script's tool call for session {}: {e}",
+                session_id.0
+            );
+        }
+    }
+
+    /// Keeps the file change a call made so a reloaded session shows the same diff.
+    async fn keep_change(&self, result: &ToolResult, change: Option<&drift_tools::ChangeReport>) {
+        let Some(report) = persistable_change(result, change) else { return };
+        let session_id = &self.session_context.session_id;
+        let id = crate::acp_server::acp_tool_call_id(&result.id, &result.name);
+        let record = crate::tool_diff::to_record(id.0.as_ref(), report);
+        if let Err(e) = self.state.session_manager.record_change(session_id, record).await {
+            tracing::warn!("Failed to persist file change for session {}: {e}", session_id.0);
+        }
+    }
+}
+
+/// The change to keep for a reloaded session: the one a call made, unless the call failed (a failed
+/// call changed nothing, whatever the recorder holds).
+fn persistable_change<'a>(
+    result: &ToolResult,
+    change: Option<&'a drift_tools::ChangeReport>,
+) -> Option<&'a drift_tools::ChangeReport> {
+    change.filter(|_| !result.is_error)
 }
 
 fn tools_object(
@@ -179,7 +281,8 @@ fn tools_object(
                 if stopped.load(Ordering::SeqCst) {
                     return thrown("this script has ended");
                 }
-                if calls.fetch_add(1, Ordering::SeqCst) >= drift_tools::MAX_TOOL_CALLS {
+                let index = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                if index > drift_tools::MAX_TOOL_CALLS {
                     return thrown(&format!(
                         "this script has used its {} tool calls; end it and summarise",
                         drift_tools::MAX_TOOL_CALLS
@@ -208,7 +311,7 @@ fn tools_object(
                     () = wait_until_stopped(&stopped) => {
                         return thrown("this script was stopped");
                     }
-                    result = ctx.call_tool(&tool, arguments) => result,
+                    result = ctx.call_tool(&tool, arguments, index) => result,
                 };
                 if result.is_error {
                     thrown(&error_text(&result.content))
@@ -245,9 +348,9 @@ pub(crate) async fn run(
     source: &str,
     tool_names: &[String],
 ) -> Result<CodeOutput, String> {
-    let stmts = ScriptParser::allowing_top_level_return()
-        .parse(source)
-        .map_err(|e| format!("could not parse the script: {e}"))?;
+    let stmts = ScriptParser::allowing_top_level_return().parse(source).map_err(|e| {
+        crate::code_exec_hints::with_hint(format!("could not parse the script: {e}"))
+    })?;
 
     let printed = Arc::new(std::sync::Mutex::new(Printed::default()));
     let calls = Arc::new(AtomicUsize::new(0));
@@ -293,7 +396,7 @@ pub(crate) async fn run(
             "the script was stopped after {} seconds; output so far:\n{text}",
             drift_tools::MAX_SECONDS
         )),
-        Ok(Err(e)) => Err(describe_failure(&e, &text)),
+        Ok(Err(e)) => Err(crate::code_exec_hints::with_hint(describe_failure(&e, &text))),
         Ok(Ok(value)) => {
             let value = match value {
                 DriftValue::Undefined | DriftValue::Null => None,
@@ -472,6 +575,8 @@ mod tests {
             bypass,
             spill,
             client_invoker: None,
+            sink: None,
+            parent_tool_call_id: None,
         }
     }
 
@@ -730,6 +835,240 @@ mod tests {
         assert_eq!(v["grep"], serde_json::json!([1, 1]));
         assert_eq!(v["sh"], serde_json::json!(["hi", 0]));
         assert_eq!(v["ex"], serde_json::json!([true, true, false]));
+    }
+
+    /// Scripts a model plausibly writes, each failing in the way its hint addresses. The hint is
+    /// checked against the interpreter's real message, so a reworded error shows up here.
+    const FAILING_SCRIPTS: &[(&str, &str)] = &[
+        ("class A {}", "use plain objects"),
+        ("const m = new Map(); return 1;", "plain object as the map"),
+        ("const s = new Set(); return 1;", "an array and `includes`"),
+        ("return new Date();", "Date.now()"),
+        ("console.log('x');", "text(value)"),
+        ("return require('fs');", "no module system"),
+        ("return fs.readFileSync('a');", "no file system"),
+        ("return process.env.HOME;", "no `process`"),
+        ("return fetch('http://x');", "no network access"),
+        ("const k = 1; k = 2;", "declare it with `let`"),
+        ("let a = null; return a.b;", "guard with `?.`"),
+        ("return null + 1;", "String(x)"),
+        ("const o = {}; return o.nope();", "not a function"),
+        ("return [1].nope();", "does not exist here"),
+        ("setTimeout(() => 1, 5);", "no timers"),
+        ("const o = {a:1}; return [...o];", "Object.assign"),
+        ("return 'a' in 5;", "`key in x`"),
+        ("function* g(){ yield 1; }", "generators"),
+        ("return (x => { await 1; })(1);", "declare it `async`"),
+        ("return {a:1} instanceof Foo;", "only `Error`"),
+        ("return `unclosed", "check brackets"),
+    ];
+
+    #[tokio::test]
+    async fn each_known_failure_reaches_the_model_with_a_hint_that_says_what_to_write() {
+        let ctx = context(None, None, true);
+        let mut missing = Vec::new();
+        for (source, expect) in FAILING_SCRIPTS {
+            match go(&ctx, source).await {
+                Err(e) if e.contains("\nhint: ") && e.contains(expect) => {}
+                Err(e) => {
+                    missing.push(format!("{source:?}: no hint containing {expect:?} in {e:?}"))
+                }
+                Ok(out) => missing.push(format!("{source:?}: did not fail: {out:?}")),
+            }
+        }
+        assert!(missing.is_empty(), "\n{}", missing.join("\n"));
+    }
+
+    #[tokio::test]
+    async fn an_error_the_script_threw_itself_gets_no_hint() {
+        let ctx = context(None, None, true);
+        let err = go(&ctx, "throw new Error('my own message');").await.unwrap_err();
+        assert!(!err.contains("hint:"), "{err}");
+    }
+
+    /// One script per language feature the description promises. If the description says it works,
+    /// a model will write it; this keeps that sentence honest.
+    const PROMISED: &[(&str, &str, &str)] = &[
+        ("hoisted function", "return f(2); function f(x) { return x * 2; }", "4"),
+        ("for-in", "let k = []; for (const x in {b:1, a:2}) k.push(x); return k.join();", "a,b"),
+        ("do/while", "let n = 0; do { n++; } while (false); return n;", "1"),
+        (
+            "switch",
+            "switch (2) { case 1: return 'a'; case 2: return 'b'; default: return 'c'; }",
+            "b",
+        ),
+        (
+            "labeled continue",
+            "let n = 0; o: for (let i = 0; i < 3; i++) { for (let j = 0; j < 3; j++) { if (j == 1) continue o; n++; } } return n;",
+            "3",
+        ),
+        ("??=", "let a = null; a ??= 5; return a;", "5"),
+        ("swap destructuring", "let a = 1, b = 2; [a, b] = [b, a]; return a + ',' + b;", "2,1"),
+        (
+            "loop-head destructuring",
+            "let t = ''; for (const [k, v] of Object.entries({x: 1})) t += k + v; return t;",
+            "x1",
+        ),
+        ("object rest", "const { a, ...r } = { a: 1, b: 2 }; return Object.keys(r).join();", "b"),
+        ("in", "return ['a' in { a: 1 }, 'b' in { a: 1 }].join();", "true,false"),
+        ("delete", "const o = { a: 1, b: 2 }; delete o.a; return Object.keys(o).join();", "b"),
+        (
+            "instanceof Error",
+            "try { throw new Error('x'); } catch (e) { return e instanceof Error; }",
+            "true",
+        ),
+        ("bitwise", "return (5 & 3) + ',' + (1 << 4) + ',' + (-16 >>> 28);", "1,16,15"),
+        ("Array.from", "return Array.from({ length: 3 }, (_, i) => i).join();", "0,1,2"),
+        (
+            "Object.fromEntries",
+            "return JSON.stringify(Object.fromEntries([['a', 1]]));",
+            r#"{"a":1}"#,
+        ),
+        ("Date.now", "return typeof Date.now();", "number"),
+        ("new Array", "return new Array(2).fill(1).join();", "1,1"),
+        (
+            "array entries",
+            "let t = ''; for (const [i, v] of ['a'].entries()) t += i + v; return t;",
+            "0a",
+        ),
+        ("string spread", "return [...'ab'].length;", "2"),
+    ];
+
+    #[tokio::test]
+    async fn every_language_feature_the_description_promises_works() {
+        let ctx = context(None, None, true);
+        let mut wrong = Vec::new();
+        for (what, source, expected) in PROMISED {
+            match go(&ctx, source).await {
+                Ok(out) => {
+                    let got = match out.value {
+                        Some(serde_json::Value::String(s)) => s,
+                        Some(other) => other.to_string(),
+                        None => String::new(),
+                    };
+                    if got != *expected {
+                        wrong.push(format!("{what}: expected {expected:?}, got {got:?}"));
+                    }
+                }
+                Err(e) => wrong.push(format!("{what}: failed: {e}")),
+            }
+        }
+        assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    }
+
+    /// A context wired to a notification channel and a script call id, as a live turn has.
+    fn reporting_context() -> (
+        CallContext,
+        tokio::sync::mpsc::UnboundedReceiver<
+            agent_client_protocol::schema::v1::SessionNotification,
+        >,
+    ) {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut ctx = context(None, None, true);
+        ctx.sink = Some(tx);
+        ctx.parent_tool_call_id = Some("script-1".to_string());
+        (ctx, rx)
+    }
+
+    fn drain(
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<
+            agent_client_protocol::schema::v1::SessionNotification,
+        >,
+    ) -> Vec<serde_json::Value> {
+        let mut out = Vec::new();
+        while let Ok(n) = rx.try_recv() {
+            out.push(serde_json::to_value(n.update).unwrap());
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn every_inner_call_is_announced_started_then_finished_under_the_script() {
+        let (ctx, mut rx) = reporting_context();
+        go(&ctx, "await tools.echo({ n: 1 }); await tools.echo({ n: 2 });").await.unwrap();
+        let updates = drain(&mut rx);
+        let shape: Vec<_> = updates
+            .iter()
+            .map(|u| {
+                format!(
+                    "{}:{}",
+                    u["sessionUpdate"].as_str().unwrap(),
+                    u["toolCallId"].as_str().unwrap()
+                )
+            })
+            .collect();
+        assert_eq!(
+            shape,
+            [
+                "tool_call:script-1.1",
+                "tool_call_update:script-1.1",
+                "tool_call:script-1.2",
+                "tool_call_update:script-1.2"
+            ]
+        );
+        assert!(updates.iter().all(|u| u["_meta"]["parentToolCallId"] == "script-1"));
+        assert!(updates.iter().all(|u| u["_meta"]["toolName"] == "echo"));
+    }
+
+    #[tokio::test]
+    async fn a_failed_inner_call_is_announced_failed() {
+        let (ctx, mut rx) = reporting_context();
+        go(&ctx, "try { await tools.fails({}); } catch (e) {}").await.unwrap();
+        let updates = drain(&mut rx);
+        let done = updates.iter().find(|u| u["sessionUpdate"] == "tool_call_update").unwrap();
+        assert_eq!(done["status"], "failed");
+    }
+
+    #[tokio::test]
+    async fn a_call_the_policy_refuses_is_still_announced_and_finishes_failed() {
+        let policy =
+            drift_core::WorkerPolicy { disabled_tools: vec!["echo".into()], ..Default::default() };
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut ctx = context(Some(policy), None, true);
+        ctx.sink = Some(tx);
+        ctx.parent_tool_call_id = Some("script-2".to_string());
+        go(&ctx, "try { await tools.echo({}); } catch (e) {}").await.unwrap();
+        let updates = drain(&mut rx);
+        assert_eq!(updates.len(), 2, "{updates:#?}");
+        assert_eq!(updates[1]["status"], "failed");
+    }
+
+    #[tokio::test]
+    async fn without_a_connection_nothing_is_announced_and_the_script_still_runs() {
+        let ctx = context(None, None, true);
+        let out = go(&ctx, "const r = await tools.echo({ n: 5 }); return r.echo.n;").await.unwrap();
+        assert_eq!(out.value, Some(serde_json::json!(5)));
+    }
+
+    #[tokio::test]
+    async fn without_a_script_call_id_inner_calls_carry_no_parent_and_no_derived_id() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut ctx = context(None, None, true);
+        ctx.sink = Some(tx);
+        go(&ctx, "await tools.echo({});").await.unwrap();
+        let updates = drain(&mut rx);
+        assert!(
+            updates.iter().all(|u| u["_meta"].get("parentToolCallId").is_none()),
+            "{updates:#?}"
+        );
+    }
+
+    #[test]
+    fn a_failed_call_keeps_no_change_and_a_successful_one_keeps_its_own() {
+        let change = drift_tools::ChangeReport::Text {
+            path: std::path::PathBuf::from("/p/f"),
+            old: None,
+            new: "x".into(),
+        };
+        let result = |is_error| ToolResult {
+            name: "file_write".into(),
+            content: serde_json::json!({}),
+            is_error,
+            id: Some("s.1".into()),
+        };
+        assert!(persistable_change(&result(true), Some(&change)).is_none());
+        assert_eq!(persistable_change(&result(false), Some(&change)), Some(&change));
+        assert!(persistable_change(&result(false), None).is_none());
     }
 
     #[tokio::test]

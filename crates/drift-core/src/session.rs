@@ -1156,6 +1156,24 @@ impl SessionManager {
         }
     }
 
+    /// Every trajectory event persisted for `id`, oldest first. Empty when the session has no
+    /// store or nothing recorded. Like [`Self::load_changes`] it reads the store directly, so
+    /// replaying history never fails because of it.
+    pub async fn load_trajectory(&self, id: &SessionId) -> Vec<TrajectoryEvent> {
+        let store = {
+            let sessions = self.sessions.read().await;
+            sessions.get(id).and_then(|s| s.store.clone())
+        };
+        match store {
+            Some(store) => tokio::task::spawn_blocking(move || store.load_trajectory().ok())
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or_default(),
+            None => Vec::new(),
+        }
+    }
+
     /// Records a provider I/O event to the session's persistent store.
     /// Silently succeeds if persistence is not configured for this session.
     pub async fn record_io_event(

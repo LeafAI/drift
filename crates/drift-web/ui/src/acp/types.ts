@@ -114,6 +114,13 @@ export function parseToolContent(raw: unknown): ToolContent[] {
   return out;
 }
 
+/** The script call a nested call was made from, if `_meta` names one. */
+export function parseParentId(meta: unknown): string | undefined {
+  if (!isRecord(meta)) return undefined;
+  const id = meta.parentToolCallId;
+  return typeof id === "string" && id !== "" ? id : undefined;
+}
+
 export function parseDiffTruncation(meta: unknown): DiffTruncation | undefined {
   if (!isRecord(meta) || !isRecord(meta.diff) || meta.diff.truncated !== true) return undefined;
   const path = str(meta.diff.path);
@@ -150,6 +157,8 @@ export type SessionUpdate =
       readonly toolKind: string;
       readonly status: ToolStatus;
       readonly rawInput?: unknown;
+      /** The `code_exec` call whose script made this one (`_meta.parentToolCallId`). */
+      readonly parentId?: string;
     }
   | {
       readonly kind: "tool_call_update";
@@ -159,6 +168,7 @@ export type SessionUpdate =
       readonly content?: ToolContent[];
       readonly rawOutput?: unknown;
       readonly truncation?: DiffTruncation;
+      readonly parentId?: string;
     }
   | { readonly kind: "commands"; readonly commands: readonly SlashCommand[] }
   | { readonly kind: "mode"; readonly modeId: string }
@@ -223,6 +233,7 @@ export function parseSessionUpdate(params: unknown): { sessionId: string; update
     case "tool_call": {
       const id = str(u.toolCallId);
       if (!id) return null;
+      const parentId = parseParentId(u._meta);
       return {
         sessionId,
         update: {
@@ -232,6 +243,7 @@ export function parseSessionUpdate(params: unknown): { sessionId: string; update
           toolKind: str(u.kind) ?? "other",
           status: parseToolStatus(u.status) ?? "in_progress",
           rawInput: u.rawInput,
+          ...(parentId && { parentId }),
         },
       };
     }
@@ -240,11 +252,13 @@ export function parseSessionUpdate(params: unknown): { sessionId: string; update
       if (!id) return null;
       const status = parseToolStatus(u.status);
       const truncation = parseDiffTruncation(u._meta);
+      const parentId = parseParentId(u._meta);
       return {
         sessionId,
         update: {
           kind: "tool_call_update",
           id,
+          ...(parentId && { parentId }),
           ...(str(u.title) !== undefined && { title: str(u.title) as string }),
           ...(status && { status }),
           ...(Array.isArray(u.content) && { content: parseToolContent(u.content) }),
