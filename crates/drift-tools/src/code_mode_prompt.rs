@@ -45,7 +45,7 @@ Converting a tool to a call: take the tool's name and its parameters from its sc
 Results of the tools scripts chain most (field names are exact):
 - file_glob -> { matches: string[], count }
 - file_grep -> { files: [{ file, matches: [{ line_number, content }], count }], total_files, total_matches }
-- file_read -> { content, path, total_lines, start_line, end_line }
+- file_read (start_line and end_line are required) -> { content, path, total_lines, start_line, end_line }
 - directory_list -> { files: string[], directories: string[] }
 - file_exists -> { exists, is_file, is_dir }
 - shell_exec -> { stdout, stderr, exit_code }

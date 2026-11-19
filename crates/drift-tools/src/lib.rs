@@ -308,6 +308,7 @@ pub struct ToolOutput {
     pub error: Option<String>,
 }
 
+pub mod cancel;
 pub mod client_tools;
 pub mod code_mode_prompt;
 pub mod file_change;

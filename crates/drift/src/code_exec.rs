@@ -66,6 +66,17 @@ fn from_json(value: &serde_json::Value) -> DriftValue {
     drift_script_ai::mcp::json_to_drift_value(value)
 }
 
+/// Raises the script's stop flag when it goes out of scope, however `run` is left: it finished, it
+/// failed, it timed out, or the turn was cancelled and the whole future was dropped. Tasks an `async`
+/// function started and left running check the flag, so none of them can keep calling tools.
+struct StopOnDrop(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
 /// Output a script accumulates with `text(...)`, bounded.
 #[derive(Default)]
 struct Printed {
@@ -150,6 +161,7 @@ fn tools_object(
     names: &[String],
     calls: Arc<AtomicUsize>,
     deadline: Instant,
+    stopped: Arc<std::sync::atomic::AtomicBool>,
 ) -> HashMap<String, DriftValue> {
     let mut object = HashMap::new();
     for name in names {
@@ -159,9 +171,14 @@ fn tools_object(
         let tool = name.clone();
         let ctx = ctx.clone();
         let calls = calls.clone();
+        let stopped = stopped.clone();
         let f: NativeFn = Arc::new(move |args| {
-            let (tool, ctx, calls) = (tool.clone(), ctx.clone(), calls.clone());
+            let (tool, ctx, calls, stopped) =
+                (tool.clone(), ctx.clone(), calls.clone(), stopped.clone());
             Box::pin(async move {
+                if stopped.load(Ordering::SeqCst) {
+                    return thrown("this script has ended");
+                }
                 if calls.fetch_add(1, Ordering::SeqCst) >= drift_tools::MAX_TOOL_CALLS {
                     return thrown(&format!(
                         "this script has used its {} tool calls; end it and summarise",
@@ -183,7 +200,16 @@ fn tools_object(
                         ));
                     }
                 };
-                let result = ctx.call_tool(&tool, arguments).await;
+                // Raced against the stop flag: when the script is stopped (cancelled, timed out or
+                // finished) a call that is already running is dropped, which tells a blocking tool
+                // such as `shell_exec` to kill its process instead of finishing unseen.
+                let result = tokio::select! {
+                    biased;
+                    () = wait_until_stopped(&stopped) => {
+                        return thrown("this script was stopped");
+                    }
+                    result = ctx.call_tool(&tool, arguments) => result,
+                };
                 if result.is_error {
                     thrown(&error_text(&result.content))
                 } else {
@@ -194,6 +220,14 @@ fn tools_object(
         object.insert(drift_tools::js_name(name), DriftValue::NativeFunction(f));
     }
     object
+}
+
+/// Resolves once `flag` is raised. The flag is a plain atomic (the interpreter's own stop flag), so
+/// this polls it; the poll is cheap and only runs while a tool call is in flight.
+async fn wait_until_stopped(flag: &std::sync::atomic::AtomicBool) {
+    while !flag.load(Ordering::SeqCst) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 fn error_text(content: &serde_json::Value) -> String {
@@ -223,9 +257,11 @@ pub(crate) async fn run(
     let mut interpreter = Interpreter::new();
     BindingRegistry::pure().register_to(&interpreter);
     let env = interpreter.env();
+    let stopped = env.stop_handle();
+    let _stop_when_done = StopOnDrop(stopped.clone());
     env.define_const(
         "tools".to_string(),
-        DriftValue::Object(tools_object(ctx, tool_names, calls.clone(), started + budget)),
+        DriftValue::Object(tools_object(ctx, tool_names, calls.clone(), started + budget, stopped)),
     );
     let sink = printed.clone();
     let text: NativeFn = Arc::new(move |args| {
@@ -630,6 +666,72 @@ mod tests {
         assert!(out.text.ends_with("[output cut: more than 16 KB]"));
     }
 
+    /// The tools the description documents, real ones, over a small tree in `dir`.
+    fn real_context(dir: &std::path::Path) -> CallContext {
+        let mut ctx = context(None, None, true);
+        let mut registry = drift_tools::ToolRegistry::new();
+        registry.register("file_glob", drift_tools::FileGlobTool);
+        registry.register("file_grep", drift_tools::FileGrepTool);
+        registry.register("file_read", drift_tools::FileReadTool);
+        registry.register("file_exists", drift_tools::FileExistsTool);
+        registry.register("shell_exec", drift_tools::ShellExecTool);
+        ctx.state.tool_registry = Arc::new(registry);
+        ctx.session_context.cwd = dir.to_path_buf();
+        ctx
+    }
+
+    fn real_names() -> Vec<String> {
+        ["file_glob", "file_grep", "file_read", "file_exists", "shell_exec"]
+            .map(String::from)
+            .to_vec()
+    }
+
+    #[tokio::test]
+    async fn the_example_in_the_description_runs_as_written() {
+        let description = drift_tools::code_exec_tool_description();
+        let example = description
+            .split("```")
+            .nth(1)
+            .expect("the description has a code example")
+            .trim_start_matches('\n');
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/a.rs"), "// TODO one\n// TODO two\n").unwrap();
+        std::fs::write(dir.path().join("src/b.rs"), "fn main() {}\n").unwrap();
+        let out = run(&real_context(dir.path()), example, &real_names()).await.unwrap();
+        assert!(out.text.contains("a.rs: 2"), "{}", out.text);
+        assert!(!out.text.contains("b.rs"), "{}", out.text);
+        assert_eq!(out.value, Some(serde_json::json!(1)));
+    }
+
+    #[tokio::test]
+    async fn the_result_fields_the_description_names_are_what_the_tools_return() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("f.txt"), "alpha\nbeta\n").unwrap();
+        let script = r#"
+            const read = await tools.file_read({ path: "f.txt", start_line: 1, end_line: 2 });
+            const glob = await tools.file_glob({ pattern: "*.txt" });
+            const grep = await tools.file_grep({ path: "f.txt", pattern: "beta" });
+            const sh = await tools.shell_exec({ command: "echo hi" });
+            const ex = await tools.file_exists({ path: "f.txt" });
+            return {
+              read: [read.content, read.total_lines, read.start_line, read.end_line],
+              glob: [glob.matches.length, glob.count],
+              grep: [grep.total_files, grep.total_matches],
+              sh: [sh.stdout.trim(), sh.exit_code],
+              ex: [ex.exists, ex.is_file, ex.is_dir],
+            };
+        "#;
+        let out = run(&real_context(dir.path()), script, &real_names()).await.unwrap();
+        let v = out.value.unwrap();
+        assert_eq!(v["read"][0], "alpha\nbeta");
+        assert_eq!(v["read"][1], 2);
+        assert_eq!(v["glob"], serde_json::json!([1, 1]));
+        assert_eq!(v["grep"], serde_json::json!([1, 1]));
+        assert_eq!(v["sh"], serde_json::json!(["hi", 0]));
+        assert_eq!(v["ex"], serde_json::json!([true, true, false]));
+    }
+
     #[tokio::test]
     async fn a_parameter_that_is_not_one_object_is_explained() {
         let ctx = context(None, None, true);
@@ -660,6 +762,142 @@ mod tests {
             returned.len()
         );
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "the full result is on disk");
+    }
+
+    /// Counts how many times it ran; each run takes a moment so a stop can land between two.
+    struct Tick(Arc<AtomicUsize>);
+    impl drift_tools::Tool for Tick {
+        fn name(&self) -> &str {
+            "tick"
+        }
+        fn description(&self) -> &str {
+            "counts"
+        }
+        fn execute(
+            &self,
+            _input: &serde_json::Value,
+            _ctx: &drift_core::SessionContext,
+        ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(5));
+            Ok(serde_json::json!({}))
+        }
+    }
+
+    fn ticking_context() -> (CallContext, Arc<AtomicUsize>) {
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let mut ctx = context(None, None, true);
+        let mut registry = drift_tools::ToolRegistry::new();
+        registry.register("tick", Tick(ticks.clone()));
+        ctx.state.tool_registry = Arc::new(registry);
+        (ctx, ticks)
+    }
+
+    /// Blocks until told its call was abandoned; records whether it was.
+    struct WaitsForStop {
+        saw_stop: Arc<std::sync::atomic::AtomicBool>,
+        finished: Arc<std::sync::atomic::AtomicBool>,
+    }
+    impl drift_tools::Tool for WaitsForStop {
+        fn name(&self) -> &str {
+            "waits"
+        }
+        fn description(&self) -> &str {
+            "waits"
+        }
+        fn execute(
+            &self,
+            _input: &serde_json::Value,
+            _ctx: &drift_core::SessionContext,
+        ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+            for _ in 0..300 {
+                if drift_tools::cancel::is_cancelled() {
+                    self.saw_stop.store(true, Ordering::SeqCst);
+                    return Err("stopped".into());
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            self.finished.store(true, Ordering::SeqCst);
+            Ok(serde_json::json!({}))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_call_still_running_when_the_script_ends_is_told_to_stop() {
+        let saw = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut ctx = context(None, None, true);
+        let mut registry = drift_tools::ToolRegistry::new();
+        registry
+            .register("waits", WaitsForStop { saw_stop: saw.clone(), finished: finished.clone() });
+        registry.register("tick", Tick(Arc::new(AtomicUsize::new(0))));
+        ctx.state.tool_registry = Arc::new(registry);
+        // The background call has started (the script yields through `tick` calls first) and is
+        // still in flight when the script returns.
+        let names = vec!["waits".to_string(), "tick".to_string()];
+        let script = "async function bg() { await tools.waits({}); } bg();
+             for (let i = 0; i < 40; i++) { await tools.tick({}); }
+             return 1;";
+        run(&ctx, script, &names).await.unwrap();
+        for _ in 0..100 {
+            if saw.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(saw.load(Ordering::SeqCst), "the running call was told to stop");
+        assert!(!finished.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn dropping_a_running_script_stops_the_tool_calls_it_was_making() {
+        // This is what `session/cancel` does: the turn future, and with it the script, is dropped.
+        let (ctx, ticks) = ticking_context();
+        let names = vec!["tick".to_string()];
+        let script = run(&ctx, "while (true) { await tools.tick({}); }", &names);
+        let _ = tokio::time::timeout(Duration::from_millis(150), script).await;
+        let at_drop = ticks.load(Ordering::SeqCst);
+        assert!(at_drop > 0, "the script was running");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            ticks.load(Ordering::SeqCst),
+            at_drop,
+            "no tool call after the script was dropped"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_task_an_async_function_started_cannot_keep_calling_tools_after_the_script_ends() {
+        let (ctx, ticks) = ticking_context();
+        let names = vec!["tick".to_string()];
+        // The script returns immediately; the async function it started would loop on its own.
+        let out = run(
+            &ctx,
+            "async function spin() { while (true) { await tools.tick({}); } } spin(); return 1;",
+            &names,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.value, Some(serde_json::json!(1)));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let after_end = ticks.load(Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(ticks.load(Ordering::SeqCst), after_end, "the leftover task made no more calls");
+    }
+
+    #[tokio::test]
+    async fn a_script_that_times_out_leaves_nothing_running() {
+        let (ctx, ticks) = ticking_context();
+        let names = vec!["tick".to_string()];
+        // A script that never ends, abandoned by an outer timeout shorter than the script's own.
+        let _ = tokio::time::timeout(
+            Duration::from_millis(120),
+            run(&ctx, "async function a() { while (true) { await tools.tick({}); } } a(); while (true) { await tools.tick({}); }", &names),
+        )
+        .await;
+        let at_stop = ticks.load(Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(ticks.load(Ordering::SeqCst), at_stop);
     }
 
     #[tokio::test]
