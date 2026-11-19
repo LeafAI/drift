@@ -309,6 +309,7 @@ pub struct ToolOutput {
 }
 
 pub mod client_tools;
+pub mod code_mode_prompt;
 pub mod file_change;
 pub mod hooks_config;
 pub mod hooks_engine;
@@ -319,9 +320,14 @@ pub mod plugin_content;
 pub mod plugins_config;
 pub mod tools;
 pub mod user_prompt;
+
 pub use client_tools::{
     CANONICAL_CLIENT_TOOLS, CanonicalClientTool, ClientCapabilityGate, ClientExtTool,
     ClientToolInvoker, canonical_client_tool, canonical_client_tool_schema, parse_client_ext_tools,
+};
+pub use code_mode_prompt::{
+    MAX_OUTPUT_BYTES, MAX_SECONDS, MAX_TOOL_CALLS, code_exec_tool_description,
+    code_exec_tool_schema, js_name,
 };
 pub use file_change::{
     ChangeRecorder, ChangeReport, FileChange, MAX_DIFF_SIDE_BYTES, PreImage, pre_image,
@@ -652,6 +658,8 @@ pub const DELEGATE_TOOL_NAME: &str = "delegate";
 /// and, optionally, sending it a follow-up message -- the model-invocable
 /// counterpart to the human-facing `/delegate <id>` slash command.
 pub const DELEGATION_CHECK_TOOL_NAME: &str = "delegation_check";
+/// Tool name surfaced to the LLM for running a script that composes other tool calls.
+pub const CODE_EXEC_TOOL_NAME: &str = "code_exec";
 
 /// True for tools intercepted in the loop rather than run through the normal
 /// synchronous `ToolRegistry` dispatch path. Most of these (`ask_user`,
@@ -670,6 +678,7 @@ pub fn is_special_tool(name: &str) -> bool {
         || name == SESSION_INFO_UPDATE_TOOL_NAME
         || name == DELEGATE_TOOL_NAME
         || name == DELEGATION_CHECK_TOOL_NAME
+        || name == CODE_EXEC_TOOL_NAME
 }
 
 pub fn compact_tool_description() -> &'static str {

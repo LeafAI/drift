@@ -19,6 +19,7 @@ pub mod chat_render;
 #[cfg(feature = "chat")]
 pub mod claude_import;
 pub mod client_tool_invoker;
+pub(crate) mod code_exec;
 pub mod config;
 pub mod debug_proxy;
 mod followup;
