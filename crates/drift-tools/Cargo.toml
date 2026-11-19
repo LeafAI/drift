@@ -5,8 +5,8 @@ edition = "2024"
 
 [dependencies]
 drift-core = { path = "../drift-core" }
-drift-script = { git = "https://github.com/LeafAI/drift-dsl.git", rev = "d153da74dfcd7bb0a62d58f0d1447c51ae974f62" }
-drift-script-stdlib = { git = "https://github.com/LeafAI/drift-dsl.git", rev = "d153da74dfcd7bb0a62d58f0d1447c51ae974f62" }
+drift-script = { git = "https://github.com/LeafAI/drift-dsl.git", rev = "d318078af52093bb643df3debf0fc1153dcf21af" }
+drift-script-stdlib = { git = "https://github.com/LeafAI/drift-dsl.git", rev = "d318078af52093bb643df3debf0fc1153dcf21af" }
 agent-client-protocol = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

@@ -6,7 +6,7 @@ description = "AI primitive bindings for Drift Script"
 license = "Apache-2.0"
 
 [dependencies]
-drift-script = { git = "https://github.com/LeafAI/drift-dsl.git", rev = "d153da74dfcd7bb0a62d58f0d1447c51ae974f62" }
+drift-script = { git = "https://github.com/LeafAI/drift-dsl.git", rev = "d318078af52093bb643df3debf0fc1153dcf21af" }
 drift-core = { path = "../drift-core" }
 drift-provider = { path = "../drift-provider" }
 drift-tools = { path = "../drift-tools", default-features = false }
