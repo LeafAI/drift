@@ -467,46 +467,109 @@ pub fn create_filtered_tool_list_from_registry(
     ctx: drift_core::SessionContext,
     bypass: bool,
 ) -> ToolList {
+    create_cancellable_tool_list_from_registry(registry, filter, ctx, bypass, false)
+}
+
+/// Like [`create_filtered_tool_list_from_registry`]; with `cancellable` the tools stop when the turn
+/// using the list is cancelled. aisdk runs these tools inline on the generation's own thread, so they
+/// are moved to the blocking pool and the turn awaits them; dropping the turn raises the flag that
+/// a long-running tool such as `shell_exec` polls through [`drift_tools::cancel`].
+pub fn create_cancellable_tool_list_from_registry(
+    registry: &std::sync::Arc<drift_tools::ToolRegistry>,
+    filter: Option<&[String]>,
+    ctx: drift_core::SessionContext,
+    bypass: bool,
+    cancellable: bool,
+) -> ToolList {
     let mut tools = Vec::new();
     for tool_name in registry.list() {
         if filter.is_some_and(|names| !names.contains(&tool_name)) {
             continue;
         }
-        if let Some(tool) = registry.get(&tool_name) {
-            let name = tool.name().to_string();
-            let description = tool.description().to_string();
-            // `schema_with_timeout`, not `parameters_schema` directly: every
-            // tool advertises the generic `timeout_secs` override to the
-            // model, not just the ones (currently only `shell_exec`) that
-            // declare it themselves.
-            let input_schema = tool.schema_with_timeout();
+        let Some(tool) = registry.get(&tool_name) else { continue };
+        let name = tool.name().to_string();
+        let description = tool.description().to_string();
+        // `schema_with_timeout`, not `parameters_schema` directly: every tool
+        // advertises the generic `timeout_secs` override to the model, not just
+        // the ones (currently only `shell_exec`) that declare it themselves.
+        let input_schema = tool.schema_with_timeout();
 
-            let tool_name_clone = tool_name.clone();
-            let registry_arc = std::sync::Arc::clone(registry);
-            let ctx_clone = ctx.clone();
-
-            let aisdk_tool = create_aisdk_tool(name, description, input_schema, move |input| {
-                if registry_arc.get(&tool_name_clone).is_none() {
-                    return Err(format!("Tool not found: {}", tool_name_clone));
-                }
-                // `bypass`: enforce against an explicit allow-everything set
-                // instead of falling through to the registry's own static
-                // policy (`execute_checked`'s `None` path), so a session
-                // whose *effective* mode is `bypass` -- even if that differs
-                // from the server-wide default the registry was built with
-                // -- genuinely skips every check here, matching what
-                // `PermissionMode::skips_permission_checks` promises.
-                let check_set = bypass
-                    .then(|| drift_core::permissions::PermissionSet::from_allowed_patterns(["*"]));
-                registry_arc
-                    .execute_checked_with(&tool_name_clone, &input, check_set.as_ref(), &ctx_clone)
-                    .map(|v| v.to_string())
-                    .map_err(|e| e.to_string())
-            });
-            tools.push(aisdk_tool);
-        }
+        let run = {
+            let tool_name = tool_name.clone();
+            let registry = std::sync::Arc::clone(registry);
+            let ctx = ctx.clone();
+            move |input: serde_json::Value| {
+                run_registry_tool(&registry, &tool_name, &input, &ctx, bypass)
+            }
+        };
+        let execute = if cancellable {
+            let run = std::sync::Arc::new(run);
+            ToolExecute::from_async(move |_ctx, input| {
+                let run = std::sync::Arc::clone(&run);
+                async move { run_cancellable(run, input).await }
+            })
+        } else {
+            ToolExecute::from_sync(move |_ctx, input| {
+                run(input).map_err(aisdk::error::Error::ToolCallError)
+            })
+        };
+        tools.push(aisdk::core::tools::Tool { name, description, input_schema, execute });
     }
     ToolList::new(tools)
+}
+
+/// Runs one registry tool with the session's permission check.
+///
+/// `bypass`: enforce against an explicit allow-everything set instead of falling through to the
+/// registry's own static policy (`execute_checked`'s `None` path), so a session whose *effective*
+/// mode is `bypass` -- even if that differs from the server-wide default the registry was built
+/// with -- genuinely skips every check here, matching what
+/// `PermissionMode::skips_permission_checks` promises.
+fn run_registry_tool(
+    registry: &drift_tools::ToolRegistry,
+    tool_name: &str,
+    input: &serde_json::Value,
+    ctx: &drift_core::SessionContext,
+    bypass: bool,
+) -> Result<String, String> {
+    if registry.get(tool_name).is_none() {
+        return Err(format!("Tool not found: {}", tool_name));
+    }
+    let check_set =
+        bypass.then(|| drift_core::permissions::PermissionSet::from_allowed_patterns(["*"]));
+    registry
+        .execute_checked_with(tool_name, input, check_set.as_ref(), ctx)
+        .map(|v| v.to_string())
+        .map_err(|e| e.to_string())
+}
+
+/// Runs a blocking tool on the blocking pool and awaits it, instead of blocking the thread polling
+/// the turn. The turn can then be dropped (cancelled) while the tool runs; dropping this future
+/// raises the flag the tool polls through [`drift_tools::cancel`], and the tool stops.
+async fn run_cancellable<F>(
+    run: std::sync::Arc<F>,
+    input: serde_json::Value,
+) -> Result<String, aisdk::error::Error>
+where
+    F: Fn(serde_json::Value) -> Result<String, String> + Send + Sync + 'static,
+{
+    struct RaiseOnDrop(std::sync::Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for RaiseOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    let abandoned = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let _raise = RaiseOnDrop(abandoned.clone());
+    let joined = tokio::task::spawn_blocking(move || {
+        let _scope = drift_tools::cancel::enter(abandoned);
+        run(input)
+    })
+    .await;
+    match joined {
+        Ok(result) => result.map_err(aisdk::error::Error::ToolCallError),
+        Err(e) => Err(aisdk::error::Error::ToolCallError(format!("tool task failed: {e}"))),
+    }
 }
 
 /// Builds an aisdk Tool that invokes an MCP tool through the given client.
@@ -3340,6 +3403,110 @@ mod tests {
             "with the bypass flag, the call must be allowed regardless of the registry's \
              static policy"
         );
+    }
+
+    /// Waits until cancelled (or a safety limit), recording which happened.
+    struct WaitsForCancel {
+        saw_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        finished: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+    impl drift_tools::Tool for WaitsForCancel {
+        fn name(&self) -> &str {
+            "waits"
+        }
+        fn description(&self) -> &str {
+            "blocks until cancelled"
+        }
+        fn execute(
+            &self,
+            _input: &serde_json::Value,
+            _ctx: &SessionContext,
+        ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+            use std::sync::atomic::Ordering;
+            for _ in 0..300 {
+                if drift_tools::cancel::is_cancelled() {
+                    self.saw_cancel.store(true, Ordering::SeqCst);
+                    return Err("cancelled".into());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            self.finished.store(true, Ordering::SeqCst);
+            Ok(serde_json::json!({}))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tool_aisdk_runs_inline_stops_when_the_turn_awaiting_it_is_dropped() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let saw = std::sync::Arc::new(AtomicBool::new(false));
+        let finished = std::sync::Arc::new(AtomicBool::new(false));
+        let mut registry = drift_tools::ToolRegistry::new();
+        registry.register(
+            "waits",
+            WaitsForCancel { saw_cancel: saw.clone(), finished: finished.clone() },
+        );
+        let registry = std::sync::Arc::new(registry);
+        let list = create_cancellable_tool_list_from_registry(
+            &registry,
+            None,
+            SessionContext::test(),
+            true,
+            true,
+        );
+        let tool = list.tools.lock().unwrap().remove(0);
+        let call =
+            tool.execute.call(aisdk::core::tools::ToolContext::default(), serde_json::json!({}));
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(100), call).await;
+        for _ in 0..100 {
+            if saw.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(saw.load(Ordering::SeqCst), "the tool was told its call was abandoned");
+        assert!(!finished.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn a_tool_in_a_non_cancellable_list_still_runs_to_completion() {
+        let registry = {
+            let mut r = drift_tools::ToolRegistry::new();
+            r.register("echo_tool", TestPlain);
+            std::sync::Arc::new(r)
+        };
+        for cancellable in [false, true] {
+            let list = create_cancellable_tool_list_from_registry(
+                &registry,
+                None,
+                SessionContext::test(),
+                true,
+                cancellable,
+            );
+            let tool = list.tools.lock().unwrap().remove(0);
+            let out = tool
+                .execute
+                .call(aisdk::core::tools::ToolContext::default(), serde_json::json!({}))
+                .await
+                .unwrap();
+            assert!(out.contains("plain"), "{cancellable}: {out}");
+        }
+    }
+
+    struct TestPlain;
+    impl drift_tools::Tool for TestPlain {
+        fn name(&self) -> &str {
+            "echo_tool"
+        }
+        fn description(&self) -> &str {
+            "plain"
+        }
+        fn execute(
+            &self,
+            _input: &serde_json::Value,
+            _ctx: &SessionContext,
+        ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+            Ok(serde_json::json!({ "plain": true }))
+        }
     }
 
     #[test]

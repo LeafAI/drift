@@ -144,6 +144,17 @@ impl Tool for ShellExecTool {
             })? {
                 Some(status) => break status,
                 None => {
+                    // The call was abandoned (the turn was cancelled, or the executor gave up on
+                    // it): stop the command, and its subprocesses, rather than let it finish.
+                    if crate::cancel::is_cancelled() {
+                        kill_child(&mut child);
+                        let _ = child.wait();
+                        let _ = out_handle.join();
+                        let _ = err_handle.join();
+                        return Err(Box::new(ToolError::ExecutionError(
+                            "command cancelled".to_string(),
+                        )));
+                    }
                     if Instant::now() >= deadline {
                         kill_child(&mut child);
                         let _ = child.wait();
@@ -295,5 +306,44 @@ mod tests {
 
         assert_eq!(result["exit_code"].as_i64().unwrap(), 0);
         assert!(result["stdout"].as_str().unwrap().trim().ends_with("tmp"));
+    }
+
+    #[test]
+    fn an_abandoned_command_is_killed_and_does_not_finish() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("finished");
+        let flag = Arc::new(AtomicBool::new(false));
+        let raiser = {
+            let flag = flag.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(300));
+                flag.store(true, Ordering::SeqCst);
+            })
+        };
+        let _scope = crate::cancel::enter(flag);
+        let started = Instant::now();
+        let input = serde_json::json!({
+            "command": format!("sleep 5; touch {}", marker.display()),
+            "cwd": dir.path().to_string_lossy(),
+        });
+        let err = ShellExecTool.execute(&input, &SessionContext::test()).unwrap_err();
+        raiser.join().unwrap();
+        assert!(err.to_string().contains("cancelled"), "{err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "stopped promptly, took {:?}",
+            started.elapsed()
+        );
+        std::thread::sleep(Duration::from_millis(5300));
+        assert!(!marker.exists(), "the command was killed, so it never got to touch the file");
+    }
+
+    #[test]
+    fn a_command_with_no_cancel_flag_runs_to_completion_as_before() {
+        let input = serde_json::json!({"command": "sleep 0.2; echo done"});
+        let result = ShellExecTool.execute(&input, &SessionContext::test()).unwrap();
+        assert!(result["stdout"].as_str().unwrap().contains("done"));
     }
 }

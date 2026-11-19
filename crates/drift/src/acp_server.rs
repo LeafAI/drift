@@ -36,7 +36,7 @@ use drift_core::{
 };
 use drift_provider::{
     DriftProvider, DriftProviderConfig, TextGenerator, ToolCall, ToolResult,
-    create_filtered_tool_list_from_registry,
+    create_cancellable_tool_list_from_registry,
 };
 use drift_script::{BindingProvider, Environment, Interpreter, ScriptParser};
 use drift_script_ai::{AcpBinding, DriftScriptAi, MemoryBinding};
@@ -668,6 +668,21 @@ pub(crate) fn project_layout() -> String {
 /// Creates a Text ContentBlock from a string.
 pub(crate) fn create_text_content_block(text: String) -> ContentBlock {
     ContentBlock::Text(TextContent::new(text))
+}
+
+/// Aborts the spawned tool tasks it holds when it is dropped.
+///
+/// Dropping a `JoinHandle` only detaches its task. A turn that is cancelled drops the future
+/// awaiting its tool calls, so without this the calls would carry on in the background; aborting
+/// them drops each task's future, which raises its cancel flag and stops a blocking tool.
+struct AbortOnDrop(Vec<tokio::task::AbortHandle>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        for handle in &self.0 {
+            handle.abort();
+        }
+    }
 }
 
 /// What the user is told when a turn stops at its model-call budget. Every call resends the whole
@@ -6944,6 +6959,7 @@ impl AcpServer {
         // Phase 2: execute authorized calls in parallel; denied calls pass
         // through. Indices keep input order on reassembly.
         let mut handles = Vec::new();
+        let mut abort_handles: Vec<tokio::task::AbortHandle> = Vec::new();
         let mut denied: Vec<(usize, ToolResult)> = Vec::new();
         for (idx, (tool_call, entry)) in tool_calls.iter().zip(plan).enumerate() {
             let eff = match entry {
@@ -7041,9 +7057,15 @@ impl AcpServer {
                     let tool_id_blocking = tool_id_inner.clone();
                     let tool_args_blocking = tool_args.clone();
                     let session_ctx_blocking = session_ctx.clone();
+                    // Raised when this future is dropped (the turn was cancelled) or abandoned
+                    // (the call timed out): a blocking tool that polls it stops instead of finishing
+                    // work nobody is waiting for.
+                    let abandoned = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    let _raise_on_drop = drift_tools::cancel::RaiseOnDrop(abandoned.clone());
                     let result = tokio::time::timeout(
                         call_timeout,
                         tokio::task::spawn_blocking(move || {
+                            let _cancel_scope = drift_tools::cancel::enter(abandoned);
                             if registry_for_blocking.get(&tool_name_blocking).is_none() {
                                 return ToolResult {
                                     name: tool_name_blocking.clone(),
@@ -7094,8 +7116,11 @@ impl AcpServer {
                     None => tool_result,
                 }
             });
+            abort_handles.push(handle.abort_handle());
             handles.push((idx, tool_call.name.clone(), tool_call.id.clone(), handle));
         }
+        // From here until every call has answered, cancelling this future aborts them all.
+        let _abort_on_drop = AbortOnDrop(abort_handles);
 
         let mut indexed: Vec<(usize, ToolResult)> = denied;
         for (idx, name, id, handle) in handles {
@@ -7487,11 +7512,12 @@ impl AcpServer {
             .effective_mode(&session_id_for_client_tools)
             .await
             .skips_permission_checks();
-        let mut tool_list = create_filtered_tool_list_from_registry(
+        let mut tool_list = create_cancellable_tool_list_from_registry(
             &state.tool_registry,
             filter,
             session_context,
             bypass,
+            true,
         );
         match state.mcp_client_manager.list_tools_with_schema().await {
             Ok(mcp_tools) => {
@@ -10926,6 +10952,83 @@ mod tests {
         assert!(results[0].content["error"].as_str().unwrap().contains("timed out"));
     }
 
+    /// A blocking tool that records whether it was told to stop, and waits long enough to be.
+    struct SlowCancellable {
+        saw_cancel: Arc<std::sync::atomic::AtomicBool>,
+        finished: Arc<std::sync::atomic::AtomicBool>,
+    }
+    impl DriftTool for SlowCancellable {
+        fn name(&self) -> &str {
+            "slow_cancellable"
+        }
+        fn description(&self) -> &str {
+            "waits"
+        }
+        fn execute(
+            &self,
+            _input: &Value,
+            _ctx: &SessionContext,
+        ) -> Result<Value, Box<dyn Error + Send + Sync>> {
+            for _ in 0..200 {
+                if drift_tools::cancel::is_cancelled() {
+                    self.saw_cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+                    return Err("cancelled".into());
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            self.finished.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(serde_json::json!({}))
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelling_the_turn_tells_a_running_blocking_tool_to_stop() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let saw = Arc::new(AtomicBool::new(false));
+        let finished = Arc::new(AtomicBool::new(false));
+        let mut registry = ToolRegistry::new();
+        registry.register(
+            "slow_cancellable",
+            SlowCancellable { saw_cancel: saw.clone(), finished: finished.clone() },
+        );
+        let registry = Arc::new(registry);
+        let calls = vec![ToolCall {
+            name: "slow_cancellable".to_string(),
+            arguments: serde_json::json!({}),
+            id: Some("c".into()),
+        }];
+        // What `session/cancel` does to the turn: the future running the tools is dropped.
+        let running =
+            AcpServer::execute_tool_calls(&registry, &calls, None, SessionContext::test());
+        let _ = tokio::time::timeout(Duration::from_millis(150), running).await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(saw.load(Ordering::SeqCst), "the tool was told the call had been abandoned");
+        assert!(!finished.load(Ordering::SeqCst), "and so it did not run to completion");
+    }
+
+    #[tokio::test]
+    async fn a_tool_the_model_calls_directly_is_stopped_when_the_turn_is_cancelled() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let saw = Arc::new(AtomicBool::new(false));
+        let finished = Arc::new(AtomicBool::new(false));
+        let mut state = tests_support::state();
+        let mut registry = ToolRegistry::new();
+        registry.register(
+            "slow_cancellable",
+            SlowCancellable { saw_cancel: saw.clone(), finished: finished.clone() },
+        );
+        state.tool_registry = Arc::new(registry);
+        let list = AcpServer::build_llm_tool_list(&state, None, SessionContext::test()).await;
+        let tool = list.tools.lock().unwrap().remove(0);
+        let call =
+            tool.execute.call(aisdk::core::tools::ToolContext::default(), serde_json::json!({}));
+        // What `session/cancel` does to the generation that is running the tool.
+        let _ = tokio::time::timeout(Duration::from_millis(150), call).await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(saw.load(Ordering::SeqCst), "the tool was told the call had been abandoned");
+        assert!(!finished.load(Ordering::SeqCst));
+    }
+
     #[test]
     fn effective_tool_timeout_uses_default_when_call_requests_none() {
         let timeout = AcpServer::effective_tool_timeout(
@@ -11268,7 +11371,7 @@ mod tests {
         let registry = Arc::new(registry);
 
         let filter: Vec<String> = vec!["filtered_tool1".to_string(), "filtered_tool2".to_string()];
-        let tool_list = create_filtered_tool_list_from_registry(
+        let tool_list = drift_provider::create_filtered_tool_list_from_registry(
             &registry,
             Some(filter.as_slice()),
             SessionContext::test(),
