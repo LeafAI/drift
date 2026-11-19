@@ -4790,7 +4790,7 @@ impl AcpServer {
                         bypass: turn_bypass,
                         spill: spill.clone(),
                         client_invoker: turn_client_invoker.clone(),
-                        sink: usage_sink.clone(),
+                        sink: usage_sink.as_ref().map(|tx| tx.downgrade()),
                         parent_tool_call_id: None,
                     })
                 } else {

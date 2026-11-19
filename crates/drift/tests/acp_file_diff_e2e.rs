@@ -723,3 +723,29 @@ async fn session_load_replays_the_calls_a_script_made_with_their_diffs() {
     assert_eq!(updates_of(&replayed, "tool_call_update", "file_read").len(), 1);
     assert_eq!(updates_of(&replayed, "tool_call_update", "code_exec").len(), 1);
 }
+
+/// A script that declares (or returns) a function ends its turn like any other. A function and the
+/// scope it closes over keep each other alive, so whatever a script's `tools.*` holds is never
+/// released; if that included the channel the turn waits on, the prompt would never be answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_script_that_declares_a_function_still_ends_its_turn() {
+    for source in [
+        "function f() { return 1; } return f();",
+        "const g = function () {}; return g;",
+        "const h = () => 1; return h;",
+        "const o = { get x() { return 5; } }; return o.x;",
+    ] {
+        let home = TempDir::new().unwrap();
+        let mock = one_call_llm("call_fn", "code_exec", &json!({ "source": source })).await;
+        write_config(home.path(), &mock.uri(), "");
+        let mut c = spawn(home.path(), false);
+        c.initialize().await;
+        let session = c.new_session(home.path().to_str().unwrap()).await;
+        // `prompt_and_collect_updates` returns only once the PromptResponse arrives.
+        let updates = c.prompt_and_collect_updates(&session).await;
+        assert!(
+            !updates_of(&updates, "tool_call_update", "code_exec").is_empty(),
+            "{source}: the script ran and its turn ended"
+        );
+    }
+}
