@@ -1357,13 +1357,14 @@ dependencies = [
 [[package]]
 name = "drift-script"
 version = "0.1.0"
-source = "git+https://github.com/LeafAI/drift-dsl.git?rev=7bdb13205fda1b944c141bbd913ba5fd17f0c681#7bdb13205fda1b944c141bbd913ba5fd17f0c681"
+source = "git+https://github.com/LeafAI/drift-dsl.git?rev=d153da74dfcd7bb0a62d58f0d1447c51ae974f62#d153da74dfcd7bb0a62d58f0d1447c51ae974f62"
 dependencies = [
  "futures",
  "oxc_allocator",
  "oxc_ast",
  "oxc_parser",
  "oxc_span",
+ "regex",
  "serde",
  "thiserror 1.0.69",
  "tokio",
@@ -1415,7 +1416,7 @@ dependencies = [
 [[package]]
 name = "drift-script-stdlib"
 version = "0.1.0"
-source = "git+https://github.com/LeafAI/drift-dsl.git?rev=7bdb13205fda1b944c141bbd913ba5fd17f0c681#7bdb13205fda1b944c141bbd913ba5fd17f0c681"
+source = "git+https://github.com/LeafAI/drift-dsl.git?rev=d153da74dfcd7bb0a62d58f0d1447c51ae974f62#d153da74dfcd7bb0a62d58f0d1447c51ae974f62"
 dependencies = [
  "drift-script",
  "glob",
@@ -5208,7 +5209,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.48.0",
 ]
 
 [[package]]
