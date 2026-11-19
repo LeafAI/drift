@@ -499,3 +499,227 @@ async fn an_explicit_true_turns_diffs_on_for_a_stdio_server() {
     let update = c.prompt_and_get_completed_update(&session).await;
     assert!(diff_block(&update).is_some(), "an explicit true must enable diffs");
 }
+
+// ---------------------------------------------------------------------------
+// Calls a `code_exec` script makes are reported like any other call.
+
+/// A script that writes `file` through `tools.file_write` and then reads it back.
+fn script_args(file: &std::path::Path, content: &str) -> Value {
+    let source = format!(
+        "await tools.file_write({{ path: {path}, content: {content} }}); \
+         const r = await tools.file_read({{ path: {path}, start_line: 1, end_line: 5 }}); \
+         text(r.content);",
+        path = json!(file),
+        content = json!(content),
+    );
+    json!({ "source": source })
+}
+
+impl Client {
+    /// Runs one prompt to completion and returns every `session/update` it produced.
+    async fn prompt_and_collect_updates(&mut self, session: &str) -> Vec<Value> {
+        self.send(
+            3,
+            "session/prompt",
+            json!({"sessionId":session,"prompt":[{"type":"text","text":"do it"}]}),
+        )
+        .await;
+        self.read_until(|v| (v["id"] == json!(3)).then_some(())).await;
+        self.seen
+            .iter()
+            .filter(|v| v["method"] == "session/update")
+            .map(|v| v["params"]["update"].clone())
+            .collect()
+    }
+}
+
+fn updates_of<'a>(updates: &'a [Value], kind: &str, tool: &str) -> Vec<&'a Value> {
+    updates
+        .iter()
+        .filter(|u| u["sessionUpdate"] == kind && u["_meta"]["toolName"] == tool)
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_a_script_writes_shows_its_diff_nested_under_the_script_call() {
+    let home = TempDir::new().unwrap();
+    let file = home.path().join("from_script.txt");
+    std::fs::write(&file, "before\n").unwrap();
+    let mock = one_call_llm("call_script1", "code_exec", &script_args(&file, "after\n")).await;
+    write_config(home.path(), &mock.uri(), "");
+    let mut c = spawn(home.path(), false);
+    c.initialize().await;
+    let session = c.new_session(home.path().to_str().unwrap()).await;
+    let updates = c.prompt_and_collect_updates(&session).await;
+
+    let writes = updates_of(&updates, "tool_call_update", "file_write");
+    assert_eq!(writes.len(), 1, "the inner write is announced once: {updates:#?}");
+    let write = writes[0];
+    let diff = diff_block(write).expect("the inner write carries its diff");
+    assert_eq!(diff["oldText"], "before\n");
+    assert_eq!(diff["newText"], "after\n");
+    assert_eq!(write["_meta"]["parentToolCallId"], "call_script1");
+    assert_eq!(write["toolCallId"], "call_script1.1");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "after\n");
+
+    let started = updates_of(&updates, "tool_call", "file_write");
+    assert_eq!(started.len(), 1);
+    assert_eq!(started[0]["_meta"]["parentToolCallId"], "call_script1");
+
+    let read = updates_of(&updates, "tool_call_update", "file_read");
+    assert_eq!(read.len(), 1, "every inner call is reported, not only the writes");
+    assert_eq!(read[0]["toolCallId"], "call_script1.2");
+    assert!(diff_block(read[0]).is_none(), "a read has no diff");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_script_call_itself_is_not_nested_and_carries_no_diff() {
+    let home = TempDir::new().unwrap();
+    let file = home.path().join("outer.txt");
+    let mock = one_call_llm("call_script2", "code_exec", &script_args(&file, "x\n")).await;
+    write_config(home.path(), &mock.uri(), "");
+    let mut c = spawn(home.path(), false);
+    c.initialize().await;
+    let session = c.new_session(home.path().to_str().unwrap()).await;
+    let updates = c.prompt_and_collect_updates(&session).await;
+
+    let outer = updates_of(&updates, "tool_call_update", "code_exec");
+    assert_eq!(outer.len(), 1);
+    assert!(outer[0]["_meta"].get("parentToolCallId").is_none(), "{}", outer[0]);
+    assert!(diff_block(outer[0]).is_none(), "the diff belongs to the inner call, once");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_inner_call_is_reported_failed_with_no_diff() {
+    let home = TempDir::new().unwrap();
+    let source = "try { await tools.file_edit({ path: '/nonexistent/zzz.txt', old_string: 'a', \
+                  new_string: 'b' }); } catch (e) { text('caught'); }";
+    let mock = one_call_llm("call_script3", "code_exec", &json!({ "source": source })).await;
+    write_config(home.path(), &mock.uri(), "");
+    let mut c = spawn(home.path(), false);
+    c.initialize().await;
+    let session = c.new_session(home.path().to_str().unwrap()).await;
+    let updates = c.prompt_and_collect_updates(&session).await;
+
+    let edits = updates_of(&updates, "tool_call_update", "file_edit");
+    assert_eq!(edits.len(), 1);
+    assert_eq!(edits[0]["status"], "failed");
+    assert!(diff_block(edits[0]).is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reloaded_session_replays_the_diff_of_a_file_a_script_wrote() {
+    let home = TempDir::new().unwrap();
+    let file = home.path().join("replay_script.txt");
+    std::fs::write(&file, "v1\n").unwrap();
+    let mock = one_call_llm("call_script4", "code_exec", &script_args(&file, "v2\n")).await;
+    write_config(home.path(), &mock.uri(), "");
+    let cwd = home.path().to_str().unwrap().to_string();
+
+    {
+        let mut c = spawn(home.path(), true);
+        c.initialize().await;
+        let session = c.new_session(&cwd).await;
+        c.prompt_and_collect_updates(&session).await;
+    }
+
+    let found = walk(&home.path().join(".drift/sessions"))
+        .into_iter()
+        .find(|p| p.file_name().is_some_and(|n| n == "changes.jsonl"))
+        .expect("the inner write was persisted to changes.jsonl");
+    let changes = std::fs::read_to_string(&found).unwrap();
+    assert!(changes.contains("call_script4.1"), "keyed by the inner call's id: {changes}");
+
+    let trajectory =
+        std::fs::read_to_string(found.parent().unwrap().join("trajectory.jsonl")).unwrap();
+    let inner: Vec<Value> = trajectory
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|e| e["parent_tool_call_id"] == "call_script4")
+        .collect();
+    let kinds: Vec<_> = inner.iter().map(|e| format!("{}:{}", e["type"], e["tool_name"])).collect();
+    assert_eq!(
+        kinds,
+        [
+            r#""tool_use":"file_write""#,
+            r#""tool_result":"file_write""#,
+            r#""tool_use":"file_read""#,
+            r#""tool_result":"file_read""#
+        ],
+        "every inner call is in the trajectory, in order, tagged with its script: {trajectory}"
+    );
+    let outer: Vec<Value> = trajectory
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|e| e["tool_name"] == "code_exec")
+        .collect();
+    assert_eq!(outer.len(), 2, "the script's own use and result are still there");
+    assert!(outer.iter().all(|e| e.get("parent_tool_call_id").is_none()));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_the_model_sees_of_a_script_is_unchanged_by_the_reporting() {
+    let home = TempDir::new().unwrap();
+    let file = home.path().join("model_view.txt");
+    let mock = one_call_llm("call_script5", "code_exec", &script_args(&file, "hello\n")).await;
+    write_config(home.path(), &mock.uri(), "");
+    let mut c = spawn(home.path(), false);
+    c.initialize().await;
+    let session = c.new_session(home.path().to_str().unwrap()).await;
+    let updates = c.prompt_and_collect_updates(&session).await;
+    let outer = updates_of(&updates, "tool_call_update", "code_exec")[0];
+    let raw = raw_output(outer);
+    assert_eq!(raw["output"], "hello");
+    assert_eq!(raw["tool_calls"], 2);
+    assert_eq!(
+        raw.as_object().map(|o| o.len()),
+        Some(2),
+        "output and tool_calls only, nothing about nesting or diffs: {raw}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_load_replays_the_calls_a_script_made_with_their_diffs() {
+    let home = TempDir::new().unwrap();
+    let file = home.path().join("load_script.txt");
+    std::fs::write(&file, "v1\n").unwrap();
+    let mock = one_call_llm("call_script6", "code_exec", &script_args(&file, "v2\n")).await;
+    write_config(home.path(), &mock.uri(), "");
+    let cwd = home.path().to_str().unwrap().to_string();
+    let session = {
+        let mut c = spawn(home.path(), true);
+        c.initialize().await;
+        let session = c.new_session(&cwd).await;
+        c.prompt_and_collect_updates(&session).await;
+        session
+    };
+
+    let mut c2 = spawn(home.path(), true);
+    c2.initialize().await;
+    c2.send(5, "session/load", json!({"sessionId":session,"cwd":cwd,"mcpServers":[]})).await;
+    // Replay is sent in history order, so the script's own completion is its last update.
+    c2.read_until(|v| {
+        let u = &v["params"]["update"];
+        (v["method"] == "session/update"
+            && u["sessionUpdate"] == "tool_call_update"
+            && u["_meta"]["toolName"] == "code_exec")
+            .then_some(())
+    })
+    .await;
+    let replayed: Vec<Value> = c2
+        .seen
+        .iter()
+        .filter(|v| v["method"] == "session/update")
+        .map(|v| v["params"]["update"].clone())
+        .collect();
+
+    let writes = updates_of(&replayed, "tool_call_update", "file_write");
+    assert_eq!(writes.len(), 1, "the inner write is replayed: {replayed:#?}");
+    let diff = diff_block(writes[0]).expect("and so is its diff");
+    assert_eq!(diff["oldText"], "v1\n");
+    assert_eq!(diff["newText"], "v2\n");
+    assert_eq!(writes[0]["_meta"]["parentToolCallId"], "call_script6");
+    assert_eq!(updates_of(&replayed, "tool_call", "file_write").len(), 1);
+    assert_eq!(updates_of(&replayed, "tool_call_update", "file_read").len(), 1);
+    assert_eq!(updates_of(&replayed, "tool_call_update", "code_exec").len(), 1);
+}

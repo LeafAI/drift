@@ -20,6 +20,7 @@ pub mod chat_render;
 pub mod claude_import;
 pub mod client_tool_invoker;
 pub(crate) mod code_exec;
+mod code_exec_hints;
 pub mod config;
 pub mod debug_proxy;
 mod followup;

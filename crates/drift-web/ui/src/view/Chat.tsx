@@ -11,7 +11,7 @@ function ToolRow({ tool }: { tool: ToolRecord }) {
   const input = preview(tool.input);
   const output = preview(tool.output);
   return (
-    <details className={`tool ${tool.status}`} data-tool={tool.id}>
+    <details className={`tool ${tool.status}${tool.parentId ? " nested" : ""}`} data-tool={tool.id}>
       <summary>
         <span className="dot" aria-hidden="true" />
         <span className="name">{tool.title}</span>

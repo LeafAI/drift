@@ -1021,12 +1021,43 @@ fn send_tool_call_started(
     tc: &ToolCall,
     sink: &Option<tokio::sync::mpsc::UnboundedSender<SessionNotification>>,
 ) {
+    send_tool_call_started_under(session_id, tc, None, sink);
+}
+
+/// A call a `code_exec` script made, as read back from the trajectory for replay.
+struct ReplayedScriptCall {
+    tool_name: String,
+    tool_call_id: String,
+    input: serde_json::Value,
+    outcome: Option<ReplayedOutcome>,
+}
+
+struct ReplayedOutcome {
+    output: serde_json::Value,
+    error: Option<String>,
+}
+
+/// `_meta` key naming the `code_exec` call a nested tool call was made from.
+pub(crate) const PARENT_TOOL_CALL_META_KEY: &str = "parentToolCallId";
+
+/// Like [`send_tool_call_started`], for a call a `code_exec` script made: `parent` is the script's
+/// own tool-call id, carried in `_meta` so a client can show the call nested under it.
+pub(crate) fn send_tool_call_started_under(
+    session_id: &DriftSessionId,
+    tc: &ToolCall,
+    parent: Option<&str>,
+    sink: &Option<tokio::sync::mpsc::UnboundedSender<SessionNotification>>,
+) {
     let Some(sink) = sink else { return };
+    let mut meta = tool_call_meta(&tc.name);
+    if let Some(parent) = parent {
+        meta.insert(PARENT_TOOL_CALL_META_KEY.into(), parent.into());
+    }
     let acp_call = AcpToolCall::new(acp_tool_call_id(&tc.id, &tc.name), tc.name.clone())
         .kind(map_tool_kind(&tc.name))
         .status(ToolCallStatus::InProgress)
         .raw_input(tc.arguments.clone())
-        .meta(tool_call_meta(&tc.name));
+        .meta(meta);
     let notification = SessionNotification::new(
         SessionId::new(session_id.0.clone()),
         SessionUpdate::ToolCall(acp_call),
@@ -1047,8 +1078,24 @@ fn send_tool_call_completed(
     change: Option<&drift_tools::ChangeReport>,
     sink: &Option<tokio::sync::mpsc::UnboundedSender<SessionNotification>>,
 ) {
+    send_tool_call_completed_under(session_id, result, change, None, sink);
+}
+
+/// Like [`send_tool_call_completed`], for a call a `code_exec` script made.
+pub(crate) fn send_tool_call_completed_under(
+    session_id: &DriftSessionId,
+    result: &ToolResult,
+    change: Option<&drift_tools::ChangeReport>,
+    parent: Option<&str>,
+    sink: &Option<tokio::sync::mpsc::UnboundedSender<SessionNotification>>,
+) {
     let Some(sink) = sink else { return };
-    let update = completed_tool_call_update(result, change);
+    let mut update = completed_tool_call_update(result, change);
+    if let Some(parent) = parent {
+        let mut meta = update.meta.take().unwrap_or_default();
+        meta.insert(PARENT_TOOL_CALL_META_KEY.into(), parent.into());
+        update = update.meta(meta);
+    }
     let notification = SessionNotification::new(
         SessionId::new(session_id.0.clone()),
         SessionUpdate::ToolCallUpdate(update),
@@ -2420,6 +2467,9 @@ impl AcpServer {
             .iter()
             .filter_map(crate::tool_diff::from_record)
             .collect();
+        // What `code_exec` scripts called, by script call id, in the order they ran.
+        let mut script_calls =
+            Self::script_calls_by_parent(state.session_manager.load_trajectory(session_id).await);
 
         for message in &messages {
             match StoredMessage::from(message) {
@@ -2464,38 +2514,116 @@ impl AcpServer {
                     }
                 }
                 StoredMessage::Tool { tool_name, tool_call_id, output, error } => {
-                    let (status, content_value) = match error {
-                        Some(err_text) => {
-                            (ToolCallStatus::Failed, serde_json::json!({ "error": err_text }))
+                    // The calls a script made ran before it finished, so they come first.
+                    for call in script_calls.remove(&tool_call_id).unwrap_or_default() {
+                        send(Self::replay_tool_call_update_under(
+                            &call.tool_name,
+                            &call.tool_call_id,
+                            call.input,
+                            Some(&tool_call_id),
+                        ));
+                        if let Some(done) = call.outcome {
+                            send(SessionUpdate::ToolCallUpdate(Self::replayed_completion(
+                                &call.tool_name,
+                                &call.tool_call_id,
+                                done.output,
+                                done.error,
+                                Some(&tool_call_id),
+                                &mut changes,
+                            )));
                         }
-                        None => (ToolCallStatus::Completed, output),
-                    };
-                    let acp_id = acp_tool_call_id(&Some(tool_call_id), &tool_name);
-                    // A failed call changed nothing, whatever may be on file.
-                    let change = changes
-                        .remove(acp_id.0.as_ref())
-                        .filter(|_| status != ToolCallStatus::Failed);
-                    let mut content = Vec::with_capacity(2);
-                    if let Some(diff) = change.as_ref().and_then(crate::tool_diff::diff_content) {
-                        content.push(diff);
                     }
-                    content.push(ToolCallContent::Content(AcpContent::new(
-                        create_text_content_block(tool_result_text(&content_value)),
+                    send(SessionUpdate::ToolCallUpdate(Self::replayed_completion(
+                        &tool_name,
+                        &tool_call_id,
+                        output,
+                        error,
+                        None,
+                        &mut changes,
                     )));
-                    let fields = ToolCallUpdateFields::new()
-                        .status(status)
-                        .title(tool_name.clone())
-                        .content(content)
-                        .raw_output(content_value);
-                    let mut meta = tool_call_meta(&tool_name);
-                    if let Some(extra) = change.as_ref().and_then(crate::tool_diff::diff_meta) {
-                        meta.extend(extra);
-                    }
-                    let update = ToolCallUpdate::new(acp_id, fields).meta(meta);
-                    send(SessionUpdate::ToolCallUpdate(update));
                 }
             }
         }
+    }
+
+    /// The completed `tool_call_update` for a replayed call: its result, and the diff it made if
+    /// one was kept (a failed call changed nothing, whatever may be on file).
+    fn replayed_completion(
+        tool_name: &str,
+        tool_call_id: &str,
+        output: serde_json::Value,
+        error: Option<String>,
+        parent: Option<&str>,
+        changes: &mut std::collections::HashMap<String, drift_tools::ChangeReport>,
+    ) -> ToolCallUpdate {
+        let (status, content_value) = match error {
+            Some(err_text) => (ToolCallStatus::Failed, serde_json::json!({ "error": err_text })),
+            None => (ToolCallStatus::Completed, output),
+        };
+        let acp_id = acp_tool_call_id(&Some(tool_call_id.to_string()), tool_name);
+        let change = changes.remove(acp_id.0.as_ref()).filter(|_| status != ToolCallStatus::Failed);
+        let mut content = Vec::with_capacity(2);
+        if let Some(diff) = change.as_ref().and_then(crate::tool_diff::diff_content) {
+            content.push(diff);
+        }
+        content.push(ToolCallContent::Content(AcpContent::new(create_text_content_block(
+            tool_result_text(&content_value),
+        ))));
+        let fields = ToolCallUpdateFields::new()
+            .status(status)
+            .title(tool_name.to_string())
+            .content(content)
+            .raw_output(content_value);
+        let mut meta = tool_call_meta(tool_name);
+        if let Some(extra) = change.as_ref().and_then(crate::tool_diff::diff_meta) {
+            meta.extend(extra);
+        }
+        if let Some(parent) = parent {
+            meta.insert(PARENT_TOOL_CALL_META_KEY.into(), parent.into());
+        }
+        ToolCallUpdate::new(acp_id, fields).meta(meta)
+    }
+
+    /// The calls `code_exec` scripts made, grouped under the script call that made them, each with
+    /// its outcome if it finished, in the order they ran.
+    fn script_calls_by_parent(
+        events: Vec<TrajectoryEvent>,
+    ) -> std::collections::HashMap<String, Vec<ReplayedScriptCall>> {
+        let mut by_parent: std::collections::HashMap<String, Vec<ReplayedScriptCall>> =
+            std::collections::HashMap::new();
+        for event in events {
+            match event {
+                TrajectoryEvent::ToolUse {
+                    tool_name,
+                    arguments,
+                    tool_call_id: Some(tool_call_id),
+                    parent_tool_call_id: Some(parent),
+                    ..
+                } => by_parent.entry(parent).or_default().push(ReplayedScriptCall {
+                    tool_name,
+                    tool_call_id,
+                    input: arguments,
+                    outcome: None,
+                }),
+                TrajectoryEvent::ToolResult {
+                    content,
+                    is_error,
+                    tool_call_id: Some(tool_call_id),
+                    parent_tool_call_id: Some(parent),
+                    ..
+                } => {
+                    let call = by_parent.get_mut(&parent).and_then(|calls| {
+                        calls.iter_mut().find(|c| c.tool_call_id == tool_call_id)
+                    });
+                    if let Some(call) = call {
+                        let error = is_error.then(|| tool_result_text(&content));
+                        call.outcome = Some(ReplayedOutcome { output: content, error });
+                    }
+                }
+                _ => {}
+            }
+        }
+        by_parent
     }
 
     /// Builds the `ToolCall` (not `ToolCallUpdate`) session update announcing
@@ -2507,6 +2635,20 @@ impl AcpServer {
         tool_call_id: &str,
         input: serde_json::Value,
     ) -> SessionUpdate {
+        Self::replay_tool_call_update_under(tool_name, tool_call_id, input, None)
+    }
+
+    /// [`Self::replay_tool_call_update`] for a call a script made, nested under `parent`.
+    fn replay_tool_call_update_under(
+        tool_name: &str,
+        tool_call_id: &str,
+        input: serde_json::Value,
+        parent: Option<&str>,
+    ) -> SessionUpdate {
+        let mut meta = tool_call_meta(tool_name);
+        if let Some(parent) = parent {
+            meta.insert(PARENT_TOOL_CALL_META_KEY.into(), parent.into());
+        }
         let acp_call = AcpToolCall::new(
             acp_tool_call_id(&Some(tool_call_id.to_string()), tool_name),
             tool_name.to_string(),
@@ -2514,7 +2656,7 @@ impl AcpServer {
         .kind(map_tool_kind(tool_name))
         .status(ToolCallStatus::InProgress)
         .raw_input(input)
-        .meta(tool_call_meta(tool_name));
+        .meta(meta);
         SessionUpdate::ToolCall(acp_call)
     }
 
@@ -4462,6 +4604,7 @@ impl AcpServer {
                             tool_name: tc.name.clone(),
                             arguments: tc.arguments.clone(),
                             tool_call_id: tc.id.clone(),
+                            parent_tool_call_id: None,
                         },
                     )
                     .await
@@ -4647,6 +4790,8 @@ impl AcpServer {
                         bypass: turn_bypass,
                         spill: spill.clone(),
                         client_invoker: turn_client_invoker.clone(),
+                        sink: usage_sink.clone(),
+                        parent_tool_call_id: None,
                     })
                 } else {
                     None
@@ -4690,6 +4835,7 @@ impl AcpServer {
                             content: result.content.clone(),
                             is_error: result.is_error,
                             tool_call_id: result.id.clone(),
+                            parent_tool_call_id: None,
                         },
                     )
                     .await
@@ -4767,7 +4913,7 @@ impl AcpServer {
     /// shows no diff. Falling back to "the nearest report for the same tool"
     /// would risk attaching one parallel call's diff to another's, and a wrong
     /// diff is worse than a missing one. `None` when the call changed no file.
-    fn claim_file_change(
+    pub(crate) fn claim_file_change(
         state: &ServerState,
         session_id: &DriftSessionId,
         result: &ToolResult,
@@ -4941,9 +5087,15 @@ impl AcpServer {
                     return err_result("code_exec needs a `source` string".to_string());
                 };
                 let tool_names = Self::script_callable_tools(state).await;
+                // The script's calls are reported as nested under this one. Without an id of its
+                // own the call is known by its name, as `acp_tool_call_id` does for any call.
+                let mut code = code.clone();
+                code.parent_tool_call_id = Some(
+                    tc.id.clone().unwrap_or_else(|| drift_tools::CODE_EXEC_TOOL_NAME.to_string()),
+                );
                 crate::code_exec::into_result(
                     tc,
-                    crate::code_exec::run(code, source, &tool_names).await,
+                    crate::code_exec::run(&code, source, &tool_names).await,
                 )
             }
             n if n == drift_tools::COMPACT_TOOL_NAME => {
@@ -8520,6 +8672,7 @@ impl AcpServer {
                             tool_name: tc.name.clone(),
                             arguments: tc.arguments.clone(),
                             tool_call_id: tc.id.clone(),
+                            parent_tool_call_id: None,
                         },
                     )
                     .await
@@ -8569,6 +8722,7 @@ impl AcpServer {
                             content: result.content.clone(),
                             is_error: result.is_error,
                             tool_call_id: result.id.clone(),
+                            parent_tool_call_id: None,
                         },
                     )
                     .await

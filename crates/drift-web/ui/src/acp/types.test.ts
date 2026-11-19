@@ -100,6 +100,27 @@ describe("tool calls", () => {
     });
   });
 
+  test("a call a script made names the script call it belongs to, from _meta.parentToolCallId", () => {
+    const started = upd({ sessionUpdate: "tool_call", toolCallId: "s.1", title: "file_write", kind: "edit", status: "in_progress", _meta: { toolName: "file_write", parentToolCallId: "s" } });
+    expect(started?.update).toMatchObject({ kind: "tool_call", id: "s.1", parentId: "s" });
+    const finished = upd({ sessionUpdate: "tool_call_update", toolCallId: "s.1", status: "completed", _meta: { parentToolCallId: "s" } });
+    expect(finished?.update).toMatchObject({ kind: "tool_call_update", id: "s.1", parentId: "s" });
+  });
+
+  test("a call the model made itself has no parentId key at all", () => {
+    const r = upd({ sessionUpdate: "tool_call", toolCallId: "c", title: "x", _meta: { toolName: "x" } });
+    expect("parentId" in (r!.update as object)).toBe(false);
+    const u = upd({ sessionUpdate: "tool_call_update", toolCallId: "c", status: "completed" });
+    expect("parentId" in (u!.update as object)).toBe(false);
+  });
+
+  test("a parentToolCallId that is not a non-empty string is ignored", () => {
+    for (const bad of [3, null, "", {}, ["s"]]) {
+      const r = upd({ sessionUpdate: "tool_call", toolCallId: "c", title: "x", _meta: { parentToolCallId: bad } });
+      expect("parentId" in (r!.update as object)).toBe(false);
+    }
+  });
+
   test("a created file has a diff with no oldText key at all", () => {
     const c = parseToolContent([{ type: "diff", path: "/p", newText: "x" }]);
     expect(c).toEqual([{ type: "diff", path: "/p", newText: "x" }]);

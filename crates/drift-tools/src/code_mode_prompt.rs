@@ -66,11 +66,11 @@ return hits.length;
 ```
 
 The language is JavaScript-like but not all of JavaScript. Use:
-- `let`/`const`, functions and arrow functions, `async`/`await`, `if`, `for (let i = 0; ...)`, `for (const x of xs)`, `while`, `break`, `continue`, `try/catch/throw`, template strings, `?.`, `??`, destructuring, `...` spread in calls and arrays.
-- Arrays: map filter forEach find findIndex some every reduce flatMap, join indexOf includes slice concat flat at, push pop shift unshift splice sort reverse. `sort()` with no comparator orders by string form, as in JavaScript.
+- `let`/`const`, functions (hoisted) and arrow functions, `async`/`await`, `if`, `for (let i = 0; ...)`, `for (const x of xs)`, `for (const k in obj)`, `while`, `do/while`, `switch`, labeled `break`/`continue`, `try/catch/throw`, template strings, `?.`, `??`, `??=`, destructuring (declarations, loop heads, `[a, b] = [b, a]`, `...rest`), `...` spread, `in`, `delete`, `instanceof Error`, bitwise operators.
+- Arrays: map filter forEach find findIndex some every reduce flatMap, join indexOf includes slice concat flat at entries keys, push pop shift unshift splice sort reverse, `new Array(n)`. `sort()` with no comparator orders by string form, as in JavaScript.
 - Strings: split includes startsWith endsWith indexOf trim slice substring replace replaceAll repeat padStart padEnd, and regex `.test()`.
-- Globals: JSON, Math, Number, String, Array.isArray, Object.keys/values/entries/assign, Promise.all, parseInt, parseFloat.
-Not available: `class`, `new` (except `new Error(msg)`), `switch`, labels, `import`, `require`, `console`, `fetch`, timers, a file system or a shell; reach those through `tools.*`. Variables captured by a closure created in a `for (let ...)` loop share one counter. Run independent calls together with `await Promise.all([...])`."#;
+- Globals: JSON, Math, Number, String, Array.isArray, Array.from, Object.keys/values/entries/assign/fromEntries, Promise.all, parseInt, parseFloat, Date.now.
+Differences: object keys come back in a fixed order (integer keys ascending, then alphabetical), not insertion order; `null + 1` is an error, not 1. Not available: `class`, `new` (except `new Error(msg)`), `Map`/`Set`/`Date` objects, generators, `import`, `require`, `console`, `fetch`, timers, a file system or a shell; reach those through `tools.*`. Variables captured by a closure created in a `for (let ...)` loop share one counter. Run independent calls together with `await Promise.all([...])`."#;
 
 #[cfg(test)]
 mod tests {

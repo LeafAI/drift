@@ -92,6 +92,7 @@ button { cursor: pointer; }
 .tools { margin: 0 0 14px; color: var(--muted); font-size: 14px; }
 .tools > summary { cursor: pointer; padding: 2px 0; }
 .tool { margin: 4px 0 4px 8px; }
+.tool.nested { margin-left: 28px; border-left: 2px solid var(--border, var(--muted)); padding-left: 8px; }
 .tool > summary { display: flex; gap: 8px; align-items: center; cursor: pointer; }
 .tool .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
 .tool.completed .dot { background: var(--ok); }

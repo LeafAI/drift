@@ -32,6 +32,8 @@ export interface ToolRecord {
   readonly output?: unknown;
   readonly content: readonly ToolContent[];
   readonly truncation?: DiffTruncation;
+  /** Set for a call a `code_exec` script made: the script call it is nested under. */
+  readonly parentId?: string;
   /** Wall-clock ms when the call was first seen, for a running timer. */
   readonly startedAt: number;
 }
@@ -148,6 +150,7 @@ export function applyUpdate(s: SessionState, update: SessionUpdate, now: number)
         output: known?.output,
         content: known?.content ?? [],
         ...(known?.truncation && { truncation: known.truncation }),
+        ...((update.parentId ?? known?.parentId) && { parentId: (update.parentId ?? known?.parentId) as string }),
         startedAt: known?.startedAt ?? now,
       };
       const next = { ...s, tools: { ...s.tools, [update.id]: record } };
@@ -165,6 +168,7 @@ export function applyUpdate(s: SessionState, update: SessionUpdate, now: number)
         output: update.rawOutput !== undefined ? update.rawOutput : known?.output,
         content: update.content ?? known?.content ?? [],
         ...((update.truncation ?? known?.truncation) && { truncation: (update.truncation ?? known?.truncation) as DiffTruncation }),
+        ...((update.parentId ?? known?.parentId) && { parentId: (update.parentId ?? known?.parentId) as string }),
         startedAt: known?.startedAt ?? now,
       };
       const next = { ...s, tools: { ...s.tools, [update.id]: record } };
