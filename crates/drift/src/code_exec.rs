@@ -41,8 +41,15 @@ pub(crate) struct CallContext {
     pub spill: ToolResultSpill,
     pub client_invoker: Option<Arc<dyn drift_tools::ClientToolInvoker>>,
     /// Where the client is told about each inner call; `None` with no live connection.
+    ///
+    /// Held weakly. A function a script declares closes over the script's scope, which holds this
+    /// context, and that cycle is never freed; a strong sender here would then keep the turn's
+    /// notification channel open forever, and the turn waits for that channel to close before it
+    /// answers the prompt.
     pub sink: Option<
-        tokio::sync::mpsc::UnboundedSender<agent_client_protocol::schema::v1::SessionNotification>,
+        tokio::sync::mpsc::WeakUnboundedSender<
+            agent_client_protocol::schema::v1::SessionNotification,
+        >,
     >,
     /// The id of the `code_exec` call this script belongs to. Each inner call's own id is derived
     /// from it, and it is what a client nests the inner calls under.
@@ -141,7 +148,8 @@ impl CallContext {
         let call = ToolCall { name: name.to_string(), arguments, id: self.inner_call_id(index) };
         let parent = self.parent_tool_call_id.as_deref();
         let session_id = &self.session_context.session_id;
-        crate::acp_server::send_tool_call_started_under(session_id, &call, parent, &self.sink);
+        let sink = self.live_sink();
+        crate::acp_server::send_tool_call_started_under(session_id, &call, parent, &sink);
         self.record_use(&call).await;
 
         let result = self.execute(&call).await;
@@ -157,11 +165,21 @@ impl CallContext {
             &result,
             change.as_ref(),
             parent,
-            &self.sink,
+            &sink,
         );
         self.record_result(&result).await;
         self.keep_change(&result, change.as_ref()).await;
         result
+    }
+
+    /// A sender for this call's reports, held only for the call. `None` when the turn has ended and
+    /// its channel is closed, or there was never a connection.
+    fn live_sink(
+        &self,
+    ) -> Option<
+        tokio::sync::mpsc::UnboundedSender<agent_client_protocol::schema::v1::SessionNotification>,
+    > {
+        self.sink.as_ref().and_then(tokio::sync::mpsc::WeakUnboundedSender::upgrade)
     }
 
     /// The execution itself: policy first, then the shared path with the turn's own approval, hook
@@ -957,17 +975,20 @@ mod tests {
     }
 
     /// A context wired to a notification channel and a script call id, as a live turn has.
-    fn reporting_context() -> (
-        CallContext,
-        tokio::sync::mpsc::UnboundedReceiver<
-            agent_client_protocol::schema::v1::SessionNotification,
-        >,
-    ) {
+    type Notifications = tokio::sync::mpsc::UnboundedReceiver<
+        agent_client_protocol::schema::v1::SessionNotification,
+    >;
+    type Keepalive =
+        tokio::sync::mpsc::UnboundedSender<agent_client_protocol::schema::v1::SessionNotification>;
+
+    /// The strong sender is returned too: the turn owns it for as long as it runs, and the script
+    /// context only borrows it weakly, so a test has to hold it the same way.
+    fn reporting_context() -> (CallContext, Notifications, Keepalive) {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let mut ctx = context(None, None, true);
-        ctx.sink = Some(tx);
+        ctx.sink = Some(tx.downgrade());
         ctx.parent_tool_call_id = Some("script-1".to_string());
-        (ctx, rx)
+        (ctx, rx, tx)
     }
 
     fn drain(
@@ -984,7 +1005,7 @@ mod tests {
 
     #[tokio::test]
     async fn every_inner_call_is_announced_started_then_finished_under_the_script() {
-        let (ctx, mut rx) = reporting_context();
+        let (ctx, mut rx, _turn) = reporting_context();
         go(&ctx, "await tools.echo({ n: 1 }); await tools.echo({ n: 2 });").await.unwrap();
         let updates = drain(&mut rx);
         let shape: Vec<_> = updates
@@ -1012,7 +1033,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_failed_inner_call_is_announced_failed() {
-        let (ctx, mut rx) = reporting_context();
+        let (ctx, mut rx, _turn) = reporting_context();
         go(&ctx, "try { await tools.fails({}); } catch (e) {}").await.unwrap();
         let updates = drain(&mut rx);
         let done = updates.iter().find(|u| u["sessionUpdate"] == "tool_call_update").unwrap();
@@ -1025,7 +1046,8 @@ mod tests {
             drift_core::WorkerPolicy { disabled_tools: vec!["echo".into()], ..Default::default() };
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let mut ctx = context(Some(policy), None, true);
-        ctx.sink = Some(tx);
+        ctx.sink = Some(tx.downgrade());
+        let _turn = tx;
         ctx.parent_tool_call_id = Some("script-2".to_string());
         go(&ctx, "try { await tools.echo({}); } catch (e) {}").await.unwrap();
         let updates = drain(&mut rx);
@@ -1044,7 +1066,8 @@ mod tests {
     async fn without_a_script_call_id_inner_calls_carry_no_parent_and_no_derived_id() {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let mut ctx = context(None, None, true);
-        ctx.sink = Some(tx);
+        ctx.sink = Some(tx.downgrade());
+        let _turn = tx;
         go(&ctx, "await tools.echo({});").await.unwrap();
         let updates = drain(&mut rx);
         assert!(
@@ -1069,6 +1092,25 @@ mod tests {
         assert!(persistable_change(&result(true), Some(&change)).is_none());
         assert_eq!(persistable_change(&result(false), Some(&change)), Some(&change));
         assert!(persistable_change(&result(false), None).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_finished_script_does_not_keep_the_turns_notification_channel_open() {
+        // A function a script declares closes over its scope, which holds the context: a cycle that
+        // is never freed. The turn waits for its notification channel to close before it answers
+        // the prompt, so the context must not be what keeps that channel open.
+        let (mut ctx, mut rx, turn) = reporting_context();
+        ctx.parent_tool_call_id = Some("script-9".to_string());
+        go(&ctx, "function f() { return 1; } const g = () => f; return g()();").await.unwrap();
+        drop(turn); // the turn ends and lets go of its sender
+        let closed = tokio::time::timeout(Duration::from_secs(2), async {
+            while rx.recv().await.is_some() {}
+        })
+        .await;
+        assert!(closed.is_ok(), "the channel must close once the turn drops its sender");
+        // And a call made after that is simply not announced, rather than failing.
+        let after = ctx.call_tool("echo", serde_json::json!({}), 1).await;
+        assert!(!after.is_error);
     }
 
     #[tokio::test]
