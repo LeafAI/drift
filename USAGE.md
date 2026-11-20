@@ -28,6 +28,7 @@ drift loops --run coding
 - `OPENAI_API_KEY` for OpenAI
 - `ANTHROPIC_API_KEY` for Anthropic
 - `DEEPSEEK_API_KEY` for DeepSeek
+- `DASHSCOPE_API_KEY` for Alibaba Cloud (Qwen)
 - `LLAMA_API_KEY` for Ollama-compatible endpoints
 
 ## CLI Reference
@@ -402,6 +403,51 @@ below), but any future async tool can register into the same table.
 | `~/.drift/keys/trusted/*.pub` | Trusted public keys | Global |
 
 Project-level configs override global configs. MCP servers are merged by name; workflows are searched project-first.
+
+### Alibaba Cloud (Qwen) and per-provider request options
+
+Alibaba Cloud Model Studio (Bailian / DashScope) serves the Qwen models over an OpenAI-compatible
+API. Give a provider `type: aliyun` (`dashscope` and `qwen` mean the same):
+
+```yaml
+providers:
+  qwen:
+    type: aliyun
+    model: qwen3.7-plus
+    api_key: sk-...                  # or set DASHSCOPE_API_KEY
+    region: ap-southeast-1           # empty/unset = mainland China
+    workspace_id: llm-xxxxxxxx       # required by every region except us-virginia
+    fallback_model: qwen3.8-flash    # asked once if the main model is rate-limited
+    stream_include_usage: true
+    extra_body:
+      enable_thinking: false         # Qwen3 thinking off; any other Qwen field works too
+```
+
+| `region` | Endpoint | `workspace_id` |
+|---|---|---|
+| *(empty)* | `https://dashscope.aliyuncs.com/compatible-mode/v1` | not used |
+| `us-virginia` | `https://dashscope-us.aliyuncs.com/compatible-mode/v1` | not used |
+| `cn-beijing`, `ap-southeast-1`, `ap-northeast-1` | `https://<workspace_id>.<region>.maas.aliyuncs.com/compatible-mode/v1` | required |
+
+A named region that needs a workspace and has none, or an unknown region, stops startup with a
+message that names the fix. The workspace id becomes part of a host name, so anything but letters,
+digits and `-` is refused (it would otherwise send the key to another host). An explicit `base_url`
+wins over `region`, so a proxy or private endpoint still works.
+
+Two options work on any provider, not just this one:
+
+- **`extra_body`** is a map of extra JSON fields added to the top level of every request body
+  (`openai`, `openai-compatible`, `aliyun`, `deepseek` and `llama`/`ollama` providers; the
+  Anthropic and ChatGPT clients build their own requests and ignore it). Fields drift sets itself (`model`, `messages`, `tools`,
+  `tool_choice`, `stream`, `stream_options`, `max_tokens`, `temperature`, ...) are refused rather
+  than silently replaced.
+- **`fallback_model`** names a second model on the same endpoint and credential. When the main
+  model's request is rejected for lack of capacity (HTTP 429, 408 or 5xx), the same request is made
+  once to the fallback and its answer is used; the usage report names the model that answered. It
+  is not used for requests the main model rejected as wrong (400, 401, 403, 404, 422), so a bad key
+  is never hidden, nor after a streamed answer has begun, so output is never repeated. The choice is
+  per request: the next one tries the main model again. It cannot be the main model itself.
+  `session/set_model` keeps it, and choosing the fallback itself as the model makes it the main one.
 
 ### MCP Server Config (`mcp.yaml`)
 
@@ -1647,5 +1693,6 @@ my-project/
 | `OPENAI_API_KEY` | OpenAI provider |
 | `ANTHROPIC_API_KEY` | Anthropic provider |
 | `DEEPSEEK_API_KEY` | DeepSeek provider |
+| `DASHSCOPE_API_KEY` | Alibaba Cloud (`aliyun`) provider |
 | `LLAMA_API_KEY` | Ollama provider |
 | `DRIFT_LOOPS_DIR` | Workflow search path (overrides default) |
