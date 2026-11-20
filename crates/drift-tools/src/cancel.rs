@@ -38,6 +38,17 @@ pub fn is_cancelled() -> bool {
     CURRENT.with(|c| c.borrow().as_ref().is_some_and(|f| f.load(Ordering::SeqCst)))
 }
 
+/// The flag of the call running on this thread, if there is one, for code that has to watch it from
+/// another thread.
+pub fn current() -> Option<Arc<AtomicBool>> {
+    CURRENT.with(|c| c.borrow().clone())
+}
+
+/// Whether `flag` (from [`current`]) has been raised. `false` for no flag.
+pub fn is_cancelled_flag(flag: &Option<Arc<AtomicBool>>) -> bool {
+    flag.as_ref().is_some_and(|f| f.load(Ordering::SeqCst))
+}
+
 /// Raises a flag when dropped. Hold one across the `await` of a blocking call: if the awaiting
 /// future is dropped (cancel) or abandoned (timeout), the blocking thread is told to stop.
 pub struct RaiseOnDrop(pub Arc<AtomicBool>);
