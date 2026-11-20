@@ -791,6 +791,37 @@ fn tool_result_text(content: &serde_json::Value) -> String {
     }
 }
 
+/// How long a background run may take: the `timeout_secs` the call asks for (a background run may
+/// be given more than the default), else the default. There is no unlimited setting.
+fn background_timeout(arguments: &serde_json::Value) -> Duration {
+    let asked = arguments.get("timeout_secs").and_then(|v| v.as_u64()).filter(|&s| s > 0);
+    Duration::from_secs(asked.unwrap_or(drift_tools::MAX_SECONDS))
+}
+
+/// The one-line description `/task` shows for a background exec task.
+fn background_description(tool: &str, arguments: &serde_json::Value) -> String {
+    let what = match tool {
+        "shell_exec" => arguments.get("command").and_then(|v| v.as_str()).unwrap_or("?"),
+        _ => arguments.get("source").and_then(|v| v.as_str()).unwrap_or("?"),
+    };
+    let one_line: String = what.split_whitespace().collect::<Vec<_>>().join(" ");
+    let shown: String = one_line.chars().take(80).collect();
+    let more = if one_line.chars().count() > 80 { "..." } else { "" };
+    format!("{tool}: {shown}{more}")
+}
+
+/// The text a finished tool result contributes to a background report: a command's stdout and
+/// stderr, nothing for a tool whose result carries no output.
+fn background_output_text(value: &serde_json::Value) -> String {
+    let part = |key: &str| value.get(key).and_then(|v| v.as_str()).unwrap_or_default().to_string();
+    let (stdout, stderr) = (part("stdout"), part("stderr"));
+    match (stdout.is_empty(), stderr.is_empty()) {
+        (_, true) => stdout,
+        (true, false) => stderr,
+        (false, false) => format!("{stdout}\n{stderr}"),
+    }
+}
+
 /// Builds the error text for a permission-denied tool result. When the user
 /// supplied a reason (via the permission response `_meta`), it is quoted so the
 /// model can adapt. `always` distinguishes a permanent denial (`Reject
@@ -3042,6 +3073,9 @@ impl AcpServer {
     ) {
         let session_id = DriftSessionId(req.session_id.0.to_string());
         run_session_end_hook(&state.hooks, &session_id, "close").await;
+        // Background commands and scripts belong to the session: with it gone there is nobody to
+        // report to, and a command left running would go on unseen.
+        state.session_manager.cancel_all_background_tasks(&session_id).await;
         if let Err(e) = state.session_manager.close_session(&session_id).await {
             tracing::warn!("Failed to close session {}: {}", session_id.0, e);
         }
@@ -3194,6 +3228,7 @@ impl AcpServer {
         if let Some(token) = state.cancellations.lock().await.get(&session_id.0) {
             token.cancel();
         }
+        state.session_manager.cancel_all_background_tasks(&session_id).await;
         state.permissions.remove(&session_id.0).await;
         state.connections.approvals().forget(&session_id.0);
         state.provider_overrides.lock().await.remove(&session_id.0);
@@ -4475,8 +4510,14 @@ impl AcpServer {
                 Self::split_policy_refused(&state, &response.tool_calls);
             diagnostics.record_usage(response.usage.as_ref());
             let refused_calls = response.tool_calls.len() - permitted_calls.len();
+            // A call that asks for a background run is handled with the special tools: the turn
+            // loop starts it as a task. (`code_exec` already is one; `shell_exec` and `script_exec`
+            // are ordinary registry tools otherwise.)
             let (special_calls, normal_calls): (Vec<ToolCall>, Vec<ToolCall>) =
-                permitted_calls.into_iter().partition(|tc| drift_tools::is_special_tool(&tc.name));
+                permitted_calls.into_iter().partition(|tc| {
+                    drift_tools::is_special_tool(&tc.name)
+                        || crate::background_exec::wants_background(&tc.name, &tc.arguments)
+                });
 
             if special_calls.is_empty() && normal_calls.is_empty() && refused_calls == 0 {
                 // A response with no text, no reasoning, no tool calls AND no
@@ -4647,6 +4688,7 @@ impl AcpServer {
                 .iter()
                 .filter(|r| !drift_tools::is_special_tool(&r.name))
                 .filter(|r| Self::policy_refusal(&state, &r.name).is_none())
+                .filter(|r| !Self::is_deferred_placeholder(r))
                 .cloned()
                 .collect();
 
@@ -5096,6 +5138,9 @@ impl AcpServer {
         if let Some(refusal) = Self::policy_refusal(state, &tc.name) {
             return err_result(refusal);
         }
+        if crate::background_exec::wants_background(&tc.name, &tc.arguments) {
+            return Self::start_background_exec(state, session_id, ask, code, tc).await;
+        }
         match tc.name.as_str() {
             n if n == drift_tools::CODE_EXEC_TOOL_NAME => {
                 let Some(code) = code else {
@@ -5113,7 +5158,13 @@ impl AcpServer {
                 );
                 crate::code_exec::into_result(
                     tc,
-                    crate::code_exec::run(&code, source, &tool_names).await,
+                    crate::code_exec::run_within(
+                        &code,
+                        source,
+                        &tool_names,
+                        crate::code_exec::foreground_budget(&tc.arguments),
+                    )
+                    .await,
                 )
             }
             n if n == drift_tools::COMPACT_TOOL_NAME => {
@@ -6397,6 +6448,306 @@ impl AcpServer {
             .session_manager
             .complete_background_task(session_id, &reg.task_id, status, Some(summary))
             .await;
+    }
+
+    /// Whether `result` is the placeholder the tool list gives the SDK for a call that asks to run
+    /// in the background (see [`drift_tools::background::DEFERRED_NOTE`]). It is never a real
+    /// result: the turn loop starts the task and answers the call itself.
+    fn is_deferred_placeholder(result: &ToolResult) -> bool {
+        let text = match &result.content {
+            serde_json::Value::String(s) => s.as_str(),
+            _ => return false,
+        };
+        text == drift_tools::background::DEFERRED_NOTE
+    }
+
+    /// Resolves the permissions a call needs, once, at launch, for a run that will go on without
+    /// the user: asks in `ask` mode, allows everything in `bypass`, and otherwise leaves the
+    /// decision to the registry's own policy when the task runs. `Err` carries the refusal the
+    /// model is shown.
+    async fn launch_permissions(
+        state: &ServerState,
+        session_id: &DriftSessionId,
+        ask: Option<&AskResolution<'_>>,
+        tc: &ToolCall,
+    ) -> Result<Option<PermissionSet>, String> {
+        if let Some(ask) = ask {
+            let ctx = Self::make_session_context(state, session_id).await;
+            let required = state.tool_registry.required_permissions(&tc.name, &tc.arguments, &ctx);
+            let mut granted = PermissionSet::new();
+            for perm in &required {
+                let call = PromptedCall {
+                    id: tc.id.clone(),
+                    name: tc.name.clone(),
+                    input: tc.arguments.clone(),
+                };
+                match drift_tools::resolve_permission_with_mode(
+                    ask.base,
+                    ask.overlay.as_ref(),
+                    ask.prompter,
+                    &call,
+                    perm,
+                    ask.plan_mode,
+                )
+                .await
+                {
+                    ResolvedPermission::Allow => granted.allow(perm.to_pattern_string()),
+                    ResolvedPermission::Deny { reason, always } => {
+                        return Err(permission_denied_message(&tc.name, reason.as_deref(), always));
+                    }
+                }
+            }
+            return Ok(Some(granted));
+        }
+        if state.permissions.effective_mode(&session_id.0).await.skips_permission_checks() {
+            return Ok(Some(PermissionSet::from_allowed_patterns(["*"])));
+        }
+        Ok(None)
+    }
+
+    /// Starts a `shell_exec`, `script_exec` or `code_exec` call that asked for `background: true`
+    /// as a task of the session: checks the limit and the permissions once, registers the task
+    /// (so `/task` lists and cancels it), and returns at once with its id. The run's result is added
+    /// to the conversation when it ends, by [`Self::spawn_background_exec`].
+    async fn start_background_exec(
+        state: &ServerState,
+        session_id: &DriftSessionId,
+        ask: Option<&AskResolution<'_>>,
+        code: Option<&crate::code_exec::CallContext>,
+        tc: &ToolCall,
+    ) -> ToolResult {
+        let err = |msg: String| ToolResult {
+            name: tc.name.clone(),
+            content: serde_json::json!({ "error": msg }),
+            is_error: true,
+            id: tc.id.clone(),
+        };
+        let running = state
+            .session_manager
+            .list_background_tasks(session_id)
+            .await
+            .iter()
+            .filter(|t| t.status == drift_core::BackgroundTaskStatus::Running)
+            .count();
+        if let Some(reason) =
+            crate::background_exec::refusal(running, state.config.resolved_max_background_tasks())
+        {
+            return err(reason);
+        }
+        let arguments = crate::background_exec::without_background_flag(&tc.arguments);
+        // `code_exec` is not a registry tool, so there is nothing to look up for it; what it does
+        // is checked call by call as it runs. The others are checked here, once.
+        let permissions = if tc.name == drift_tools::CODE_EXEC_TOOL_NAME {
+            None
+        } else {
+            let plain = ToolCall { arguments: arguments.clone(), ..tc.clone() };
+            match Self::launch_permissions(state, session_id, ask, &plain).await {
+                Ok(p) => p,
+                Err(msg) => return err(msg),
+            }
+        };
+        let script_ctx = if tc.name == drift_tools::CODE_EXEC_TOOL_NAME {
+            let Some(code) = code else {
+                return err("code_exec is not available here".to_string());
+            };
+            Some(code.clone())
+        } else {
+            None
+        };
+
+        let description = background_description(&tc.name, &arguments);
+        let (task_id, cancel_token, _progress) =
+            state.session_manager.register_background_task(session_id, &tc.name, description).await;
+        Self::spawn_background_exec(
+            state.clone(),
+            session_id.clone(),
+            tc.name.clone(),
+            arguments,
+            permissions,
+            script_ctx,
+            task_id.clone(),
+            cancel_token,
+        );
+        ToolResult {
+            name: tc.name.clone(),
+            content: serde_json::json!({
+                "status": "started",
+                "task_id": task_id,
+                "note": "Running in the background; use /task to see it or /task cancel to stop it. \
+                         Its result is added to the conversation when it finishes."
+            }),
+            is_error: false,
+            id: tc.id.clone(),
+        }
+    }
+
+    /// Runs one background exec task to its end and reports it: the tool runs on the blocking pool
+    /// (a cancel drops it, which stops the command or script through the cancel flag), the result
+    /// is added to the conversation with the tail of its output, a follow-up turn is started, and
+    /// every client watching the session is told.
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_background_exec(
+        state: ServerState,
+        session_id: DriftSessionId,
+        tool: String,
+        arguments: serde_json::Value,
+        permissions: Option<PermissionSet>,
+        script_ctx: Option<crate::code_exec::CallContext>,
+        task_id: String,
+        cancel_token: tokio_util::sync::CancellationToken,
+    ) {
+        tokio::spawn(async move {
+            let began = std::time::Instant::now();
+            let timeout = background_timeout(&arguments);
+            let run = Self::run_background_exec(
+                &state,
+                &session_id,
+                &tool,
+                arguments,
+                permissions,
+                script_ctx,
+                timeout,
+            );
+            let outcome_and_output = tokio::select! {
+                result = run => result,
+                _ = cancel_token.cancelled() => {
+                    (crate::background_exec::Outcome::Cancelled, String::new())
+                }
+            };
+            let (outcome, output) = outcome_and_output;
+            let seconds = began.elapsed().as_secs_f64();
+
+            let output_path = Self::keep_full_output(&state, &session_id, &task_id, &output).await;
+            let summary = crate::background_exec::report(
+                &task_id,
+                &tool,
+                &outcome,
+                seconds,
+                &output,
+                output_path.as_deref(),
+            );
+            let status = match &outcome {
+                crate::background_exec::Outcome::Finished { .. } => {
+                    drift_core::BackgroundTaskStatus::Completed
+                }
+                crate::background_exec::Outcome::Failed { .. } => {
+                    drift_core::BackgroundTaskStatus::Failed
+                }
+                crate::background_exec::Outcome::Cancelled => {
+                    drift_core::BackgroundTaskStatus::Cancelled
+                }
+            };
+            state
+                .session_manager
+                .complete_background_task(&session_id, &task_id, status, Some(summary.clone()))
+                .await;
+            // A cancelled task was removed from the table by the cancel itself, and its caller
+            // already knows: there is nothing to report.
+            if matches!(outcome, crate::background_exec::Outcome::Cancelled) {
+                return;
+            }
+            if let Err(e) = state
+                .session_manager
+                .add_background_report(
+                    &session_id,
+                    Message::User(format!("[background task {task_id}] {summary}").into()),
+                )
+                .await
+            {
+                tracing::warn!(
+                    "{tool}: failed to append background task report for session {}: {}",
+                    session_id.0,
+                    e
+                );
+            } else {
+                Self::spawn_followup_turn(state.clone(), session_id.clone(), Duration::ZERO);
+            }
+            for connection in state.connections.fanout(&session_id.0).await {
+                let notification = SessionNotification::new(
+                    SessionId::new(session_id.0.clone()),
+                    SessionUpdate::AgentThoughtChunk(ContentChunk::new(create_text_content_block(
+                        summary.clone(),
+                    ))),
+                );
+                let _ = connection.send_notification(notification);
+            }
+        });
+    }
+
+    /// Runs the tool for a background task and returns how it ended and what it printed.
+    async fn run_background_exec(
+        state: &ServerState,
+        session_id: &DriftSessionId,
+        tool: &str,
+        arguments: serde_json::Value,
+        permissions: Option<PermissionSet>,
+        script_ctx: Option<crate::code_exec::CallContext>,
+        timeout: Duration,
+    ) -> (crate::background_exec::Outcome, String) {
+        use crate::background_exec::Outcome;
+        if tool == drift_tools::CODE_EXEC_TOOL_NAME {
+            let Some(ctx) = script_ctx else {
+                return (Outcome::Failed { error: "no script context".into() }, String::new());
+            };
+            let source = arguments.get("source").and_then(|v| v.as_str()).unwrap_or_default();
+            let names = Self::script_callable_tools(state).await;
+            let ran = crate::code_exec::run_within(&ctx, source, &names, timeout).await;
+            return match ran {
+                Ok(out) => {
+                    let detail = serde_json::json!({ "tool_calls": out.tool_calls });
+                    let mut text = out.text;
+                    if let Some(v) = out.value {
+                        text.push_str(&format!("\nreturned: {v}"));
+                    }
+                    (Outcome::Finished { detail }, text)
+                }
+                Err(e) => (Outcome::Failed { error: e }, String::new()),
+            };
+        }
+        let registry = Arc::clone(&state.tool_registry);
+        let ctx = Self::make_session_context(state, session_id).await;
+        let tool_name = tool.to_string();
+        let abandoned = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let _raise = drift_tools::cancel::RaiseOnDrop(abandoned.clone());
+        let job = tokio::task::spawn_blocking(move || {
+            let _scope = drift_tools::cancel::enter(abandoned);
+            registry.execute_checked_with(&tool_name, &arguments, permissions.as_ref(), &ctx)
+        });
+        match job.await {
+            Ok(Ok(value)) => {
+                let output = background_output_text(&value);
+                (Outcome::Finished { detail: value }, output)
+            }
+            Ok(Err(e)) => (Outcome::Failed { error: e.to_string() }, String::new()),
+            Err(join) => {
+                (Outcome::Failed { error: format!("task panicked: {join}") }, String::new())
+            }
+        }
+    }
+
+    /// Writes a run's full output to the session's outputs directory when it is longer than the
+    /// report keeps, and returns the path. `None` when it all fits or could not be written.
+    async fn keep_full_output(
+        state: &ServerState,
+        session_id: &DriftSessionId,
+        task_id: &str,
+        output: &str,
+    ) -> Option<String> {
+        if output.len() <= crate::background_exec::OUTPUT_TAIL_BYTES {
+            return None;
+        }
+        let dir =
+            state.session_manager.session_outputs_dir(session_id).await.unwrap_or_else(|| {
+                std::env::temp_dir().join("drift").join("outputs").join(&session_id.0)
+            });
+        let path = dir.join(format!("{task_id}.txt"));
+        match std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, output)) {
+            Ok(()) => Some(path.display().to_string()),
+            Err(e) => {
+                tracing::warn!("could not keep the full output of {task_id}: {e}");
+                None
+            }
+        }
     }
 
     /// Spawns the background task that actually runs a `web_crawl` special
@@ -8424,6 +8775,13 @@ impl AcpServer {
     /// Gets the current state of the server.
     pub fn state(&self) -> &ServerState {
         &self.state
+    }
+
+    /// Stops every background task of every session. Called as the process ends: a command or
+    /// script left running would outlive the agent that started it, unseen and unreportable.
+    /// Returns how many were running.
+    pub async fn stop_all_background_tasks(&self) -> usize {
+        self.state.session_manager.cancel_every_background_task().await
     }
 
     /// Gets the list of registered tool names.
@@ -21307,6 +21665,657 @@ steps:
             entry.is_some_and(|t| t.same_token(&prompt_token)),
             "pending prompt token must remain registered"
         );
+    }
+
+    // ========================================================================
+    // background exec tests (shell_exec / script_exec / code_exec with background: true)
+    // ========================================================================
+
+    /// A state whose session persists to `dir`, whose model's next answer is `followup`, and whose
+    /// registry has the real shell and script tools.
+    async fn background_state(
+        dir: &std::path::Path,
+        followup: &str,
+    ) -> (ServerState, drift_core::Session) {
+        let (mut state, session) = make_state_with_persisted_session(dir).await;
+        state.provider =
+            Arc::new(tokio::sync::Mutex::new(MockProvider::new(vec![GenerateResponse {
+                text: followup.to_string(),
+                is_finished: true,
+                ..Default::default()
+            }]))) as Arc<Mutex<dyn TextGenerator>>;
+        let mut registry = ToolRegistry::new();
+        registry.register("shell_exec", drift_tools::ShellExecTool);
+        registry.register("script_exec", drift_tools::ScriptExecTool);
+        state.tool_registry = Arc::new(registry);
+        (state, session)
+    }
+
+    fn bg_call(tool: &str, args: serde_json::Value) -> drift_provider::ToolCall {
+        let mut args = args;
+        args["background"] = serde_json::json!(true);
+        drift_provider::ToolCall {
+            id: Some(format!("call-{tool}")),
+            name: tool.to_string(),
+            arguments: args,
+        }
+    }
+
+    async fn start(
+        state: &ServerState,
+        session: &drift_core::Session,
+        tc: &drift_provider::ToolCall,
+    ) -> ToolResult {
+        AcpServer::execute_special_tool(state, &session.id, &None, &None, None, None, tc).await
+    }
+
+    async fn wait_for_report(
+        state: &ServerState,
+        session: &drift_core::Session,
+        needle: &str,
+    ) -> String {
+        for _ in 0..400 {
+            for m in state.session_manager.get_messages(&session.id).await.unwrap() {
+                if let Message::User(u) = &m {
+                    let text = u.content.to_string();
+                    if text.contains("[background task") && text.contains(needle) {
+                        return text;
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("no background report containing {needle:?} arrived");
+    }
+
+    #[tokio::test]
+    async fn a_background_shell_exec_returns_at_once_with_a_task_id_and_does_not_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, session) = background_state(dir.path(), "seen").await;
+        let began = std::time::Instant::now();
+        let result = start(
+            &state,
+            &session,
+            &bg_call("shell_exec", serde_json::json!({"command": "sleep 3"})),
+        )
+        .await;
+        assert!(began.elapsed() < Duration::from_secs(1), "it must not wait for the command");
+        assert!(!result.is_error, "{:?}", result.content);
+        assert_eq!(result.content["status"], "started");
+        assert_eq!(result.content["task_id"], "task-1");
+        let tasks = state.session_manager.list_background_tasks(&session.id).await;
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].kind, "shell_exec");
+        assert!(tasks[0].description.contains("sleep 3"), "{}", tasks[0].description);
+        state.session_manager.cancel_background_task(&session.id, "task-1").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_finished_background_command_reports_its_exit_code_and_output_and_the_model_continues()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, session) = background_state(dir.path(), "I saw the build finish").await;
+        start(
+            &state,
+            &session,
+            &bg_call(
+                "shell_exec",
+                serde_json::json!({"command": "echo building; echo oops 1>&2; exit 3"}),
+            ),
+        )
+        .await;
+        let report = wait_for_report(&state, &session, "exited with code 3").await;
+        assert!(report.contains("shell_exec [task-1]"), "{report}");
+        assert!(report.contains("building"), "stdout is in the report: {report}");
+        assert!(report.contains("oops"), "stderr is in the report: {report}");
+        // and the model is given a turn to react to it
+        let mut continued = false;
+        for _ in 0..200 {
+            let msgs = state.session_manager.get_messages(&session.id).await.unwrap();
+            continued = msgs.iter().any(|m| matches!(m, Message::Assistant(a) if matches!(&a.content, LanguageModelResponseContentType::Text(t) if t == "I saw the build finish")));
+            if continued {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(continued, "a follow-up turn runs after the report is added");
+        let tasks = state.session_manager.list_background_tasks(&session.id).await;
+        assert_eq!(tasks[0].status, drift_core::BackgroundTaskStatus::Completed);
+    }
+
+    #[tokio::test]
+    async fn a_background_script_exec_runs_and_reports() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, session) = background_state(dir.path(), "ok").await;
+        start(
+            &state,
+            &session,
+            &bg_call("script_exec", serde_json::json!({"source": "let a = 1 + 1;"})),
+        )
+        .await;
+        let report = wait_for_report(&state, &session, "script_exec [task-1]").await;
+        assert!(report.contains("finished"), "{report}");
+    }
+
+    #[tokio::test]
+    async fn a_background_script_that_fails_reports_the_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, session) = background_state(dir.path(), "ok").await;
+        start(
+            &state,
+            &session,
+            &bg_call("script_exec", serde_json::json!({"source": "this is not ( valid"})),
+        )
+        .await;
+        let report = wait_for_report(&state, &session, "failed").await;
+        assert!(report.contains("script_exec [task-1]"), "{report}");
+        let tasks = state.session_manager.list_background_tasks(&session.id).await;
+        assert_eq!(tasks[0].status, drift_core::BackgroundTaskStatus::Failed);
+    }
+
+    #[test]
+    fn a_background_run_with_no_timeout_secs_gets_the_default_not_a_short_one() {
+        let default = Duration::from_secs(drift_tools::MAX_SECONDS);
+        for args in [
+            serde_json::json!({"command": "x"}),
+            serde_json::json!({"command": "x", "timeout_secs": 0}),
+            serde_json::json!({"command": "x", "timeout_secs": "9"}),
+            serde_json::json!({"command": "x", "timeout_secs": null}),
+        ] {
+            assert_eq!(background_timeout(&args), default, "{args}");
+        }
+        assert_eq!(
+            background_timeout(&serde_json::json!({"timeout_secs": 5})),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            background_timeout(&serde_json::json!({"timeout_secs": 3600})),
+            Duration::from_secs(3600),
+            "a background run may be given more than the default"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_background_command_that_hits_its_time_limit_reports_that() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, session) = background_state(dir.path(), "ok").await;
+        start(
+            &state,
+            &session,
+            &bg_call("shell_exec", serde_json::json!({"command": "sleep 30", "timeout_secs": 1})),
+        )
+        .await;
+        let report = wait_for_report(&state, &session, "shell_exec [task-1]").await;
+        assert!(report.contains("failed") || report.contains("timed out"), "{report}");
+        assert!(report.contains("1"), "it names the limit: {report}");
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_background_command_kills_it_and_leaves_no_trace() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("late");
+        let (state, session) = background_state(dir.path(), "ok").await;
+        start(
+            &state,
+            &session,
+            &bg_call(
+                "shell_exec",
+                serde_json::json!({"command": format!("sleep 3; touch {}", marker.display())}),
+            ),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        state.session_manager.cancel_background_task(&session.id, "task-1").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(3600)).await;
+        assert!(!marker.exists(), "the command did its work after it was cancelled");
+        assert!(state.session_manager.list_background_tasks(&session.id).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_ninth_background_task_is_refused_and_the_message_says_why() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, session) = background_state(dir.path(), "ok").await;
+        for i in 1..=8 {
+            let r = start(
+                &state,
+                &session,
+                &bg_call("shell_exec", serde_json::json!({"command": "sleep 5"})),
+            )
+            .await;
+            assert_eq!(r.content["task_id"], format!("task-{i}"), "{:?}", r.content);
+        }
+        let ninth = start(
+            &state,
+            &session,
+            &bg_call("shell_exec", serde_json::json!({"command": "sleep 5"})),
+        )
+        .await;
+        assert!(ninth.is_error, "{:?}", ninth.content);
+        let msg = ninth.content["error"].as_str().unwrap();
+        assert!(msg.contains("8") && msg.contains("/task cancel"), "{msg}");
+        assert_eq!(
+            state.session_manager.list_background_tasks(&session.id).await.len(),
+            8,
+            "nothing was started"
+        );
+        // a finished task frees a slot
+        state.session_manager.cancel_background_task(&session.id, "task-1").await.unwrap();
+        let again = start(
+            &state,
+            &session,
+            &bg_call("shell_exec", serde_json::json!({"command": "sleep 5"})),
+        )
+        .await;
+        assert!(!again.is_error, "{:?}", again.content);
+        for i in 2..=9 {
+            let _ = state
+                .session_manager
+                .cancel_background_task(&session.id, &format!("task-{i}"))
+                .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn the_limit_is_per_session_and_comes_from_configuration() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut state, session) = background_state(dir.path(), "ok").await;
+        state.config = Arc::new(crate::config::DriftConfig {
+            max_background_tasks: Some(2),
+            ..Default::default()
+        });
+        let other = state.session_manager.create_session("other".into()).await;
+        for _ in 0..2 {
+            assert!(
+                !start(
+                    &state,
+                    &session,
+                    &bg_call("shell_exec", serde_json::json!({"command": "sleep 5"}))
+                )
+                .await
+                .is_error
+            );
+        }
+        assert!(
+            start(
+                &state,
+                &session,
+                &bg_call("shell_exec", serde_json::json!({"command": "sleep 5"}))
+            )
+            .await
+            .is_error,
+            "the third is over a limit of 2"
+        );
+        assert!(
+            !start(
+                &state,
+                &other,
+                &bg_call("shell_exec", serde_json::json!({"command": "sleep 5"}))
+            )
+            .await
+            .is_error,
+            "another session has its own count"
+        );
+        for s in [&session, &other] {
+            for t in state.session_manager.list_background_tasks(&s.id).await {
+                let _ = state.session_manager.cancel_background_task(&s.id, &t.id).await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_limit_of_zero_turns_background_runs_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut state, session) = background_state(dir.path(), "ok").await;
+        state.config = Arc::new(crate::config::DriftConfig {
+            max_background_tasks: Some(0),
+            ..Default::default()
+        });
+        let r = start(
+            &state,
+            &session,
+            &bg_call("shell_exec", serde_json::json!({"command": "echo hi"})),
+        )
+        .await;
+        assert!(r.is_error);
+        assert!(
+            r.content["error"].as_str().unwrap().contains("max_background_tasks"),
+            "{:?}",
+            r.content
+        );
+    }
+
+    /// Answers every permission question the same way and counts them.
+    struct CountingAsk {
+        decision: drift_tools::PromptDecision,
+        asked: Arc<std::sync::atomic::AtomicUsize>,
+    }
+    #[async_trait::async_trait]
+    impl drift_tools::PermissionPrompter for CountingAsk {
+        async fn ask(
+            &self,
+            _call: &drift_tools::PromptedCall,
+            _perm: &drift_core::permissions::Permission,
+        ) -> drift_tools::PromptDecision {
+            self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.decision.clone()
+        }
+    }
+
+    async fn start_asking(
+        state: &ServerState,
+        session: &drift_core::Session,
+        tc: &drift_provider::ToolCall,
+        decision: drift_tools::PromptDecision,
+    ) -> (ToolResult, usize) {
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let prompter = CountingAsk { decision, asked: asked.clone() };
+        let overlay: crate::acp_permission::SessionOverlay =
+            Arc::new(tokio::sync::Mutex::new(drift_tools::SessionPermissionOverlay::default()));
+        let ask = AskResolution {
+            base: &state.permissions.base,
+            prompter: &prompter,
+            overlay,
+            plan_mode: false,
+        };
+        let result =
+            AcpServer::execute_special_tool(state, &session.id, &None, &None, Some(&ask), None, tc)
+                .await;
+        (result, asked.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    #[tokio::test]
+    async fn in_ask_mode_a_background_command_asks_once_at_launch_and_never_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, session) = background_state(dir.path(), "ok").await;
+        let tc = bg_call(
+            "shell_exec",
+            serde_json::json!({"command": "echo asked-once; sleep 0.3; echo done"}),
+        );
+        let (result, asked) =
+            start_asking(&state, &session, &tc, drift_tools::PromptDecision::AllowOnce).await;
+        assert!(!result.is_error, "{:?}", result.content);
+        assert_eq!(asked, 1, "one question, at launch");
+        let report = wait_for_report(&state, &session, "finished").await;
+        assert!(report.contains("done"), "it ran to the end without asking again: {report}");
+    }
+
+    #[tokio::test]
+    async fn a_background_command_the_user_refuses_never_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("ran");
+        let (state, session) = background_state(dir.path(), "ok").await;
+        let tc = bg_call(
+            "shell_exec",
+            serde_json::json!({"command": format!("touch {}", marker.display())}),
+        );
+        let (result, asked) =
+            start_asking(&state, &session, &tc, drift_tools::PromptDecision::RejectOnce(None))
+                .await;
+        assert!(result.is_error, "{:?}", result.content);
+        assert_eq!(asked, 1);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!marker.exists(), "a refused command must not have run");
+        assert!(
+            state.session_manager.list_background_tasks(&session.id).await.is_empty(),
+            "and no task exists"
+        );
+    }
+
+    #[tokio::test]
+    async fn in_enforce_mode_a_command_the_policy_does_not_allow_is_refused_at_launch() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("ran");
+        let (mut state, session) = background_state(dir.path(), "ok").await;
+        state.permissions = crate::acp_permission::PermissionRuntime::new(
+            crate::config::PermissionMode::Enforce,
+            drift_core::permissions::PermissionSet::new(),
+        );
+        let mut registry = ToolRegistry::new();
+        registry.set_permissions(drift_core::permissions::PermissionSet::new());
+        registry.register("shell_exec", drift_tools::ShellExecTool);
+        state.tool_registry = Arc::new(registry);
+        let tc = bg_call(
+            "shell_exec",
+            serde_json::json!({"command": format!("touch {}", marker.display())}),
+        );
+        let result = start(&state, &session, &tc).await;
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert!(
+            !marker.exists(),
+            "the policy forbids it, so it must not run in the background either: {:?}",
+            result.content
+        );
+    }
+
+    #[tokio::test]
+    async fn the_worker_policy_can_still_forbid_a_tool_that_would_run_in_the_background() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut state, session) = background_state(dir.path(), "ok").await;
+        state.config = Arc::new(crate::config::DriftConfig {
+            worker_policy: Some(Arc::new(drift_core::WorkerPolicy {
+                disabled_tools: vec!["shell_exec".into()],
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+        let tc = bg_call("shell_exec", serde_json::json!({"command": "echo hi"}));
+        let result = start(&state, &session, &tc).await;
+        assert!(result.is_error, "{:?}", result.content);
+        assert!(state.session_manager.list_background_tasks(&session.id).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn background_runs_are_not_possible_from_inside_a_script() {
+        // A script's `tools.shell_exec({ background: true })` is an ordinary inner call: the flag
+        // must not start a detached task a script could multiply without bound. The command runs
+        // inline, so the script has its output when the call returns.
+        let dir = tempfile::tempdir().unwrap();
+        let (state, session) = background_state(dir.path(), "ok").await;
+        let call = code_context(&state, dir.path());
+        let names = vec!["shell_exec".to_string()];
+        let out = crate::code_exec::run(
+            &call,
+            "const r = await tools.shell_exec({ command: 'echo inner', background: true }); return r.stdout.trim();",
+            &names,
+        )
+        .await
+        .expect("the call runs inline");
+        assert_eq!(
+            out.value,
+            Some(serde_json::json!("inner")),
+            "it ran inline and returned its output"
+        );
+        assert_eq!(out.tool_calls, 1);
+        assert!(
+            state.session_manager.list_background_tasks(&session.id).await.is_empty(),
+            "no background task was created from inside a script"
+        );
+    }
+
+    fn code_context(state: &ServerState, dir: &std::path::Path) -> crate::code_exec::CallContext {
+        crate::code_exec::CallContext {
+            state: state.clone(),
+            session_context: drift_core::SessionContext::test(),
+            ask: None,
+            bypass: true,
+            spill: crate::acp_server::ToolResultSpill::for_test(dir.join("spill"), 16 * 1024),
+            client_invoker: None,
+            sink: None,
+            parent_tool_call_id: None,
+        }
+    }
+
+    async fn start_code(
+        state: &ServerState,
+        session: &drift_core::Session,
+        dir: &std::path::Path,
+        args: serde_json::Value,
+    ) -> ToolResult {
+        let ctx = code_context(state, dir);
+        let tc = bg_call("code_exec", args);
+        AcpServer::execute_special_tool(state, &session.id, &None, &None, None, Some(&ctx), &tc)
+            .await
+    }
+
+    #[tokio::test]
+    async fn a_background_code_exec_returns_at_once_and_reports_what_the_script_printed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, session) = background_state(dir.path(), "ok").await;
+        let began = std::time::Instant::now();
+        let r = start_code(
+            &state,
+            &session,
+            dir.path(),
+            serde_json::json!({"source": "const r = await tools.shell_exec({ command: 'sleep 0.5; echo from-script' }); text(r.stdout.trim()); return 7;"}),
+        )
+        .await;
+        assert!(began.elapsed() < Duration::from_secs(1), "it must not wait for the script");
+        assert_eq!(r.content["status"], "started", "{:?}", r.content);
+        let report = wait_for_report(&state, &session, "code_exec [task-1]").await;
+        assert!(report.contains("from-script"), "what it printed: {report}");
+        assert!(report.contains("returned: 7"), "what it returned: {report}");
+        let tasks = state.session_manager.list_background_tasks(&session.id).await;
+        assert_eq!(tasks[0].kind, "code_exec");
+    }
+
+    #[tokio::test]
+    async fn a_background_code_exec_that_throws_reports_the_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, session) = background_state(dir.path(), "ok").await;
+        start_code(
+            &state,
+            &session,
+            dir.path(),
+            serde_json::json!({"source": "throw new Error('nope');"}),
+        )
+        .await;
+        let report = wait_for_report(&state, &session, "failed").await;
+        assert!(report.contains("nope"), "{report}");
+    }
+
+    #[tokio::test]
+    async fn a_background_code_exec_can_be_cancelled_and_stops_calling_tools() {
+        // Each call appends a line to a log, so a call that ran after the cancel shows up as a line
+        // count that is still growing, whatever the timing around the cancel was.
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("ticks.log");
+        let (state, session) = background_state(dir.path(), "ok").await;
+        let src = format!(
+            "for (let i = 0; i < 40; i++) {{ await tools.shell_exec({{ command: 'sleep 0.2; echo t >> {}' }}); }}",
+            log.display()
+        );
+        start_code(&state, &session, dir.path(), serde_json::json!({ "source": src })).await;
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        state.session_manager.cancel_background_task(&session.id, "task-1").await.unwrap();
+        let count = || std::fs::read_to_string(&log).map(|t| t.lines().count()).unwrap_or(0);
+        // A call that was already past its `sleep` when the cancel arrived can still write once;
+        // let that settle, then no further call may run.
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        let settled = count();
+        assert!(settled >= 1, "the script was running before the cancel");
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        assert_eq!(count(), settled, "the script went on calling tools after it was cancelled");
+        assert!(settled < 10, "it was stopped early, not left to run its 40 calls: {settled}");
+    }
+
+    #[tokio::test]
+    async fn a_background_code_exec_respects_its_time_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, session) = background_state(dir.path(), "ok").await;
+        start_code(
+            &state,
+            &session,
+            dir.path(),
+            serde_json::json!({"source": "while (true) { await tools.shell_exec({ command: 'sleep 0.1' }); }", "timeout_secs": 1}),
+        )
+        .await;
+        let report = wait_for_report(&state, &session, "code_exec [task-1]").await;
+        assert!(report.contains("stopped after 1 seconds"), "{report}");
+    }
+
+    #[tokio::test]
+    async fn a_background_code_exec_still_has_the_50_call_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, session) = background_state(dir.path(), "ok").await;
+        start_code(
+            &state,
+            &session,
+            dir.path(),
+            serde_json::json!({"source": "for (let i = 0; i < 60; i++) { await tools.shell_exec({ command: 'true' }); }", "timeout_secs": 60}),
+        )
+        .await;
+        let report = wait_for_report(&state, &session, "code_exec [task-1]").await;
+        assert!(report.contains("50"), "the cap still applies in the background: {report}");
+    }
+
+    #[tokio::test]
+    async fn a_background_code_exec_without_a_script_context_is_refused_not_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, session) = background_state(dir.path(), "ok").await;
+        let tc = bg_call("code_exec", serde_json::json!({"source": "return 1;"}));
+        let r = AcpServer::execute_special_tool(&state, &session.id, &None, &None, None, None, &tc)
+            .await;
+        assert!(r.is_error, "{:?}", r.content);
+        assert!(state.session_manager.list_background_tasks(&session.id).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn stopping_all_background_tasks_kills_the_commands_of_every_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, one) = background_state(dir.path(), "ok").await;
+        let two = state.session_manager.create_session("two".into()).await;
+        let (m1, m2) = (dir.path().join("late1"), dir.path().join("late2"));
+        for (sess, marker) in [(&one, &m1), (&two, &m2)] {
+            let tc = bg_call(
+                "shell_exec",
+                serde_json::json!({"command": format!("sleep 2; touch {}", marker.display())}),
+            );
+            assert_eq!(start(&state, sess, &tc).await.content["status"], "started");
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(state.session_manager.cancel_every_background_task().await, 2);
+        tokio::time::sleep(Duration::from_millis(2600)).await;
+        assert!(!m1.exists() && !m2.exists(), "a command outlived the process it belonged to");
+    }
+
+    #[tokio::test]
+    async fn closing_a_session_kills_its_background_commands_and_only_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, closing) = background_state(dir.path(), "ok").await;
+        let staying = state.session_manager.create_session("staying".into()).await;
+        let (m_close, m_stay) = (dir.path().join("closed"), dir.path().join("stayed"));
+        let c = bg_call(
+            "shell_exec",
+            serde_json::json!({"command": format!("sleep 1.5; touch {}", m_close.display())}),
+        );
+        let t = bg_call(
+            "shell_exec",
+            serde_json::json!({"command": format!("sleep 1.5; touch {}", m_stay.display())}),
+        );
+        start(&state, &closing, &c).await;
+        start(&state, &staying, &t).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        state.session_manager.cancel_all_background_tasks(&closing.id).await;
+        tokio::time::sleep(Duration::from_millis(2000)).await;
+        assert!(!m_close.exists(), "the closed session's command kept running");
+        assert!(m_stay.exists(), "another session's command was killed too");
+    }
+
+    #[tokio::test]
+    async fn a_call_without_the_flag_still_runs_in_the_foreground_as_before() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, session) = background_state(dir.path(), "ok").await;
+        let tc = drift_provider::ToolCall {
+            id: Some("c".into()),
+            name: "shell_exec".into(),
+            arguments: serde_json::json!({"command": "echo hi", "background": "true"}),
+        };
+        assert!(
+            !drift_tools::is_special_tool("shell_exec"),
+            "shell_exec itself is not a special tool"
+        );
+        assert!(!crate::background_exec::wants_background(&tc.name, &tc.arguments));
+        assert!(state.session_manager.list_background_tasks(&session.id).await.is_empty());
     }
 
     #[tokio::test]

@@ -375,8 +375,10 @@ any) entirely, and takes effect starting with that session's next turn.
 `ProviderSetParams` for defaults and validation rules (any absolute
 http(s) `baseUrl` is accepted verbatim).
 
-**`/task`** manages background tasks — currently just `web_crawl` (see
-below), but any future async tool can register into the same table.
+**`/task`** manages background tasks — `web_crawl` (see below) and `shell_exec`,
+`script_exec` and `code_exec` calls made with `background: true` (see
+[Background runs](#background-runs)). Any future async tool can register into
+the same table.
 
 - `/task` — lists every background task for this session (running and
   finished), oldest first, e.g.:
@@ -384,10 +386,53 @@ below), but any future async tool can register into the same table.
   task-1 [web_crawl] running   started 2m ago — crawling https://docs.example.com/ -> ./scraped-docs
   task-2 [web_crawl] completed 5m ago — 23 pages fetched, 2 failed, 4 skipped -> ./old-docs
   ```
-- `/task cancel <id>` — cancels a running task by id. Cancellation is
-  best-effort: it stops the task from being waited on and reports its
-  outcome, but does not forcibly interrupt an in-flight page fetch or file
-  write already underway.
+- `/task cancel <id>` — cancels a running task by id. For a background
+  command or script, cancelling kills it (a command's whole process group, so
+  its subprocesses too). For `web_crawl` it is best-effort: it stops the task
+  from being waited on and reports its outcome, but does not forcibly interrupt
+  an in-flight page fetch or file write already underway.
+
+### Background runs
+
+`shell_exec`, `script_exec` and `code_exec` take a `background` argument. With
+`background: true` the call does not block the turn: it returns
+`{"status":"started","task_id":"task-3"}` at once and the work carries on while
+the conversation continues. When it ends, its result is added to the
+conversation as a message — how it ended (exit code, how long it took, or the
+error) and the **end** of its output, at most 8 KB — and the model gets a turn
+to react to it, exactly as for a finished `web_crawl`. When the output is longer
+the full text is kept in the session's `outputs/` directory and the message
+names the file. A command's stdout and stderr are both included; a script's
+printed text and returned value are.
+
+```yaml
+max_background_tasks: 8     # per session; 0 turns background runs off
+```
+
+- **Limit.** A session may have `max_background_tasks` running at once (default
+  8). A call over the limit is refused with a message saying how to free a slot
+  (`/task cancel <id>`), not queued. `0` refuses every background call and says
+  that background runs are off.
+- **Time.** The usual `timeout_secs` applies, default 120 seconds, and there is no
+  unlimited setting: ask for what the job needs. A foreground `code_exec` is
+  held to the default; a background one may be given more. A background script
+  keeps its 50-call cap.
+- **Permissions** are checked once, when the call is made, as for a foreground
+  call: in `ask` mode you are asked at that moment and the answer covers the
+  run; in `enforce` mode a command the policy does not allow is refused and never
+  starts. A script's own tool calls are checked as they run, as always. The
+  worker policy can still forbid the tool outright.
+- **Ending.** A background task is stopped, and its processes killed, when you
+  cancel it, when its session is closed or deleted, and when drift exits (the
+  client closing the channel, SIGTERM, SIGINT). It does not survive a restart; a
+  command that must outlive drift should be started some other way. Killing
+  drift with SIGKILL cannot be intercepted, so a command it started may be left
+  running.
+- **Not from inside a script.** A `background` flag on a call a `code_exec`
+  script makes is ignored: the call runs inline, so a script cannot start
+  tasks without bound.
+- Only the three tools above support it; the flag is only honoured when it is
+  exactly `true`.
 
 ## Configuration Files
 

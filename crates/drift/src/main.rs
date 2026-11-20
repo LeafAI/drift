@@ -8,6 +8,7 @@ pub mod acp_server;
 pub mod acp_ws;
 pub mod agent_link;
 pub mod agents;
+pub(crate) mod background_exec;
 #[cfg(feature = "chat")]
 pub mod chat;
 #[cfg(feature = "chat")]
@@ -908,6 +909,63 @@ async fn run_acp(args: AcpArgs) -> Result<(), Box<dyn Error>> {
     let cfg = config::DriftConfig::load()?;
     let server = build_acp_server(&args, &cfg, serves_web_ui(args.listen)).await?;
 
+    // Background commands and scripts die with the process: when the server ends, however it ends
+    // (its client closed the channel, SIGTERM, SIGINT), every one still running is stopped first.
+    let outcome = serve_until_stopped(&server, &args, &cfg).await;
+    let stopped = server.stop_all_background_tasks().await;
+    if stopped > 0 {
+        tracing::info!("stopped {stopped} background task(s) on exit");
+        // Their processes are killed by their own threads as the cancel reaches them; give that a
+        // moment before the process exits, since `process::exit` skips every destructor.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    }
+    outcome
+}
+
+/// Runs the server's transports until they end or the process is asked to stop (SIGTERM, SIGINT).
+async fn serve_until_stopped(
+    server: &acp_server::AcpServer,
+    args: &AcpArgs,
+    cfg: &config::DriftConfig,
+) -> Result<(), Box<dyn Error>> {
+    tokio::select! {
+        result = serve_transports(server, args, cfg) => result,
+        () = wait_for_stop_signal() => {
+            tracing::info!("stop signal received; shutting down");
+            Ok(())
+        }
+    }
+}
+
+/// Resolves when the process receives SIGTERM or SIGINT. Never resolves where neither can be
+/// watched, so the server then simply runs until its transports end.
+async fn wait_for_stop_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let (Ok(mut term), Ok(mut int)) =
+            (signal(SignalKind::terminate()), signal(SignalKind::interrupt()))
+        else {
+            return std::future::pending().await;
+        };
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = int.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        if tokio::signal::ctrl_c().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+async fn serve_transports(
+    server: &acp_server::AcpServer,
+    args: &AcpArgs,
+    cfg: &config::DriftConfig,
+) -> Result<(), Box<dyn Error>> {
     match args.listen {
         // Dual-transport mode: `--listen` is additive, not exclusive. Both
         // transports share the same `server` (and therefore the same
@@ -924,7 +982,7 @@ async fn run_acp(args: AcpArgs) -> Result<(), Box<dyn Error>> {
                 "ACP server created, starting stdio + WebSocket transport on {}...",
                 addr
             );
-            let serve_options = build_serve_options(addr, &args, &cfg)?;
+            let serve_options = build_serve_options(addr, args, cfg)?;
             tokio::try_join!(
                 async { server.run().await.map_err(|e| format!("stdio transport error: {}", e)) },
                 async {

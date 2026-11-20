@@ -2006,6 +2006,35 @@ impl SessionManager {
         Ok(())
     }
 
+    /// Cancels every running background task of `id`, and drops them from its task list, as a
+    /// session that is closing or being deleted must: nothing is left to report to, and a command
+    /// that outlived its session would run unseen. Returns how many were running.
+    pub async fn cancel_all_background_tasks(&self, id: &SessionId) -> usize {
+        let mut tasks = self.background_tasks.write().await;
+        let Some(list) = tasks.get_mut(id) else { return 0 };
+        let mut cancelled = 0;
+        list.retain(|t| {
+            if t.status == BackgroundTaskStatus::Running {
+                t.cancel_token.cancel();
+                cancelled += 1;
+                false
+            } else {
+                true
+            }
+        });
+        cancelled
+    }
+
+    /// [`Self::cancel_all_background_tasks`] for every session, for a process that is exiting.
+    pub async fn cancel_every_background_task(&self) -> usize {
+        let ids: Vec<SessionId> = self.background_tasks.read().await.keys().cloned().collect();
+        let mut total = 0;
+        for id in ids {
+            total += self.cancel_all_background_tasks(&id).await;
+        }
+        total
+    }
+
     /// Allocates the next session-scoped, monotonic delegation id for
     /// `parent_id` (e.g. "1", then "2", ...) -- a bare number, short enough
     /// to type as `/delegate 1 ...`. Split out from
@@ -3879,6 +3908,53 @@ steps:
     // ========================================================================
     // Background task tests
     // ========================================================================
+
+    #[tokio::test]
+    async fn cancelling_all_of_a_sessions_tasks_stops_the_running_ones_and_keeps_finished_ones() {
+        let mgr = SessionManager::new();
+        let a = mgr.create_session("a".to_string()).await;
+        let b = mgr.create_session("b".to_string()).await;
+        let (_, t1, _) = mgr.register_background_task(&a.id, "shell_exec", "one".into()).await;
+        let (_, t2, _) = mgr.register_background_task(&a.id, "shell_exec", "two".into()).await;
+        let (done, t3, _) = mgr.register_background_task(&a.id, "shell_exec", "three".into()).await;
+        mgr.complete_background_task(
+            &a.id,
+            &done,
+            BackgroundTaskStatus::Completed,
+            Some("ok".into()),
+        )
+        .await;
+        let (_, other, _) = mgr.register_background_task(&b.id, "shell_exec", "other".into()).await;
+
+        assert_eq!(mgr.cancel_all_background_tasks(&a.id).await, 2, "two were running");
+        assert!(t1.is_cancelled() && t2.is_cancelled());
+        assert!(!t3.is_cancelled(), "a finished task has nothing to stop");
+        assert!(!other.is_cancelled(), "another session's task is not touched");
+        let left = mgr.list_background_tasks(&a.id).await;
+        assert_eq!(left.len(), 1, "only the finished one stays listed");
+        assert_eq!(left[0].status, BackgroundTaskStatus::Completed);
+        assert_eq!(mgr.cancel_all_background_tasks(&a.id).await, 0, "nothing left to cancel");
+    }
+
+    #[tokio::test]
+    async fn cancelling_every_task_reaches_every_session() {
+        let mgr = SessionManager::new();
+        let a = mgr.create_session("a".to_string()).await;
+        let b = mgr.create_session("b".to_string()).await;
+        let (_, ta, _) = mgr.register_background_task(&a.id, "shell_exec", "a".into()).await;
+        let (_, tb, _) = mgr.register_background_task(&b.id, "script_exec", "b".into()).await;
+        assert_eq!(mgr.cancel_every_background_task().await, 2);
+        assert!(ta.is_cancelled() && tb.is_cancelled());
+        assert_eq!(mgr.cancel_every_background_task().await, 0);
+    }
+
+    #[tokio::test]
+    async fn cancelling_the_tasks_of_a_session_with_none_is_not_an_error() {
+        let mgr = SessionManager::new();
+        let s = mgr.create_session("s".to_string()).await;
+        assert_eq!(mgr.cancel_all_background_tasks(&s.id).await, 0);
+        assert_eq!(mgr.cancel_all_background_tasks(&SessionId("unknown".into())).await, 0);
+    }
 
     #[tokio::test]
     async fn register_background_task_returns_monotonic_ids_per_session() {

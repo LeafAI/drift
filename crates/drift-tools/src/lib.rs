@@ -186,7 +186,10 @@ pub trait Tool: Sync + Send {
     /// one, so a tool's more specific documentation is never clobbered by
     /// the generic wording.
     fn schema_with_timeout(&self) -> schemars::Schema {
-        inject_generic_timeout_secs(self.parameters_schema())
+        background::inject_background_arg(
+            self.name(),
+            inject_generic_timeout_secs(self.parameters_schema()),
+        )
     }
 
     /// Returns the permissions this call would require, for ask-mode gap
@@ -308,6 +311,7 @@ pub struct ToolOutput {
     pub error: Option<String>,
 }
 
+pub mod background;
 pub mod cancel;
 pub mod client_tools;
 pub mod code_mode_prompt;

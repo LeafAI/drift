@@ -359,12 +359,36 @@ fn error_text(content: &serde_json::Value) -> String {
     }
 }
 
-/// Runs `source` and returns what it printed and returned. Never panics and never runs past the
-/// time budget: a script that loops forever is stopped by the deadline.
+/// [`run_within`] with the default 120 seconds, for tests that do not care about the budget.
+#[cfg(test)]
 pub(crate) async fn run(
     ctx: &CallContext,
     source: &str,
     tool_names: &[String],
+) -> Result<CodeOutput, String> {
+    run_within(ctx, source, tool_names, Duration::from_secs(drift_tools::MAX_SECONDS)).await
+}
+
+/// How long a foreground `code_exec` call may run: the `timeout_secs` it asks for when that is
+/// shorter than the default, the default otherwise. A foreground script cannot be given more than
+/// the default (the turn is waiting on it); only a background run can.
+pub(crate) fn foreground_budget(arguments: &serde_json::Value) -> Duration {
+    let default = Duration::from_secs(drift_tools::MAX_SECONDS);
+    match arguments.get("timeout_secs").and_then(|v| v.as_u64()).filter(|&s| s > 0) {
+        Some(asked) => Duration::from_secs(asked).min(default),
+        None => default,
+    }
+}
+
+/// Runs `source` and returns what it printed and returned, within `budget`. Never panics and never
+/// runs past the budget: a script that loops forever is stopped by the deadline. A foreground call
+/// keeps the 120 seconds; a background one may ask for more. The cap on tool calls is the same
+/// either way.
+pub(crate) async fn run_within(
+    ctx: &CallContext,
+    source: &str,
+    tool_names: &[String],
+    budget: Duration,
 ) -> Result<CodeOutput, String> {
     let stmts = ScriptParser::allowing_top_level_return().parse(source).map_err(|e| {
         crate::code_exec_hints::with_hint(format!("could not parse the script: {e}"))
@@ -373,7 +397,6 @@ pub(crate) async fn run(
     let printed = Arc::new(std::sync::Mutex::new(Printed::default()));
     let calls = Arc::new(AtomicUsize::new(0));
     let started = Instant::now();
-    let budget = Duration::from_secs(drift_tools::MAX_SECONDS);
 
     let mut interpreter = Interpreter::new();
     BindingRegistry::pure().register_to(&interpreter);
@@ -412,7 +435,7 @@ pub(crate) async fn run(
     match outcome {
         Err(_) => Err(format!(
             "the script was stopped after {} seconds; output so far:\n{text}",
-            drift_tools::MAX_SECONDS
+            budget.as_secs()
         )),
         Ok(Err(e)) => Err(crate::code_exec_hints::with_hint(describe_failure(&e, &text))),
         Ok(Ok(value)) => {
@@ -1111,6 +1134,41 @@ mod tests {
         // And a call made after that is simply not announced, rather than failing.
         let after = ctx.call_tool("echo", serde_json::json!({}), 1).await;
         assert!(!after.is_error);
+    }
+
+    #[tokio::test]
+    async fn a_script_stops_at_the_time_limit_it_is_given_and_says_how_long_that_was() {
+        let ctx = context(None, None, true);
+        // A loop that makes no tool call, so only the time limit can end it.
+        let began = Instant::now();
+        let err = run_within(&ctx, "while (true) { }", &names(), Duration::from_secs(1))
+            .await
+            .unwrap_err();
+        assert!(began.elapsed() < Duration::from_secs(4), "{:?}", began.elapsed());
+        assert!(err.contains("stopped after 1 seconds"), "{err}");
+        let err = run_within(&ctx, "while (true) { }", &names(), Duration::from_secs(2))
+            .await
+            .unwrap_err();
+        assert!(err.contains("stopped after 2 seconds"), "names the limit it was given: {err}");
+    }
+
+    #[test]
+    fn the_time_a_call_may_take_is_its_timeout_secs_but_a_foreground_call_never_exceeds_the_default()
+     {
+        let default = Duration::from_secs(drift_tools::MAX_SECONDS);
+        assert_eq!(foreground_budget(&serde_json::json!({})), default);
+        assert_eq!(
+            foreground_budget(&serde_json::json!({"timeout_secs": 5})),
+            Duration::from_secs(5),
+            "shorter is honoured"
+        );
+        assert_eq!(
+            foreground_budget(&serde_json::json!({"timeout_secs": 600})),
+            default,
+            "longer is not"
+        );
+        assert_eq!(foreground_budget(&serde_json::json!({"timeout_secs": 0})), default);
+        assert_eq!(foreground_budget(&serde_json::json!({"timeout_secs": "9"})), default);
     }
 
     #[tokio::test]

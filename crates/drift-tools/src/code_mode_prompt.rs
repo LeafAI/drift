@@ -20,6 +20,15 @@ pub fn code_exec_tool_schema() -> Value {
             "source": {
                 "type": "string",
                 "description": "Script source. Plain JavaScript-style text, not JSON, not in a code fence."
+            },
+            "timeout_secs": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "Optional time limit in seconds (default 120). Only a background run can use more than the default."
+            },
+            "background": {
+                "type": "boolean",
+                "description": crate::background::ARG_DESCRIPTION
             }
         },
         "required": ["source"],
