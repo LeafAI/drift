@@ -12,6 +12,12 @@
 //! request ids the server picks) plus `_meta.approvalId`, the one field added
 //! since (additive, and ignorable by any client).
 //!
+//! One deliberate edit since the recording: `initialize`'s `_meta.tools` now also lists the eight
+//! tools the turn loop intercepts (`ask_user`, `code_exec`, `compact`, `delegate`,
+//! `delegation_check`, `plan`, `schedule_wakeup`, `session_info_update`), because it is meant to
+//! name the tools the model is offered and those were missing. Only that list changed, in each of
+//! the four scenarios, and only by additions; every other frame is byte-for-byte the recorded one.
+//!
 //! To re-record from a baseline binary:
 //! `DRIFT_GOLDEN_RECORD=1 DRIFT_GOLDEN_BIN=/path/to/old/drift cargo test -p drift --test default_wire_golden`
 

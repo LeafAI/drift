@@ -2324,21 +2324,26 @@ impl AcpServer {
         meta
     }
 
-    /// Sorted tool names for the initialize `_meta.tools` list: built-in
-    /// registry tools plus the `server__tool` names of currently-connected
-    /// MCP servers. MCP listing failures are logged and skipped.
+    /// Sorted tool names for the initialize `_meta.tools` list: the tools a model is offered.
+    ///
+    /// Built by the same code that builds each request's tool list ([`Self::build_llm_tool_list`]),
+    /// so the two cannot drift apart: registry tools, connected MCP servers' `server__tool` names,
+    /// and the tools the turn loop intercepts (`plan`, `ask_user`, `delegate`, `code_exec` when
+    /// `code_mode` is on, ...), minus whatever the worker policy forbids. Client-side tools are not
+    /// included: they depend on the connected client's capabilities, which `initialize` is still
+    /// negotiating. MCP listing failures are logged and skipped.
     async fn initialize_meta_tool_names(state: &ServerState) -> Vec<String> {
-        let mut tool_names = state.tool_registry.list();
-        match state.mcp_client_manager.list_tools_with_schema().await {
-            Ok(mcp_tools) => {
-                tool_names.extend(mcp_tools.into_iter().map(|info| info.name));
-            }
-            Err(e) => {
-                tracing::warn!("Failed to list MCP tools for initialize _meta: {}", e);
-            }
-        }
-        tool_names.sort();
-        tool_names
+        let list = Self::build_llm_tool_list(state, None, SessionContext::test()).await;
+        let mut names: Vec<String> = list
+            .tools
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .map(|t| t.name.clone())
+            .collect();
+        names.sort();
+        names.dedup();
+        names
     }
 
     /// Connects the MCP servers supplied in an ACP `session/new` request into
@@ -16001,6 +16006,134 @@ steps:
         let mut sorted = names.clone();
         sorted.sort();
         assert_eq!(names, sorted, "names sorted");
+    }
+
+    #[tokio::test]
+    async fn initialize_lists_exactly_the_tools_the_model_is_offered() {
+        let mcp = RecordingMcpClient::new(vec![mcp_tool_info("contexts__status")]);
+        let mut registry = ToolRegistry::new();
+        registry.register("mock_tool", MockTool);
+        let state = make_state_with_parts(empty_mock_provider(), Arc::new(registry), Arc::new(mcp));
+
+        let advertised = AcpServer::initialize_meta_tool_names(&state).await;
+        let mut offered: Vec<String> =
+            AcpServer::build_llm_tool_list(&state, None, SessionContext::test())
+                .await
+                .tools
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|t| t.name.clone())
+                .collect();
+        offered.sort();
+        assert_eq!(
+            advertised, offered,
+            "what initialize says the agent has must be what the model is given"
+        );
+    }
+
+    #[tokio::test]
+    async fn initialize_lists_every_intercepted_tool_including_code_exec() {
+        let state = make_state_with_parts(
+            empty_mock_provider(),
+            Arc::new(ToolRegistry::new()),
+            Arc::new(RecordingMcpClient::new(vec![])),
+        );
+        let names = AcpServer::initialize_meta_tool_names(&state).await;
+        for tool in [
+            "ask_user",
+            "code_exec",
+            "plan",
+            "compact",
+            "schedule_wakeup",
+            "session_info_update",
+            "delegate",
+            "delegation_check",
+        ] {
+            assert!(names.contains(&tool.to_string()), "{tool} missing from {names:?}");
+        }
+        let mut sorted = names.clone();
+        sorted.sort();
+        assert_eq!(names, sorted, "still sorted");
+        let unique: std::collections::HashSet<_> = names.iter().collect();
+        assert_eq!(unique.len(), names.len(), "no name listed twice: {names:?}");
+    }
+
+    #[tokio::test]
+    async fn a_registry_tool_named_like_an_intercepted_one_is_listed_once() {
+        struct Plan;
+        impl DriftTool for Plan {
+            fn name(&self) -> &str {
+                "plan"
+            }
+            fn description(&self) -> &str {
+                "a registry tool that happens to share a name with the intercepted `plan`"
+            }
+            fn execute(
+                &self,
+                _input: &Value,
+                _ctx: &SessionContext,
+            ) -> Result<Value, Box<dyn Error + Send + Sync>> {
+                Ok(serde_json::json!({}))
+            }
+        }
+        let mut registry = ToolRegistry::new();
+        registry.register("plan", Plan);
+        let state = make_state_with_parts(
+            empty_mock_provider(),
+            Arc::new(registry),
+            Arc::new(RecordingMcpClient::new(vec![])),
+        );
+        let names = AcpServer::initialize_meta_tool_names(&state).await;
+        assert_eq!(names.iter().filter(|n| *n == "plan").count(), 1, "{names:?}");
+    }
+
+    #[tokio::test]
+    async fn initialize_omits_code_exec_when_code_mode_is_off() {
+        let mut state = make_state_with_parts(
+            empty_mock_provider(),
+            Arc::new(ToolRegistry::new()),
+            Arc::new(RecordingMcpClient::new(vec![])),
+        );
+        state.config =
+            Arc::new(crate::config::DriftConfig { code_mode: Some(false), ..Default::default() });
+        let names = AcpServer::initialize_meta_tool_names(&state).await;
+        assert!(!names.contains(&"code_exec".to_string()), "{names:?}");
+        assert!(names.contains(&"plan".to_string()), "the other intercepted tools stay: {names:?}");
+    }
+
+    #[tokio::test]
+    async fn initialize_does_not_list_a_tool_the_worker_policy_forbids() {
+        let mut registry = ToolRegistry::new();
+        registry.register("mock_tool", MockTool);
+        let mut state = make_state_with_parts(
+            empty_mock_provider(),
+            Arc::new(registry),
+            Arc::new(RecordingMcpClient::new(vec![])),
+        );
+        let policy = drift_core::WorkerPolicy {
+            disabled_tools: vec!["delegate".into(), "mock_tool".into()],
+            ..Default::default()
+        };
+        state.config = Arc::new(crate::config::DriftConfig {
+            worker_policy: Some(Arc::new(policy)),
+            ..Default::default()
+        });
+        let names = AcpServer::initialize_meta_tool_names(&state).await;
+        assert!(!names.contains(&"delegate".to_string()), "{names:?}");
+        assert!(!names.contains(&"mock_tool".to_string()), "{names:?}");
+        assert!(names.contains(&"plan".to_string()), "{names:?}");
+        let mut offered: Vec<String> =
+            AcpServer::build_llm_tool_list(&state, None, SessionContext::test())
+                .await
+                .tools
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|t| t.name.clone())
+                .collect();
+        offered.sort();
+        assert_eq!(names, offered, "under a policy too, the list is what the model is offered");
     }
 
     #[test]
