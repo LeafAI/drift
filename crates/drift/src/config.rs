@@ -118,6 +118,14 @@ pub struct DriftConfig {
     #[serde(default)]
     pub code_mode: Option<bool>,
 
+    /// How many background tasks (`shell_exec`, `script_exec` or `code_exec` called with
+    /// `background: true`) one session may have running at once. Unset means
+    /// [`crate::background_exec::DEFAULT_MAX_BACKGROUND_TASKS`] (8); `0` turns background runs off,
+    /// and a call that asks for one is refused with a message saying so. A call over the limit is
+    /// refused, not queued.
+    #[serde(default)]
+    pub max_background_tasks: Option<usize>,
+
     /// Whether a completed `file_write` / `file_edit` / `file_append` call
     /// carries the file's before-and-after text (ACP `diff` content) so a
     /// client can render what changed.
@@ -897,6 +905,11 @@ impl DriftConfig {
     /// Whether file-modifying tools report their changes. See
     /// [`DriftConfig::emit_file_diffs`]; off unless set (or switched on for
     /// the web UI by [`DriftConfig::with_web_ui_defaults`]).
+    /// The most background tasks one session may have running; see [`Self::max_background_tasks`].
+    pub fn resolved_max_background_tasks(&self) -> usize {
+        self.max_background_tasks.unwrap_or(crate::background_exec::DEFAULT_MAX_BACKGROUND_TASKS)
+    }
+
     pub fn code_mode_enabled(&self) -> bool {
         self.code_mode.unwrap_or(true)
     }
@@ -1667,6 +1680,21 @@ providers:
         assert_eq!(DriftConfig::default().turn_timeout_seconds, None);
         assert_eq!(parse("{}").turn_timeout_seconds, None);
         assert_eq!(parse("turn_timeout_seconds: 120").turn_timeout_seconds, Some(120));
+    }
+
+    #[test]
+    fn max_background_tasks_defaults_to_eight_and_can_be_set_or_zeroed() {
+        assert_eq!(DriftConfig::default().resolved_max_background_tasks(), 8);
+        let set: DriftConfig = serde_yaml::from_str("max_background_tasks: 3\n").unwrap();
+        assert_eq!(set.resolved_max_background_tasks(), 3);
+        let off: DriftConfig = serde_yaml::from_str("max_background_tasks: 0\n").unwrap();
+        assert_eq!(
+            off.resolved_max_background_tasks(),
+            0,
+            "zero is kept, not replaced by the default"
+        );
+        assert!(serde_yaml::from_str::<DriftConfig>("max_background_tasks: -1\n").is_err());
+        assert!(serde_yaml::from_str::<DriftConfig>("max_background_tasks: many\n").is_err());
     }
 
     #[test]

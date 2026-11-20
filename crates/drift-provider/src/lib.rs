@@ -520,14 +520,27 @@ pub fn create_cancellable_tool_list_from_registry(
                 run_registry_tool(&registry, &tool_name, &input, &ctx, bypass)
             }
         };
+        // A call that asks for a background run is not run here: aisdk executes registry tools
+        // while it generates, and the command would then run a second time as the task the turn
+        // loop starts for it. It gets a placeholder answer, which the loop discards.
+        let tool_for_defer = tool_name.clone();
         let execute = if cancellable {
             let run = std::sync::Arc::new(run);
             ToolExecute::from_async(move |_ctx, input| {
                 let run = std::sync::Arc::clone(&run);
-                async move { run_cancellable(run, input).await }
+                let deferred = drift_tools::background::wants_background(&tool_for_defer, &input);
+                async move {
+                    if deferred {
+                        return Ok(drift_tools::background::DEFERRED_NOTE.to_string());
+                    }
+                    run_cancellable(run, input).await
+                }
             })
         } else {
             ToolExecute::from_sync(move |_ctx, input| {
+                if drift_tools::background::wants_background(&tool_for_defer, &input) {
+                    return Ok(drift_tools::background::DEFERRED_NOTE.to_string());
+                }
                 run(input).map_err(aisdk::error::Error::ToolCallError)
             })
         };
@@ -3823,6 +3836,85 @@ mod tests {
         ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
             Ok(serde_json::json!({ "plain": true }))
         }
+    }
+
+    /// Counts how many times it ran.
+    struct CountsRuns(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+    impl drift_tools::Tool for CountsRuns {
+        fn name(&self) -> &str {
+            "shell_exec"
+        }
+        fn description(&self) -> &str {
+            "counts"
+        }
+        fn execute(
+            &self,
+            _input: &serde_json::Value,
+            _ctx: &SessionContext,
+        ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(serde_json::json!({ "exit_code": 0 }))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_call_that_asks_to_run_in_the_background_is_not_also_run_inline_by_the_sdk() {
+        // aisdk executes registry tools while it generates. If it ran this one, the command would
+        // run once there and again as the background task.
+        let runs = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut registry = drift_tools::ToolRegistry::new();
+        registry.register("shell_exec", CountsRuns(runs.clone()));
+        let registry = std::sync::Arc::new(registry);
+        for cancellable in [false, true] {
+            let list = create_cancellable_tool_list_from_registry(
+                &registry,
+                None,
+                SessionContext::test(),
+                true,
+                cancellable,
+            );
+            let tool = list.tools.lock().unwrap().remove(0);
+            let ctx = aisdk::core::tools::ToolContext::default();
+            let out = tool
+                .execute
+                .call(ctx.clone(), serde_json::json!({"command": "x", "background": true}))
+                .await
+                .expect("the placeholder answer is not an error");
+            assert!(out.contains("background"), "{cancellable}: {out}");
+            assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 0, "{cancellable}: it ran");
+            // an ordinary call still runs
+            tool.execute.call(ctx, serde_json::json!({"command": "x"})).await.unwrap();
+            assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1, "{cancellable}");
+            runs.store(0, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_real_true_defers_a_call_and_only_for_the_exec_tools() {
+        let runs = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut registry = drift_tools::ToolRegistry::new();
+        registry.register("shell_exec", CountsRuns(runs.clone()));
+        let registry = std::sync::Arc::new(registry);
+        let list =
+            create_filtered_tool_list_from_registry(&registry, None, SessionContext::test(), true);
+        let tool = list.tools.lock().unwrap().remove(0);
+        let ctx = aisdk::core::tools::ToolContext::default();
+        for flag in [
+            serde_json::json!(false),
+            serde_json::json!("true"),
+            serde_json::json!(1),
+            serde_json::Value::Null,
+        ] {
+            tool.execute
+                .call(ctx.clone(), serde_json::json!({"command": "x", "background": flag}))
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            runs.load(std::sync::atomic::Ordering::SeqCst),
+            4,
+            "none of those is a background request"
+        );
     }
 
     #[test]
