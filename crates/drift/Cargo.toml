@@ -80,8 +80,8 @@ drift-approval = { path = "../drift-approval" }
 drift-web = { path = "../drift-web", optional = true, features = ["embed"] }
 drift-provider = { path = "../drift-provider" }
 drift-tools = { path = "../drift-tools", default-features = false }
-drift-script = { git = "https://github.com/LeafAI/drift-dsl.git", rev = "d318078af52093bb643df3debf0fc1153dcf21af" }
-drift-script-stdlib = { git = "https://github.com/LeafAI/drift-dsl.git", rev = "d318078af52093bb643df3debf0fc1153dcf21af" }
+drift-script = { git = "https://github.com/LeafAI/drift-dsl.git", rev = "dc3951dad558fb0193e8514d0c8158b8cb24cbc4" }
+drift-script-stdlib = { git = "https://github.com/LeafAI/drift-dsl.git", rev = "dc3951dad558fb0193e8514d0c8158b8cb24cbc4" }
 drift-script-ai = { path = "../drift-script-ai" }
 drift-script-signing = { path = "../drift-script-signing" }
 agent-client-protocol = { workspace = true, features = ["unstable_end_turn_token_usage"] }
