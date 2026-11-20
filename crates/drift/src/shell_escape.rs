@@ -168,7 +168,7 @@ pub(crate) async fn run_shell_escape_acp(
 /// (elsewhere — Windows has no direct process-group-by-pid kill from a bare
 /// pid without also holding the `Child` handle, which has already been
 /// moved into the blocking wait task by the time cancellation can race it).
-fn kill_process_group(pid: u32) {
+pub(crate) fn kill_process_group(pid: u32) {
     #[cfg(unix)]
     {
         let _ = std::process::Command::new("kill").arg("-KILL").arg(format!("-{pid}")).status();

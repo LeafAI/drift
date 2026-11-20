@@ -18,6 +18,10 @@
 //! name the tools the model is offered and those were missing. Only that list changed, in each of
 //! the four scenarios, and only by additions; every other frame is byte-for-byte the recorded one.
 //!
+//! A second deliberate edit: `available_commands_update` lists the `/input` command, right after
+//! `/task`. Again only an addition, in every scenario that sends the list; no frame changed
+//! otherwise.
+//!
 //! To re-record from a baseline binary:
 //! `DRIFT_GOLDEN_RECORD=1 DRIFT_GOLDEN_BIN=/path/to/old/drift cargo test -p drift --test default_wire_golden`
 

@@ -330,8 +330,8 @@ The plan survives session restart.
 
 Typed as a prompt starting with `/`, these run against the session directly
 instead of going to the LLM: `/compact`, `/recent`, `/mark`/`/unmark`,
-`/memory`, `/nudge`, `/cancel`, `/task`, `/plan`, `/metadata`, and `/help`
-(lists all of them).
+`/memory`, `/nudge`, `/cancel`, `/task`, `/input`, `/plan`, `/metadata`, and
+`/help` (lists all of them).
 
 **`/metadata`** shows metadata for the current session -- title, cwd,
 created-at/last-activity/last-user-message timestamps, message count,
@@ -391,6 +391,35 @@ the same table.
   its subprocesses too). For `web_crawl` it is best-effort: it stops the task
   from being waited on and reports its outcome, but does not forcibly interrupt
   an in-flight page fetch or file write already underway.
+
+**`/input`** lets a process stand in for the keyboard: `/input <cmd> [argv...]`
+starts the command (not through a shell; quote with `'...'` or `"..."`) and
+reads its standard output as your input.
+
+- Text is **shown as it arrives**, as part of your message, but only a **newline
+  sends it**. Each completed line interrupts the turn in flight, exactly as a
+  new prompt would, and starts a new turn. Lines printed within 100 ms of each
+  other are one message, so a burst interrupts once. Blank lines are ignored.
+- Lines are plain text. They are never read as `/commands`, `!escapes` or plugin
+  invocations, so what a process prints cannot run anything.
+- If the output ends in the middle of a line, that text was shown but is not
+  sent, and you are told so.
+- A command that cannot start (not found, not executable) or that dies at once
+  is answered with the reason, its exit code and the end of its stderr. One
+  that ends later says how it ended.
+- `/input` with no argument lists the sources; `/input stop [<id>|<cmd>]` stops
+  one (or all). Starting a command line that is already running does nothing
+  and says which task it is.
+- A source is a background task of kind `input`: it counts toward
+  `max_background_tasks`, shows in `/task`, can be stopped with `/task cancel`,
+  and is killed (its whole process group) when the session closes or drift
+  exits. It belongs to the session, not the connection, so it survives a client
+  reconnecting. It does not survive drift restarting.
+- Like `!`, it is typed by you, so it asks no permission, and a supervisor
+  policy with `disable_shell_escape` turns it off. A line is cut at 64 KB.
+- Works over ACP (stdio and WebSocket) and in `drift chat`. In chat, the first
+  `/input` moves the keyboard to a plain line reader, so line editing and history
+  are off for the rest of that run; permission prompts keep working.
 
 ### Background runs
 

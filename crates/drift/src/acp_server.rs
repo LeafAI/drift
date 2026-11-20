@@ -5948,7 +5948,11 @@ impl AcpServer {
     /// `spawn_delegate`'s multi-delegation stagger) -- purely a convenience
     /// so callers don't need their own separate `tokio::time::sleep` before
     /// calling this.
-    fn spawn_followup_turn(state: ServerState, session_id: DriftSessionId, delay: Duration) {
+    pub(crate) fn spawn_followup_turn(
+        state: ServerState,
+        session_id: DriftSessionId,
+        delay: Duration,
+    ) {
         tokio::spawn(async move {
             if !delay.is_zero() {
                 tokio::time::sleep(delay).await;
@@ -20012,6 +20016,96 @@ steps:
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert!(saw_it, "spawn_followup_turn must actually run a turn and record its response");
+    }
+
+    fn user_texts(messages: &[Message]) -> Vec<String> {
+        messages
+            .iter()
+            .filter_map(|m| match m {
+                Message::User(u) => Some(u.content.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn an_input_source_line_becomes_a_user_message_and_starts_a_turn() {
+        use crate::input_source::InputHost;
+        let dir = tempfile::tempdir().unwrap();
+        let (mut state, session) = make_state_with_persisted_session(dir.path()).await;
+        state.provider =
+            Arc::new(tokio::sync::Mutex::new(MockProvider::new(vec![GenerateResponse {
+                text: "answered the line".to_string(),
+                is_finished: true,
+                ..Default::default()
+            }]))) as Arc<Mutex<dyn TextGenerator>>;
+
+        let host = crate::input_acp::AcpInputHost::new(state.clone(), session.id.clone());
+        host.deliver("deploy finished".to_string()).await;
+
+        let mut answered = false;
+        for _ in 0..100 {
+            let messages = state.session_manager.get_messages(&session.id).await.unwrap();
+            answered = messages.iter().any(|m| match m {
+                Message::Assistant(a) => matches!(
+                    &a.content,
+                    LanguageModelResponseContentType::Text(t) if t == "answered the line"
+                ),
+                _ => false,
+            });
+            if answered {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(answered, "a line must start a turn that answers it");
+        let messages = state.session_manager.get_messages(&session.id).await.unwrap();
+        assert_eq!(user_texts(&messages), ["deploy finished"]);
+    }
+
+    #[tokio::test]
+    async fn input_acp_context_follows_the_policy_and_the_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut state, session) = make_state_with_persisted_session(dir.path()).await;
+        let plain = crate::input_acp::context(&state, &session.id).await;
+        assert!(!plain.disabled_by_policy, "no policy: allowed");
+        assert_eq!(plain.max_tasks, crate::background_exec::DEFAULT_MAX_BACKGROUND_TASKS);
+
+        let policy = |disable_shell_escape| {
+            Some(Arc::new(drift_core::WorkerPolicy { disable_shell_escape, ..Default::default() }))
+        };
+        state.config = Arc::new(crate::config::DriftConfig {
+            worker_policy: policy(true),
+            max_background_tasks: Some(3),
+            ..Default::default()
+        });
+        let locked = crate::input_acp::context(&state, &session.id).await;
+        assert!(locked.disabled_by_policy, "the policy forbids the shell escape");
+        assert_eq!(locked.max_tasks, 3);
+
+        state.config = Arc::new(crate::config::DriftConfig {
+            worker_policy: policy(false),
+            ..Default::default()
+        });
+        let open = crate::input_acp::context(&state, &session.id).await;
+        assert!(!open.disabled_by_policy, "a policy that leaves the escape on allows it");
+        assert_eq!(open.session_id, session.id);
+    }
+
+    #[tokio::test]
+    async fn an_input_source_line_cancels_the_turn_in_flight() {
+        use crate::input_source::InputHost;
+        let dir = tempfile::tempdir().unwrap();
+        let (state, session) = make_state_with_persisted_session(dir.path()).await;
+        let running = CancelToken::default();
+        state.cancellations.lock().await.insert(session.id.0.clone(), running.clone());
+
+        let host = crate::input_acp::AcpInputHost::new(state.clone(), session.id.clone());
+        host.deliver("stop that, do this instead".to_string()).await;
+
+        assert!(running.is_cancelled(), "the turn that was running must be interrupted");
+        let messages = state.session_manager.get_messages(&session.id).await.unwrap();
+        assert_eq!(user_texts(&messages), ["stop that, do this instead"]);
     }
 
     /// A mock model that records the role of the LAST message of every request it receives, so a

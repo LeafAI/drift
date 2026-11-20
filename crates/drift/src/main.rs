@@ -14,6 +14,8 @@ pub mod chat;
 #[cfg(feature = "chat")]
 pub mod chat_color;
 #[cfg(feature = "chat")]
+pub mod chat_input;
+#[cfg(feature = "chat")]
 pub mod chat_prompt;
 #[cfg(feature = "chat")]
 pub mod chat_render;
@@ -26,6 +28,8 @@ pub mod config;
 pub mod debug_proxy;
 mod followup;
 mod generation_watch;
+pub(crate) mod input_acp;
+pub(crate) mod input_source;
 pub mod log_writer;
 mod loop_diagnostics;
 pub mod memory_tools;
