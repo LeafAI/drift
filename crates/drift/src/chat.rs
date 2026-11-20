@@ -6,7 +6,7 @@ use crate::acp_permission::PermissionRuntime;
 use crate::acp_server::{AcpServer, CancelToken, ServerState};
 use crate::chat_prompt::{
     PromptRequest, TerminalPermissionPrompter, TerminalUserPrompter, map_permission_answer,
-    map_question_answer, read_line_blocking,
+    map_question_answer,
 };
 use crate::config;
 use crate::shell_escape::parse_shell_escape;
@@ -217,6 +217,14 @@ pub(crate) async fn run_chat(args: AcpArgs) -> Result<(), Box<dyn Error>> {
     }
 
     let mut editor = rustyline::DefaultEditor::new()?;
+    // `/input` sources: once one is started the keyboard moves to a plain reader thread (see
+    // `chat_input`), so the loop can wait on it and on the sources together. None until then.
+    let mut keyboard: Option<crate::chat_input::SharedKeyboard> = None;
+    let screen = Arc::new(crate::chat_input::ChatScreen::new());
+    let (source_tx, mut source_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let (ended_tx, mut ended_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    // A message from a source that interrupted a turn, to run as the next one.
+    let mut pending: Option<String> = None;
     let ask_mode = state.permissions.mode.wants_interactive_prompter();
 
     // Ctrl-C's job in chat mode, in priority order: if a `!<command>` escape
@@ -238,19 +246,34 @@ pub(crate) async fn run_chat(args: AcpArgs) -> Result<(), Box<dyn Error>> {
     spawn_ctrl_c_watcher(sh_pid_rx, turn_token_rx, use_color);
 
     loop {
-        let line = match editor.readline("> ") {
-            Ok(l) => l,
-            Err(rustyline::error::ReadlineError::Eof) => break,
-            Err(rustyline::error::ReadlineError::Interrupted) => break,
-            Err(e) => return Err(Box::new(e)),
+        let (line, from_source) = if let Some(text) = pending.take() {
+            (text, true)
+        } else if let Some(kb) = &keyboard {
+            screen.show_prompt();
+            match crate::chat_input::wait_next(Some(kb), &mut source_rx, &mut ended_rx).await {
+                crate::chat_input::Next::Line(l) => (l, false),
+                crate::chat_input::Next::Source(text) => (text, true),
+                crate::chat_input::Next::SourceEnded => continue,
+                crate::chat_input::Next::KeyboardClosed => break,
+            }
+        } else {
+            match editor.readline("> ") {
+                Ok(l) => (l, false),
+                Err(rustyline::error::ReadlineError::Eof) => break,
+                Err(rustyline::error::ReadlineError::Interrupted) => break,
+                Err(e) => return Err(Box::new(e)),
+            }
         };
+        screen.prompt_visible.store(false, std::sync::atomic::Ordering::SeqCst);
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        let _ = editor.add_history_entry(trimmed);
-        if trimmed == "exit" || trimmed == "quit" {
-            break;
+        if !from_source {
+            let _ = editor.add_history_entry(trimmed);
+            if trimmed == "exit" || trimmed == "quit" {
+                break;
+            }
         }
 
         // Intercept `/skill:<plugin>:<skill>`, `/cmd:<plugin>:<command>`, and
@@ -267,7 +290,10 @@ pub(crate) async fn run_chat(args: AcpArgs) -> Result<(), Box<dyn Error>> {
         // with no trailing description there is nothing to run, so that case
         // still prints a confirmation and `continue`s like a slash command.
         let mut effective_text = trimmed.to_string();
-        if let Some(parsed) = crate::plugin_invoke::parse(trimmed) {
+        if from_source {
+            // Text printed by an input source is plain input: never a `/command`, `!escape` or
+            // plugin invocation.
+        } else if let Some(parsed) = crate::plugin_invoke::parse(trimmed) {
             match parsed.and_then(|inv| crate::plugin_invoke::resolve(&inv)) {
                 Ok(crate::plugin_invoke::PluginResolution::Prompt(text)) => {
                     effective_text = text;
@@ -308,6 +334,19 @@ pub(crate) async fn run_chat(args: AcpArgs) -> Result<(), Box<dyn Error>> {
         } else if let Some(parsed) = crate::slash::parse_slash(trimmed) {
             let is_help = parsed == Ok(crate::slash::SlashCommand::Help);
             let reply = match parsed {
+                Ok(crate::slash::SlashCommand::Input(cmd)) => {
+                    if matches!(cmd, crate::slash::InputCommand::Start { .. }) && keyboard.is_none()
+                    {
+                        keyboard = Some(crate::chat_input::spawn_plain_keyboard());
+                    }
+                    let ctx = crate::input_acp::context(&state, &session_id).await;
+                    let host = crate::chat_input::ChatInputHost::new(
+                        source_tx.clone(),
+                        ended_tx.clone(),
+                        screen.clone(),
+                    );
+                    crate::input_source::run_command(&ctx, cmd, Arc::new(host)).await
+                }
                 Ok(cmd) => {
                     crate::slash::dispatch(
                         &state,
@@ -335,7 +374,7 @@ pub(crate) async fn run_chat(args: AcpArgs) -> Result<(), Box<dyn Error>> {
             continue;
         }
 
-        if let Some(command) = parse_shell_escape(trimmed) {
+        if !from_source && let Some(command) = parse_shell_escape(trimmed) {
             if command.is_empty() {
                 println!("Usage: !<command>");
             } else {
@@ -380,6 +419,7 @@ pub(crate) async fn run_chat(args: AcpArgs) -> Result<(), Box<dyn Error>> {
             );
         }
 
+        let cancel_token = CancelToken::default();
         let (usage_tx, mut usage_rx) = tokio::sync::mpsc::unbounded_channel();
         let (prompt_tx, mut prompt_rx) = tokio::sync::mpsc::unbounded_channel::<PromptRequest>();
 
@@ -422,6 +462,8 @@ pub(crate) async fn run_chat(args: AcpArgs) -> Result<(), Box<dyn Error>> {
         // full line ever lands mid-way through unterminated streamed text.
         // Returns the final `mid_line` state so the caller knows whether to
         // close the line before printing anything else.
+        let answer_keyboard = keyboard.clone();
+        let answer_cancel = cancel_token.clone();
         let render_handle = tokio::spawn(async move {
             use std::io::Write;
             let mut sd_rx = sd_rx;
@@ -533,9 +575,7 @@ pub(crate) async fn run_chat(args: AcpArgs) -> Result<(), Box<dyn Error>> {
                                 // (e.g. this same tool call's completion notification)
                                 // gets its own line instead of landing right after "> ".
                                 mid_line = true;
-                                let answer = tokio::task::spawn_blocking(read_line_blocking)
-                                    .await
-                                    .unwrap_or_default();
+                                let answer = crate::chat_input::read_answer(&answer_keyboard, &answer_cancel).await;
                                 let _ = reply.send(map_permission_answer(&answer));
                             }
                             Some(PromptRequest::Question { question, options, reply }) => {
@@ -563,9 +603,7 @@ pub(crate) async fn run_chat(args: AcpArgs) -> Result<(), Box<dyn Error>> {
                                 print!("> ");
                                 let _ = std::io::stdout().flush();
                                 mid_line = true;
-                                let answer = tokio::task::spawn_blocking(read_line_blocking)
-                                    .await
-                                    .unwrap_or_default();
+                                let answer = crate::chat_input::read_answer(&answer_keyboard, &answer_cancel).await;
                                 let _ = reply.send(map_question_answer(&answer, &options));
                             }
                             None => {}
@@ -576,7 +614,6 @@ pub(crate) async fn run_chat(args: AcpArgs) -> Result<(), Box<dyn Error>> {
             mid_line
         });
 
-        let cancel_token = CancelToken::default();
         state.cancellations.lock().await.insert(session_id.0.clone(), cancel_token.clone());
         // Expose the token to the Ctrl-C watcher for the duration of the turn.
         let _ = turn_token_tx.send(Some(cancel_token.clone()));
@@ -599,9 +636,22 @@ pub(crate) async fn run_chat(args: AcpArgs) -> Result<(), Box<dyn Error>> {
             use futures::FutureExt;
             std::panic::AssertUnwindSafe(turn).catch_unwind()
         };
+        let mut interrupted = false;
         let result = tokio::select! {
             biased;
             _ = cancel_token.cancelled() => None,
+            Some(text) = source_rx.recv() => {
+                // An input source printed a line: this turn stops and the line becomes the next.
+                interrupted = true;
+                cancel_token.cancel();
+                let mut text = text;
+                while let Ok(more) = source_rx.try_recv() {
+                    text.push('\n');
+                    text.push_str(&more);
+                }
+                pending = Some(text);
+                None
+            }
             r = turn => Some(r.unwrap_or_else(|payload| {
                 Err(crate::acp_server::AcpServerError::Internal(format!(
                     "turn panicked: {}",
@@ -637,6 +687,9 @@ pub(crate) async fn run_chat(args: AcpArgs) -> Result<(), Box<dyn Error>> {
             println!();
         }
         match result {
+            None if interrupted => {
+                println!("{}", crate::chat_color::yellow(use_color, "(interrupted by input)"))
+            }
             None => println!("{}", crate::chat_color::yellow(use_color, "(cancelled)")),
             Some(Ok(final_text)) => {
                 if !state.stream && !final_text.is_empty() {
@@ -647,6 +700,11 @@ pub(crate) async fn run_chat(args: AcpArgs) -> Result<(), Box<dyn Error>> {
                 eprintln!("{}", crate::chat_color::red(use_stderr_color, &format!("Error: {e}")))
             }
         }
+    }
+
+    // Input sources and background commands die with the session.
+    if state.session_manager.cancel_all_background_tasks(&session_id).await > 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     }
 
     // SessionEnd hooks: the REPL is exiting (exit/quit/Ctrl-D), the chat-mode

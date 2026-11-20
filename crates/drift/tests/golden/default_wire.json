@@ -176,6 +176,13 @@
               }
             },
             {
+              "name": "input",
+              "description": "Use a process's stdout as your input: each line it prints interrupts the current turn and starts a new one.",
+              "input": {
+                "hint": "[<cmd> [argv...] | stop [<id>|<cmd>]]"
+              }
+            },
+            {
               "name": "plan",
               "description": "List every plan item, any status. JSON in ACP mode, a rendered list in chat mode."
             },
@@ -406,6 +413,13 @@
               "description": "Manage background tasks (e.g. web_crawl).",
               "input": {
                 "hint": "[cancel <id>]"
+              }
+            },
+            {
+              "name": "input",
+              "description": "Use a process's stdout as your input: each line it prints interrupts the current turn and starts a new one.",
+              "input": {
+                "hint": "[<cmd> [argv...] | stop [<id>|<cmd>]]"
               }
             },
             {
@@ -658,6 +672,13 @@
               "description": "Manage background tasks (e.g. web_crawl).",
               "input": {
                 "hint": "[cancel <id>]"
+              }
+            },
+            {
+              "name": "input",
+              "description": "Use a process's stdout as your input: each line it prints interrupts the current turn and starts a new one.",
+              "input": {
+                "hint": "[<cmd> [argv...] | stop [<id>|<cmd>]]"
               }
             },
             {
@@ -1190,6 +1211,13 @@
               }
             },
             {
+              "name": "input",
+              "description": "Use a process's stdout as your input: each line it prints interrupts the current turn and starts a new one.",
+              "input": {
+                "hint": "[<cmd> [argv...] | stop [<id>|<cmd>]]"
+              }
+            },
+            {
               "name": "plan",
               "description": "List every plan item, any status. JSON in ACP mode, a rendered list in chat mode."
             },
@@ -1627,6 +1655,13 @@
               "description": "Manage background tasks (e.g. web_crawl).",
               "input": {
                 "hint": "[cancel <id>]"
+              }
+            },
+            {
+              "name": "input",
+              "description": "Use a process's stdout as your input: each line it prints interrupts the current turn and starts a new one.",
+              "input": {
+                "hint": "[<cmd> [argv...] | stop [<id>|<cmd>]]"
               }
             },
             {
@@ -2100,6 +2135,13 @@
               }
             },
             {
+              "name": "input",
+              "description": "Use a process's stdout as your input: each line it prints interrupts the current turn and starts a new one.",
+              "input": {
+                "hint": "[<cmd> [argv...] | stop [<id>|<cmd>]]"
+              }
+            },
+            {
               "name": "plan",
               "description": "List every plan item, any status. JSON in ACP mode, a rendered list in chat mode."
             },
@@ -2452,6 +2494,13 @@
               }
             },
             {
+              "name": "input",
+              "description": "Use a process's stdout as your input: each line it prints interrupts the current turn and starts a new one.",
+              "input": {
+                "hint": "[<cmd> [argv...] | stop [<id>|<cmd>]]"
+              }
+            },
+            {
               "name": "plan",
               "description": "List every plan item, any status. JSON in ACP mode, a rendered list in chat mode."
             },
@@ -2756,6 +2805,13 @@
               "description": "Manage background tasks (e.g. web_crawl).",
               "input": {
                 "hint": "[cancel <id>]"
+              }
+            },
+            {
+              "name": "input",
+              "description": "Use a process's stdout as your input: each line it prints interrupts the current turn and starts a new one.",
+              "input": {
+                "hint": "[<cmd> [argv...] | stop [<id>|<cmd>]]"
               }
             },
             {

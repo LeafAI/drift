@@ -53,6 +53,18 @@ pub enum TaskCommand {
     Cancel { id: String },
 }
 
+/// A parsed `/input` subcommand.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InputCommand {
+    /// `/input` — list this session's input sources.
+    List,
+    /// `/input stop [<id>|<cmd>]` — stop one input source, or all of them.
+    Stop { target: Option<String> },
+    /// `/input <cmd> [argv...]` — start the command (unless it is already running) and read its
+    /// standard output line by line as the user's input.
+    Start { argv: Vec<String> },
+}
+
 /// An action to perform on a delegation before echoing its transcript,
 /// parsed from the optional trailing `send <msg>`/`cancel`/`show` on
 /// `/delegate <id> send <msg>`/`/delegate <id> cancel`/`/delegate <id>
@@ -127,6 +139,8 @@ pub enum SlashCommand {
     Cancel,
     /// `/task ...` — manage background tasks (e.g. `web_crawl`).
     Task(TaskCommand),
+    /// `/input ...` — use a process's standard output as the user's input.
+    Input(InputCommand),
     /// `/plan` — list every plan item (any status), full detail.
     Plan,
     /// `/metadata` — show metadata for the current session.
@@ -169,6 +183,13 @@ fn mark_usage(cmd: &str) -> String {
 
 fn task_usage() -> String {
     "Usage: /task — list background tasks; /task cancel <id> — cancel a running one.".to_string()
+}
+
+fn input_usage() -> String {
+    "Usage: /input <cmd> [argv...] — read the command's stdout line by line as your input \
+     (each line interrupts the current turn); /input — list sources; /input stop [<id>|<cmd>] — \
+     stop one or all."
+        .to_string()
 }
 
 fn delegate_usage() -> String {
@@ -372,6 +393,23 @@ pub fn parse_slash(text: &str) -> Option<Result<SlashCommand, String>> {
                 Some(other) => Some(Err(format!("Unknown /task subcommand: {other}"))),
             }
         }
+        "input" => {
+            if args.is_empty() {
+                return Some(Ok(SlashCommand::Input(InputCommand::List)));
+            }
+            let (first, rest) = split_first_word(args);
+            if first == "stop" {
+                let target = (!rest.is_empty()).then(|| rest.to_string());
+                return Some(Ok(SlashCommand::Input(InputCommand::Stop { target })));
+            }
+            match crate::input_source::parse_argv(args) {
+                Ok(argv) if !argv.is_empty() => {
+                    Some(Ok(SlashCommand::Input(InputCommand::Start { argv })))
+                }
+                Ok(_) => Some(Err(input_usage())),
+                Err(why) => Some(Err(format!("{why}\n{}", input_usage()))),
+            }
+        }
         "delegate" => {
             let rest = args.trim();
             if rest.is_empty() {
@@ -556,6 +594,14 @@ pub fn command_specs() -> Vec<AvailableCommand> {
             AvailableCommandInput::Unstructured(UnstructuredCommandInput::new("[cancel <id>]")),
         ),
         AvailableCommand::new(
+            "input",
+            "Use a process's stdout as your input: each line it prints interrupts the current \
+             turn and starts a new one.",
+        )
+        .input(AvailableCommandInput::Unstructured(UnstructuredCommandInput::new(
+            "[<cmd> [argv...] | stop [<id>|<cmd>]]",
+        ))),
+        AvailableCommand::new(
             "plan",
             "List every plan item, any status. JSON in ACP mode, a rendered list in chat mode.",
         ),
@@ -615,7 +661,10 @@ pub fn command_specs() -> Vec<AvailableCommand> {
 const HELP_GROUPS: &[(&str, &[&str])] = &[
     ("Message Compaction", &["compact", "recent", "mark", "unmark"]),
     ("Memory Management", &["memory"]),
-    ("Workflow Control", &["nudge", "cancel", "task", "plan", "metadata", "mode", "delegate"]),
+    (
+        "Workflow Control",
+        &["nudge", "cancel", "task", "input", "plan", "metadata", "mode", "delegate"],
+    ),
     ("Plugins", &["skill:<plugin>:<skill>", "cmd:<plugin>:<command>", "agent:<plugin>:<agent>"]),
     ("General", &["help"]),
 ];
@@ -1014,6 +1063,13 @@ pub async fn dispatch(
                 }
                 None => "No turn in progress.".to_string(),
             }
+        }
+        SlashCommand::Input(cmd) => {
+            // Terminal chat mode handles `/input` itself before reaching here (its lines go to
+            // the REPL, not to a connection); this is the ACP path.
+            let ctx = crate::input_acp::context(state, session_id).await;
+            let host = crate::input_acp::AcpInputHost::new(state.clone(), session_id.clone());
+            crate::input_source::run_command(&ctx, cmd, std::sync::Arc::new(host)).await
         }
         SlashCommand::Task(TaskCommand::List) => {
             let tasks = state.session_manager.list_background_tasks(session_id).await;
@@ -1509,6 +1565,51 @@ mod tests {
     }
 
     #[test]
+    fn parse_slash_input_start_list_and_stop() {
+        assert!(matches!(parse_slash("/input"), Some(Ok(SlashCommand::Input(InputCommand::List)))));
+        assert!(matches!(
+            parse_slash("/input   "),
+            Some(Ok(SlashCommand::Input(InputCommand::List)))
+        ));
+        match parse_slash("/input tail -f \"/var/log/a b.log\"") {
+            Some(Ok(SlashCommand::Input(InputCommand::Start { argv }))) => {
+                assert_eq!(argv, ["tail", "-f", "/var/log/a b.log"]);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(matches!(
+            parse_slash("/input stop"),
+            Some(Ok(SlashCommand::Input(InputCommand::Stop { target: None })))
+        ));
+        assert!(matches!(
+            parse_slash("/input stop task-2"),
+            Some(Ok(SlashCommand::Input(InputCommand::Stop { target: Some(t) }))) if t == "task-2"
+        ));
+        assert!(matches!(
+            parse_slash("/input stop tail -f x"),
+            Some(Ok(SlashCommand::Input(InputCommand::Stop { target: Some(t) }))) if t == "tail -f x"
+        ));
+        // A command that merely starts with "stop" is a command, not the subcommand.
+        match parse_slash("/input stopwatch --go") {
+            Some(Ok(SlashCommand::Input(InputCommand::Start { argv }))) => {
+                assert_eq!(argv, ["stopwatch", "--go"]);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_slash_input_reports_an_unterminated_quote_with_the_usage() {
+        let Some(Err(msg)) = parse_slash("/input echo 'oops") else { panic!("expected an error") };
+        assert!(msg.contains("unterminated") && msg.contains("Usage: /input"), "{msg}");
+        let Some(Err(msg)) = parse_slash("/input \"\"") else {
+            // An empty quoted word is still a word: that is a command named "".
+            return;
+        };
+        assert!(msg.contains("Usage: /input"), "{msg}");
+    }
+
+    #[test]
     fn parse_slash_delegate_list_and_bare_show() {
         assert!(matches!(
             parse_slash("/delegate"),
@@ -1665,6 +1766,7 @@ mod tests {
                 "nudge",
                 "cancel",
                 "task",
+                "input",
                 "plan",
                 "metadata",
                 "mode",
