@@ -560,6 +560,19 @@ pub struct ServerState {
     pub(crate) config: Arc<crate::config::DriftConfig>,
 }
 
+impl ServerState {
+    /// The active agent's system prompt as a new session should start with it: the agent's own text,
+    /// plus the section that tells the model about `code_exec`, but only when that tool is offered
+    /// (`code_mode`), so a prompt never points at a tool the model does not have.
+    pub(crate) fn base_system_prompt(&self) -> String {
+        if self.config.code_mode_enabled() {
+            drift_tools::with_code_exec_guidance(&self.system_prompt)
+        } else {
+            self.system_prompt.clone()
+        }
+    }
+}
+
 /// One session's `provider/set`-installed override: the swapped-in
 /// provider plus the model/key-suffix metadata `/metadata` and
 /// `session/load`'s `_meta` report for that session while the override is
@@ -2873,7 +2886,7 @@ impl AcpServer {
             let memory_text = state.memory.as_layered_prompt().await;
             let full_system_prompt = format!(
                 "{}{}",
-                state.system_prompt,
+                state.base_system_prompt(),
                 if memory_text.is_empty() { String::new() } else { format!("\n\n{memory_text}") },
             );
             state
@@ -2913,7 +2926,7 @@ impl AcpServer {
         let layout = project_layout();
         format!(
             "{}\n\n{layout}{}",
-            state.system_prompt,
+            state.base_system_prompt(),
             if memory_text.is_empty() { String::new() } else { format!("\n\n{memory_text}") },
         )
     }
@@ -3441,7 +3454,7 @@ impl AcpServer {
                 // entire LLM HTTP round-trip -- visibly stalling a command
                 // that was never going to touch the provider at all.
                 let layout = project_layout();
-                let full = format!("{}\n\n{layout}", state.system_prompt);
+                let full = format!("{}\n\n{layout}", state.base_system_prompt());
                 state
                     .session_manager
                     .add_message(&session_id, Message::System(full.as_str().into()))
@@ -11181,6 +11194,54 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(400)).await;
         assert!(saw.load(Ordering::SeqCst), "the tool was told the call had been abandoned");
         assert!(!finished.load(Ordering::SeqCst));
+    }
+
+    fn state_with_code_mode(code_mode: Option<bool>) -> ServerState {
+        let mut state = tests_support::state();
+        state.system_prompt = "You are the agent.".to_string();
+        state.config = Arc::new(crate::config::DriftConfig { code_mode, ..Default::default() });
+        state
+    }
+
+    #[test]
+    fn the_system_prompt_mentions_code_exec_exactly_when_the_tool_is_offered() {
+        for (setting, offered) in [(None, true), (Some(true), true), (Some(false), false)] {
+            let prompt = state_with_code_mode(setting).base_system_prompt();
+            assert!(prompt.starts_with("You are the agent."), "{setting:?}");
+            assert_eq!(prompt.contains("code_exec"), offered, "code_mode {setting:?}: {prompt}");
+        }
+        assert_eq!(
+            state_with_code_mode(Some(false)).base_system_prompt(),
+            "You are the agent.",
+            "with code_mode off the prompt is exactly the agent's own"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_new_sessions_system_message_carries_the_guidance_once_when_the_tool_is_on() {
+        let state = state_with_code_mode(None);
+        let prompt = AcpServer::build_default_system_prompt(&state).await;
+        assert_eq!(prompt.matches("## Batching tool calls").count(), 1, "{prompt}");
+        let off = AcpServer::build_default_system_prompt(&state_with_code_mode(Some(false))).await;
+        assert!(!off.contains("code_exec"), "{off}");
+    }
+
+    #[tokio::test]
+    async fn a_session_whose_prompt_was_lost_is_given_the_same_prompt_back() {
+        for (setting, offered) in [(None, true), (Some(false), false)] {
+            let state = state_with_code_mode(setting);
+            let sid = state.session_manager.create_session("lost".into()).await.id;
+            AcpServer::ensure_system_message(&state, &sid).await;
+            let messages = state.session_manager.get_messages(&sid).await.unwrap();
+            let system = messages
+                .iter()
+                .find_map(|m| match m {
+                    Message::System(s) => Some(s.content.clone()),
+                    _ => None,
+                })
+                .expect("a system message was injected");
+            assert_eq!(system.contains("code_exec"), offered, "code_mode {setting:?}");
+        }
     }
 
     #[test]

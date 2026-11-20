@@ -38,7 +38,9 @@ pub fn code_exec_tool_description() -> String {
     DESCRIPTION.to_string()
 }
 
-const DESCRIPTION: &str = r#"Run a script that calls several tools and returns only what you print. Use it when a task is many small steps whose results feed each other (search, then read every match, then summarise), instead of one tool call per step: you pay for one round trip, not one per step.
+const DESCRIPTION: &str = r#"Run ONE script that makes many tool calls and returns only what you print, instead of one model round trip per call. Use it when a task is a chain or a loop of calls whose results feed each other or repeat over many items: search, then read every match, then summarise; check a list of files; collect the same facts from many places; apply the same edit to several files. The script's intermediate results never enter the conversation, so you also save the tokens they would cost.
+
+Do NOT use it for a single call, for two or three calls you can issue together directly, or when you need to read each result before deciding what to do next: call the tools directly then. A script cannot ask you anything halfway.
 
 Converting a tool to a call: take the tool's name and its parameters from its schema in your tool list, and write `await tools.NAME({ param: value, ... })`: ONE object argument with the parameters as keys, exactly the JSON you would pass if you called the tool directly. The call returns that tool's result as an object (or a string), the same JSON a direct call returns. A failed call throws; catch it with try/catch or let it end the script. MCP tools keep their `server__tool` name: `tools.server__tool({...})`.
 
@@ -72,6 +74,36 @@ The language is JavaScript-like but not all of JavaScript. Use:
 - Globals: JSON, Math, Number, String, Array.isArray, Array.from, Object.keys/values/entries/assign/fromEntries, Promise.all, parseInt, parseFloat, Date.now.
 Differences: object keys come back in a fixed order (integer keys ascending, then alphabetical), not insertion order; `null + 1` is an error, not 1. Not available: `class`, `new` (except `new Error(msg)`), `Map`/`Set`/`Date` objects, generators, `import`, `require`, `console`, `fetch`, timers, a file system or a shell; reach those through `tools.*`. Variables captured by a closure created in a `for (let ...)` loop share one counter. Run independent calls together with `await Promise.all([...])`."#;
 
+/// The section of the system prompt that tells the model `code_exec` exists and when to choose it.
+///
+/// The tool's own description teaches the syntax; this is the part that makes the choice happen,
+/// next to the guidance for the tools it competes with. Shown only when the tool is offered.
+pub fn code_exec_guidance() -> String {
+    GUIDANCE.to_string()
+}
+
+const GUIDANCE: &str = "## Batching tool calls\n\
+When a task is a chain or a loop of tool calls (search, then read every match; check or edit \
+many files the same way; gather the same facts from many places), do it in one `code_exec` \
+script and print only the summary you need, instead of one tool call per step. The intermediate \
+results stay out of the conversation, which saves both round trips and tokens. A script calls \
+tools exactly as you would, under the same permissions and approvals.\n\
+Call tools directly when there is one call, two or three independent calls you can issue \
+together, or when you must read a result before deciding the next step.";
+
+/// `prompt` with the [`code_exec_guidance`] section added at its end, unless it already has it.
+pub fn with_code_exec_guidance(prompt: &str) -> String {
+    if prompt.contains(GUIDANCE_HEADING) {
+        return prompt.to_string();
+    }
+    if prompt.is_empty() {
+        return code_exec_guidance();
+    }
+    format!("{}\n\n{}", prompt.trim_end(), GUIDANCE)
+}
+
+const GUIDANCE_HEADING: &str = "## Batching tool calls";
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -103,6 +135,53 @@ mod tests {
         let d = code_exec_tool_description();
         assert!(!d.contains("Tools you can call"), "no per-tool signature table");
         assert!(d.len() < 5_000, "{} bytes is more than the conversion rule needs", d.len());
+    }
+
+    #[test]
+    fn the_description_leads_with_when_to_choose_the_tool_and_when_not_to() {
+        let d = code_exec_tool_description();
+        let head: String = d.chars().take(700).collect();
+        assert!(head.contains("instead of"), "the choice comes first: {head}");
+        assert!(
+            head.to_lowercase().contains("do not use") || head.to_lowercase().contains("don't use"),
+            "and so does when to use direct calls: {head}"
+        );
+        assert!(
+            d.find("Converting a tool to a call").unwrap() > head.len().min(300),
+            "the syntax reference comes after the decision, not before it"
+        );
+    }
+
+    #[test]
+    fn the_system_prompt_guidance_says_when_to_batch_and_when_to_call_directly() {
+        let g = code_exec_guidance();
+        assert!(g.contains("`code_exec`"));
+        assert!(g.to_lowercase().contains("one `code_exec` script"), "{g}");
+        assert!(g.contains("print only"), "only the summary comes back: {g}");
+        assert!(g.to_lowercase().contains("directly"), "it names the cases for direct calls: {g}");
+        assert!(g.contains("permissions"), "it says the script does not bypass approvals: {g}");
+        assert!(g.starts_with("## "), "it is a section of its own");
+        assert!(!g.ends_with('\n') && !g.starts_with('\n'));
+    }
+
+    #[test]
+    fn the_guidance_is_short_because_every_session_pays_for_it() {
+        let g = code_exec_guidance();
+        assert!(g.len() < 1_400, "{} bytes is more than the choice needs", g.len());
+    }
+
+    #[test]
+    fn the_guidance_adds_a_section_to_a_prompt_once_and_only_once() {
+        let base = "You are an agent.";
+        let once = with_code_exec_guidance(base);
+        assert!(once.starts_with(base));
+        assert_eq!(once.matches("## Batching tool calls").count(), 1);
+        assert_eq!(with_code_exec_guidance(&once), once, "adding it again changes nothing");
+        assert_eq!(
+            with_code_exec_guidance(""),
+            code_exec_guidance(),
+            "an empty prompt is just the section"
+        );
     }
 
     #[test]
