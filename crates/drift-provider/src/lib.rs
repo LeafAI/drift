@@ -22,6 +22,7 @@ use futures::Stream;
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 
+pub mod aliyun;
 mod anthropic_compat;
 mod anthropic_native;
 mod chatgpt;
@@ -117,6 +118,23 @@ pub fn http_status(err: &DriftProviderError) -> Option<reqwest::StatusCode> {
 /// error-body text.
 pub fn is_rate_limited(err: &DriftProviderError) -> bool {
     http_status(err) == Some(reqwest::StatusCode::TOO_MANY_REQUESTS)
+}
+
+/// Whether a failed request should be asked again of the fallback model: the provider said it has
+/// no capacity for it (429, 408, any 5xx). A request it rejected as wrong (400, 401, 403, 404, 422)
+/// would fail the same way, and retrying it elsewhere could hide a broken credential.
+pub fn should_fall_back(err: &DriftProviderError) -> bool {
+    http_status(err).is_some_and(|status| {
+        status == reqwest::StatusCode::TOO_MANY_REQUESTS
+            || status == reqwest::StatusCode::REQUEST_TIMEOUT
+            || status.is_server_error()
+    })
+}
+
+/// [`should_fall_back`], and the client has not already been shown part of the failed answer: a
+/// second model's answer would be appended to the first's words.
+fn may_fall_back(err: &DriftProviderError, already_streamed: bool) -> bool {
+    !already_streamed && should_fall_back(err)
 }
 
 /// Returns true when `err` looks like a *transient* provider failure worth
@@ -792,6 +810,64 @@ impl TextGenerator for DriftProvider {
         tools: Option<ToolList>,
         sink: tokio::sync::mpsc::UnboundedSender<StreamDelta>,
     ) -> DriftProviderResult<GenerateResponse> {
+        DriftProvider::generate_text_with_tools_streaming(self, messages, tools, sink).await
+    }
+
+    fn set_tool_documentation(&mut self, docs: String) {
+        DriftProvider::set_tool_documentation(self, docs);
+    }
+}
+
+impl DriftProvider {
+    /// Streams one generation, falling back once to [`DriftProviderConfig::fallback_model`] when
+    /// the main model's request is rejected for a capacity reason before any of its answer
+    /// reached `sink`.
+    pub async fn generate_text_with_tools_streaming(
+        &mut self,
+        messages: Messages,
+        tools: Option<ToolList>,
+        sink: tokio::sync::mpsc::UnboundedSender<StreamDelta>,
+    ) -> DriftProviderResult<GenerateResponse> {
+        let Some(fallback) = self.fallback_provider() else {
+            return self.stream_once(messages, tools, sink).await;
+        };
+        // The forwarder tells whether the client has already been shown part of an answer: if it
+        // has, a second model's answer would be appended to the first's, so no fallback then.
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<StreamDelta>();
+        let forward_to = sink.clone();
+        let forwarder = async move {
+            let mut spoke = false;
+            while let Some(delta) = rx.recv().await {
+                spoke |= matches!(delta, StreamDelta::Text(_) | StreamDelta::Reasoning(_));
+                let _ = forward_to.send(delta);
+            }
+            spoke
+        };
+        let (first, spoke) =
+            tokio::join!(self.stream_once(messages.clone(), tools.clone(), tx), forwarder);
+        match first {
+            Err(err) if may_fall_back(&err, spoke) => {
+                tracing::warn!(
+                    model = %self.config.model,
+                    fallback = %fallback.config.model,
+                    "main model rejected the request ({err}); asking the fallback model"
+                );
+                let mut fallback = fallback;
+                let mut out = fallback.stream_once(messages, tools, sink).await?;
+                out.model_used = Some(fallback.config.model.clone());
+                Ok(out)
+            }
+            other => other,
+        }
+    }
+
+    /// One streaming attempt against this provider's own model.
+    async fn stream_once(
+        &mut self,
+        messages: Messages,
+        tools: Option<ToolList>,
+        sink: tokio::sync::mpsc::UnboundedSender<StreamDelta>,
+    ) -> DriftProviderResult<GenerateResponse> {
         // Helper to attach tools + the stop-before-next-step hook to a builder.
         // `$input_includes_cached` says whether this provider's `input_tokens`
         // is the *total* prompt size (cached_tokens is a subset — every
@@ -860,10 +936,6 @@ impl TextGenerator for DriftProvider {
                 client.generate_text_with_tools_streaming(&messages, tools.as_ref(), sink).await
             }
         }
-    }
-
-    fn set_tool_documentation(&mut self, docs: String) {
-        DriftProvider::set_tool_documentation(self, docs);
     }
 }
 
@@ -1018,6 +1090,51 @@ pub(crate) fn effective_anthropic_auth_type(
     }
 }
 
+/// Request fields drift itself decides, which `extra_body` may not replace: letting a config
+/// silently swap the model, the conversation or the tool list would make a request do something
+/// other than what the session believes it is doing.
+const RESERVED_BODY_KEYS: &[&str] = &[
+    "model",
+    "messages",
+    "tools",
+    "tool_choice",
+    "parallel_tool_calls",
+    "stream",
+    "stream_options",
+    "max_tokens",
+    "max_completion_tokens",
+    "temperature",
+];
+
+/// The provider's `extra_body` as a JSON value, checked against [`RESERVED_BODY_KEYS`]; `None` when
+/// there is none.
+fn checked_extra_body(
+    config: &DriftProviderConfig,
+) -> DriftProviderResult<Option<serde_json::Value>> {
+    if config.extra_body.is_empty() {
+        return Ok(None);
+    }
+    validate_extra_body(&config.extra_body)?;
+    Ok(Some(serde_json::Value::Object(config.extra_body.clone())))
+}
+
+/// Refuses an `extra_body` that names a field drift sets itself.
+fn validate_extra_body(
+    extra: &serde_json::Map<String, serde_json::Value>,
+) -> DriftProviderResult<()> {
+    let mut clashes: Vec<&str> =
+        extra.keys().map(String::as_str).filter(|k| RESERVED_BODY_KEYS.contains(k)).collect();
+    if clashes.is_empty() {
+        return Ok(());
+    }
+    clashes.sort_unstable();
+    Err(DriftProviderError::InvalidConfig(format!(
+        "extra_body may not set {}: drift sets those itself (use the provider's own settings: \
+         model, max_tokens, stream_include_usage, ...)",
+        clashes.join(", ")
+    )))
+}
+
 /// Configuration for creating a DriftProvider instance.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DriftProviderConfig {
@@ -1167,6 +1284,31 @@ pub struct DriftProviderConfig {
     /// [`Self::DEFAULT_CHATGPT_GENERATIONS_PER_TURN`] for `openai-chatgpt` and no limit elsewhere.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_generations_per_turn: Option<u32>,
+
+    /// `aliyun` only: the region whose endpoint to use. Empty means mainland China. See
+    /// [`aliyun::base_url`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+
+    /// `aliyun` only: the workspace id, which the international regions put in the host name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
+
+    /// Extra JSON fields merged into the top level of every chat-completions request body, for
+    /// settings a provider has that drift does not model (Qwen's `enable_thinking`, `top_k`, ...).
+    /// Applies to `openai`, `openai-compatible`, `aliyun`, `deepseek` and `llama`/`ollama` (the
+    /// Anthropic and ChatGPT clients build their own bodies and ignore it). A key drift itself sets for the request (`model`, `messages`, `tools`, `stream`,
+    /// ...) is refused when the provider is built, never silently overridden.
+    #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub extra_body: serde_json::Map<String, serde_json::Value>,
+
+    /// A second model, on the same endpoint and credential, to ask once when the main model's
+    /// request is rejected for a capacity reason: HTTP 429, 408 or any 5xx. A request the main
+    /// model got wrong (400, 401, 403, 404, ...) is not retried, and neither is one that failed
+    /// after it started to answer, so a fallback can neither hide a broken credential nor repeat
+    /// output or tool calls. The choice is per request: the next one tries the main model again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_model: Option<String>,
 }
 
 impl DriftProviderConfig {
@@ -1226,6 +1368,10 @@ impl DriftProviderConfig {
             chatgpt_auth_path: None,
             reasoning_effort: None,
             max_generations_per_turn: None,
+            region: None,
+            workspace_id: None,
+            extra_body: serde_json::Map::new(),
+            fallback_model: None,
         }
     }
 
@@ -1319,6 +1465,30 @@ impl DriftProviderConfig {
     /// See [`Self::reasoning_effort`]'s doc.
     pub fn with_reasoning_effort(mut self, effort: impl Into<String>) -> Self {
         self.reasoning_effort = Some(effort.into());
+        self
+    }
+
+    /// See [`Self::region`]'s doc.
+    pub fn with_region(mut self, region: impl Into<String>) -> Self {
+        self.region = Some(region.into());
+        self
+    }
+
+    /// See [`Self::workspace_id`]'s doc.
+    pub fn with_workspace_id(mut self, workspace_id: impl Into<String>) -> Self {
+        self.workspace_id = Some(workspace_id.into());
+        self
+    }
+
+    /// See [`Self::fallback_model`]'s doc.
+    pub fn with_fallback_model(mut self, model: impl Into<String>) -> Self {
+        self.fallback_model = Some(model.into());
+        self
+    }
+
+    /// See [`Self::extra_body`]'s doc.
+    pub fn with_extra_body(mut self, extra: serde_json::Map<String, serde_json::Value>) -> Self {
+        self.extra_body = extra;
         self
     }
 
@@ -1466,6 +1636,7 @@ impl DriftProvider {
     /// let provider = DriftProvider::new(config).unwrap();
     /// ```
     pub fn new(config: DriftProviderConfig) -> DriftProviderResult<Self> {
+        Self::validate_fallback(&config)?;
         let provider_type = config.provider_type.to_lowercase();
         let provider = match provider_type.as_str() {
             "openai" => Self::create_openai_provider(&config)?,
@@ -1490,6 +1661,7 @@ impl DriftProvider {
             "deepseek" => Self::create_deepseek_provider(&config)?,
             "llama" | "ollama" => Self::create_llama_provider(&config)?,
             "openai-compatible" => Self::create_openaicompatible_provider(&config)?,
+            t if aliyun::is_aliyun_type(t) => Self::create_aliyun_provider(&config)?,
             "anthropic-compatible" => Self::create_anthropic_compatible_provider(&config)?,
             "openai-chatgpt" => Self::create_chatgpt_provider(&config)?,
             _ => {
@@ -1498,6 +1670,47 @@ impl DriftProvider {
         };
 
         Ok(Self { provider, config })
+    }
+
+    /// Refuses a `fallback_model` that is the main model: the "fallback" would just repeat the
+    /// request that was rejected.
+    fn validate_fallback(config: &DriftProviderConfig) -> DriftProviderResult<()> {
+        match config.fallback_model.as_deref().map(str::trim) {
+            Some(fallback) if !fallback.is_empty() && fallback == config.model => {
+                Err(DriftProviderError::InvalidConfig(format!(
+                    "fallback_model {fallback:?} is the same as model; name a different model"
+                )))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// A provider for the fallback model: this provider's configuration with only the model
+    /// changed (same endpoint, credential, headers and extra body), or `None` when no fallback is
+    /// configured or it could not be built.
+    fn fallback_provider(&self) -> Option<DriftProvider> {
+        let model = self.config.fallback_model.as_deref()?.trim();
+        if model.is_empty() {
+            return None;
+        }
+        let mut config = self.config.clone();
+        config.model = model.to_string();
+        config.fallback_model = None;
+        match DriftProvider::new(config) {
+            Ok(provider) => Some(provider),
+            Err(e) => {
+                tracing::warn!("fallback model {model:?} could not be set up: {e}");
+                None
+            }
+        }
+    }
+
+    fn log_fallback(&self, fallback: &DriftProvider, err: &DriftProviderError) {
+        tracing::warn!(
+            model = %self.config.model,
+            fallback = %fallback.config.model,
+            "main model rejected the request ({err}); asking the fallback model"
+        );
     }
 
     /// Creates an OpenAI provider.
@@ -1512,6 +1725,10 @@ impl DriftProvider {
 
         if !config.custom_headers.is_empty() {
             builder = builder.headers(config.custom_headers.clone());
+        }
+
+        if let Some(extra) = checked_extra_body(config)? {
+            builder = builder.body(extra);
         }
 
         let inner = builder.build()?;
@@ -1620,6 +1837,10 @@ impl DriftProvider {
             builder = builder.headers(config.custom_headers.clone());
         }
 
+        if let Some(extra) = checked_extra_body(config)? {
+            builder = builder.body(extra);
+        }
+
         let inner = builder.build()?;
         Ok(ProviderEnum::Deepseek(inner))
     }
@@ -1634,6 +1855,10 @@ impl DriftProvider {
             builder = builder.base_url(base_url);
         }
 
+        if let Some(extra) = checked_extra_body(config)? {
+            builder = builder.body(extra);
+        }
+
         let inner = builder.build()?;
         Ok(ProviderEnum::Llama(inner))
     }
@@ -1646,7 +1871,29 @@ impl DriftProvider {
         let base_url = config.base_url.clone().ok_or_else(|| {
             DriftProviderError::MissingConfigField("base_url for OpenAICompatible provider".into())
         })?;
+        Self::build_openai_compatible(config, api_key, base_url)
+    }
 
+    /// Creates an Alibaba Cloud (Model Studio / DashScope) provider: the OpenAI-compatible client
+    /// pointed at the endpoint the region and workspace select. An explicit `base_url` wins, so a
+    /// proxy or a private endpoint still works; the key falls back to `DASHSCOPE_API_KEY`.
+    fn create_aliyun_provider(config: &DriftProviderConfig) -> DriftProviderResult<ProviderEnum> {
+        let api_key = config.get_api_key(aliyun::API_KEY_ENV)?;
+        let base_url = match config.base_url.clone() {
+            Some(url) => url,
+            None => aliyun::base_url(config.region.as_deref(), config.workspace_id.as_deref())
+                .map_err(|e| DriftProviderError::InvalidConfig(e.to_string()))?,
+        };
+        Self::build_openai_compatible(config, api_key, base_url)
+    }
+
+    /// The OpenAI-compatible client both `openai-compatible` and `aliyun` use: key, base URL,
+    /// custom headers and the provider's own extra body fields.
+    fn build_openai_compatible(
+        config: &DriftProviderConfig,
+        api_key: String,
+        base_url: String,
+    ) -> DriftProviderResult<ProviderEnum> {
         let builder = OpenAICompatible::<DynamicModel>::builder()
             .model_name(config.model.clone())
             .api_key(api_key)
@@ -1656,6 +1903,11 @@ impl DriftProvider {
             builder
         } else {
             builder.headers(config.custom_headers.clone())
+        };
+
+        let builder = match checked_extra_body(config)? {
+            Some(extra) => builder.body(extra),
+            None => builder,
         };
 
         let inner = builder.build()?;
@@ -1726,6 +1978,24 @@ impl DriftProvider {
     /// It is useful for scenarios where tool calling is not desired, such as
     /// simple evaluation or classification tasks.
     pub async fn generate_text(
+        &mut self,
+        messages: Messages,
+    ) -> DriftProviderResult<GenerateResponse> {
+        let Some(mut fallback) = self.fallback_provider() else {
+            return self.generate_text_once(messages).await;
+        };
+        match self.generate_text_once(messages.clone()).await {
+            Err(err) if should_fall_back(&err) => {
+                self.log_fallback(&fallback, &err);
+                let mut out = fallback.generate_text_once(messages).await?;
+                out.model_used = Some(fallback.config.model.clone());
+                Ok(out)
+            }
+            other => other,
+        }
+    }
+
+    async fn generate_text_once(
         &mut self,
         messages: Messages,
     ) -> DriftProviderResult<GenerateResponse> {
@@ -1898,6 +2168,25 @@ impl DriftProvider {
     /// response, before any tools are executed. This allows the caller to handle
     /// tool execution and the conversation loop.
     pub async fn generate_text_with_tools(
+        &mut self,
+        messages: Messages,
+        tools: Option<ToolList>,
+    ) -> DriftProviderResult<GenerateResponse> {
+        let Some(mut fallback) = self.fallback_provider() else {
+            return self.generate_text_with_tools_once(messages, tools).await;
+        };
+        match self.generate_text_with_tools_once(messages.clone(), tools.clone()).await {
+            Err(err) if should_fall_back(&err) => {
+                self.log_fallback(&fallback, &err);
+                let mut out = fallback.generate_text_with_tools_once(messages, tools).await?;
+                out.model_used = Some(fallback.config.model.clone());
+                Ok(out)
+            }
+            other => other,
+        }
+    }
+
+    async fn generate_text_with_tools_once(
         &mut self,
         messages: Messages,
         tools: Option<ToolList>,
@@ -2454,6 +2743,33 @@ mod tests {
     // ========================================================================
     // custom_headers Tests
     // ========================================================================
+
+    fn api_error(status: u16) -> DriftProviderError {
+        DriftProviderError::AiSdkError(AiSdkError::ApiError {
+            details: "x".into(),
+            status_code: reqwest::StatusCode::from_u16(status).ok(),
+        })
+    }
+
+    #[test]
+    fn only_capacity_statuses_fall_back() {
+        for status in [429u16, 408, 500, 502, 503, 504, 529] {
+            assert!(should_fall_back(&api_error(status)), "{status}");
+        }
+        for status in [400u16, 401, 403, 404, 409, 422] {
+            assert!(!should_fall_back(&api_error(status)), "{status}");
+        }
+        let no_status = DriftProviderError::InitializationError("streaming failed: x".into());
+        assert!(!should_fall_back(&no_status), "a failure with no HTTP status is not a rejection");
+    }
+
+    #[test]
+    fn a_failure_after_the_client_saw_output_never_falls_back_whatever_its_status() {
+        assert!(may_fall_back(&api_error(429), false));
+        assert!(!may_fall_back(&api_error(429), true), "output already shown");
+        assert!(!may_fall_back(&api_error(503), true));
+        assert!(!may_fall_back(&api_error(401), false));
+    }
 
     #[test]
     fn with_custom_headers_roundtrips_into_config() {

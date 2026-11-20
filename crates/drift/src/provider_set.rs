@@ -331,6 +331,11 @@ pub(crate) async fn handle_set_model(
 
     let mut config = (*base).clone();
     config.model = model.to_string();
+    // Choosing the model that was the fallback makes it the main one; keeping it as its own
+    // fallback would be refused as a request that only repeats itself.
+    if config.fallback_model.as_deref().map(str::trim) == Some(model) {
+        config.fallback_model = None;
+    }
     let requires_reasoning_content = config.effective_requires_reasoning_content();
     let max_generations_per_turn = config.effective_max_generations_per_turn();
     let api_key_suffix = mask_api_key_suffix(config.api_key.as_deref());
@@ -589,6 +594,32 @@ mod tests {
         assert_eq!(over.config.reasoning_effort.as_deref(), Some("low"));
         assert_eq!(over.max_generations_per_turn, Some(7));
         assert!(!overrides.contains_key(&other), "another session is unaffected");
+    }
+
+    #[tokio::test]
+    async fn set_model_keeps_the_providers_new_settings_and_drops_a_fallback_that_became_the_main()
+    {
+        let (state, sid) = model_state("m0").await;
+        let mut config = (**state.provider_config.as_ref().unwrap()).clone();
+        config.fallback_model = Some("backup".into());
+        config.extra_body =
+            serde_json::json!({"enable_thinking": false}).as_object().cloned().unwrap();
+        let mut state = state;
+        state.provider_config = Some(std::sync::Arc::new(config));
+
+        handle_set_model(&state, set_model_request(&sid, "m1")).await.unwrap();
+        {
+            let overrides = state.provider_overrides.lock().await;
+            let c = &overrides.get(&sid).unwrap().config;
+            assert_eq!(c.fallback_model.as_deref(), Some("backup"), "the fallback stays");
+            assert_eq!(c.extra_body.get("enable_thinking"), Some(&serde_json::json!(false)));
+        }
+        // Choosing the fallback itself as the model: it becomes the main one, with no fallback.
+        handle_set_model(&state, set_model_request(&sid, "backup")).await.unwrap();
+        let overrides = state.provider_overrides.lock().await;
+        let c = &overrides.get(&sid).unwrap().config;
+        assert_eq!(c.model, "backup");
+        assert!(c.fallback_model.is_none(), "{c:?}");
     }
 
     #[tokio::test]

@@ -549,6 +549,33 @@ pub struct ProviderConfig {
     #[serde(default)]
     pub compaction: CompactionOverride,
 
+    /// `type: aliyun` (also `dashscope`, `qwen`) only: the region whose endpoint to use
+    /// (`cn-beijing`, `us-virginia`, `ap-southeast-1`, `ap-northeast-1`). Empty or unset is
+    /// mainland China. Ignored when `base_url` is set.
+    #[serde(default)]
+    pub region: Option<String>,
+
+    /// `type: aliyun` only: the workspace id the international regions put in the host name (shown
+    /// on the workspace's details page in the Model Studio console). Required by every named
+    /// region except `us-virginia`.
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+
+    /// Extra JSON fields added to the top level of every request body this provider
+    /// makes, for settings drift does not model (for Qwen: `enable_thinking`, `top_k`, ...). Applies
+    /// to `openai`, `openai-compatible`, `aliyun`, `deepseek` and `llama`/`ollama` (not the Anthropic
+    /// or ChatGPT clients); fields drift sets itself (`model`, `messages`, `tools`, `stream`, ...)
+    /// are refused.
+    #[serde(default)]
+    pub extra_body: serde_json::Map<String, serde_json::Value>,
+
+    /// A second model on the same endpoint and credential, asked once when this provider's main
+    /// model rejects a request for lack of capacity (HTTP 429, 408 or 5xx). Not used for requests
+    /// the main model rejected as wrong (400, 401, 403, 404). Per request: the next request tries
+    /// the main model again.
+    #[serde(default)]
+    pub fallback_model: Option<String>,
+
     /// Whether this provider's "thinking mode" requires every replayed
     /// assistant message to carry a `reasoning_content` field, even an empty
     /// one, rather than omitting it on a turn that produced no reasoning.
@@ -1149,6 +1176,19 @@ impl DriftConfig {
         if let Some(limit) = provider_entry.and_then(|p| p.max_generations_per_turn) {
             config = config.with_max_generations_per_turn(limit);
         }
+        if let Some(region) = provider_entry.and_then(|p| p.region.clone()) {
+            config = config.with_region(region);
+        }
+        if let Some(workspace) = provider_entry.and_then(|p| p.workspace_id.clone()) {
+            config = config.with_workspace_id(workspace);
+        }
+        if let Some(extra) = provider_entry.map(|p| p.extra_body.clone()).filter(|e| !e.is_empty())
+        {
+            config = config.with_extra_body(extra);
+        }
+        if let Some(fallback) = provider_entry.and_then(|p| p.fallback_model.clone()) {
+            config = config.with_fallback_model(fallback);
+        }
         if let Some((key, max_concurrency)) = self.resolve_concurrency(provider_name) {
             config = config.with_concurrency(key, max_concurrency);
         }
@@ -1324,6 +1364,71 @@ providers:
         assert!(config.stream_include_usage);
         assert!(config.flatten_tool_messages);
         assert_eq!(config.requires_reasoning_content, Some(true));
+    }
+
+    #[test]
+    fn an_aliyun_provider_carries_region_workspace_extra_body_and_fallback() {
+        let yaml = r#"
+default_provider: q
+providers:
+  q:
+    type: aliyun
+    model: qwen3.7-plus
+    api_key: sk-test
+    region: ap-southeast-1
+    workspace_id: llm-abc
+    fallback_model: qwen3.8-flash
+    extra_body:
+      enable_thinking: false
+      top_k: 20
+"#;
+        let config = parse(yaml)
+            .build_provider_config_for_named_provider("q", None, None, None, &[])
+            .expect("should build");
+        assert_eq!(config.provider_type, "aliyun");
+        assert_eq!(config.region.as_deref(), Some("ap-southeast-1"));
+        assert_eq!(config.workspace_id.as_deref(), Some("llm-abc"));
+        assert_eq!(config.fallback_model.as_deref(), Some("qwen3.8-flash"));
+        assert_eq!(config.extra_body.get("enable_thinking"), Some(&serde_json::json!(false)));
+        assert_eq!(config.extra_body.get("top_k"), Some(&serde_json::json!(20)));
+        // And the provider it describes can actually be built, with no explicit base_url.
+        drift_provider::DriftProvider::new(config).expect("region + workspace build a provider");
+    }
+
+    #[test]
+    fn the_names_qwen_and_dashscope_are_aliyun_providers_without_a_type_line() {
+        for name in ["qwen", "dashscope", "aliyun"] {
+            let yaml = format!("providers:\n  {name}:\n    model: qwen-plus\n    api_key: k\n");
+            let config = parse(&yaml)
+                .build_provider_config_for_named_provider(name, None, None, None, &[])
+                .expect("builds");
+            assert_eq!(config.provider_type, name);
+            drift_provider::DriftProvider::new(config)
+                .unwrap_or_else(|e| panic!("{name} should be a working provider type: {e}"));
+        }
+    }
+
+    #[test]
+    fn a_provider_with_none_of_the_new_fields_builds_exactly_as_before() {
+        let yaml = "providers:\n  p:\n    type: openai-compatible\n    model: m\n    api_key: k\n    base_url: http://x/v1\n";
+        let config = parse(yaml)
+            .build_provider_config_for_named_provider("p", None, None, None, &[])
+            .unwrap();
+        assert!(config.region.is_none() && config.workspace_id.is_none());
+        assert!(config.extra_body.is_empty() && config.fallback_model.is_none());
+    }
+
+    #[test]
+    fn an_unknown_key_next_to_the_new_fields_is_still_accepted_as_before() {
+        // The provider block has never rejected unknown keys; adding fields must not start.
+        let yaml = "providers:\n  p:\n    type: aliyun\n    model: m\n    api_key: k\n    not_a_field: 1\n";
+        assert!(serde_yaml::from_str::<DriftConfig>(yaml).is_ok());
+    }
+
+    #[test]
+    fn extra_body_that_is_not_a_map_is_rejected_when_the_config_is_read() {
+        let yaml = "providers:\n  p:\n    type: aliyun\n    model: m\n    extra_body: [1, 2]\n";
+        assert!(serde_yaml::from_str::<DriftConfig>(yaml).is_err());
     }
 
     #[test]
