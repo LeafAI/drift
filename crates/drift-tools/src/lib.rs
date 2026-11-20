@@ -327,8 +327,8 @@ pub use client_tools::{
     ClientToolInvoker, canonical_client_tool, canonical_client_tool_schema, parse_client_ext_tools,
 };
 pub use code_mode_prompt::{
-    MAX_OUTPUT_BYTES, MAX_SECONDS, MAX_TOOL_CALLS, code_exec_tool_description,
-    code_exec_tool_schema, js_name,
+    MAX_OUTPUT_BYTES, MAX_SECONDS, MAX_TOOL_CALLS, code_exec_guidance, code_exec_tool_description,
+    code_exec_tool_schema, js_name, with_code_exec_guidance,
 };
 pub use file_change::{
     ChangeRecorder, ChangeReport, FileChange, MAX_DIFF_SIDE_BYTES, PreImage, pre_image,
