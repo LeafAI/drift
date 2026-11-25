@@ -81,6 +81,21 @@ pub enum DriftProviderError {
     /// silently recording an empty assistant turn.
     #[error("provider reached max_tokens with no visible output: {0}")]
     MaxTokensNoOutput(String),
+
+    /// An explicit provider refusal, possibly with billable usage. Never retry it.
+    #[error(
+        "Provider refused to generate a response (stop_reason=refusal). Review your prompt or conversation."
+    )]
+    ProviderRefusal { usage: Option<TokenUsage>, model: Option<String> },
+}
+
+impl DriftProviderError {
+    fn with_refusal_model(mut self, model_name: &str) -> Self {
+        if let Self::ProviderRefusal { model, .. } = &mut self {
+            *model = Some(model_name.to_owned());
+        }
+        self
+    }
 }
 
 /// Result type for DriftProvider operations.

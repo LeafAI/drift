@@ -38,12 +38,20 @@ impl GenerationDiagnostic {
 
     pub(crate) fn finish(self, result: &DriftProviderResult<GenerateResponse>) {
         self.finished.store(true, Ordering::Relaxed);
-        let usage = result.as_ref().ok().and_then(|response| response.usage.as_ref());
+        let (usage, stop_reason, model) = match result {
+            Ok(response) => (response.usage.as_ref(), None, response.model_used.as_deref()),
+            Err(drift_provider::DriftProviderError::ProviderRefusal { usage, model }) => {
+                (usage.as_ref(), Some("refusal"), model.as_deref())
+            }
+            Err(_) => (None, None, None),
+        };
         tracing::info!(
             target: "drift::usage_diagnostics",
             request_id = self.request_id,
             elapsed_ms = self.started.elapsed().as_millis() as u64,
             outcome = if result.is_ok() { "success" } else { "error" },
+            stop_reason = stop_reason,
+            model = model,
             usage_available = usage.is_some(),
             input_tokens = usage.map(|u| u.input_tokens),
             cache_read_tokens = usage.map(|u| u.cache_read_tokens),
@@ -161,6 +169,30 @@ mod tests {
         let log = capture(|| GenerationDiagnostic::start("s").finish(&Ok(response(None))));
         assert!(log.contains("usage_available=false"));
         assert!(!log.contains("input_tokens="));
+    }
+
+    #[test]
+    fn refusal_diagnostics_report_reason_model_and_usage() {
+        let log = capture(|| {
+            GenerationDiagnostic::start("s").finish(&Err(
+                drift_provider::DriftProviderError::ProviderRefusal {
+                    model: Some("mock-model".into()),
+                    usage: Some(drift_provider::TokenUsage {
+                        input_tokens: 55,
+                        ..Default::default()
+                    }),
+                },
+            ))
+        });
+        for field in [
+            "outcome=\"error\"",
+            "stop_reason=\"refusal\"",
+            "model=\"mock-model\"",
+            "input_tokens=55",
+            "output_tokens=0",
+        ] {
+            assert!(log.contains(field), "missing {field}: {log}");
+        }
     }
 
     #[test]

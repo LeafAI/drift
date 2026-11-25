@@ -248,3 +248,83 @@ async fn what_the_source_prints_is_never_run_as_a_command_in_chat() {
 fn futures_lite_block<F: std::future::Future>(f: F) -> F::Output {
     tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(f))
 }
+
+/// An HTTP-successful refusal must surface an error, and the chat must remain usable.
+struct RefusalThenAnswer;
+
+impl Respond for RefusalThenAnswer {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        let body: Value = serde_json::from_slice(&request.body).unwrap();
+        let followup = request
+            .body
+            .windows(b"FOLLOWUP_CHAT_PROMPT".len())
+            .any(|w| w == b"FOLLOWUP_CHAT_PROMPT");
+        let stop_reason = if followup { "end_turn" } else { "refusal" };
+        let output_tokens = if followup { 3 } else { 0 };
+        if body["stream"] == true {
+            let start = json!({"type":"message_start","message":{"usage":{"input_tokens":55,"output_tokens":0}}});
+            let mut sse = format!("event: message_start\ndata: {start}\n\n");
+            if followup {
+                let text = json!({"type":"content_block_delta","delta":{"type":"text_delta","text":"FOLLOWUP_CHAT_OK"}});
+                sse.push_str(&format!("event: content_block_delta\ndata: {text}\n\n"));
+            }
+            let end = json!({"type":"message_delta","delta":{"stop_reason":stop_reason},"usage":{"output_tokens":output_tokens}});
+            sse.push_str(&format!(
+                "event: message_delta\ndata: {end}\n\nevent: message_stop\ndata: {{}}\n\n"
+            ));
+            ResponseTemplate::new(200).set_body_raw(sse, "text/event-stream")
+        } else {
+            let content = if followup {
+                json!([{"type":"text","text":"FOLLOWUP_CHAT_OK"}])
+            } else {
+                json!([])
+            };
+            ResponseTemplate::new(200).set_body_json(json!({
+                "id":"msg","model":"m","stop_reason":stop_reason,"content":content,
+                "usage":{"input_tokens":55,"output_tokens":output_tokens}
+            }))
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refusal_is_visible_in_chat_and_the_next_prompt_still_works() {
+    for provider in ["anthropic", "anthropic-compatible"] {
+        for stream in [false, true] {
+            let home = TempDir::new().unwrap();
+            let mock = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/messages"))
+                .respond_with(RefusalThenAnswer)
+                .expect(2)
+                .mount(&mock)
+                .await;
+            let dir = home.path().join(".drift");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("config.yaml"), format!(
+                "stream: {stream}\ndefault_provider: mock\nproviders:\n  mock:\n    type: {provider}\n    auth_type: bearer\n    model: m\n    api_key: k\n    base_url: {}\npermissions:\n  mode: bypass\n", mock.uri()
+            )).unwrap();
+            let mut chat = spawn(home.path());
+            chat.say("REFUSAL_CHAT_PROMPT").await;
+            chat.wait_for("stop_reason=refusal", 20).await;
+            chat.wait_for("55 in · 0 out", 20).await;
+            chat.say("FOLLOWUP_CHAT_PROMPT").await;
+            chat.wait_for("FOLLOWUP_CHAT_OK", 20).await;
+            chat.say("exit").await;
+            assert!(
+                timeout(Duration::from_secs(10), chat.child.wait())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .success()
+            );
+            let requests = mock.received_requests().await.unwrap();
+            assert_eq!(requests.len(), 2, "refusal must not be retried");
+            let second: Value = serde_json::from_slice(&requests[1].body).unwrap();
+            assert!(
+                second["messages"].as_array().unwrap().iter().all(|m| m["role"] != "assistant"),
+                "refusal must not leave an empty assistant message"
+            );
+        }
+    }
+}

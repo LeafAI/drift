@@ -4345,6 +4345,45 @@ impl AcpServer {
                 }
             };
 
+            // Refusals are terminal but can still consume tokens. Account
+            // for them before returning the error (no retry or tool execution).
+            let (usage, model_used) = match &result {
+                Ok(response) => (response.usage.as_ref(), response.model_used.as_deref()),
+                Err(AcpServerError::ProviderError(
+                    drift_provider::DriftProviderError::ProviderRefusal { usage, model },
+                )) => (usage.as_ref(), model.as_deref()),
+                _ => (None, None),
+            };
+            // Accumulate per-turn token usage into the session and emit a
+            // UsageUpdate notification. No-op when usage is absent.
+            if let Some(usage) = usage {
+                state
+                    .session_manager
+                    .add_token_usage(
+                        session_id,
+                        usage.input_tokens,
+                        usage.output_tokens,
+                        usage.cache_read_tokens,
+                        usage.cache_creation_tokens,
+                    )
+                    .await;
+
+                let turn_total = usage.total();
+                tracing::info!(
+                    target: "drift::usage",
+                    input = usage.input_tokens,
+                    output = usage.output_tokens,
+                    cache_read = usage.cache_read_tokens,
+                    cache_new = usage.cache_creation_tokens,
+                    turn_total,
+                    "per-turn token usage"
+                );
+
+                Self::send_usage_update(&state, session_id, usage, model_used, &usage_sink).await;
+            }
+
+            diagnostics.record_usage(usage);
+
             // HTTP 429 (rate limited / overloaded) handling. The 429 detail is
             // always surfaced to the user — nudge or not — because the raw
             // error would otherwise only show up as a generic turn failure.
@@ -4461,41 +4500,6 @@ impl AcpServer {
                 }
             };
 
-            // Accumulate per-turn token usage into the session and emit a
-            // UsageUpdate notification. No-op when usage is absent.
-            if let Some(usage) = &response.usage {
-                state
-                    .session_manager
-                    .add_token_usage(
-                        session_id,
-                        usage.input_tokens,
-                        usage.output_tokens,
-                        usage.cache_read_tokens,
-                        usage.cache_creation_tokens,
-                    )
-                    .await;
-
-                let turn_total = usage.total();
-                tracing::info!(
-                    target: "drift::usage",
-                    input = usage.input_tokens,
-                    output = usage.output_tokens,
-                    cache_read = usage.cache_read_tokens,
-                    cache_new = usage.cache_creation_tokens,
-                    turn_total,
-                    "per-turn token usage"
-                );
-
-                Self::send_usage_update(
-                    &state,
-                    session_id,
-                    usage,
-                    response.model_used.as_deref(),
-                    &usage_sink,
-                )
-                .await;
-            }
-
             // Partition schema-only special tools from normal tool calls. The
             // special ones are intercepted here (async + SessionManager +
             // prompter in scope); aisdk's pre-executed placeholder results for
@@ -4508,7 +4512,6 @@ impl AcpServer {
             // inline). Each gets a refusal result in its original position.
             let (permitted_calls, refused_results) =
                 Self::split_policy_refused(&state, &response.tool_calls);
-            diagnostics.record_usage(response.usage.as_ref());
             let refused_calls = response.tool_calls.len() - permitted_calls.len();
             // A call that asks for a background run is handled with the special tools: the turn
             // loop starts it as a task. (`code_exec` already is one; `shell_exec` and `script_exec`
@@ -4520,41 +4523,22 @@ impl AcpServer {
                 });
 
             if special_calls.is_empty() && normal_calls.is_empty() && refused_calls == 0 {
-                // A response with no text, no reasoning, no tool calls AND no
-                // usage almost certainly means the provider stream produced
-                // zero parseable events (e.g. an SSE framing mismatch) — a
-                // genuine empty reply still carries usage from the provider.
-                // Surface it as an error instead of silently recording an
-                // empty assistant turn.
-                if response.text.is_empty()
-                    && response.reasoning_content.is_none()
-                    && response.usage.is_none()
+                // Usage is accounting metadata, not assistant content. Do not
+                // record a blank assistant reply or return a silent success.
+                if response.text.trim().is_empty()
+                    && response.reasoning_content.as_deref().is_none_or(|r| r.trim().is_empty())
                 {
                     tracing::warn!(
-                        "Provider returned a completely empty response for session {} \
-                         (no text, reasoning, tool calls, or usage); treating as a \
-                         provider/stream parse failure",
-                        session_id.0
+                        session = %session_id.0,
+                        model = ?response.model_used,
+                        usage = ?response.usage,
+                        "Provider returned an empty-content response"
                     );
                     return Err(AcpServerError::ProviderError(
                         drift_provider::DriftProviderError::InitializationError(
-                            "provider returned an empty response (no content or usage); \
-                             this usually indicates a streaming/parse failure"
-                                .to_string(),
+                            "provider returned an empty response (no text, reasoning or tool calls); the provider may have ended generation or the stream may have failed".to_string(),
                         ),
                     ));
-                }
-
-                // Usage present but every content field empty: not necessarily
-                // an error (a legitimately terse reply is possible), but worth
-                // a breadcrumb for diagnosing silent-empty-turn reports.
-                if response.text.is_empty() && response.reasoning_content.is_none() {
-                    tracing::warn!(
-                        "Provider returned an empty-content response with usage for session {} \
-                         (no text or reasoning; usage: {:?}); recording as-is",
-                        session_id.0,
-                        response.usage
-                    );
                 }
 
                 state
@@ -9646,6 +9630,53 @@ mod tests {
 
     fn ok_text(s: &str) -> GenerateResponse {
         GenerateResponse { text: s.to_string(), ..Default::default() }
+    }
+
+    #[tokio::test]
+    async fn refusal_and_usage_only_response_fail_without_empty_assistant_message() {
+        for refused in [true, false] {
+            let usage = drift_provider::TokenUsage {
+                input_tokens: 55,
+                cache_read_tokens: 400701,
+                ..Default::default()
+            };
+            let response = if refused {
+                Err(DriftProviderError::ProviderRefusal {
+                    usage: Some(usage.clone()),
+                    model: Some("mock-model".into()),
+                })
+            } else {
+                Ok(GenerateResponse { usage: Some(usage.clone()), ..Default::default() })
+            };
+            // A second generation would panic: neither error may retry automatically.
+            let provider = QueueProvider { results: std::sync::Mutex::new([response].into()) };
+            let state = make_state_with_parts(
+                Arc::new(Mutex::new(provider)),
+                Arc::new(ToolRegistry::new()),
+                Arc::new(McpClientManager::new()),
+            );
+            let sid = session_with_user_message(&state, "hi").await;
+            let before = state.session_manager.get_messages(&sid).await.unwrap().len();
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let err =
+                AcpServer::run_tool_calling_loop(state.clone(), &sid, None, Some(tx), None, None)
+                    .await
+                    .unwrap_err();
+            assert_eq!(
+                matches!(
+                    err,
+                    AcpServerError::ProviderError(DriftProviderError::ProviderRefusal { .. })
+                ),
+                refused
+            );
+            assert_eq!(state.session_manager.get_messages(&sid).await.unwrap().len(), before);
+            let session = state.session_manager.get_session(&sid).await.unwrap();
+            assert_eq!(session.token_usage.input_tokens, 55);
+            assert_eq!(session.token_usage.cache_read_tokens, 400701);
+            let notification = rx.try_recv().unwrap();
+            assert!(matches!(notification.update, SessionUpdate::UsageUpdate(_)));
+            assert!(rx.try_recv().is_err());
+        }
     }
 
     /// A provider failure must reach the turn caller with its concrete message

@@ -2424,6 +2424,54 @@ fn extract_tool_call(v: &Value, kind: &str) -> Option<Value> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_refusal_reports_usage_and_error_without_retry() {
+    let mock = MockServer::start().await;
+    let sse = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":55,\"output_tokens\":0}}}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"},\"usage\":{\"output_tokens\":0}}\n\nevent: message_stop\ndata: {}\n\n";
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(sse, "text/event-stream"))
+        .expect(1)
+        .mount(&mock)
+        .await;
+    let home = TempDir::new().unwrap();
+    write_anthropic_compat_config(home.path(), &format!("{}/v1", mock.uri()));
+    let mut child = spawn_drift_streaming(home.path());
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let session_id = init_and_session(&mut stdin, &mut reader, home.path().to_str().unwrap()).await;
+    send(
+        &mut stdin,
+        3,
+        "session/prompt",
+        json!({"sessionId":session_id,"prompt":[{"type":"text","text":"test refusal"}]}),
+    )
+    .await;
+    let mut saw_usage = false;
+    let mut saw_notice = false;
+    let error: Value = read_until(&mut reader, |v, _| {
+        if let Some(usage) = extract_usage_update(v) {
+            assert_eq!(usage["used"], json!(55));
+            assert_eq!(usage["_meta"]["output"], json!(0));
+            saw_usage = true;
+        }
+        if let Some(text) = extract_chunk_text(v) {
+            saw_notice |= text.contains("stop_reason=refusal");
+        }
+        if v.get("id") == Some(&json!(3)) {
+            return Some(v.get("error").expect("refusal must return an ACP error").clone());
+        }
+        None
+    })
+    .await;
+    assert!(saw_usage, "usage notification must be delivered");
+    assert!(saw_notice, "refusal notice must be delivered");
+    assert!(error.to_string().contains("stop_reason=refusal"));
+    assert_eq!(mock.received_requests().await.unwrap().len(), 1);
+    drop(stdin);
+    let _ = child.kill().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn acp_binary_streams_multiple_message_chunks() {
     // 1. Deterministic mock LLM returning an SSE body of two text_delta events.
     let mock = MockServer::start().await;
