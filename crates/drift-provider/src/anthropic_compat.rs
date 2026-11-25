@@ -308,7 +308,7 @@ impl AnthropicCompatClient {
             DriftProviderError::InitializationError(format!("Failed to parse response: {e}"))
         })?;
 
-        Ok(self.response_to_generate_response(&response))
+        self.response_to_generate_response(&response)
     }
 
     pub async fn stream_text(
@@ -492,6 +492,12 @@ impl AnthropicCompatClient {
             }
         }
 
+        // A refusal can arrive with HTTP 200, even after partial content.
+        // Never pass its tool calls to the execution loop.
+        if stop_reason.as_deref() == Some("refusal") {
+            return Err(DriftProviderError::ProviderRefusal { usage, model: None });
+        }
+
         // Thinking-heavy models (e.g. kimi) spend the max_tokens budget on
         // reasoning first; when it runs out mid-thinking the stream ends with
         // stop_reason=max_tokens and zero text deltas. Returning Ok with empty
@@ -568,7 +574,9 @@ impl AnthropicCompatClient {
         let byte_stream = resp.bytes_stream().map(|r| {
             r.map_err(|e| DriftProviderError::InitializationError(format!("Stream error: {e}")))
         });
-        Self::aggregate_sse_stream(Box::pin(byte_stream), &sink).await
+        Self::aggregate_sse_stream(Box::pin(byte_stream), &sink)
+            .await
+            .map_err(|e| e.with_refusal_model(&self.model))
     }
 
     fn build_request(
@@ -819,7 +827,7 @@ impl AnthropicCompatClient {
     fn response_to_generate_response(
         &self,
         response: &AnthropicCompatResponse,
-    ) -> GenerateResponse {
+    ) -> DriftProviderResult<GenerateResponse> {
         let mut text = String::new();
         let mut tool_calls: Vec<ToolCall> = Vec::new();
 
@@ -849,7 +857,14 @@ impl AnthropicCompatClient {
             cache_creation_tokens: response.usage.cache_creation_input_tokens as u64,
         });
 
-        GenerateResponse {
+        if response.stop_reason.as_deref() == Some("refusal") {
+            return Err(DriftProviderError::ProviderRefusal {
+                usage,
+                model: Some(self.model.clone()),
+            });
+        }
+
+        Ok(GenerateResponse {
             text,
             tool_calls,
             is_finished: response
@@ -858,7 +873,7 @@ impl AnthropicCompatClient {
                 .is_some_and(|r| r == "end_turn" || r == "stop_sequence"),
             usage,
             ..Default::default()
-        }
+        })
     }
 }
 
@@ -1489,6 +1504,54 @@ event: content_block_stop\ndata: {}\n\n";
         assert!(buffer.is_empty());
     }
 
+    #[test]
+    fn refusal_json_preserves_usage_and_is_not_retryable() {
+        let client = native_client();
+        let response: AnthropicCompatResponse = serde_json::from_value(serde_json::json!({
+            "id": "msg_refused", "model": "m", "stop_reason": "refusal",
+            "content": [], "usage": {"input_tokens": 55, "output_tokens": 0,
+                "cache_read_input_tokens": 400701}
+        }))
+        .unwrap();
+        let err = client.response_to_generate_response(&response).unwrap_err();
+        assert!(!crate::is_transient(&err));
+        assert!(!crate::should_fall_back(&err));
+        assert!(!crate::is_context_overflow(&err));
+        match err {
+            DriftProviderError::ProviderRefusal { usage: Some(usage), model: Some(_) } => {
+                assert_eq!(usage.input_tokens, 55);
+                assert_eq!(usage.output_tokens, 0);
+                assert_eq!(usage.cache_read_tokens, 400701);
+            }
+            other => panic!("expected provider refusal, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn refusal_sse_preserves_usage_even_after_partial_text() {
+        for partial in [false, true] {
+            let mut sse = String::from(
+                "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":55,\"output_tokens\":0,\"cache_read_input_tokens\":400701}}}\n\n",
+            );
+            if partial {
+                sse.push_str("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"partial\"}}\n\n");
+            }
+            sse.push_str("event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"},\"usage\":{\"output_tokens\":0}}\n\nevent: message_stop\ndata: {}\n\n");
+            let stream = futures::stream::iter(vec![Ok(bytes::Bytes::from(sse))]);
+            let (sink, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let err = AnthropicCompatClient::aggregate_sse_stream(Box::pin(stream), &sink)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, DriftProviderError::ProviderRefusal { usage: Some(ref u), .. } if u.input_tokens == 55 && u.output_tokens == 0 && u.cache_read_tokens == 400701)
+            );
+            if partial {
+                assert_eq!(rx.try_recv().unwrap(), crate::StreamDelta::Text("partial".into()));
+            }
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
     #[tokio::test]
     async fn aggregate_sse_stream_max_tokens_with_no_text_returns_err() {
         // Thinking-heavy models can exhaust the max_tokens budget during the
@@ -1831,7 +1894,7 @@ event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
             },
         };
 
-        let result = client.response_to_generate_response(&response);
+        let result = client.response_to_generate_response(&response).unwrap();
 
         let usage = result.usage.expect("usage must be Some on the compat path");
         assert_eq!(usage.input_tokens, 100);

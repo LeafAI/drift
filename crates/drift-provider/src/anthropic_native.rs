@@ -560,7 +560,7 @@ impl AnthropicNativeClient {
             DriftProviderError::InitializationError(format!("Failed to parse response: {e}"))
         })?;
 
-        let mut out = self.response_to_generate_response(&response);
+        let mut out = self.response_to_generate_response(&response)?;
         out.model_used = Some(model_used);
         Ok(out)
     }
@@ -622,7 +622,10 @@ impl AnthropicNativeClient {
         );
     }
 
-    pub fn response_to_generate_response(&self, response: &NativeResponse) -> GenerateResponse {
+    pub fn response_to_generate_response(
+        &self,
+        response: &NativeResponse,
+    ) -> DriftProviderResult<GenerateResponse> {
         let mut text = String::new();
         let mut tool_calls: Vec<ToolCall> = Vec::new();
         let mut reasoning = String::new();
@@ -658,12 +661,19 @@ impl AnthropicNativeClient {
             cache_creation_tokens: response.usage.cache_creation_input_tokens as u64,
         });
 
+        if response.stop_reason.as_deref() == Some("refusal") {
+            return Err(DriftProviderError::ProviderRefusal {
+                usage,
+                model: Some(self.model.clone()),
+            });
+        }
+
         let is_finished = response
             .stop_reason
             .as_deref()
             .is_some_and(|r| r == "end_turn" || r == "stop_sequence");
 
-        GenerateResponse {
+        Ok(GenerateResponse {
             provider_replay: None,
             text,
             tool_calls,
@@ -672,7 +682,7 @@ impl AnthropicNativeClient {
             reasoning_content: (!reasoning.is_empty()).then_some(reasoning),
             usage,
             model_used: None, // set by caller (generate_text / generate_text_with_tools_streaming)
-        }
+        })
     }
 
     // ------------------------------------------------------------------
@@ -801,7 +811,9 @@ impl AnthropicNativeClient {
         let byte_stream = resp.bytes_stream().map(|r| {
             r.map_err(|e| DriftProviderError::InitializationError(format!("Stream error: {e}")))
         });
-        let mut out = Self::aggregate_sse_stream(Box::pin(byte_stream), &sink).await?;
+        let mut out = Self::aggregate_sse_stream(Box::pin(byte_stream), &sink)
+            .await
+            .map_err(|e| e.with_refusal_model(&model_used))?;
         out.model_used = Some(model_used);
         Ok(out)
     }
@@ -914,6 +926,12 @@ impl AnthropicNativeClient {
                     None => {}
                 }
             }
+        }
+
+        // A refusal can arrive with HTTP 200, even after partial content.
+        // Never pass its tool calls to the execution loop.
+        if stop_reason.as_deref() == Some("refusal") {
+            return Err(DriftProviderError::ProviderRefusal { usage, model: None });
         }
 
         // Max-tokens guard: stop_reason=max_tokens with no visible output.
@@ -2172,7 +2190,7 @@ mod tests {
             usage: NativeUsage::default(),
         };
 
-        let result = client.response_to_generate_response(&response);
+        let result = client.response_to_generate_response(&response).unwrap();
         assert!(result.text.contains("Let me search."));
         assert_eq!(result.tool_calls.len(), 1);
         assert_eq!(result.tool_calls[0].name, "search");
@@ -2196,7 +2214,7 @@ mod tests {
             usage: NativeUsage::default(),
         };
 
-        let result = client.response_to_generate_response(&response);
+        let result = client.response_to_generate_response(&response).unwrap();
         assert_eq!(result.reasoning_content.as_deref(), Some("Let me think about this..."));
         assert!(result.text.contains("Here is the answer."));
     }
@@ -2213,7 +2231,7 @@ mod tests {
             usage: NativeUsage::default(),
         };
 
-        let result = client.response_to_generate_response(&response);
+        let result = client.response_to_generate_response(&response).unwrap();
         assert!(!result.is_finished, "max_tokens stop_reason should not mark finished");
     }
 
@@ -2234,7 +2252,7 @@ mod tests {
             },
         };
 
-        let result = client.response_to_generate_response(&response);
+        let result = client.response_to_generate_response(&response).unwrap();
         let usage = result.usage.expect("usage must be Some");
         assert_eq!(usage.input_tokens, 100);
         assert_eq!(usage.output_tokens, 20);
@@ -2255,7 +2273,7 @@ mod tests {
             usage: NativeUsage::default(),
         };
 
-        let result = client.response_to_generate_response(&response);
+        let result = client.response_to_generate_response(&response).unwrap();
         assert!(result.is_finished);
     }
 
@@ -2271,7 +2289,7 @@ mod tests {
             usage: NativeUsage::default(),
         };
 
-        let result = client.response_to_generate_response(&response);
+        let result = client.response_to_generate_response(&response).unwrap();
         assert!(result.is_finished);
     }
 
@@ -2315,6 +2333,54 @@ event: content_block_stop\ndata: {}\n\n";
                 crate::StreamDelta::Activity,
             ]
         );
+    }
+
+    #[test]
+    fn refusal_json_preserves_usage_and_is_not_retryable() {
+        let client = make_client();
+        let response: NativeResponse = serde_json::from_value(serde_json::json!({
+            "id": "msg_refused", "model": "m", "stop_reason": "refusal",
+            "content": [], "usage": {"input_tokens": 55, "output_tokens": 0,
+                "cache_read_input_tokens": 400701}
+        }))
+        .unwrap();
+        let err = client.response_to_generate_response(&response).unwrap_err();
+        assert!(!crate::is_transient(&err));
+        assert!(!crate::should_fall_back(&err));
+        assert!(!crate::is_context_overflow(&err));
+        match err {
+            DriftProviderError::ProviderRefusal { usage: Some(usage), model: Some(_) } => {
+                assert_eq!(usage.input_tokens, 55);
+                assert_eq!(usage.output_tokens, 0);
+                assert_eq!(usage.cache_read_tokens, 400701);
+            }
+            other => panic!("expected provider refusal, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn refusal_sse_preserves_usage_even_after_partial_text() {
+        for partial in [false, true] {
+            let mut sse = String::from(
+                "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":55,\"output_tokens\":0,\"cache_read_input_tokens\":400701}}}\n\n",
+            );
+            if partial {
+                sse.push_str("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"partial\"}}\n\n");
+            }
+            sse.push_str("event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"},\"usage\":{\"output_tokens\":0}}\n\nevent: message_stop\ndata: {}\n\n");
+            let stream = futures::stream::iter(vec![Ok(bytes::Bytes::from(sse))]);
+            let (sink, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let err = AnthropicNativeClient::aggregate_sse_stream(Box::pin(stream), &sink)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, DriftProviderError::ProviderRefusal { usage: Some(ref u), .. } if u.input_tokens == 55 && u.output_tokens == 0 && u.cache_read_tokens == 400701)
+            );
+            if partial {
+                assert_eq!(rx.try_recv().unwrap(), crate::StreamDelta::Text("partial".into()));
+            }
+            assert!(rx.try_recv().is_err());
+        }
     }
 
     #[tokio::test]
