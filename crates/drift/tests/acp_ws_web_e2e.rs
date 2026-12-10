@@ -20,7 +20,7 @@ use tokio_tungstenite::tungstenite::Message;
 
 async fn free_port() -> u16 {
     use std::sync::atomic::{AtomicU16, Ordering};
-    const LOW: u16 = 20_000;
+    const LOW: u16 = 10_000;
     const SPAN: u16 = 20_000;
     static NEXT: AtomicU16 = AtomicU16::new(11_000);
     loop {
