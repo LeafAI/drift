@@ -3,7 +3,7 @@ name = "drift-web"
 version = "0.1.0"
 edition = "2024"
 description = "drift's bundled browser UI (bun + React), served by the WebSocket transport."
-license = "MIT"
+license.workspace = true
 # `build.rs` only does anything with the `embed` feature, which is the only
 # thing that needs bun. Without it this crate is a plain Rust library.
 build = "build.rs"

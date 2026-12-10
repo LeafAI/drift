@@ -114,8 +114,14 @@ impl Spec {
     }
 
     /// The crate's `Layers`, with sentinel errnos so a refusal can be attributed to our filter.
-    pub fn layers(self) -> Layers {
-        let mut l = Layers::NONE.with_errnos(crate::probes::DENIED, crate::probes::CLONE3);
+    ///
+    /// Uses `ENOSYS` for `clone3` by default so glibc's `pthread_create` / `posix_spawn` / `fork`
+    /// fall back to `clone` on modern Linux, and uses the `CLONE3` sentinel only when running
+    /// the `clone3` probe itself.
+    pub fn layers(self, probe: &str) -> Layers {
+        let clone3 =
+            if probe == crate::probes::CLONE3_PROBE { crate::probes::CLONE3 } else { libc::ENOSYS };
+        let mut l = Layers::NONE.with_errnos(crate::probes::DENIED, clone3);
         l.no_new_privs = self.nnp;
         l.dumpable = self.dumpable;
         l.capabilities = self.caps;

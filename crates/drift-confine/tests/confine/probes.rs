@@ -54,6 +54,7 @@ pub fn seccomp_filters() -> Option<u32> {
 /// Sentinel answers of the seccomp filter (a seccomp errno must be below 4096).
 pub const DENIED: i32 = 3999;
 pub const CLONE3: i32 = 3998;
+pub const CLONE3_PROBE: &str = "clone3 looks unimplemented so libc falls back to clone";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
@@ -498,9 +499,7 @@ fn syscalls() -> Vec<Probe> {
     ] {
         v.push(probe(&format!("clone: new {name} namespace"), S, move |_| raw_clone(flag)));
     }
-    v.push(probe("clone3 looks unimplemented so libc falls back to clone", S, |_| {
-        raw_syscall(libc::SYS_clone3)
-    }));
+    v.push(probe(CLONE3_PROBE, S, |_| raw_syscall(libc::SYS_clone3)));
     v
 }
 

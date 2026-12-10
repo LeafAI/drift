@@ -30,3 +30,32 @@ jobs:
 
       - name: Format check
         run: cargo fmt --all -- --check
+
+  feature-checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check minimal build (--no-default-features)
+        run: cargo check -p drift --no-default-features
+
+      - name: Check web-auth and multiuser features
+        run: cargo check -p drift --features web-auth,multiuser
+
+  web-ui-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: oven-sh/setup-bun@v2
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check web + web-auth build
+        run: cargo check -p drift --features web,web-auth

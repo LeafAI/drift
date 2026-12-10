@@ -32,7 +32,7 @@ pub fn run(args: &[String]) {
     if let Some(n) = probes::seccomp_filters() {
         let _ = probes::BASELINE_FILTERS.set(n);
     }
-    let achieved = match drift_confine::apply_layers(&plan, &spec.layers()) {
+    let achieved = match drift_confine::apply_layers(&plan, &spec.layers(probe)) {
         Ok(a) => a,
         Err(e) => {
             println!("APPLY-ERROR {e}");

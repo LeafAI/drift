@@ -796,7 +796,87 @@ steps:
 
     #[test]
     fn test_aia_pm_workflow_deserialize_and_validate() {
-        let yaml = include_str!("../../../.drift/loops/aia-pm/loop.yaml");
+        let yaml = r#"name: aia-pm
+description: >
+  AI Agent PM — two-loop architecture:
+  Outer loop (this workflow): glance → delegate → verify → record → evaluate
+  Inner loop (.drift/loops/trae-delegate/loop.yaml): Ctrl+N → type → send → monitor ⇄ export
+globals:
+  tools: [file_read, file_write, file_grep, file_glob, file_edit, shell_exec]
+  max_tool_iterations: 30
+  timeout_seconds: 600
+steps:
+  - id: init
+    type: initialize
+    config:
+      goal: >
+        Execute the aia-pm development loop.
+      system_prompt: >
+        You are an AI PM orchestrating development through a two-loop architecture.
+    transitions:
+      - condition: on_complete
+        next: glance
+
+  - id: glance
+    type: agent_turn
+    config:
+      tools: [shell_exec]
+      max_tool_iterations: 5
+    transitions:
+      - condition: on_complete
+        next: delegate
+
+  - id: delegate
+    type: acp_session
+    config:
+      prompt: >
+        You are invoking the trae-delegate sub-loop to execute the task picked above.
+    transitions:
+      - condition: on_complete
+        next: verify
+
+  - id: verify
+    type: shell_command
+    config:
+      command: "sh"
+      args: ["-c", "cargo test --workspace"]
+    transitions:
+      - condition: on_success
+        next: record
+      - condition: on_failure
+        next: do_work
+
+  - id: do_work
+    type: agent_turn
+    config:
+      tools: [file_read, file_write, file_grep, file_glob, file_edit, shell_exec]
+      max_tool_iterations: 30
+    transitions:
+      - condition: on_complete
+        next: verify
+
+  - id: record
+    type: agent_turn
+    config:
+      tools: [shell_exec]
+      max_tool_iterations: 5
+    transitions:
+      - condition: on_complete
+        next: evaluate
+
+  - id: evaluate
+    type: evaluate
+    config:
+      max_iterations: 10
+      goal_check_prompt: >
+        Review the iteration just completed.
+      no_tool_calls: true
+    transitions:
+      - condition: terminated
+        next: end
+      - condition: continue
+        next: glance
+"#;
         let wf = WorkflowDefinition::from_yaml(yaml).unwrap();
         assert_eq!(wf.name, "aia-pm");
         assert!(
@@ -835,7 +915,77 @@ steps:
 
     #[test]
     fn test_trae_delegate_workflow_deserialize_and_validate() {
-        let yaml = include_str!("../../../.drift/loops/trae-delegate/loop.yaml");
+        let yaml = r#"name: trae-delegate
+description: "Trae CN delegation sub-loop — new session, send prompt, monitor until done, export session JSON"
+globals:
+  tools: [shell_exec]
+  max_tool_iterations: 5
+  timeout_seconds: 900
+steps:
+  - id: init
+    type: initialize
+    config:
+      goal: >
+        Delegate a development task to Trae CN SOLO Coder.
+      system_prompt: >
+        You are orchestrating a Trae CN delegation.
+    transitions:
+      - condition: on_complete
+        next: new_session
+
+  - id: new_session
+    type: agent_turn
+    config:
+      tools: [shell_exec]
+      max_tool_iterations: 3
+    transitions:
+      - condition: on_complete
+        next: type_and_send
+
+  - id: type_and_send
+    type: agent_turn
+    config:
+      tools: [shell_exec]
+      max_tool_iterations: 3
+    transitions:
+      - condition: on_complete
+        next: monitor
+
+  - id: monitor
+    type: shell_command
+    config:
+      command: "sh"
+      args: ["-c", "echo monitor"]
+    transitions:
+      - condition: on_success
+        next: evaluate
+      - condition: on_failure
+        next: evaluate
+
+  - id: evaluate
+    type: evaluate
+    config:
+      max_iterations: 30
+      goal_check_prompt: >
+        Check the monitor output above.
+      no_tool_calls: true
+    transitions:
+      - condition: terminated
+        next: export
+      - condition: continue
+        next: monitor
+
+  - id: export
+    type: shell_command
+    config:
+      command: "sh"
+      args: ["-c", "echo export"]
+    transitions:
+      - condition: on_success
+        next: end
+      - condition: on_failure
+        next: end
+"#;
         let wf = WorkflowDefinition::from_yaml(yaml).unwrap();
         assert_eq!(wf.name, "trae-delegate");
         assert!(

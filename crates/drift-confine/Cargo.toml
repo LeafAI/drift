@@ -3,7 +3,7 @@ name = "drift-confine"
 version = "0.1.0"
 edition = "2024"
 description = "Irreversible self-confinement for a drift worker: Landlock (files + TCP), a seccomp denylist, no_new_privs, non-dumpable, capabilities cleared. Linux only."
-license = "MIT"
+license.workspace = true
 
 [features]
 # Lets tests apply one layer at a time, to prove each does its own job. Weakens confinement by
