@@ -50,17 +50,61 @@ jobs:
           cargo deb -p drift --target ${{ matrix.target }} \
             --deb-version "0.1.0~nightly.$(date -u +%Y%m%d)+${GITHUB_SHA::7}"
 
+      - name: Package release tarball
+        run: |
+          mkdir -p dist/pkg
+          cp target/${{ matrix.target }}/release/drift dist/pkg/
+          cp LICENSE README.md dist/pkg/
+          tar -C dist/pkg -czf "dist/drift-nightly-${{ matrix.target }}.tar.gz" drift LICENSE README.md
+          (cd dist && sha256sum "drift-nightly-${{ matrix.target }}.tar.gz" > "dist/drift-nightly-${{ matrix.target }}.tar.gz.sha256")
+          rm -rf dist/pkg
+          cp target/debian/*.deb dist/
+
       - uses: actions/upload-artifact@v4
         with:
-          name: drift-deb-${{ matrix.target }}
-          # cargo-deb always writes to target/debian/ regardless of --target
-          # (only the built binary's source path is target-triple-namespaced,
-          # not the .deb output directory) — verified against its source.
-          path: target/debian/*.deb
+          name: drift-release-${{ matrix.target }}
+          path: dist/*
+          retention-days: 2
+
+  build-macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - aarch64-apple-darwin
+          - x86_64-apple-darwin
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Build release binary
+        run: cargo build --release -p drift --target ${{ matrix.target }}
+
+      - name: Package release tarball
+        run: |
+          mkdir -p dist/pkg
+          cp target/${{ matrix.target }}/release/drift dist/pkg/
+          cp LICENSE README.md dist/pkg/
+          tar -C dist/pkg -czf "dist/drift-nightly-${{ matrix.target }}.tar.gz" drift LICENSE README.md
+          (cd dist && shasum -a 256 "drift-nightly-${{ matrix.target }}.tar.gz" > "drift-nightly-${{ matrix.target }}.tar.gz.sha256")
+          rm -rf dist/pkg
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: drift-release-${{ matrix.target }}
+          path: dist/*
           retention-days: 2
 
   publish:
-    needs: build
+    needs: [build, build-macos]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -70,7 +114,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: dist
-          pattern: drift-deb-*
+          pattern: drift-release-*
           merge-multiple: true
 
       # Nightly is a single rolling release: delete yesterday's release and
@@ -81,8 +125,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release delete nightly --yes --cleanup-tag || true
-          gh release create nightly dist/*.deb \
+          gh release create nightly dist/* \
             --title "Nightly build ($(date -u +%Y-%m-%d))" \
-            --notes "Automated nightly .deb build from commit ${GITHUB_SHA}. This release is replaced daily — only the latest nightly build is kept." \
+            --notes "Automated nightly binaries (.tar.gz for Linux/macOS + .deb for Debian/Ubuntu) from commit ${GITHUB_SHA}. This release is replaced daily — only the latest nightly build is kept." \
             --prerelease \
             --target "${GITHUB_SHA}"

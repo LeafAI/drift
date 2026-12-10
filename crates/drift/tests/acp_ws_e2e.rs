@@ -36,7 +36,7 @@ const READ_TIMEOUT: Duration = Duration::from_secs(20);
 /// with EADDRINUSE. A refused connect needs no listener and leaks nothing.
 async fn free_port() -> u16 {
     use std::sync::atomic::{AtomicU16, Ordering};
-    const LOW: u16 = 20_000;
+    const LOW: u16 = 10_000;
     const SPAN: u16 = 20_000;
     static NEXT: AtomicU16 = AtomicU16::new(0);
     loop {

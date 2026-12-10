@@ -91,7 +91,9 @@ environment variables, or `~/.drift/config.yaml`.
 
 ### Install & Build
 
-Install directly with Cargo:
+Download a prebuilt binary for Linux or macOS from the
+[nightly release](https://github.com/LeafAI/drift/releases/tag/nightly),
+or install directly with Cargo:
 
 ```bash
 cargo install --git https://github.com/LeafAI/drift drift
@@ -328,9 +330,11 @@ Session data is stored at `~/.drift/` with project-specific directories:
 
 ## Distribution
 
-Nightly `.deb` packages for Linux (x86\_64 and aarch64) are built daily
-via GitHub Actions and published as a rolling `nightly` release. Only
-the latest nightly build is kept — previous builds are replaced automatically.
+Nightly prebuilt binaries (`.tar.gz` + `.sha256` for Linux `x86_64`/`aarch64`
+and macOS `arm64`/`x86_64`) and `.deb` packages for Debian/Ubuntu (`x86_64` and
+`aarch64`) are built daily via GitHub Actions and published as a rolling
+`nightly` release. Only the latest nightly build is kept — previous builds are
+replaced automatically.
 
 ## Documentation
 

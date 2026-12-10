@@ -910,19 +910,24 @@ mod tests {
     /// not just that the call eventually errors.
     #[tokio::test]
     async fn generate_text_with_tools_streaming_retries_transport_failures() {
+        use base64::Engine as _;
         let dir = tempfile::tempdir().unwrap();
         let auth_path = dir.path().join("chatgpt_auth.json");
-        std::fs::write(
-            &auth_path,
-            r#"{
-                "access_token": "acctok",
-                "refresh_token": "reftok",
-                "id_token": "idtok",
-                "account_id": "acct-1",
-                "last_refresh": "2026-01-01T00:00:00Z"
-            }"#,
-        )
-        .unwrap();
+        let exp =
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
+                + 100_000;
+        let header = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(br#"{"alg":"none"}"#);
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(serde_json::json!({"exp": exp}).to_string());
+        let access_token = format!("{header}.{payload}.");
+        let auth_json = serde_json::json!({
+            "access_token": access_token,
+            "refresh_token": "reftok",
+            "id_token": "idtok",
+            "account_id": "acct-1",
+            "last_refresh": "2026-01-01T00:00:00Z"
+        });
+        std::fs::write(&auth_path, auth_json.to_string()).unwrap();
         // Port 9 (IANA discard, privileged < 1024) is never bound by parallel
         // tests, so connecting to it reliably fails fast with `ECONNREFUSED`
         // (a transport-level connect error) -- the same class of failure

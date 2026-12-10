@@ -27,7 +27,7 @@ const FETCH_MARKER: &str = "APPROVAL_AUTH_E2E_BODY_55e0";
 
 async fn free_port() -> u16 {
     use std::sync::atomic::{AtomicU16, Ordering};
-    const LOW: u16 = 20_000;
+    const LOW: u16 = 10_000;
     const SPAN: u16 = 20_000;
     static NEXT: AtomicU16 = AtomicU16::new(7_000);
     loop {
