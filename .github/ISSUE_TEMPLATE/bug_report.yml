@@ -1,0 +1,45 @@
+name: Bug Report
+description: Report a bug or unexpected behavior in Drift
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue! Please check existing issues before opening a new one.
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: A clear description of the bug and what you expected to happen.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: Commands, flags, config, or `.drift` script steps to reproduce the issue.
+      placeholder: |
+        1. Run `drift ...`
+        2. ...
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: OS, Rust version (`rustc --version`), Drift version/commit, and enabled Cargo features (`default`, `web`, `web-auth`, `multiuser`).
+      placeholder: "macOS 15 / Ubuntu 24.04, rustc 1.86, features: default"
+    validations:
+      required: true
+  - type: input
+    id: provider
+    attributes:
+      label: Provider / Model (if applicable)
+      placeholder: "e.g., anthropic / claude-sonnet-4-6, openai, ollama"
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs or output
+      description: Please redact any API keys, tokens, or personal data.
+      render: shell
