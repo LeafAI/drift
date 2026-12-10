@@ -33,6 +33,7 @@ impl Layers {
         seccomp: true,
         errnos: Errnos::PRODUCTION,
     };
+    #[cfg(feature = "test-layers")]
     pub const NONE: Layers = Layers {
         no_new_privs: false,
         dumpable: false,
@@ -44,6 +45,7 @@ impl Layers {
 
     /// These layers, answering refused syscalls with `denied` and `clone3` with `clone3` instead
     /// of the real errnos.
+    #[cfg(feature = "test-layers")]
     pub fn with_errnos(self, denied: i32, clone3: i32) -> Self {
         Self { errnos: Errnos { denied, clone3 }, ..self }
     }
