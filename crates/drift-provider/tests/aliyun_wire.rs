@@ -53,10 +53,10 @@ async fn an_aliyun_provider_posts_chat_completions_with_a_bearer_key_and_the_mod
     assert_eq!(body["model"], "qwen-plus");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn qwen_and_dashscope_are_names_for_the_same_provider() {
+    let server = mock().await;
     for name in ["qwen", "dashscope", "Aliyun", "QWEN"] {
-        let server = mock().await;
         let mut cfg = aliyun(&server.uri());
         cfg.provider_type = name.to_string();
         let mut p = DriftProvider::new(cfg).unwrap_or_else(|e| panic!("{name}: {e}"));

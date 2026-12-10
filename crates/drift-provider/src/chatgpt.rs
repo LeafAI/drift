@@ -923,16 +923,11 @@ mod tests {
             }"#,
         )
         .unwrap();
-        // Bind then immediately drop: the port becomes a reliable "nobody's
-        // listening here" target, so a connection attempt fails fast with
-        // `ECONNREFUSED` (a transport-level error, not an HTTP response) --
-        // the same class of failure retried in production.
-        let port = {
-            let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-            listener.local_addr().unwrap().port()
-        };
-        let client =
-            ChatGptClient::new(format!("http://127.0.0.1:{port}"), "gpt-5".into(), auth_path);
+        // Port 9 (IANA discard, privileged < 1024) is never bound by parallel
+        // tests, so connecting to it reliably fails fast with `ECONNREFUSED`
+        // (a transport-level connect error) -- the same class of failure
+        // retried in production.
+        let client = ChatGptClient::new("http://127.0.0.1:9".into(), "gpt-5".into(), auth_path);
 
         let messages = vec![Message::User("hi".into())];
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
