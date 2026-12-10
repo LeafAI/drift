@@ -16,11 +16,15 @@ drift/
 │   ├── drift-core/             # Workflow engine, session management, persistence, memory, compaction
 │   ├── drift-tools/            # 18 built-in ACP tools + MCP client
 │   ├── drift-provider/         # aisdk.rs integration layer + provider factory
-│   ├── drift-script/           # Drift Script parser, HIR, VM, and interpreter
+│   ├── drift-approval/         # Multi-channel approval broadcast
+│   ├── drift-link/             # Supervisor-to-worker TLS/ACP transport
+│   ├── drift-confine/          # Linux worker self-confinement (Landlock, seccomp, caps)
+│   ├── drift-web/              # Bundled React browser UI (optional `web` feature)
+│   ├── drift-web-auth/         # Cookie-session login & argon2id auth (optional `web-auth` feature)
 │   ├── drift-script-ai/        # AI bindings: ACP, LLM, MCP, workflow, memory
-│   ├── drift-script-stdlib/    # Standard library: fs, shell, http, json, process, etc.
 │   ├── drift-script-signing/   # Ed25519 script signing and verification
 │   └── drift-lsp/              # Language Server Protocol for Drift Script
+├── BUILD.md                    # Cargo features, build recipes, and test guide
 ├── Cargo.toml                  # Workspace root
 └── rustfmt.toml
 ```
@@ -76,6 +80,8 @@ environment variables, or `~/.drift/config.yaml`.
 ```bash
 cargo build --release
 ```
+
+See [BUILD.md](BUILD.md) for optional Cargo features (`web`, `web-auth`, `multiuser`), minimal builds, and feature-gated tests.
 
 ### Test
 

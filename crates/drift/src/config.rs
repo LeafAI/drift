@@ -543,6 +543,18 @@ pub struct ProviderConfig {
     #[serde(default)]
     pub anthropic_beta: Option<String>,
 
+    /// Anthropic native (bearer) only: Claude Code version advertised in
+    /// `User-Agent` and `x-anthropic-billing-header` (`cc_version=<version>`).
+    /// When unset, uses the built-in default.
+    #[serde(default)]
+    pub cc_version: Option<String>,
+
+    /// Anthropic native (bearer) only: Claude Code entrypoint advertised in
+    /// `x-anthropic-billing-header` (`cc_entrypoint=<entrypoint>`), `X-App`,
+    /// and `User-Agent`. Defaults to `"cli"`.
+    #[serde(default)]
+    pub cc_entrypoint: Option<String>,
+
     /// Named profiles applied by default whenever this provider is selected.
     /// Merged left-to-right before any CLI `--profiles` (which are appended
     /// after these and therefore win on field collisions). Each name must
@@ -1174,6 +1186,12 @@ impl DriftConfig {
         }
         if let Some(beta) = provider_entry.and_then(|p| p.anthropic_beta.clone()) {
             config = config.with_anthropic_beta(beta);
+        }
+        if let Some(version) = provider_entry.and_then(|p| p.cc_version.clone()) {
+            config = config.with_cc_version(version);
+        }
+        if let Some(entrypoint) = provider_entry.and_then(|p| p.cc_entrypoint.clone()) {
+            config = config.with_cc_entrypoint(entrypoint);
         }
         if let Some(rrc) = provider_entry.and_then(|p| p.requires_reasoning_content) {
             config = config.with_requires_reasoning_content(rrc);

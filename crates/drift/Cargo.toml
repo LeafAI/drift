@@ -3,7 +3,7 @@ name = "drift"
 version = "0.1.0"
 edition = "2024"
 description = "A composable AI agent built in pure Rust, speaking ACP (Agent Client Protocol) over stdio."
-license = "MIT"
+license.workspace = true
 
 [[bin]]
 name = "drift"

@@ -3,7 +3,7 @@ name = "drift-link"
 version = "0.1.0"
 edition = "2024"
 description = "The link between a drift supervisor and its per-user workers: secrets, a private CA, TLS control and data sockets, and an AgentLink that pipes ACP to a remote worker."
-license = "MIT"
+license.workspace = true
 
 [dependencies]
 drift-core = { path = "../drift-core" }

@@ -3,7 +3,7 @@
 ## Getting Started
 
 ```bash
-git clone https://github.com/user/drift.git
+git clone https://github.com/LeafAI/drift.git
 cd drift
 cargo build
 cargo test --workspace

@@ -5,6 +5,7 @@
 //! headers, system prompts as content-block arrays with `cache_control`, the
 //! `?beta=true` query parameter, and per-request / per-session UUID headers.
 
+use crate::claude_code::ClaudeCodeProfile;
 use crate::{
     DriftProviderError, DriftProviderResult, GenerateResponse, ToolCall, anthropic_beta_for_model,
 };
@@ -18,13 +19,6 @@ use std::pin::Pin;
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
-
-/// Generates a billing header string with a random cache-control hash.
-/// Format: x-anthropic-billing-header: cc_version=drift; cc_entrypoint=cli; cch=<random 32 hex>
-pub(crate) fn billing_header() -> String {
-    let cch = uuid::Uuid::new_v4().to_string().replace('-', "");
-    format!("x-anthropic-billing-header: cc_version=drift; cc_entrypoint=cli; cch={cch}")
-}
 
 /// Sets `cache_control` on a single `NativeRequestBlock`.
 pub(crate) fn set_cache_control(block: &mut NativeRequestBlock, cc: &CacheControl) {
@@ -69,8 +63,9 @@ pub(crate) struct AnthropicNativeClient {
     /// Extra HTTP headers merged into every request.
     pub custom_headers: std::collections::HashMap<String, String>,
     session_id: String,
-    /// Prepended as the first (uncached) system block for OAuth identity check.
-    pub system_identity: Option<String>,
+    /// Decoupled Claude Code protocol profile (version, entrypoint, identity,
+    /// billing header, and Stainless SDK metadata).
+    pub profile: ClaudeCodeProfile,
     /// Tool documentation injected as a separate cached system block.
     pub tool_documentation: Option<String>,
     /// When set, every request this client sends acquires one of
@@ -93,12 +88,12 @@ pub(crate) struct AnthropicNativeClient {
 impl AnthropicNativeClient {
     pub const DEFAULT_MAX_TOKENS: u32 = 16384;
 
-    /// System identity required by Sonnet-5 OAuth. Must appear as the first
+    /// System identity required by Claude Code OAuth. Must appear as the first
     /// (uncached) system block, verbatim, for the OAuth gate check to pass —
     /// its position, content, and uncached status can't be changed. Can be
-    /// overridden via config or builder.
-    pub const CLAUDE_CODE_IDENTITY: &str =
-        "You are Claude Code, Anthropic's official CLI for Claude.";
+    /// overridden via `profile.system_identity` or [`Self::with_system_identity`].
+    #[allow(dead_code)]
+    pub const CLAUDE_CODE_IDENTITY: &str = crate::claude_code::DEFAULT_CLAUDE_CODE_IDENTITY;
 
     /// Bridges the mandatory (but literally contradictory) OAuth identity
     /// block above with drift's actual operating instructions that follow.
@@ -122,10 +117,7 @@ impl AnthropicNativeClient {
         }
     }
 
-    pub const BETA_UPDATE_HINT: &str = "If you are using OAuth (auth_type: bearer), your beta headers may be outdated. \
-         To get the latest headers: capture the `anthropic-beta` value from Claude Code \
-         traffic using the transparent proxy, then add `anthropic_beta` to this \
-         provider's config in ~/.drift/config.yaml.";
+    pub const BETA_UPDATE_HINT: &str = crate::claude_code::BETA_UPDATE_HINT;
 
     pub fn new(base_url: String, api_key: String, model: String) -> Self {
         let beta = anthropic_beta_for_model(&model);
@@ -139,7 +131,7 @@ impl AnthropicNativeClient {
             anthropic_beta: beta,
             custom_headers: std::collections::HashMap::new(),
             session_id: uuid::Uuid::new_v4().to_string(),
-            system_identity: Some(Self::CLAUDE_CODE_IDENTITY.to_string()),
+            profile: ClaudeCodeProfile::default(),
             tool_documentation: None,
             concurrency_key: None,
             max_concurrency: 0,
@@ -163,6 +155,28 @@ impl AnthropicNativeClient {
 
     pub fn with_anthropic_beta(mut self, beta: String) -> Self {
         self.anthropic_beta = beta;
+        self
+    }
+
+    pub fn with_cc_version(mut self, version: impl Into<String>) -> Self {
+        self.profile.cc_version = version.into();
+        self
+    }
+
+    pub fn with_cc_entrypoint(mut self, entrypoint: impl Into<String>) -> Self {
+        self.profile.cc_entrypoint = entrypoint.into();
+        self
+    }
+
+    #[allow(dead_code)]
+    pub fn with_system_identity(mut self, identity: Option<String>) -> Self {
+        self.profile.system_identity = identity;
+        self
+    }
+
+    #[allow(dead_code)]
+    pub fn with_profile(mut self, profile: ClaudeCodeProfile) -> Self {
+        self.profile = profile;
         self
     }
 
@@ -218,26 +232,12 @@ impl AnthropicNativeClient {
     }
 
     fn add_headers(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        let req = req
-            .header("Authorization", format!("Bearer {}", self.api_key))
-            .header("Anthropic-Beta", &self.anthropic_beta)
-            .header("anthropic-version", "2023-06-01")
-            .header("X-Client-Request-Id", uuid::Uuid::new_v4().to_string())
-            .header("X-Claude-Code-Session-Id", &self.session_id)
-            .header("X-Stainless-Timeout", "600")
-            .header("X-App", "cli")
-            .header("User-Agent", "claude-cli/2.1.217 (external, cli)")
-            .header("X-Stainless-Retry-Count", "0")
-            .header("X-Stainless-Runtime-Version", "v26.3.0")
-            .header("Content-Type", "application/json")
-            .header("X-Stainless-Os", "MacOS")
-            .header("Anthropic-Dangerous-Direct-Browser-Access", "true")
-            .header("X-Stainless-Arch", "arm64")
-            .header("X-Stainless-Lang", "js")
-            .header("X-Stainless-Package-Version", "0.94.0")
-            .header("Accept", "application/json")
-            .header("X-Stainless-Runtime", "node");
-        self.custom_headers.iter().fold(req, |r, (k, v)| r.header(k, v))
+        req.headers(self.profile.build_headers(
+            &self.api_key,
+            &self.anthropic_beta,
+            &self.session_id,
+            &self.custom_headers,
+        ))
     }
 
     // ------------------------------------------------------------------
@@ -265,12 +265,12 @@ impl AnthropicNativeClient {
                     // [0] Billing header: no cache.
                     blocks.push(SystemBlock {
                         block_type: "text".to_string(),
-                        text: billing_header(),
+                        text: self.profile.billing_header(),
                         cache_control: None,
                     });
                     // [1] Identity: no cache.
-                    let has_identity = self.system_identity.is_some();
-                    if let Some(ref identity) = self.system_identity {
+                    let has_identity = self.profile.system_identity.is_some();
+                    if let Some(ref identity) = self.profile.system_identity {
                         blocks.push(SystemBlock {
                             block_type: "text".to_string(),
                             text: identity.clone(),
@@ -380,11 +380,11 @@ impl AnthropicNativeClient {
                         let mut blocks = Vec::new();
                         blocks.push(SystemBlock {
                             block_type: "text".to_string(),
-                            text: billing_header(),
+                            text: self.profile.billing_header(),
                             cache_control: None,
                         });
-                        let has_identity = self.system_identity.is_some();
-                        if let Some(ref identity) = self.system_identity {
+                        let has_identity = self.profile.system_identity.is_some();
+                        if let Some(ref identity) = self.profile.system_identity {
                             blocks.push(SystemBlock {
                                 block_type: "text".to_string(),
                                 text: identity.clone(),
@@ -1617,6 +1617,28 @@ mod tests {
         )
         .with_anthropic_beta("custom-beta-1,custom-beta-2".into());
         assert_eq!(client.anthropic_beta, "custom-beta-1,custom-beta-2");
+    }
+
+    #[test]
+    fn profile_and_system_identity_builders_override_defaults() {
+        let client = AnthropicNativeClient::new(
+            "https://api.anthropic.com".into(),
+            "oat-token".into(),
+            "claude-opus-5-5".into(),
+        );
+        assert_eq!(
+            client.profile.system_identity.as_deref(),
+            Some(AnthropicNativeClient::CLAUDE_CODE_IDENTITY)
+        );
+        assert!(client.anthropic_beta.contains("claude-code-20250219"));
+
+        let custom_client = client.clone().with_system_identity(None);
+        assert!(custom_client.profile.system_identity.is_none());
+
+        let mut custom_profile = crate::claude_code::ClaudeCodeProfile::default();
+        custom_profile.cc_version = "2.1.500".into();
+        let profiled = client.with_profile(custom_profile);
+        assert_eq!(profiled.profile.cc_version, "2.1.500");
     }
 
     #[test]
