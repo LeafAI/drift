@@ -27,6 +27,7 @@ mod anthropic_compat;
 mod anthropic_native;
 mod chatgpt;
 pub mod chatgpt_auth;
+mod claude_code;
 mod concurrency_lock;
 pub mod rate_limiter;
 pub mod retry;
@@ -1051,33 +1052,7 @@ const MIN_DERIVED_MAX_TOKENS: u32 = 4096;
 
 const MAX_DERIVED_MAX_TOKENS: u32 = 32768;
 
-/// Default Anthropic-Beta header value, sourced from Claude Code's current
-/// beta feature set. Required for OAuth bearer tokens to access Sonnet-class
-/// Beta features shared by all models.
-pub(crate) const ANTHROPIC_BETA_BASE: &str = "oauth-2025-04-20,interleaved-thinking-2025-05-14,\
-    redact-thinking-2026-02-12,thinking-token-count-2026-05-13,\
-    context-management-2025-06-27,prompt-caching-scope-2026-01-05,\
-    advisor-tool-2026-03-01,cache-diagnosis-2026-04-07";
-
-/// Base + Sonnet-5 specific features.
-pub(crate) const ANTHROPIC_BETA_SONNET5: &str = "claude-code-20250219,\
-    mid-conversation-system-2026-04-07,advanced-tool-use-2025-11-20,\
-    effort-2025-11-24,extended-cache-ttl-2025-04-11";
-
-/// Base + Haiku-4-5 specific features.
-pub(crate) const ANTHROPIC_BETA_HAIKU45: &str = "structured-outputs-2025-12-15";
-
-/// Selects the beta header value based on the model name.
-pub(crate) fn anthropic_beta_for_model(model: &str) -> String {
-    let model_lower = model.to_lowercase();
-    if model_lower.contains("sonnet") {
-        format!("{},{}", ANTHROPIC_BETA_BASE, ANTHROPIC_BETA_SONNET5)
-    } else if model_lower.contains("haiku") {
-        format!("{},{}", ANTHROPIC_BETA_BASE, ANTHROPIC_BETA_HAIKU45)
-    } else {
-        ANTHROPIC_BETA_BASE.to_string()
-    }
-}
+pub(crate) use claude_code::anthropic_beta_for_model;
 
 /// Anthropic OAuth access tokens (as issued by `claude setup-token` / the
 /// Claude Code login flow) are prefixed `sk-ant-oat`, distinct from a
@@ -1246,6 +1221,20 @@ pub struct DriftProviderConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anthropic_beta: Option<String>,
 
+    /// Claude Code version advertised in `User-Agent` and
+    /// `x-anthropic-billing-header` (`cc_version=<version>`). When unset,
+    /// defaults to [`claude_code::DEFAULT_CC_VERSION`]. Only meaningful for
+    /// `provider_type: "anthropic"` with `auth_type: "bearer"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cc_version: Option<String>,
+
+    /// Claude Code entrypoint advertised in `x-anthropic-billing-header`
+    /// (`cc_entrypoint=<entrypoint>`), `X-App`, and `User-Agent`. Defaults to
+    /// `"cli"`. Only meaningful for `provider_type: "anthropic"` with
+    /// `auth_type: "bearer"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cc_entrypoint: Option<String>,
+
     /// Whether this provider's "thinking mode" requires every replayed
     /// assistant message to carry a `reasoning_content` field, even an empty
     /// one, rather than omitting it on a turn that produced no reasoning.
@@ -1389,6 +1378,8 @@ impl DriftProviderConfig {
             tls_skip_verify: false,
             auth_type: None,
             anthropic_beta: None,
+            cc_version: None,
+            cc_entrypoint: None,
             requires_reasoning_content: None,
             custom_headers: HashMap::new(),
             concurrency_key: None,
@@ -1472,6 +1463,18 @@ impl DriftProviderConfig {
     /// Sets the Anthropic-Beta header value (Anthropic OAuth provider only).
     pub fn with_anthropic_beta(mut self, beta: impl Into<String>) -> Self {
         self.anthropic_beta = Some(beta.into());
+        self
+    }
+
+    /// Sets the Claude Code version (`cc_version` in billing header and `User-Agent`).
+    pub fn with_cc_version(mut self, version: impl Into<String>) -> Self {
+        self.cc_version = Some(version.into());
+        self
+    }
+
+    /// Sets the Claude Code entrypoint (`cc_entrypoint` in billing header, `X-App`, and `User-Agent`).
+    pub fn with_cc_entrypoint(mut self, entrypoint: impl Into<String>) -> Self {
+        self.cc_entrypoint = Some(entrypoint.into());
         self
     }
 
@@ -1805,6 +1808,12 @@ impl DriftProvider {
         }
         if let Some(ref beta) = config.anthropic_beta {
             client = client.with_anthropic_beta(beta.clone());
+        }
+        if let Some(ref version) = config.cc_version {
+            client = client.with_cc_version(version.clone());
+        }
+        if let Some(ref entrypoint) = config.cc_entrypoint {
+            client = client.with_cc_entrypoint(entrypoint.clone());
         }
         if config.tls_skip_verify {
             client = client.with_tls_skip_verify(true);

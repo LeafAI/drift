@@ -1358,7 +1358,6 @@ dependencies = [
 [[package]]
 name = "drift-script"
 version = "0.1.0"
-source = "git+https://github.com/LeafAI/drift-dsl.git?rev=dc3951dad558fb0193e8514d0c8158b8cb24cbc4#dc3951dad558fb0193e8514d0c8158b8cb24cbc4"
 dependencies = [
  "futures",
  "oxc_allocator",
@@ -1417,7 +1416,6 @@ dependencies = [
 [[package]]
 name = "drift-script-stdlib"
 version = "0.1.0"
-source = "git+https://github.com/LeafAI/drift-dsl.git?rev=dc3951dad558fb0193e8514d0c8158b8cb24cbc4#dc3951dad558fb0193e8514d0c8158b8cb24cbc4"
 dependencies = [
  "drift-script",
  "glob",

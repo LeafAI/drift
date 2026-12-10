@@ -306,10 +306,10 @@ fn validate_pattern(pattern: &str) -> Result<(), PermissionError> {
     }
 }
 
-impl TryFrom<&str> for Permission {
-    type Error = PermissionError;
+impl core::str::FromStr for Permission {
+    type Err = PermissionError;
 
-    fn try_from(s: &str) -> Result<Self, Self::Error> {
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
         let parts: Vec<&str> = s.splitn(3, ':').collect();
 
         if parts.is_empty() {
@@ -381,6 +381,14 @@ impl TryFrom<&str> for Permission {
                 Err(PermissionError::UnknownType(format!("Unknown permission type: {}", other)))
             }
         }
+    }
+}
+
+impl TryFrom<&str> for Permission {
+    type Error = PermissionError;
+
+    fn try_from(s: &str) -> Result<Self, Self::Error> {
+        s.parse()
     }
 }
 

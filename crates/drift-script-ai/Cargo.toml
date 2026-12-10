@@ -3,7 +3,7 @@ name = "drift-script-ai"
 version = "0.1.0"
 edition = "2024"
 description = "AI primitive bindings for Drift Script"
-license = "Apache-2.0"
+license.workspace = true
 
 [dependencies]
 drift-script = { git = "https://github.com/LeafAI/drift-dsl.git", rev = "dc3951dad558fb0193e8514d0c8158b8cb24cbc4" }

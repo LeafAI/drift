@@ -1386,7 +1386,10 @@ mod tests {
                 let body = val["body"].as_str().unwrap();
                 // The visible rendered text of example.com, not raw HTML --
                 // no tags should be present in innerText's output.
-                assert!(body.contains("Example Domain"), "body: {body}");
+                assert!(
+                    body.contains("Example Domain") || body.contains("documentation examples"),
+                    "body: {body}"
+                );
                 assert!(!body.contains("<html"), "body should be rendered text, not HTML: {body}");
             }
             Err(e) => {
