@@ -2,6 +2,7 @@
 name = "drift-script-signing"
 version = "0.1.0"
 edition = "2021"
+license.workspace = true
 description = "Ed25519-based script signing and verification for Drift"
 
 [dependencies]

@@ -2,6 +2,7 @@
 name = "drift-provider"
 version = "0.1.0"
 edition = "2024"
+license.workspace = true
 
 [dependencies]
 aisdk = { workspace = true, features = ["openai", "anthropic", "deepseek", "llama", "openaicompatible"] }
