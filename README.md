@@ -7,6 +7,17 @@ for multi-provider LLM support (70+ providers). It also provides an
 interactive terminal chat mode and a purpose-built scripting language
 for rapidly customizing agent behavior.
 
+## Why Drift?
+
+- **Self-contained & resource-sensitive**: Single pure-Rust runtime that hosts multiple sessions in one low-memory process, with multi-consumer support so several clients (terminal, browser UI, ACP wrappers) can attach to the same live session.
+- **Provider & subscription flexibility**: Supports 70+ LLM providers—including both Claude and ChatGPT subscriptions as well as API keys—without changing client-side tools.
+- **Zero-loss Claude Code migration**: Transform existing Claude Code sessions into Drift sessions without losing conversation history or context.
+- **ACP & MCP native**: Speaks ACP over stdio or WebSocket (`drift acp`) and connects to external MCP servers out of the box, making it straightforward for ACP wrappers and editors to integrate.
+- **Pluggable `/input` channels**: Embed external input streams with `/input <cmd> [args]` (for example `/input whisper serve ...` for voice/mic interaction), turning any line-oriented stdout into live session turns.
+- **4-tier scoped memory**: Separate `system`, `user`, `project`, and `session` memory levels give fine-grained, user-friendly control over what is remembered and prioritized.
+- **Symlink-friendly skills & cross-model `delegate`**: Manage shared skills via symlinks under `~/.agents/skills/` (`ln -s ...`) instead of copy-pasting, and use the built-in `delegate` tool to run sub-agent sessions on different models.
+- **Kernel sandboxing & deterministic workflows**: Linux worker self-confinement (`Landlock`, `seccomp`, capabilities), YAML workflow loops with explicit termination and human-in-the-loop approval, and Ed25519-signed `.drift` scripts.
+
 ## Architecture
 
 ```
