@@ -1,5 +1,8 @@
 # 🌊 🌊 🌊 Drift About
 
+[![CI](https://github.com/LeafAI/drift/actions/workflows/ci.yml/badge.svg)](https://github.com/LeafAI/drift/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 A composable AI agent framework built in pure Rust. Drift runs as an
 [ACP (Agent Client Protocol)](https://github.com/agentclientprotocol)
 agent over stdio, using [aisdk.rs](https://github.com/jonaskahn/aisdk.rs)
@@ -86,7 +89,15 @@ environment variables, or `~/.drift/config.yaml`.
 
 - Rust toolchain (edition 2024)
 
-### Build
+### Install & Build
+
+Install directly with Cargo:
+
+```bash
+cargo install --git https://github.com/LeafAI/drift drift
+```
+
+Or build from source:
 
 ```bash
 cargo build --release
@@ -320,6 +331,16 @@ Session data is stored at `~/.drift/` with project-specific directories:
 Nightly `.deb` packages for Linux (x86\_64 and aarch64) are built daily
 via GitHub Actions and published as a rolling `nightly` release. Only
 the latest nightly build is kept — previous builds are replaced automatically.
+
+## Documentation
+
+- [BUILD.md](BUILD.md) — Cargo features, build recipes, and test guide
+- [USAGE.md](USAGE.md) — Detailed CLI, ACP, session, and configuration guide
+- [API.md](API.md) — ACP JSON-RPC & HTTP/WebSocket API reference
+- [DRIFT-SCRIPT.md](DRIFT-SCRIPT.md) — Drift Script language and AI bindings
+- [FEATURES.md](FEATURES.md) — Supported features and runtime architecture
+- [CONTRIBUTING.md](CONTRIBUTING.md) — Development workflow and code style
+- [SECURITY.md](SECURITY.md) — Private vulnerability reporting
 
 ## License
 

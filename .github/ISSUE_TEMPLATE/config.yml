@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Questions & Ideas (GitHub Discussions)
+    url: https://github.com/LeafAI/drift/discussions
+    about: Ask questions, share `.drift` scripts or workflows, and discuss ideas.
+  - name: Security Vulnerability (Private Report)
+    url: https://github.com/LeafAI/drift/security/advisories/new
+    about: Report security issues privately — do not open public issues for vulnerabilities.
