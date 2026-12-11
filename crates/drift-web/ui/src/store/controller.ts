@@ -7,7 +7,7 @@
  * fake socket and a fake clock.
  */
 
-import { AcpClient, type PermissionRequest, type PermissionOutcome, type ProviderListResult, type ProviderSetInput } from "../acp/client";
+import { AcpClient, type ListDirResult, type PermissionRequest, type PermissionOutcome, type ProviderListResult, type ProviderSetInput, type ReadFileResult } from "../acp/client";
 import type { AuthApi, LoginResult, Probe } from "../auth/api";
 import { settledText } from "../approval/model";
 import type { OpenSocket } from "../acp/socket";
@@ -568,6 +568,14 @@ export class Controller {
   select(id: string): void {
     if (this.store.get().app.activeId === id && this.store.get().app.open[id]) return;
     void this.load(id);
+  }
+
+  async listDir(sessionId: string, path = ""): Promise<ListDirResult> {
+    return this.requireClient().listDir(sessionId, path);
+  }
+
+  async readFile(sessionId: string, path: string): Promise<ReadFileResult> {
+    return this.requireClient().readFile(sessionId, path);
   }
 
   // ---- plumbing -------------------------------------------------------------------------

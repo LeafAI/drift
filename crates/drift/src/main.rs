@@ -48,6 +48,7 @@ mod usage;
 mod usage_diagnostics;
 #[cfg(feature = "multiuser")]
 pub(crate) mod worker;
+pub mod workspace_files;
 pub mod ws_access;
 pub mod ws_tls;
 

@@ -1,8 +1,10 @@
-import { useMemo, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import type { ListDirResult, ReadFileResult, WorkspaceEntry } from "../acp/client";
 import { buildLedger, cumulativeDiff, displayPath, editDiff, splitPath, type FileEntry } from "../diff/ledger";
 import type { DiffResult, Fold, Line, Row } from "../diff/engine";
 import { highlightLine, languageFor } from "../diff/highlight";
 import { formatBytes, unavailableMessage } from "../diff/format";
+import { buildChangedIndex, closeFileTab, normalizeRelPath, openFileTab, type ActivePanelTab, type ChangedIndex } from "../diff/panel-tabs";
 import type { SessionState } from "../store/model";
 import { t } from "../strings";
 
@@ -89,7 +91,41 @@ function Counts({ added, removed }: { added: number; removed: number }) {
   );
 }
 
-function FileView({ entry, base }: { entry: FileEntry; base: string }) {
+function SourceLines({ path, file, loading, error }: { path: string; file?: ReadFileResult; loading: boolean; error?: string }) {
+  const language = languageFor(path);
+  if (loading && !file) return <div className="hint">{t.loadingFiles}</div>;
+  if (error) return <div className="warn" role="alert">{error}</div>;
+  if (!file) return null;
+  if (file.binary || file.content === null) return <div className="note">{t.fileBinary}</div>;
+  const lines = file.content.split(/\r?\n/);
+  return (
+    <>
+      {file.truncated && <div className="note">{t.fileTruncated}</div>}
+      <table className="diff source-table" aria-label={path}>
+        <tbody>
+          {lines.map((line, idx) => (
+            <tr key={idx} className="dl ctx">
+              <td className="no new">{idx + 1}</td>
+              <td className="code"><Code text={line} language={language} /></td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </>
+  );
+}
+
+function FileView({
+  entry,
+  base,
+  modeToggle,
+  sourceView,
+}: {
+  entry: FileEntry;
+  base: string;
+  modeToggle?: ReactNode;
+  sourceView?: ReactNode;
+}) {
   // -1 means "all edits combined"; otherwise the index of one edit.
   const [which, setWhich] = useState(-1);
   const language = languageFor(entry.path);
@@ -105,75 +141,483 @@ function FileView({ entry, base }: { entry: FileEntry; base: string }) {
         <span className="fdir">{dir}</span>
         {entry.created && <span className="badge">{t.newFile}</span>}
         <Counts added={combined.added} removed={combined.removed} />
+        {modeToggle}
       </header>
 
-      {entry.gaps.length > 0 && <div className="warn" role="note">{t.chainBroken}</div>}
+      {sourceView ?? (
+        <>
+          {entry.gaps.length > 0 && <div className="warn" role="note">{t.chainBroken}</div>}
 
-      {entry.edits.length > 1 && (
-        <div className="edits" role="tablist" aria-label={t.edits(entry.edits.length)}>
-          <button type="button" role="tab" aria-selected={which === -1} className={which === -1 ? "on" : undefined} onClick={() => setWhich(-1)}>
-            {t.allEdits}
-          </button>
-          {entry.edits.map((e, i) => (
-            <button key={e.seq} type="button" role="tab" aria-selected={which === i} className={which === i ? "on" : undefined} onClick={() => setWhich(i)}>
-              {t.editN(i + 1)}
-            </button>
+          {entry.edits.length > 1 && (
+            <div className="edits" role="tablist" aria-label={t.edits(entry.edits.length)}>
+              <button type="button" role="tab" aria-selected={which === -1} className={which === -1 ? "on" : undefined} onClick={() => setWhich(-1)}>
+                {t.allEdits}
+              </button>
+              {entry.edits.map((e, i) => (
+                <button key={e.seq} type="button" role="tab" aria-selected={which === i} className={which === i ? "on" : undefined} onClick={() => setWhich(i)}>
+                  {t.editN(i + 1)}
+                </button>
+              ))}
+            </div>
+          )}
+
+          {entry.withheld.map((w) => (
+            <div key={w.seq} className="note">
+              {t.tooLargeToDiff(w.oldBytes === null ? "—" : formatBytes(w.oldBytes), formatBytes(w.newBytes))}
+            </div>
           ))}
-        </div>
+
+          {entry.edits.length > 0 && <Result result={single ?? combined.cumulative!} language={language} />}
+        </>
       )}
-
-      {entry.withheld.map((w) => (
-        <div key={w.seq} className="note">
-          {t.tooLargeToDiff(w.oldBytes === null ? "—" : formatBytes(w.oldBytes), formatBytes(w.newBytes))}
-        </div>
-      ))}
-
-      {entry.edits.length > 0 && <Result result={single ?? combined.cumulative!} language={language} />}
     </section>
   );
 }
 
-export function DiffPanel({ session, base, onClose, resizer }: { session: SessionState; base: string; onClose(): void; resizer?: ReactNode }) {
+interface DirCacheState {
+  readonly entries: readonly WorkspaceEntry[];
+  readonly loading: boolean;
+  readonly error?: string;
+  readonly truncated: boolean;
+}
+
+interface FileCacheState {
+  readonly data?: ReadFileResult;
+  readonly loading: boolean;
+  readonly error?: string;
+}
+
+function FolderNodes({
+  dirPath,
+  dirs,
+  expanded,
+  changedIndex,
+  activeFilePath,
+  onToggleDir,
+  onOpenFile,
+}: {
+  dirPath: string;
+  dirs: Readonly<Record<string, DirCacheState>>;
+  expanded: Readonly<Record<string, boolean>>;
+  changedIndex: ChangedIndex;
+  activeFilePath: string | null;
+  onToggleDir(path: string): void;
+  onOpenFile(path: string): void;
+}) {
+  const state = dirs[dirPath];
+  if (!state) return null;
+  if (state.loading && state.entries.length === 0) {
+    return <div className="ftree-status">{t.loadingFiles}</div>;
+  }
+  if (state.error) {
+    return <div className="ftree-status warn">{state.error}</div>;
+  }
+  if (state.entries.length === 0) {
+    return <div className="ftree-status">{t.emptyFolder}</div>;
+  }
+
+  return (
+    <ul className="ftree-group" role={dirPath === "" ? "tree" : "group"}>
+      {state.entries.map((entry) => {
+        if (entry.isDir) {
+          const isOpen = !!expanded[entry.path];
+          const hasChanges = changedIndex.changedDirs.has(entry.path);
+          return (
+            <li key={entry.path} role="treeitem" aria-expanded={isOpen}>
+              <button
+                type="button"
+                className={`ftree-row is-dir${hasChanges ? " has-changes" : ""}`}
+                onClick={() => onToggleDir(entry.path)}
+                title={entry.path}
+              >
+                <span className="ftree-chev" aria-hidden="true">{isOpen ? "▾" : "▸"}</span>
+                <span className="ftree-name">{entry.name}</span>
+                {hasChanges && <span className="ftree-dot" aria-hidden="true" />}
+              </button>
+              {isOpen && (
+                <FolderNodes
+                  dirPath={entry.path}
+                  dirs={dirs}
+                  expanded={expanded}
+                  changedIndex={changedIndex}
+                  activeFilePath={activeFilePath}
+                  onToggleDir={onToggleDir}
+                  onOpenFile={onOpenFile}
+                />
+              )}
+            </li>
+          );
+        }
+
+        const changed = changedIndex.byPath.get(entry.path);
+        const diff = changed ? cumulativeDiff(changed) : null;
+        const isSelected = activeFilePath === entry.path;
+        return (
+          <li key={entry.path} role="treeitem">
+            <button
+              type="button"
+              className={`ftree-row is-file${changed ? " changed" : ""}${isSelected ? " active" : ""}`}
+              onClick={() => onOpenFile(entry.path)}
+              title={entry.path}
+              data-workspace-file={entry.path}
+            >
+              <span className="ftree-chev" aria-hidden="true" />
+              <span className="ftree-name">{entry.name}</span>
+              {changed && (
+                <span className={`fbadge ${changed.created ? "added" : "modified"}`}>
+                  {changed.created ? t.addedBadge : t.modifiedBadge}
+                </span>
+              )}
+              {diff && <Counts added={diff.added} removed={diff.removed} />}
+            </button>
+          </li>
+        );
+      })}
+      {state.truncated && <li className="ftree-status">{t.filesTruncated}</li>}
+    </ul>
+  );
+}
+
+export function DiffPanel({
+  session,
+  base,
+  onClose,
+  onListDir,
+  onReadFile,
+  resizer,
+}: {
+  session: SessionState;
+  base: string;
+  onClose(): void;
+  onListDir?: (path?: string) => Promise<ListDirResult>;
+  onReadFile?: (path: string) => Promise<ReadFileResult>;
+  resizer?: ReactNode;
+}) {
   const ledger = useLedger(session);
-  const [only, setOnly] = useState<string | null>(null);
-  const shown = only ? ledger.files.filter((f) => f.path === only) : ledger.files;
+  const [activeTab, setActiveTab] = useState<ActivePanelTab>({ kind: "changes" });
+  const [openTabs, setOpenTabs] = useState<string[]>([]);
+  const [workspaceRoot, setWorkspaceRoot] = useState<string>(base);
+  const [dirs, setDirs] = useState<Record<string, DirCacheState>>({});
+  const [expanded, setExpanded] = useState<Record<string, boolean>>({});
+  const [fileCache, setFileCache] = useState<Record<string, FileCacheState>>({});
+  const [fileViewMode, setFileViewMode] = useState<Record<string, "diff" | "source">>({});
+
+  // Reset per-session tabs and directory/file caches when switching sessions.
+  useEffect(() => {
+    setActiveTab({ kind: "changes" });
+    setOpenTabs([]);
+    setWorkspaceRoot(base);
+    setDirs({});
+    setExpanded({});
+    setFileCache({});
+    setFileViewMode({});
+  }, [session.id, base]);
+
+  const effectiveBase = workspaceRoot || base;
+  const changedIndex = useMemo(() => buildChangedIndex(ledger.files, effectiveBase), [ledger.files, effectiveBase]);
+
   const totals = useMemo(
-    () => ledger.files.reduce((acc, f) => {
-      const d = cumulativeDiff(f);
-      return { added: acc.added + d.added, removed: acc.removed + d.removed };
-    }, { added: 0, removed: 0 }),
+    () =>
+      ledger.files.reduce(
+        (acc, f) => {
+          const d = cumulativeDiff(f);
+          return { added: acc.added + d.added, removed: acc.removed + d.removed };
+        },
+        { added: 0, removed: 0 },
+      ),
     [ledger],
   );
+
+  const loadDir = useCallback(
+    async (dirPath = "") => {
+      if (!onListDir) return;
+      setDirs((prev) => ({
+        ...prev,
+        [dirPath]: {
+          entries: prev[dirPath]?.entries ?? [],
+          loading: true,
+          truncated: prev[dirPath]?.truncated ?? false,
+        },
+      }));
+      try {
+        const res = await onListDir(dirPath);
+        if (res.root) setWorkspaceRoot(res.root);
+        setDirs((prev) => ({
+          ...prev,
+          [dirPath]: { entries: res.entries, loading: false, truncated: res.truncated },
+        }));
+      } catch (e) {
+        setDirs((prev) => ({
+          ...prev,
+          [dirPath]: {
+            entries: prev[dirPath]?.entries ?? [],
+            loading: false,
+            error: e instanceof Error ? e.message : String(e),
+            truncated: false,
+          },
+        }));
+      }
+    },
+    [onListDir],
+  );
+
+  const loadFile = useCallback(
+    async (relPath: string) => {
+      if (!onReadFile) return;
+      setFileCache((prev) => ({
+        ...prev,
+        [relPath]: { data: prev[relPath]?.data, loading: true },
+      }));
+      try {
+        const data = await onReadFile(relPath);
+        setFileCache((prev) => ({ ...prev, [relPath]: { data, loading: false } }));
+      } catch (e) {
+        setFileCache((prev) => ({
+          ...prev,
+          [relPath]: { loading: false, error: e instanceof Error ? e.message : String(e) },
+        }));
+      }
+    },
+    [onReadFile],
+  );
+
+  // Load the root directory when opening the Files tab for the first time.
+  useEffect(() => {
+    if (activeTab.kind === "files" && !dirs[""]) {
+      void loadDir("");
+    }
+  }, [activeTab.kind, dirs, loadDir]);
+
+  // Load file content when viewing an unchanged file or switching a changed file to Source view.
+  useEffect(() => {
+    if (activeTab.kind !== "file") return;
+    const path = activeTab.path;
+    const hasDiff = changedIndex.byPath.has(path);
+    const mode = fileViewMode[path] ?? (hasDiff ? "diff" : "source");
+    if (mode === "source" && !fileCache[path] && onReadFile) {
+      void loadFile(path);
+    }
+  }, [activeTab, changedIndex, fileViewMode, fileCache, loadFile, onReadFile]);
+
+  const openTab = useCallback((path: string) => {
+    setOpenTabs((prev) => openFileTab(prev, path));
+    setActiveTab({ kind: "file", path });
+  }, []);
+
+  const closeTab = useCallback(
+    (path: string) => {
+      setOpenTabs((prev) => {
+        const res = closeFileTab(prev, activeTab, path);
+        setActiveTab(res.activeTab);
+        return res.openTabs;
+      });
+    },
+    [activeTab],
+  );
+
+  const toggleDir = useCallback(
+    (dirPath: string) => {
+      setExpanded((prev) => {
+        const nextOpen = !prev[dirPath];
+        if (nextOpen && !dirs[dirPath]) {
+          void loadDir(dirPath);
+        }
+        return { ...prev, [dirPath]: nextOpen };
+      });
+    },
+    [dirs, loadDir],
+  );
+
+  const refreshTree = useCallback(() => {
+    void loadDir("");
+    for (const [dirPath, isOpen] of Object.entries(expanded)) {
+      if (isOpen && dirPath !== "") {
+        void loadDir(dirPath);
+      }
+    }
+  }, [expanded, loadDir]);
+
+  const activeFilePath = activeTab.kind === "file" ? activeTab.path : null;
 
   return (
     <aside className="changes" aria-label={t.changes}>
       {resizer}
       <header className="ctop">
-        <strong>{t.changes}</strong>
-        {ledger.files.length > 0 && <span className="muted">{t.filesChanged(ledger.files.length)}</span>}
-        {ledger.files.length > 0 && <Counts added={totals.added} removed={totals.removed} />}
+        <div className="ptabs" role="tablist" aria-label={t.changes}>
+          <button
+            type="button"
+            role="tab"
+            className={`ptab-fixed${activeTab.kind === "changes" ? " on" : ""}`}
+            aria-selected={activeTab.kind === "changes"}
+            onClick={() => setActiveTab({ kind: "changes" })}
+          >
+            <span>{t.changes}</span>
+            {ledger.files.length > 0 && <span className="ptab-count">{ledger.files.length}</span>}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            className={`ptab-fixed${activeTab.kind === "files" ? " on" : ""}`}
+            aria-selected={activeTab.kind === "files"}
+            onClick={() => setActiveTab({ kind: "files" })}
+          >
+            <span>{t.filesTab}</span>
+          </button>
+          {openTabs.map((path) => {
+            const { name } = splitPath(path);
+            const isActive = activeTab.kind === "file" && activeTab.path === path;
+            const isChanged = changedIndex.byPath.has(path);
+            return (
+              <div key={path} className={`ptab${isActive ? " on" : ""}${isChanged ? " changed" : ""}`}>
+                <button
+                  type="button"
+                  role="tab"
+                  className="ptab-btn"
+                  aria-selected={isActive}
+                  title={path}
+                  onClick={() => setActiveTab({ kind: "file", path })}
+                >
+                  {isChanged && <span className="ptab-dot" aria-hidden="true" />}
+                  <span className="ptab-name">{name}</span>
+                </button>
+                <button
+                  type="button"
+                  className="ptab-close"
+                  aria-label={t.closeTab(name)}
+                  onClick={() => closeTab(path)}
+                >
+                  ×
+                </button>
+              </div>
+            );
+          })}
+        </div>
         <button type="button" className="close" aria-label={t.closePanel} onClick={onClose}>×</button>
       </header>
-      {ledger.files.length === 0 && <div className="hint">{t.noChanges}</div>}
-      {ledger.files.length > 0 && (
+
+      {activeTab.kind === "changes" && (
+        <>
+          {ledger.files.length === 0 && <div className="hint">{t.noChanges}</div>}
+          {ledger.files.length > 0 && (
+            <div className="cbody">
+              <div className="csum">
+                <span className="muted">{t.filesChanged(ledger.files.length)}</span>
+                <Counts added={totals.added} removed={totals.removed} />
+              </div>
+              <ul className="tree" aria-label="Changed files">
+                {ledger.files.map((f) => {
+                  const d = cumulativeDiff(f);
+                  const rel = normalizeRelPath(f.path, effectiveBase);
+                  const { name } = splitPath(rel);
+                  return (
+                    <li key={f.path}>
+                      <button type="button" title={rel} onClick={() => openTab(rel)} data-file={f.path}>
+                        <span className="n">{name}</span>
+                        <Counts added={d.added} removed={d.removed} />
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+              <div className="files">
+                {ledger.files.map((f) => <FileView key={f.path} entry={f} base={effectiveBase} />)}
+              </div>
+            </div>
+          )}
+        </>
+      )}
+
+      {activeTab.kind === "files" && (
         <div className="cbody">
-          <ul className="tree" aria-label="Changed files">
-            {ledger.files.map((f) => {
-              const d = cumulativeDiff(f);
-              const { name } = splitPath(f.path);
-              return (
-                <li key={f.path} className={only === f.path ? "on" : undefined}>
-                  <button type="button" title={f.path} onClick={() => setOnly(only === f.path ? null : f.path)} data-file={f.path}>
-                    <span className="n">{name}</span>
-                    <Counts added={d.added} removed={d.removed} />
-                  </button>
-                </li>
-              );
-            })}
-          </ul>
-          <div className="files">
-            {shown.map((f) => <FileView key={f.path} entry={f} base={base} />)}
+          <div className="ftoolbar">
+            <span className="froot" title={effectiveBase}>
+              {splitPath(effectiveBase).name || effectiveBase || "."}
+            </span>
+            <button
+              type="button"
+              className="frefresh"
+              aria-label={t.refreshFiles}
+              title={t.refreshFiles}
+              onClick={refreshTree}
+            >
+              ↻
+            </button>
           </div>
+          <div className="ftree-scroll">
+            <FolderNodes
+              dirPath=""
+              dirs={dirs}
+              expanded={expanded}
+              changedIndex={changedIndex}
+              activeFilePath={activeFilePath}
+              onToggleDir={toggleDir}
+              onOpenFile={openTab}
+            />
+          </div>
+        </div>
+      )}
+
+      {activeTab.kind === "file" && (
+        <div className="files">
+          {(() => {
+            const path = activeTab.path;
+            const changed = changedIndex.byPath.get(path);
+            const cached = fileCache[path];
+            if (changed) {
+              const mode = fileViewMode[path] ?? "diff";
+              const toggle = onReadFile ? (
+                <div className="view-mode">
+                  <button
+                    type="button"
+                    className={mode === "diff" ? "on" : undefined}
+                    onClick={() => setFileViewMode((prev) => ({ ...prev, [path]: "diff" }))}
+                  >
+                    {t.diffView}
+                  </button>
+                  <button
+                    type="button"
+                    className={mode === "source" ? "on" : undefined}
+                    onClick={() => setFileViewMode((prev) => ({ ...prev, [path]: "source" }))}
+                  >
+                    {t.sourceView}
+                  </button>
+                </div>
+              ) : undefined;
+              return (
+                <FileView
+                  key={changed.path}
+                  entry={changed}
+                  base={effectiveBase}
+                  modeToggle={toggle}
+                  sourceView={
+                    mode === "source" ? (
+                      <SourceLines
+                        path={path}
+                        file={cached?.data}
+                        loading={cached?.loading ?? false}
+                        error={cached?.error}
+                      />
+                    ) : undefined
+                  }
+                />
+              );
+            }
+            const { dir, name } = splitPath(path);
+            return (
+              <section className="file" data-path={path}>
+                <header>
+                  <span className="fname">{name}</span>
+                  <span className="fdir">{dir}</span>
+                </header>
+                <SourceLines
+                  path={path}
+                  file={cached?.data}
+                  loading={cached?.loading ?? false}
+                  error={cached?.error}
+                />
+              </section>
+            );
+          })()}
         </div>
       )}
     </aside>

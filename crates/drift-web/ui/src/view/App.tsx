@@ -175,6 +175,8 @@ export function App({ controller }: { controller: Controller }) {
           session={session}
           base={baseOf(session.id, app.sessions)}
           onClose={() => setPanelOpen(false)}
+          onListDir={(path) => controller.listDir(session.id, path)}
+          onReadFile={(path) => controller.readFile(session.id, path)}
           resizer={
             <ResizeHandle
               side="right"

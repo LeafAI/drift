@@ -183,9 +183,51 @@ button { cursor: pointer; }
 .toggle:hover { border-color: var(--line-strong); }
 .toggle[aria-pressed="true"] { background: var(--user); border-color: var(--line-strong); }
 .changes { position: relative; border-left: 1px solid var(--line); background: var(--bg); display: flex; flex-direction: column; min-width: 0; min-height: 0; }
-.ctop { display: flex; align-items: center; gap: 10px; min-height: 52px; padding: 9px 14px; border-bottom: 1px solid var(--line); font-size: 13px; background: var(--bg); }
-.ctop .close { margin-left: auto; border: 0; background: transparent; font-size: 18px; line-height: 1; color: var(--muted); padding: 2px 6px; border-radius: 6px; }
+.ctop { display: flex; align-items: center; gap: 6px; min-height: 52px; padding: 6px 10px; border-bottom: 1px solid var(--line); font-size: 13px; background: var(--bg); }
+.ctop .close { margin-left: auto; flex-shrink: 0; border: 0; background: transparent; font-size: 18px; line-height: 1; color: var(--muted); padding: 2px 6px; border-radius: 6px; }
 .ctop .close:hover { background: var(--hover); color: var(--text); }
+.ptabs { display: flex; align-items: center; gap: 4px; flex: 1; min-width: 0; overflow-x: auto; scrollbar-width: none; }
+.ptabs::-webkit-scrollbar { display: none; }
+.ptab-fixed { display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0; padding: 5px 10px; border: 1px solid transparent; border-radius: 7px; background: transparent; color: var(--muted); font-size: 12.5px; font-weight: 500; transition: background-color 0.15s, color 0.15s, border-color 0.15s; }
+.ptab-fixed:hover:not(.on) { color: var(--text); background: var(--hover); }
+.ptab-fixed.on { background: var(--elevated); color: var(--text); border-color: var(--line); font-weight: 600; box-shadow: var(--shadow-sm); }
+.ptab-count { font-size: 11px; padding: 0 5px; border-radius: 999px; background: var(--panel); color: var(--muted); border: 1px solid var(--line); }
+.ptab { display: inline-flex; align-items: center; flex-shrink: 0; max-width: 170px; border: 1px solid transparent; border-radius: 7px; background: transparent; color: var(--muted); transition: background-color 0.15s, border-color 0.15s, color 0.15s; }
+.ptab:hover:not(.on) { background: var(--hover); color: var(--text); }
+.ptab.on { background: var(--elevated); color: var(--text); border-color: var(--line); box-shadow: var(--shadow-sm); }
+.ptab-btn { display: inline-flex; align-items: center; gap: 5px; min-width: 0; border: 0; background: transparent; padding: 5px 4px 5px 9px; font-size: 12.5px; color: inherit; font-weight: inherit; }
+.ptab.on .ptab-btn { font-weight: 600; }
+.ptab-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ptab-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); flex-shrink: 0; }
+.ptab-close { border: 0; background: transparent; color: var(--muted); font-size: 14px; line-height: 1; padding: 3px 6px 3px 2px; border-radius: 5px; }
+.ptab-close:hover { color: var(--text); }
+.csum { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 12px; border-bottom: 1px solid var(--line); background: var(--bg); font-size: 12px; }
+.ftoolbar { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 7px 12px; border-bottom: 1px solid var(--line); background: var(--panel); font-size: 12px; }
+.froot { font-weight: 600; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.frefresh { border: 1px solid var(--line); background: var(--elevated); color: var(--muted); border-radius: 6px; padding: 2px 7px; font-size: 12px; line-height: 1.3; }
+.frefresh:hover { color: var(--text); border-color: var(--line-strong); }
+.ftree-scroll { flex: 1; min-height: 0; overflow: auto; padding: 6px 6px 14px; }
+.ftree-group { list-style: none; margin: 0; padding: 0 0 0 14px; }
+.ftree-scroll > .ftree-group { padding-left: 0; }
+.ftree-row { display: flex; align-items: center; gap: 5px; width: 100%; border: 0; background: transparent; padding: 4px 8px; border-radius: 6px; text-align: left; font-size: 13px; color: var(--text); }
+.ftree-row:hover { background: var(--hover); }
+.ftree-row.active { background: var(--user); }
+.ftree-row.is-dir { color: var(--text); font-weight: 500; }
+.ftree-row.has-changes .ftree-name { color: var(--accent); }
+.ftree-row.changed { background: color-mix(in srgb, var(--accent) 10%, transparent); }
+.ftree-row.changed:hover, .ftree-row.changed.active { background: color-mix(in srgb, var(--accent) 18%, transparent); }
+.ftree-row.changed .ftree-name { color: var(--accent); font-weight: 600; }
+.ftree-chev { width: 12px; text-align: center; color: var(--muted); font-size: 11px; flex-shrink: 0; }
+.ftree-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ftree-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); flex-shrink: 0; }
+.fbadge { font-size: 10px; font-weight: 700; padding: 0 5px; border-radius: 4px; border: 1px solid currentColor; line-height: 1.4; flex-shrink: 0; }
+.fbadge.modified { color: var(--accent); }
+.fbadge.added { color: var(--ok); }
+.ftree-status { padding: 6px 10px; font-size: 12px; color: var(--muted); }
+.ftree-status.warn { color: var(--warn); }
+.view-mode { display: inline-flex; gap: 2px; padding: 2px; border: 1px solid var(--line); border-radius: 7px; background: var(--bg); margin-left: 6px; }
+.view-mode button { border: 0; background: transparent; color: var(--muted); font-size: 11.5px; padding: 2px 7px; border-radius: 5px; }
+.view-mode button.on { background: var(--elevated); color: var(--text); font-weight: 600; box-shadow: var(--shadow-sm); }
 .muted { color: var(--muted); }
 .counts { font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; white-space: nowrap; }
 .plus { color: var(--ok); }

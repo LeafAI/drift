@@ -71,6 +71,28 @@ export interface ConfiguredProvider {
   readonly isDefault: boolean;
 }
 
+export interface WorkspaceEntry {
+  readonly name: string;
+  readonly path: string;
+  readonly isDir: boolean;
+  readonly size?: number;
+}
+
+export interface ListDirResult {
+  readonly root: string;
+  readonly path: string;
+  readonly entries: readonly WorkspaceEntry[];
+  readonly truncated: boolean;
+}
+
+export interface ReadFileResult {
+  readonly path: string;
+  readonly binary: boolean;
+  readonly truncated: boolean;
+  readonly size: number;
+  readonly content: string | null;
+}
+
 export interface ActiveProviderInfo {
   readonly providerName?: string | null;
   readonly providerType?: string;
@@ -205,6 +227,40 @@ export class AcpClient {
 
   async deleteSession(sessionId: string): Promise<void> {
     await this.rpc.request("session/delete", { sessionId });
+  }
+
+  async listDir(sessionId: string, path = ""): Promise<ListDirResult> {
+    const r = await this.rpc.request("workspace/list_dir", { sessionId, path });
+    if (!isRecord(r)) throw new Error("malformed workspace/list_dir response");
+    const rawEntries = Array.isArray(r.entries) ? r.entries : [];
+    const entries: WorkspaceEntry[] = [];
+    for (const e of rawEntries) {
+      if (!isRecord(e) || typeof e.name !== "string" || typeof e.path !== "string") continue;
+      entries.push({
+        name: e.name,
+        path: e.path,
+        isDir: e.isDir === true,
+        ...(typeof e.size === "number" ? { size: e.size } : {}),
+      });
+    }
+    return {
+      root: typeof r.root === "string" ? r.root : "",
+      path: typeof r.path === "string" ? r.path : "",
+      entries,
+      truncated: r.truncated === true,
+    };
+  }
+
+  async readFile(sessionId: string, path: string): Promise<ReadFileResult> {
+    const r = await this.rpc.request("workspace/read_file", { sessionId, path });
+    if (!isRecord(r)) throw new Error("malformed workspace/read_file response");
+    return {
+      path: typeof r.path === "string" ? r.path : path,
+      binary: r.binary === true,
+      truncated: r.truncated === true,
+      size: typeof r.size === "number" ? r.size : 0,
+      content: typeof r.content === "string" ? r.content : null,
+    };
   }
 
   // ---- inbound -----------------------------------------------------------------
