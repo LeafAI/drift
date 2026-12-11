@@ -50,6 +50,7 @@ mod usage_diagnostics;
 pub(crate) mod worker;
 pub mod workspace_files;
 pub mod ws_access;
+pub mod ws_forward;
 pub mod ws_tls;
 
 use acp_server::AcpServer;
@@ -456,6 +457,39 @@ pub(crate) struct AcpArgs {
     /// no `Origin` header (non-browser clients) are always accepted.
     #[arg(long, value_name = "ORIGIN", value_delimiter = ',', requires = "listen")]
     allow_origin: Vec<String>,
+
+    /// SSH destination (`user@host` or SSH config alias) for an optional
+    /// outbound reverse port forward exposing `--listen` on a trusted relay
+    /// host. Requires `web-auth` login to be configured. Overrides
+    /// `web.forward.host` and enables forwarding even if `web.forward.enabled`
+    /// is false.
+    #[arg(long, value_name = "USER@HOST", requires = "listen")]
+    forward_host: Option<String>,
+
+    /// Remote port to bind on the relay host for `--forward-host` (or
+    /// `web.forward`). Overrides `web.forward.remote_port`.
+    #[arg(long, value_name = "PORT", requires = "listen")]
+    forward_port: Option<u16>,
+
+    /// Bind address on the relay host for the forwarded port (default:
+    /// `127.0.0.1`). Overrides `web.forward.remote_bind`.
+    #[arg(long, value_name = "IP", requires = "listen")]
+    forward_bind: Option<String>,
+
+    /// Optional SSH port on the relay host. Overrides `web.forward.ssh_port`.
+    #[arg(long, value_name = "PORT", requires = "listen")]
+    forward_ssh_port: Option<u16>,
+
+    /// Optional SSH private key file (`-i`) for the reverse port forward.
+    /// Overrides `web.forward.identity_file`.
+    #[arg(long, value_name = "FILE", requires = "listen")]
+    forward_identity: Option<std::path::PathBuf>,
+
+    /// Optional SSH agent Unix socket (`SSH_AUTH_SOCK`) for the reverse port
+    /// forward so keys are signed by the agent instead of read from disk.
+    /// Overrides `web.forward.agent_socket`.
+    #[arg(long, value_name = "SOCK", requires = "listen")]
+    forward_agent_socket: Option<std::path::PathBuf>,
 }
 
 #[derive(Parser, Debug)]
@@ -988,7 +1022,26 @@ async fn serve_transports(
                 addr
             );
             let serve_options = build_serve_options(addr, args, cfg)?;
-            tokio::try_join!(
+            let forward_cli = ws_forward::ForwardCliOptions {
+                host: args.forward_host.clone(),
+                remote_port: args.forward_port,
+                remote_bind: args.forward_bind.clone(),
+                ssh_port: args.forward_ssh_port,
+                identity_file: args.forward_identity.clone(),
+                agent_socket: args.forward_agent_socket.clone(),
+            };
+            let forward_spec = ws_forward::resolve_forward_spec(
+                addr,
+                &forward_cli,
+                cfg.web.forward.as_ref(),
+                serve_options.gate.is_some(),
+            )?;
+            let forward_stop = tokio_util::sync::CancellationToken::new();
+            let forward_task = forward_spec.map(|spec| {
+                let stop = forward_stop.clone();
+                tokio::spawn(ws_forward::run(spec, stop))
+            });
+            let result = tokio::try_join!(
                 async { server.run().await.map_err(|e| format!("stdio transport error: {}", e)) },
                 async {
                     server
@@ -996,7 +1049,12 @@ async fn serve_transports(
                         .await
                         .map_err(|e| format!("WebSocket transport error: {}", e))
                 },
-            )?;
+            );
+            forward_stop.cancel();
+            if let Some(task) = forward_task {
+                let _ = task.await;
+            }
+            result?;
         }
         None => {
             tracing::info!("ACP server created, starting stdio transport...");
@@ -1049,7 +1107,9 @@ pub(crate) fn build_browser_serve_options(
     args: &BrowserOptions<'_>,
     cfg: &config::DriftConfig,
 ) -> Result<acp_ws::ServeOptions, String> {
-    let trusted_proxies = ws_access::TrustedProxies::parse(args.trust_proxy)
+    let trust_proxy_entries =
+        if args.trust_proxy.is_empty() { cfg.web.trust_proxy.as_slice() } else { args.trust_proxy };
+    let trusted_proxies = ws_access::TrustedProxies::parse(trust_proxy_entries)
         .map_err(|e| format!("--trust-proxy: {e}"))?;
 
     let tls_source = if let (Some(cert), Some(key)) = (args.tls_cert, args.tls_key) {
@@ -1100,7 +1160,8 @@ pub(crate) fn build_browser_serve_options(
         eprintln!("warning: {warning}");
     }
 
-    Ok(acp_ws::ServeOptions {
+        let audit_log = dirs::home_dir().map(|h| h.join(".drift").join("audit.log"));
+        Ok(acp_ws::ServeOptions {
         addr,
         secret: args.listen_secret.cloned(),
         tls,
@@ -1109,6 +1170,7 @@ pub(crate) fn build_browser_serve_options(
         keepalive: acp_ws::KeepaliveConfig::default(),
         gate,
         web,
+        audit_log,
     })
 }
 
