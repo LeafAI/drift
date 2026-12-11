@@ -1160,8 +1160,8 @@ pub(crate) fn build_browser_serve_options(
         eprintln!("warning: {warning}");
     }
 
-        let audit_log = dirs::home_dir().map(|h| h.join(".drift").join("audit.log"));
-        Ok(acp_ws::ServeOptions {
+    let audit_log = dirs::home_dir().map(|h| h.join(".drift").join("audit.log"));
+    Ok(acp_ws::ServeOptions {
         addr,
         secret: args.listen_secret.cloned(),
         tls,

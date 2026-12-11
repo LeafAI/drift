@@ -40,6 +40,7 @@ export const t = {
   sessionEnded: "Your session ended. Sign in again to continue.",
   loadingHistory: "Loading conversation…",
   emptyChat: "Send a message to start.",
+  scrollToBottom: "Scroll to bottom",
   selectOrCreate: "Select a session, or start a new one.",
   changes: "Changes",
   noChanges: "No file changes yet.",

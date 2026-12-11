@@ -89,6 +89,13 @@ export function Chat({ session, onStop }: { session: SessionState; onStop?: () =
   const end = useRef<HTMLDivElement>(null);
   const stuck = useRef(true);
   const scroller = useRef<HTMLDivElement>(null);
+  const [showScrollBottom, setShowScrollBottom] = useState(false);
+
+  // Reset scroll state when switching sessions.
+  useEffect(() => {
+    stuck.current = true;
+    setShowScrollBottom(false);
+  }, [session.id]);
 
   // Follow new output, unless the user has scrolled up to read.
   useEffect(() => {
@@ -97,14 +104,18 @@ export function Chat({ session, onStop }: { session: SessionState; onStop?: () =
 
   const groups = groupItems(session.items);
   return (
-    <div
-      className="chat"
-      ref={scroller}
-      onScroll={() => {
-        const el = scroller.current;
-        if (el) stuck.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
-      }}
-    >
+    <div className="chat-wrap">
+      <div
+        className="chat"
+        ref={scroller}
+        onScroll={() => {
+          const el = scroller.current;
+          if (!el) return;
+          const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+          stuck.current = atBottom;
+          setShowScrollBottom(!atBottom);
+        }}
+      >
       {session.replaying && session.items.length === 0 && <div className="hint">{t.loadingHistory}</div>}
       {!session.replaying && session.items.length === 0 && <div className="hint">{t.emptyChat}</div>}
       {groups.map((g) => {
@@ -135,6 +146,25 @@ export function Chat({ session, onStop }: { session: SessionState; onStop?: () =
         </div>
       )}
       <div ref={end} />
+      </div>
+      {showScrollBottom && (
+        <button
+          type="button"
+          className="scroll-bottom"
+          aria-label={t.scrollToBottom}
+          title={t.scrollToBottom}
+          onClick={() => {
+            stuck.current = true;
+            setShowScrollBottom(false);
+            end.current?.scrollIntoView({ behavior: "smooth", block: "end" });
+          }}
+        >
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+            <path d="M12 5v14" />
+            <path d="m19 12-7 7-7-7" />
+          </svg>
+        </button>
+      )}
     </div>
   );
 }

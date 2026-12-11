@@ -136,10 +136,9 @@ pub fn resolve_forward_spec(
         return Err(format!("invalid forwarding host {host:?}: must not start with '-'"));
     }
 
-    let remote_port = cli
-        .remote_port
-        .or_else(|| cfg.and_then(|c| c.remote_port))
-        .ok_or("port forwarding requires a remote port (--forward-port or web.forward.remote_port)")?;
+    let remote_port = cli.remote_port.or_else(|| cfg.and_then(|c| c.remote_port)).ok_or(
+        "port forwarding requires a remote port (--forward-port or web.forward.remote_port)",
+    )?;
     if remote_port == 0 {
         return Err("port forwarding remote_port must be between 1 and 65535".into());
     }
@@ -306,7 +305,9 @@ pub async fn run(spec: ForwardSpec, stop: CancellationToken) {
 
         let ran_for = started.elapsed();
         match wait_result {
-            Ok(status) => warn!("SSH reverse port forward exited ({status}); reconnecting in {backoff:?}"),
+            Ok(status) => {
+                warn!("SSH reverse port forward exited ({status}); reconnecting in {backoff:?}")
+            }
             Err(e) => warn!("Error waiting on ssh port forward: {e}; reconnecting in {backoff:?}"),
         }
 
@@ -464,8 +465,17 @@ mod tests {
 
     #[test]
     fn backoff_doubles_and_resets_after_stable_uptime() {
-        assert_eq!(next_backoff(Duration::from_secs(2), Duration::from_secs(5)), Duration::from_secs(4));
-        assert_eq!(next_backoff(Duration::from_secs(40), Duration::from_secs(5)), Duration::from_secs(60));
-        assert_eq!(next_backoff(Duration::from_secs(32), Duration::from_secs(60)), Duration::from_secs(2));
+        assert_eq!(
+            next_backoff(Duration::from_secs(2), Duration::from_secs(5)),
+            Duration::from_secs(4)
+        );
+        assert_eq!(
+            next_backoff(Duration::from_secs(40), Duration::from_secs(5)),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            next_backoff(Duration::from_secs(32), Duration::from_secs(60)),
+            Duration::from_secs(2)
+        );
     }
 }
