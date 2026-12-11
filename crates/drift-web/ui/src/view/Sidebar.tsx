@@ -1,18 +1,22 @@
 import { useMemo, useState } from "react";
 import type { SessionSummary } from "../acp/types";
+import type { ThemePreference } from "../lib/theme";
 import { t } from "../strings";
 
 interface Props {
   sessions: readonly SessionSummary[];
   activeId: string | null;
+  theme: ThemePreference;
+  onThemeChange(theme: ThemePreference): void;
   onSelect(id: string): void;
   onNew(): void;
+  onNewWithProvider?(): void;
   onDelete(id: string): void;
   /** Present only when the server uses logins; sign-out is an account action, so it lives here, always in reach. */
   onSignOut?: (() => void) | undefined;
 }
 
-export function Sidebar({ sessions, activeId, onSelect, onNew, onDelete, onSignOut }: Props) {
+export function Sidebar({ sessions, activeId, theme, onThemeChange, onSelect, onNew, onNewWithProvider, onDelete, onSignOut }: Props) {
   const [query, setQuery] = useState("");
   const shown = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -21,7 +25,13 @@ export function Sidebar({ sessions, activeId, onSelect, onNew, onDelete, onSignO
 
   return (
     <nav className="sidebar" aria-label="Sessions">
-      <div className="brand">{t.appName}</div>
+      <div className="brand">
+        <span className="brand-icon" aria-hidden="true">🌊</span>
+        <div className="brand-text">
+          <span className="brand-name">{t.appName}</span>
+          <span className="brand-slogan">{t.appSlogan}</span>
+        </div>
+      </div>
       <input
         className="search"
         type="search"
@@ -30,7 +40,23 @@ export function Sidebar({ sessions, activeId, onSelect, onNew, onDelete, onSignO
         value={query}
         onChange={(e) => setQuery(e.target.value)}
       />
-      <button type="button" className="new" onClick={onNew}>＋ {t.newSession}</button>
+      <div className="new-row">
+        <button type="button" className="new" onClick={onNew}>＋ {t.newSession}</button>
+        {onNewWithProvider && (
+          <button
+            type="button"
+            className="new-provider"
+            title={t.newWithProviderTitle}
+            aria-label={t.newWithProviderTitle}
+            onClick={onNewWithProvider}
+          >
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z" />
+              <circle cx="12" cy="12" r="3" />
+            </svg>
+          </button>
+        )}
+      </div>
       <div className="section">{t.recents}</div>
       <ul className="sessions">
         {shown.length === 0 && <li className="empty">{t.noSessions}</li>}
@@ -48,9 +74,51 @@ export function Sidebar({ sessions, activeId, onSelect, onNew, onDelete, onSignO
           </li>
         ))}
       </ul>
-      {onSignOut && (
-        <button type="button" className="signout" onClick={onSignOut}>{t.signOut}</button>
-      )}
+      <div className="sidebar-footer">
+        <div className="theme-switch" role="group" aria-label={t.themeLabel}>
+          <button
+            type="button"
+            className={theme === "system" ? "active" : undefined}
+            aria-pressed={theme === "system"}
+            title={t.themeSystem}
+            onClick={() => onThemeChange("system")}
+          >
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <rect x="2" y="3" width="20" height="14" rx="2" />
+              <path d="M8 21h8M12 17v4" />
+            </svg>
+            <span>{t.themeSystem}</span>
+          </button>
+          <button
+            type="button"
+            className={theme === "light" ? "active" : undefined}
+            aria-pressed={theme === "light"}
+            title={t.themeLight}
+            onClick={() => onThemeChange("light")}
+          >
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="4" />
+              <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
+            </svg>
+            <span>{t.themeLight}</span>
+          </button>
+          <button
+            type="button"
+            className={theme === "dark" ? "active" : undefined}
+            aria-pressed={theme === "dark"}
+            title={t.themeDark}
+            onClick={() => onThemeChange("dark")}
+          >
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" />
+            </svg>
+            <span>{t.themeDark}</span>
+          </button>
+        </div>
+        {onSignOut && (
+          <button type="button" className="signout" onClick={onSignOut}>{t.signOut}</button>
+        )}
+      </div>
     </nav>
   );
 }

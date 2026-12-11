@@ -64,6 +64,42 @@ export interface LoadedSession {
   readonly modes: ModeState | null;
 }
 
+export interface ConfiguredProvider {
+  readonly name: string;
+  readonly providerType: string;
+  readonly model: string;
+  readonly isDefault: boolean;
+}
+
+export interface ActiveProviderInfo {
+  readonly providerName?: string | null;
+  readonly providerType?: string;
+  readonly model: string;
+  readonly overridden: boolean;
+}
+
+export interface ProviderListResult {
+  readonly providers: readonly ConfiguredProvider[];
+  readonly defaultProvider: string | null;
+  readonly defaultModel: string;
+  readonly active: ActiveProviderInfo;
+}
+
+export type ProviderSetInput =
+  | {
+      readonly sessionId: string;
+      readonly providerName: string;
+      readonly model?: string;
+    }
+  | {
+      readonly sessionId: string;
+      readonly providerType: string;
+      readonly model: string;
+      readonly apiKey: string;
+      readonly authType?: "api-key" | "bearer";
+      readonly baseUrl?: string;
+    };
+
 export class AcpClient {
   private readonly rpc: RpcConnection;
 
@@ -128,6 +164,43 @@ export class AcpClient {
 
   async setMode(sessionId: string, modeId: string): Promise<void> {
     await this.rpc.request("session/set_mode", { sessionId, modeId });
+  }
+
+  async listProviders(sessionId?: string): Promise<ProviderListResult> {
+    const r = await this.rpc.request("provider/list", sessionId ? { sessionId } : {});
+    if (!isRecord(r)) throw new Error("malformed provider/list response");
+    const rawList = Array.isArray(r.providers) ? r.providers : [];
+    const providers: ConfiguredProvider[] = [];
+    for (const p of rawList) {
+      if (!isRecord(p) || typeof p.name !== "string") continue;
+      providers.push({
+        name: p.name,
+        providerType: typeof p.providerType === "string" ? p.providerType : p.name,
+        model: typeof p.model === "string" ? p.model : "",
+        isDefault: p.isDefault === true,
+      });
+    }
+    const rawActive = isRecord(r.active) ? r.active : {};
+    return {
+      providers,
+      defaultProvider: typeof r.defaultProvider === "string" ? r.defaultProvider : null,
+      defaultModel: typeof r.defaultModel === "string" ? r.defaultModel : "",
+      active: {
+        providerName: typeof rawActive.providerName === "string" ? rawActive.providerName : null,
+        providerType: typeof rawActive.providerType === "string" ? rawActive.providerType : undefined,
+        model: typeof rawActive.model === "string" ? rawActive.model : "",
+        overridden: rawActive.overridden === true,
+      },
+    };
+  }
+
+  async setProvider(params: ProviderSetInput): Promise<{ providerType: string; model: string }> {
+    const r = await this.rpc.request("provider/set", params);
+    if (!isRecord(r)) return { providerType: "", model: "" };
+    return {
+      providerType: typeof r.providerType === "string" ? r.providerType : "",
+      model: typeof r.model === "string" ? r.model : "",
+    };
   }
 
   async deleteSession(sessionId: string): Promise<void> {

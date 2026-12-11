@@ -80,7 +80,13 @@ export function LoginView({ reason, onSubmit }: Props) {
             .finally(() => setBusy(false));
         }}
       >
-        <h1>{t.signInTitle}</h1>
+        <div className="login-brand">
+          <span className="login-emoji" aria-hidden="true">🌊</span>
+          <div>
+            <h1>{t.signInTitle}</h1>
+            <p className="login-slogan">{t.appSlogan}</p>
+          </div>
+        </div>
         <p className="why">{reasonText(reason)}</p>
         <label>
           <span>{t.username}</span>

@@ -7,7 +7,7 @@
  * fake socket and a fake clock.
  */
 
-import { AcpClient, type PermissionRequest, type PermissionOutcome } from "../acp/client";
+import { AcpClient, type PermissionRequest, type PermissionOutcome, type ProviderListResult, type ProviderSetInput } from "../acp/client";
 import type { AuthApi, LoginResult, Probe } from "../auth/api";
 import { settledText } from "../approval/model";
 import type { OpenSocket } from "../acp/socket";
@@ -48,6 +48,21 @@ export interface Notice {
   readonly tone: "info" | "warn";
 }
 
+export type NewProviderInput =
+  | { readonly providerName: string; readonly model?: string }
+  | {
+      readonly providerType: string;
+      readonly model: string;
+      readonly apiKey: string;
+      readonly authType?: "api-key" | "bearer";
+      readonly baseUrl?: string;
+    };
+
+export interface SessionProviderDisplay {
+  readonly label: string;
+  readonly model: string;
+}
+
 export interface UiState {
   readonly app: AppState;
   /** Whether this server uses passwords: shows "Sign out". `null` until known. */
@@ -57,6 +72,8 @@ export interface UiState {
   /** Approvals waiting for the user, oldest first. */
   readonly approvals: readonly PendingApproval[];
   readonly notices: readonly Notice[];
+  readonly providers: ProviderListResult | null;
+  readonly sessionProviders: Readonly<Record<string, SessionProviderDisplay>>;
 }
 
 export interface Clock {
@@ -112,7 +129,7 @@ export class Controller {
     this.clock = opts.clock ?? realClock;
     this.endpoint = endpointFor(opts.location, opts.token);
     this.store = createStore<UiState>({
-      app: emptyApp, loginEnabled: null, status: { kind: "connecting" }, error: null, approvals: [], notices: [],
+      app: emptyApp, loginEnabled: null, status: { kind: "connecting" }, error: null, approvals: [], notices: [], providers: null, sessionProviders: {},
     });
   }
 
@@ -170,6 +187,7 @@ export class Controller {
       this.set({ status: { kind: "connected" }, error: null });
       void this.learnWhetherLoginIsEnabled();
       await this.refreshSessions();
+      void this.refreshProviders();
       // After a reconnect, bring back whatever was open: its history is replayed
       // and any approval that was waiting is re-sent by the server.
       const active = this.store.get().app.activeId;
@@ -447,14 +465,59 @@ export class Controller {
     this.setApp((app) => setSessionList(app, sessions));
   }
 
-  async newSession(): Promise<string | null> {
+  async refreshProviders(sessionId?: string): Promise<void> {
+    try {
+      const client = this.requireClient();
+      const providers = await client.listProviders(sessionId);
+      const updates: Partial<UiState> = { providers };
+      if (sessionId) {
+        const label = providers.active.providerName || providers.active.providerType || providers.defaultProvider || "default";
+        updates.sessionProviders = {
+          ...this.store.get().sessionProviders,
+          [sessionId]: { label, model: providers.active.model || providers.defaultModel },
+        };
+      }
+      this.set(updates);
+    } catch {
+      // Older servers without `provider/list` simply omit the provider list.
+    }
+  }
+
+  async newSession(provider?: NewProviderInput): Promise<string | null> {
     return this.guarded(async (client) => {
       const created = await client.newSession(this.opts.cwd ?? "");
       this.setApp((app) => setModes(openSession(app, created.id, "Untitled"), created.id, created.modes));
+      if (provider) {
+        const res = await client.setProvider({ sessionId: created.id, ...provider } as ProviderSetInput);
+        const label = "providerName" in provider ? provider.providerName : (res.providerType || provider.providerType);
+        this.set({
+          sessionProviders: {
+            ...this.store.get().sessionProviders,
+            [created.id]: { label, model: res.model || provider.model || "" },
+          },
+        });
+      } else {
+        void this.refreshProviders(created.id);
+      }
       await this.refreshSessions();
       this.setApp((app) => ({ ...app, activeId: created.id }));
       return created.id;
     });
+  }
+
+  async setProvider(sessionId: string, provider: NewProviderInput): Promise<boolean> {
+    const res = await this.guarded(async (client) => {
+      const applied = await client.setProvider({ sessionId, ...provider } as ProviderSetInput);
+      const label = "providerName" in provider ? provider.providerName : (applied.providerType || provider.providerType);
+      this.set({
+        sessionProviders: {
+          ...this.store.get().sessionProviders,
+          [sessionId]: { label, model: applied.model || provider.model || "" },
+        },
+      });
+      return true;
+    });
+    return res === true;
   }
 
   async load(id: string): Promise<void> {
@@ -463,6 +526,7 @@ export class Controller {
       this.armReplayTimer(id);
       const loaded = await client.loadSession(id, this.cwdFor(id));
       this.setApp((app) => setModes(app, id, loaded.modes));
+      void this.refreshProviders(id);
     });
   }
 
