@@ -99,6 +99,7 @@ export const t = {
   diffView: "Diff",
   sourceView: "Source",
   closeTab: (name: string) => `Close ${name}`,
+  openSessions: "Open sessions",
   modifiedBadge: "M",
   addedBadge: "A",
 } as const;

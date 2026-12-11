@@ -59,6 +59,7 @@ export function App({ controller }: { controller: Controller }) {
   const layerRef = useRef<HTMLDivElement>(null);
   const sidebarWidthRef = useRef(sidebarWidth);
   const panelWidthRef = useRef(panelWidth);
+  const draftsRef = useRef<Record<string, string>>({});
   sidebarWidthRef.current = sidebarWidth;
   panelWidthRef.current = panelWidth;
 
@@ -87,7 +88,7 @@ export function App({ controller }: { controller: Controller }) {
         onSelect={(id) => controller.select(id)}
         onNew={() => void controller.newSession()}
         onNewWithProvider={() => setProviderModal("create")}
-        onDelete={(id) => void controller.remove(id)}
+        onDelete={(id) => { delete draftsRef.current[id]; void controller.remove(id); }}
         onSignOut={loginEnabled ? () => void controller.signOut() : undefined}
         resizer={
           <ResizeHandle
@@ -114,6 +115,40 @@ export function App({ controller }: { controller: Controller }) {
       <main className="main">
         <Banner controller={controller} />
         {error && <div className="banner error" role="alert">{error}</div>}
+        {app.openOrder.length > 0 && (
+          <div className="stabs" role="tablist" aria-label={t.openSessions}>
+            {app.openOrder.map((id) => {
+              const s = app.open[id];
+              if (!s) return null;
+              const active = id === app.activeId;
+              return (
+                <div key={id} className={`stab${active ? " on" : ""}`}>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    className="stab-btn"
+                    title={s.title}
+                    data-session-tab={id}
+                    onClick={() => controller.select(id)}
+                  >
+                    {(s.busy || s.replaying) && <span className="stab-dot" aria-hidden="true" />}
+                    <span className="stab-name">{s.title}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="stab-close"
+                    aria-label={t.closeTab(s.title)}
+                    title={t.closeTab(s.title)}
+                    onClick={() => { delete draftsRef.current[id]; controller.closeTab(id); }}
+                  >
+                    ×
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        )}
         {!session && (
           <div className="empty-state">
             <span className="empty-icon" aria-hidden="true">🌊</span>
@@ -159,10 +194,13 @@ export function App({ controller }: { controller: Controller }) {
               )}
               <ChangesToggle session={session} open={panelOpen} onToggle={() => setPanelOpen((v) => !v)} />
             </header>
-            <Chat session={session} onStop={() => controller.stop(session.id)} />
+            <Chat key={session.id} session={session} onStop={() => controller.stop(session.id)} />
             <Composer
+              key={session.id}
               disabled={!connected || session.replaying}
               commands={commands}
+              initialText={draftsRef.current[session.id] ?? ""}
+              onDraftChange={(text) => { draftsRef.current[session.id] = text; }}
               onSend={(text) => void controller.send(session.id, text)}
             />
           </>
@@ -170,6 +208,7 @@ export function App({ controller }: { controller: Controller }) {
       </main>
       {session && panelOpen && (
         <DiffPanel
+          key={session.id}
           session={session}
           base={baseOf(session.id, app.sessions)}
           onClose={() => setPanelOpen(false)}

@@ -6,11 +6,13 @@ import { t } from "../strings";
 interface Props {
   disabled: boolean;
   commands: readonly SlashCommand[];
+  initialText?: string;
+  onDraftChange?(text: string): void;
   onSend(text: string): void;
 }
 
-export function Composer({ disabled, commands, onSend }: Props) {
-  const [text, setText] = useState("");
+export function Composer({ disabled, commands, initialText = "", onDraftChange, onSend }: Props) {
+  const [text, setText] = useState(initialText);
   const [pick, setPick] = useState(0);
   const compositionEnded = useRef<number | null>(null);
 
@@ -23,6 +25,7 @@ export function Composer({ disabled, commands, onSend }: Props) {
     if (!trimmed || disabled) return;
     onSend(trimmed);
     setText("");
+    onDraftChange?.("");
     setPick(0);
   };
 
@@ -33,7 +36,7 @@ export function Composer({ disabled, commands, onSend }: Props) {
           {matches.map((c, i) => (
             <li key={c.name} role="option" aria-selected={i === pick}>
               <button type="button" className={i === pick ? "on" : undefined}
-                onMouseDown={(e) => { e.preventDefault(); setText(`/${c.name} `); }}>
+                onMouseDown={(e) => { e.preventDefault(); const v = `/${c.name} `; setText(v); onDraftChange?.(v); }}>
                 <b>/{c.name}</b> <span>{c.description}</span>{c.hint ? <i> {c.hint}</i> : null}
               </button>
             </li>
@@ -46,7 +49,7 @@ export function Composer({ disabled, commands, onSend }: Props) {
         value={text}
         rows={1}
         disabled={disabled}
-        onChange={(e) => { setText(e.target.value); setPick(0); }}
+        onChange={(e) => { setText(e.target.value); onDraftChange?.(e.target.value); setPick(0); }}
         onCompositionEnd={() => { compositionEnded.current = performance.now(); }}
         onKeyDown={(e) => {
           if (showPicker && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
@@ -57,7 +60,7 @@ export function Composer({ disabled, commands, onSend }: Props) {
           if (showPicker && e.key === "Tab") {
             e.preventDefault();
             const c = matches[pick];
-            if (c) setText(`/${c.name} `);
+            if (c) { const v = `/${c.name} `; setText(v); onDraftChange?.(v); }
             return;
           }
           const since = compositionEnded.current === null ? null : performance.now() - compositionEnded.current;

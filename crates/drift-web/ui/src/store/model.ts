@@ -63,10 +63,12 @@ export interface AppState {
   readonly activeId: string | null;
   /** Open sessions by id. */
   readonly open: Readonly<Record<string, SessionState>>;
+  /** Tab display order for open sessions. */
+  readonly openOrder: readonly string[];
   readonly approvalsSettled: Readonly<Record<string, PermissionResolved>>;
 }
 
-export const emptyApp: AppState = { sessions: [], activeId: null, open: {}, approvalsSettled: {} };
+export const emptyApp: AppState = { sessions: [], activeId: null, open: {}, openOrder: [], approvalsSettled: {} };
 
 export function newSession(id: string, title = "Untitled"): SessionState {
   return {
@@ -195,11 +197,34 @@ export function setSessionList(app: AppState, sessions: readonly SessionSummary[
   return { ...app, sessions: sorted };
 }
 
+function withTab(order: readonly string[], id: string): readonly string[] {
+  return order.includes(id) ? order : [...order, id];
+}
+
 export function openSession(app: AppState, id: string, title?: string): AppState {
   const existing = app.open[id];
   const known = app.sessions.find((x) => x.id === id);
   const base = existing ?? newSession(id, title ?? known?.title ?? "Untitled");
-  return { ...app, activeId: id, open: { ...app.open, [id]: base } };
+  return { ...app, activeId: id, open: { ...app.open, [id]: base }, openOrder: withTab(app.openOrder, id) };
+}
+
+/** Switches to a session that is already open in memory without replaying its history. */
+export function activateSession(app: AppState, id: string): AppState {
+  if (!app.open[id]) return app;
+  return { ...app, activeId: id, openOrder: withTab(app.openOrder, id) };
+}
+
+/** Closes an open session tab without deleting the session from the server. */
+export function closeTab(app: AppState, id: string): AppState {
+  if (!app.open[id] && !app.openOrder.includes(id)) return app;
+  const idx = app.openOrder.indexOf(id);
+  const { [id]: _gone, ...open } = app.open;
+  const openOrder = app.openOrder.filter((x) => x !== id);
+  const activeId =
+    app.activeId === id
+      ? (openOrder[Math.min(idx < 0 ? openOrder.length : idx, openOrder.length - 1)] ?? null)
+      : app.activeId;
+  return { ...app, open, openOrder, activeId };
 }
 
 /** Starts a load: history is about to be replayed, so start from a clean transcript. */
@@ -207,7 +232,7 @@ export function beginReplay(app: AppState, id: string): AppState {
   const existing = app.open[id] ?? newSession(id, app.sessions.find((x) => x.id === id)?.title);
   // History is replayed in full, so drop what we had rather than merge into it.
   const fresh: SessionState = { ...newSession(id, existing.title), modes: existing.modes, commands: existing.commands, replaying: true };
-  return { ...app, activeId: id, open: { ...app.open, [id]: fresh } };
+  return { ...app, activeId: id, open: { ...app.open, [id]: fresh }, openOrder: withTab(app.openOrder, id) };
 }
 
 export function endReplay(app: AppState, id: string): AppState {
@@ -247,11 +272,9 @@ export function addLocalUserMessage(app: AppState, id: string, text: string): Ap
 }
 
 export function removeSession(app: AppState, id: string): AppState {
-  const { [id]: _gone, ...open } = app.open;
+  const closed = closeTab(app, id);
   return {
-    ...app,
+    ...closed,
     sessions: app.sessions.filter((s) => s.id !== id),
-    open,
-    activeId: app.activeId === id ? null : app.activeId,
   };
 }

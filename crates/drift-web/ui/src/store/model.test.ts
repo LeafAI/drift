@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import type { SessionUpdate } from "../acp/types";
 import {
   addLocalUserMessage, applyToSession, applyUpdate, beginReplay, emptyApp, endReplay, newSession,
-  openSession, removeSession, setBusy, setModes, setSessionList,
+  activateSession, closeTab, openSession, removeSession, setBusy, setModes, setSessionList,
 } from "./model";
 
 const T = 1000;
@@ -228,5 +228,36 @@ describe("sidebar and local actions", () => {
     applyToSession(before, "s", chunk("x"), T);
     setBusy(before, "s", true);
     expect(JSON.stringify(before)).toBe(frozen);
+  });
+
+  test("openOrder tracks open tabs and activateSession switches without replaying", () => {
+    let app = openSession(emptyApp, "a", "Alpha");
+    app = applyToSession(app, "a", chunk("from a"), T);
+    app = openSession(app, "b", "Beta");
+    expect(app.openOrder).toEqual(["a", "b"]);
+    expect(app.activeId).toBe("b");
+
+    app = activateSession(app, "a");
+    expect(app.activeId).toBe("a");
+    expect(app.openOrder).toEqual(["a", "b"]);
+    expect(app.open["a"]!.items).toHaveLength(1);
+  });
+
+  test("closeTab removes the tab and selects an adjacent tab without deleting the session", () => {
+    let app = setSessionList(emptyApp, [
+      { id: "a", title: "Alpha", cwd: "", updatedAt: "2" },
+      { id: "b", title: "Beta", cwd: "", updatedAt: "1" },
+    ]);
+    app = openSession(app, "a");
+    app = openSession(app, "b");
+    app = closeTab(app, "b");
+    expect(app.openOrder).toEqual(["a"]);
+    expect(app.open["b"]).toBeUndefined();
+    expect(app.activeId).toBe("a");
+    expect(app.sessions).toHaveLength(2);
+
+    app = closeTab(app, "a");
+    expect(app.openOrder).toEqual([]);
+    expect(app.activeId).toBeNull();
   });
 });
