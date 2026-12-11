@@ -170,6 +170,7 @@ button { cursor: pointer; }
 .composer textarea { flex: 1; resize: none; padding: 11px 14px; border: 1px solid var(--line); border-radius: 14px; background: var(--elevated); min-height: 46px; max-height: 40vh; field-sizing: content; box-shadow: var(--shadow-sm); transition: border-color 0.15s, box-shadow 0.15s; }
 .composer textarea:focus-visible { outline: none; border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
 .composer .send, .composer .stop { padding: 10px 16px; border: 0; border-radius: 12px; background: var(--accent); color: #fff; font-weight: 500; transition: background-color 0.15s, opacity 0.15s; }
+.composer .send { padding: 9px 14px; font-size: 16px; line-height: 1; display: inline-flex; align-items: center; justify-content: center; }
 .composer .send:hover:not(:disabled) { background: var(--accent-hover); }
 .composer .send:disabled { opacity: 0.45; cursor: default; }
 .composer .stop { background: var(--bad); }

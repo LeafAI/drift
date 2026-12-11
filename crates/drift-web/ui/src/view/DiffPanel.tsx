@@ -447,21 +447,21 @@ export function DiffPanel({
           <button
             type="button"
             role="tab"
+            className={`ptab-fixed${activeTab.kind === "files" ? " on" : ""}`}
+            aria-selected={activeTab.kind === "files"}
+            onClick={() => setActiveTab({ kind: "files" })}
+          >
+            <span>{t.filesTab}</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
             className={`ptab-fixed${activeTab.kind === "changes" ? " on" : ""}`}
             aria-selected={activeTab.kind === "changes"}
             onClick={() => setActiveTab({ kind: "changes" })}
           >
             <span>{t.changes}</span>
             {ledger.files.length > 0 && <span className="ptab-count">{ledger.files.length}</span>}
-          </button>
-          <button
-            type="button"
-            role="tab"
-            className={`ptab-fixed${activeTab.kind === "files" ? " on" : ""}`}
-            aria-selected={activeTab.kind === "files"}
-            onClick={() => setActiveTab({ kind: "files" })}
-          >
-            <span>{t.filesTab}</span>
           </button>
           {openTabs.map((path) => {
             const { name } = splitPath(path);

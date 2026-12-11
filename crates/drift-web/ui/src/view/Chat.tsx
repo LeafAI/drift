@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { ChatItem, SessionState, ToolRecord } from "../store/model";
 import { t } from "../strings";
 import { formatDuration, preview } from "./format";
@@ -30,12 +30,36 @@ function ToolRow({ tool }: { tool: ToolRecord }) {
 function groupItems(items: readonly ChatItem[]): Array<ChatItem | { kind: "tools"; key: string; ids: string[] }> {
   const out: Array<ChatItem | { kind: "tools"; key: string; ids: string[] }> = [];
   for (const it of items) {
+    if (it.kind === "assistant" && !it.text.trim() && !it.thought.trim()) continue;
     const last = out[out.length - 1];
     if (it.kind === "tool" && last && last.kind === "tools") last.ids.push(it.id);
     else if (it.kind === "tool") out.push({ kind: "tools", key: it.key, ids: [it.id] });
     else out.push(it);
   }
   return out;
+}
+
+function ToolGroup({ tools }: { tools: readonly ToolRecord[] }) {
+  const anyRunning = tools.some((x) => x.status === "in_progress" || x.status === "pending");
+  const [open, setOpen] = useState(anyRunning);
+  const prevRunning = useRef(anyRunning);
+
+  useEffect(() => {
+    if (anyRunning && !prevRunning.current) setOpen(true);
+    else if (!anyRunning && prevRunning.current) setOpen(false);
+    prevRunning.current = anyRunning;
+  }, [anyRunning]);
+
+  return (
+    <details
+      className="tools"
+      open={open}
+      onToggle={(e) => setOpen(e.currentTarget.open)}
+    >
+      <summary>{t.usedTools(tools.length)}</summary>
+      {tools.map((tool) => <ToolRow key={tool.id} tool={tool} />)}
+    </details>
+  );
 }
 
 export function Chat({ session }: { session: SessionState }) {
@@ -72,13 +96,7 @@ export function Chat({ session }: { session: SessionState }) {
         }
         if (g.kind === "tools") {
           const tools = g.ids.map((id) => session.tools[id]).filter((x): x is ToolRecord => !!x);
-          const anyRunning = tools.some((x) => x.status === "in_progress" || x.status === "pending");
-          return (
-            <details key={g.key} className="tools" open={anyRunning || tools.length === 1}>
-              <summary>{t.usedTools(tools.length)}</summary>
-              {tools.map((tool) => <ToolRow key={tool.id} tool={tool} />)}
-            </details>
-          );
+          return <ToolGroup key={g.key} tools={tools} />;
         }
         return null;
       })}

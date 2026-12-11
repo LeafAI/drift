@@ -73,7 +73,7 @@ export function Composer({ busy, disabled, commands, onSend, onStop }: Props) {
       />
       {busy
         ? <button type="button" className="stop" onClick={onStop}>{t.stop}</button>
-        : <button type="submit" className="send" disabled={disabled || !text.trim()}>{t.send}</button>}
+        : <button type="submit" className="send" aria-label={t.send} title={t.send} disabled={disabled || !text.trim()}>🚀</button>}
     </form>
   );
 }
