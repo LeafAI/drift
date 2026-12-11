@@ -24,13 +24,13 @@ glob = "0.3"
 ignore = "0.4"
 dirs = "5"
 chrono = "0.4"
-rmcp = { version = "1", features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest", "auth"] }
+rmcp = { version = "2", features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest", "auth"] }
 tracing = { workspace = true }
 async-trait = "0.1"
 url = { workspace = true }
 scraper = { workspace = true }
 htmd = { workspace = true }
-headless_chrome = { version = "1", features = ["fetch"], optional = true }
+headless_chrome = { version = "1", optional = true }
 base64 = "0.22"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 

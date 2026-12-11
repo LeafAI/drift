@@ -20,7 +20,7 @@ thiserror = { workspace = true }
 async-trait = "0.1"
 futures = "0.3"
 tracing = { workspace = true }
-rmcp = { version = "1", features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest", "auth"] }
+rmcp = { version = "2", features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest", "auth"] }
 chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1", features = ["v4"] }
 dirs = "5"
