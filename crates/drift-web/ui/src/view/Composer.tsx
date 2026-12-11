@@ -59,10 +59,16 @@ export function Composer({ disabled, commands, history = [], initialText = "", o
     if (!speechCtor || disabled) return;
     setSpeechError(null);
     dictationBase.current = text;
+    let started = false;
+    let hadError = false;
+    let manualStop = false;
     const rec = new speechCtor();
     rec.continuous = true;
     rec.interimResults = true;
     rec.lang = typeof navigator !== "undefined" && navigator.language ? navigator.language : "en-US";
+    rec.onstart = () => {
+      started = true;
+    };
     rec.onresult = (event) => {
       const { final, interim } = collectTranscript(event.results);
       const next = mergeDictation(dictationBase.current, final, interim);
@@ -74,6 +80,7 @@ export function Composer({ disabled, commands, history = [], initialText = "", o
     };
     rec.onerror = (event) => {
       if (event.error === "aborted" || event.error === "no-speech") return;
+      hadError = true;
       setSpeechError(
         event.error === "not-allowed" || event.error === "service-not-allowed"
           ? t.micPermissionDenied
@@ -83,6 +90,14 @@ export function Composer({ disabled, commands, history = [], initialText = "", o
     rec.onend = () => {
       if (recRef.current === rec) recRef.current = null;
       setListening(false);
+      if (!started && !hadError && !manualStop) {
+        setSpeechError(t.micUnsupportedBrowser);
+      }
+    };
+    const origStop = rec.stop.bind(rec);
+    rec.stop = () => {
+      manualStop = true;
+      origStop();
     };
     try {
       recRef.current = rec;

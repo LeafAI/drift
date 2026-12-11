@@ -109,4 +109,5 @@ export const t = {
   micStop: "Stop voice input",
   micPermissionDenied: "Microphone permission denied",
   micUnavailable: "Voice input failed — check your microphone or network",
+  micUnsupportedBrowser: "Voice input did not start — this browser may not support built-in speech recognition (try Chrome or Edge)",
 } as const;
