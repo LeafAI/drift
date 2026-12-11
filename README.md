@@ -92,7 +92,7 @@ environment variables, or `~/.drift/config.yaml`.
 ### Install & Build
 
 Download a prebuilt binary for Linux or macOS from the
-[nightly release](https://github.com/LeafAI/drift/releases/tag/nightly),
+[nightly release](https://github.com/LeafAI/drift/releases/tag/nightly-latest),
 or install directly with Cargo:
 
 ```bash

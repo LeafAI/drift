@@ -124,8 +124,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release delete nightly --yes --cleanup-tag || true
-          gh release create nightly dist/* \
+          gh release delete nightly-latest --yes --cleanup-tag || true
+          gh release create nightly-latest dist/* \
             --title "Nightly build ($(date -u +%Y-%m-%d))" \
             --notes "Automated nightly binaries (.tar.gz for Linux/macOS + .deb for Debian/Ubuntu) from commit ${GITHUB_SHA}. This release is replaced daily — only the latest nightly build is kept." \
             --prerelease \
