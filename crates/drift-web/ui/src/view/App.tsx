@@ -1,5 +1,6 @@
 import { useMemo, useState } from "react";
 import type { Controller } from "../store/controller";
+import { useTheme } from "../lib/theme";
 import { t } from "../strings";
 import { formatTokens } from "./format";
 import { useStore } from "./hooks";
@@ -37,6 +38,7 @@ export function App({ controller }: { controller: Controller }) {
   const commands = useMemo(() => session?.commands ?? [], [session?.commands]);
   const [panelOpen, setPanelOpen] = useState(true);
   const [providerModal, setProviderModal] = useState<"switch" | "create" | null>(null);
+  const [theme, setTheme] = useTheme();
 
   // A server that wants a sign-in replaces the whole page with the form: nothing
   // else is rendered, so there is nothing of a previous user's to show or click.
@@ -51,6 +53,8 @@ export function App({ controller }: { controller: Controller }) {
       <Sidebar
         sessions={app.sessions}
         activeId={app.activeId}
+        theme={theme}
+        onThemeChange={setTheme}
         onSelect={(id) => controller.select(id)}
         onNew={() => void controller.newSession()}
         onNewWithProvider={() => setProviderModal("create")}

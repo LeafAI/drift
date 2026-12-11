@@ -1,6 +1,7 @@
 import { createRoot } from "react-dom/client";
 import { openBrowserSocket } from "./acp/socket";
 import { tokenFromHash, withoutToken } from "./lib/connection-url";
+import { initTheme } from "./lib/theme";
 import { browserAuthApi } from "./auth/api";
 import { Controller } from "./store/controller";
 import { App } from "./view/App";
@@ -23,5 +24,6 @@ const controller = new Controller({
   // project a session on this server belongs to. A browser has no cwd of its own.
   cwd: "",
 });
+initTheme();
 controller.start();
 createRoot(root).render(<App controller={controller} />);

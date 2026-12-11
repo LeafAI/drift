@@ -82,4 +82,8 @@ export const t = {
   toolInput: "Input",
   toolOutput: "Output",
   placeholder: "drift web UI",
+  themeLabel: "Theme",
+  themeSystem: "Auto",
+  themeLight: "Light",
+  themeDark: "Dark",
 } as const;
