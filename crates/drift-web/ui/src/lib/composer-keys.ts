@@ -53,3 +53,52 @@ export function matchCommands<T extends { readonly name: string }>(commands: rea
   const contains = commands.filter((c) => !c.name.toLowerCase().startsWith(q) && c.name.toLowerCase().includes(q));
   return [...starts, ...contains];
 }
+
+export interface HistoryNavInput {
+  readonly key: string;
+  readonly text: string;
+  readonly selectionStart: number;
+  readonly selectionEnd: number;
+  readonly history: readonly string[];
+  readonly index: number | null;
+  readonly savedDraft: string;
+}
+
+export interface HistoryNavResult {
+  readonly text: string;
+  readonly index: number | null;
+  readonly savedDraft: string;
+}
+
+/**
+ * Navigates previously sent user messages with ArrowUp/ArrowDown when the
+ * caret is on the boundary line (first line for Up, last line for Down).
+ * Returns `null` when the key should be left to normal textarea editing.
+ */
+export function stepHistory(input: HistoryNavInput): HistoryNavResult | null {
+  const { key, text, selectionStart, selectionEnd, history, index, savedDraft } = input;
+  if (selectionStart !== selectionEnd) return null;
+
+  if (key === "ArrowUp") {
+    if (history.length === 0) return null;
+    if (text.slice(0, selectionStart).includes("\n")) return null;
+    if (index === null) {
+      const next = history.length - 1;
+      return { text: history[next] ?? "", index: next, savedDraft: text };
+    }
+    const next = Math.max(0, index - 1);
+    return { text: history[next] ?? "", index: next, savedDraft };
+  }
+
+  if (key === "ArrowDown") {
+    if (index === null) return null;
+    if (text.slice(selectionStart).includes("\n")) return null;
+    if (index < history.length - 1) {
+      const next = index + 1;
+      return { text: history[next] ?? "", index: next, savedDraft };
+    }
+    return { text: savedDraft, index: null, savedDraft: "" };
+  }
+
+  return null;
+}
