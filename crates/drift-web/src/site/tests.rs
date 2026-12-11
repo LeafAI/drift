@@ -130,7 +130,11 @@ fn every_response_carries_the_security_headers() {
             assert_eq!(header(&r, name), Some(want), "{name} missing on {p}");
         }
         assert!(header(&r, "Content-Security-Policy").is_some(), "no CSP on {p}");
-        assert!(header(&r, "Permissions-Policy").is_some(), "no Permissions-Policy on {p}");
+        assert_eq!(
+            header(&r, "Permissions-Policy"),
+            Some("camera=(), microphone=(self), geolocation=()"),
+            "unexpected Permissions-Policy on {p}"
+        );
     }
 }
 

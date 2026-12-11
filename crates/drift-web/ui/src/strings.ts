@@ -105,4 +105,10 @@ export const t = {
   openSessions: "Open sessions",
   modifiedBadge: "M",
   addedBadge: "A",
+  micStart: "Start voice input",
+  micStop: "Stop voice input",
+  micPermissionDenied: "Microphone permission denied",
+  micUnavailable: "Voice input failed — check your microphone or network",
+  micUnsupportedBrowser: "Voice input did not start — this browser may not support built-in speech recognition (try Chrome or Edge)",
+  micLangLabel: "Speech language",
 } as const;
