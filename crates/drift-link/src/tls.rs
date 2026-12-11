@@ -141,13 +141,16 @@ impl ServerIdentity {
                 .map_err(|e| TlsError::Config(e.to_string()))?;
         let key = PrivateKeyDer::from_pem_slice(self.key_pem.as_bytes())
             .map_err(|e| TlsError::Config(e.to_string()))?;
-        let mut config =
-            ServerConfig::builder_with_provider(Arc::new(ring_provider::default_provider()))
-                .with_safe_default_protocol_versions()
-                .map_err(|e| TlsError::Config(e.to_string()))?
-                .with_no_client_auth()
-                .with_single_cert(certs, key)
-                .map_err(|e| TlsError::Config(e.to_string()))?;
+        // Intentionally use the pure-Rust `ring` provider (no C/CMake build);
+        // rustls 0.23.48 deprecated it only for lacking post-quantum support.
+        #[allow(deprecated)]
+        let provider = Arc::new(ring_provider::default_provider());
+        let mut config = ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| TlsError::Config(e.to_string()))?
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .map_err(|e| TlsError::Config(e.to_string()))?;
         config.alpn_protocols = vec![b"http/1.1".to_vec()];
         Ok(TlsAcceptor::from(Arc::new(config)))
     }
@@ -165,12 +168,13 @@ pub fn connector_trusting_only(ca_pem: &str, source: &Path) -> Result<TlsConnect
     if !found {
         return Err(TlsError::NoCertificate(source.to_path_buf()));
     }
-    let mut config =
-        ClientConfig::builder_with_provider(Arc::new(ring_provider::default_provider()))
-            .with_safe_default_protocol_versions()
-            .map_err(|e| TlsError::Config(e.to_string()))?
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+    #[allow(deprecated)]
+    let provider = Arc::new(ring_provider::default_provider());
+    let mut config = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| TlsError::Config(e.to_string()))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok(TlsConnector::from(Arc::new(config)))
 }

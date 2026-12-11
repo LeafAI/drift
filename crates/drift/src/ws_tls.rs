@@ -96,6 +96,8 @@ fn build_acceptor(cert_path: &Path, key_path: &Path) -> Result<TlsMaterial, TlsE
 
     let fingerprint_sha256 = fingerprint(certs[0].as_ref());
 
+    // Intentionally use the pure-Rust `ring` provider (no C/CMake build).
+    #[allow(deprecated)]
     let provider = Arc::new(ring_provider::default_provider());
     let mut config = ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
