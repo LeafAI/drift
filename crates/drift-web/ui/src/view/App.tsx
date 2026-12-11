@@ -53,6 +53,13 @@ export function App({ controller }: { controller: Controller }) {
   const session = app.activeId ? app.open[app.activeId] : undefined;
   const connected = status.kind === "connected";
   const commands = useMemo(() => session?.commands ?? [], [session?.commands]);
+  const userHistory = useMemo(() => {
+    const out: string[] = [];
+    for (const it of session?.items ?? []) {
+      if (it.kind === "user" && it.text && out[out.length - 1] !== it.text) out.push(it.text);
+    }
+    return out;
+  }, [session?.items]);
   const [panelOpen, setPanelOpen] = useState(true);
   const [sidebarOpen, setSidebarOpen] = useState(() => !loadSidebarCollapsed());
   const [providerModal, setProviderModal] = useState<"switch" | "create" | null>(null);
@@ -232,6 +239,7 @@ export function App({ controller }: { controller: Controller }) {
               key={`composer-${session.id}`}
               disabled={!connected || session.replaying}
               commands={commands}
+              history={userHistory}
               initialText={draftsRef.current[session.id] ?? ""}
               onDraftChange={(text) => { draftsRef.current[session.id] = text; }}
               onSend={(text) => void controller.send(session.id, text)}
