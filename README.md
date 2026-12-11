@@ -10,6 +10,8 @@ for multi-provider LLM support (70+ providers). It also provides an
 interactive terminal chat mode and a purpose-built scripting language
 for rapidly customizing agent behavior.
 
+![Drift terminal demo](assets/demo.gif)
+
 ## Why Drift?
 
 - **Self-contained & resource-sensitive**: Single pure-Rust runtime that hosts multiple sessions in one low-memory process, with multi-consumer support so several clients (terminal, browser UI, ACP wrappers) can attach to the same live session.
