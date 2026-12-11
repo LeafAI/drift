@@ -56,7 +56,7 @@ jobs:
           cp target/${{ matrix.target }}/release/drift dist/pkg/
           cp LICENSE README.md dist/pkg/
           tar -C dist/pkg -czf "dist/drift-nightly-${{ matrix.target }}.tar.gz" drift LICENSE README.md
-          (cd dist && sha256sum "drift-nightly-${{ matrix.target }}.tar.gz" > "dist/drift-nightly-${{ matrix.target }}.tar.gz.sha256")
+          (cd dist && sha256sum "drift-nightly-${{ matrix.target }}.tar.gz" > "drift-nightly-${{ matrix.target }}.tar.gz.sha256")
           rm -rf dist/pkg
           cp target/debian/*.deb dist/
 
@@ -73,7 +73,7 @@ jobs:
         target:
           - aarch64-apple-darwin
           - x86_64-apple-darwin
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
 
