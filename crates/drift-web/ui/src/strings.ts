@@ -87,4 +87,6 @@ export const t = {
   themeSystem: "Auto",
   themeLight: "Light",
   themeDark: "Dark",
+  resizeSidebar: "Resize sessions sidebar",
+  resizeChanges: "Resize changes panel",
 } as const;

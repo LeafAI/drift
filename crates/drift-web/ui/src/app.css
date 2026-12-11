@@ -74,11 +74,11 @@ button, input, select, textarea { font: inherit; color: inherit; }
 button { cursor: pointer; }
 
 .app { height: 100%; }
-.layer { display: grid; grid-template-columns: 264px minmax(0, 1fr); height: 100%; }
-.app.with-panel .layer { grid-template-columns: 264px minmax(0, 1fr) minmax(320px, 42%); }
+.layer { display: grid; grid-template-columns: var(--sidebar-w, 264px) minmax(0, 1fr); height: 100%; }
+.app.with-panel .layer { grid-template-columns: var(--sidebar-w, 264px) minmax(0, 1fr) var(--panel-w, clamp(320px, 42%, 720px)); }
 
 /* ---- sidebar ---- */
-.sidebar { background: var(--panel); border-right: 1px solid var(--line); display: flex; flex-direction: column; padding: 12px; gap: 8px; min-height: 0; }
+.sidebar { position: relative; background: var(--panel); border-right: 1px solid var(--line); display: flex; flex-direction: column; padding: 12px; gap: 8px; min-height: 0; }
 .brand { display: flex; align-items: center; gap: 10px; padding: 4px 4px 6px; }
 .brand-icon { display: inline-flex; align-items: center; justify-content: center; width: 26px; height: 26px; flex-shrink: 0; font-size: 20px; line-height: 1; }
 .brand-text { display: flex; flex-direction: column; min-width: 0; line-height: 1.2; }
@@ -182,7 +182,7 @@ button { cursor: pointer; }
 .toggle { padding: 4px 10px; border: 1px solid var(--line); border-radius: 7px; background: var(--panel); font-size: 12.5px; font-weight: 500; transition: background-color 0.15s, border-color 0.15s; }
 .toggle:hover { border-color: var(--line-strong); }
 .toggle[aria-pressed="true"] { background: var(--user); border-color: var(--line-strong); }
-.changes { border-left: 1px solid var(--line); background: var(--bg); display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+.changes { position: relative; border-left: 1px solid var(--line); background: var(--bg); display: flex; flex-direction: column; min-width: 0; min-height: 0; }
 .ctop { display: flex; align-items: center; gap: 10px; min-height: 52px; padding: 9px 14px; border-bottom: 1px solid var(--line); font-size: 13px; background: var(--bg); }
 .ctop .close { margin-left: auto; border: 0; background: transparent; font-size: 18px; line-height: 1; color: var(--muted); padding: 2px 6px; border-radius: 6px; }
 .ctop .close:hover { background: var(--hover); color: var(--text); }
@@ -232,9 +232,10 @@ tr.fold button { border: 0; background: transparent; color: var(--muted); font: 
 
 /* ---- medium screens: three columns do not fit, so the changes panel goes under the chat ---- */
 @media (max-width: 1060px) and (min-width: 721px) {
-  .app.with-panel .layer { grid-template-columns: 260px minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) minmax(0, 40vh); }
+  .app.with-panel .layer { grid-template-columns: var(--sidebar-w, 260px) minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) minmax(0, 40vh); }
   .app.with-panel .sidebar { grid-row: 1 / span 2; }
   .app.with-panel .changes { border-left: 0; border-top: 1px solid var(--line); }
+  .resizer-right { display: none; }
 }
 .top { flex-wrap: wrap; }
 
@@ -243,7 +244,17 @@ tr.fold button { border: 0; background: transparent; color: var(--muted); font: 
   .layer, .app.with-panel .layer { grid-template-columns: 1fr; grid-template-rows: auto minmax(0, 1fr); }
   .changes { border-left: 0; border-top: 1px solid var(--line); max-height: 50vh; }
   .sidebar { border-right: 0; border-bottom: 1px solid var(--line); max-height: 38vh; }
+  .resizer { display: none; }
 }
+
+/* ---- panel resizers ---- */
+body.resizing { cursor: col-resize; user-select: none; }
+.resizer { position: absolute; top: 0; bottom: 0; width: 8px; z-index: 10; cursor: col-resize; touch-action: none; }
+.resizer-left { right: -4px; }
+.resizer-right { left: -4px; }
+.resizer::after { content: ""; position: absolute; top: 0; bottom: 0; left: 3px; width: 2px; background: transparent; transition: background-color 0.15s; }
+.resizer:hover::after, .resizer.dragging::after, .resizer:focus-visible::after { background: var(--accent); }
+.resizer:focus-visible { outline: none; }
 
 /* ---- dialogs ---- */
 .scrim { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.5); backdrop-filter: blur(4px); display: grid; place-items: center; z-index: 50; padding: 16px; }

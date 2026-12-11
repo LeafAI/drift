@@ -1,5 +1,19 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { Controller } from "../store/controller";
+import {
+  clampPanelWidth,
+  clampSidebarWidth,
+  loadPanelWidth,
+  loadSidebarWidth,
+  PANEL_DEFAULT,
+  PANEL_MAX,
+  PANEL_MIN,
+  savePanelWidth,
+  saveSidebarWidth,
+  SIDEBAR_DEFAULT,
+  SIDEBAR_MAX,
+  SIDEBAR_MIN,
+} from "../lib/layout";
 import { useTheme } from "../lib/theme";
 import { t } from "../strings";
 import { formatTokens } from "./format";
@@ -11,6 +25,7 @@ import { DiffPanel, useLedger } from "./DiffPanel";
 import { LoginView } from "./LoginView";
 import { Notices } from "./Notices";
 import { ProviderDialog } from "./ProviderDialog";
+import { ResizeHandle } from "./ResizeHandle";
 import { Sidebar } from "./Sidebar";
 
 function Banner({ controller }: { controller: Controller }) {
@@ -39,6 +54,20 @@ export function App({ controller }: { controller: Controller }) {
   const [panelOpen, setPanelOpen] = useState(true);
   const [providerModal, setProviderModal] = useState<"switch" | "create" | null>(null);
   const [theme, setTheme] = useTheme();
+  const [sidebarWidth, setSidebarWidth] = useState(() => loadSidebarWidth());
+  const [panelWidth, setPanelWidth] = useState(() => loadPanelWidth());
+  const layerRef = useRef<HTMLDivElement>(null);
+  const sidebarWidthRef = useRef(sidebarWidth);
+  const panelWidthRef = useRef(panelWidth);
+  sidebarWidthRef.current = sidebarWidth;
+  panelWidthRef.current = panelWidth;
+
+  useEffect(() => {
+    const el = layerRef.current;
+    if (!el) return;
+    el.style.setProperty("--sidebar-w", `${sidebarWidth}px`);
+    el.style.setProperty("--panel-w", `${panelWidth}px`);
+  }, [sidebarWidth, panelWidth]);
 
   // A server that wants a sign-in replaces the whole page with the form: nothing
   // else is rendered, so there is nothing of a previous user's to show or click.
@@ -49,7 +78,7 @@ export function App({ controller }: { controller: Controller }) {
   return (
     <div className={`app${session && panelOpen ? " with-panel" : ""}`}>
       {/* While a decision is pending, nothing behind it can be clicked or typed into. */}
-      <div className="layer" inert={approvals.length > 0}>
+      <div ref={layerRef} className="layer" inert={approvals.length > 0}>
       <Sidebar
         sessions={app.sessions}
         activeId={app.activeId}
@@ -60,6 +89,27 @@ export function App({ controller }: { controller: Controller }) {
         onNewWithProvider={() => setProviderModal("create")}
         onDelete={(id) => void controller.remove(id)}
         onSignOut={loginEnabled ? () => void controller.signOut() : undefined}
+        resizer={
+          <ResizeHandle
+            side="left"
+            label={t.resizeSidebar}
+            value={sidebarWidth}
+            min={SIDEBAR_MIN}
+            max={SIDEBAR_MAX}
+            onStart={() => sidebarWidthRef.current}
+            onMove={(start, dx) => setSidebarWidth(clampSidebarWidth(start + dx, window.innerWidth))}
+            onEnd={() => saveSidebarWidth(sidebarWidthRef.current)}
+            onStep={(d) => {
+              const next = clampSidebarWidth(sidebarWidthRef.current + d, window.innerWidth);
+              setSidebarWidth(next);
+              saveSidebarWidth(next);
+            }}
+            onReset={() => {
+              setSidebarWidth(SIDEBAR_DEFAULT);
+              saveSidebarWidth(SIDEBAR_DEFAULT);
+            }}
+          />
+        }
       />
       <main className="main">
         <Banner controller={controller} />
@@ -120,7 +170,34 @@ export function App({ controller }: { controller: Controller }) {
           </>
         )}
       </main>
-      {session && panelOpen && <DiffPanel session={session} base={baseOf(session.id, app.sessions)} onClose={() => setPanelOpen(false)} />}
+      {session && panelOpen && (
+        <DiffPanel
+          session={session}
+          base={baseOf(session.id, app.sessions)}
+          onClose={() => setPanelOpen(false)}
+          resizer={
+            <ResizeHandle
+              side="right"
+              label={t.resizeChanges}
+              value={panelWidth}
+              min={PANEL_MIN}
+              max={PANEL_MAX}
+              onStart={() => panelWidthRef.current}
+              onMove={(start, dx) => setPanelWidth(clampPanelWidth(start - dx, window.innerWidth, sidebarWidthRef.current))}
+              onEnd={() => savePanelWidth(panelWidthRef.current)}
+              onStep={(d) => {
+                const next = clampPanelWidth(panelWidthRef.current + d, window.innerWidth, sidebarWidthRef.current);
+                setPanelWidth(next);
+                savePanelWidth(next);
+              }}
+              onReset={() => {
+                setPanelWidth(PANEL_DEFAULT);
+                savePanelWidth(PANEL_DEFAULT);
+              }}
+            />
+          }
+        />
+      )}
       </div>
       <Notices notices={notices} controller={controller} />
       {approvals[0] && (

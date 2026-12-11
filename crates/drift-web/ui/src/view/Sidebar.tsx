@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import type { SessionSummary } from "../acp/types";
 import type { ThemePreference } from "../lib/theme";
 import { t } from "../strings";
@@ -14,9 +14,10 @@ interface Props {
   onDelete(id: string): void;
   /** Present only when the server uses logins; sign-out is an account action, so it lives here, always in reach. */
   onSignOut?: (() => void) | undefined;
+  resizer?: ReactNode;
 }
 
-export function Sidebar({ sessions, activeId, theme, onThemeChange, onSelect, onNew, onNewWithProvider, onDelete, onSignOut }: Props) {
+export function Sidebar({ sessions, activeId, theme, onThemeChange, onSelect, onNew, onNewWithProvider, onDelete, onSignOut, resizer }: Props) {
   const [query, setQuery] = useState("");
   const shown = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -119,6 +120,7 @@ export function Sidebar({ sessions, activeId, theme, onThemeChange, onSelect, on
           <button type="button" className="signout" onClick={onSignOut}>{t.signOut}</button>
         )}
       </div>
+      {resizer}
     </nav>
   );
 }

@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import { buildLedger, cumulativeDiff, displayPath, editDiff, splitPath, type FileEntry } from "../diff/ledger";
 import type { DiffResult, Fold, Line, Row } from "../diff/engine";
 import { highlightLine, languageFor } from "../diff/highlight";
@@ -133,7 +133,7 @@ function FileView({ entry, base }: { entry: FileEntry; base: string }) {
   );
 }
 
-export function DiffPanel({ session, base, onClose }: { session: SessionState; base: string; onClose(): void }) {
+export function DiffPanel({ session, base, onClose, resizer }: { session: SessionState; base: string; onClose(): void; resizer?: ReactNode }) {
   const ledger = useLedger(session);
   const [only, setOnly] = useState<string | null>(null);
   const shown = only ? ledger.files.filter((f) => f.path === only) : ledger.files;
@@ -147,6 +147,7 @@ export function DiffPanel({ session, base, onClose }: { session: SessionState; b
 
   return (
     <aside className="changes" aria-label={t.changes}>
+      {resizer}
       <header className="ctop">
         <strong>{t.changes}</strong>
         {ledger.files.length > 0 && <span className="muted">{t.filesChanged(ledger.files.length)}</span>}
