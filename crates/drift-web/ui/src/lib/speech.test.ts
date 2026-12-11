@@ -1,5 +1,13 @@
 import { describe, expect, test } from "bun:test";
-import { advanceTranscript, getSpeechRecognitionCtor, joinTranscript, mergeDictation } from "./speech";
+import {
+  advanceTranscript,
+  getSpeechRecognitionCtor,
+  joinTranscript,
+  loadSpeechLang,
+  mergeDictation,
+  resolveSpeechLang,
+  saveSpeechLang,
+} from "./speech";
 
 describe("speech helpers", () => {
   test("getSpeechRecognitionCtor prefers SpeechRecognition, skips Opera, and falls back to webkitSpeechRecognition", () => {
@@ -57,5 +65,39 @@ describe("speech helpers", () => {
     expect(mergeDictation("fix ", "the bug", " now")).toBe("fix the bug now");
     expect(mergeDictation("line 1\n", "line 2", "")).toBe("line 1\nline 2");
     expect(mergeDictation("keep", "", "")).toBe("keep");
+  });
+
+  test("loadSpeechLang and saveSpeechLang validate and persist supported language codes", () => {
+    const store = new Map<string, string>();
+    const storage = {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => { store.set(k, v); },
+    };
+
+    expect(loadSpeechLang(undefined)).toBe("");
+    expect(loadSpeechLang(storage)).toBe("");
+
+    saveSpeechLang("zh-CN", storage);
+    expect(loadSpeechLang(storage)).toBe("zh-CN");
+
+    saveSpeechLang("invalid-XX", storage);
+    expect(loadSpeechLang(storage)).toBe("");
+
+    store.set("drift.speechLang", "unknown-YY");
+    expect(loadSpeechLang(storage)).toBe("");
+
+    const broken = {
+      getItem: () => { throw new Error("denied"); },
+      setItem: () => { throw new Error("quota"); },
+    };
+    expect(() => saveSpeechLang("en-US", broken)).not.toThrow();
+    expect(loadSpeechLang(broken)).toBe("");
+  });
+
+  test("resolveSpeechLang prefers explicit selection, then browser language, then en-US", () => {
+    expect(resolveSpeechLang("zh-HK", "en-US")).toBe("zh-HK");
+    expect(resolveSpeechLang("", "zh-TW")).toBe("zh-TW");
+    expect(resolveSpeechLang("", "")).toBe("en-US");
+    expect(resolveSpeechLang("", undefined)).toBe("en-US");
   });
 });

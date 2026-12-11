@@ -230,6 +230,9 @@ button { cursor: pointer; }
 .composer .mic:hover:not(:disabled) { color: var(--text); background: var(--hover); }
 .composer .mic:disabled { opacity: 0.45; cursor: default; }
 .composer .mic.on { color: var(--bad); background: color-mix(in srgb, var(--bad) 12%, transparent); }
+.composer .mic-lang { flex-shrink: 0; height: 34px; border: 0; border-radius: 8px; background: transparent; color: var(--muted); font-size: 12px; font-weight: 500; padding: 0 4px; cursor: pointer; transition: background-color 0.15s, color 0.15s; }
+.composer .mic-lang:hover:not(:disabled) { color: var(--text); background: var(--hover); }
+.composer .mic-lang:disabled { opacity: 0.45; cursor: default; }
 .composer .speech-err { position: absolute; bottom: 100%; right: var(--chat-pad); margin-bottom: 4px; padding: 4px 10px; border: 1px solid color-mix(in srgb, var(--bad) 35%, var(--line)); border-radius: 8px; background: var(--elevated); color: var(--bad); font-size: 12px; box-shadow: var(--shadow-sm); }
 .commands { position: absolute; bottom: 100%; left: var(--chat-pad); right: var(--chat-pad); margin: 0 0 4px; padding: 4px; list-style: none; background: var(--elevated); border: 1px solid var(--line); border-radius: 10px; max-height: 240px; overflow: auto; box-shadow: var(--shadow-md); }
 .commands button { display: block; width: 100%; text-align: left; border: 0; background: transparent; padding: 6px 10px; border-radius: 6px; }

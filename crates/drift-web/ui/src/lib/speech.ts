@@ -88,3 +88,53 @@ export function mergeDictation(baseText: string, finalText: string, interimText:
   const spoken = joinTranscript(finalText, interimText);
   return joinTranscript(baseText, spoken);
 }
+
+export interface SpeechLangOption {
+  readonly code: string;
+  readonly label: string;
+}
+
+export const SPEECH_LANGS: readonly SpeechLangOption[] = [
+  { code: "", label: "Auto" },
+  { code: "en-US", label: "EN" },
+  { code: "zh-CN", label: "中文" },
+  { code: "zh-TW", label: "繁體" },
+  { code: "zh-HK", label: "粵語" },
+  { code: "ja-JP", label: "日本語" },
+  { code: "ko-KR", label: "한국어" },
+  { code: "es-ES", label: "ES" },
+  { code: "fr-FR", label: "FR" },
+  { code: "de-DE", label: "DE" },
+];
+
+const SPEECH_LANG_KEY = "drift.speechLang";
+const VALID_CODES = new Set(SPEECH_LANGS.map((l) => l.code));
+
+export function loadSpeechLang(
+  storage: Pick<Storage, "getItem"> | undefined = typeof localStorage !== "undefined" ? localStorage : undefined,
+): string {
+  try {
+    const raw = storage?.getItem(SPEECH_LANG_KEY) ?? "";
+    return VALID_CODES.has(raw) ? raw : "";
+  } catch {
+    return "";
+  }
+}
+
+export function saveSpeechLang(
+  code: string,
+  storage: Pick<Storage, "setItem"> | undefined = typeof localStorage !== "undefined" ? localStorage : undefined,
+): void {
+  try {
+    storage?.setItem(SPEECH_LANG_KEY, VALID_CODES.has(code) ? code : "");
+  } catch {
+    // Ignore storage errors (e.g. private browsing quota).
+  }
+}
+
+export function resolveSpeechLang(
+  selected: string,
+  browserLang: string | undefined = typeof navigator !== "undefined" ? navigator.language : undefined,
+): string {
+  return selected || browserLang || "en-US";
+}

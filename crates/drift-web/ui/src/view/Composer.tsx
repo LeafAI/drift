@@ -2,9 +2,13 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { SlashCommand } from "../acp/types";
 import { keyAction, matchCommands, slashQuery, stepHistory } from "../lib/composer-keys";
 import {
+  SPEECH_LANGS,
   advanceTranscript,
   getSpeechRecognitionCtor,
+  loadSpeechLang,
   mergeDictation,
+  resolveSpeechLang,
+  saveSpeechLang,
   type SpeechRecognitionLike,
 } from "../lib/speech";
 import { t } from "../strings";
@@ -23,6 +27,7 @@ export function Composer({ disabled, commands, history = [], initialText = "", o
   const [pick, setPick] = useState(0);
   const [historyIndex, setHistoryIndex] = useState<number | null>(null);
   const [listening, setListening] = useState(false);
+  const [speechLang, setSpeechLang] = useState(() => loadSpeechLang());
   const [speechError, setSpeechError] = useState<string | null>(null);
   const savedDraft = useRef("");
   const dictationBase = useRef("");
@@ -51,14 +56,10 @@ export function Composer({ disabled, commands, history = [], initialText = "", o
     if (disabled && recRef.current) stopDictation();
   }, [disabled]);
 
-  const toggleDictation = () => {
-    if (listening) {
-      stopDictation();
-      return;
-    }
+  const startDictation = (langCode: string, baseText: string) => {
     if (!speechCtor || disabled) return;
     setSpeechError(null);
-    dictationBase.current = text;
+    dictationBase.current = baseText;
     let started = false;
     let hadError = false;
     let manualStop = false;
@@ -66,7 +67,7 @@ export function Composer({ disabled, commands, history = [], initialText = "", o
     const rec = new speechCtor();
     rec.continuous = true;
     rec.interimResults = true;
-    rec.lang = typeof navigator !== "undefined" && navigator.language ? navigator.language : "en-US";
+    rec.lang = resolveSpeechLang(langCode);
     rec.onstart = () => {
       started = true;
     };
@@ -90,8 +91,10 @@ export function Composer({ disabled, commands, history = [], initialText = "", o
       );
     };
     rec.onend = () => {
-      if (recRef.current === rec) recRef.current = null;
-      setListening(false);
+      if (recRef.current === rec) {
+        recRef.current = null;
+        setListening(false);
+      }
       if (!started && !hadError && !manualStop) {
         setSpeechError(t.micUnsupportedBrowser);
       }
@@ -110,6 +113,14 @@ export function Composer({ disabled, commands, history = [], initialText = "", o
       setListening(false);
       setSpeechError(t.micUnavailable);
     }
+  };
+
+  const toggleDictation = () => {
+    if (listening) {
+      stopDictation();
+      return;
+    }
+    startDictation(speechLang, text);
   };
 
   const submit = () => {
@@ -206,19 +217,41 @@ export function Composer({ disabled, commands, history = [], initialText = "", o
           }}
         />
         {speechCtor && (
-          <button
-            type="button"
-            className={`mic${listening ? " on" : ""}`}
-            aria-label={listening ? t.micStop : t.micStart}
-            aria-pressed={listening}
-            title={listening ? t.micStop : t.micStart}
-            disabled={disabled}
-            onClick={toggleDictation}
-          >
-            <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor" aria-hidden="true">
-              <path d="M12 14c1.66 0 3-1.34 3-3V5c0-1.66-1.34-3-3-3S9 3.34 9 5v6c0 1.66 1.34 3 3 3zm5.3-3c0 3-2.54 5.1-5.3 5.1S6.7 14 6.7 11H5c0 3.41 2.72 6.23 6 6.72V21h2v-3.28c3.28-.48 6-3.3 6-6.72h-1.7z" />
-            </svg>
-          </button>
+          <>
+            <select
+              className="mic-lang"
+              aria-label={t.micLangLabel}
+              title={t.micLangLabel}
+              value={speechLang}
+              disabled={disabled}
+              onChange={(e) => {
+                const next = e.target.value;
+                setSpeechLang(next);
+                saveSpeechLang(next);
+                if (listening) {
+                  stopDictation();
+                  startDictation(next, text);
+                }
+              }}
+            >
+              {SPEECH_LANGS.map((opt) => (
+                <option key={opt.code || "auto"} value={opt.code}>{opt.label}</option>
+              ))}
+            </select>
+            <button
+              type="button"
+              className={`mic${listening ? " on" : ""}`}
+              aria-label={listening ? t.micStop : t.micStart}
+              aria-pressed={listening}
+              title={listening ? t.micStop : t.micStart}
+              disabled={disabled}
+              onClick={toggleDictation}
+            >
+              <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor" aria-hidden="true">
+                <path d="M12 14c1.66 0 3-1.34 3-3V5c0-1.66-1.34-3-3-3S9 3.34 9 5v6c0 1.66 1.34 3 3 3zm5.3-3c0 3-2.54 5.1-5.3 5.1S6.7 14 6.7 11H5c0 3.41 2.72 6.23 6 6.72V21h2v-3.28c3.28-.48 6-3.3 6-6.72h-1.7z" />
+              </svg>
+            </button>
+          </>
         )}
       </div>
     </form>
