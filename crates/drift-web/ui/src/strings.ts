@@ -9,7 +9,7 @@ export const t = {
   untitled: "Untitled",
   deleteSession: "Delete session",
   confirmDelete: "Delete this session? This cannot be undone.",
-  composerPlaceholder: "Type / for commands",
+  composerPlaceholder: "Type / for commands · Enter to send · Shift+Enter for new line",
   send: "Send",
   stop: "Stop",
   thinking: "Thinking",
