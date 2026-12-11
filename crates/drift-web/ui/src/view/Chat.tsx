@@ -39,8 +39,25 @@ function groupItems(items: readonly ChatItem[]): Array<ChatItem | { kind: "tools
   return out;
 }
 
+function toolSummaryNames(tools: readonly ToolRecord[]): string {
+  const unique: string[] = [];
+  for (const tool of tools) {
+    if (!unique.includes(tool.title)) unique.push(tool.title);
+  }
+  if (unique.length === 0) return "";
+  const shown = unique.slice(0, 3).join(", ");
+  return unique.length > 3 ? `${shown} +${unique.length - 3}` : shown;
+}
+
+function isSystemNotice(thought: string): boolean {
+  const trimmed = thought.trim();
+  return /^\[(?:context usage|auto-compact|compaction)[^\n]*\]$/i.test(trimmed);
+}
+
 function ToolGroup({ tools }: { tools: readonly ToolRecord[] }) {
   const anyRunning = tools.some((x) => x.status === "in_progress" || x.status === "pending");
+  const anyFailed = tools.some((x) => x.status === "failed");
+  const groupStatus = anyRunning ? "in_progress" : anyFailed ? "failed" : "completed";
   const [open, setOpen] = useState(anyRunning);
   const prevRunning = useRef(anyRunning);
 
@@ -50,13 +67,19 @@ function ToolGroup({ tools }: { tools: readonly ToolRecord[] }) {
     prevRunning.current = anyRunning;
   }, [anyRunning]);
 
+  const names = toolSummaryNames(tools);
+
   return (
     <details
-      className="tools"
+      className={`tools ${groupStatus}`}
       open={open}
       onToggle={(e) => setOpen(e.currentTarget.open)}
     >
-      <summary>{t.usedTools(tools.length)}</summary>
+      <summary>
+        <span className="dot" aria-hidden="true" />
+        <span>{t.usedTools(tools.length)}</span>
+        {!open && names && <span className="tools-preview">· {names}</span>}
+      </summary>
       {tools.map((tool) => <ToolRow key={tool.id} tool={tool} />)}
     </details>
   );
@@ -87,9 +110,14 @@ export function Chat({ session, onStop }: { session: SessionState; onStop?: () =
       {groups.map((g) => {
         if (g.kind === "user") return <div key={g.key} className="msg user"><div className="bubble">{g.text}</div></div>;
         if (g.kind === "assistant") {
+          const thoughtOnly = !g.text.trim() && !!g.thought.trim();
+          const sysNotice = thoughtOnly && isSystemNotice(g.thought);
           return (
-            <div key={g.key} className="msg assistant">
-              {g.thought && <details className="thought"><summary>{t.thinking}</summary><pre>{g.thought}</pre></details>}
+            <div key={g.key} className={`msg assistant${thoughtOnly ? " thought-only" : ""}`}>
+              {sysNotice && <div className="sys-notice">{g.thought.trim()}</div>}
+              {!sysNotice && g.thought && (
+                <details className="thought"><summary>{t.thinking}</summary><pre>{g.thought}</pre></details>
+              )}
               {g.text && <Markdown source={g.text} />}
             </div>
           );
