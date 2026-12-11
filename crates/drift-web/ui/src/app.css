@@ -108,7 +108,7 @@ button { cursor: pointer; }
 .theme-switch button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 
 /* ---- main ---- */
-.main { display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--bg); }
+.main { --chat-pad: max(20px, 5%); display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--bg); }
 .top { display: flex; align-items: center; gap: 10px; min-height: 52px; padding: 9px 20px; border-bottom: 1px solid var(--line); background: var(--bg); }
 .top h1 { font-size: 15px; font-weight: 600; margin: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; letter-spacing: -0.01em; }
 .mode { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 12.5px; }
@@ -128,7 +128,7 @@ button { cursor: pointer; }
 .empty-hint { font-size: 14px; color: var(--muted); margin-top: 8px; }
 
 /* ---- chat ---- */
-.chat { flex: 1; overflow: auto; padding: 22px max(20px, calc((100% - 760px) / 2)); min-height: 0; }
+.chat { flex: 1; overflow: auto; padding: 22px var(--chat-pad); min-height: 0; }
 .msg { margin: 0 0 20px; }
 .msg.user { display: flex; justify-content: flex-end; }
 .bubble { background: var(--user); border: 1px solid var(--line); padding: 10px 14px; border-radius: 16px 16px 4px 16px; max-width: 80%; white-space: pre-wrap; overflow-wrap: anywhere; box-shadow: var(--shadow-sm); }
@@ -166,14 +166,14 @@ button { cursor: pointer; }
 .tool .note { font-size: 12px; margin-top: 4px; }
 
 /* ---- composer ---- */
-.composer { position: relative; display: flex; gap: 8px; align-items: flex-end; padding: 10px max(20px, calc((100% - 760px) / 2)) 18px; }
+.composer { position: relative; display: flex; gap: 8px; align-items: flex-end; padding: 10px var(--chat-pad) 18px; }
 .composer textarea { flex: 1; resize: none; padding: 11px 14px; border: 1px solid var(--line); border-radius: 14px; background: var(--elevated); min-height: 46px; max-height: 40vh; field-sizing: content; box-shadow: var(--shadow-sm); transition: border-color 0.15s, box-shadow 0.15s; }
 .composer textarea:focus-visible { outline: none; border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
 .composer .send, .composer .stop { padding: 10px 16px; border: 0; border-radius: 12px; background: var(--accent); color: #fff; font-weight: 500; transition: background-color 0.15s, opacity 0.15s; }
 .composer .send:hover:not(:disabled) { background: var(--accent-hover); }
 .composer .send:disabled { opacity: 0.45; cursor: default; }
 .composer .stop { background: var(--bad); }
-.commands { position: absolute; bottom: 100%; left: max(20px, calc((100% - 760px) / 2)); right: max(20px, calc((100% - 760px) / 2)); margin: 0 0 4px; padding: 4px; list-style: none; background: var(--elevated); border: 1px solid var(--line); border-radius: 10px; max-height: 240px; overflow: auto; box-shadow: var(--shadow-md); }
+.commands { position: absolute; bottom: 100%; left: var(--chat-pad); right: var(--chat-pad); margin: 0 0 4px; padding: 4px; list-style: none; background: var(--elevated); border: 1px solid var(--line); border-radius: 10px; max-height: 240px; overflow: auto; box-shadow: var(--shadow-md); }
 .commands button { display: block; width: 100%; text-align: left; border: 0; background: transparent; padding: 6px 10px; border-radius: 6px; }
 .commands button.on, .commands button:hover { background: var(--user); }
 .commands span { color: var(--muted); }
