@@ -1,6 +1,7 @@
 /** Every user-visible string, in one place so translating the UI later is mechanical. */
 export const t = {
   appName: "drift",
+  appSlogan: "Composable AI agent",
   search: "Search",
   newSession: "New",
   recents: "Recents",

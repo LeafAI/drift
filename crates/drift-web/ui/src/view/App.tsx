@@ -1,5 +1,6 @@
 import { useMemo, useState } from "react";
 import type { Controller } from "../store/controller";
+import iconUrl from "../icon.svg";
 import { useTheme } from "../lib/theme";
 import { t } from "../strings";
 import { formatTokens } from "./format";
@@ -64,7 +65,14 @@ export function App({ controller }: { controller: Controller }) {
       <main className="main">
         <Banner controller={controller} />
         {error && <div className="banner error" role="alert">{error}</div>}
-        {!session && <div className="hint center">{t.selectOrCreate}</div>}
+        {!session && (
+          <div className="empty-state">
+            <img className="empty-icon" src={iconUrl} alt="" width={44} height={44} />
+            <div className="empty-title">{t.appName}</div>
+            <div className="empty-slogan">{t.appSlogan}</div>
+            <div className="empty-hint">{t.selectOrCreate}</div>
+          </div>
+        )}
         {session && (
           <>
             <header className="top">

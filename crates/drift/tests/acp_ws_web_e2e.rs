@@ -148,6 +148,8 @@ async fn every_asset_the_shell_references_is_served_with_the_right_type() {
         assert_eq!(resp.status, 200, "{a}");
         let want = if a.ends_with(".js") {
             "text/javascript; charset=utf-8"
+        } else if a.ends_with(".svg") {
+            "image/svg+xml"
         } else {
             "text/css; charset=utf-8"
         };

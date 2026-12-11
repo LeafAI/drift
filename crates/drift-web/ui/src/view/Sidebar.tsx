@@ -1,5 +1,6 @@
 import { useMemo, useState } from "react";
 import type { SessionSummary } from "../acp/types";
+import iconUrl from "../icon.svg";
 import type { ThemePreference } from "../lib/theme";
 import { t } from "../strings";
 
@@ -25,7 +26,13 @@ export function Sidebar({ sessions, activeId, theme, onThemeChange, onSelect, on
 
   return (
     <nav className="sidebar" aria-label="Sessions">
-      <div className="brand">{t.appName}</div>
+      <div className="brand">
+        <img className="brand-icon" src={iconUrl} alt="" width={24} height={24} />
+        <div className="brand-text">
+          <span className="brand-name">{t.appName}</span>
+          <span className="brand-slogan">{t.appSlogan}</span>
+        </div>
+      </div>
       <input
         className="search"
         type="search"
