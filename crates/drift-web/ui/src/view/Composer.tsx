@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { SlashCommand } from "../acp/types";
 import { keyAction, matchCommands, slashQuery, stepHistory } from "../lib/composer-keys";
 import {
-  collectTranscript,
+  advanceTranscript,
   getSpeechRecognitionCtor,
   mergeDictation,
   type SpeechRecognitionLike,
@@ -62,6 +62,7 @@ export function Composer({ disabled, commands, history = [], initialText = "", o
     let started = false;
     let hadError = false;
     let manualStop = false;
+    let finalTranscript = "";
     const rec = new speechCtor();
     rec.continuous = true;
     rec.interimResults = true;
@@ -70,7 +71,8 @@ export function Composer({ disabled, commands, history = [], initialText = "", o
       started = true;
     };
     rec.onresult = (event) => {
-      const { final, interim } = collectTranscript(event.results);
+      const { final, interim } = advanceTranscript(finalTranscript, event);
+      finalTranscript = final;
       const next = mergeDictation(dictationBase.current, final, interim);
       setText(next);
       onDraftChange?.(next);

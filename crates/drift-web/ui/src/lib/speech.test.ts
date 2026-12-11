@@ -1,27 +1,57 @@
 import { describe, expect, test } from "bun:test";
-import { collectTranscript, getSpeechRecognitionCtor, mergeDictation } from "./speech";
+import { advanceTranscript, getSpeechRecognitionCtor, joinTranscript, mergeDictation } from "./speech";
 
 describe("speech helpers", () => {
-  test("getSpeechRecognitionCtor prefers SpeechRecognition and falls back to webkitSpeechRecognition", () => {
+  test("getSpeechRecognitionCtor prefers SpeechRecognition, skips Opera, and falls back to webkitSpeechRecognition", () => {
     class Std {}
     class Webkit {}
     expect(getSpeechRecognitionCtor({ SpeechRecognition: Std, webkitSpeechRecognition: Webkit })).toBe(Std as never);
     expect(getSpeechRecognitionCtor({ webkitSpeechRecognition: Webkit })).toBe(Webkit as never);
+    expect(getSpeechRecognitionCtor({
+      SpeechRecognition: Std,
+      navigator: { userAgent: "Mozilla/5.0 Chrome/155.0.0.0 Safari/537.36 OPR/139.0.0.0" },
+    })).toBeNull();
     expect(getSpeechRecognitionCtor({})).toBeNull();
     expect(getSpeechRecognitionCtor(undefined)).toBeNull();
   });
 
-  test("collectTranscript separates final and interim segments", () => {
-    const results = {
-      length: 3,
-      0: { isFinal: true, length: 1, 0: { transcript: "hello " } },
-      1: { isFinal: true, length: 1, 0: { transcript: "world" } },
-      2: { isFinal: false, length: 1, 0: { transcript: " today" } },
+  test("advanceTranscript accumulates finalized statements even if browser resets results", () => {
+    const e1 = {
+      resultIndex: 0,
+      results: {
+        length: 1,
+        0: { isFinal: true, length: 1, 0: { transcript: "first statement" } },
+      },
     };
-    expect(collectTranscript(results)).toEqual({ final: "hello world", interim: " today" });
+    const r1 = advanceTranscript("", e1);
+    expect(r1).toEqual({ final: "first statement", interim: "" });
+
+    // Browser resets results to length 1 for the second utterance:
+    const e2 = {
+      resultIndex: 0,
+      results: {
+        length: 1,
+        0: { isFinal: false, length: 1, 0: { transcript: "second" } },
+      },
+    };
+    const r2 = advanceTranscript(r1.final, e2);
+    expect(r2).toEqual({ final: "first statement", interim: "second" });
+    expect(mergeDictation("", r2.final, r2.interim)).toBe("first statement second");
+
+    const e3 = {
+      resultIndex: 0,
+      results: {
+        length: 1,
+        0: { isFinal: true, length: 1, 0: { transcript: "second statement" } },
+      },
+    };
+    const r3 = advanceTranscript(r2.final, e3);
+    expect(r3).toEqual({ final: "first statement second statement", interim: "" });
   });
 
-  test("mergeDictation joins base text cleanly with a space only when needed", () => {
+  test("joinTranscript and mergeDictation join text cleanly with a space only when needed", () => {
+    expect(joinTranscript("", "hello")).toBe("hello");
+    expect(joinTranscript("hello", "world")).toBe("hello world");
     expect(mergeDictation("", "hello", "")).toBe("hello");
     expect(mergeDictation("fix", "the bug", "")).toBe("fix the bug");
     expect(mergeDictation("fix ", "the bug", " now")).toBe("fix the bug now");
