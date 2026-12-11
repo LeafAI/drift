@@ -4,15 +4,15 @@ import { keyAction, matchCommands, slashQuery } from "../lib/composer-keys";
 import { t } from "../strings";
 
 interface Props {
-  busy: boolean;
   disabled: boolean;
   commands: readonly SlashCommand[];
+  initialText?: string;
+  onDraftChange?(text: string): void;
   onSend(text: string): void;
-  onStop(): void;
 }
 
-export function Composer({ busy, disabled, commands, onSend, onStop }: Props) {
-  const [text, setText] = useState("");
+export function Composer({ disabled, commands, initialText = "", onDraftChange, onSend }: Props) {
+  const [text, setText] = useState(initialText);
   const [pick, setPick] = useState(0);
   const compositionEnded = useRef<number | null>(null);
 
@@ -25,6 +25,7 @@ export function Composer({ busy, disabled, commands, onSend, onStop }: Props) {
     if (!trimmed || disabled) return;
     onSend(trimmed);
     setText("");
+    onDraftChange?.("");
     setPick(0);
   };
 
@@ -35,7 +36,7 @@ export function Composer({ busy, disabled, commands, onSend, onStop }: Props) {
           {matches.map((c, i) => (
             <li key={c.name} role="option" aria-selected={i === pick}>
               <button type="button" className={i === pick ? "on" : undefined}
-                onMouseDown={(e) => { e.preventDefault(); setText(`/${c.name} `); }}>
+                onMouseDown={(e) => { e.preventDefault(); const v = `/${c.name} `; setText(v); onDraftChange?.(v); }}>
                 <b>/{c.name}</b> <span>{c.description}</span>{c.hint ? <i> {c.hint}</i> : null}
               </button>
             </li>
@@ -48,7 +49,7 @@ export function Composer({ busy, disabled, commands, onSend, onStop }: Props) {
         value={text}
         rows={1}
         disabled={disabled}
-        onChange={(e) => { setText(e.target.value); setPick(0); }}
+        onChange={(e) => { setText(e.target.value); onDraftChange?.(e.target.value); setPick(0); }}
         onCompositionEnd={() => { compositionEnded.current = performance.now(); }}
         onKeyDown={(e) => {
           if (showPicker && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
@@ -59,7 +60,7 @@ export function Composer({ busy, disabled, commands, onSend, onStop }: Props) {
           if (showPicker && e.key === "Tab") {
             e.preventDefault();
             const c = matches[pick];
-            if (c) setText(`/${c.name} `);
+            if (c) { const v = `/${c.name} `; setText(v); onDraftChange?.(v); }
             return;
           }
           const since = compositionEnded.current === null ? null : performance.now() - compositionEnded.current;
@@ -71,9 +72,6 @@ export function Composer({ busy, disabled, commands, onSend, onStop }: Props) {
           if (action === "send") { e.preventDefault(); submit(); }
         }}
       />
-      {busy
-        ? <button type="button" className="stop" onClick={onStop}>{t.stop}</button>
-        : <button type="submit" className="send" disabled={disabled || !text.trim()}>{t.send}</button>}
     </form>
   );
 }

@@ -7,15 +7,15 @@
  * fake socket and a fake clock.
  */
 
-import { AcpClient, type PermissionRequest, type PermissionOutcome, type ProviderListResult, type ProviderSetInput } from "../acp/client";
+import { AcpClient, type ListDirResult, type PermissionRequest, type PermissionOutcome, type ProviderListResult, type ProviderSetInput, type ReadFileResult } from "../acp/client";
 import type { AuthApi, LoginResult, Probe } from "../auth/api";
 import { settledText } from "../approval/model";
 import type { OpenSocket } from "../acp/socket";
 import type { PermissionResolved, SessionUpdate } from "../acp/types";
 import { endpointFor, type Endpoint, type Location } from "../lib/connection-url";
 import {
-  addLocalUserMessage, applyToSession, beginReplay, emptyApp, endReplay, openSession,
-  removeSession, setBusy, setModes, setSessionList, type AppState,
+  activateSession, addLocalUserMessage, applyToSession, beginReplay, closeTab, emptyApp, endReplay,
+  openSession, removeSession, setBusy, setModes, setSessionList, type AppState,
 } from "./model";
 import { createStore, type Store } from "./store";
 
@@ -566,8 +566,25 @@ export class Controller {
   }
 
   select(id: string): void {
-    if (this.store.get().app.activeId === id && this.store.get().app.open[id]) return;
+    const { app } = this.store.get();
+    if (app.activeId === id && app.open[id]) return;
+    if (app.open[id]) {
+      this.setApp((a) => activateSession(a, id));
+      return;
+    }
     void this.load(id);
+  }
+
+  closeTab(id: string): void {
+    this.setApp((app) => closeTab(app, id));
+  }
+
+  async listDir(sessionId: string, path = ""): Promise<ListDirResult> {
+    return this.requireClient().listDir(sessionId, path);
+  }
+
+  async readFile(sessionId: string, path: string): Promise<ReadFileResult> {
+    return this.requireClient().readFile(sessionId, path);
   }
 
   // ---- plumbing -------------------------------------------------------------------------

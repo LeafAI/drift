@@ -2062,6 +2062,16 @@ impl AcpServer {
                             // resume where clients may replay cached dispatches
                             // the server no longer cares about.
                             other => {
+                                if let Dispatch::Request(ref req, _) = other {
+                                    let m = req.method();
+                                    if m == crate::workspace_files::WORKSPACE_LIST_DIR_METHOD
+                                        || m == crate::workspace_files::WORKSPACE_READ_FILE_METHOD
+                                    {
+                                        crate::workspace_files::handle_dispatch(&state, other)
+                                            .await;
+                                        return Ok(());
+                                    }
+                                }
                                 crate::provider_set::handle_dispatch(&state, other).await;
                                 Ok(())
                             }

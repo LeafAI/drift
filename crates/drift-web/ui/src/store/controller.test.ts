@@ -765,4 +765,32 @@ describe("signing in and out", () => {
     await c.signOut();
     expect(state().status.kind).toBe("connecting");
   });
+
+  test("select switches to an already-open session without reloading, and closeTab closes it", async () => {
+    const { c, server, state } = rig();
+    c.start();
+    await server.connect([
+      SESSION,
+      { sessionId: "s2", title: "Second", cwd: "/tmp", updatedAt: "2025-01-01T00:00:00Z" },
+    ]);
+
+    c.select("s1");
+    await tick();
+    c.select("s2");
+    await tick();
+    expect(state().app.openOrder).toEqual(["s1", "s2"]);
+    expect(state().app.activeId).toBe("s2");
+
+    const loadsBefore = server.last.sent.filter((m) => m.method === "session/load").length;
+    c.select("s1");
+    await tick();
+    const loadsAfter = server.last.sent.filter((m) => m.method === "session/load").length;
+    expect(state().app.activeId).toBe("s1");
+    expect(loadsAfter).toBe(loadsBefore);
+
+    c.closeTab("s1");
+    expect(state().app.openOrder).toEqual(["s2"]);
+    expect(state().app.activeId).toBe("s2");
+    expect(state().app.sessions.map((s) => s.id)).toEqual(["s1", "s2"]);
+  });
 });
