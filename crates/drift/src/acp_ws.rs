@@ -135,6 +135,55 @@ pub(crate) struct ServeOptions {
     /// Optional bundled browser UI (the `drift-web` crate, with drift's `web`
     /// feature). `None` leaves every plain `GET` unanswered, as it always was.
     pub web: Option<Arc<dyn WebApp>>,
+    /// Optional append-only JSONL audit log for abnormal transport access
+    /// (origin rejections, CSRF failures, bad auth bodies, invalid tokens).
+    /// Shares the same line format and `0600` permissions as
+    /// `drift-web-auth`'s `~/.drift/audit.log`.
+    pub audit_log: Option<std::path::PathBuf>,
+}
+
+/// Appends one abnormal-access record in the same JSONL schema used by
+/// `drift-web-auth::audit` (`ts_ms`, `event`, `user`, `ip`, `detail`).
+/// Best-effort: never fails the request path. Never pass secrets or cookies.
+fn record_abnormal_access(
+    path: Option<&std::path::Path>,
+    event: &str,
+    ip: std::net::IpAddr,
+    detail: &str,
+) {
+    use std::io::Write;
+    let Some(path) = path else { return };
+    let ts_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let detail_trunc: String = detail.chars().take(200).collect();
+    let mut line = serde_json::json!({
+        "ts_ms": ts_ms,
+        "event": event,
+        "user": serde_json::Value::Null,
+        "ip": ip.to_string(),
+        "detail": detail_trunc,
+    })
+    .to_string();
+    line.push('\n');
+    if let Some(parent) = path.parent()
+        && let Err(e) = std::fs::create_dir_all(parent)
+    {
+        warn!("failed to create audit log directory {}: {e}", parent.display());
+        return;
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    match opts.open(path).and_then(|mut f| f.write_all(line.as_bytes())) {
+        Ok(()) => {}
+        Err(e) => warn!("failed to write audit log {}: {e}", path.display()),
+    }
 }
 
 /// Serves the ACP protocol over WebSocket, accepting concurrent connections
@@ -242,6 +291,12 @@ where
         OriginDecision::Allowed => {}
         OriginDecision::MissingRejected => {
             info!("Rejected WebSocket connection from {}: missing Origin header", client.ip);
+            record_abnormal_access(
+                options.audit_log.as_deref(),
+                "origin_rejected",
+                client.ip,
+                &format!("missing Origin header on {path}"),
+            );
             write_http_response(&mut stream, "403 Forbidden", "text/plain", "origin required")
                 .await?;
             return Ok(());
@@ -250,6 +305,12 @@ where
             info!(
                 "Rejected WebSocket connection from {}: origin {origin:?} not allowed",
                 client.ip
+            );
+            record_abnormal_access(
+                options.audit_log.as_deref(),
+                "origin_rejected",
+                client.ip,
+                &format!("disallowed origin {origin} on {path}"),
             );
             write_http_response(&mut stream, "403 Forbidden", "text/plain", "origin not allowed")
                 .await?;
@@ -330,6 +391,12 @@ where
             });
             if !matches {
                 info!("Rejected WebSocket connection from {peer}: missing or invalid token");
+                record_abnormal_access(
+                    options.audit_log.as_deref(),
+                    "ws_rejected",
+                    client.ip,
+                    &format!("missing or invalid token on {path}"),
+                );
                 write_http_response(&mut stream, "401 Unauthorized", "text/plain", "invalid token")
                     .await?;
                 return Ok(());
@@ -762,6 +829,12 @@ where
     match check_csrf(&method, headers, &options.origin_policy) {
         CsrfDecision::Ok => {}
         CsrfDecision::MissingHeader => {
+            record_abnormal_access(
+                options.audit_log.as_deref(),
+                "csrf_rejected",
+                client.ip,
+                &format!("missing X-Drift-Csrf header on {path}"),
+            );
             return write_json_response(
                 stream,
                 "403 Forbidden",
@@ -772,6 +845,12 @@ where
         }
         CsrfDecision::BadOrigin => {
             info!("Rejected {path} from {}: origin/method not allowed", client.ip);
+            record_abnormal_access(
+                options.audit_log.as_deref(),
+                "csrf_rejected",
+                client.ip,
+                &format!("origin/method not allowed on {path}"),
+            );
             return write_json_response(
                 stream,
                 "403 Forbidden",
@@ -787,6 +866,12 @@ where
         RouteKind::WithBody => match read_auth_body(stream, head, headers).await {
             Ok(b) => b,
             Err(msg) => {
+                record_abnormal_access(
+                    options.audit_log.as_deref(),
+                    "auth_bad_request",
+                    client.ip,
+                    &format!("{msg} on {path}"),
+                );
                 return write_json_response(
                     stream,
                     "400 Bad Request",
@@ -1159,6 +1244,7 @@ mod tests {
             keepalive: KeepaliveConfig::default(),
             gate,
             web: None,
+            audit_log: None,
         };
         tokio::spawn(async move {
             let _ = serve(options, link).await;
@@ -1480,5 +1566,30 @@ mod tests {
         // "你好" percent-encoded as UTF-8 bytes must decode back correctly.
         assert_eq!(percent_decode("%E4%BD%A0%E5%A5%BD"), "你好");
         assert_eq!(percent_decode("s3cr3t-%E4%BD%A0%E5%A5%BD"), "s3cr3t-你好");
+    }
+
+    #[test]
+    fn record_abnormal_access_writes_owner_only_jsonl() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.log");
+        let ip: std::net::IpAddr = "203.0.113.42".parse().unwrap();
+        record_abnormal_access(
+            Some(&path),
+            "origin_rejected",
+            ip,
+            "disallowed origin https://evil.example\n{\"event\":\"login_success\"}",
+        );
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(content.lines().count(), 1);
+        let parsed: serde_json::Value = serde_json::from_str(content.trim()).unwrap();
+        assert_eq!(parsed["event"], "origin_rejected");
+        assert_eq!(parsed["ip"], "203.0.113.42");
+        assert!(parsed["user"].is_null());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
     }
 }

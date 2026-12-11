@@ -371,6 +371,56 @@ pub struct WebConfig {
     /// so a build without the `web-auth` feature carries none of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth: Option<serde_yaml::Value>,
+
+    /// Optional outbound SSH reverse tunnel exposing `--listen` on a trusted
+    /// relay host (only permitted when `web-auth` login is active).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forward: Option<WebForwardConfig>,
+
+    /// Reverse-proxy IPs/CIDRs whose `X-Forwarded-For` and `X-Forwarded-Proto`
+    /// headers are trusted (same syntax as `--trust-proxy`). Used when
+    /// `--trust-proxy` is not passed on the command line.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trust_proxy: Vec<String>,
+}
+
+fn default_forward_remote_bind() -> String {
+    "127.0.0.1".to_string()
+}
+
+/// Configuration for `web.forward`: an outbound SSH reverse tunnel exposing
+/// `drift acp --listen` on a trusted relay host.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebForwardConfig {
+    /// Enable the reverse tunnel when `drift acp --listen` starts.
+    #[serde(default)]
+    pub enabled: bool,
+
+    /// SSH destination (`user@host` or an SSH config host alias).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+
+    /// Remote port to bind on the relay host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_port: Option<u16>,
+
+    /// Bind address on the relay host (default: `127.0.0.1`).
+    #[serde(default = "default_forward_remote_bind")]
+    pub remote_bind: String,
+
+    /// Optional SSH port on the relay host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_port: Option<u16>,
+
+    /// Optional path to an SSH private key file (`-i`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity_file: Option<std::path::PathBuf>,
+
+    /// Optional path to an SSH agent Unix socket (`SSH_AUTH_SOCK`) used to
+    /// sign the tunnel connection instead of reading a private key file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_socket: Option<std::path::PathBuf>,
 }
 
 impl WebConfig {
