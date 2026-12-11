@@ -123,85 +123,87 @@ export function Composer({ disabled, commands, history = [], initialText = "", o
         </ul>
       )}
       {speechError && <div className="speech-err" role="status">{speechError}</div>}
-      <textarea
-        ref={inputRef}
-        aria-label="Message"
-        placeholder={t.composerPlaceholder}
-        value={text}
-        rows={1}
-        disabled={disabled}
-        onChange={(e) => {
-          if (listening) stopDictation();
-          setSpeechError(null);
-          setText(e.target.value);
-          onDraftChange?.(e.target.value);
-          setPick(0);
-          setHistoryIndex(null);
-          savedDraft.current = "";
-        }}
-        onCompositionEnd={() => { compositionEnded.current = performance.now(); }}
-        onKeyDown={(e) => {
-          if (showPicker && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
-            e.preventDefault();
-            setPick((p) => (p + (e.key === "ArrowDown" ? 1 : matches.length - 1)) % matches.length);
-            return;
-          }
-          if (showPicker && e.key === "Tab") {
-            e.preventDefault();
-            const c = matches[pick];
-            if (c) { const v = `/${c.name} `; setText(v); onDraftChange?.(v); }
-            return;
-          }
-          const since = compositionEnded.current === null ? null : performance.now() - compositionEnded.current;
-          const composing = e.nativeEvent.isComposing || e.keyCode === 229 || (since !== null && since >= 0 && since < 50);
-          if (!composing && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey && (e.key === "ArrowUp" || e.key === "ArrowDown")) {
-            const el = e.currentTarget;
-            const nav = stepHistory({
-              key: e.key,
-              text,
-              selectionStart: el.selectionStart ?? text.length,
-              selectionEnd: el.selectionEnd ?? text.length,
-              history,
-              index: historyIndex,
-              savedDraft: savedDraft.current,
-            });
-            if (nav) {
+      <div className="composer-box">
+        <textarea
+          ref={inputRef}
+          aria-label="Message"
+          placeholder={t.composerPlaceholder}
+          value={text}
+          rows={1}
+          disabled={disabled}
+          onChange={(e) => {
+            if (listening) stopDictation();
+            setSpeechError(null);
+            setText(e.target.value);
+            onDraftChange?.(e.target.value);
+            setPick(0);
+            setHistoryIndex(null);
+            savedDraft.current = "";
+          }}
+          onCompositionEnd={() => { compositionEnded.current = performance.now(); }}
+          onKeyDown={(e) => {
+            if (showPicker && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
               e.preventDefault();
-              savedDraft.current = nav.savedDraft;
-              setHistoryIndex(nav.index);
-              setText(nav.text);
-              onDraftChange?.(nav.text);
-              setPick(0);
-              requestAnimationFrame(() => {
-                const target = inputRef.current;
-                if (target) target.setSelectionRange(nav.text.length, nav.text.length);
-              });
+              setPick((p) => (p + (e.key === "ArrowDown" ? 1 : matches.length - 1)) % matches.length);
               return;
             }
-          }
-          const action = keyAction(
-            { key: e.key, shiftKey: e.shiftKey, ctrlKey: e.ctrlKey, metaKey: e.metaKey, altKey: e.altKey,
-              isComposing: e.nativeEvent.isComposing, keyCode: e.keyCode },
-            since,
-          );
-          if (action === "send") { e.preventDefault(); submit(); }
-        }}
-      />
-      {speechCtor && (
-        <button
-          type="button"
-          className={`mic${listening ? " on" : ""}`}
-          aria-label={listening ? t.micStop : t.micStart}
-          aria-pressed={listening}
-          title={listening ? t.micStop : t.micStart}
-          disabled={disabled}
-          onClick={toggleDictation}
-        >
-          <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor" aria-hidden="true">
-            <path d="M12 14c1.66 0 3-1.34 3-3V5c0-1.66-1.34-3-3-3S9 3.34 9 5v6c0 1.66 1.34 3 3 3zm5.3-3c0 3-2.54 5.1-5.3 5.1S6.7 14 6.7 11H5c0 3.41 2.72 6.23 6 6.72V21h2v-3.28c3.28-.48 6-3.3 6-6.72h-1.7z" />
-          </svg>
-        </button>
-      )}
+            if (showPicker && e.key === "Tab") {
+              e.preventDefault();
+              const c = matches[pick];
+              if (c) { const v = `/${c.name} `; setText(v); onDraftChange?.(v); }
+              return;
+            }
+            const since = compositionEnded.current === null ? null : performance.now() - compositionEnded.current;
+            const composing = e.nativeEvent.isComposing || e.keyCode === 229 || (since !== null && since >= 0 && since < 50);
+            if (!composing && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey && (e.key === "ArrowUp" || e.key === "ArrowDown")) {
+              const el = e.currentTarget;
+              const nav = stepHistory({
+                key: e.key,
+                text,
+                selectionStart: el.selectionStart ?? text.length,
+                selectionEnd: el.selectionEnd ?? text.length,
+                history,
+                index: historyIndex,
+                savedDraft: savedDraft.current,
+              });
+              if (nav) {
+                e.preventDefault();
+                savedDraft.current = nav.savedDraft;
+                setHistoryIndex(nav.index);
+                setText(nav.text);
+                onDraftChange?.(nav.text);
+                setPick(0);
+                requestAnimationFrame(() => {
+                  const target = inputRef.current;
+                  if (target) target.setSelectionRange(nav.text.length, nav.text.length);
+                });
+                return;
+              }
+            }
+            const action = keyAction(
+              { key: e.key, shiftKey: e.shiftKey, ctrlKey: e.ctrlKey, metaKey: e.metaKey, altKey: e.altKey,
+                isComposing: e.nativeEvent.isComposing, keyCode: e.keyCode },
+              since,
+            );
+            if (action === "send") { e.preventDefault(); submit(); }
+          }}
+        />
+        {speechCtor && (
+          <button
+            type="button"
+            className={`mic${listening ? " on" : ""}`}
+            aria-label={listening ? t.micStop : t.micStart}
+            aria-pressed={listening}
+            title={listening ? t.micStop : t.micStart}
+            disabled={disabled}
+            onClick={toggleDictation}
+          >
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor" aria-hidden="true">
+              <path d="M12 14c1.66 0 3-1.34 3-3V5c0-1.66-1.34-3-3-3S9 3.34 9 5v6c0 1.66 1.34 3 3 3zm5.3-3c0 3-2.54 5.1-5.3 5.1S6.7 14 6.7 11H5c0 3.41 2.72 6.23 6 6.72V21h2v-3.28c3.28-.48 6-3.3 6-6.72h-1.7z" />
+            </svg>
+          </button>
+        )}
+      </div>
     </form>
   );
 }

@@ -135,7 +135,7 @@ fn base_headers() -> Vec<(&'static str, String)> {
         ("X-Frame-Options", "DENY".to_string()),
         ("Cross-Origin-Opener-Policy", "same-origin".to_string()),
         ("Cross-Origin-Resource-Policy", "same-origin".to_string()),
-        ("Permissions-Policy", "camera=(), microphone=(), geolocation=()".to_string()),
+        ("Permissions-Policy", "camera=(), microphone=(self), geolocation=()".to_string()),
     ]
 }
 
