@@ -105,4 +105,8 @@ export const t = {
   openSessions: "Open sessions",
   modifiedBadge: "M",
   addedBadge: "A",
+  micStart: "Start voice input",
+  micStop: "Stop voice input",
+  micPermissionDenied: "Microphone permission denied",
+  micUnavailable: "Voice input failed — check your microphone or network",
 } as const;

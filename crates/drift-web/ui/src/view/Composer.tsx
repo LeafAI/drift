@@ -1,6 +1,12 @@
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { SlashCommand } from "../acp/types";
 import { keyAction, matchCommands, slashQuery, stepHistory } from "../lib/composer-keys";
+import {
+  collectTranscript,
+  getSpeechRecognitionCtor,
+  mergeDictation,
+  type SpeechRecognitionLike,
+} from "../lib/speech";
 import { t } from "../strings";
 
 interface Props {
@@ -16,23 +22,90 @@ export function Composer({ disabled, commands, history = [], initialText = "", o
   const [text, setText] = useState(initialText);
   const [pick, setPick] = useState(0);
   const [historyIndex, setHistoryIndex] = useState<number | null>(null);
+  const [listening, setListening] = useState(false);
+  const [speechError, setSpeechError] = useState<string | null>(null);
   const savedDraft = useRef("");
+  const dictationBase = useRef("");
+  const recRef = useRef<SpeechRecognitionLike | null>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const compositionEnded = useRef<number | null>(null);
 
+  const speechCtor = useMemo(() => getSpeechRecognitionCtor(), []);
   const query = slashQuery(text);
   const matches = useMemo(() => (query === null ? [] : matchCommands(commands, query)), [commands, query]);
   const showPicker = matches.length > 0;
 
+  const stopDictation = () => {
+    const rec = recRef.current;
+    recRef.current = null;
+    if (rec) rec.stop();
+    setListening(false);
+  };
+
+  useEffect(() => () => {
+    recRef.current?.abort();
+    recRef.current = null;
+  }, []);
+
+  useEffect(() => {
+    if (disabled && recRef.current) stopDictation();
+  }, [disabled]);
+
+  const toggleDictation = () => {
+    if (listening) {
+      stopDictation();
+      return;
+    }
+    if (!speechCtor || disabled) return;
+    setSpeechError(null);
+    dictationBase.current = text;
+    const rec = new speechCtor();
+    rec.continuous = true;
+    rec.interimResults = true;
+    rec.lang = typeof navigator !== "undefined" && navigator.language ? navigator.language : "en-US";
+    rec.onresult = (event) => {
+      const { final, interim } = collectTranscript(event.results);
+      const next = mergeDictation(dictationBase.current, final, interim);
+      setText(next);
+      onDraftChange?.(next);
+      setPick(0);
+      setHistoryIndex(null);
+      savedDraft.current = "";
+    };
+    rec.onerror = (event) => {
+      if (event.error === "aborted" || event.error === "no-speech") return;
+      setSpeechError(
+        event.error === "not-allowed" || event.error === "service-not-allowed"
+          ? t.micPermissionDenied
+          : t.micUnavailable,
+      );
+    };
+    rec.onend = () => {
+      if (recRef.current === rec) recRef.current = null;
+      setListening(false);
+    };
+    try {
+      recRef.current = rec;
+      rec.start();
+      setListening(true);
+    } catch {
+      recRef.current = null;
+      setListening(false);
+      setSpeechError(t.micUnavailable);
+    }
+  };
+
   const submit = () => {
     const trimmed = text.trim();
     if (!trimmed || disabled) return;
+    if (listening) stopDictation();
     onSend(trimmed);
     setText("");
     onDraftChange?.("");
     setPick(0);
     setHistoryIndex(null);
     savedDraft.current = "";
+    setSpeechError(null);
   };
 
   return (
@@ -49,6 +122,7 @@ export function Composer({ disabled, commands, history = [], initialText = "", o
           ))}
         </ul>
       )}
+      {speechError && <div className="speech-err" role="status">{speechError}</div>}
       <textarea
         ref={inputRef}
         aria-label="Message"
@@ -57,6 +131,8 @@ export function Composer({ disabled, commands, history = [], initialText = "", o
         rows={1}
         disabled={disabled}
         onChange={(e) => {
+          if (listening) stopDictation();
+          setSpeechError(null);
           setText(e.target.value);
           onDraftChange?.(e.target.value);
           setPick(0);
@@ -111,6 +187,21 @@ export function Composer({ disabled, commands, history = [], initialText = "", o
           if (action === "send") { e.preventDefault(); submit(); }
         }}
       />
+      {speechCtor && (
+        <button
+          type="button"
+          className={`mic${listening ? " on" : ""}`}
+          aria-label={listening ? t.micStop : t.micStart}
+          aria-pressed={listening}
+          title={listening ? t.micStop : t.micStart}
+          disabled={disabled}
+          onClick={toggleDictation}
+        >
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor" aria-hidden="true">
+            <path d="M12 14c1.66 0 3-1.34 3-3V5c0-1.66-1.34-3-3-3S9 3.34 9 5v6c0 1.66 1.34 3 3 3zm5.3-3c0 3-2.54 5.1-5.3 5.1S6.7 14 6.7 11H5c0 3.41 2.72 6.23 6 6.72V21h2v-3.28c3.28-.48 6-3.3 6-6.72h-1.7z" />
+          </svg>
+        </button>
+      )}
     </form>
   );
 }
