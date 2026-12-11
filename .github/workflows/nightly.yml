@@ -103,8 +103,48 @@ jobs:
           path: dist/*
           retention-days: 2
 
+  build-windows:
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - x86_64-pc-windows-msvc
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Build release binary
+        run: cargo build --release -p drift --target ${{ matrix.target }}
+
+      - name: Package release zip
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/pkg | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/drift.exe" dist/pkg/
+          Copy-Item LICENSE, README.md dist/pkg/
+          $archive = "drift-nightly-${{ matrix.target }}.zip"
+          Compress-Archive -Path dist/pkg/* -DestinationPath "dist/$archive" -Force
+          $hash = (Get-FileHash "dist/$archive" -Algorithm SHA256).Hash.ToLower()
+          [System.IO.File]::WriteAllText((Resolve-Path "dist").Path + "/$archive.sha256", "$hash  $archive`n")
+          Remove-Item -Recurse -Force dist/pkg
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: drift-release-${{ matrix.target }}
+          path: dist/*
+          retention-days: 2
+
   publish:
-    needs: [build, build-macos]
+    needs: [build, build-macos, build-windows]
+    if: github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -127,6 +167,6 @@ jobs:
           gh release delete nightly-latest --yes --cleanup-tag || true
           gh release create nightly-latest dist/* \
             --title "Nightly build ($(date -u +%Y-%m-%d))" \
-            --notes "Automated nightly binaries (.tar.gz for Linux/macOS + .deb for Debian/Ubuntu) from commit ${GITHUB_SHA}. This release is replaced daily — only the latest nightly build is kept." \
+            --notes "Automated nightly binaries (.tar.gz for Linux/macOS, .zip for Windows, and .deb for Debian/Ubuntu) from commit ${GITHUB_SHA}. This release is replaced daily — only the latest nightly build is kept." \
             --prerelease \
             --target "${GITHUB_SHA}"

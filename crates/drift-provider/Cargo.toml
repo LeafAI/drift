@@ -29,3 +29,4 @@ url = { workspace = true }
 [dev-dependencies]
 tempfile = "3"
 wiremock = "0.6"
+aisdk = { workspace = true, features = ["test-access"] }
