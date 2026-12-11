@@ -88,6 +88,8 @@ export const t = {
   themeLight: "Light",
   themeDark: "Dark",
   resizeSidebar: "Resize sessions sidebar",
+  collapseSidebar: "Hide sessions",
+  expandSidebar: "Show sessions",
   resizeChanges: "Resize changes panel",
   filesTab: "Files",
   refreshFiles: "Refresh folder tree",

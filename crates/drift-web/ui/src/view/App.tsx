@@ -4,11 +4,13 @@ import {
   clampPanelWidth,
   clampSidebarWidth,
   loadPanelWidth,
+  loadSidebarCollapsed,
   loadSidebarWidth,
   PANEL_DEFAULT,
   PANEL_MAX,
   PANEL_MIN,
   savePanelWidth,
+  saveSidebarCollapsed,
   saveSidebarWidth,
   SIDEBAR_DEFAULT,
   SIDEBAR_MAX,
@@ -52,6 +54,7 @@ export function App({ controller }: { controller: Controller }) {
   const connected = status.kind === "connected";
   const commands = useMemo(() => session?.commands ?? [], [session?.commands]);
   const [panelOpen, setPanelOpen] = useState(true);
+  const [sidebarOpen, setSidebarOpen] = useState(() => !loadSidebarCollapsed());
   const [providerModal, setProviderModal] = useState<"switch" | "create" | null>(null);
   const [theme, setTheme] = useTheme();
   const [sidebarWidth, setSidebarWidth] = useState(() => loadSidebarWidth());
@@ -77,9 +80,10 @@ export function App({ controller }: { controller: Controller }) {
   }
 
   return (
-    <div className={`app${session && panelOpen ? " with-panel" : ""}`}>
+    <div className={`app${session && panelOpen ? " with-panel" : ""}${!sidebarOpen ? " sidebar-collapsed" : ""}`}>
       {/* While a decision is pending, nothing behind it can be clicked or typed into. */}
       <div ref={layerRef} className="layer" inert={approvals.length > 0}>
+      {sidebarOpen && (
       <Sidebar
         sessions={app.sessions}
         activeId={app.activeId}
@@ -90,6 +94,7 @@ export function App({ controller }: { controller: Controller }) {
         onNewWithProvider={() => setProviderModal("create")}
         onDelete={(id) => { delete draftsRef.current[id]; void controller.remove(id); }}
         onSignOut={loginEnabled ? () => void controller.signOut() : undefined}
+        onCollapse={() => { setSidebarOpen(false); saveSidebarCollapsed(true); }}
         resizer={
           <ResizeHandle
             side="left"
@@ -112,7 +117,23 @@ export function App({ controller }: { controller: Controller }) {
           />
         }
       />
+      )}
       <main className="main">
+        {!session && !sidebarOpen && (
+          <button
+            type="button"
+            className="sidebar-toggle empty-sidebar-toggle"
+            aria-label={t.expandSidebar}
+            title={t.expandSidebar}
+            onClick={() => { setSidebarOpen(true); saveSidebarCollapsed(false); }}
+          >
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <rect x="3" y="3" width="18" height="18" rx="2" />
+              <line x1="9" y1="3" x2="9" y2="21" />
+              <polyline points="13 10 15 12 13 14" />
+            </svg>
+          </button>
+        )}
         <Banner controller={controller} />
         {error && <div className="banner error" role="alert">{error}</div>}
         {!session && (
@@ -126,6 +147,21 @@ export function App({ controller }: { controller: Controller }) {
         {session && (
           <>
             <header className="top">
+              {!sidebarOpen && (
+                <button
+                  type="button"
+                  className="sidebar-toggle"
+                  aria-label={t.expandSidebar}
+                  title={t.expandSidebar}
+                  onClick={() => { setSidebarOpen(true); saveSidebarCollapsed(false); }}
+                >
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                    <rect x="3" y="3" width="18" height="18" rx="2" />
+                    <line x1="9" y1="3" x2="9" y2="21" />
+                    <polyline points="13 10 15 12 13 14" />
+                  </svg>
+                </button>
+              )}
               <div className="stabs" role="tablist" aria-label={t.openSessions}>
                 {app.openOrder.map((id) => {
                   const s = app.open[id];

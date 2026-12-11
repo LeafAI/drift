@@ -8,6 +8,7 @@ export const PANEL_MAX = 960;
 
 const SIDEBAR_KEY = "drift.sidebarWidth";
 const PANEL_KEY = "drift.panelWidth";
+const SIDEBAR_COLLAPSED_KEY = "drift.sidebarCollapsed";
 
 export function clampSidebarWidth(width: number, viewportWidth = 1440): number {
   const maxByViewport = Math.max(SIDEBAR_MIN, viewportWidth - 420);
@@ -62,4 +63,25 @@ export function saveSidebarWidth(width: number, storage?: Pick<Storage, "setItem
 
 export function savePanelWidth(width: number, storage?: Pick<Storage, "setItem"> | null): void {
   writeNumber(PANEL_KEY, width, storage);
+}
+
+export function loadSidebarCollapsed(storage?: Pick<Storage, "getItem"> | null): boolean {
+  try {
+    const store = storage ?? (typeof localStorage !== "undefined" ? localStorage : null);
+    return store?.getItem(SIDEBAR_COLLAPSED_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+export function saveSidebarCollapsed(
+  collapsed: boolean,
+  storage?: Pick<Storage, "setItem"> | null,
+): void {
+  try {
+    const store = storage ?? (typeof localStorage !== "undefined" ? localStorage : null);
+    store?.setItem(SIDEBAR_COLLAPSED_KEY, collapsed ? "1" : "0");
+  } catch {
+    // Ignore storage errors.
+  }
 }

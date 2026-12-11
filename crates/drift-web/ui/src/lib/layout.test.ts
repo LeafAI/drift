@@ -3,10 +3,12 @@ import {
   clampPanelWidth,
   clampSidebarWidth,
   loadPanelWidth,
+  loadSidebarCollapsed,
   loadSidebarWidth,
   PANEL_DEFAULT,
   PANEL_MIN,
   savePanelWidth,
+  saveSidebarCollapsed,
   saveSidebarWidth,
   SIDEBAR_DEFAULT,
   SIDEBAR_MAX,
@@ -39,5 +41,10 @@ describe("layout widths", () => {
     savePanelWidth(520, storage);
     expect(loadSidebarWidth(storage)).toBe(320);
     expect(loadPanelWidth(storage)).toBe(520);
+    expect(loadSidebarCollapsed(storage)).toBe(false);
+    saveSidebarCollapsed(true, storage);
+    expect(loadSidebarCollapsed(storage)).toBe(true);
+    saveSidebarCollapsed(false, storage);
+    expect(loadSidebarCollapsed(storage)).toBe(false);
   });
 });
