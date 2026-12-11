@@ -137,11 +137,13 @@ impl ServerCertVerifier for AcceptAnyCert {
     ) -> Result<HandshakeSignatureValid, tokio_rustls::rustls::Error> {
         Ok(HandshakeSignatureValid::assertion())
     }
+    #[allow(deprecated)]
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
         ring_provider::default_provider().signature_verification_algorithms.supported_schemes()
     }
 }
 
+#[allow(deprecated)]
 fn tls_connector() -> TlsConnector {
     let config = ClientConfig::builder_with_provider(Arc::new(ring_provider::default_provider()))
         .with_safe_default_protocol_versions()
