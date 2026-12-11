@@ -1,7 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { loginMessage, type LoginResult } from "../auth/api";
 import { isWaiting, secondsLeft, startCountdown, type Countdown } from "../auth/countdown";
-import iconUrl from "../icon.svg";
 import type { LoginReason } from "../store/controller";
 import { t } from "../strings";
 import { useNow } from "./hooks";
@@ -82,7 +81,7 @@ export function LoginView({ reason, onSubmit }: Props) {
         }}
       >
         <div className="login-brand">
-          <img src={iconUrl} alt="" width={28} height={28} />
+          <span className="login-emoji" aria-hidden="true">🌊</span>
           <div>
             <h1>{t.signInTitle}</h1>
             <p className="login-slogan">{t.appSlogan}</p>
