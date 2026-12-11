@@ -1,3 +1,4 @@
+import type { ClientToolDefinition } from "../lib/tts";
 /**
  * The ACP client: the calls the UI makes, and routing of what the server sends.
  *
@@ -34,6 +35,10 @@ export interface ClientEvents {
    * answer with an error.
    */
   onPermissionRequest?(request: PermissionRequest): Promise<PermissionOutcome>;
+  /** Client-side ACP extension tools advertised via `_meta.clientTools` on `initialize`. */
+  clientTools?: readonly ClientToolDefinition[];
+  /** Handler for `_`-prefixed ACP extension tool calls invoked by the server. */
+  onExtToolRequest?(method: string, params: unknown): Promise<unknown>;
   onProtocolWarning?(message: string): void;
 }
 
@@ -151,7 +156,12 @@ export class AcpClient {
   }
 
   async initialize(): Promise<void> {
-    await this.rpc.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
+    const hasTools = this.events.clientTools && this.events.clientTools.length > 0;
+    await this.rpc.request("initialize", {
+      protocolVersion: 1,
+      clientCapabilities: {},
+      ...(hasTools ? { _meta: { clientTools: this.events.clientTools } } : {}),
+    });
   }
 
   async listSessions(): Promise<SessionSummary[]> {
@@ -272,6 +282,9 @@ export class AcpClient {
   }
 
   private async onRequest(method: string, params: unknown): Promise<unknown> {
+    if (method.startsWith("_") && this.events.onExtToolRequest) {
+      return this.events.onExtToolRequest(method, params);
+    }
     if (method !== "session/request_permission" || !this.events.onPermissionRequest) {
       throw new RpcError(-32601, `method not found: ${method}`);
     }

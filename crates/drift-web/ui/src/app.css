@@ -434,3 +434,20 @@ body.resizing { cursor: col-resize; user-select: none; }
 .dialog .actions button.primary:hover:not(:disabled) { background: var(--accent-hover); border-color: var(--accent-hover); }
 .dialog .actions button:disabled { opacity: 0.45; cursor: not-allowed; }
 .dialog .actions button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+.voice-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--panel);
+  color: var(--muted);
+  transition: border-color 0.15s, color 0.15s, background-color 0.15s;
+}
+.voice-toggle:hover { border-color: var(--line-strong); color: var(--text); background: var(--user); }
+.voice-toggle.on { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
+.voice-toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }

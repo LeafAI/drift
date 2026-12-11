@@ -1,3 +1,4 @@
+import { isSpeechSupported, loadSpeechEnabled, saveSpeechEnabled, unlockSpeech } from "../lib/tts";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { Controller } from "../store/controller";
 import {
@@ -61,6 +62,22 @@ export function App({ controller }: { controller: Controller }) {
     return out;
   }, [session?.items]);
   const [panelOpen, setPanelOpen] = useState(true);
+  const [speechEnabled, setSpeechEnabled] = useState(() => loadSpeechEnabled());
+  const speechSupported = useMemo(() => isSpeechSupported(), []);
+  useEffect(() => {
+    if (!speechSupported || !speechEnabled) return;
+    const onFirstGesture = () => {
+      unlockSpeech(true);
+      window.removeEventListener("pointerdown", onFirstGesture);
+      window.removeEventListener("keydown", onFirstGesture);
+    };
+    window.addEventListener("pointerdown", onFirstGesture, { once: true });
+    window.addEventListener("keydown", onFirstGesture, { once: true });
+    return () => {
+      window.removeEventListener("pointerdown", onFirstGesture);
+      window.removeEventListener("keydown", onFirstGesture);
+    };
+  }, [speechSupported, speechEnabled]);
   const [sidebarOpen, setSidebarOpen] = useState(() => !loadSidebarCollapsed());
   const [providerModal, setProviderModal] = useState<"switch" | "create" | null>(null);
   const [theme, setTheme] = useTheme();
@@ -231,6 +248,35 @@ export function App({ controller }: { controller: Controller }) {
               </button>
               {session.usage && session.usage.size > 0 && (
                 <span className="usage">{formatTokens(session.usage.used)} / {formatTokens(session.usage.size)} {t.tokens}</span>
+              )}
+              {speechSupported && (
+                <button
+                  type="button"
+                  className={`voice-toggle${speechEnabled ? " on" : ""}`}
+                  aria-pressed={speechEnabled}
+                  aria-label={speechEnabled ? t.voiceOn : t.voiceOff}
+                  title={speechEnabled ? t.voiceOn : t.voiceOff}
+                  onClick={() => {
+                    const next = !speechEnabled;
+                    setSpeechEnabled(next);
+                    saveSpeechEnabled(next);
+                    controller.setSpeechEnabled(next);
+                  }}
+                >
+                  {speechEnabled ? (
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                      <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
+                      <path d="M15.54 8.46a5 5 0 0 1 0 7.07" />
+                      <path d="M19.07 4.93a10 10 0 0 1 0 14.14" />
+                    </svg>
+                  ) : (
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                      <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
+                      <line x1="22" y1="9" x2="16" y2="15" />
+                      <line x1="16" y1="9" x2="22" y2="15" />
+                    </svg>
+                  )}
+                </button>
               )}
               <ChangesToggle session={session} open={panelOpen} onToggle={() => setPanelOpen((v) => !v)} />
             </header>
