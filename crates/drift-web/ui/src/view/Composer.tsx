@@ -4,14 +4,12 @@ import { keyAction, matchCommands, slashQuery } from "../lib/composer-keys";
 import { t } from "../strings";
 
 interface Props {
-  busy: boolean;
   disabled: boolean;
   commands: readonly SlashCommand[];
   onSend(text: string): void;
-  onStop(): void;
 }
 
-export function Composer({ busy, disabled, commands, onSend, onStop }: Props) {
+export function Composer({ disabled, commands, onSend }: Props) {
   const [text, setText] = useState("");
   const [pick, setPick] = useState(0);
   const compositionEnded = useRef<number | null>(null);
@@ -71,7 +69,6 @@ export function Composer({ busy, disabled, commands, onSend, onStop }: Props) {
           if (action === "send") { e.preventDefault(); submit(); }
         }}
       />
-      {busy && <button type="button" className="stop" onClick={onStop}>{t.stop}</button>}
     </form>
   );
 }

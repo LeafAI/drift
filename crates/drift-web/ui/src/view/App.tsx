@@ -159,13 +159,11 @@ export function App({ controller }: { controller: Controller }) {
               )}
               <ChangesToggle session={session} open={panelOpen} onToggle={() => setPanelOpen((v) => !v)} />
             </header>
-            <Chat session={session} />
+            <Chat session={session} onStop={() => controller.stop(session.id)} />
             <Composer
-              busy={session.busy}
               disabled={!connected || session.replaying}
               commands={commands}
               onSend={(text) => void controller.send(session.id, text)}
-              onStop={() => controller.stop(session.id)}
             />
           </>
         )}

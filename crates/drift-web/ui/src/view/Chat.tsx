@@ -62,7 +62,7 @@ function ToolGroup({ tools }: { tools: readonly ToolRecord[] }) {
   );
 }
 
-export function Chat({ session }: { session: SessionState }) {
+export function Chat({ session, onStop }: { session: SessionState; onStop?: () => void }) {
   const end = useRef<HTMLDivElement>(null);
   const stuck = useRef(true);
   const scroller = useRef<HTMLDivElement>(null);
@@ -100,7 +100,12 @@ export function Chat({ session }: { session: SessionState }) {
         }
         return null;
       })}
-      {session.busy && <div className="working" aria-live="polite">{t.running}…</div>}
+      {session.busy && (
+        <div className="working" aria-live="polite">
+          <span>{t.running}…</span>
+          {onStop && <button type="button" className="stop" onClick={onStop}>{t.stop}</button>}
+        </div>
+      )}
       <div ref={end} />
     </div>
   );

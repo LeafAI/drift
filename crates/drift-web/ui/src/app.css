@@ -132,7 +132,10 @@ button { cursor: pointer; }
 .msg { margin: 0 0 20px; }
 .msg.user { display: flex; justify-content: flex-end; }
 .bubble { background: var(--user); border: 1px solid var(--line); padding: 10px 14px; border-radius: 16px 16px 4px 16px; max-width: 80%; white-space: pre-wrap; overflow-wrap: anywhere; box-shadow: var(--shadow-sm); }
-.working { color: var(--muted); font-size: 13px; padding: 4px 0 12px; }
+.working { display: flex; align-items: center; gap: 10px; color: var(--muted); font-size: 13px; padding: 4px 0 12px; }
+.working .stop { padding: 3px 10px; border: 1px solid var(--bad); border-radius: 999px; background: transparent; color: var(--bad); font-size: 12px; font-weight: 500; transition: background-color 0.15s, color 0.15s; }
+.working .stop:hover { background: var(--bad); color: #fff; }
+.working .stop:focus-visible { outline: 2px solid var(--bad); outline-offset: 2px; }
 .thought { color: var(--muted); font-size: 13px; margin-bottom: 8px; }
 .thought pre { white-space: pre-wrap; margin: 6px 0 0; }
 
