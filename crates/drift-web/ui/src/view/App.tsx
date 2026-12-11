@@ -191,9 +191,9 @@ export function App({ controller }: { controller: Controller }) {
               )}
               <ChangesToggle session={session} open={panelOpen} onToggle={() => setPanelOpen((v) => !v)} />
             </header>
-            <Chat key={session.id} session={session} onStop={() => controller.stop(session.id)} />
+            <Chat key={`chat-${session.id}`} session={session} onStop={() => controller.stop(session.id)} />
             <Composer
-              key={session.id}
+              key={`composer-${session.id}`}
               disabled={!connected || session.replaying}
               commands={commands}
               initialText={draftsRef.current[session.id] ?? ""}
