@@ -1,3 +1,4 @@
+import { SPEAK_TOOL_NAME, SPEAK_TOOL_SCHEMA, isSpeechSupported, loadSpeechEnabled, speakText, stopSpeech, unlockSpeech } from "../lib/tts";
 /**
  * Ties the socket, the ACP client and the state together.
  *
@@ -113,6 +114,7 @@ const realClock: Clock = {
 export class Controller {
   readonly store: Store<UiState>;
   private client: AcpClient | null = null;
+  private speechEnabled = loadSpeechEnabled();
   private readonly endpoint: Endpoint;
   private readonly clock: Clock;
   private attempt = 0;
@@ -137,6 +139,12 @@ export class Controller {
 
   start(): void {
     this.connect();
+  }
+
+  setSpeechEnabled(enabled: boolean): void {
+    this.speechEnabled = enabled;
+    if (enabled) unlockSpeech();
+    else stopSpeech();
   }
 
   dispose(): void {
@@ -174,6 +182,17 @@ export class Controller {
     client = new AcpClient(socket, {
       onUpdate: (sid, u) => this.onUpdate(sid, u),
       onPermissionRequest: (req) => this.onPermission(req),
+      ...(isSpeechSupported()
+        ? {
+            clientTools: [SPEAK_TOOL_SCHEMA],
+            onExtToolRequest: (method, params) => {
+              if (method === SPEAK_TOOL_NAME) {
+                return speakText(params, () => this.speechEnabled || loadSpeechEnabled());
+              }
+              return Promise.reject(new Error(`unsupported extension tool: ${method}`));
+            },
+          }
+        : {}),
       onProtocolWarning: (m) => console.warn(m),
     });
     this.client = client;

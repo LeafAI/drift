@@ -41,6 +41,8 @@ export const t = {
   loadingHistory: "Loading conversation…",
   emptyChat: "Send a message to start.",
   scrollToBottom: "Scroll to bottom",
+  voiceOn: "Voice output on (click to mute)",
+  voiceOff: "Voice output muted (click to enable)",
   selectOrCreate: "Select a session, or start a new one.",
   changes: "Changes",
   noChanges: "No file changes yet.",
