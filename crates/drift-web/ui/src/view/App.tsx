@@ -115,40 +115,6 @@ export function App({ controller }: { controller: Controller }) {
       <main className="main">
         <Banner controller={controller} />
         {error && <div className="banner error" role="alert">{error}</div>}
-        {app.openOrder.length > 0 && (
-          <div className="stabs" role="tablist" aria-label={t.openSessions}>
-            {app.openOrder.map((id) => {
-              const s = app.open[id];
-              if (!s) return null;
-              const active = id === app.activeId;
-              return (
-                <div key={id} className={`stab${active ? " on" : ""}`}>
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={active}
-                    className="stab-btn"
-                    title={s.title}
-                    data-session-tab={id}
-                    onClick={() => controller.select(id)}
-                  >
-                    {(s.busy || s.replaying) && <span className="stab-dot" aria-hidden="true" />}
-                    <span className="stab-name">{s.title}</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="stab-close"
-                    aria-label={t.closeTab(s.title)}
-                    title={t.closeTab(s.title)}
-                    onClick={() => { delete draftsRef.current[id]; controller.closeTab(id); }}
-                  >
-                    ×
-                  </button>
-                </div>
-              );
-            })}
-          </div>
-        )}
         {!session && (
           <div className="empty-state">
             <span className="empty-icon" aria-hidden="true">🌊</span>
@@ -160,7 +126,38 @@ export function App({ controller }: { controller: Controller }) {
         {session && (
           <>
             <header className="top">
-              <h1>{session.title}</h1>
+              <div className="stabs" role="tablist" aria-label={t.openSessions}>
+                {app.openOrder.map((id) => {
+                  const s = app.open[id];
+                  if (!s) return null;
+                  const active = id === app.activeId;
+                  return (
+                    <div key={id} className={`stab${active ? " on" : ""}`}>
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={active}
+                        className="stab-btn"
+                        title={s.title}
+                        data-session-tab={id}
+                        onClick={() => controller.select(id)}
+                      >
+                        {(s.busy || s.replaying) && <span className="stab-dot" aria-hidden="true" />}
+                        <span className="stab-name">{s.title}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="stab-close"
+                        aria-label={t.closeTab(s.title)}
+                        title={t.closeTab(s.title)}
+                        onClick={() => { delete draftsRef.current[id]; controller.closeTab(id); }}
+                      >
+                        ×
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
               {session.modes && (
                 <label className="mode">
                   <span>{t.mode}</span>
