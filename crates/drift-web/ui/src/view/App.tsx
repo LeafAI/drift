@@ -9,6 +9,7 @@ import { Composer } from "./Composer";
 import { DiffPanel, useLedger } from "./DiffPanel";
 import { LoginView } from "./LoginView";
 import { Notices } from "./Notices";
+import { ProviderDialog } from "./ProviderDialog";
 import { Sidebar } from "./Sidebar";
 
 function Banner({ controller }: { controller: Controller }) {
@@ -30,11 +31,12 @@ function Banner({ controller }: { controller: Controller }) {
 }
 
 export function App({ controller }: { controller: Controller }) {
-  const { app, status, error, approvals, notices, loginEnabled } = useStore(controller.store);
+  const { app, status, error, approvals, notices, loginEnabled, providers, sessionProviders } = useStore(controller.store);
   const session = app.activeId ? app.open[app.activeId] : undefined;
   const connected = status.kind === "connected";
   const commands = useMemo(() => session?.commands ?? [], [session?.commands]);
   const [panelOpen, setPanelOpen] = useState(true);
+  const [providerModal, setProviderModal] = useState<"switch" | "create" | null>(null);
 
   // A server that wants a sign-in replaces the whole page with the form: nothing
   // else is rendered, so there is nothing of a previous user's to show or click.
@@ -51,6 +53,7 @@ export function App({ controller }: { controller: Controller }) {
         activeId={app.activeId}
         onSelect={(id) => controller.select(id)}
         onNew={() => void controller.newSession()}
+        onNewWithProvider={() => setProviderModal("create")}
         onDelete={(id) => void controller.remove(id)}
         onSignOut={loginEnabled ? () => void controller.signOut() : undefined}
       />
@@ -74,6 +77,22 @@ export function App({ controller }: { controller: Controller }) {
                   </select>
                 </label>
               )}
+              <button
+                type="button"
+                className="provider-btn"
+                onClick={() => setProviderModal("switch")}
+                disabled={!connected}
+                title={t.providerTitle}
+              >
+                {(() => {
+                  const sp = sessionProviders[session.id];
+                  if (sp) return `${sp.label}${sp.model ? ` · ${sp.model}` : ""}`;
+                  if (providers?.defaultModel) {
+                    return `${providers.defaultProvider ? `${providers.defaultProvider} · ` : ""}${providers.defaultModel}`;
+                  }
+                  return t.provider;
+                })()}
+              </button>
               {session.usage && session.usage.size > 0 && (
                 <span className="usage">{formatTokens(session.usage.used)} / {formatTokens(session.usage.size)} {t.tokens}</span>
               )}
@@ -98,6 +117,21 @@ export function App({ controller }: { controller: Controller }) {
           request={approvals[0].request}
           waiting={approvals.length - 1}
           onAnswer={(req, outcome) => controller.answerApproval(req, outcome)}
+        />
+      )}
+      {providerModal && (
+        <ProviderDialog
+          mode={providerModal}
+          providers={providers}
+          busy={providerModal === "switch" ? session?.busy : false}
+          onClose={() => setProviderModal(null)}
+          onSubmit={async (input) => {
+            if (providerModal === "create") {
+              await controller.newSession(input);
+            } else if (session) {
+              await controller.setProvider(session.id, input);
+            }
+          }}
         />
       )}
     </div>

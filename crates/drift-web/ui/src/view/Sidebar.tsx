@@ -7,12 +7,13 @@ interface Props {
   activeId: string | null;
   onSelect(id: string): void;
   onNew(): void;
+  onNewWithProvider?(): void;
   onDelete(id: string): void;
   /** Present only when the server uses logins; sign-out is an account action, so it lives here, always in reach. */
   onSignOut?: (() => void) | undefined;
 }
 
-export function Sidebar({ sessions, activeId, onSelect, onNew, onDelete, onSignOut }: Props) {
+export function Sidebar({ sessions, activeId, onSelect, onNew, onNewWithProvider, onDelete, onSignOut }: Props) {
   const [query, setQuery] = useState("");
   const shown = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -30,7 +31,18 @@ export function Sidebar({ sessions, activeId, onSelect, onNew, onDelete, onSignO
         value={query}
         onChange={(e) => setQuery(e.target.value)}
       />
-      <button type="button" className="new" onClick={onNew}>＋ {t.newSession}</button>
+      <div className="new-row">
+        <button type="button" className="new" onClick={onNew}>＋ {t.newSession}</button>
+        {onNewWithProvider && (
+          <button
+            type="button"
+            className="new-provider"
+            title={t.newWithProviderTitle}
+            aria-label={t.newWithProviderTitle}
+            onClick={onNewWithProvider}
+          >⚙</button>
+        )}
+      </div>
       <div className="section">{t.recents}</div>
       <ul className="sessions">
         {shown.length === 0 && <li className="empty">{t.noSessions}</li>}

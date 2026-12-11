@@ -44,6 +44,9 @@ use crate::acp_server::{ServerState, SessionProviderOverride, mask_api_key_suffi
 /// The ACP extension method this module handles.
 pub(crate) const PROVIDER_SET_METHOD: &str = "provider/set";
 
+/// Extension method listing configured providers (non-secret metadata) and the active default.
+pub(crate) const PROVIDER_LIST_METHOD: &str = "provider/list";
+
 /// ACP's standard method for changing the model of one session.
 pub(crate) const SET_MODEL_METHOD: &str = "session/set_model";
 
@@ -65,12 +68,21 @@ pub(crate) struct ProviderSetParams {
     /// a raw extension-method request can't infer "the current session"
     /// any other way.
     pub session_id: String,
+    /// Optional named provider from `~/.drift/config.yaml`'s `providers:` map.
+    /// When set, the server resolves credentials and base URL from config.yaml
+    /// (with `model` as an optional override), so browser clients can switch
+    /// configured providers without sending API keys.
+    #[serde(default)]
+    pub provider_name: Option<String>,
     /// Provider type: anthropic / openai / deepseek / zhipu / openrouter /
     /// agnes (or any drift-native provider type).
+    #[serde(default)]
     pub provider_type: String,
     /// Model identifier (e.g. "deepseek-chat").
+    #[serde(default)]
     pub model: String,
     /// Full credential, carried verbatim into the provider's auth header.
+    #[serde(default)]
     pub api_key: String,
     /// "api-key" (default, `x-api-key`) or "bearer" (`Authorization`). When
     /// omitted for an `anthropic`/`anthropic-compatible` provider_type, an
@@ -105,6 +117,14 @@ pub(crate) enum ProviderSetError {
     /// The provider type is not supported by drift.
     #[error("provider type '{0}' is not supported by provider/set")]
     UnsupportedProviderType(String),
+
+    /// Named provider does not exist in config.yaml.
+    #[error("unknown configured provider '{0}'")]
+    UnknownNamedProvider(String),
+
+    /// Resolving a named provider from config.yaml failed.
+    #[error("failed to resolve provider config: {0}")]
+    ConfigResolution(String),
 
     /// Building the new provider failed.
     #[error("failed to build provider: {0}")]
@@ -208,8 +228,24 @@ fn build_provider_config(
 async fn apply_provider_set(
     state: &ServerState,
     params: &ProviderSetParams,
-) -> Result<(), ProviderSetError> {
-    let config = build_provider_config(params)?;
+) -> Result<(String, String), ProviderSetError> {
+    let config = if let Some(name) =
+        params.provider_name.as_deref().map(str::trim).filter(|s| !s.is_empty())
+    {
+        if !state.config.providers.contains_key(name) {
+            return Err(ProviderSetError::UnknownNamedProvider(name.to_string()));
+        }
+        let model_override = (!params.model.trim().is_empty()).then_some(params.model.trim());
+        state
+            .config
+            .build_provider_config_for_named_provider(name, model_override, None, None, &[])
+            .map_err(ProviderSetError::ConfigResolution)?
+    } else {
+        build_provider_config(params)?
+    };
+    let effective_type = config.provider_type.clone();
+    let effective_model = config.model.clone();
+    let effective_suffix = mask_api_key_suffix(config.api_key.as_deref());
     // Read off `config` before `DriftProvider::new` consumes it: this
     // switched-to provider may require `reasoning_content` differently
     // than the server's startup default -- see
@@ -224,13 +260,12 @@ async fn apply_provider_set(
     let max_generations_per_turn = config.effective_max_generations_per_turn();
     let override_config = std::sync::Arc::new(config.clone());
     let provider = DriftProvider::new(config)?;
-    let api_key_suffix = mask_api_key_suffix(Some(&params.api_key));
     state.provider_overrides.lock().await.insert(
         params.session_id.clone(),
         SessionProviderOverride {
             provider: std::sync::Arc::new(tokio::sync::Mutex::new(provider)),
-            model: params.model.clone(),
-            api_key_suffix,
+            model: effective_model.clone(),
+            api_key_suffix: effective_suffix,
             requires_reasoning_content,
             max_generations_per_turn,
             config: override_config,
@@ -238,12 +273,12 @@ async fn apply_provider_set(
     );
     info!(
         session_id = %params.session_id,
-        provider_type = %params.provider_type,
-        model = %params.model,
+        provider_type = %effective_type,
+        model = %effective_model,
         custom_header_count = params.headers.as_ref().map_or(0, HashMap::len),
         "provider/set: session provider switched"
     );
-    Ok(())
+    Ok((effective_type, effective_model))
 }
 
 /// Handles one raw JSON-RPC dispatch for the `provider/set` extension
@@ -257,6 +292,7 @@ pub(crate) async fn handle_dispatch(state: &ServerState, message: Dispatch) -> b
     };
     let method = request.method().to_string();
     let result = match method.as_str() {
+        PROVIDER_LIST_METHOD => handle_list_providers(state, request).await,
         PROVIDER_SET_METHOD => handle_request(state, request).await,
         SET_MODEL_METHOD => handle_set_model(state, request).await,
         _ => return false,
@@ -268,29 +304,107 @@ pub(crate) async fn handle_dispatch(state: &ServerState, message: Dispatch) -> b
 }
 
 /// Parses params and applies the switch, producing the JSON-RPC result.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProviderListParams {
+    #[serde(default)]
+    session_id: Option<String>,
+}
+
+/// Lists configured providers from `config.yaml` (non-secret metadata only)
+/// along with the server default and, when `sessionId` is given, that
+/// session's currently active provider/model.
+pub(crate) async fn handle_list_providers(
+    state: &ServerState,
+    request: UntypedMessage,
+) -> Result<serde_json::Value, AcpError> {
+    let params: ProviderListParams = if request.params.is_null() {
+        ProviderListParams::default()
+    } else {
+        serde_json::from_value(request.params)
+            .map_err(|e| AcpError::invalid_params().data(e.to_string()))?
+    };
+
+    let mut names: Vec<&String> = state.config.providers.keys().collect();
+    names.sort();
+    let default_name = state.config.default_provider.as_deref();
+    let providers: Vec<serde_json::Value> = names
+        .into_iter()
+        .map(|name| {
+            let pc = &state.config.providers[name];
+            serde_json::json!({
+                "name": name,
+                "providerType": pc.effective_type(name),
+                "model": state.config.resolve_model(name, None),
+                "isDefault": default_name == Some(name.as_str()),
+            })
+        })
+        .collect();
+
+    let default_model = state.model.read().await.clone();
+    let active =
+        if let Some(sid) = params.session_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let overrides = state.provider_overrides.lock().await;
+            if let Some(ov) = overrides.get(sid) {
+                serde_json::json!({
+                    "providerType": ov.config.provider_type,
+                    "model": ov.model,
+                    "overridden": true,
+                })
+            } else {
+                serde_json::json!({
+                    "providerName": default_name,
+                    "model": default_model,
+                    "overridden": false,
+                })
+            }
+        } else {
+            serde_json::json!({
+                "providerName": default_name,
+                "model": default_model,
+                "overridden": false,
+            })
+        };
+
+    Ok(serde_json::json!({
+        "providers": providers,
+        "defaultProvider": default_name,
+        "defaultModel": default_model,
+        "active": active,
+    }))
+}
+
 pub(crate) async fn handle_request(
     state: &ServerState,
     request: UntypedMessage,
 ) -> Result<serde_json::Value, AcpError> {
     let params: ProviderSetParams = serde_json::from_value(request.params)
         .map_err(|e| AcpError::invalid_params().data(e.to_string()))?;
-    if params.session_id.trim().is_empty()
-        || params.provider_type.trim().is_empty()
-        || params.model.trim().is_empty()
-        || params.api_key.trim().is_empty()
+    let has_named = params.provider_name.as_deref().is_some_and(|s| !s.trim().is_empty());
+    if params.session_id.trim().is_empty() {
+        return Err(
+            AcpError::invalid_params().data("sessionId must be a non-empty string".to_string())
+        );
+    }
+    if !has_named
+        && (params.provider_type.trim().is_empty()
+            || params.model.trim().is_empty()
+            || params.api_key.trim().is_empty())
     {
         return Err(AcpError::invalid_params().data(
-            "sessionId, providerType, model and apiKey must be non-empty strings".to_string(),
+            "either providerName or (providerType, model and apiKey) must be non-empty strings"
+                .to_string(),
         ));
     }
-    apply_provider_set(state, &params)
+    let (provider_type, model) = apply_provider_set(state, &params)
         .await
         .map_err(|e| AcpError::invalid_params().data(e.to_string()))?;
     Ok(serde_json::json!({
         "ok": true,
         "sessionId": params.session_id,
-        "providerType": params.provider_type,
-        "model": params.model,
+        "providerName": params.provider_name,
+        "providerType": provider_type,
+        "model": model,
     }))
 }
 
@@ -367,6 +481,7 @@ mod tests {
         headers: Option<HashMap<String, String>>,
     ) -> ProviderSetParams {
         ProviderSetParams {
+            provider_name: None,
             session_id: "s1".to_string(),
             provider_type: "deepseek".to_string(),
             model: "deepseek-chat".to_string(),
@@ -627,6 +742,7 @@ mod tests {
         let (state, sid) = model_state("m0").await;
         // The session first switched to a different provider entirely ...
         let switched = ProviderSetParams {
+            provider_name: None,
             session_id: sid.clone(),
             provider_type: "openai".into(),
             model: "gpt-x".into(),
@@ -697,5 +813,53 @@ mod tests {
         )
         .unwrap();
         assert_eq!((p.session_id.as_str(), p.model_id.as_str()), ("s", "claude-sonnet-5-5"));
+    }
+
+    #[tokio::test]
+    async fn provider_list_returns_configured_providers_without_secrets() {
+        let mut state = model_state("gpt-4o").await.0;
+        let cfg: crate::config::DriftConfig = serde_yaml::from_str(
+            "default_provider: openai\nproviders:\n  openai:\n    type: openai\n    model: gpt-4o\n    api_key: secret-key-1\n  deepseek:\n    type: deepseek\n    model: deepseek-chat\n    api_key: secret-key-2\n",
+        )
+        .unwrap();
+        state.config = std::sync::Arc::new(cfg);
+
+        let req =
+            agent_client_protocol::UntypedMessage::new(PROVIDER_LIST_METHOD, serde_json::json!({}))
+                .unwrap();
+        let res = handle_list_providers(&state, req).await.unwrap();
+        let json_str = res.to_string();
+        assert!(!json_str.contains("secret-key-1"));
+        assert!(!json_str.contains("secret-key-2"));
+        let list = res["providers"].as_array().unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0]["name"], "deepseek");
+        assert_eq!(list[1]["name"], "openai");
+        assert_eq!(list[1]["isDefault"], true);
+    }
+
+    #[tokio::test]
+    async fn provider_set_accepts_named_provider_from_config() {
+        let mut state = model_state("gpt-4o").await.0;
+        let cfg: crate::config::DriftConfig = serde_yaml::from_str(
+            "default_provider: openai\nproviders:\n  openai:\n    type: openai\n    model: gpt-4o\n    api_key: secret-key-1\n  deepseek:\n    type: deepseek\n    model: deepseek-chat\n    api_key: secret-key-2\n",
+        )
+        .unwrap();
+        state.config = std::sync::Arc::new(cfg);
+
+        let req = agent_client_protocol::UntypedMessage::new(
+            PROVIDER_SET_METHOD,
+            serde_json::json!({
+                "sessionId": "sess-named-1",
+                "providerName": "deepseek",
+            }),
+        )
+        .unwrap();
+        let res = handle_request(&state, req).await.unwrap();
+        assert_eq!(res["ok"], true);
+        assert_eq!(res["providerType"], "deepseek");
+        assert_eq!(res["model"], "deepseek-chat");
+        let ov = state.provider_overrides.lock().await;
+        assert_eq!(ov["sess-named-1"].model, "deepseek-chat");
     }
 }

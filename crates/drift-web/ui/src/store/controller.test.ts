@@ -101,7 +101,7 @@ describe("connecting", () => {
     await server.connect([SESSION]);
     expect(state().status.kind).toBe("connected");
     expect(state().app.sessions.map((s) => s.id)).toEqual(["s1"]);
-    expect(server.last.sent.map((m) => m.method)).toEqual(["initialize", "session/list"]);
+    expect(server.last.sent.map((m) => m.method)).toEqual(["initialize", "session/list", "provider/list"]);
   });
 });
 

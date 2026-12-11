@@ -212,3 +212,20 @@ tr.fold button { border: 0; background: transparent; color: var(--muted); font: 
 .login-error { color: var(--bad); font-size: 13px; }
 .signout { text-align: left; padding: 8px 10px; border: 0; border-radius: 8px; background: transparent; color: var(--muted); }
 .signout:hover { background: var(--user); color: var(--text); }
+
+/* Provider switcher & new-with-provider controls */
+.sidebar .new-row { display: flex; gap: 6px; margin-top: 8px; }
+.sidebar .new-row .new { flex: 1; margin-top: 0; }
+.sidebar .new-provider { width: 34px; padding: 6px 0; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); cursor: pointer; }
+.sidebar .new-provider:hover { border-color: var(--accent); }
+.provider-btn { padding: 4px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--text); font-size: 13px; cursor: pointer; max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.provider-btn:hover:not(:disabled) { border-color: var(--accent); }
+.provider-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+.provider-tabs { display: flex; gap: 6px; margin: 12px 0; }
+.provider-tabs button { flex: 1; padding: 6px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); color: var(--muted); cursor: pointer; font-size: 13px; }
+.provider-tabs button.active { color: var(--text); border-color: var(--accent); font-weight: 600; }
+.provider-tabs button:disabled { opacity: 0.45; cursor: not-allowed; }
+.provider-form { display: flex; flex-direction: column; gap: 10px; }
+.provider-form .field { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); }
+.provider-form .field input,
+.provider-form .field select { padding: 7px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); color: var(--text); font-size: 13px; }
