@@ -145,7 +145,7 @@ For prompt, the client attaches an active remote session when the extension
 is advertised, otherwise resumes an existing session. A persisted but
 inactive session is resumed. Missing IDs are rejected; only the explicit new
 action creates a session in the peer tools. A peer without the extension can
-still use standard resume/load. A new prompt can preempt an in-flight turn
+still use standard resume/load. A new prompt queues behind an in-flight turn
 under Drift's existing prompt semantics; attach alone never does. For load,
 the connection attaches and the agent emits history notifications; the tool
 returns the load response rather than replaying that history into the local
@@ -310,3 +310,37 @@ in the serving process via its local or ordinary ACP frontend. Normal ACP
 frontends keep their existing owner access; the peer role marker is not a
 separate credential or a security boundary against a client holding the
 ordinary frontend's credentials.
+
+## Session prompt queues and asynchronous communication
+
+Every executing session has one FIFO queue shared by ordinary ACP prompts,
+terminal prompts, input-source lines, scheduled wakeups and background
+follow-ups. Pending requests never replace the active cancellation token.
+A queue accepts up to 64 pending entries per session. Queue state is
+process-local and is not persisted across restart.
+
+- /abort (or /cancel) aborts only the current turn, leaving queued requests
+  intact. ACP uses session/cancel; /peer a1 abort SID forwards it.
+- /queue lists pending request IDs and their source, /queue remove ID removes
+  one pending request, and /queue clear discards the pending queue.
+- /prompt SID MESSAGE queues a literal message to another accessible active
+  local session. The model can use session_list to discover such sessions
+  and prompt to communicate with them. prompt defaults to notify=true;
+  notify=false waits for the correlated result. Synchronous wait cycles
+  and self-targets are rejected. Local tools enforce the same owner; peer
+  originated turns also require the target to be shared.
+- agent_talk's prompt action accepts notify=true for acknowledged delivery
+  without waiting. The default remains notify=false. /peer a1 send SID
+  --notify MESSAGE is its terminal equivalent. A queue-capable peer advertises
+  cc.leafai/sessionQueue version 1, and accepts the
+  _cc.leafai/session/enqueue RPC with sessionId, prompt and notify. Acknowledged
+  messages survive a sender disconnect; acceptance is not completion.
+  Older peers without the capability retain synchronous ACP session/prompt,
+  and reject notify=true rather than simulating reliable acceptance.
+- session/list reports queueLength alongside active and running. The queue
+  completion notification carries the request ID and terminal status.
+- Close/delete abort the active turn and discard pending requests before
+  changing the session lifecycle. Abort does not roll back external effects.
+
+Local session discovery currently covers active sessions only. Restoring
+inactive local sessions safely requires durable ownership metadata.

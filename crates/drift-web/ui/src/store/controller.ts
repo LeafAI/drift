@@ -120,6 +120,7 @@ export class Controller {
   private attempt = 0;
   private reconnectTimer: unknown = null;
   private replayTimers = new Map<string, unknown>();
+  private promptCounts = new Map<string, number>();
   private disposed = false;
   private generation = 0;
   private resolvers = new Map<string, (outcome: PermissionOutcome) => void>();
@@ -155,6 +156,7 @@ export class Controller {
     this.replayTimers.clear();
     this.client?.closed(new Error("disposed"));
     this.client = null;
+    this.promptCounts.clear();
   }
 
   private connect(): void {
@@ -218,6 +220,7 @@ export class Controller {
 
   private onClosed(wasOpen: boolean, code: number): void {
     this.client = null;
+    this.promptCounts.clear();
     // Nothing waiting on the user can be answered over a dead socket.
     this.failPendingApprovals();
     if (wasOpen && code === CLOSE_SESSION_ENDED) {
@@ -322,6 +325,7 @@ export class Controller {
     }
     this.client?.closed(new Error("signed out"));
     this.client = null;
+    this.promptCounts.clear();
     this.requireLogin("signed_out");
     await auth.logout();
   }
@@ -557,11 +561,17 @@ export class Controller {
     const trimmed = text.trim();
     if (!trimmed) return;
     await this.guarded(async (client) => {
+      this.promptCounts.set(id, (this.promptCounts.get(id) ?? 0) + 1);
       this.setApp((app) => setBusy(addLocalUserMessage(app, id, trimmed), id, true));
       try {
         await client.prompt(id, trimmed);
       } finally {
-        this.setApp((app) => setBusy(app, id, false));
+        if (this.client === client) {
+          const remaining = Math.max(0, (this.promptCounts.get(id) ?? 1) - 1);
+          if (remaining) this.promptCounts.set(id, remaining);
+          else this.promptCounts.delete(id);
+          this.setApp((app) => setBusy(app, id, remaining > 0));
+        }
       }
     });
   }

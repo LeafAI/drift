@@ -1,16 +1,12 @@
 //! The ACP side of `/input`: how a line printed by an input source becomes a turn.
 //!
-//! A line is added to the conversation as a user message, the turn in flight (if any) is
-//! cancelled exactly as a preempting `session/prompt` would, and a new turn is started through the
-//! same path background completions use. Text is shown to every client watching the session as it
+//! A complete line is queued as a literal user message; existing execution is not interrupted. Text is shown to every client watching the session as it
 //! arrives, as pieces of a user message, before its line is complete; the answer comes as the
 //! turn's reply.
 
 use agent_client_protocol::schema::v1::{ContentChunk, SessionUpdate};
-use aisdk::core::messages::Message;
 use async_trait::async_trait;
 use drift_core::SessionId as DriftSessionId;
-use std::time::Duration;
 
 use crate::acp_server::{
     AcpServer, ServerState, broadcast_session_update, create_text_content_block,
@@ -59,20 +55,17 @@ impl InputHost for AcpInputHost {
     async fn deliver(&self, text: String) {
         let state = &self.state;
         let id = &self.session_id;
-        // The message goes in first, so whichever turn runs next sees it; then the turn in
-        // flight is cancelled, as a preempting prompt would; then a turn is started.
-        if let Err(e) = state
-            .session_manager
-            .add_background_report(id, Message::User(text.clone().into()))
-            .await
-        {
-            tracing::warn!("input source: could not record a line for session {}: {e}", id.0);
-            return;
+        if let Err(e) = AcpServer::enqueue_message(
+            state.clone(),
+            id.clone(),
+            text,
+            "input".into(),
+            0,
+            None,
+            None,
+        ) {
+            tracing::warn!("input source: could not queue line for session {}: {e}", id.0);
         }
-        if let Some(token) = state.cancellations.lock().await.get(&id.0) {
-            token.cancel();
-        }
-        AcpServer::spawn_followup_turn(state.clone(), id.clone(), Duration::ZERO);
     }
 
     async fn notify(&self, text: String) {
