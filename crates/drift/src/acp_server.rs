@@ -21186,19 +21186,53 @@ steps:
     }
 
     #[tokio::test]
-    async fn an_input_source_line_cancels_the_turn_in_flight() {
+    async fn an_input_source_line_queues_behind_the_turn_in_flight() {
         use crate::input_source::InputHost;
         let dir = tempfile::tempdir().unwrap();
-        let (state, session) = make_state_with_persisted_session(dir.path()).await;
+        let (mut state, session) = make_state_with_persisted_session(dir.path()).await;
+        state.provider = Arc::new(Mutex::new(MockProvider::new(vec![GenerateResponse {
+            text: "answered queued input".to_string(),
+            is_finished: true,
+            ..Default::default()
+        }])));
+        // Model an active turn holding the same guard and cancellation
+        // token as a real ACP prompt.
+        let lock = state.session_manager.turn_guard(&session.id).await;
+        let guard = lock.lock().await;
         let running = CancelToken::default();
         state.cancellations.lock().await.insert(session.id.0.clone(), running.clone());
 
         let host = crate::input_acp::AcpInputHost::new(state.clone(), session.id.clone());
-        host.deliver("stop that, do this instead".to_string()).await;
+        host.deliver("next input".to_string()).await;
 
-        assert!(running.is_cancelled(), "the turn that was running must be interrupted");
+        assert!(!running.is_cancelled(), "new input must not abort the current turn");
+        assert_eq!(state.connections.prompts.len(&session.id.0), 1);
         let messages = state.session_manager.get_messages(&session.id).await.unwrap();
-        assert_eq!(user_texts(&messages), ["stop that, do this instead"]);
+        assert!(user_texts(&messages).is_empty(), "pending input must not mutate active history");
+
+        // Simulate normal completion, then allow the queued input to run.
+        remove_cancel_token_if_same(&state.cancellations, &session.id.0, &running).await;
+        drop(guard);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let messages = state.session_manager.get_messages(&session.id).await.unwrap();
+                if messages.iter().any(|m| match m {
+                    Message::Assistant(a) => matches!(
+                        &a.content,
+                        LanguageModelResponseContentType::Text(t) if t == "answered queued input"
+                    ),
+                    _ => false,
+                }) {
+                    assert_eq!(user_texts(&messages), ["next input"]);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("queued input must execute when the current turn finishes");
+        assert_eq!(state.connections.prompts.len(&session.id.0), 0);
+        assert!(!running.is_cancelled());
     }
 
     /// A mock model that records the role of the LAST message of every request it receives, so a
