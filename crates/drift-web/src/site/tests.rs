@@ -29,11 +29,26 @@ fn header<'a>(r: &'a WebResponse, name: &str) -> Option<&'a str> {
 // ---- routing ----------------------------------------------------------------
 
 #[test]
-fn the_root_serves_the_app_shell() {
-    let r = get("/").unwrap();
-    assert_eq!(r.status, 200);
-    assert_eq!(&*r.body, INDEX);
-    assert_eq!(header(&r, "Content-Type"), Some("text/html; charset=utf-8"));
+fn the_root_is_a_public_home_page_and_the_app_is_elsewhere() {
+    let home = get("/").unwrap();
+    assert_eq!(home.status, 200);
+    let html = String::from_utf8(home.body.to_vec()).unwrap();
+    assert!(html.contains("Your workspace."));
+    assert!(html.contains("href=\"/privacy\""));
+    assert!(html.contains("AI-generated Non-Consensual Intimate Imagery"));
+    assert!(!html.contains("<form"));
+    assert!(!html.contains("<script"));
+    assert!(!html.contains("style="));
+    assert!(html.contains("href=\"/app\""));
+    assert!(html.contains("href=\"/site.css\""));
+    assert_eq!(header(&get("/site.css").unwrap(), "Content-Type"), Some("text/css; charset=utf-8"));
+    assert!(html.contains("Application name: drift"));
+    assert!(html.contains("Purpose of drift"));
+    assert_ne!(html.as_bytes(), INDEX);
+    for p in ["/index.html", "/app"] {
+        let r = get(p).unwrap();
+        assert_eq!((r.status, &*r.body), (200, INDEX), "{p}");
+    }
 }
 
 #[test]
@@ -62,6 +77,24 @@ fn an_extensionless_path_is_a_client_side_route_and_gets_the_shell() {
         let r = get(p).unwrap();
         assert_eq!((r.status, &*r.body), (200, INDEX), "{p}");
     }
+}
+
+#[test]
+fn privacy_is_a_public_document_not_the_app_shell() {
+    let r = get("/privacy").unwrap();
+    assert_eq!(r.status, 200);
+    assert_eq!(header(&r, "Content-Type"), Some("text/html; charset=utf-8"));
+    assert_eq!(header(&r, "Cache-Control"), Some("no-cache"));
+    let html = String::from_utf8(r.body.to_vec()).unwrap();
+    assert_ne!(html.as_bytes(), INDEX);
+    assert!(html.contains("drift privacy policy"));
+    assert!(html.contains("How long data is kept"));
+    assert!(html.contains("Who Google user data is shared with"));
+    assert!(html.contains("Limited Use"));
+    assert!(html.contains("sub"));
+    assert!(!html.contains("<script"));
+    assert!(!html.contains("style="));
+    assert!(header(&r, "Content-Security-Policy").is_some());
 }
 
 #[test]
@@ -140,7 +173,7 @@ fn every_response_carries_the_security_headers() {
 
 #[test]
 fn a_304_still_carries_the_security_headers() {
-    let r = get_with("/", None, Some("\"h-index\"")).unwrap();
+    let r = get_with("/index.html", None, Some("\"h-index\"")).unwrap();
     assert_eq!(r.status, 304);
     assert!(header(&r, "Content-Security-Policy").is_some());
 }

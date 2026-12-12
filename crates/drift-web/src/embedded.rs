@@ -20,7 +20,7 @@ mod tests {
 
     #[test]
     fn the_built_bundle_has_a_shell_that_names_only_bundled_files() {
-        let shell = get("/", None);
+        let shell = get("/index.html", None);
         assert_eq!(shell.status, 200);
         let html = String::from_utf8(shell.body.to_vec()).unwrap();
         assert!(html.contains("<div id=\"root\">"), "{html}");
@@ -35,7 +35,7 @@ mod tests {
 
     #[test]
     fn the_shell_has_no_inline_script_so_the_strict_csp_can_hold() {
-        let html = String::from_utf8(get("/", None).body.to_vec()).unwrap();
+        let html = String::from_utf8(get("/index.html", None).body.to_vec()).unwrap();
         assert!(!html.contains("<script>"), "an inline script would be blocked by the CSP");
         assert!(!html.contains("onclick=") && !html.contains("javascript:"));
         assert!(!html.contains("style=\""), "inline styles would be blocked by the CSP");

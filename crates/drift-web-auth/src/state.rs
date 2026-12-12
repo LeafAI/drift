@@ -60,6 +60,7 @@ pub struct AuthState {
     pub global: GlobalLimiter,
     pub audit: AuditLog,
     pool: VerifyPool,
+    pub oauth: crate::oauth::OAuthBroker,
 }
 
 // Hand-written so that formatting a struct that holds an `AuthState` can never
@@ -90,6 +91,24 @@ impl AuthState {
         audit: AuditLog,
         limits: LoginLimits,
     ) -> Arc<Self> {
+        Self::with_oauth(
+            users,
+            session_policy,
+            throttle_policy,
+            audit,
+            limits,
+            crate::oauth::OAuthBroker::default(),
+        )
+    }
+
+    pub fn with_oauth(
+        users: UserTable,
+        session_policy: SessionPolicy,
+        throttle_policy: ThrottlePolicy,
+        audit: AuditLog,
+        limits: LoginLimits,
+        oauth: crate::oauth::OAuthBroker,
+    ) -> Arc<Self> {
         Arc::new(Self {
             users,
             sessions: SessionStore::new(session_policy),
@@ -98,7 +117,28 @@ impl AuthState {
             global: GlobalLimiter::new(limits.global_failures, limits.global_window),
             audit,
             pool: VerifyPool::new(limits.max_concurrent_hashes, limits.max_queued_hashes),
+            oauth,
         })
+    }
+
+    /// Issues a session without a password check. Used after a provider has
+    /// already proved the subject. The detail is an audit label such as
+    /// `oauth:google`, never a token.
+    pub fn establish(
+        &self,
+        username: &str,
+        now: Instant,
+        detail: &str,
+        client_ip: IpAddr,
+    ) -> crate::session::SessionToken {
+        let token = self.sessions.create(username, now);
+        self.audit.record(
+            crate::audit::AuditEvent::LoginSuccess,
+            Some(username),
+            client_ip,
+            detail,
+        );
+        token
     }
 
     /// True when a user table is configured, i.e. cookie login is in force.
@@ -515,6 +555,7 @@ mod tests {
                 global: GlobalLimiter::new(0, Duration::from_secs(60)),
                 audit: AuditLog::disabled(),
                 pool: VerifyPool::new(2, 64),
+                oauth: crate::oauth::OAuthBroker::default(),
             });
             drop(st);
             s

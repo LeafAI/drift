@@ -35,17 +35,23 @@ pub enum RouteKind {
     WithBody,
     /// The request carries no body worth reading.
     NoBody,
+    /// A browser navigation (`GET`). The transport does not require
+    /// `X-Drift-Csrf`; the gate binds the request with its own `state` cookie.
+    Navigation,
 }
 
 /// A request for a path the gate owns. By the time it arrives the transport
-/// has already enforced the Origin policy, the CSRF header and the body size
-/// limit, so the gate only decides what the request *means*.
+/// has already enforced the body size limit. `POST` routes have also passed the
+/// Origin policy and the CSRF header. A [`RouteKind::Navigation`] request is a
+/// browser redirect and is not required to carry `X-Drift-Csrf`.
 #[derive(Debug)]
 pub struct GateRequest<'a> {
     pub path: &'a str,
     pub client: ClientInfo,
     /// The raw `Cookie` request header, if any.
     pub cookie: Option<&'a str>,
+    /// The raw query string, without the leading `?`. Empty when there is none.
+    pub query: &'a str,
     pub body: &'a [u8],
 }
 

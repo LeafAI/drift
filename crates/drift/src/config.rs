@@ -429,11 +429,18 @@ impl WebConfig {
     /// as a startup error: quietly serving without it would expose a server
     /// the operator believes is protected.
     pub fn auth_users_configured(&self) -> bool {
-        self.auth
-            .as_ref()
-            .and_then(|v| v.get("users"))
+        let Some(auth) = &self.auth else {
+            return false;
+        };
+        let users = auth
+            .get("users")
             .and_then(serde_yaml::Value::as_mapping)
-            .is_some_and(|m| !m.is_empty())
+            .is_some_and(|m| !m.is_empty());
+        let oauth = auth
+            .get("oauth")
+            .and_then(serde_yaml::Value::as_mapping)
+            .is_some_and(|m| !m.is_empty());
+        users || oauth
     }
 }
 

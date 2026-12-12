@@ -124,9 +124,16 @@ fn referenced_assets(shell: &str) -> Vec<String> {
 // ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_root_serves_the_app_shell_over_plain_http() {
+async fn public_documents_and_app_shell_are_served_over_plain_http() {
     let r = rig(&[]).await;
-    let page = get(&r.addr, "/").await;
+    let home = get(&r.addr, "/").await;
+    assert_eq!(home.status, 200);
+    assert!(home.text().contains("Purpose of drift"));
+    assert!(!home.text().contains("<div id=\"root\">"));
+    let privacy = get(&r.addr, "/privacy").await;
+    assert_eq!(privacy.status, 200);
+    assert!(privacy.text().contains("drift privacy policy"));
+    let page = get(&r.addr, "/app").await;
     assert_eq!(page.status, 200);
     assert_eq!(page.header("content-type"), Some("text/html; charset=utf-8"));
     assert!(page.text().contains("<div id=\"root\">"), "{}", page.text());
@@ -140,7 +147,7 @@ async fn the_root_serves_the_app_shell_over_plain_http() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn every_asset_the_shell_references_is_served_with_the_right_type() {
     let r = rig(&[]).await;
-    let shell = get(&r.addr, "/").await.text();
+    let shell = get(&r.addr, "/app").await.text();
     let assets = referenced_assets(&shell);
     assert!(!assets.is_empty(), "the shell references nothing: {shell}");
     for a in assets {
@@ -202,7 +209,7 @@ async fn a_missing_asset_is_a_404_and_a_client_route_gets_the_shell() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn caching_etag_revalidation_and_compression_work_over_the_wire() {
     let r = rig(&[]).await;
-    let shell = get(&r.addr, "/").await;
+    let shell = get(&r.addr, "/app").await;
     assert_eq!(shell.header("cache-control"), Some("no-cache"));
     let js = referenced_assets(&shell.text()).into_iter().find(|a| a.ends_with(".js")).unwrap();
 
@@ -400,7 +407,7 @@ async fn a_real_browser_runs_the_bundle_under_the_strict_csp() {
         return;
     };
     let r = rig(&[]).await;
-    let (dom, log) = chrome_dom(&chrome, &format!("http://{}/", r.addr)).await;
+    let (dom, log) = chrome_dom(&chrome, &format!("http://{}/app", r.addr)).await;
 
     // The shell is an empty `<div id="root">`; the sidebar brand and the "select
     // a session" hint exist only if the script was fetched, was allowed to run by

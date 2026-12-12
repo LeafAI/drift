@@ -678,6 +678,211 @@ async fn ws_load_only_client_still_receives_live_notifications_from_another_conn
     let _ = child.kill().await;
 }
 
+// Attachment is a live subscription, not a history or session lifecycle operation.
+async fn session_rpc(ws: &mut WsStream, id: i64, method: &str, params: Value) -> Value {
+    send_json(ws, &json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})).await;
+    read_until(ws, |v| (v.get("id") == Some(&json!(id))).then(|| v.clone())).await
+}
+
+const ATTACH: &str = "_cc.leafai/session/attach";
+const DETACH: &str = "_cc.leafai/session/detach";
+
+fn session_entry<'a>(response: &'a Value, id: &str) -> &'a Value {
+    response["result"]["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["sessionId"].as_str() == Some(id))
+        .expect("session present")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ws_live_session_attachment_is_scoped_and_never_restores_or_replays() {
+    let llm = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_millis(1500))
+                .set_body_json(chat_completion_body("ATTACH_FANOUT_MARKER")),
+        )
+        .mount(&llm)
+        .await;
+    let home = TempDir::new().unwrap();
+    write_config(home.path(), &llm.uri());
+    let addr = format!("127.0.0.1:{}", free_port().await);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_drift"))
+        .args(["acp", "--loop", "__e2e_none__", "--listen", &addr])
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    wait_for_ws_server(&addr).await;
+    let mut a = connect_ws(&addr).await;
+    let mut b = connect_ws(&addr).await;
+    let init = json!({"protocolVersion":1,"clientCapabilities":{}});
+    let response = session_rpc(&mut a, 1, "initialize", init.clone()).await;
+    let cap = &response["result"]["agentCapabilities"]["_meta"]["cc.leafai/sessionAttachment"];
+    assert_eq!(cap["version"], 1);
+    assert_eq!(cap["attach"], ATTACH);
+    assert_eq!(cap["detach"], DETACH);
+    session_rpc(&mut b, 1, "initialize", init).await;
+    let cwd = home.path().to_str().unwrap();
+    let sid = session_rpc(&mut a, 2, "session/new", json!({"cwd":cwd,"mcpServers":[]})).await
+        ["result"]["sessionId"].as_str().unwrap().to_string();
+    let other = session_rpc(&mut a, 3, "session/new", json!({"cwd":cwd,"mcpServers":[]})).await
+        ["result"]["sessionId"].as_str().unwrap().to_string();
+    let list = session_rpc(&mut b, 2, "session/list", json!({})).await;
+    assert_eq!(session_entry(&list, &sid)["_meta"]["active"], true);
+    assert_eq!(session_entry(&list, &sid)["_meta"]["connectionCount"], 1);
+    assert_eq!(session_entry(&list, &sid)["_meta"]["running"], false);
+
+    let unknown = "unknown-attachment-test";
+    for (i, method) in [ATTACH, DETACH, "session/resume"].into_iter().enumerate() {
+        let response = session_rpc(
+            &mut b,
+            10 + i as i64,
+            method,
+            json!({"sessionId":unknown,"cwd":cwd,"mcpServers":[]}),
+        )
+        .await;
+        assert!(response.get("error").is_some(), "{response}");
+    }
+    let list = session_rpc(&mut b, 14, "session/list", json!({})).await;
+    assert_eq!(list["result"]["sessions"].as_array().unwrap().len(), 2);
+
+    for target in [&sid, &other] {
+        let result = slash_peer_rpc(&mut a, &sid, 90, &format!("/peer allow {target}"), None).await;
+        assert_eq!(result["shared"], true, "{result}");
+    }
+
+    // Subscribe B to the second session, then attach it to a running first session.
+    let r = session_rpc(&mut b, 15, ATTACH, json!({"sessionId":other})).await;
+    assert_eq!(r["result"]["connectionCount"], 2);
+    send_json(
+        &mut a,
+        &json!({"jsonrpc":"2.0","id":4,"method":"session/prompt",
+        "params":{"sessionId":sid,"prompt":[{"type":"text","text":"hello"}]}}),
+    )
+    .await;
+    let mut running = false;
+    for i in 0..25 {
+        let list = session_rpc(&mut b, 100 + i, "session/list", json!({})).await;
+        if session_entry(&list, &sid)["_meta"]["running"] == true {
+            running = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(running, "turn must be running before attachment");
+    let r = session_rpc(&mut b, 16, ATTACH, json!({"sessionId":sid})).await;
+    assert_eq!(r["result"]["attached"], true);
+    assert_eq!(r["result"]["running"], true);
+    assert_eq!(r["result"]["connectionCount"], 2);
+    let r = session_rpc(&mut b, 17, ATTACH, json!({"sessionId":sid})).await;
+    assert_eq!(r["result"]["connectionCount"], 2, "idempotent");
+    read_until(&mut b, |v| {
+        (v["params"]["sessionId"] == sid)
+            .then(|| extract_chunk_text(v))
+            .flatten()
+            .filter(|t| t.contains("ATTACH_FANOUT_MARKER"))
+    })
+    .await;
+    let result = read_until(&mut a, |v| (v.get("id") == Some(&json!(4))).then(|| v.clone())).await;
+    assert_eq!(result["result"]["stopReason"], "end_turn");
+    drain_available(&mut b).await;
+
+    // Detach during a second turn. The other subscription is untouched,
+    // no history replay occurs on reattach and the remote turn completes.
+    send_json(
+        &mut a,
+        &json!({"jsonrpc":"2.0","id":5,"method":"session/prompt",
+        "params":{"sessionId":sid,"prompt":[{"type":"text","text":"continue"}]}}),
+    )
+    .await;
+    let mut running = false;
+    for i in 0..25 {
+        let list = session_rpc(&mut b, 200 + i, "session/list", json!({})).await;
+        if session_entry(&list, &sid)["_meta"]["running"] == true {
+            running = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(running);
+    let r = session_rpc(&mut b, 18, DETACH, json!({"sessionId":sid})).await;
+    assert_eq!(r["result"]["detached"], true);
+    assert_eq!(r["result"]["running"], true);
+    assert_eq!(r["result"]["connectionCount"], 1);
+    let r = session_rpc(&mut b, 19, DETACH, json!({"sessionId":sid})).await;
+    assert_eq!(r["result"]["detached"], false);
+    let list = session_rpc(&mut b, 20, "session/list", json!({})).await;
+    assert_eq!(session_entry(&list, &other)["_meta"]["connectionCount"], 2);
+    let result = read_until(&mut a, |v| (v.get("id") == Some(&json!(5))).then(|| v.clone())).await;
+    assert_eq!(result["result"]["stopReason"], "end_turn");
+    assert!(
+        !drain_available(&mut b)
+            .await
+            .iter()
+            .any(|v| v["params"]["sessionId"] == sid && extract_chunk_text(v).is_some())
+    );
+    let r = session_rpc(&mut b, 21, ATTACH, json!({"sessionId":sid})).await;
+    assert_eq!(r["result"]["running"], false);
+    assert!(
+        !drain_available(&mut b)
+            .await
+            .iter()
+            .any(|v| v["params"]["sessionId"] == sid && extract_chunk_text(v).is_some()),
+        "attach replayed history"
+    );
+    session_rpc(&mut a, 6, "session/close", json!({"sessionId":sid})).await;
+    let list = session_rpc(&mut b, 22, "session/list", json!({})).await;
+    assert_eq!(session_entry(&list, &sid)["_meta"]["active"], false);
+    assert_eq!(session_entry(&list, &sid)["_meta"]["connectionCount"], 0);
+    let r = session_rpc(&mut b, 23, ATTACH, json!({"sessionId":sid})).await;
+    assert!(r.get("error").is_some(), "attach restored a closed session: {r}");
+    let r = session_rpc(
+        &mut b,
+        24,
+        "session/resume",
+        json!({"sessionId":sid,"cwd":cwd,"mcpServers":[]}),
+    )
+    .await;
+    assert!(r.get("error").is_none(), "{r}");
+    let list = session_rpc(&mut b, 25, "session/list", json!({})).await;
+    assert_eq!(session_entry(&list, &sid)["_meta"]["active"], true);
+    assert_eq!(session_entry(&list, &sid)["_meta"]["connectionCount"], 1);
+    let _ = child.kill().await;
+}
+
+#[tokio::test]
+async fn ws_memory_only_session_is_discoverable_and_attachable() {
+    let home = TempDir::new().unwrap();
+    write_config(home.path(), "http://127.0.0.1:1");
+    let addr = format!("127.0.0.1:{}", free_port().await);
+    let mut child = spawn_drift_ws(home.path(), &addr);
+    wait_for_ws_server(&addr).await;
+    let mut a = connect_ws(&addr).await;
+    let mut b = connect_ws(&addr).await;
+    let init = json!({"protocolVersion":1,"clientCapabilities":{}});
+    session_rpc(&mut a, 1, "initialize", init.clone()).await;
+    session_rpc(&mut b, 1, "initialize", init).await;
+    let cwd = home.path().to_str().unwrap();
+    let sid = session_rpc(&mut a, 2, "session/new", json!({"cwd":cwd,"mcpServers":[]})).await
+        ["result"]["sessionId"].as_str().unwrap().to_string();
+    let list = session_rpc(&mut b, 2, "session/list", json!({})).await;
+    assert_eq!(session_entry(&list, &sid)["_meta"]["active"], true);
+    assert_eq!(slash_peer_rpc(&mut a, &sid, 3, "/peer allow", None).await["shared"], true);
+    let r = session_rpc(&mut b, 3, ATTACH, json!({"sessionId":sid})).await;
+    assert_eq!(r["result"]["attached"], true);
+    assert_eq!(r["result"]["connectionCount"], 2);
+    let _ = child.kill().await;
+}
+
 /// Proves the process actually exits when its WebSocket listener fails to
 /// bind (e.g. the port is already in use), even while a real ACP client is
 /// still holding stdio open (no EOF sent) -- the realistic shape of a
@@ -827,5 +1032,417 @@ async fn ws_server_closes_a_connection_that_never_responds_at_all() {
          own idle-timeout elapses, rather than leaking the connection forever"
     );
 
+    let _ = child.kill().await;
+}
+
+// Real local ACP slash commands -> real remote Drift ACP over a separate WS
+// connection. No local model call or credentials in command text.
+async fn slash_peer_rpc(
+    ws: &mut WsStream,
+    sid: &str,
+    id: i64,
+    line: &str,
+    answer: Option<&str>,
+) -> Value {
+    send_json(
+        ws,
+        &json!({"jsonrpc":"2.0","id":id,"method":"session/prompt",
+        "params":{"sessionId":sid,"prompt":[{"type":"text","text":line}]}}),
+    )
+    .await;
+    let mut chunks = String::new();
+    let mut answered = false;
+    loop {
+        let frame = read_until(ws, |v| {
+            (v["method"] == "session/request_permission"
+                || v["method"] == "session/update"
+                || v.get("id") == Some(&json!(id)))
+            .then(|| v.clone())
+        })
+        .await;
+        if frame["method"] == "session/request_permission" {
+            assert!(!answered, "unexpected second approval");
+            let answer = answer.expect("unexpected approval");
+            let result = if answer == "delete" {
+                json!({"outcome":{"outcome":"selected","optionId":"opt-1"}})
+            } else if answer == "decline" {
+                json!({"outcome":{"outcome":"selected","optionId":"opt-0"}})
+            } else {
+                json!({"outcome":{"outcome":"selected","optionId":"submit"},"_meta":{"driftCredential":answer}})
+            };
+            send_json(ws, &json!({"jsonrpc":"2.0","id":frame["id"],"result":result})).await;
+            answered = true;
+        } else if frame.get("id") == Some(&json!(id)) {
+            assert!(frame.get("error").is_none(), "{frame}");
+            assert_eq!(answered, answer.is_some());
+            break;
+        } else if frame["params"]["update"]["sessionUpdate"] == "agent_message_chunk" {
+            chunks.push_str(frame["params"]["update"]["content"]["text"].as_str().unwrap_or(""));
+        }
+    }
+    serde_json::from_str(&chunks).unwrap_or(json!(chunks))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ws_peer_slash_commands_control_remote_sessions_without_local_model() {
+    let remote_llm = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(chat_completion_body("PEER_SLASH_REPLY")),
+        )
+        .mount(&remote_llm)
+        .await;
+    let local_llm = MockServer::start().await;
+    let home = TempDir::new().unwrap();
+    let remote_home = TempDir::new().unwrap();
+    write_config(home.path(), &local_llm.uri());
+    write_config(remote_home.path(), &remote_llm.uri());
+    let remote_port = free_port().await;
+    let remote_addr = format!("127.0.0.1:{remote_port}");
+    let mut remote = Command::new(env!("CARGO_BIN_EXE_drift"))
+        .args([
+            "acp",
+            "--loop",
+            "__e2e_none__",
+            "--listen",
+            &remote_addr,
+            "--listen-secret",
+            "peer-e2e-token",
+        ])
+        .env("HOME", remote_home.path())
+        .env("USERPROFILE", remote_home.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    wait_for_ws_server(&remote_addr).await;
+    let local_addr = format!("127.0.0.1:{}", free_port().await);
+    let mut local = spawn_drift_ws(home.path(), &local_addr);
+    wait_for_ws_server(&local_addr).await;
+    let mut ws = connect_ws(&local_addr).await;
+    session_rpc(&mut ws, 1, "initialize", json!({"protocolVersion":1,"clientCapabilities":{}}))
+        .await;
+    let sid = session_rpc(&mut ws, 2, "session/new", json!({"cwd":home.path(),"mcpServers":[]}))
+        .await["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let advertised = read_until(&mut ws, |v| {
+        (v["params"]["update"]["sessionUpdate"] == "available_commands_update").then(|| v.clone())
+    })
+    .await;
+    assert!(
+        advertised["params"]["update"]["availableCommands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["name"] == "peer")
+    );
+    let list = slash_peer_rpc(&mut ws, &sid, 3, "/peer list", None).await;
+    assert_eq!(list["peers"], json!([]));
+    let opened = slash_peer_rpc(
+        &mut ws,
+        &sid,
+        4,
+        &format!("/peer open 127.0.0.1 {remote_port} token"),
+        Some("peer-e2e-token"),
+    )
+    .await;
+    assert_eq!(opened["agent_key"], "a1");
+    assert_eq!(opened["attached_sessions"], json!([]));
+    assert!(!opened.to_string().contains("peer-e2e-token"));
+    let list = slash_peer_rpc(&mut ws, &sid, 5, "/peer a1 list", None).await;
+    assert_eq!(list["sessions"], json!([]));
+    let created = slash_peer_rpc(
+        &mut ws,
+        &sid,
+        6,
+        &format!("/peer a1 new '{}'", remote_home.path().display()),
+        None,
+    )
+    .await;
+    let rsid = created["session_id"].as_str().unwrap().to_string();
+    let list = slash_peer_rpc(&mut ws, &sid, 7, "/peer a1 list --active", None).await;
+    assert_eq!(list["sessions"].as_array().unwrap().len(), 1);
+    let list = slash_peer_rpc(&mut ws, &sid, 8, "/peer a1 list --running", None).await;
+    assert_eq!(list["sessions"], json!([]));
+    let detached = slash_peer_rpc(&mut ws, &sid, 9, &format!("/peer a1 detach {rsid}"), None).await;
+    assert_eq!(detached["result"]["detached"], true);
+    let attached =
+        slash_peer_rpc(&mut ws, &sid, 10, &format!("/peer a1 attach {rsid}"), None).await;
+    assert_eq!(attached["result"]["attached"], true);
+    let sent =
+        slash_peer_rpc(&mut ws, &sid, 11, &format!("/peer a1 send {rsid} Hello from slash"), None)
+            .await;
+    assert!(sent["text"].as_str().unwrap().contains("PEER_SLASH_REPLY"));
+    let loaded = slash_peer_rpc(&mut ws, &sid, 12, &format!("/peer a1 load {rsid}"), None).await;
+    let history = loaded["result"]["history"].as_str().unwrap();
+    assert!(history.contains("Hello from slash"), "{history}");
+    assert!(history.contains("PEER_SLASH_REPLY"), "{history}");
+    let cancelled_delete =
+        slash_peer_rpc(&mut ws, &sid, 13, &format!("/peer a1 delete {rsid}"), Some("decline"))
+            .await;
+    assert!(cancelled_delete.as_str().unwrap().contains("deletion cancelled"));
+    let closed = slash_peer_rpc(&mut ws, &sid, 14, "/peer close a1", None).await;
+    assert_eq!(closed["closed"], true);
+    let reopened = slash_peer_rpc(&mut ws, &sid, 15, "/peer open a1", Some("peer-e2e-token")).await;
+    assert_eq!(reopened["agent_key"], "a1");
+    assert_eq!(reopened["attached_sessions"], json!([]));
+    let listed = slash_peer_rpc(&mut ws, &sid, 16, "/peer a1", None).await;
+    assert_eq!(listed["sessions"].as_array().unwrap().len(), 1);
+    let deleted =
+        slash_peer_rpc(&mut ws, &sid, 17, &format!("/peer a1 delete {rsid}"), Some("delete")).await;
+    assert_eq!(deleted["action"], "delete");
+    let listed = slash_peer_rpc(&mut ws, &sid, 18, "/peer a1 list", None).await;
+    assert_eq!(listed["sessions"], json!([]));
+    assert_eq!(
+        local_llm.received_requests().await.unwrap().len(),
+        0,
+        "slash commands reached the local LLM"
+    );
+    let _ = local.kill().await;
+    let _ = remote.kill().await;
+}
+
+#[cfg(feature = "chat")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn chat_peer_interactive_mode_routes_input_remotely_and_leaves_session_open() {
+    let remote_llm = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(chat_completion_body("REMOTE_FOCUS_REPLY")),
+        )
+        .mount(&remote_llm)
+        .await;
+    let local_llm = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(chat_completion_body("LOCAL_AFTER_LEAVE")),
+        )
+        .mount(&local_llm)
+        .await;
+    let home = TempDir::new().unwrap();
+    let remote_home = TempDir::new().unwrap();
+    write_config(home.path(), &local_llm.uri());
+    write_config(remote_home.path(), &remote_llm.uri());
+    let port = free_port().await;
+    let addr = format!("127.0.0.1:{port}");
+    let mut remote = spawn_drift_ws(remote_home.path(), &addr);
+    wait_for_ws_server(&addr).await;
+    let mut monitor = connect_ws(&addr).await;
+    session_rpc(
+        &mut monitor,
+        1,
+        "initialize",
+        json!({"protocolVersion":1,"clientCapabilities":{}}),
+    )
+    .await;
+    let sid = session_rpc(
+        &mut monitor,
+        2,
+        "session/new",
+        json!({"cwd":remote_home.path(),"mcpServers":[]}),
+    )
+    .await["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(slash_peer_rpc(&mut monitor, &sid, 3, "/peer allow", None).await["shared"], true);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_drift"))
+        .args(["--log-level", "error", "chat", "--no-session-persistence"])
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let mut transcript = String::new();
+    async fn expect_text(
+        output: &mut BufReader<ChildStdout>,
+        transcript: &mut String,
+        marker: &str,
+    ) {
+        let result = timeout(Duration::from_secs(15), async {
+            while !transcript.contains(marker) {
+                let mut line = String::new();
+                if output.read_line(&mut line).await.unwrap() == 0 {
+                    return false;
+                }
+                transcript.push_str(&line);
+            }
+            true
+        })
+        .await;
+        assert!(matches!(result, Ok(true)), "missing {marker}; transcript: {transcript:?}");
+    }
+    input.write_all(format!("/peer open 127.0.0.1 {port} token\n").as_bytes()).await.unwrap();
+    expect_text(&mut output, &mut transcript, "input is hidden").await;
+    input.write_all(b"fake-test-token\n").await.unwrap();
+    expect_text(&mut output, &mut transcript, "\"agent_key\": \"a1\"").await;
+    input.write_all(format!("/peer a1 enter {sid}\n").as_bytes()).await.unwrap();
+    expect_text(&mut output, &mut transcript, "Entered remote session").await;
+    input.write_all(b"remote focus message\n").await.unwrap();
+    expect_text(&mut output, &mut transcript, "Remote turn:").await;
+    expect_text(&mut output, &mut transcript, "REMOTE_FOCUS_REPLY").await;
+    input.write_all(b"/leave\n").await.unwrap();
+    expect_text(&mut output, &mut transcript, "Returned to local session").await;
+    input.write_all(b"local focus message\n").await.unwrap();
+    expect_text(&mut output, &mut transcript, "LOCAL_AFTER_LEAVE").await;
+    input.write_all(b"exit\n").await.unwrap();
+    drop(input);
+    assert!(timeout(Duration::from_secs(10), child.wait()).await.unwrap().unwrap().success());
+    assert!(!transcript.contains("fake-test-token"));
+    let list = session_rpc(&mut monitor, 3, "session/list", json!({})).await;
+    assert_eq!(session_entry(&list, &sid)["_meta"]["active"], true);
+    let local_requests = local_llm.received_requests().await.unwrap();
+    let remote_requests = remote_llm.received_requests().await.unwrap();
+    assert_eq!(local_requests.len(), 1);
+    assert_eq!(remote_requests.len(), 1);
+    let local_body = String::from_utf8_lossy(&local_requests[0].body);
+    let remote_body = String::from_utf8_lossy(&remote_requests[0].body);
+    assert!(local_body.contains("local focus message"));
+    assert!(!local_body.contains("remote focus message"));
+    assert!(remote_body.contains("remote focus message"));
+    assert!(!remote_body.contains("local focus message"));
+    let _ = remote.kill().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn peer_sharing_is_opt_in_and_deny_revokes_existing_access() {
+    let llm = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(chat_completion_body("PRIVATE_TURN_MARKER")),
+        )
+        .mount(&llm)
+        .await;
+    let home = TempDir::new().unwrap();
+    write_config(home.path(), &llm.uri());
+    let addr = format!("127.0.0.1:{}", free_port().await);
+    let mut child = spawn_drift_ws(home.path(), &addr);
+    wait_for_ws_server(&addr).await;
+    let mut local = connect_ws(&addr).await;
+    let mut peer = connect_ws(&addr).await;
+    session_rpc(&mut local, 1, "initialize", json!({"protocolVersion":1,"clientCapabilities":{}}))
+        .await;
+    session_rpc(
+        &mut peer,
+        1,
+        "initialize",
+        json!({"protocolVersion":1,"clientCapabilities":{},"_meta":{"cc.leafai/peerClient":true}}),
+    )
+    .await;
+    let cwd = home.path().to_str().unwrap();
+    let sid = session_rpc(&mut local,2,"session/new",json!({"cwd":cwd,"mcpServers":[]})).await
+        ["result"]["sessionId"].as_str().unwrap().to_string();
+    let second = session_rpc(&mut local, 3, "session/new", json!({"cwd":cwd,"mcpServers":[]}))
+        .await["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let list = session_rpc(&mut peer, 2, "session/list", json!({})).await;
+    assert_eq!(list["result"]["sessions"], json!([]));
+    for (i, method) in [
+        ATTACH,
+        DETACH,
+        "session/load",
+        "session/resume",
+        "session/prompt",
+        "session/close",
+        "session/delete",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let response = session_rpc(&mut peer,10+i as i64,method,json!({"sessionId":sid,"cwd":cwd,"mcpServers":[],"prompt":[{"type":"text","text":"unshared"}]})).await;
+        assert!(response.get("error").is_some(), "{method}: {response}");
+    }
+    assert_eq!(
+        slash_peer_rpc(&mut local, &sid, 20, "/peer allowed", None).await["allowed"],
+        json!([])
+    );
+    assert_eq!(slash_peer_rpc(&mut local, &sid, 21, "/peer allow", None).await["shared"], true);
+    assert_eq!(
+        slash_peer_rpc(&mut local, &sid, 22, &format!("/peer allow {second}"), None).await["shared"],
+        true
+    );
+    let list = session_rpc(&mut peer, 23, "session/list", json!({})).await;
+    assert_eq!(list["result"]["sessions"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        session_rpc(&mut peer, 24, ATTACH, json!({"sessionId":sid})).await["result"]["attached"],
+        true
+    );
+    assert_eq!(
+        session_rpc(&mut peer, 25, ATTACH, json!({"sessionId":second})).await["result"]["attached"],
+        true
+    );
+    let reply = slash_peer_rpc(&mut peer, &sid, 26, "/peer deny", None).await;
+    assert!(reply.as_str().unwrap().contains("only available to direct users"));
+    let denied = slash_peer_rpc(&mut local, &sid, 27, "/peer deny", None).await;
+    assert_eq!(denied["shared"], false);
+    assert_eq!(denied["revoked_connections"], 1);
+    let revoked = read_until(&mut peer, |v| {
+        (v["method"] == "_cc.leafai/session/revoked" && v["params"]["sessionId"] == sid)
+            .then(|| v.clone())
+    })
+    .await;
+    assert_eq!(revoked["params"]["sessionId"], sid);
+
+    assert_eq!(
+        slash_peer_rpc(&mut local, &sid, 28, "/peer allowed", None).await["allowed"],
+        json!([second])
+    );
+    let list = session_rpc(&mut peer, 29, "session/list", json!({})).await;
+    assert_eq!(list["result"]["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(session_entry(&list, &second)["_meta"]["connectionCount"], 2);
+    let list = session_rpc(&mut local, 30, "session/list", json!({})).await;
+    assert_eq!(session_entry(&list, &sid)["_meta"]["active"], true);
+    assert_eq!(session_entry(&list, &sid)["_meta"]["connectionCount"], 1);
+    for (i, method) in [
+        ATTACH,
+        DETACH,
+        "session/load",
+        "session/resume",
+        "session/prompt",
+        "session/close",
+        "session/delete",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let response = session_rpc(&mut peer,40+i as i64,method,json!({"sessionId":sid,"cwd":cwd,"mcpServers":[],"prompt":[{"type":"text","text":"denied"}]})).await;
+        assert!(response.get("error").is_some(), "{method}: {response}");
+    }
+    drain_available(&mut peer).await;
+    let response = session_rpc(
+        &mut local,
+        50,
+        "session/prompt",
+        json!({"sessionId":sid,"prompt":[{"type":"text","text":"local still works"}]}),
+    )
+    .await;
+    assert_eq!(response["result"]["stopReason"], "end_turn");
+    assert!(
+        !drain_available(&mut peer)
+            .await
+            .iter()
+            .any(|v| v["params"]["sessionId"] == sid && extract_chunk_text(v).is_some())
+    );
+    assert_eq!(llm.received_requests().await.unwrap().len(), 1);
+    assert_eq!(slash_peer_rpc(&mut local, &sid, 51, "/peer allow", None).await["shared"], true);
+    assert_eq!(
+        session_rpc(&mut peer, 52, ATTACH, json!({"sessionId":sid})).await["result"]["attached"],
+        true
+    );
     let _ = child.kill().await;
 }

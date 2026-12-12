@@ -634,6 +634,44 @@ impl SessionManager {
         sessions.values().cloned().collect()
     }
 
+    /// Lightweight summaries of sessions currently in memory, including
+    /// sessions without persistence. Do not clone message bodies just to list
+    /// the sessions. The metadata is synthesized, never written to disk.
+    pub async fn list_active_session_entries(&self) -> Vec<SessionListEntry> {
+        let sessions = self.sessions.read().await;
+        sessions
+            .values()
+            .map(|session| {
+                let created_at = chrono::DateTime::from_timestamp(session.created_at as i64, 0)
+                    .map(|dt| dt.to_rfc3339())
+                    .unwrap_or_default();
+                let last_user_message_at = session
+                    .messages
+                    .iter()
+                    .zip(session.message_times.iter())
+                    .rev()
+                    .find(|(m, _)| matches!(m, Message::User(_)))
+                    .map(|(_, ts)| *ts);
+                SessionListEntry {
+                    metadata: SessionMetadata {
+                        id: session.id.0.clone(),
+                        name: session.name.clone(),
+                        created_at,
+                        model: None,
+                        status: SessionStatus::Active,
+                        project_name: String::new(),
+                        mode: None,
+                        config: HashMap::new(),
+                        cwd: session.cwd.as_ref().map(|p| p.to_string_lossy().into_owned()),
+                    },
+                    last_activity_at: session.message_times.last().copied(),
+                    message_count: session.messages.len(),
+                    last_user_message_at,
+                }
+            })
+            .collect()
+    }
+
     /// Removes a session from the IN-MEMORY map only. Errors if the session
     /// isn't currently in memory. Does **not** touch anything on disk --
     /// used for ephemeral sessions that were never meant to be persisted at

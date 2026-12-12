@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::time::Instant;
 use tokio_util::sync::{CancellationToken, DropGuard};
 
+const METHODS_PATH: &str = "/auth/methods";
 const LOGIN_PATH: &str = "/auth/login";
 const LOGOUT_PATH: &str = "/auth/logout";
 
@@ -100,16 +101,28 @@ impl WebAuthGate {
 impl ConnectionGate for WebAuthGate {
     fn route(&self, path: &str) -> Option<RouteKind> {
         match path {
+            METHODS_PATH => Some(RouteKind::Navigation),
             LOGIN_PATH => Some(RouteKind::WithBody),
             LOGOUT_PATH => Some(RouteKind::NoBody),
-            _ => None,
+            _ => self.state.oauth.route(path),
         }
     }
 
     async fn handle(&self, request: GateRequest<'_>) -> GateResponse {
         match request.path {
+            METHODS_PATH => Self::json(
+                200,
+                serde_json::json!({
+                    "password": !self.state.users.is_empty(),
+                    "oauth": self.state.oauth.provider_names().collect::<Vec<_>>(),
+                }),
+                vec![],
+            ),
             LOGIN_PATH => self.login(request).await,
             LOGOUT_PATH => self.logout(request),
+            _ if self.state.oauth.route(request.path).is_some() => {
+                self.state.oauth.handle(&self.state, request).await
+            }
             _ => Self::json(404, serde_json::json!({"error": "not found"}), vec![]),
         }
     }
@@ -234,6 +247,7 @@ mod tests {
             path: "/auth/login",
             client: client(),
             cookie: None,
+            query: "",
             body: body.as_bytes(),
         })
         .await
@@ -260,10 +274,26 @@ mod tests {
     fn it_owns_exactly_the_auth_paths() {
         let g = gate();
         assert_eq!(g.route("/auth/login"), Some(RouteKind::WithBody));
+        assert_eq!(g.route("/auth/methods"), Some(RouteKind::Navigation));
         assert_eq!(g.route("/auth/logout"), Some(RouteKind::NoBody));
         assert_eq!(g.route("/acp"), None);
         assert_eq!(g.route("/auth/loginx"), None);
         assert_eq!(g.route("/auth"), None);
+    }
+
+    #[tokio::test]
+    async fn methods_expose_only_enabled_mechanisms() {
+        let response = gate()
+            .handle(GateRequest {
+                path: METHODS_PATH,
+                client: client(),
+                cookie: None,
+                query: "",
+                body: &[],
+            })
+            .await;
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, serde_json::json!({"password":true,"oauth":[]}));
     }
 
     #[tokio::test]
@@ -287,6 +317,7 @@ mod tests {
                 path: "/auth/login",
                 client: ClientInfo { secure: true, ..client() },
                 cookie: None,
+                query: "",
                 body,
             })
             .await;
@@ -303,6 +334,7 @@ mod tests {
                 path: "/auth/login",
                 client: client(),
                 cookie: None,
+                query: "",
                 body: b"not json",
             })
             .await;
@@ -338,6 +370,7 @@ mod tests {
                 path: "/auth/logout",
                 client: client(),
                 cookie: Some(&cookie),
+                query: "",
                 body: b"",
             })
             .await;
@@ -418,6 +451,7 @@ mod tests {
             path: "/auth/logout",
             client: client(),
             cookie: Some(&cookie),
+            query: "",
             body: b"",
         })
         .await;

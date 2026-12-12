@@ -121,14 +121,22 @@ const DEFAULT_DELEGATE_FOCUS_TAIL: usize = 16;
 /// A parsed user slash command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SlashCommand {
+    Peer(crate::peer_slash::PeerCommand),
     /// `/compact` — summarize older messages to free context.
     Compact,
     /// `/recent [n [yymmddhhmm]]` — list previews of recent messages.
-    Recent { n: usize, before: Option<chrono::DateTime<chrono::Utc>> },
+    Recent {
+        n: usize,
+        before: Option<chrono::DateTime<chrono::Utc>>,
+    },
     /// `/mark n[,n..]` — protect the given messages from compaction.
-    Mark { indices: Vec<usize> },
+    Mark {
+        indices: Vec<usize>,
+    },
     /// `/unmark n[,n..]` — allow the given messages to be compacted again.
-    Unmark { indices: Vec<usize> },
+    Unmark {
+        indices: Vec<usize>,
+    },
     /// `/help` — list the available commands.
     Help,
     /// `/memory ...` — manage the 4-scope persistent memory system.
@@ -153,7 +161,9 @@ pub enum SlashCommand {
     /// `session/set_mode` performs, exposed as a slash command so a chat-mode
     /// user (with no separate `session/set_mode` request available) can
     /// change enforcement mid-session too.
-    Mode { mode_id: Option<String> },
+    Mode {
+        mode_id: Option<String>,
+    },
 }
 
 /// How [`dispatch`]'s reply text should be shaped for the surface it's
@@ -345,6 +355,7 @@ pub fn parse_slash(text: &str) -> Option<Result<SlashCommand, String>> {
     let args = rest[name.len()..].trim();
 
     match name {
+        "peer" => Some(crate::peer_slash::parse(args).map(SlashCommand::Peer)),
         "compact" => Some(Ok(SlashCommand::Compact)),
         "recent" => {
             let mut tokens = args.split_whitespace();
@@ -565,6 +576,7 @@ pub fn parse_slash(text: &str) -> Option<Result<SlashCommand, String>> {
 /// client renders the slash.
 pub fn command_specs() -> Vec<AvailableCommand> {
     vec![
+        AvailableCommand::new("peer", "Manage remote ACP peers and sessions; allow/deny local session sharing; list, open, close, attach, resume, send, cancel, delete.").input(AvailableCommandInput::Unstructured(UnstructuredCommandInput::new("[list | allowed | allow [sid] | deny [sid] | open <target> | close <key> | <key> <action> ...]"))),
         AvailableCommand::new("compact", "Summarize older messages to free up context."),
         AvailableCommand::new("recent", "List previews of recent messages.").input(
             AvailableCommandInput::Unstructured(UnstructuredCommandInput::new("[n [yymmddhhmm]]")),
@@ -661,6 +673,7 @@ pub fn command_specs() -> Vec<AvailableCommand> {
 const HELP_GROUPS: &[(&str, &[&str])] = &[
     ("Message Compaction", &["compact", "recent", "mark", "unmark"]),
     ("Memory Management", &["memory"]),
+    ("Remote Agents", &["peer"]),
     (
         "Workflow Control",
         &["nudge", "cancel", "task", "input", "plan", "metadata", "mode", "delegate"],
@@ -718,6 +731,9 @@ fn render_help() -> String {
     out.push_str(
         "\n### Shell Escape\n\n- `!<command>` — Run a shell command directly, bypassing the \\\n         model and any permission prompt.\n",
     );
+    out.push_str("\n### Peer Commands\n\n");
+    out.push_str(crate::peer_slash::USAGE);
+    out.push('\n');
     out.pop(); // drop the trailing newline; callers println! the whole reply
     out
 }
@@ -969,6 +985,10 @@ pub async fn dispatch(
     format: SlashOutputFormat,
 ) -> String {
     match cmd {
+        SlashCommand::Peer(cmd) => crate::peer_slash::render(
+            crate::peer_slash::execute_local(state, &session_id.0, None, cmd, None).await,
+            format == SlashOutputFormat::Acp,
+        ),
         SlashCommand::Compact => {
             // `/compact` runs outside any turn (slash commands are
             // intercepted in `handle_prompt_request` before a turn starts),
@@ -1757,6 +1777,7 @@ mod tests {
         assert_eq!(
             names,
             vec![
+                "peer",
                 "compact",
                 "recent",
                 "mark",

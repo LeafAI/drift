@@ -36,6 +36,35 @@ export type LoginResult =
 
 export const LOGIN_PATH = "/auth/login";
 export const LOGOUT_PATH = "/auth/logout";
+export const METHODS_PATH = "/auth/methods";
+export type OAuthProvider = "google" | "github" | "gitlab";
+export interface SignInMethods {
+  readonly password: boolean;
+  readonly oauth: readonly OAuthProvider[];
+}
+const PROVIDERS: readonly OAuthProvider[] = ["google", "github", "gitlab"];
+
+/** Discover only enabled mechanisms. Never expose account mappings or secrets. */
+export async function signInMethods(fetchImpl: Fetch = (u, i) => fetch(u, i)): Promise<SignInMethods> {
+  const res = await fetchImpl(METHODS_PATH, {
+    method: "GET", credentials: "same-origin", cache: "no-store", redirect: "error",
+  });
+  // Older password-only servers don't expose discovery.
+  if (res.status === 404) return { password: true, oauth: [] };
+  if (!res.ok) throw new Error("Could not discover sign-in methods");
+  const value: unknown = await res.json();
+  if (typeof value !== "object" || value === null || !("password" in value) ||
+      typeof value.password !== "boolean" || !("oauth" in value) || !Array.isArray(value.oauth)) {
+    throw new Error("Invalid sign-in configuration");
+  }
+  const oauth = value.oauth;
+  return { password: value.password, oauth: PROVIDERS.filter(p => oauth.includes(p)) };
+}
+
+export function oauthStartPath(provider: OAuthProvider): string {
+  return "/auth/oauth/" + provider + "/start";
+}
+
 /** The header the server requires on a state-changing request (a cross-site form cannot set it). */
 export const CSRF_HEADER = "X-Drift-Csrf";
 

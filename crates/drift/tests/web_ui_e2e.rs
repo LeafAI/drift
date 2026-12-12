@@ -274,7 +274,7 @@ macro_rules! browser_test {
 
 browser_test!(a_message_typed_in_the_page_gets_a_reply_from_the_real_server, |chrome| {
     let r = rig("Hello from the **mock** model.", &[]).await;
-    let url = format!("http://{}/", r.addr);
+    let url = format!("http://{}/app", r.addr);
     tokio::task::spawn_blocking(move || {
         let (browser, _profile) = launch(chrome);
         let tab = open(&browser, &url);
@@ -315,7 +315,7 @@ browser_test!(hostile_model_output_cannot_run_script_navigate_or_load_anything, 
                 [click](javascript:window.__pwned=3)\n\n![beacon](https://tracker.invalid/p.gif)\n\n\
                 <iframe src=\"https://evil.invalid\"></iframe>\n\n[ok](https://example.com/safe)";
     let r = rig(evil, &[]).await;
-    let url = format!("http://{}/", r.addr);
+    let url = format!("http://{}/app", r.addr);
     tokio::task::spawn_blocking(move || {
         let (browser, _profile) = launch(chrome);
         let tab = open(&browser, &url);
@@ -370,7 +370,7 @@ browser_test!(hostile_model_output_cannot_run_script_navigate_or_load_anything, 
 
 browser_test!(enter_during_ime_composition_does_not_send_but_a_plain_enter_does, |chrome| {
     let r = rig("ok", &[]).await;
-    let url = format!("http://{}/", r.addr);
+    let url = format!("http://{}/app", r.addr);
     tokio::task::spawn_blocking(move || {
         let (browser, _profile) = launch(chrome);
         let tab = open(&browser, &url);
@@ -410,7 +410,7 @@ browser_test!(enter_during_ime_composition_does_not_send_but_a_plain_enter_does,
 
 browser_test!(shift_enter_adds_a_line_instead_of_sending, |chrome| {
     let r = rig("ok", &[]).await;
-    let url = format!("http://{}/", r.addr);
+    let url = format!("http://{}/app", r.addr);
     tokio::task::spawn_blocking(move || {
         let (browser, _profile) = launch(chrome);
         let tab = open(&browser, &url);
@@ -439,8 +439,8 @@ browser_test!(
     a_secret_in_the_url_fragment_connects_and_is_then_removed_from_the_address_bar,
     |chrome| {
         let r = rig("ok", &["--listen-secret", "s3cr3t-value"]).await;
-        let with_token = format!("http://{}/#token=s3cr3t-value", r.addr);
-        let without = format!("http://{}/", r.addr);
+        let with_token = format!("http://{}/app#token=s3cr3t-value", r.addr);
+        let without = format!("http://{}/app", r.addr);
         tokio::task::spawn_blocking(move || {
             let (browser, _profile) = launch(chrome);
 
@@ -480,7 +480,7 @@ browser_test!(
 
 browser_test!(a_reloaded_page_shows_the_old_conversation_once, |chrome| {
     let r = rig("the answer", &[]).await;
-    let url = format!("http://{}/", r.addr);
+    let url = format!("http://{}/app", r.addr);
     tokio::task::spawn_blocking(move || {
         let (browser, _profile) = launch(chrome);
         let tab = open(&browser, &url);
@@ -548,7 +548,7 @@ browser_test!(a_reloaded_page_shows_the_old_conversation_once, |chrome| {
 
 browser_test!(the_page_runs_under_its_csp_with_no_violations, |chrome| {
     let r = rig("ok", &[]).await;
-    let url = format!("http://{}/", r.addr);
+    let url = format!("http://{}/app", r.addr);
     tokio::task::spawn_blocking(move || {
         let (browser, _profile) = launch(chrome);
         let tab = browser.new_tab().unwrap();
@@ -590,7 +590,7 @@ browser_test!(the_csp_recorder_really_does_see_a_violation, |chrome| {
     // catch a violation when we cause one -- otherwise "no violations" is a
     // statement about a recorder that cannot fire.
     let r = rig("ok", &[]).await;
-    let url = format!("http://{}/", r.addr);
+    let url = format!("http://{}/app", r.addr);
     tokio::task::spawn_blocking(move || {
         let (browser, _profile) = launch(chrome);
         let tab = browser.new_tab().unwrap();
@@ -634,7 +634,7 @@ browser_test!(file_edits_made_by_the_agent_appear_as_a_combined_diff_in_the_pane
     )
     .await;
     // The scripted paths are relative to the project the server runs in.
-    let url = format!("http://{}/", r.addr);
+    let url = format!("http://{}/app", r.addr);
     tokio::task::spawn_blocking(move || {
         let _keep = &project;
         let (browser, _profile) = launch(chrome);
@@ -678,7 +678,7 @@ browser_test!(an_edit_to_an_existing_file_shows_only_what_changed_with_the_rest_
     .await;
     let body: String = (1..=100).map(|i| format!("line {i}\n")).collect();
     std::fs::write(project.join("big.txt"), body).unwrap();
-    let url = format!("http://{}/", r.addr);
+    let url = format!("http://{}/app", r.addr);
     tokio::task::spawn_blocking(move || {
         let (browser, _profile) = launch(chrome);
         let tab = open(&browser, &url);
@@ -728,7 +728,7 @@ browser_test!(a_file_too_large_to_diff_says_so_instead_of_showing_nothing, |chro
         "written",
     )
     .await;
-    let url = format!("http://{}/", r.addr);
+    let url = format!("http://{}/app", r.addr);
     tokio::task::spawn_blocking(move || {
         let (browser, _profile) = launch(chrome);
         let tab = open(&browser, &url);
@@ -759,7 +759,7 @@ browser_test!(reloading_the_page_brings_the_diff_back, |chrome| {
         "saved",
     )
     .await;
-    let url = format!("http://{}/", r.addr);
+    let url = format!("http://{}/app", r.addr);
     tokio::task::spawn_blocking(move || {
         let (browser, _profile) = launch(chrome);
         let tab = open(&browser, &url);
@@ -799,7 +799,7 @@ browser_test!(file_content_that_looks_like_markup_is_shown_as_text_in_the_diff, 
         "ok",
     )
     .await;
-    let url = format!("http://{}/", r.addr);
+    let url = format!("http://{}/app", r.addr);
     tokio::task::spawn_blocking(move || {
         let (browser, _profile) = launch(chrome);
         let tab = open(&browser, &url);
@@ -846,7 +846,7 @@ browser_test!(
             "ask",
         )
         .await;
-        let url = format!("http://{}/", r.addr);
+        let url = format!("http://{}/app", r.addr);
         tokio::task::spawn_blocking(move || {
         let (browser, _profile) = launch(chrome);
         let tab = open(&browser, &url);
@@ -890,7 +890,7 @@ browser_test!(rejecting_with_a_reason_stops_the_call_and_gives_the_model_the_rea
         "ask",
     )
     .await;
-    let url = format!("http://{}/", r.addr);
+    let url = format!("http://{}/app", r.addr);
     tokio::task::spawn_blocking(move || {
         let (browser, _profile) = launch(chrome);
         let tab = open(&browser, &url);
@@ -927,7 +927,7 @@ browser_test!(keys_cannot_answer_the_dialog_enter_space_and_escape_do_nothing, |
         "ask",
     )
     .await;
-    let url = format!("http://{}/", r.addr);
+    let url = format!("http://{}/app", r.addr);
     tokio::task::spawn_blocking(move || {
         let (browser, _profile) = launch(chrome);
         let tab = open(&browser, &url);
@@ -991,7 +991,7 @@ browser_test!(an_ask_user_question_is_shown_as_a_question_with_neutral_answers, 
         "ask",
     )
     .await;
-    let url = format!("http://{}/", r.addr);
+    let url = format!("http://{}/app", r.addr);
     tokio::task::spawn_blocking(move || {
         let (browser, _profile) = launch(chrome);
         let tab = open(&browser, &url);
@@ -1044,7 +1044,7 @@ browser_test!(a_prompt_answered_in_a_second_tab_closes_in_the_first_and_says_so,
         "ask",
     )
     .await;
-    let url = format!("http://{}/", r.addr);
+    let url = format!("http://{}/app", r.addr);
     tokio::task::spawn_blocking(move || {
         let (browser, _profile) = launch(chrome);
         let first = open(&browser, &url);
@@ -1111,7 +1111,7 @@ browser_test!(a_command_is_shown_exactly_as_it_will_run_and_marked_risky, |chrom
         "ask",
     )
     .await;
-    let url = format!("http://{}/", r.addr);
+    let url = format!("http://{}/app", r.addr);
     tokio::task::spawn_blocking(move || {
         let _keep = &project;
         let (browser, _profile) = launch(chrome);
@@ -1149,7 +1149,7 @@ browser_test!(a_dialog_carrying_markup_in_its_text_shows_it_as_text, |chrome| {
         "ask",
     )
     .await;
-    let url = format!("http://{}/", r.addr);
+    let url = format!("http://{}/app", r.addr);
     tokio::task::spawn_blocking(move || {
         let (browser, _profile) = launch(chrome);
         let tab = open(&browser, &url);

@@ -244,6 +244,7 @@ pub(crate) async fn run_chat(args: AcpArgs) -> Result<(), Box<dyn Error>> {
     let (sh_pid_tx, sh_pid_rx) = tokio::sync::watch::channel::<Option<u32>>(None);
     let (turn_token_tx, turn_token_rx) = tokio::sync::watch::channel::<Option<CancelToken>>(None);
     spawn_ctrl_c_watcher(sh_pid_rx, turn_token_rx, use_color);
+    let mut peer_focus: Option<PeerFocus> = None;
 
     loop {
         let (line, from_source) = if let Some(text) = pending.take() {
@@ -257,9 +258,22 @@ pub(crate) async fn run_chat(args: AcpArgs) -> Result<(), Box<dyn Error>> {
                 crate::chat_input::Next::KeyboardClosed => break,
             }
         } else {
-            match editor.readline("> ") {
+            let prompt = peer_focus
+                .as_ref()
+                .map(|focus| format!("{}:{} > ", focus.key, focus.id))
+                .unwrap_or_else(|| "> ".to_string());
+            match editor.readline(&prompt) {
                 Ok(l) => (l, false),
                 Err(rustyline::error::ReadlineError::Eof) => break,
+                Err(rustyline::error::ReadlineError::Interrupted) if peer_focus.is_some() => {
+                    let focus = peer_focus.as_ref().unwrap();
+                    let result = crate::agent_conn::talk(&serde_json::json!({
+                        "agent_key":focus.key,"action":"cancel","session_id":focus.id
+                    }))
+                    .await;
+                    println!("{}", crate::peer_slash::render(result, false));
+                    continue;
+                }
                 Err(rustyline::error::ReadlineError::Interrupted) => break,
                 Err(e) => return Err(Box::new(e)),
             }
@@ -274,6 +288,138 @@ pub(crate) async fn run_chat(args: AcpArgs) -> Result<(), Box<dyn Error>> {
             if trimmed == "exit" || trimmed == "quit" {
                 break;
             }
+        }
+
+        // Only the human keyboard may issue peer management commands.
+        let parsed_peer = if trimmed.split_whitespace().next() == Some("/peer") {
+            Some(crate::peer_slash::parse(trimmed.strip_prefix("/peer").unwrap_or("")))
+        } else {
+            None
+        };
+        if from_source && parsed_peer.is_some() {
+            println!("Peer commands must be entered by the user.");
+            continue;
+        }
+        if !from_source && trimmed == "/leave" && peer_focus.is_some() {
+            peer_focus.take();
+            println!("Returned to local session (remote session left open).");
+            continue;
+        }
+        if let Some(parsed) = parsed_peer {
+            use crate::peer_slash::PeerCommand;
+            match parsed {
+                Err(error) => println!("{error}"),
+                Ok(PeerCommand::Leave) => {
+                    peer_focus.take();
+                    println!("Returned to local session (remote session left open).");
+                }
+                Ok(PeerCommand::Enter { key, id }) => {
+                    if keyboard.is_some() {
+                        println!(
+                            "Interactive peer mode requires the terminal editor; restart without /input sources."
+                        );
+                        continue;
+                    }
+                    // Subscribe before attaching, so the first live update cannot race the view.
+                    match crate::agent_conn::subscribe_peer(&key) {
+                        Ok(updates) => match crate::agent_conn::enter_session(&key, &id).await {
+                            Ok(()) => {
+                                peer_focus.take();
+                                let printer = editor.create_external_printer().ok();
+                                peer_focus = Some(PeerFocus::new(key, id, updates, printer));
+                                println!(
+                                    "Entered remote session. /leave returns to the local session; /cancel cancels the remote turn."
+                                );
+                            }
+                            Err(error) => println!("Peer error: {error}"),
+                        },
+                        Err(error) => println!("Peer error: {error}"),
+                    }
+                }
+                Ok(command) => {
+                    let leave = match (&command, peer_focus.as_ref()) {
+                        (PeerCommand::Close(key), Some(focus)) => key == &focus.key,
+                        (PeerCommand::Session { key, args }, Some(focus)) => {
+                            key == &focus.key
+                                && args["session_id"] == focus.id
+                                && matches!(
+                                    args["action"].as_str(),
+                                    Some("detach" | "close" | "delete")
+                                )
+                        }
+                        _ => false,
+                    };
+                    let token = CancelToken::default();
+                    let _ = turn_token_tx.send(Some(token.clone()));
+                    let prompter =
+                        DirectPeerPrompter { keyboard: keyboard.clone(), cancel: token.clone() };
+                    let result = if let PeerCommand::Session { args, .. } = &command
+                        && args["action"] == "prompt"
+                    {
+                        peer_prompt(args.clone(), &token).await
+                    } else {
+                        crate::peer_slash::execute_local(
+                            &state,
+                            &session_id.0,
+                            None,
+                            command,
+                            Some(&prompter),
+                        )
+                        .await
+                    };
+                    let same_stream = result.as_ref().ok().is_some_and(|result| {
+                        peer_focus.as_ref().is_some_and(|focus| {
+                            result["action"] == "prompt"
+                                && result["agent_key"] == focus.key
+                                && result["session_id"] == focus.id
+                        })
+                    });
+                    if leave && result.is_ok() {
+                        peer_focus.take();
+                    } else if result.as_ref().ok().is_some_and(|result| {
+                        result["connected"] == true
+                            && peer_focus.as_ref().is_some_and(|focus| {
+                                result["agent_key"] == focus.key && focus.printer.is_finished()
+                            })
+                    }) {
+                        peer_focus.take();
+                        println!(
+                            "Remote connection reopened; use /peer <key> enter <sid> to start a new view."
+                        );
+                    }
+                    let _ = turn_token_tx.send(None);
+                    if same_stream {
+                        println!("Remote turn: {}", result.as_ref().unwrap()["stop_reason"]);
+                    } else {
+                        println!("{}", crate::peer_slash::render(result, false));
+                    }
+                }
+            }
+            continue;
+        }
+        if let Some(focus) = peer_focus.as_ref()
+            && !from_source
+        {
+            if focus.printer.is_finished() {
+                println!("Remote view ended; use /leave or enter a shared session again.");
+                continue;
+            }
+            let args = if trimmed == "/cancel" {
+                serde_json::json!({"agent_key":focus.key,"session_id":focus.id,"action":"cancel"})
+            } else {
+                serde_json::json!({"agent_key":focus.key,"session_id":focus.id,"prompt":trimmed})
+            };
+            let token = CancelToken::default();
+            let _ = turn_token_tx.send(Some(token.clone()));
+            let result = peer_prompt(args, &token).await;
+            let _ = turn_token_tx.send(None);
+            match result {
+                Ok(value) if value["action"] == "prompt" => {
+                    println!("\nRemote turn: {}", value["stop_reason"])
+                }
+                result => println!("{}", crate::peer_slash::render(result, false)),
+            }
+            continue;
         }
 
         // Intercept `/skill:<plugin>:<skill>`, `/cmd:<plugin>:<command>`, and
@@ -366,6 +512,7 @@ pub(crate) async fn run_chat(args: AcpArgs) -> Result<(), Box<dyn Error>> {
                 // only the genuinely terminal-only extras go here.
                 println!();
                 println!("### Terminal Chat Mode Only");
+                println!("- /peer <key> enter <sid> — Switch to a remote session; /leave returns.");
                 println!();
                 println!("- Ctrl-C while a `!<command>` is running — Terminate it.");
                 println!("- Ctrl-C during a turn — Cancel the turn (same as `/cancel`).");
@@ -577,6 +724,29 @@ pub(crate) async fn run_chat(args: AcpArgs) -> Result<(), Box<dyn Error>> {
                                 mid_line = true;
                                 let answer = crate::chat_input::read_answer(&answer_keyboard, &answer_cancel).await;
                                 let _ = reply.send(map_permission_answer(&answer));
+                            }
+                            Some(PromptRequest::Secret { purpose, reply }) => {
+                                print_line(
+                                    &mut mid_line,
+                                    &crate::chat_color::yellow(
+                                        use_color,
+                                        &format!("{purpose}
+                (input is hidden and is not sent to the model)"),
+                                    ),
+                                );
+                                print!("> ");
+                                let _ = std::io::stdout().flush();
+                                mid_line = true;
+                                let answer = tokio::task::spawn_blocking(crate::chat_prompt::read_secret_blocking).await.unwrap_or_default();
+                                println!();
+                                let _ = reply.send((!answer.is_empty()).then_some(answer));
+                            }
+                            Some(PromptRequest::ExternalAuth { message }) => {
+                                print_line(
+                                    &mut mid_line,
+                                    &crate::chat_color::yellow(use_color, &format!("❓ {message}")),
+                                );
+                                println!("Waiting for browser authorization (Ctrl-C to cancel).");
                             }
                             Some(PromptRequest::Question { question, options, reply }) => {
                                 print_line(
@@ -963,5 +1133,132 @@ mod tests {
         let status =
             std::process::Command::new("sh").arg("-c").arg("kill -TERM $$").status().unwrap();
         assert_eq!(describe_exit(&status), "signal 15");
+    }
+}
+
+/// Peer management runs outside the model turn and its printer queue.
+/// Credentials use masked input rather than editor history.
+struct DirectPeerPrompter {
+    keyboard: Option<crate::chat_input::SharedKeyboard>,
+    cancel: CancelToken,
+}
+
+#[async_trait::async_trait]
+impl drift_tools::UserPrompter for DirectPeerPrompter {
+    async fn ask_question(
+        &self,
+        question: &str,
+        options: &[String],
+    ) -> Option<drift_tools::UserAnswer> {
+        println!("{question}");
+        for (index, option) in options.iter().enumerate() {
+            println!("  [{}] {option}", index + 1);
+        }
+        let answer = crate::chat_input::read_answer(&self.keyboard, &self.cancel).await;
+        if self.cancel.is_cancelled() {
+            return None;
+        }
+        map_question_answer(&answer, options)
+    }
+    async fn ask_secret(&self, purpose: &str) -> Option<String> {
+        if self.keyboard.is_some() {
+            println!(
+                "Masked peer credentials require the terminal editor; restart without /input sources."
+            );
+            return None;
+        }
+        println!("{purpose}\n(input is hidden and is not sent to the model)");
+        let answer =
+            tokio::task::spawn_blocking(crate::chat_prompt::read_secret_blocking).await.ok()?;
+        (!answer.is_empty() && !self.cancel.is_cancelled()).then_some(answer)
+    }
+    async fn wait_for_external_auth(&self, message: &str) {
+        println!("{message}\nWaiting for browser authorization (Ctrl-C to cancel).");
+        self.cancel.cancelled().await;
+    }
+}
+
+async fn peer_prompt(
+    args: serde_json::Value,
+    token: &CancelToken,
+) -> Result<serde_json::Value, String> {
+    crate::agent_conn::talk_cancellable(&args, token).await
+}
+
+struct PeerFocus {
+    key: String,
+    id: String,
+    printer: tokio::task::JoinHandle<()>,
+}
+impl Drop for PeerFocus {
+    fn drop(&mut self) {
+        self.printer.abort();
+    }
+}
+impl PeerFocus {
+    fn new<P: rustyline::ExternalPrinter + Send + 'static>(
+        key: String,
+        id: String,
+        mut updates: tokio::sync::broadcast::Receiver<serde_json::Value>,
+        mut printer: Option<P>,
+    ) -> Self {
+        let target = id.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                let (text, closed) = match updates.recv().await {
+                    Ok(frame) if frame["method"] == "_peer/disconnected" => (
+                        "Remote connection closed. /leave returns to the local session.\n"
+                            .to_string(),
+                        true,
+                    ),
+                    Ok(frame)
+                        if frame["method"] == crate::acp_server::SESSION_REVOKED_METHOD
+                            && frame["params"]["sessionId"] == target =>
+                    {
+                        (
+                            "Remote session access ended. /leave returns to the local session.\n"
+                                .to_string(),
+                            true,
+                        )
+                    }
+                    Ok(frame) if frame["params"]["sessionId"] == target => {
+                        let update = &frame["params"]["update"];
+                        if !matches!(
+                            update["sessionUpdate"].as_str(),
+                            Some(
+                                "agent_message_chunk"
+                                    | "agent_thought_chunk"
+                                    | "user_message_chunk"
+                            )
+                        ) {
+                            continue;
+                        }
+                        let Some(text) = update["content"]["text"].as_str() else { continue };
+                        (
+                            text.chars()
+                                .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+                                .collect::<String>(),
+                            false,
+                        )
+                    }
+                    Ok(_) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                        (format!("\n[{n} remote updates skipped]\n"), false)
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                };
+                if let Some(p) = printer.as_mut() {
+                    let _ = p.print(text);
+                } else {
+                    use std::io::Write;
+                    print!("{text}");
+                    let _ = std::io::stdout().flush();
+                }
+                if closed {
+                    break;
+                }
+            }
+        });
+        Self { key, id, printer: task }
     }
 }

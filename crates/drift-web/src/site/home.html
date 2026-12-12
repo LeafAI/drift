@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="drift is a local AI agent runtime for your workspace. Work with your files, tools, models and remote agents, on your own terms.">
+<title>drift — Your workspace, your agents</title>
+<link rel="stylesheet" href="/site.css">
+</head>
+<body class="landing">
+<a class="skip" href="#main">Skip to content</a>
+<header class="site-nav wrap">
+  <a class="brand" href="/" aria-label="drift home"><span class="brand-mark" aria-hidden="true">≈</span> drift<span class="brand-period">.</span></a>
+  <nav aria-label="Main navigation"><a href="#capabilities">Capabilities</a><a href="/privacy">Privacy Policy</a><a class="nav-button" href="/app">Sign in <span aria-hidden="true">↗</span></a></nav>
+</header>
+<main id="main" class="wrap">
+  <section class="hero">
+    <div class="hero-copy">
+      <p class="eyebrow"><span class="status-dot"></span> LOCAL-FIRST AI AGENT RUNTIME</p>
+      <h1>Your workspace.<br>Your agents.<br><span>Your control.</span></h1>
+      <p class="lead">Meet drift, an AI agent runtime that works where you do. Build software, explore files, automate tasks and collaborate with agents on the machines you control.</p>
+      <div class="hero-actions"><a class="primary-button" href="/app">Open workspace <span aria-hidden="true">↗</span></a><a class="secondary-button" href="#capabilities">Explore capabilities <span aria-hidden="true">↓</span></a></div>
+      <p class="small-note">Self-hosted runtime · Configurable model providers · ACP compatible</p>
+    </div>
+    <div class="workspace-preview" aria-label="Illustrative drift workspace">
+      <div class="preview-bar"><span class="window-dots" aria-hidden="true">● ● ●</span><span>drift / workspace</span><span class="preview-live">● local</span></div>
+      <div class="preview-body">
+        <div class="preview-sidebar"><p>SESSIONS</p><span class="session-selected">◉ Build &amp; review</span><span>○ Research</span><span>○ Remote agent</span><p>CONNECTED PEERS</p><span class="preview-live">● a1 · macOS</span></div>
+        <div class="preview-chat">
+          <div class="preview-label">WORKSPACE / PROJECT</div>
+          <div class="preview-user">Review the changes and run the tests.</div>
+          <div class="preview-reply"><span class="mini-brand">≈</span><div>I'll inspect the project and verify the changes.</div></div>
+          <div class="tool-line"><span class="tool-check">✓</span><code>read_file</code><small>Inspect source</small></div>
+          <div class="tool-line"><span class="tool-check">✓</span><code>shell_exec</code><small>Run tests</small></div>
+          <div class="preview-reply"><span class="mini-brand">≈</span><div>Tests passed. Ready for review.</div></div>
+          <div class="preview-input">Message your agent… <span>↑</span></div>
+        </div>
+      </div>
+      <div class="preview-footer"><span>Illustrative workspace</span><span>ACP / tool calls / sessions</span></div>
+    </div>
+  </section>
+  <section class="capabilities" id="capabilities">
+    <p class="eyebrow">BUILT FOR REAL WORK</p>
+    <h2>One runtime. Many ways to work.</h2>
+    <p class="section-intro">Connect your models, your tools and your own environment in a single agent workspace.</p>
+    <div class="feature-grid">
+      <article class="feature"><span class="feature-icon" aria-hidden="true">⌘</span><h3>Work in your environment</h3><p>Read and edit project files, execute commands, review changes and run tests with configurable tool permissions.</p></article>
+      <article class="feature"><span class="feature-icon" aria-hidden="true">◈</span><h3>Choose your models</h3><p>Use the language-model providers you configure. Keep the runtime independent of any one model vendor.</p></article>
+      <article class="feature"><span class="feature-icon" aria-hidden="true">↔</span><h3>Collaborate across agents</h3><p>Connect to ACP peers, discover shared sessions and collaborate across machines without losing your local workspace.</p></article>
+      <article class="feature"><span class="feature-icon" aria-hidden="true">⊞</span><h3>Stay in the flow</h3><p>Manage sessions, delegate tasks, extend tools with MCP, and work from the browser or terminal.</p></article>
+    </div>
+  </section>
+  <section class="trust" id="purpose">
+    <div><p class="eyebrow">YOUR INFRASTRUCTURE</p><h2>Purpose of drift</h2><p>Application name: drift. drift is a local AI agent runtime that runs on a computer controlled by its operator. This public page explains the software; no account is required to read it.</p><p>Access to the workspace is limited to accounts configured by the operator. Agent tools can work with local files and commands, and use configured language-model providers. Google user data is not sent to those providers.</p></div>
+    <div class="trust-card"><h3>Authentication and data privacy</h3><p>Google OAuth requests only openid and email scopes. drift reads the stable subject identifier (sub) to match an operator-configured allowlist, discards the access token after the userinfo request, and does not store the email address, name or profile photo.</p><p>GitHub and GitLab sign-in use their numeric user IDs for account mapping. Google user data is not used for advertising, model training or content generation.</p><p>drift does not use Google APIs for AI-generated Non-Consensual Intimate Imagery or to create, upload, store or distribute intimate imagery.</p><a href="/privacy">Read the Privacy Policy ↗</a></div>
+  </section>
+  <section class="closing"><div><p class="eyebrow">READY WHEN YOU ARE</p><h2>Make your next move.</h2><p>Sign in to your configured drift workspace.</p></div><a class="primary-button" href="/app">Open workspace ↗</a></section>
+</main>
+<footer class="site-footer wrap"><a class="brand" href="/">≈ drift.</a><span>Local-first AI agent runtime</span><a href="/privacy">Privacy Policy</a></footer>
+</body>
+</html>

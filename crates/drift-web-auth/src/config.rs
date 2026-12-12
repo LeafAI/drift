@@ -21,6 +21,10 @@ pub struct WebAuthConfig {
     #[serde(default)]
     pub users: HashMap<String, String>,
 
+    /// Google, GitHub, and GitLab sign-in. Absent means password login only.
+    #[serde(default)]
+    pub oauth: Option<crate::oauth::OAuthSettings>,
+
     /// Absolute session lifetime in seconds, regardless of activity.
     #[serde(default = "default_session_ttl_seconds")]
     pub session_ttl_seconds: u64,
@@ -86,6 +90,7 @@ impl Default for WebAuthConfig {
     fn default() -> Self {
         Self {
             users: HashMap::new(),
+            oauth: None,
             session_ttl_seconds: default_session_ttl_seconds(),
             session_idle_seconds: default_session_idle_seconds(),
             max_login_failures: default_max_login_failures(),
@@ -115,7 +120,11 @@ impl WebAuthConfig {
         &self,
         audit_path: std::path::PathBuf,
     ) -> Result<Option<WebAuthGate>, ConfigError> {
-        if self.users.is_empty() {
+        let oauth = match &self.oauth {
+            Some(settings) => Some(settings.clone().into_broker().map_err(ConfigError::Invalid)?),
+            None => None,
+        };
+        if self.users.is_empty() && oauth.is_none() {
             return Ok(None);
         }
         for (name, value) in [
@@ -145,12 +154,13 @@ impl WebAuthConfig {
             global_window: Duration::from_secs(self.global_failure_window_seconds.max(1)),
             ..LoginLimits::default()
         };
-        let state: Arc<AuthState> = AuthState::with_limits(
+        let state: Arc<AuthState> = AuthState::with_oauth(
             users,
             sessions,
             throttle,
             AuditLog::to_file(audit_path),
             limits,
+            oauth.unwrap_or_default(),
         );
         Ok(Some(WebAuthGate::new(state)))
     }

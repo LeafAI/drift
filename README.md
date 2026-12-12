@@ -111,6 +111,8 @@ cargo build --release
 
 See [BUILD.md](BUILD.md) for optional Cargo features (`web`, `web-auth`, `multiuser`), minimal builds, and feature-gated tests.
 
+For browser sign-in, OAuth-only deployments, remote agent connections and session sharing, see [Agent peers and authentication](docs/agent-peers.md).
+
 ### Test
 
 ```bash

@@ -328,6 +328,47 @@ impl UserPrompter for AcpUserPrompter {
         let extra = reason_from_meta(response.meta.as_ref());
         Some(UserAnswer { label, extra })
     }
+
+    async fn ask_secret(&self, purpose: &str) -> Option<String> {
+        let fields = ToolCallUpdateFields::new()
+            .kind(map_tool_kind("agent_open"))
+            .status(ToolCallStatus::Pending)
+            .title(purpose.to_string());
+        let tool_call = ToolCallUpdate::new(acp_tool_call_id(&None, "agent_open"), fields)
+            .meta(tool_call_meta("agent_open"));
+        let options = vec![
+            PermissionOption::new("submit", "Submit", PermissionOptionKind::AllowOnce),
+            PermissionOption::new("cancel", "Cancel", PermissionOptionKind::RejectOnce),
+        ];
+        let request = RequestPermissionRequest::new(
+            SessionId::new(self.session_id.clone()),
+            tool_call,
+            options,
+        );
+        let ApprovalOutcome::Answered(response) =
+            self.approvals.ask(&self.session_id, request, AskMode::Blocking).await
+        else {
+            return None;
+        };
+        let selected = match &response.outcome {
+            RequestPermissionOutcome::Selected(sel) => sel.option_id.0.as_ref() == "submit",
+            _ => false,
+        };
+        if !selected {
+            return None;
+        }
+        // Prefer the dedicated key. Fall back to the comment field stock clients already send.
+        // This string is returned to the caller and must not be logged here.
+        let meta = response.meta.as_ref()?;
+        let raw = meta
+            .get("driftCredential")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                meta.get("prompt").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty())
+            })?;
+        Some(raw.trim().to_string())
+    }
 }
 
 /// Handle to one session's `*Always` overlay.

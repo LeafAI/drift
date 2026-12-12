@@ -118,6 +118,11 @@ async fn remove_cancel_token_if_same(
     }
 }
 
+pub(crate) const SESSION_ATTACH_METHOD: &str = "_cc.leafai/session/attach";
+pub(crate) const SESSION_DETACH_METHOD: &str = "_cc.leafai/session/detach";
+pub(crate) const SESSION_REVOKED_METHOD: &str = "_cc.leafai/session/revoked";
+pub(crate) const SESSION_ATTACH_CAPABILITY: &str = "cc.leafai/sessionAttachment";
+
 /// Registry of cancellation tokens keyed by ACP session id.
 type CancelRegistry = Arc<Mutex<HashMap<String, CancelToken>>>;
 
@@ -148,6 +153,7 @@ pub(crate) type ConnectionEpoch = Arc<ConnectionMeta>;
 #[derive(Debug)]
 pub(crate) struct ConnectionMeta {
     owner: Option<String>,
+    peer: AtomicBool,
     /// This connection's identity to the approval broker. One per connection,
     /// however many sessions it attaches to.
     channel: drift_approval::ChannelId,
@@ -161,11 +167,18 @@ impl Default for ConnectionMeta {
 
 impl ConnectionMeta {
     pub(crate) fn new(owner: Option<String>) -> Self {
-        Self { owner, channel: drift_approval::ChannelId::fresh() }
+        Self { owner, peer: AtomicBool::new(false), channel: drift_approval::ChannelId::fresh() }
     }
 
     pub(crate) fn owner(&self) -> Option<&str> {
         self.owner.as_deref()
+    }
+
+    fn mark_peer(&self) {
+        self.peer.store(true, Ordering::SeqCst);
+    }
+    fn is_peer(&self) -> bool {
+        self.peer.load(Ordering::SeqCst)
     }
 
     pub(crate) fn channel(&self) -> drift_approval::ChannelId {
@@ -210,11 +223,18 @@ impl ConnectionMeta {
 /// handle per session ever prompted.
 /// One session id's live connections: every `(epoch, connection)` pair
 /// currently attached to it, oldest first.
-type ConnectionEntries = Vec<(ConnectionEpoch, ConnectionTo<Client>)>;
+struct ConnectionEntry {
+    epoch: ConnectionEpoch,
+    connection: ConnectionTo<Client>,
+    // An attach-only observer receives notifications, never client tool calls.
+    interactive: bool,
+}
+type ConnectionEntries = Vec<ConnectionEntry>;
 
 #[derive(Clone, Default)]
 pub struct ConnectionRegistry {
     inner: Arc<Mutex<HashMap<String, ConnectionEntries>>>,
+    shared: Arc<std::sync::Mutex<HashMap<String, Option<String>>>>,
     /// Who may answer an approval prompt for each session. Kept beside the
     /// connection list because both change at the same moments: a connection
     /// attaching to a session, and a connection closing.
@@ -222,6 +242,83 @@ pub struct ConnectionRegistry {
 }
 
 impl ConnectionRegistry {
+    /// Process-local, default-deny policy for peer connections.
+    fn shared_with(&self, id: &str, epoch: &ConnectionEpoch) -> bool {
+        self.shared
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(id)
+            .is_some_and(|owner| owner.as_deref() == epoch.owner())
+    }
+
+    fn permits(&self, id: &str, epoch: &ConnectionEpoch) -> bool {
+        !self.known_foreign(id, epoch) && (!epoch.is_peer() || self.shared_with(id, epoch))
+    }
+
+    async fn enter_peer_mode(&self, epoch: &ConnectionEpoch) {
+        let mut map = self.inner.lock().await;
+        if epoch.is_peer() {
+            return;
+        }
+        epoch.mark_peer();
+        self.approvals.detach(epoch.channel());
+        map.retain(|_, entries| {
+            entries.retain(|entry| !Arc::ptr_eq(&entry.epoch, epoch));
+            !entries.is_empty()
+        });
+    }
+
+    pub(crate) async fn share_session(&self, id: &str, owner: Option<&str>, allow: bool) -> usize {
+        let mut map = self.inner.lock().await;
+        let mut shared = self.shared.lock().unwrap_or_else(|p| p.into_inner());
+        if allow {
+            shared.insert(id.to_string(), owner.map(str::to_string));
+            return 0;
+        }
+        shared.remove(id);
+        let Some(entries) = map.get_mut(id) else { return 0 };
+        let mut revoked = 0;
+        entries.retain(|entry| {
+            if entry.epoch.is_peer() {
+                self.approvals.detach_session(id, entry.epoch.channel());
+                if let Ok(notification) = agent_client_protocol::UntypedMessage::new(
+                    SESSION_REVOKED_METHOD,
+                    serde_json::json!({"sessionId":id}),
+                ) {
+                    let _ = entry.connection.send_notification(notification);
+                }
+                revoked += 1;
+                false
+            } else {
+                true
+            }
+        });
+        if entries.is_empty() {
+            map.remove(id);
+        }
+        revoked
+    }
+
+    pub(crate) fn shared_sessions(&self, owner: Option<&str>) -> Vec<String> {
+        let mut ids: Vec<_> = self
+            .shared
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .filter(|(_, principal)| principal.as_deref() == owner)
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    pub(crate) fn may_share(&self, id: &str, owner: Option<&str>) -> bool {
+        match self.approvals.owner_of(id) {
+            Some(principal) => principal.as_deref() == owner,
+            None => owner.is_none(),
+        }
+    }
+
     /// Records `connection` as attached to `session_id`, tagged with
     /// `epoch`. Idempotent per `(session_id, epoch)` pair: re-inserting for
     /// a connection that's already recorded for this session (e.g. a
@@ -234,17 +331,101 @@ impl ConnectionRegistry {
         session_id: String,
         epoch: ConnectionEpoch,
         connection: ConnectionTo<Client>,
-    ) {
-        self.approvals.attach(
-            &session_id,
-            epoch.channel(),
-            epoch.owner().map(str::to_string),
-            Arc::new(crate::acp_permission::AcpChannel::new(connection.clone())),
-        );
+    ) -> bool {
         let mut map = self.inner.lock().await;
+        if !self.permits(&session_id, &epoch) {
+            return false;
+        }
+        if epoch.is_peer() {
+            self.approvals.claim(&session_id, &epoch.owner().map(str::to_string));
+        } else {
+            self.approvals.attach(
+                &session_id,
+                epoch.channel(),
+                epoch.owner().map(str::to_string),
+                Arc::new(crate::acp_permission::AcpChannel::new(connection.clone())),
+            );
+        }
         let entries = map.entry(session_id).or_default();
-        entries.retain(|(existing_epoch, _)| !Arc::ptr_eq(existing_epoch, &epoch));
-        entries.push((epoch, connection));
+        entries.retain(|entry| !Arc::ptr_eq(&entry.epoch, &epoch));
+        let interactive = !epoch.is_peer();
+        entries.push(ConnectionEntry { epoch, connection, interactive });
+        true
+    }
+
+    /// Attach as a live observer, without claiming ownership or asking this
+    /// client to answer already-pending approvals. An existing registration
+    /// remains unchanged. Prompting later uses the regular insert path.
+    pub(crate) async fn attach_observer(
+        &self,
+        session_id: &str,
+        epoch: &ConnectionEpoch,
+        connection: ConnectionTo<Client>,
+    ) -> Option<usize> {
+        let mut map = self.inner.lock().await;
+        if !self.shared_with(session_id, epoch) || !self.can_observe(session_id, epoch) {
+            return None;
+        }
+        let entries = map.entry(session_id.to_string()).or_default();
+        if !entries.iter().any(|entry| Arc::ptr_eq(&entry.epoch, epoch)) {
+            entries.push(ConnectionEntry { epoch: epoch.clone(), connection, interactive: false });
+        }
+        Some(entries.len())
+    }
+
+    pub(crate) async fn detach_session(
+        &self,
+        session_id: &str,
+        epoch: &ConnectionEpoch,
+    ) -> (bool, usize) {
+        let mut map = self.inner.lock().await;
+        self.approvals.detach_session(session_id, epoch.channel());
+        let Some(entries) = map.get_mut(session_id) else { return (false, 0) };
+        let before = entries.len();
+        entries.retain(|entry| !Arc::ptr_eq(&entry.epoch, epoch));
+        let count = entries.len();
+        if count == 0 {
+            map.remove(session_id);
+        }
+        (before != count, count)
+    }
+
+    pub(crate) async fn connection_count(&self, session_id: &str) -> usize {
+        self.inner.lock().await.get(session_id).map_or(0, Vec::len)
+    }
+
+    pub(crate) async fn remove_session(&self, session_id: &str) {
+        if let Some(entries) = self.inner.lock().await.remove(session_id) {
+            for entry in entries.iter().filter(|entry| entry.epoch.is_peer()) {
+                if let Ok(notification) = agent_client_protocol::UntypedMessage::new(
+                    SESSION_REVOKED_METHOD,
+                    serde_json::json!({"sessionId":session_id,"reason":"closed"}),
+                ) {
+                    let _ = entry.connection.send_notification(notification);
+                }
+            }
+        }
+    }
+
+    /// An explicitly attached observer must be the authenticated owner.
+    /// An unclaimed in-memory session is accessible only in the anonymous
+    /// local transport case. Do not claim it on behalf of an observer.
+    fn can_observe(&self, session_id: &str, epoch: &ConnectionEpoch) -> bool {
+        let principal = epoch.owner().map(str::to_string);
+        match self.approvals.owner_of(session_id) {
+            Some(owner) => owner == principal,
+            None => self.shared_with(session_id, epoch),
+        }
+    }
+
+    fn known_foreign(&self, session_id: &str, epoch: &ConnectionEpoch) -> bool {
+        self.approvals.owner_of(session_id).is_some_and(|owner| owner.as_deref() != epoch.owner())
+            || self
+                .shared
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(session_id)
+                .is_some_and(|owner| owner.as_deref() != epoch.owner())
     }
 
     /// The broker that routes approval prompts for this registry's sessions.
@@ -275,7 +456,7 @@ impl ConnectionRegistry {
     pub(crate) async fn fanout(&self, session_id: &str) -> Vec<ConnectionTo<Client>> {
         let map = self.inner.lock().await;
         map.get(session_id)
-            .map(|entries| entries.iter().map(|(_, c)| c.clone()).collect())
+            .map(|entries| entries.iter().map(|entry| entry.connection.clone()).collect())
             .unwrap_or_default()
     }
 
@@ -287,7 +468,9 @@ impl ConnectionRegistry {
     /// that must resolve to one answer. `None` when no client is attached.
     pub(crate) async fn pick_one(&self, session_id: &str) -> Option<ConnectionTo<Client>> {
         let map = self.inner.lock().await;
-        map.get(session_id).and_then(|entries| entries.first()).map(|(_, c)| c.clone())
+        map.get(session_id)
+            .and_then(|entries| entries.iter().find(|entry| entry.interactive))
+            .map(|entry| entry.connection.clone())
     }
 
     /// Removes every entry tagged with `epoch`, across every session,
@@ -297,12 +480,12 @@ impl ConnectionRegistry {
     /// handle per session ever prompted over that connection.
     pub(crate) async fn remove_epoch(&self, epoch: &ConnectionEpoch) {
         // First, so no approval is sent to a connection that is already gone.
-        self.approvals.detach(epoch.channel());
         let mut map = self.inner.lock().await;
+        self.approvals.detach(epoch.channel());
         let mut removed = 0usize;
         map.retain(|_, entries| {
             let before = entries.len();
-            entries.retain(|(entry_epoch, _)| !Arc::ptr_eq(entry_epoch, epoch));
+            entries.retain(|entry| !Arc::ptr_eq(&entry.epoch, epoch));
             removed += before - entries.len();
             !entries.is_empty()
         });
@@ -1845,6 +2028,12 @@ impl AcpServer {
         let state_init = state.clone();
         let state_session = state.clone();
         let epoch_session = epoch.clone();
+        let epoch_init = epoch.clone();
+        let epoch_close = epoch.clone();
+        let epoch_delete = epoch.clone();
+        let epoch_mode = epoch.clone();
+        let epoch_config = epoch.clone();
+        let epoch_cancel = epoch.clone();
         let state_load = state.clone();
         let state_resume = state.clone();
         let state_close = state.clone();
@@ -1859,6 +2048,8 @@ impl AcpServer {
         let epoch_prompt = epoch.clone();
         let epoch_load = epoch.clone();
         let epoch_resume = epoch.clone();
+        let epoch_dispatch = epoch.clone();
+        let epoch_list = epoch.clone();
 
         Agent
             .builder()
@@ -1866,7 +2057,17 @@ impl AcpServer {
             .on_receive_request(
                 move |initialize: InitializeRequest, responder, _connection| {
                     let state = state_init.clone();
+                    let epoch = epoch_init.clone();
                     async move {
+                        if initialize
+                            .meta
+                            .as_ref()
+                            .and_then(|m| m.get("cc.leafai/peerClient"))
+                            .and_then(serde_json::Value::as_bool)
+                            == Some(true)
+                        {
+                            state.connections.enter_peer_mode(&epoch).await;
+                        }
                         Self::handle_initialize(state, initialize, responder).await;
                         Ok(())
                     }
@@ -1928,9 +2129,19 @@ impl AcpServer {
                 on_receive_request!(),
             )
             .on_receive_request(
-                move |close_session: CloseSessionRequest, responder, _connection| {
+                move |close_session: CloseSessionRequest,
+                      responder: agent_client_protocol::Responder<CloseSessionResponse>,
+                      _connection| {
                     let state = state_close.clone();
+                    let epoch = epoch_close.clone();
                     async move {
+                        if !state.connections.permits(close_session.session_id.0.as_ref(), &epoch) {
+                            let _ = responder.respond_with_error(AcpError::new(
+                                -32602,
+                                "session not found or not accessible",
+                            ));
+                            return Ok(());
+                        }
                         Self::handle_close_session(state, close_session, responder).await;
                         Ok(())
                     }
@@ -1940,17 +2151,29 @@ impl AcpServer {
             .on_receive_request(
                 move |list_sessions: ListSessionsRequest, responder, _connection| {
                     let state = state_list.clone();
+                    let epoch = epoch_list.clone();
                     async move {
-                        Self::handle_list_sessions(state, list_sessions, responder).await;
+                        Self::handle_list_sessions(state, list_sessions, responder, epoch).await;
                         Ok(())
                     }
                 },
                 on_receive_request!(),
             )
             .on_receive_request(
-                move |delete_session: DeleteSessionRequest, responder, _connection| {
+                move |delete_session: DeleteSessionRequest,
+                      responder: agent_client_protocol::Responder<DeleteSessionResponse>,
+                      _connection| {
                     let state = state_delete.clone();
+                    let epoch = epoch_delete.clone();
                     async move {
+                        if !state.connections.permits(delete_session.session_id.0.as_ref(), &epoch)
+                        {
+                            let _ = responder.respond_with_error(AcpError::new(
+                                -32602,
+                                "session not found or not accessible",
+                            ));
+                            return Ok(());
+                        }
                         Self::handle_delete_session(state, delete_session, responder).await;
                         Ok(())
                     }
@@ -1958,9 +2181,19 @@ impl AcpServer {
                 on_receive_request!(),
             )
             .on_receive_request(
-                move |set_mode: SetSessionModeRequest, responder, _connection| {
+                move |set_mode: SetSessionModeRequest,
+                      responder: agent_client_protocol::Responder<SetSessionModeResponse>,
+                      _connection| {
                     let state = state_mode.clone();
+                    let epoch = epoch_mode.clone();
                     async move {
+                        if !state.connections.permits(set_mode.session_id.0.as_ref(), &epoch) {
+                            let _ = responder.respond_with_error(AcpError::new(
+                                -32602,
+                                "session not found or not accessible",
+                            ));
+                            return Ok(());
+                        }
                         Self::handle_set_session_mode(state, set_mode, responder).await;
                         Ok(())
                     }
@@ -1968,9 +2201,21 @@ impl AcpServer {
                 on_receive_request!(),
             )
             .on_receive_request(
-                move |set_config: SetSessionConfigOptionRequest, responder, _connection| {
+                move |set_config: SetSessionConfigOptionRequest,
+                      responder: agent_client_protocol::Responder<
+                    SetSessionConfigOptionResponse,
+                >,
+                      _connection| {
                     let state = state_config.clone();
+                    let epoch = epoch_config.clone();
                     async move {
+                        if !state.connections.permits(set_config.session_id.0.as_ref(), &epoch) {
+                            let _ = responder.respond_with_error(AcpError::new(
+                                -32602,
+                                "session not found or not accessible",
+                            ));
+                            return Ok(());
+                        }
                         Self::handle_set_config_option(state, set_config, responder).await;
                         Ok(())
                     }
@@ -2038,7 +2283,11 @@ impl AcpServer {
             .on_receive_notification(
                 move |cancel: CancelNotification, _connection| {
                     let state = state_cancel.clone();
+                    let epoch = epoch_cancel.clone();
                     async move {
+                        if !state.connections.permits(cancel.session_id.0.as_ref(), &epoch) {
+                            return Ok(());
+                        }
                         Self::handle_cancel(state, cancel).await;
                         Ok(())
                     }
@@ -2046,8 +2295,9 @@ impl AcpServer {
                 on_receive_notification!(),
             )
             .on_receive_dispatch(
-                move |message: Dispatch, _cx: ConnectionTo<Client>| {
+                move |message: Dispatch, cx: ConnectionTo<Client>| {
                     let state = state_dispatch.clone();
+                    let epoch = epoch_dispatch.clone();
                     async move {
                         match message {
                             // Responses to requests *we* initiated (e.g.
@@ -2064,6 +2314,21 @@ impl AcpServer {
                             other => {
                                 if let Dispatch::Request(ref req, _) = other {
                                     let m = req.method();
+                                    if m == SESSION_ATTACH_METHOD || m == SESSION_DETACH_METHOD {
+                                        Self::handle_session_attachment(&state, other, cx, epoch)
+                                            .await;
+                                        return Ok(());
+                                    }
+                                    if epoch.is_peer() {
+                                        if let Dispatch::Request(_, responder) = other {
+                                            let _ =
+                                                responder.respond_with_result(Err(AcpError::new(
+                                                    -32601,
+                                                    "extension not available to peer clients",
+                                                )));
+                                        }
+                                        return Ok(());
+                                    }
                                     if m == crate::workspace_files::WORKSPACE_LIST_DIR_METHOD
                                         || m == crate::workspace_files::WORKSPACE_READ_FILE_METHOD
                                     {
@@ -2203,7 +2468,11 @@ impl AcpServer {
                 .agent_capabilities(
                     AgentCapabilities::new()
                         .load_session(true)
-                        .session_capabilities(session_capabilities),
+                        .session_capabilities(session_capabilities)
+                        .meta(serde_json::Map::from_iter([(
+                            SESSION_ATTACH_CAPABILITY.to_string(),
+                            serde_json::json!({"version":1,"attach":SESSION_ATTACH_METHOD,"detach":SESSION_DETACH_METHOD,"sharing":"opt-in"}),
+                        )])),
                 )
                 .meta(meta),
         );
@@ -2826,6 +3095,10 @@ impl AcpServer {
         // session in the gap between its creation and its creator's first
         // prompt, and from then on receive (and answer) its approvals.
         state.connections.claim(&session.id.0, &epoch);
+        if epoch.is_peer() {
+            state.connections.share_session(&session.id.0, epoch.owner(), true).await;
+        }
+        state.connections.insert(session.id.0.clone(), epoch, connection.clone()).await;
 
         run_session_start_hook(&state.hooks, &DriftSessionId(session.id.0.clone()), "new").await;
 
@@ -3003,7 +3276,9 @@ impl AcpServer {
     ) {
         let raw_id: String = req.session_id.0.to_string();
 
-        if !Self::session_loadable(&state, &raw_id).await {
+        if !state.connections.permits(&raw_id, &epoch)
+            || !Self::session_loadable(&state, &raw_id).await
+        {
             let _ = responder.respond_with_error(AcpError::new(
                 -32602,
                 format!("session not found: {}", raw_id),
@@ -3020,12 +3295,31 @@ impl AcpServer {
         // `session/prompt` registered a connection, so a load-only/attach
         // client saw the replayed history and then nothing ever again
         // regardless of how much real activity followed.
-        state.connections.insert(raw_id.clone(), epoch, connection.clone()).await;
+        if !state.connections.insert(raw_id.clone(), epoch.clone(), connection.clone()).await {
+            let _ = responder
+                .respond_with_error(AcpError::new(-32602, "session not found or not accessible"));
+            return;
+        }
 
         let mode_state = Self::build_session_mode_state(&state, &raw_id).await;
         let meta = Self::build_session_metadata_meta(&state, &raw_id).await;
-        let _ =
-            responder.respond(LoadSessionResponse::new().modes(Some(mode_state)).meta(Some(meta)));
+        let replay_first = req
+            .meta
+            .as_ref()
+            .and_then(|meta| meta.get("cc.leafai/replayBeforeResponse"))
+            .and_then(serde_json::Value::as_bool)
+            == Some(true);
+        let response = LoadSessionResponse::new().modes(Some(mode_state)).meta(Some(meta));
+        // Preserve response-first behavior for existing clients; peer tools
+        // explicitly request a response after replay so history can be captured
+        // with a precise completion boundary, not a timeout heuristic.
+        if replay_first {
+            Self::replay_session_history(&state, &DriftSessionId(raw_id), &connection).await;
+            let _ = responder.respond(response);
+            Self::advertise_commands(&connection, req.session_id);
+            return;
+        }
+        let _ = responder.respond(response);
         Self::advertise_commands(&connection, req.session_id.clone());
 
         // Per ACP `session/load` semantics: stream the entire (not-yet-
@@ -3062,17 +3356,84 @@ impl AcpServer {
     ) {
         let raw_id: String = req.session_id.0.to_string();
         info!("Resuming session: {}", raw_id);
-        Self::ensure_session(&state, &raw_id).await;
+        let was_active =
+            state.session_manager.session_exists(&DriftSessionId(raw_id.clone())).await;
+        if !state.connections.permits(&raw_id, &epoch)
+            || !Self::session_loadable(&state, &raw_id).await
+        {
+            let _ = responder
+                .respond_with_error(AcpError::new(-32602, "session not found or not accessible"));
+            return;
+        }
+        Self::ensure_system_message(&state, &DriftSessionId(raw_id.clone())).await;
+        if !was_active {
+            run_session_start_hook(&state.hooks, &DriftSessionId(raw_id.clone()), "resume").await;
+        }
         // Register this connection for live `session/update` fan-out --
         // see `handle_load_session`'s matching comment for why a
         // resume-only client (never sending its own `session/prompt`) must
         // still be attached to receive another connection's live turns.
-        state.connections.insert(raw_id.clone(), epoch, connection.clone()).await;
+        if !state.connections.insert(raw_id.clone(), epoch.clone(), connection.clone()).await {
+            let _ = responder
+                .respond_with_error(AcpError::new(-32602, "session not found or not accessible"));
+            return;
+        }
         let mode_state = Self::build_session_mode_state(&state, &raw_id).await;
         let meta = Self::build_session_metadata_meta(&state, &raw_id).await;
         let _ = responder
             .respond(ResumeSessionResponse::new().modes(Some(mode_state)).meta(Some(meta)));
         Self::advertise_commands(&connection, req.session_id.clone());
+    }
+
+    /// The attachment extension is deliberately not a load/resume alias.
+    async fn handle_session_attachment(
+        state: &ServerState,
+        message: Dispatch,
+        connection: ConnectionTo<Client>,
+        epoch: ConnectionEpoch,
+    ) {
+        let Dispatch::Request(request, responder) = message else { return };
+        let attach = request.method() == SESSION_ATTACH_METHOD;
+        let result =
+            Self::session_attachment(state, request.params, connection, &epoch, attach).await;
+        if let Err(error) = responder.respond_with_result(result) {
+            tracing::warn!("session attachment response failed: {error}");
+        }
+    }
+
+    async fn session_attachment(
+        state: &ServerState,
+        params: serde_json::Value,
+        connection: ConnectionTo<Client>,
+        epoch: &ConnectionEpoch,
+        attach: bool,
+    ) -> Result<serde_json::Value, AcpError> {
+        let id = params
+            .get("sessionId")
+            .and_then(serde_json::Value::as_str)
+            .filter(|id| !id.trim().is_empty())
+            .ok_or_else(|| AcpError::invalid_params().data("sessionId is required"))?;
+        if !state.session_manager.session_exists(&DriftSessionId(id.to_string())).await
+            || !state.connections.shared_with(id, epoch)
+            || !state.connections.can_observe(id, epoch)
+        {
+            return Err(AcpError::new(-32602, "session is not active or not accessible"));
+        }
+        let (attached, detached, count) = if attach {
+            state.connections.enter_peer_mode(epoch).await;
+            let count =
+                state.connections.attach_observer(id, epoch, connection).await.ok_or_else(
+                    || AcpError::new(-32602, "session is not active or not accessible"),
+                )?;
+            (true, false, count)
+        } else {
+            let (removed, count) = state.connections.detach_session(id, epoch).await;
+            (false, removed, count)
+        };
+        let running =
+            state.cancellations.lock().await.get(id).is_some_and(|token| !token.is_cancelled());
+        Ok(serde_json::json!({"sessionId":id,"attached":attached,"detached":detached,
+            "running":running,"connectionCount":count}))
     }
 
     /// Handles session close request — persists final state and removes from memory.
@@ -3090,6 +3451,7 @@ impl AcpServer {
             tracing::warn!("Failed to close session {}: {}", session_id.0, e);
         }
         state.permissions.remove(&session_id.0).await;
+        state.connections.remove_session(&session_id.0).await;
         state.connections.approvals().forget(&session_id.0);
         state.provider_overrides.lock().await.remove(&session_id.0);
         let _ = responder.respond(CloseSessionResponse::new());
@@ -3138,6 +3500,7 @@ impl AcpServer {
         state: ServerState,
         req: ListSessionsRequest,
         responder: agent_client_protocol::Responder<ListSessionsResponse>,
+        epoch: ConnectionEpoch,
     ) {
         let process_cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
         // Always scan every project on disk, `cwd` filter or not: since
@@ -3149,70 +3512,98 @@ impl AcpServer {
         // (the old behavior) would silently miss it. The `cwd` filter
         // itself is applied below, per-entry, exactly as before; only the
         // scan's scope changes here.
-        let entries_result = state.session_manager.list_all_persisted_session_entries().await;
-        let sessions = match entries_result {
-            Ok(entries) => {
-                let mut infos = Vec::with_capacity(entries.len());
-                for entry in entries {
-                    // A session created before per-session cwd tracking
-                    // existed has no persisted cwd; the process cwd is the
-                    // same fallback `make_session_context` uses for such a
-                    // session's actual tool calls, so it's the least
-                    // surprising value to report here too.
-                    let session_cwd = entry
-                        .metadata
-                        .cwd
-                        .as_deref()
-                        .map(std::path::PathBuf::from)
-                        .unwrap_or_else(|| process_cwd.clone());
-
-                    if let Some(filter_cwd) = &req.cwd
-                        && &session_cwd != filter_cwd
-                    {
-                        continue;
-                    }
-
-                    let updated_at = entry
-                        .last_activity_at
-                        .map(|ts| ts.to_rfc3339())
-                        .unwrap_or_else(|| entry.metadata.created_at.clone());
-                    let effective_mode = state
-                        .permissions
-                        .effective_mode(&entry.metadata.id)
-                        .await
-                        .wire_id()
-                        .to_string();
-                    let mut meta = serde_json::Map::new();
-                    meta.insert(
-                        "createdAt".to_string(),
-                        serde_json::Value::String(entry.metadata.created_at.clone()),
-                    );
-                    meta.insert("messageCount".to_string(), serde_json::json!(entry.message_count));
-                    if let Some(ts) = entry.last_user_message_at {
-                        meta.insert(
-                            "lastUserMessageAt".to_string(),
-                            serde_json::Value::String(ts.to_rfc3339()),
-                        );
-                    }
-                    meta.insert(
-                        "effectiveMode".to_string(),
-                        serde_json::Value::String(effective_mode),
-                    );
-
-                    let session_id: SessionId = entry.metadata.id.into();
-                    infos.push(
-                        SessionInfo::new(session_id, session_cwd)
-                            .title(entry.metadata.name)
-                            .updated_at(updated_at)
-                            .meta(Some(meta)),
-                    );
-                }
-                infos
-            }
+        let mut entries = match state.session_manager.list_all_persisted_session_entries().await {
+            Ok(entries) => entries,
             Err(e) => {
                 tracing::warn!("Failed to list persisted sessions: {}", e);
                 Vec::new()
             }
+        };
+        let active_entries = state.session_manager.list_active_session_entries().await;
+        let active_ids: std::collections::HashSet<_> =
+            active_entries.iter().map(|entry| entry.metadata.id.clone()).collect();
+        let persisted_ids: std::collections::HashSet<_> =
+            entries.iter().map(|entry| entry.metadata.id.clone()).collect();
+        entries.extend(
+            active_entries.into_iter().filter(|entry| !persisted_ids.contains(&entry.metadata.id)),
+        );
+        let sessions = {
+            let mut infos = Vec::with_capacity(entries.len());
+            for entry in entries {
+                if !state.connections.permits(&entry.metadata.id, &epoch) {
+                    continue;
+                }
+                // A session created before per-session cwd tracking
+                // existed has no persisted cwd; the process cwd is the
+                // same fallback `make_session_context` uses for such a
+                // session's actual tool calls, so it's the least
+                // surprising value to report here too.
+                let session_cwd = entry
+                    .metadata
+                    .cwd
+                    .as_deref()
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_else(|| process_cwd.clone());
+
+                if let Some(filter_cwd) = &req.cwd
+                    && &session_cwd != filter_cwd
+                {
+                    continue;
+                }
+
+                let updated_at = entry
+                    .last_activity_at
+                    .map(|ts| ts.to_rfc3339())
+                    .unwrap_or_else(|| entry.metadata.created_at.clone());
+                let effective_mode = state
+                    .permissions
+                    .effective_mode(&entry.metadata.id)
+                    .await
+                    .wire_id()
+                    .to_string();
+                let mut meta = serde_json::Map::new();
+                meta.insert(
+                    "createdAt".to_string(),
+                    serde_json::Value::String(entry.metadata.created_at.clone()),
+                );
+                meta.insert("messageCount".to_string(), serde_json::json!(entry.message_count));
+                if let Some(ts) = entry.last_user_message_at {
+                    meta.insert(
+                        "lastUserMessageAt".to_string(),
+                        serde_json::Value::String(ts.to_rfc3339()),
+                    );
+                }
+                meta.insert("effectiveMode".to_string(), serde_json::Value::String(effective_mode));
+
+                let active = active_ids.contains(&entry.metadata.id);
+                let running = state
+                    .cancellations
+                    .lock()
+                    .await
+                    .get(&entry.metadata.id)
+                    .is_some_and(|t| !t.is_cancelled());
+                let connection_count = if active {
+                    state.connections.connection_count(&entry.metadata.id).await
+                } else {
+                    0
+                };
+                meta.insert(
+                    "shared".into(),
+                    serde_json::json!(state.connections.shared_with(&entry.metadata.id, &epoch)),
+                );
+                meta.insert("active".into(), serde_json::json!(active));
+                meta.insert("running".into(), serde_json::json!(running));
+                meta.insert("connectionCount".into(), serde_json::json!(connection_count));
+
+                let session_id: SessionId = entry.metadata.id.into();
+                infos.push(
+                    SessionInfo::new(session_id, session_cwd)
+                        .title(entry.metadata.name)
+                        .updated_at(updated_at)
+                        .meta(Some(meta)),
+                );
+            }
+            infos
         };
         let _ = responder.respond(ListSessionsResponse::new(sessions));
     }
@@ -3240,10 +3631,12 @@ impl AcpServer {
         }
         state.session_manager.cancel_all_background_tasks(&session_id).await;
         state.permissions.remove(&session_id.0).await;
+        state.connections.remove_session(&session_id.0).await;
         state.connections.approvals().forget(&session_id.0);
         state.provider_overrides.lock().await.remove(&session_id.0);
         match state.session_manager.delete_persisted_session(&session_id).await {
             Ok(()) => {
+                state.connections.share_session(&session_id.0, None, false).await;
                 let _ = responder.respond(DeleteSessionResponse::new());
             }
             Err(e) => {
@@ -3442,6 +3835,19 @@ impl AcpServer {
         debug!("Received prompt request for session: {}", raw_id);
 
         let session_id = DriftSessionId(raw_id.clone());
+        let depth = crate::agent_conn::depth_from_meta(req.meta.as_ref());
+        if depth > 0 {
+            state.connections.enter_peer_mode(&epoch).await;
+        }
+        if !state.connections.permits(&raw_id, &epoch)
+            || (epoch.is_peer() && !Self::session_loadable(&state, &raw_id).await)
+        {
+            let _ = responder
+                .respond_with_error(AcpError::new(-32602, "session not found or not accessible"));
+            return;
+        }
+        let depth = if epoch.is_peer() { depth.max(1) } else { depth };
+        let _brother_depth = crate::agent_conn::BrotherDepthGuard::enter(&raw_id, depth);
 
         // Remember this connection for the session so a background task
         // started outside this handler's scope (schedule_wakeup's deferred
@@ -3450,7 +3856,11 @@ impl AcpServer {
         // entries once the WebSocket connection closes, without disturbing
         // one a newer connection may have since inserted for the same
         // session id (see [`ConnectionRegistry`]'s doc comment).
-        state.connections.insert(raw_id.clone(), epoch, connection.clone()).await;
+        if !state.connections.insert(raw_id.clone(), epoch.clone(), connection.clone()).await {
+            let _ = responder
+                .respond_with_error(AcpError::new(-32602, "session not found or not accessible"));
+            return;
+        }
 
         // Wire up the session-scope memory path unconditionally, before the
         // session-exists branch below: `MemoryBinding`'s session-scope
@@ -3640,7 +4050,28 @@ impl AcpServer {
         if plugin_prompt_override.is_none()
             && let Some(parsed) = crate::slash::parse_slash(&raw_prompt_text)
         {
+            let peer_command = raw_prompt_text.split_whitespace().next() == Some("/peer");
             let reply = match parsed {
+                Ok(crate::slash::SlashCommand::Peer(_)) if epoch.is_peer() => {
+                    "Peer management slash commands are only available to direct users.".to_string()
+                }
+                Ok(crate::slash::SlashCommand::Peer(cmd)) => {
+                    let prompter = crate::acp_permission::AcpUserPrompter::new(
+                        raw_id.clone(),
+                        state.connections.approvals().clone(),
+                    );
+                    crate::peer_slash::render(
+                        crate::peer_slash::execute_local(
+                            &state,
+                            &raw_id,
+                            epoch.owner(),
+                            cmd,
+                            Some(&prompter),
+                        )
+                        .await,
+                        true,
+                    )
+                }
                 Ok(cmd) => {
                     crate::slash::dispatch(
                         &state,
@@ -3653,14 +4084,15 @@ impl AcpServer {
                 }
                 Err(usage) => usage,
             };
-            broadcast_session_update(
-                &state,
-                &raw_id,
-                SessionUpdate::AgentMessageChunk(ContentChunk::new(create_text_content_block(
-                    reply,
-                ))),
-            )
-            .await;
+            let update = SessionUpdate::AgentMessageChunk(ContentChunk::new(
+                create_text_content_block(reply),
+            ));
+            if peer_command {
+                let _ = connection
+                    .send_notification(SessionNotification::new(req.session_id.clone(), update));
+            } else {
+                broadcast_session_update(&state, &raw_id, update).await;
+            }
             let _ = responder.respond(PromptResponse::new(StopReason::EndTurn));
             return;
         }
@@ -5730,6 +6162,56 @@ impl AcpServer {
                     }),
                     is_error: false,
                     id: tc.id.clone(),
+                }
+            }
+            n if n == drift_tools::AGENT_PEERS_TOOL_NAME => {
+                match crate::agent_conn::list_peers().await {
+                    Ok(content) => ToolResult {
+                        name: tc.name.clone(),
+                        content,
+                        is_error: false,
+                        id: tc.id.clone(),
+                    },
+                    Err(error) => err_result(error),
+                }
+            }
+            n if n == drift_tools::AGENT_OPEN_TOOL_NAME => {
+                let draft = match crate::agent_peers::PeerDraft::from_tool_args(&tc.arguments) {
+                    Ok(draft) => draft,
+                    Err(error) => return err_result(error.to_string()),
+                };
+                let prompter = user_prompter.as_ref().map(|p| p.as_ref());
+                match crate::agent_conn::open_peer(&session_id.0, draft, prompter).await {
+                    Ok(content) => ToolResult {
+                        name: tc.name.clone(),
+                        content,
+                        is_error: false,
+                        id: tc.id.clone(),
+                    },
+                    Err(error) => err_result(error),
+                }
+            }
+            n if n == drift_tools::AGENT_TALK_TOOL_NAME => {
+                match crate::agent_conn::talk(&tc.arguments).await {
+                    Ok(content) => ToolResult {
+                        name: tc.name.clone(),
+                        content,
+                        is_error: false,
+                        id: tc.id.clone(),
+                    },
+                    Err(error) => err_result(error),
+                }
+            }
+            n if n == drift_tools::AGENT_CLOSE_TOOL_NAME => {
+                let key = tc.arguments.get("agent_key").and_then(|v| v.as_str()).unwrap_or("");
+                match crate::agent_conn::close_peer(key).await {
+                    Ok(content) => ToolResult {
+                        name: tc.name.clone(),
+                        content,
+                        is_error: false,
+                        id: tc.id.clone(),
+                    },
+                    Err(error) => err_result(error),
                 }
             }
             _ => err_result(format!("not a special tool: {}", tc.name)),
@@ -8178,6 +8660,46 @@ impl AcpServer {
                 delegation_check_schema,
                 |_input| Ok(serde_json::json!({ "note": "intercepted" }).to_string()),
             ));
+        }
+        if filter.is_none_or(|names| names.iter().any(|n| n == drift_tools::AGENT_PEERS_TOOL_NAME))
+        {
+            let agent_peers_schema: schemars::Schema =
+                serde_json::from_value(drift_tools::agent_peers_tool_schema())
+                    .expect("agent_peers schema is valid");
+            tool_list.add_tool(drift_provider::create_aisdk_tool(
+                drift_tools::AGENT_PEERS_TOOL_NAME.to_string(),
+                drift_tools::agent_peers_tool_description().to_string(),
+                agent_peers_schema,
+                |_input| Ok(serde_json::json!({ "note": "intercepted" }).to_string()),
+            ));
+        }
+        for (name, description, schema) in [
+            (
+                drift_tools::AGENT_OPEN_TOOL_NAME,
+                drift_tools::agent_open_tool_description(),
+                drift_tools::agent_open_tool_schema(),
+            ),
+            (
+                drift_tools::AGENT_TALK_TOOL_NAME,
+                drift_tools::agent_talk_tool_description(),
+                drift_tools::agent_talk_tool_schema(),
+            ),
+            (
+                drift_tools::AGENT_CLOSE_TOOL_NAME,
+                drift_tools::agent_close_tool_description(),
+                drift_tools::agent_close_tool_schema(),
+            ),
+        ] {
+            if filter.is_none_or(|names| names.iter().any(|n| n == name)) {
+                let schema: schemars::Schema =
+                    serde_json::from_value(schema).expect("agent tool schema is valid");
+                tool_list.add_tool(drift_provider::create_aisdk_tool(
+                    name.to_string(),
+                    description.to_string(),
+                    schema,
+                    |_input| Ok(serde_json::json!({ "note": "intercepted" }).to_string()),
+                ));
+            }
         }
         // A tool the policy forbids is not even offered, so the model does not waste turns on
         // it. This is courtesy, not the control: see `policy_refusal` for the check that holds.

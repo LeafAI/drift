@@ -665,6 +665,14 @@ pub const DELEGATE_TOOL_NAME: &str = "delegate";
 pub const DELEGATION_CHECK_TOOL_NAME: &str = "delegation_check";
 /// Tool name surfaced to the LLM for running a script that composes other tool calls.
 pub const CODE_EXEC_TOOL_NAME: &str = "code_exec";
+/// Tool name for listing remembered outbound ACP peers. See `docs/agent-peers.md`.
+pub const AGENT_PEERS_TOOL_NAME: &str = "agent_peers";
+/// Not offered to the model until the dial exists. The schema is fixed now.
+pub const AGENT_OPEN_TOOL_NAME: &str = "agent_open";
+/// Not offered to the model until the dial exists. The schema is fixed now.
+pub const AGENT_TALK_TOOL_NAME: &str = "agent_talk";
+/// Not offered to the model until the dial exists. The schema is fixed now.
+pub const AGENT_CLOSE_TOOL_NAME: &str = "agent_close";
 
 /// True for tools intercepted in the loop rather than run through the normal
 /// synchronous `ToolRegistry` dispatch path. Most of these (`ask_user`,
@@ -684,6 +692,10 @@ pub fn is_special_tool(name: &str) -> bool {
         || name == DELEGATE_TOOL_NAME
         || name == DELEGATION_CHECK_TOOL_NAME
         || name == CODE_EXEC_TOOL_NAME
+        || name == AGENT_PEERS_TOOL_NAME
+        || name == AGENT_OPEN_TOOL_NAME
+        || name == AGENT_TALK_TOOL_NAME
+        || name == AGENT_CLOSE_TOOL_NAME
 }
 
 pub fn compact_tool_description() -> &'static str {
@@ -889,6 +901,95 @@ pub fn delegation_check_tool_schema() -> serde_json::Value {
             }
         },
         "required": ["id"],
+        "additionalProperties": false
+    })
+}
+
+pub fn agent_peers_tool_description() -> &'static str {
+    "List remembered outbound ACP peers. Each entry has agent_key, description, \
+     address, port, tls, auth, last_used, and connected, attached_sessions, and negotiated capabilities when connected. Credentials are never \
+     included. Takes no arguments."
+}
+
+pub fn agent_peers_tool_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+    })
+}
+
+pub fn agent_open_tool_description() -> &'static str {
+    "Open an ACP connection to another drift at address and port. auth is \
+     token, password, google, github, or gitlab. The user authenticates in \
+     the client; do not ask for, accept, or repeat a secret. description is \
+     a short label, never a credential. Initializes ACP and returns agent_key; never creates a session."
+}
+
+pub fn agent_open_tool_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "properties": {
+            "address": {
+                "type": "string",
+                "description": "Hostname or IP. No scheme, userinfo, or path. Wrap IPv6 in brackets."
+            },
+            "port": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 65535
+            },
+            "auth": {
+                "type": "string",
+                "enum": ["token", "password", "google", "github", "gitlab"]
+            },
+            "tls": {
+                "type": "boolean",
+                "description": "Use wss. Defaults off for loopback and on otherwise."
+            },
+            "description": {
+                "type": "string",
+                "description": "Short label for this peer. Do not put a secret here."
+            }
+        },
+        "required": ["address", "port", "auth"],
+        "additionalProperties": false
+    })
+}
+
+pub fn agent_talk_tool_description() -> &'static str {
+    "Operate remote ACP sessions using agent_key from agent_open. List sessions (Drift reports active, running and connectionCount), create with a remote cwd, attach/detach a live session without restoring or replaying it (Drift ACP extensions _cc.leafai/session/attach and _cc.leafai/session/detach), resume/load by session_id, prompt, cancel, close or permanently delete. Prompt automatically attaches an active session or resumes a persisted session; never creates one. Explicit attach requires an already active session and detach leaves it running. Omit action only for prompt. Use agent_open to reconnect. Never pass credentials."
+}
+
+pub fn agent_talk_tool_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "properties": {
+            "agent_key": {"type":"string"},
+            "action": {"type":"string","enum":["list","new","attach","detach","resume","load","prompt","cancel","close","delete"],"description":"attach/detach use Drift ACP extensions and do not restore, replay, close or cancel the session. resume restores if needed; load replays history."},
+            "session_id": {"type":"string","description":"Required for attach, detach, resume, load, prompt, cancel, close and delete; use sessionId from list or session_id from new."},
+            "cwd": {"type":"string","description":"Remote absolute working directory; required for new, optional exact filter for list."},
+            "cursor": {"type":"string","description":"Optional pagination cursor for list."},
+            "state": {"type":"string","enum":["all","active","running"],"description":"Optional list filter; active includes idle in-memory sessions. Runtime metadata requires Drift."},
+            "prompt": {"type":"string","description":"Required for prompt; action may be omitted."}
+        },
+        "required": ["agent_key"],
+        "additionalProperties": false
+    })
+}
+
+pub fn agent_close_tool_description() -> &'static str {
+    "Close the live connection for agent_key and drop any in-memory credential. \
+     The remembered peer, OAuth refresh token and remote sessions are kept."
+}
+
+pub fn agent_close_tool_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "properties": {
+            "agent_key": { "type": "string" }
+        },
+        "required": ["agent_key"],
         "additionalProperties": false
     })
 }
@@ -1984,6 +2085,10 @@ mod schema_tests {
         assert!(is_special_tool("web_crawl"));
         assert!(is_special_tool("delegate"));
         assert!(is_special_tool("delegation_check"));
+        assert!(is_special_tool("agent_peers"));
+        assert!(is_special_tool("agent_open"));
+        assert!(is_special_tool("agent_talk"));
+        assert!(is_special_tool("agent_close"));
         assert!(!is_special_tool("file_read"));
     }
 
@@ -2014,6 +2119,42 @@ mod schema_tests {
     #[test]
     fn delegate_tool_name_constant_matches_schema_use() {
         assert_eq!(DELEGATE_TOOL_NAME, "delegate");
+    }
+
+    #[test]
+    fn agent_talk_advertises_session_attachment_extension() {
+        let schema = agent_talk_tool_schema();
+        let actions = schema["properties"]["action"]["enum"].as_array().unwrap();
+        assert!(actions.iter().any(|value| value == "attach"));
+        assert!(actions.iter().any(|value| value == "detach"));
+        assert_eq!(
+            schema["properties"]["state"]["enum"],
+            serde_json::json!(["all", "active", "running"])
+        );
+        assert!(agent_talk_tool_description().contains("_cc.leafai/session/attach"));
+        assert!(agent_talk_tool_description().contains("_cc.leafai/session/detach"));
+    }
+
+    #[test]
+    fn agent_tool_schemas_do_not_accept_credentials() {
+        let banned = ["token", "password", "secret", "refresh_token", "cookie", "authorization"];
+        for schema in [
+            agent_open_tool_schema(),
+            agent_talk_tool_schema(),
+            agent_close_tool_schema(),
+            agent_peers_tool_schema(),
+        ] {
+            let props = schema["properties"].as_object().cloned().unwrap_or_default();
+            for name in banned {
+                assert!(!props.contains_key(name), "{name} in {schema}");
+            }
+        }
+        let schema = agent_open_tool_schema();
+        let required = schema["required"].as_array().unwrap();
+        assert!(required.iter().any(|v| v == "address"));
+        assert!(required.iter().any(|v| v == "port"));
+        assert!(required.iter().any(|v| v == "auth"));
+        assert_eq!(agent_peers_tool_schema()["additionalProperties"], false);
     }
 
     #[test]

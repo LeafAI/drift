@@ -274,6 +274,20 @@ where
         }
     }
 
+    /// Detach this channel from just one session, leaving its other
+    /// subscriptions and approvals alone.
+    pub fn detach_session(&self, session: &str, id: ChannelId) {
+        let mut map = self.lock();
+        if let Some(state) = map.get_mut(session) {
+            state.channels.retain(|c| c.id != id);
+            for p in &mut state.pending {
+                if p.recipients.remove(&id) {
+                    p.wake.notify_one();
+                }
+            }
+        }
+    }
+
     /// Asks the owner's channels and returns the first answer.
     ///
     /// Dropping the returned future (the turn was cancelled) withdraws the

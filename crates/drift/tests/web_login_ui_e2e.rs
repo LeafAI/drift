@@ -201,7 +201,7 @@ macro_rules! browser_test {
 
 browser_test!(the_page_shows_only_a_sign_in_form_until_login_succeeds, |chrome| {
     let r = rig("hi", &[], &[]).await;
-    let url = format!("http://{}/", r.addr);
+    let url = format!("http://{}/app", r.addr);
     tokio::task::spawn_blocking(move || {
         let (browser, _p) = launch(chrome);
         let tab = open(&browser, &url);
@@ -238,7 +238,7 @@ browser_test!(the_page_shows_only_a_sign_in_form_until_login_succeeds, |chrome| 
 
 browser_test!(a_wrong_password_is_refused_and_cleared_and_the_right_one_then_works, |chrome| {
     let r = rig("hi", &[], &[]).await;
-    let url = format!("http://{}/", r.addr);
+    let url = format!("http://{}/app", r.addr);
     tokio::task::spawn_blocking(move || {
         let (browser, _p) = launch(chrome);
         let tab = open(&browser, &url);
@@ -272,7 +272,7 @@ browser_test!(a_wrong_password_is_refused_and_cleared_and_the_right_one_then_wor
 
 browser_test!(repeated_failures_are_throttled_with_a_visible_countdown, |chrome| {
     let r = rig("hi", &["max_login_failures: 2", "base_lockout_seconds: 4"], &[]).await;
-    let url = format!("http://{}/", r.addr);
+    let url = format!("http://{}/app", r.addr);
     tokio::task::spawn_blocking(move || {
         let (browser, _p) = launch(chrome);
         let tab = open(&browser, &url);
@@ -313,7 +313,7 @@ fn sign_in_again(tab: &Tab, password: &str) {
 
 browser_test!(signing_out_returns_to_the_form_and_leaves_nothing_of_the_conversation, |chrome| {
     let r = rig("PRIVATE-REPLY-TEXT", &[], &[]).await;
-    let url = format!("http://{}/", r.addr);
+    let url = format!("http://{}/app", r.addr);
     tokio::task::spawn_blocking(move || {
         let (browser, _p) = launch(chrome);
         let tab = open(&browser, &url);
@@ -329,7 +329,7 @@ browser_test!(signing_out_returns_to_the_form_and_leaves_nothing_of_the_conversa
 
         // Whatever the window size, the button must be what a click at its centre hits.
         assert_eq!(
-            js(&tab, "(() => { const b = document.querySelector('button.signout'); const r = b.getBoundingClientRect(); return document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2) === b; })()"),
+            js(&tab, "(() => { const b = document.querySelector('button.signout'); const r = b.getBoundingClientRect(); return b.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2)); })()"),
             json!(true),
             "the sign-out button is covered by something else"
         );
@@ -351,7 +351,7 @@ browser_test!(signing_out_returns_to_the_form_and_leaves_nothing_of_the_conversa
 
 browser_test!(an_idle_login_expires_and_the_page_asks_again_without_a_reconnect_loop, |chrome| {
     let r = rig("hi", &["session_idle_seconds: 2"], &[("DRIFT_WS_FAST_KEEPALIVE", "1")]).await;
-    let url = format!("http://{}/", r.addr);
+    let url = format!("http://{}/app", r.addr);
     tokio::task::spawn_blocking(move || {
         let (browser, _p) = launch(chrome);
         let tab = open(&browser, &url);
@@ -416,7 +416,7 @@ browser_test!(a_server_without_login_never_shows_the_form_or_a_sign_out_button, 
         assert!(Instant::now() < deadline, "server never came up");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    let url = format!("http://{addr}/");
+    let url = format!("http://{addr}/app");
     tokio::task::spawn_blocking(move || {
         let (browser, _p) = launch(chrome);
         let tab = open(&browser, &url);
@@ -427,4 +427,139 @@ browser_test!(a_server_without_login_never_shows_the_form_or_a_sign_out_button, 
     })
     .await
     .unwrap();
+});
+
+// A real browser follows a cross-site authorization redirect, returns the
+// state cookie on a top-level navigation, and opens the authenticated UI.
+browser_test!(gitlab_oauth_browser_callback_opens_authenticated_app, |chrome| {
+    use wiremock::matchers::header;
+    let mock = MockServer::start().await;
+    let home = TempDir::new().unwrap();
+    let addr = format!("127.0.0.1:{}", free_port().await);
+    let origin = format!("http://{addr}");
+    // localhost is a different browser site from the numeric loopback host.
+    let provider = mock.uri().replace("127.0.0.1", "localhost");
+    let dir = home.path().join(".drift");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("config.yaml"), format!(
+        "default_provider: mock\nproviders:\n  mock:\n    type: openai-compatible\n    model: m\n    api_key: k\n    base_url: {}\nweb:\n  auth:\n    oauth:\n      public_url: {origin}\n      gitlab:\n        base_url: {provider}\n        client_id: browser-test\n        client_secret: fake-secret\n        users:\n          '42': alice\n",
+        mock.uri()
+    )).unwrap();
+    Mock::given(method("GET"))
+        .and(path("/oauth/authorize"))
+        .respond_with(|r: &wiremock::Request| {
+            let q: std::collections::HashMap<_, _> = r.url.query_pairs().collect();
+            let mut callback = reqwest::Url::parse(&q["redirect_uri"]).unwrap();
+            callback
+                .query_pairs_mut()
+                .append_pair("state", &q["state"])
+                .append_pair("code", "browser-code");
+            ResponseTemplate::new(302).insert_header("Location", callback.as_str())
+        })
+        .expect(1)
+        .mount(&mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token":"provider-access", "refresh_token":"provider-refresh"
+        })))
+        .expect(1)
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v4/user"))
+        .and(header("authorization", "Bearer provider-access"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id":42})))
+        .expect(1)
+        .mount(&mock)
+        .await;
+    let _server = Command::new(env!("CARGO_BIN_EXE_drift"))
+        .args(["--log-level", "error", "acp", "--loop", "__e2e_none__", "--listen", &addr])
+        .current_dir(home.path())
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while reqwest::get(format!("{origin}/status")).await.is_err() {
+        assert!(Instant::now() < deadline, "server never came up");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::task::spawn_blocking(move || {
+        let (browser, _p) = launch(chrome);
+        let tab = open(&browser, &origin);
+        wait_for(
+            &tab,
+            "public home",
+            "document.querySelector('h1')?.textContent.includes('Your workspace.')",
+        );
+        tab.wait_for_element("a.primary-button[href='/app']").unwrap().click().unwrap();
+        wait_for(
+            &tab,
+            "the configured GitLab option",
+            "!!document.querySelector('a[data-provider=gitlab]')",
+        );
+        assert_eq!(js(&tab, "document.querySelectorAll('a.oauth-button').length"), json!(1));
+        assert_eq!(js(&tab, "!!document.querySelector('input[type=password]')"), json!(false));
+        tab.wait_for_element("a[data-provider=gitlab]").unwrap().click().unwrap();
+        wait_for(&tab, "the authenticated app after OAuth", APP);
+        assert_eq!(js(&tab, FORM), json!(false));
+        assert_eq!(js(&tab, "location.pathname"), json!("/app"));
+        assert_eq!(js(&tab, "location.search"), json!(""));
+        assert_eq!(js(&tab, "document.cookie"), json!(""));
+    })
+    .await
+    .unwrap();
+    mock.verify().await;
+});
+
+browser_test!(mixed_sign_in_displays_all_configured_methods, |chrome| {
+    let r = rig(
+        "ready",
+        &[
+            "oauth:",
+            "  public_url: https://drift.example",
+            "  google:",
+            "    client_id: fake-google",
+            "    client_secret: fake-google-secret",
+            "    users: {'google-sub': alice}",
+            "  github:",
+            "    client_id: fake-github",
+            "    client_secret: fake-github-secret",
+            "    users: {'42': alice}",
+            "  gitlab:",
+            "    client_id: fake-gitlab",
+            "    client_secret: fake-gitlab-secret",
+            "    users: {'42': alice}",
+        ],
+        &[],
+    )
+    .await;
+    let origin = format!("http://{}", r.addr);
+    tokio::task::spawn_blocking(move || {
+        let (browser, _p) = launch(chrome);
+        let tab = open(&browser, &origin);
+        wait_for(&tab, "home heading", "document.querySelector('h1')?.textContent.includes('Your workspace.')");
+        assert_eq!(js(&tab, "document.querySelectorAll('form').length"), json!(0));
+        assert_eq!(js(&tab, "document.documentElement.scrollWidth <= innerWidth"), json!(true));
+        tab.wait_for_element("a.nav-button[href='/app']").unwrap().click().unwrap();
+        wait_for(&tab, "all configured OAuth providers and local form", "document.querySelectorAll('a.oauth-button').length === 3 && !!document.querySelector('input[type=password]')");
+        assert_eq!(js(&tab, "Array.from(document.querySelectorAll('a.oauth-button')).map(a=>a.getAttribute('href')).join('|')"),json!("/auth/oauth/google/start|/auth/oauth/github/start|/auth/oauth/gitlab/start"));
+        assert_eq!(js(&tab, "document.body.innerText.includes('fake-google-secret')"), json!(false));
+        assert_eq!(js(&tab, "document.documentElement.scrollWidth <= innerWidth"), json!(true));
+        tab.set_bounds(headless_chrome::types::Bounds::Normal {
+            left: None, top: None, width: Some(400.0), height: Some(850.0)
+        }).unwrap();
+        wait_for(&tab, "mobile viewport", "innerWidth <= 500");
+        assert_eq!(js(&tab, "document.documentElement.scrollWidth <= innerWidth"), json!(true));
+        tab.navigate_to(&origin).unwrap();
+        wait_for(&tab, "mobile landing page", "!!document.querySelector('.hero')");
+        assert_eq!(js(&tab, "document.documentElement.scrollWidth <= innerWidth"), json!(true));
+
+    }).await.unwrap();
 });

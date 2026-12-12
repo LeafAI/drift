@@ -25,6 +25,10 @@ pub enum PromptRequest {
     Permission { header: String, args_line: String, reply: oneshot::Sender<PromptDecision> },
     /// A mid-turn `ask_user` question with numbered options.
     Question { question: String, options: Vec<String>, reply: oneshot::Sender<Option<UserAnswer>> },
+    /// A browser callback, not a keyboard question. Never read stdin.
+    ExternalAuth { message: String },
+    /// A credential. The printer must not echo it and must not log the reply.
+    Secret { purpose: String, reply: oneshot::Sender<Option<String>> },
 }
 
 /// Reads one line from stdin on a blocking thread, trimmed. Returns an empty
@@ -122,6 +126,59 @@ impl UserPrompter for TerminalUserPrompter {
         }
         reply_rx.await.ok().flatten()
     }
+
+    async fn wait_for_external_auth(&self, message: &str) {
+        if self.tx.send(PromptRequest::ExternalAuth { message: message.to_string() }).is_ok() {
+            std::future::pending::<()>().await;
+        }
+    }
+
+    async fn ask_secret(&self, purpose: &str) -> Option<String> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let request = PromptRequest::Secret { purpose: purpose.to_string(), reply: reply_tx };
+        if self.tx.send(request).is_err() {
+            return None;
+        }
+        let secret = reply_rx.await.ok().flatten()?;
+        let secret = secret.trim().to_string();
+        if secret.is_empty() { None } else { Some(secret) }
+    }
+}
+
+struct EchoGuard {
+    saved: Option<libc::termios>,
+}
+
+impl EchoGuard {
+    fn suppress() -> Self {
+        let mut saved = std::mem::MaybeUninit::<libc::termios>::uninit();
+        let rc = unsafe { libc::tcgetattr(0, saved.as_mut_ptr()) };
+        if rc != 0 {
+            return Self { saved: None };
+        }
+        let saved = unsafe { saved.assume_init() };
+        let mut quiet = saved;
+        quiet.c_lflag &= !libc::ECHO;
+        unsafe {
+            libc::tcsetattr(0, libc::TCSANOW, &quiet);
+        }
+        Self { saved: Some(saved) }
+    }
+}
+
+impl Drop for EchoGuard {
+    fn drop(&mut self) {
+        if let Some(saved) = self.saved {
+            unsafe {
+                libc::tcsetattr(0, libc::TCSANOW, &saved);
+            }
+        }
+    }
+}
+
+pub(crate) fn read_secret_blocking() -> String {
+    let _guard = EchoGuard::suppress();
+    read_line_blocking()
 }
 
 #[cfg(test)]
@@ -186,7 +243,11 @@ mod tests {
                 assert!(header.contains("shell_exec"));
                 let _ = reply.send(PromptDecision::AllowOnce);
             }
-            PromptRequest::Question { .. } => panic!("expected a Permission request"),
+            PromptRequest::Question { .. }
+            | PromptRequest::Secret { .. }
+            | PromptRequest::ExternalAuth { .. } => {
+                panic!("expected a Permission request")
+            }
         }
         assert_eq!(handle.await.unwrap(), PromptDecision::AllowOnce);
     }
@@ -202,7 +263,11 @@ mod tests {
         let handle = tokio::spawn(async move { prompter.ask(&call, &perm).await });
         match rx.recv().await.expect("request sent") {
             PromptRequest::Permission { reply, .. } => drop(reply),
-            PromptRequest::Question { .. } => panic!("expected a Permission request"),
+            PromptRequest::Question { .. }
+            | PromptRequest::Secret { .. }
+            | PromptRequest::ExternalAuth { .. } => {
+                panic!("expected a Permission request")
+            }
         }
         assert_eq!(handle.await.unwrap(), PromptDecision::RejectOnce(None));
     }
@@ -221,12 +286,32 @@ mod tests {
                 assert_eq!(got, options);
                 let _ = reply.send(Some(UserAnswer { label: "Clear".to_string(), extra: None }));
             }
-            PromptRequest::Permission { .. } => panic!("expected a Question request"),
+            PromptRequest::Permission { .. }
+            | PromptRequest::Secret { .. }
+            | PromptRequest::ExternalAuth { .. } => {
+                panic!("expected a Question request")
+            }
         }
         assert_eq!(
             handle.await.unwrap(),
             Some(UserAnswer { label: "Clear".to_string(), extra: None })
         );
+    }
+
+    #[tokio::test]
+    async fn external_auth_does_not_ask_for_a_keyboard_reply() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let prompter = TerminalUserPrompter::new(tx);
+        let handle = tokio::spawn(async move {
+            prompter.wait_for_external_auth("Open browser").await;
+        });
+        match rx.recv().await.unwrap() {
+            PromptRequest::ExternalAuth { message } => assert_eq!(message, "Open browser"),
+            _ => panic!("expected non-blocking browser notice"),
+        }
+        assert!(!handle.is_finished());
+        handle.abort();
+        assert!(handle.await.unwrap_err().is_cancelled());
     }
 
     #[test]
