@@ -145,6 +145,9 @@ pub enum SlashCommand {
     Nudge(NudgeCommand),
     /// `/cancel` — cancel the turn currently in flight, if any.
     Cancel,
+    Insert {
+        text: String,
+    },
     Prompt {
         id: String,
         text: String,
@@ -393,6 +396,11 @@ pub fn parse_slash(text: &str) -> Option<Result<SlashCommand, String>> {
         },
         "help" => Some(Ok(SlashCommand::Help)),
         "cancel" | "abort" => Some(Ok(SlashCommand::Cancel)),
+        "insert" => Some(if args.trim().is_empty() {
+            Err("Usage: /insert <message>".into())
+        } else {
+            Ok(SlashCommand::Insert { text: args.trim().into() })
+        }),
         "prompt" => {
             let args = args.trim_start();
             let split = args.find(char::is_whitespace).unwrap_or(args.len());
@@ -629,6 +637,8 @@ pub fn command_specs() -> Vec<AvailableCommand> {
             "[off | {429|plan-not-empty[:sec]} <prompt>]",
         ))),
         AvailableCommand::new("abort", "Abort the current turn; pending prompts remain queued."),
+        AvailableCommand::new("insert","Abort the active turn and insert a literal prompt at the head of the queue.")
+            .input(AvailableCommandInput::Unstructured(UnstructuredCommandInput::new("<message>"))),
         AvailableCommand::new("prompt","Queue a message to another accessible local session.")
             .input(AvailableCommandInput::Unstructured(UnstructuredCommandInput::new("<session_id> <message>"))),
         AvailableCommand::new("queue", "List or remove pending session prompts.")
@@ -639,8 +649,7 @@ pub fn command_specs() -> Vec<AvailableCommand> {
         ),
         AvailableCommand::new(
             "input",
-            "Use a process's stdout as your input: each line it prints queues a new \
-             turn.",
+            "Use a process's stdout as your input: each line aborts the active turn and inserts a prompt at the head of the queue.",
         )
         .input(AvailableCommandInput::Unstructured(UnstructuredCommandInput::new(
             "[<cmd> [argv...] | stop [<id>|<cmd>]]",
@@ -709,8 +718,8 @@ const HELP_GROUPS: &[(&str, &[&str])] = &[
     (
         "Workflow Control",
         &[
-            "nudge", "abort", "prompt", "queue", "cancel", "task", "input", "plan", "metadata",
-            "mode", "delegate",
+            "nudge", "abort", "insert", "prompt", "queue", "cancel", "task", "input", "plan",
+            "metadata", "mode", "delegate",
         ],
     ),
     ("Plugins", &["skill:<plugin>:<skill>", "cmd:<plugin>:<command>", "agent:<plugin>:<agent>"]),
@@ -1110,6 +1119,9 @@ pub async fn dispatch(
             // signal the token registered for the in-flight turn, which the
             // turn's `tokio::select!` is awaiting. Dropping the turn future
             // aborts the provider call and any queued tool execution.
+            if state.connections.prompts.abort(&session_id.0) {
+                return "Turn cancelled.".to_string();
+            }
             let token = state.cancellations.lock().await.get(&session_id.0).cloned();
             match token {
                 Some(token) => {
@@ -1117,6 +1129,22 @@ pub async fn dispatch(
                     "Turn cancelled.".to_string()
                 }
                 None => "No turn in progress.".to_string(),
+            }
+        }
+        SlashCommand::Insert { text } => {
+            match crate::acp_server::AcpServer::enqueue_message(
+                state.clone(),
+                session_id.clone(),
+                text,
+                "client-insert".into(),
+                0,
+                None,
+                None,
+            ) {
+                Ok((request_id, _)) => {
+                    serde_json::json!({"status":"accepted","request_id":request_id}).to_string()
+                }
+                Err(error) => error,
             }
         }
         SlashCommand::Prompt { id, text } => {
@@ -1856,6 +1884,7 @@ mod tests {
                 "memory",
                 "nudge",
                 "abort",
+                "insert",
                 "prompt",
                 "queue",
                 "cancel",

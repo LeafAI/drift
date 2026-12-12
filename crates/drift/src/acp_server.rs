@@ -2264,16 +2264,12 @@ impl AcpServer {
                                 return Ok(());
                             }
                         };
+                        let spawn_conn = connection.clone();
                         let task = async move {
                             use futures::FutureExt;
                             let handled =
                                 std::panic::AssertUnwindSafe(Self::handle_prompt_request(
-                                    state,
-                                    prompt,
-                                    responder,
-                                    connection.clone(),
-                                    epoch,
-                                    ticket,
+                                    state, prompt, responder, spawn_conn, epoch, ticket,
                                 ))
                                 .catch_unwind()
                                 .await;
@@ -2283,10 +2279,13 @@ impl AcpServer {
                                     panic_message(payload.as_ref())
                                 );
                             }
+                            Ok::<(), AcpError>(())
                         };
-                        // Prompts belong to the session, not the response
-                        // waiter. Dispatch remains free for abort and approvals.
-                        tokio::spawn(task);
+                        // Preserve connection lifetime and approval withdrawal while
+                        // allowing the dispatcher to process aborts and queued prompts.
+                        if let Err(e) = connection.spawn(task) {
+                            error!("Failed to spawn prompt handler: {e}");
+                        }
                         Ok(())
                     }
                 },
@@ -2490,7 +2489,7 @@ impl AcpServer {
                             serde_json::json!({"version":1,"attach":SESSION_ATTACH_METHOD,"detach":SESSION_DETACH_METHOD,"sharing":"opt-in"}),
                         ),(
                             SESSION_QUEUE_CAPABILITY.to_string(),
-                            serde_json::json!({"version":1,"enqueue":SESSION_ENQUEUE_METHOD,"discipline":"fifo","limit":64}),
+                            serde_json::json!({"version":1,"enqueue":SESSION_ENQUEUE_METHOD,"discipline":"fifo","limit":64,"insert":"cc.leafai/insert","priorityReserve":1}),
                         )])),
                 )
                 .meta(meta),
@@ -3507,7 +3506,11 @@ impl AcpServer {
         let local_owner = local_source
             .as_ref()
             .map(|sender| state.connections.approvals().owner_of(sender).flatten());
-        let ticket = state.connections.prompts.enqueue(&session.0, &source)?;
+        let ticket = if source == "input" || source == "client-insert" {
+            state.connections.prompts.insert(&session.0, &source)?
+        } else {
+            state.connections.prompts.enqueue(&session.0, &source)?
+        };
         let request_id = ticket.id().to_string();
         let id = request_id.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -3536,7 +3539,7 @@ impl AcpServer {
                 return;
             }
             let _depth = crate::agent_conn::BrotherDepthGuard::enter(&session.0, depth);
-            let cancel = CancelToken::default();
+            let cancel = _guard.token();
             state.cancellations.lock().await.insert(session.0.clone(), cancel.clone());
             let (stream_sink, stream_handle) = Self::session_stream(&state, &session.0);
             let turn = async {
@@ -4111,7 +4114,9 @@ impl AcpServer {
     async fn handle_cancel(state: ServerState, cancel: CancelNotification) {
         let sid = cancel.session_id.0.to_string();
         debug!("Received cancel notification for session: {}", sid);
-        if let Some(token) = state.cancellations.lock().await.get(&sid) {
+        if !state.connections.prompts.abort(&sid)
+            && let Some(token) = state.cancellations.lock().await.get(&sid)
+        {
             token.cancel();
         }
     }
@@ -4271,6 +4276,35 @@ impl AcpServer {
             return Err(AcpError::new(-32602, "session not found or not accessible"));
         }
         let raw_text = extract_text_from_prompt(&req.prompt);
+        let priority = req
+            .meta
+            .as_ref()
+            .and_then(|m| m.get("cc.leafai/insert"))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        if priority {
+            if epoch.is_peer() {
+                return Err(AcpError::new(
+                    -32602,
+                    "priority insertion is reserved for direct users",
+                ));
+            }
+            if raw_text.trim().is_empty() || raw_text.len() > 256 * 1024 {
+                return Err(AcpError::new(
+                    -32602,
+                    "inserted prompt must be nonempty and at most 256 KiB",
+                ));
+            }
+            if !Self::session_loadable(state, id).await {
+                return Err(AcpError::new(-32602, "session not found or not accessible"));
+            }
+            return state
+                .connections
+                .prompts
+                .insert(id, "client-insert")
+                .map(Some)
+                .map_err(|e| AcpError::new(-32602, e));
+        }
         let management = crate::plugin_invoke::parse(&raw_text).is_none()
             && crate::slash::parse_slash(&raw_text).is_some();
         if management {
@@ -4434,6 +4468,12 @@ impl AcpServer {
         // through (or, with no `description`, ends the turn immediately
         // after switching — there is nothing to run yet).
         let raw_prompt_text = extract_text_from_prompt(&req.prompt);
+        let literal_insert = req
+            .meta
+            .as_ref()
+            .and_then(|m| m.get("cc.leafai/insert"))
+            .and_then(serde_json::Value::as_bool)
+            == Some(true);
         // Client-attached media (e.g. a pasted screenshot): collected once,
         // up front, and carried through to the real user message below
         // regardless of which text-resolution branch (plain prompt vs.
@@ -4442,7 +4482,7 @@ impl AcpServer {
         // not tied to which text path produced the accompanying words.
         let prompt_media = extract_media_from_prompt(&req.prompt);
         let mut plugin_prompt_override: Option<String> = None;
-        if let Some(parsed) = crate::plugin_invoke::parse(&raw_prompt_text) {
+        if !literal_insert && let Some(parsed) = crate::plugin_invoke::parse(&raw_prompt_text) {
             match parsed.and_then(|inv| crate::plugin_invoke::resolve(&inv)) {
                 Ok(crate::plugin_invoke::PluginResolution::Prompt(text)) => {
                     plugin_prompt_override = Some(text);
@@ -4515,11 +4555,15 @@ impl AcpServer {
         // happens to start with `/` is prompt content, not a command). The
         // session already exists (restore/create above) so /recent works on
         // a resumed session.
-        if plugin_prompt_override.is_none()
+        if !literal_insert
+            && plugin_prompt_override.is_none()
             && let Some(parsed) = crate::slash::parse_slash(&raw_prompt_text)
         {
             let peer_command = raw_prompt_text.split_whitespace().next() == Some("/peer");
             let reply = match parsed {
+                Ok(crate::slash::SlashCommand::Insert { .. }) if epoch.is_peer() => {
+                    "Priority insertion is reserved for direct users.".to_string()
+                }
                 Ok(crate::slash::SlashCommand::Prompt { .. }) if epoch.is_peer() => {
                     "Local session prompt command is only available to direct users.".to_string()
                 }
@@ -4580,7 +4624,8 @@ impl AcpServer {
         // for the same reason slash commands aren't re-parsed there either:
         // a resolved skill/command body starting with `!` is prompt
         // content, not a live shell escape.
-        if plugin_prompt_override.is_none()
+        if !literal_insert
+            && plugin_prompt_override.is_none()
             && let Some(command) = crate::shell_escape::parse_shell_escape(&raw_prompt_text)
         {
             // A supervisor that forbids the escape must be asked before ANY other handling:
@@ -4612,7 +4657,7 @@ impl AcpServer {
             }
 
             // The session queue has already granted exclusive turn admission.
-            let cancel_token = CancelToken::default();
+            let cancel_token = _turn_guard.as_ref().expect("execution has a turn guard").token();
             state.cancellations.lock().await.insert(session_id.0.clone(), cancel_token.clone());
 
             crate::shell_escape::run_shell_escape_acp(
@@ -4725,7 +4770,7 @@ impl AcpServer {
 
         // Only the executing turn owns the cancellation token. Pending
         // requests cannot replace it or interrupt the current execution.
-        let cancel_token = CancelToken::default();
+        let cancel_token = _turn_guard.as_ref().expect("execution has a turn guard").token();
         state.cancellations.lock().await.insert(session_id.0.clone(), cancel_token.clone());
 
         let user_message = if prompt_media.is_empty() {
@@ -6834,7 +6879,7 @@ impl AcpServer {
                 return;
             }
 
-            let cancel_token = CancelToken::default();
+            let cancel_token = turn_guard.token();
             let registered = {
                 let mut map = state.cancellations.lock().await;
                 match map.get(&session_id.0) {
@@ -7032,7 +7077,7 @@ impl AcpServer {
             // belong to a `session/prompt` that registered and is now
             // waiting on the guard. That prompt is fresh user engagement --
             // the wakeup yields to it instead of racing it for the session.
-            let cancel_token = CancelToken::default();
+            let cancel_token = turn_guard.token();
             let registered = {
                 let mut map = state.cancellations.lock().await;
                 match map.get(&session_id.0) {
@@ -21186,7 +21231,7 @@ steps:
     }
 
     #[tokio::test]
-    async fn an_input_source_line_queues_behind_the_turn_in_flight() {
+    async fn an_input_source_line_interrupts_and_inserts_before_pending_turns() {
         use crate::input_source::InputHost;
         let dir = tempfile::tempdir().unwrap();
         let (mut state, session) = make_state_with_persisted_session(dir.path()).await;
@@ -21198,19 +21243,28 @@ steps:
         // Model an active turn holding the same guard and cancellation
         // token as a real ACP prompt.
         let lock = state.session_manager.turn_guard(&session.id).await;
-        let guard = lock.lock().await;
-        let running = CancelToken::default();
+        let guard = state
+            .connections
+            .prompts
+            .enqueue(&session.id.0, "test")
+            .unwrap()
+            .begin(lock.clone())
+            .await
+            .unwrap();
+        let running = guard.token();
+        let waiting = state.connections.prompts.enqueue(&session.id.0, "ordinary").unwrap();
         state.cancellations.lock().await.insert(session.id.0.clone(), running.clone());
 
         let host = crate::input_acp::AcpInputHost::new(state.clone(), session.id.clone());
         host.deliver("next input".to_string()).await;
 
-        assert!(!running.is_cancelled(), "new input must not abort the current turn");
-        assert_eq!(state.connections.prompts.len(&session.id.0), 1);
+        assert!(running.is_cancelled(), "new input must abort the current turn");
+        assert_eq!(state.connections.prompts.len(&session.id.0), 2);
+        assert_eq!(state.connections.prompts.list(&session.id.0)[0]["source"], "input");
         let messages = state.session_manager.get_messages(&session.id).await.unwrap();
         assert!(user_texts(&messages).is_empty(), "pending input must not mutate active history");
 
-        // Simulate normal completion, then allow the queued input to run.
+        // Simulate aborted turn cleanup, then allow the queued input to run.
         remove_cancel_token_if_same(&state.cancellations, &session.id.0, &running).await;
         drop(guard);
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -21231,8 +21285,9 @@ steps:
         })
         .await
         .expect("queued input must execute when the current turn finishes");
-        assert_eq!(state.connections.prompts.len(&session.id.0), 0);
-        assert!(!running.is_cancelled());
+        assert_eq!(state.connections.prompts.len(&session.id.0), 1);
+        assert!(waiting.begin(lock).await.is_some());
+        assert!(running.is_cancelled());
     }
 
     /// A mock model that records the role of the LAST message of every request it receives, so a

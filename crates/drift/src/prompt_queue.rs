@@ -24,6 +24,25 @@ struct Inner {
 struct QueueState {
     pending: HashMap<String, VecDeque<Entry>>,
     frozen: HashSet<String>,
+    active: HashMap<String, crate::acp_server::CancelToken>,
+}
+/// Owns both turn admission and its cancellation token. The active token is
+/// published under the same mutex that protects priority insertion.
+pub struct TurnGuard {
+    queues: PromptQueues,
+    session: String,
+    token: crate::acp_server::CancelToken,
+    _lock: OwnedMutexGuard<()>,
+}
+impl TurnGuard {
+    pub fn token(&self) -> crate::acp_server::CancelToken {
+        self.token.clone()
+    }
+}
+impl Drop for TurnGuard {
+    fn drop(&mut self) {
+        self.queues.0.queues.lock().unwrap_or_else(|p| p.into_inner()).active.remove(&self.session);
+    }
 }
 pub struct Freeze {
     queues: PromptQueues,
@@ -81,21 +100,43 @@ impl PromptQueues {
     }
 
     pub fn enqueue(&self, session: &str, source: &str) -> Result<Ticket, String> {
+        self.enqueue_inner(session, source, false)
+    }
+
+    /// Insert at the very front and signal the active turn atomically. Keep
+    /// one reserved slot for urgent input when the ordinary queue is full.
+    pub fn insert(&self, session: &str, source: &str) -> Result<Ticket, String> {
+        self.enqueue_inner(session, source, true)
+    }
+    pub fn abort(&self, session: &str) -> bool {
+        let queues = self.0.queues.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(token) = queues.active.get(session) {
+            token.cancel();
+            true
+        } else {
+            false
+        }
+    }
+    fn enqueue_inner(&self, session: &str, source: &str, priority: bool) -> Result<Ticket, String> {
         let mut queues = self.0.queues.lock().unwrap_or_else(|p| p.into_inner());
         if queues.frozen.contains(session) {
             return Err("session is closing".into());
         }
         let queue = queues.pending.entry(session.to_string()).or_default();
-        if queue.len() >= LIMIT {
+        if queue.len() >= LIMIT + usize::from(priority) {
             return Err(format!("session prompt queue is full (limit {LIMIT})"));
         }
         let id = format!("p{}", self.0.next.fetch_add(1, Ordering::Relaxed) + 1);
         let cancel = CancellationToken::new();
-        queue.push_back(Entry {
-            id: id.clone(),
-            source: source.to_string(),
-            cancel: cancel.clone(),
-        });
+        let entry = Entry { id: id.clone(), source: source.to_string(), cancel: cancel.clone() };
+        if priority {
+            queue.push_front(entry);
+            if let Some(token) = queues.active.get(session) {
+                token.cancel();
+            }
+        } else {
+            queue.push_back(entry);
+        }
         self.0.changed.notify_waiters();
         Ok(Ticket { queues: self.clone(), session: session.to_string(), id, cancel })
     }
@@ -138,6 +179,9 @@ impl PromptQueues {
         if !queues.frozen.insert(session.to_string()) {
             return Err("session is already closing".into());
         }
+        if let Some(token) = queues.active.get(session) {
+            token.cancel();
+        }
         if let Some(queue) = queues.pending.remove(session) {
             for entry in queue {
                 entry.cancel.cancel();
@@ -164,9 +208,9 @@ impl Ticket {
         &self.id
     }
 
-    /// A ticket stays visible while it waits for the session's existing turn
-    /// lock. Only the FIFO head competes for that lock.
-    pub async fn begin(self, lock: Arc<tokio::sync::Mutex<()>>) -> Option<OwnedMutexGuard<()>> {
+    /// Revalidate the head after acquiring the turn lock. A priority insert
+    /// may overtake a waiter that was previously at the head.
+    pub async fn begin(self, lock: Arc<tokio::sync::Mutex<()>>) -> Option<TurnGuard> {
         loop {
             let notified = self.queues.0.changed.notified();
             tokio::pin!(notified);
@@ -187,18 +231,35 @@ impl Ticket {
             if is_head {
                 let guard = tokio::select! {
                     biased;
-                    () = self.cancel.cancelled() => return None,
-                    guard = lock.clone().lock_owned() => guard,
+                    ()=self.cancel.cancelled()=>return None,
+                    ()=&mut notified=>continue,
+                    guard=lock.clone().lock_owned()=>guard,
                 };
-                // Removal can race acquisition. Claim only if still queued.
-                if self.queues.remove(&self.session, &self.id) {
-                    return Some(guard);
+                let mut queues = self.queues.0.queues.lock().unwrap_or_else(|p| p.into_inner());
+                if self.cancel.is_cancelled() {
+                    return None;
                 }
-                return None;
+                let queue = queues.pending.get_mut(&self.session)?;
+                if !queue.front().is_some_and(|e| e.id == self.id) {
+                    continue;
+                }
+                queue.pop_front();
+                if queue.is_empty() {
+                    queues.pending.remove(&self.session);
+                }
+                let token = crate::acp_server::CancelToken::default();
+                queues.active.insert(self.session.clone(), token.clone());
+                self.queues.0.changed.notify_waiters();
+                return Some(TurnGuard {
+                    queues: self.queues.clone(),
+                    session: self.session.clone(),
+                    token,
+                    _lock: guard,
+                });
             }
             tokio::select! {
-                () = self.cancel.cancelled() => return None,
-                () = &mut notified => {}
+                ()=self.cancel.cancelled()=>return None,
+                ()=&mut notified=>{}
             }
         }
     }
@@ -229,6 +290,37 @@ mod tests {
         drop(freeze);
         assert!(q.enqueue("a", "new").is_ok());
     }
+    #[tokio::test]
+    async fn priority_insert_aborts_active_and_overtakes_waiting_head() {
+        let q = PromptQueues::default();
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        let active = q.enqueue("s", "active").unwrap().begin(lock.clone()).await.unwrap();
+        let a = q.enqueue("s", "first").unwrap();
+        let b = q.enqueue("s", "second").unwrap();
+        let mut a = tokio::spawn(a.begin(lock.clone()));
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(20), &mut a).await.is_err());
+        let urgent = q.insert("s", "input").unwrap();
+        assert!(active.token().is_cancelled());
+        assert_eq!(q.list("s")[0]["source"], "input");
+        let priority = tokio::spawn(urgent.begin(lock.clone()));
+        drop(active);
+        let priority = tokio::time::timeout(std::time::Duration::from_secs(2), priority)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(!priority.token().is_cancelled());
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(20), &mut a).await.is_err());
+        drop(priority);
+        let a = tokio::time::timeout(std::time::Duration::from_secs(2), a)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        drop(a);
+        assert!(b.begin(lock.clone()).await.is_some());
+    }
+
     #[tokio::test]
     async fn queued_turns_are_fifo_even_if_later_waiter_is_polled_first() {
         let q = PromptQueues::default();

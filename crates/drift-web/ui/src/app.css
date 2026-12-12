@@ -216,7 +216,7 @@ button { cursor: pointer; }
 .tool .note { font-size: 12px; margin-top: 4px; }
 
 /* ---- composer ---- */
-.composer { position: relative; display: flex; gap: 8px; align-items: flex-end; padding: 10px var(--chat-pad) 18px; }
+.composer { position: relative; display: flex; flex-direction: column; gap: 6px; align-items: stretch; padding: 10px var(--chat-pad) 18px; }
 .composer-box { flex: 1; display: flex; align-items: flex-end; gap: 4px; padding: 5px 8px 5px 14px; border: 1px solid var(--line); border-radius: 14px; background: var(--elevated); box-shadow: var(--shadow-sm); transition: border-color 0.15s, box-shadow 0.15s; }
 .composer-box:focus-within { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
 .composer textarea { flex: 1; resize: none; padding: 6px 0; border: 0; background: transparent; min-height: 34px; max-height: 40vh; field-sizing: content; }
@@ -472,3 +472,10 @@ body.resizing { cursor: col-resize; user-select: none; }
 .login-discovery { margin: 0; color: var(--muted); font-size: 13px; }
 .login-retry { border: 0; background: none; color: inherit; text-decoration: underline; padding: 0; }
 @media (max-width: 480px) { .login-card { padding: 22px; } }
+
+.composer-actions { display:flex; align-items:center; justify-content:flex-end; flex-wrap:wrap; gap:8px; }
+.composer-queue { margin-right:auto; color:var(--muted); font-size:12px; }
+.composer .send-now { background:transparent; color:var(--text); border:1px solid var(--line); border-radius:9px; padding:8px 12px; font-size:13px; cursor:pointer; }
+.composer .send-now:hover:not(:disabled) { border-color:var(--bad); color:var(--bad); background:var(--hover); }
+.composer .send-now:disabled { opacity:.45; cursor:default; }
+.composer .send { font-size:13px; min-height:34px; }

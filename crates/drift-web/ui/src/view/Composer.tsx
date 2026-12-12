@@ -19,10 +19,11 @@ interface Props {
   history?: readonly string[];
   initialText?: string;
   onDraftChange?(text: string): void;
-  onSend(text: string): void;
+  onSend(text: string, immediate?: boolean): void;
+  pending?: number;
 }
 
-export function Composer({ disabled, commands, history = [], initialText = "", onDraftChange, onSend }: Props) {
+export function Composer({ disabled, commands, history = [], initialText = "", onDraftChange, onSend, pending = 0 }: Props) {
   const [text, setText] = useState(initialText);
   const [pick, setPick] = useState(0);
   const [historyIndex, setHistoryIndex] = useState<number | null>(null);
@@ -123,11 +124,11 @@ export function Composer({ disabled, commands, history = [], initialText = "", o
     startDictation(speechLang, text);
   };
 
-  const submit = () => {
+  const submit = (immediate = false) => {
     const trimmed = text.trim();
     if (!trimmed || disabled) return;
     if (listening) stopDictation();
-    onSend(trimmed);
+    onSend(trimmed, immediate);
     setText("");
     onDraftChange?.("");
     setPick(0);
@@ -253,6 +254,13 @@ export function Composer({ disabled, commands, history = [], initialText = "", o
             </button>
           </>
         )}
+      </div>
+      <div className="composer-actions">
+        {pending > 0 && <span className="composer-queue" role="status">{pending} pending</span>}
+        <button type="button" className="send-now" title={t.sendImmediatelyHint}
+          disabled={disabled || !text.trim()} onClick={() => submit(true)}>{t.sendImmediately}</button>
+        <button type="submit" className="send" title={t.sendQueuedHint}
+          disabled={disabled || !text.trim()}>{t.sendQueued}</button>
       </div>
     </form>
   );

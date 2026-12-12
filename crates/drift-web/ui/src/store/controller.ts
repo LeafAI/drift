@@ -557,20 +557,20 @@ export class Controller {
     return this.store.get().app.sessions.find((s) => s.id === id)?.cwd || (this.opts.cwd ?? "");
   }
 
-  async send(id: string, text: string): Promise<void> {
+  async send(id: string, text: string, immediate = false): Promise<void> {
     const trimmed = text.trim();
     if (!trimmed) return;
     await this.guarded(async (client) => {
       this.promptCounts.set(id, (this.promptCounts.get(id) ?? 0) + 1);
-      this.setApp((app) => setBusy(addLocalUserMessage(app, id, trimmed), id, true));
+      this.setApp((app) => setBusy(addLocalUserMessage(app, id, trimmed), id, true, Math.max(0, (this.promptCounts.get(id) ?? 1) - 1)));
       try {
-        await client.prompt(id, trimmed);
+        await client.prompt(id, trimmed, immediate);
       } finally {
         if (this.client === client) {
           const remaining = Math.max(0, (this.promptCounts.get(id) ?? 1) - 1);
           if (remaining) this.promptCounts.set(id, remaining);
           else this.promptCounts.delete(id);
-          this.setApp((app) => setBusy(app, id, remaining > 0));
+          this.setApp((app) => setBusy(app, id, remaining > 0, Math.max(0, remaining - 1)));
         }
       }
     });

@@ -1,6 +1,6 @@
 //! The ACP side of `/input`: how a line printed by an input source becomes a turn.
 //!
-//! A complete line is queued as a literal user message; existing execution is not interrupted. Text is shown to every client watching the session as it
+//! A complete line is inserted at the head as a literal user message and aborts the active turn. Text is shown to every client watching the session as it
 //! arrives, as pieces of a user message, before its line is complete; the answer comes as the
 //! turn's reply.
 

@@ -55,6 +55,7 @@ export interface SessionState {
   readonly replaying: boolean;
   /** True while a prompt is in flight. */
   readonly busy: boolean;
+  readonly pending?: number;
   readonly nextKey: number;
 }
 
@@ -254,9 +255,9 @@ export function applyToSession(app: AppState, id: string, update: SessionUpdate,
   return { ...withTitle, open: { ...withTitle.open, [id]: next } };
 }
 
-export function setBusy(app: AppState, id: string, busy: boolean): AppState {
+export function setBusy(app: AppState, id: string, busy: boolean, pending = 0): AppState {
   const s = app.open[id];
-  return s ? { ...app, open: { ...app.open, [id]: { ...s, busy } } } : app;
+  return s ? { ...app, open: { ...app.open, [id]: { ...s, busy, pending } } } : app;
 }
 
 export function setModes(app: AppState, id: string, modes: ModeState | null): AppState {

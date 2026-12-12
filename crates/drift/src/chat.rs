@@ -249,7 +249,7 @@ pub(crate) async fn run_chat(args: AcpArgs) -> Result<(), Box<dyn Error>> {
 
     loop {
         let mut pending_ticket = None;
-        let (line, from_source) = if let Some((text, ticket)) = pending.pop_front() {
+        let (line, mut from_source) = if let Some((text, ticket)) = pending.pop_front() {
             pending_ticket = Some(ticket);
             (text, true)
         } else if let Some(kb) = &keyboard {
@@ -282,6 +282,17 @@ pub(crate) async fn run_chat(args: AcpArgs) -> Result<(), Box<dyn Error>> {
             }
         };
         screen.prompt_visible.store(false, std::sync::atomic::Ordering::SeqCst);
+        let user_insert = !from_source
+            && matches!(
+                crate::slash::parse_slash(line.trim()),
+                Some(Ok(crate::slash::SlashCommand::Insert { .. }))
+            );
+        let line = if user_insert {
+            from_source = true;
+            line.trim().strip_prefix("/insert").unwrap_or("").trim_start().to_string()
+        } else {
+            line
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -543,10 +554,14 @@ pub(crate) async fn run_chat(args: AcpArgs) -> Result<(), Box<dyn Error>> {
         }
 
         let ticket = match pending_ticket.map(Ok).unwrap_or_else(|| {
-            state
-                .connections
-                .prompts
-                .enqueue(&session_id.0, if from_source { "input" } else { "terminal" })
+            if from_source {
+                state
+                    .connections
+                    .prompts
+                    .insert(&session_id.0, if user_insert { "client-insert" } else { "input" })
+            } else {
+                state.connections.prompts.enqueue(&session_id.0, "terminal")
+            }
         }) {
             Ok(ticket) => ticket,
             Err(e) => {
@@ -595,7 +610,7 @@ pub(crate) async fn run_chat(args: AcpArgs) -> Result<(), Box<dyn Error>> {
             );
         }
 
-        let cancel_token = CancelToken::default();
+        let cancel_token = _turn_guard.token();
         let (usage_tx, mut usage_rx) = tokio::sync::mpsc::unbounded_channel();
         let (prompt_tx, mut prompt_rx) = tokio::sync::mpsc::unbounded_channel::<PromptRequest>();
 
@@ -835,6 +850,7 @@ pub(crate) async fn run_chat(args: AcpArgs) -> Result<(), Box<dyn Error>> {
             use futures::FutureExt;
             std::panic::AssertUnwindSafe(turn).catch_unwind()
         };
+        let mut interrupted_by_input = false;
         let result = {
             tokio::pin!(turn);
             loop {
@@ -842,8 +858,8 @@ pub(crate) async fn run_chat(args: AcpArgs) -> Result<(), Box<dyn Error>> {
                     biased;
                     _ = cancel_token.cancelled() => break None,
                     Some(text) = source_rx.recv() => {
-                        match state.connections.prompts.enqueue(&session_id.0,"input") {
-                            Ok(ticket)=>pending.push_back((text,ticket)),
+                        match state.connections.prompts.insert(&session_id.0,"input") {
+                            Ok(ticket)=>{ pending.push_front((text,ticket)); interrupted_by_input=true; break None; },
                             Err(e)=>println!("Input prompt rejected: {e}"),
                         }
                     }
@@ -883,6 +899,9 @@ pub(crate) async fn run_chat(args: AcpArgs) -> Result<(), Box<dyn Error>> {
             println!();
         }
         match result {
+            None if interrupted_by_input => {
+                println!("{}", crate::chat_color::yellow(use_color, "(interrupted by input)"))
+            }
             None => println!("{}", crate::chat_color::yellow(use_color, "(cancelled)")),
             Some(Ok(final_text)) => {
                 if !state.stream && !final_text.is_empty() {
