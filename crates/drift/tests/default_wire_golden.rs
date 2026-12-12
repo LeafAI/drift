@@ -22,6 +22,10 @@
 //! `/task`. Again only an addition, in every scenario that sends the list; no frame changed
 //! otherwise.
 //!
+//! A third deliberate edit records the peer attachment capability, four agent tools,
+//! /peer command, and additive sharing/runtime fields in session/list. All existing
+//! conversation, tool and permission frames remain subject to exact comparison.
+//!
 //! To re-record from a baseline binary:
 //! `DRIFT_GOLDEN_RECORD=1 DRIFT_GOLDEN_BIN=/path/to/old/drift cargo test -p drift --test default_wire_golden`
 

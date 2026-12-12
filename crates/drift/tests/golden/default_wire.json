@@ -22,13 +22,25 @@
             "resume": {},
             "close": {}
           },
-          "auth": {}
+          "auth": {},
+          "_meta": {
+            "cc.leafai/sessionAttachment": {
+              "version": 1,
+              "attach": "_cc.leafai/session/attach",
+              "detach": "_cc.leafai/session/detach",
+              "sharing": "opt-in"
+            }
+          }
         },
         "authMethods": [],
         "_meta": {
           "model": "m",
           "tools": [
             "agent",
+            "agent_close",
+            "agent_open",
+            "agent_peers",
+            "agent_talk",
             "ask_user",
             "code_exec",
             "command",
@@ -121,6 +133,13 @@
         "update": {
           "sessionUpdate": "available_commands_update",
           "availableCommands": [
+            {
+              "name": "peer",
+              "description": "Manage remote ACP peers and sessions; allow/deny local session sharing; list, open, close, attach, resume, send, cancel, delete.",
+              "input": {
+                "hint": "[list | allowed | allow [sid] | deny [sid] | open <target> | close <key> | <key> <action> ...]"
+              }
+            },
             {
               "name": "compact",
               "description": "Summarize older messages to free up context."
@@ -291,7 +310,11 @@
               "createdAt": "<TIMESTAMP>",
               "messageCount": 3,
               "lastUserMessageAt": "<TIMESTAMP>",
-              "effectiveMode": "bypass"
+              "effectiveMode": "bypass",
+              "shared": false,
+              "active": true,
+              "running": false,
+              "connectionCount": 1
             }
           }
         ]
@@ -361,6 +384,13 @@
         "update": {
           "sessionUpdate": "available_commands_update",
           "availableCommands": [
+            {
+              "name": "peer",
+              "description": "Manage remote ACP peers and sessions; allow/deny local session sharing; list, open, close, attach, resume, send, cancel, delete.",
+              "input": {
+                "hint": "[list | allowed | allow [sid] | deny [sid] | open <target> | close <key> | <key> <action> ...]"
+              }
+            },
             {
               "name": "compact",
               "description": "Summarize older messages to free up context."
@@ -521,13 +551,25 @@
             "resume": {},
             "close": {}
           },
-          "auth": {}
+          "auth": {},
+          "_meta": {
+            "cc.leafai/sessionAttachment": {
+              "version": 1,
+              "attach": "_cc.leafai/session/attach",
+              "detach": "_cc.leafai/session/detach",
+              "sharing": "opt-in"
+            }
+          }
         },
         "authMethods": [],
         "_meta": {
           "model": "m",
           "tools": [
             "agent",
+            "agent_close",
+            "agent_open",
+            "agent_peers",
+            "agent_talk",
             "ask_user",
             "code_exec",
             "command",
@@ -620,6 +662,13 @@
         "update": {
           "sessionUpdate": "available_commands_update",
           "availableCommands": [
+            {
+              "name": "peer",
+              "description": "Manage remote ACP peers and sessions; allow/deny local session sharing; list, open, close, attach, resume, send, cancel, delete.",
+              "input": {
+                "hint": "[list | allowed | allow [sid] | deny [sid] | open <target> | close <key> | <key> <action> ...]"
+              }
+            },
             {
               "name": "compact",
               "description": "Summarize older messages to free up context."
@@ -1086,7 +1135,11 @@
               "createdAt": "<TIMESTAMP>",
               "messageCount": 11,
               "lastUserMessageAt": "<TIMESTAMP>",
-              "effectiveMode": "bypass"
+              "effectiveMode": "bypass",
+              "shared": false,
+              "active": true,
+              "running": false,
+              "connectionCount": 1
             }
           }
         ]
@@ -1156,6 +1209,13 @@
         "update": {
           "sessionUpdate": "available_commands_update",
           "availableCommands": [
+            {
+              "name": "peer",
+              "description": "Manage remote ACP peers and sessions; allow/deny local session sharing; list, open, close, attach, resume, send, cancel, delete.",
+              "input": {
+                "hint": "[list | allowed | allow [sid] | deny [sid] | open <target> | close <key> | <key> <action> ...]"
+              }
+            },
             {
               "name": "compact",
               "description": "Summarize older messages to free up context."
@@ -1504,13 +1564,25 @@
             "resume": {},
             "close": {}
           },
-          "auth": {}
+          "auth": {},
+          "_meta": {
+            "cc.leafai/sessionAttachment": {
+              "version": 1,
+              "attach": "_cc.leafai/session/attach",
+              "detach": "_cc.leafai/session/detach",
+              "sharing": "opt-in"
+            }
+          }
         },
         "authMethods": [],
         "_meta": {
           "model": "m",
           "tools": [
             "agent",
+            "agent_close",
+            "agent_open",
+            "agent_peers",
+            "agent_talk",
             "ask_user",
             "code_exec",
             "command",
@@ -1603,6 +1675,13 @@
         "update": {
           "sessionUpdate": "available_commands_update",
           "availableCommands": [
+            {
+              "name": "peer",
+              "description": "Manage remote ACP peers and sessions; allow/deny local session sharing; list, open, close, attach, resume, send, cancel, delete.",
+              "input": {
+                "hint": "[list | allowed | allow [sid] | deny [sid] | open <target> | close <key> | <key> <action> ...]"
+              }
+            },
             {
               "name": "compact",
               "description": "Summarize older messages to free up context."
@@ -2010,7 +2089,11 @@
               "createdAt": "<TIMESTAMP>",
               "messageCount": 7,
               "lastUserMessageAt": "<TIMESTAMP>",
-              "effectiveMode": "ask"
+              "effectiveMode": "ask",
+              "shared": false,
+              "active": true,
+              "running": false,
+              "connectionCount": 1
             }
           }
         ]
@@ -2080,6 +2163,13 @@
         "update": {
           "sessionUpdate": "available_commands_update",
           "availableCommands": [
+            {
+              "name": "peer",
+              "description": "Manage remote ACP peers and sessions; allow/deny local session sharing; list, open, close, attach, resume, send, cancel, delete.",
+              "input": {
+                "hint": "[list | allowed | allow [sid] | deny [sid] | open <target> | close <key> | <key> <action> ...]"
+              }
+            },
             {
               "name": "compact",
               "description": "Summarize older messages to free up context."
@@ -2340,13 +2430,25 @@
             "resume": {},
             "close": {}
           },
-          "auth": {}
+          "auth": {},
+          "_meta": {
+            "cc.leafai/sessionAttachment": {
+              "version": 1,
+              "attach": "_cc.leafai/session/attach",
+              "detach": "_cc.leafai/session/detach",
+              "sharing": "opt-in"
+            }
+          }
         },
         "authMethods": [],
         "_meta": {
           "model": "m",
           "tools": [
             "agent",
+            "agent_close",
+            "agent_open",
+            "agent_peers",
+            "agent_talk",
             "ask_user",
             "code_exec",
             "command",
@@ -2439,6 +2541,13 @@
         "update": {
           "sessionUpdate": "available_commands_update",
           "availableCommands": [
+            {
+              "name": "peer",
+              "description": "Manage remote ACP peers and sessions; allow/deny local session sharing; list, open, close, attach, resume, send, cancel, delete.",
+              "input": {
+                "hint": "[list | allowed | allow [sid] | deny [sid] | open <target> | close <key> | <key> <action> ...]"
+              }
+            },
             {
               "name": "compact",
               "description": "Summarize older messages to free up context."
@@ -2683,7 +2792,11 @@
               "createdAt": "<TIMESTAMP>",
               "messageCount": 5,
               "lastUserMessageAt": "<TIMESTAMP>",
-              "effectiveMode": "enforce"
+              "effectiveMode": "enforce",
+              "shared": false,
+              "active": true,
+              "running": false,
+              "connectionCount": 1
             }
           }
         ]
@@ -2753,6 +2866,13 @@
         "update": {
           "sessionUpdate": "available_commands_update",
           "availableCommands": [
+            {
+              "name": "peer",
+              "description": "Manage remote ACP peers and sessions; allow/deny local session sharing; list, open, close, attach, resume, send, cancel, delete.",
+              "input": {
+                "hint": "[list | allowed | allow [sid] | deny [sid] | open <target> | close <key> | <key> <action> ...]"
+              }
+            },
             {
               "name": "compact",
               "description": "Summarize older messages to free up context."
