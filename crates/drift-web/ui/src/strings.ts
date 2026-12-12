@@ -11,7 +11,7 @@ export const t = {
   confirmDelete: "Delete this session? This cannot be undone.",
   composerPlaceholder: "Type / for commands · Enter to send · Shift+Enter for new line",
   send: "Send",
-  stop: "Stop",
+  stop: "Abort",
   thinking: "Thinking",
   usedTools: (n: number) => `Used ${n} ${n === 1 ? "tool" : "tools"}`,
   running: "Running",

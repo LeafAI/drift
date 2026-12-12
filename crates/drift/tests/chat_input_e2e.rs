@@ -168,7 +168,7 @@ async fn a_command_that_cannot_start_is_reported_and_chat_goes_on_working() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_line_from_the_source_interrupts_a_running_turn_and_the_keyboard_still_works() {
+async fn a_line_from_the_source_queues_behind_a_running_turn_and_the_keyboard_still_works() {
     let home = TempDir::new().unwrap();
     let mock = llm().await;
     write_config(home.path(), &mock.uri(), "");
@@ -187,14 +187,17 @@ async fn a_line_from_the_source_interrupts_a_running_turn_and_the_keyboard_still
     })
     .await;
 
-    chat.wait_for("(interrupted by input)", 20).await;
+    chat.wait_for("plain answer", 20).await;
     chat.wait_for("handled urgent", 20).await;
+    assert!(!chat.out.lock().unwrap().contains("(interrupted by input)"));
     assert!(requests_mentioning(&mock, "URGENT now").await >= 1);
 
     // the keyboard works while the source is still running
     chat.say("and a typed line").await;
-    chat.wait_for("plain answer", 20).await;
-    assert!(requests_mentioning(&mock, "and a typed line").await >= 1);
+    wait_until("the typed request", 20, || {
+        futures_lite_block(requests_mentioning(&mock, "and a typed line")) > 0
+    })
+    .await;
 
     // the source dies with the session
     let pid: i32 = std::fs::read_to_string(&pidfile).unwrap().trim().parse().unwrap();

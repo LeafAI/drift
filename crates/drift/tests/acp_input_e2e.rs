@@ -267,7 +267,7 @@ async fn a_command_that_cannot_start_is_answered_with_the_reason() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_line_interrupts_the_running_turn_and_starts_a_new_one() {
+async fn a_line_waits_for_the_running_turn_and_starts_a_new_one() {
     let home = TempDir::new().unwrap();
     let mock = llm().await;
     write_config(home.path(), &mock.uri(), "");
@@ -291,18 +291,18 @@ async fn a_line_interrupts_the_running_turn_and_starts_a_new_one() {
 
     let began = std::time::Instant::now();
     c.prompt(&session, "/input sh -c \"sleep 0.5; echo URGENT now; sleep 30\"").await;
-    // The `/input` reply and the cancelled turn's answer may arrive in either order.
+    // Input management remains responsive; the active prompt finishes normally.
     let already =
         c.seen.iter().find(|v| v["id"] == json!(slow)).map(|v| v["result"]["stopReason"].clone());
     let stop_reason = match already {
         Some(reason) => reason,
         None => {
-            c.until(6, |v| (v["id"] == json!(slow)).then(|| v["result"]["stopReason"].clone()))
+            c.until(15, |v| (v["id"] == json!(slow)).then(|| v["result"]["stopReason"].clone()))
                 .await
         }
     };
-    assert_eq!(stop_reason, "cancelled", "the line must interrupt the turn in flight");
-    assert!(began.elapsed() < Duration::from_secs(6), "{:?}", began.elapsed());
+    assert_eq!(stop_reason, "end_turn", "the line must not interrupt the turn in flight");
+    assert!(began.elapsed() >= Duration::from_secs(5), "{:?}", began.elapsed());
 
     c.wait_for_chunk_containing("handled urgent", 15).await;
     c.wait_for_user_text("URGENT now", 5).await;

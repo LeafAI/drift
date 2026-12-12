@@ -671,6 +671,11 @@ pub const AGENT_PEERS_TOOL_NAME: &str = "agent_peers";
 pub const AGENT_OPEN_TOOL_NAME: &str = "agent_open";
 /// Not offered to the model until the dial exists. The schema is fixed now.
 pub const AGENT_TALK_TOOL_NAME: &str = "agent_talk";
+/// Discover local active sessions owned by the current identity.
+pub const SESSION_LIST_TOOL_NAME: &str = "session_list";
+/// Send a message to another session in this Drift process.
+pub const PROMPT_TOOL_NAME: &str = "prompt";
+
 /// Not offered to the model until the dial exists. The schema is fixed now.
 pub const AGENT_CLOSE_TOOL_NAME: &str = "agent_close";
 
@@ -695,6 +700,8 @@ pub fn is_special_tool(name: &str) -> bool {
         || name == AGENT_PEERS_TOOL_NAME
         || name == AGENT_OPEN_TOOL_NAME
         || name == AGENT_TALK_TOOL_NAME
+        || name == SESSION_LIST_TOOL_NAME
+        || name == PROMPT_TOOL_NAME
         || name == AGENT_CLOSE_TOOL_NAME
 }
 
@@ -957,8 +964,24 @@ pub fn agent_open_tool_schema() -> serde_json::Value {
     })
 }
 
+pub fn session_list_tool_description() -> &'static str {
+    "List accessible active sessions in this Drift process, including session_id, title, cwd, running and queue_length. Use prompt to communicate locally."
+}
+pub fn session_list_tool_schema() -> serde_json::Value {
+    serde_json::json!({"type":"object","properties":{},"additionalProperties":false})
+}
+pub fn prompt_tool_description() -> &'static str {
+    "Send a literal prompt to another accessible active session in this process. It is queued without interrupting the target. notify defaults to true and returns acceptance and a request_id immediately; false waits for the result (cyclic waits are rejected). Use session_list to discover targets. Do not target the current session; use schedule_wakeup instead."
+}
+pub fn prompt_tool_schema() -> serde_json::Value {
+    serde_json::json!({"type":"object","properties":{
+        "session_id":{"type":"string"},
+        "prompt":{"type":"string"},
+        "notify":{"type":"boolean","default":true}
+    },"required":["session_id","prompt"],"additionalProperties":false})
+}
 pub fn agent_talk_tool_description() -> &'static str {
-    "Operate remote ACP sessions using agent_key from agent_open. List sessions (Drift reports active, running and connectionCount), create with a remote cwd, attach/detach a live session without restoring or replaying it (Drift ACP extensions _cc.leafai/session/attach and _cc.leafai/session/detach), resume/load by session_id, prompt, cancel, close or permanently delete. Prompt automatically attaches an active session or resumes a persisted session; never creates one. Explicit attach requires an already active session and detach leaves it running. Omit action only for prompt. Use agent_open to reconnect. Never pass credentials."
+    "Operate remote ACP sessions using agent_key from agent_open. List sessions (Drift reports active, running and connectionCount), create with a remote cwd, attach/detach a live session without restoring or replaying it (Drift ACP extensions _cc.leafai/session/attach and _cc.leafai/session/detach), resume/load by session_id, prompt, cancel, close or permanently delete. Prompt automatically attaches an active session or resumes a persisted session; never creates one. Explicit attach requires an already active session and detach leaves it running. Omit action only for prompt. Prompts queue on the target without preemption on queue-capable Drift peers; notify=true returns after acceptance, false waits for the response. Use agent_open to reconnect. Never pass credentials."
 }
 
 pub fn agent_talk_tool_schema() -> serde_json::Value {
@@ -966,12 +989,13 @@ pub fn agent_talk_tool_schema() -> serde_json::Value {
         "type": "object",
         "properties": {
             "agent_key": {"type":"string"},
-            "action": {"type":"string","enum":["list","new","attach","detach","resume","load","prompt","cancel","close","delete"],"description":"attach/detach use Drift ACP extensions and do not restore, replay, close or cancel the session. resume restores if needed; load replays history."},
+            "action": {"type":"string","enum":["list","new","attach","detach","resume","load","prompt","abort","cancel","close","delete"],"description":"attach/detach use Drift ACP extensions and do not restore, replay, close or cancel the session. resume restores if needed; load replays history."},
             "session_id": {"type":"string","description":"Required for attach, detach, resume, load, prompt, cancel, close and delete; use sessionId from list or session_id from new."},
             "cwd": {"type":"string","description":"Remote absolute working directory; required for new, optional exact filter for list."},
             "cursor": {"type":"string","description":"Optional pagination cursor for list."},
             "state": {"type":"string","enum":["all","active","running"],"description":"Optional list filter; active includes idle in-memory sessions. Runtime metadata requires Drift."},
-            "prompt": {"type":"string","description":"Required for prompt; action may be omitted."}
+            "prompt": {"type":"string","description":"Required for prompt; action may be omitted."},
+            "notify":{"type":"boolean","default":false,"description":"Prompt only: return after acknowledged queue acceptance instead of waiting for completion. Requires queue-capable Drift peer."}
         },
         "required": ["agent_key"],
         "additionalProperties": false

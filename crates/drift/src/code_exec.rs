@@ -30,6 +30,8 @@ const NOT_CALLABLE: &[&str] = &[
     "agent_talk",
     "agent_close",
     "agent_peers",
+    "prompt",
+    "session_list",
 ];
 
 /// What a finished script produced.

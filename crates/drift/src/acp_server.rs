@@ -122,6 +122,8 @@ pub(crate) const SESSION_ATTACH_METHOD: &str = "_cc.leafai/session/attach";
 pub(crate) const SESSION_DETACH_METHOD: &str = "_cc.leafai/session/detach";
 pub(crate) const SESSION_REVOKED_METHOD: &str = "_cc.leafai/session/revoked";
 pub(crate) const SESSION_ATTACH_CAPABILITY: &str = "cc.leafai/sessionAttachment";
+pub(crate) const SESSION_ENQUEUE_METHOD: &str = "_cc.leafai/session/enqueue";
+pub(crate) const SESSION_QUEUE_CAPABILITY: &str = "cc.leafai/sessionQueue";
 
 /// Registry of cancellation tokens keyed by ACP session id.
 type CancelRegistry = Arc<Mutex<HashMap<String, CancelToken>>>;
@@ -154,6 +156,7 @@ pub(crate) type ConnectionEpoch = Arc<ConnectionMeta>;
 pub(crate) struct ConnectionMeta {
     owner: Option<String>,
     peer: AtomicBool,
+    closed: AtomicBool,
     /// This connection's identity to the approval broker. One per connection,
     /// however many sessions it attaches to.
     channel: drift_approval::ChannelId,
@@ -167,7 +170,12 @@ impl Default for ConnectionMeta {
 
 impl ConnectionMeta {
     pub(crate) fn new(owner: Option<String>) -> Self {
-        Self { owner, peer: AtomicBool::new(false), channel: drift_approval::ChannelId::fresh() }
+        Self {
+            owner,
+            peer: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+            channel: drift_approval::ChannelId::fresh(),
+        }
     }
 
     pub(crate) fn owner(&self) -> Option<&str> {
@@ -235,6 +243,7 @@ type ConnectionEntries = Vec<ConnectionEntry>;
 pub struct ConnectionRegistry {
     inner: Arc<Mutex<HashMap<String, ConnectionEntries>>>,
     shared: Arc<std::sync::Mutex<HashMap<String, Option<String>>>>,
+    pub(crate) prompts: crate::prompt_queue::PromptQueues,
     /// Who may answer an approval prompt for each session. Kept beside the
     /// connection list because both change at the same moments: a connection
     /// attaching to a session, and a connection closing.
@@ -335,6 +344,11 @@ impl ConnectionRegistry {
         let mut map = self.inner.lock().await;
         if !self.permits(&session_id, &epoch) {
             return false;
+        }
+        // A queued request may outlive the sender. Never re-register a
+        // connection whose transport has already been removed.
+        if epoch.closed.load(Ordering::SeqCst) {
+            return self.approvals.claim(&session_id, &epoch.owner().map(str::to_string));
         }
         if epoch.is_peer() {
             self.approvals.claim(&session_id, &epoch.owner().map(str::to_string));
@@ -481,6 +495,7 @@ impl ConnectionRegistry {
     pub(crate) async fn remove_epoch(&self, epoch: &ConnectionEpoch) {
         // First, so no approval is sent to a connection that is already gone.
         let mut map = self.inner.lock().await;
+        epoch.closed.store(true, Ordering::SeqCst);
         self.approvals.detach(epoch.channel());
         let mut removed = 0usize;
         map.retain(|_, entries| {
@@ -2233,27 +2248,32 @@ impl AcpServer {
                 on_receive_request!(),
             )
             .on_receive_request(
-                move |prompt: PromptRequest, responder, connection: ConnectionTo<Client>| {
+                move |prompt: PromptRequest,
+                      responder: agent_client_protocol::Responder<PromptResponse>,
+                      connection: ConnectionTo<Client>| {
                     let state = state_prompt.clone();
                     let epoch = epoch_prompt.clone();
                     async move {
-                        // Offload prompt processing to a spawned task so the
-                        // dispatch loop stays free to receive `session/cancel`
-                        // notifications mid-turn. Handlers run on the single
-                        // dispatch task and block all other messages until they
-                        // return, so awaiting the prompt here would make
-                        // cancellation impossible.
-                        let spawn_conn = connection.clone();
-                        if let Err(e) = connection.spawn(async move {
-                            // Backstop for panics in the pre/post-turn plumbing
-                            // (the turn itself has its own catch_unwind):
-                            // spawned tasks run on the connection's dispatch
-                            // task, so an uncaught panic — or a returned Err —
-                            // shuts down the whole server.
+                        // Admit in the dispatch loop, before spawning execution:
+                        // successive frames on one connection retain their arrival
+                        // order even if the worker tasks are polled out of order.
+                        let ticket = match Self::admit_prompt(&state, &prompt, &epoch).await {
+                            Ok(ticket) => ticket,
+                            Err(error) => {
+                                let _ = responder.respond_with_error(error);
+                                return Ok(());
+                            }
+                        };
+                        let task = async move {
                             use futures::FutureExt;
                             let handled =
                                 std::panic::AssertUnwindSafe(Self::handle_prompt_request(
-                                    state, prompt, responder, spawn_conn, epoch,
+                                    state,
+                                    prompt,
+                                    responder,
+                                    connection.clone(),
+                                    epoch,
+                                    ticket,
                                 ))
                                 .catch_unwind()
                                 .await;
@@ -2263,18 +2283,10 @@ impl AcpServer {
                                     panic_message(payload.as_ref())
                                 );
                             }
-                            Ok::<(), AcpError>(())
-                        }) {
-                            // The connection is already broken (transport write
-                            // failure, e.g. EAGAIN from a full stdout pipe). Log
-                            // and return Ok so the dispatch loop stays alive: a
-                            // returned Err from a request handler would also shut
-                            // down the server.
-                            error!(
-                                "Failed to spawn prompt handler: connection broken ({e}); \
-                                 dropping request"
-                            );
-                        }
+                        };
+                        // Prompts belong to the session, not the response
+                        // waiter. Dispatch remains free for abort and approvals.
+                        tokio::spawn(task);
                         Ok(())
                     }
                 },
@@ -2317,6 +2329,10 @@ impl AcpServer {
                                     if m == SESSION_ATTACH_METHOD || m == SESSION_DETACH_METHOD {
                                         Self::handle_session_attachment(&state, other, cx, epoch)
                                             .await;
+                                        return Ok(());
+                                    }
+                                    if m == SESSION_ENQUEUE_METHOD {
+                                        Self::handle_enqueue(&state, other, cx, epoch).await;
                                         return Ok(());
                                     }
                                     if epoch.is_peer() {
@@ -2472,6 +2488,9 @@ impl AcpServer {
                         .meta(serde_json::Map::from_iter([(
                             SESSION_ATTACH_CAPABILITY.to_string(),
                             serde_json::json!({"version":1,"attach":SESSION_ATTACH_METHOD,"detach":SESSION_DETACH_METHOD,"sharing":"opt-in"}),
+                        ),(
+                            SESSION_QUEUE_CAPABILITY.to_string(),
+                            serde_json::json!({"version":1,"enqueue":SESSION_ENQUEUE_METHOD,"discipline":"fifo","limit":64}),
                         )])),
                 )
                 .meta(meta),
@@ -3385,6 +3404,249 @@ impl AcpServer {
         Self::advertise_commands(&connection, req.session_id.clone());
     }
 
+    pub(crate) fn local_prompt_access(
+        state: &ServerState,
+        source: &str,
+        target: &str,
+        depth: u32,
+    ) -> bool {
+        let source_owner = state.connections.approvals().owner_of(source).flatten();
+        let target_owner = state.connections.approvals().owner_of(target).flatten();
+        if source_owner != target_owner {
+            return false;
+        }
+        if depth > 0 {
+            let epoch = ConnectionEpoch::new(ConnectionMeta::new(source_owner));
+            return state.connections.shared_with(target, &epoch);
+        }
+        true
+    }
+
+    async fn handle_enqueue(
+        state: &ServerState,
+        message: Dispatch,
+        connection: ConnectionTo<Client>,
+        epoch: ConnectionEpoch,
+    ) {
+        let Dispatch::Request(request, responder) = message else {
+            return;
+        };
+        let params = request.params;
+        let result = async {
+            let id = params
+                .get("sessionId")
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| AcpError::invalid_params().data("sessionId is required"))?;
+            let prompt = params
+                .get("prompt")
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| AcpError::invalid_params().data("prompt is required"))?;
+            let notify = params
+                .get("notify")
+                .map(|v| v.as_bool().ok_or_else(AcpError::invalid_params))
+                .transpose()?
+                .unwrap_or(true);
+            state.connections.enter_peer_mode(&epoch).await;
+            if !state.connections.permits(id, &epoch) || !Self::session_loadable(state, id).await {
+                return Err(AcpError::new(-32602, "session not found or not accessible"));
+            }
+            let sid = DriftSessionId(id.to_string());
+            let (request_id, completion) = Self::enqueue_message(
+                state.clone(),
+                sid,
+                prompt.to_string(),
+                "peer".into(),
+                1,
+                Some(epoch.clone()),
+                None,
+            )
+            .map_err(|e| AcpError::new(-32602, e))?;
+            Ok((request_id, completion, notify))
+        }
+        .await;
+        match result {
+            Err(e) => {
+                let _ = responder.respond_with_result(Err(e));
+            }
+            Ok((id, _, true)) => {
+                let _ = responder.respond_with_result(Ok(
+                    serde_json::json!({"status":"accepted","request_id":id}),
+                ));
+            }
+            Ok((_, completion, false)) => {
+                // Do not block dispatch: the same connection must be able to
+                // send cancel while this RPC waits. The accepted turn lives
+                // independently of this connection and its response waiter.
+                let _ = connection.spawn(async move {
+                    let value =
+                        completion.await.map_err(|_| AcpError::new(-32603, "queued turn failed"));
+                    let _ = responder.respond_with_result(value);
+                    Ok::<(), AcpError>(())
+                });
+            }
+        }
+    }
+
+    /// Accept a literal message from another session, remote peer, or input
+    /// source. The worker is independent of the caller and shares the same
+    /// FIFO admission and cancellation registry as ordinary ACP turns.
+    pub(crate) fn enqueue_message(
+        state: ServerState,
+        session: DriftSessionId,
+        prompt: String,
+        source: String,
+        depth: u32,
+        epoch: Option<ConnectionEpoch>,
+        local_source: Option<String>,
+    ) -> Result<(String, tokio::sync::oneshot::Receiver<serde_json::Value>), String> {
+        if prompt.trim().is_empty() || prompt.len() > 256 * 1024 {
+            return Err("prompt must be nonempty and at most 256 KiB".into());
+        }
+        let local_owner = local_source
+            .as_ref()
+            .map(|sender| state.connections.approvals().owner_of(sender).flatten());
+        let ticket = state.connections.prompts.enqueue(&session.0, &source)?;
+        let request_id = ticket.id().to_string();
+        let id = request_id.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            use futures::FutureExt;
+            let lock = state.session_manager.turn_guard(&session).await;
+            let Some(_guard) = ticket.begin(lock).await else {
+                let _ = tx.send(serde_json::json!({"status":"cancelled","request_id":id,"stop_reason":"cancelled","text":""}));
+                return;
+            };
+            let allowed = epoch.as_ref().is_none_or(|e| state.connections.permits(&session.0, e))
+                && local_owner.as_ref().is_none_or(|owner| {
+                    let target_owner = state.connections.approvals().owner_of(&session.0).flatten();
+                    if *owner != target_owner {
+                        return false;
+                    }
+                    if depth > 0 {
+                        let epoch = ConnectionEpoch::new(ConnectionMeta::new(owner.clone()));
+                        state.connections.shared_with(&session.0, &epoch)
+                    } else {
+                        true
+                    }
+                });
+            if !allowed || !state.session_manager.session_exists(&session).await {
+                let _ = tx.send(serde_json::json!({"status":"rejected","request_id":id,"error":"session not found or not accessible"}));
+                return;
+            }
+            let _depth = crate::agent_conn::BrotherDepthGuard::enter(&session.0, depth);
+            let cancel = CancelToken::default();
+            state.cancellations.lock().await.insert(session.0.clone(), cancel.clone());
+            let (stream_sink, stream_handle) = Self::session_stream(&state, &session.0);
+            let turn = async {
+                let ctx = Self::make_session_context(&state, &session).await;
+                state.memory.new_session(&ctx.cwd, &session.0).await;
+                Self::ensure_system_message(&state, &session).await;
+                let prompt = run_user_prompt_submit_hook(&state.hooks, &session, &ctx.cwd, &prompt)
+                    .await
+                    .map_err(AcpServerError::Internal)?;
+                let prompt = if let Some(sender) = local_source {
+                    format!("[Message from local session {sender}]\n{prompt}")
+                } else if epoch.is_some() {
+                    format!("[Message from remote Drift peer]\n{prompt}")
+                } else {
+                    prompt
+                };
+                state
+                    .session_manager
+                    .add_message(&session, Message::User(prompt.clone().into()))
+                    .await?;
+                let _ = state
+                    .session_manager
+                    .record_event(
+                        &session,
+                        TrajectoryEvent::User {
+                            timestamp: chrono::Utc::now().to_rfc3339(),
+                            content: prompt.clone(),
+                        },
+                    )
+                    .await;
+                if source != "input" {
+                    broadcast_session_update(
+                        &state,
+                        &session.0,
+                        SessionUpdate::UserMessageChunk(ContentChunk::new(
+                            create_text_content_block(prompt),
+                        )),
+                    )
+                    .await;
+                }
+                let mode = state.permissions.effective_mode(&session.0).await;
+                let (prompter, user_prompter) =
+                    Self::background_turn_prompters(&state, &session.0, mode);
+                let session_data = state.session_manager.get_session(&session).await?;
+                if let Some(workflow) = session_data.workflow {
+                    Self::run_workflow(state.clone(), &session.0, &workflow, prompter).await
+                } else {
+                    Self::run_tool_calling_loop(
+                        state.clone(),
+                        &session,
+                        stream_sink.clone(),
+                        None,
+                        prompter,
+                        user_prompter,
+                    )
+                    .await
+                }
+            };
+            let result = tokio::select! {
+                biased;
+                () = cancel.cancelled() => None,
+                r = std::panic::AssertUnwindSafe(turn).catch_unwind() => Some(r.unwrap_or_else(|p|Err(AcpServerError::Internal(format!("queued turn panicked: {}",panic_message(p.as_ref())))))),
+            };
+            remove_cancel_token_if_same(&state.cancellations, &session.0, &cancel).await;
+            drop(stream_sink);
+            if let Some(handle) = stream_handle {
+                let _ = handle.await;
+            }
+
+            let _ = state.session_manager.save_messages(&session).await;
+            let payload = match result {
+                None => {
+                    serde_json::json!({"status":"cancelled","request_id":id,"stop_reason":"cancelled","text":""})
+                }
+                Some(Ok(text)) => {
+                    if !state.stream
+                        || state
+                            .session_manager
+                            .get_session(&session)
+                            .await
+                            .is_ok_and(|s| s.workflow.is_some())
+                    {
+                        broadcast_session_update(
+                            &state,
+                            &session.0,
+                            SessionUpdate::AgentMessageChunk(ContentChunk::new(
+                                create_text_content_block(text.clone()),
+                            )),
+                        )
+                        .await;
+                    }
+                    serde_json::json!({"status":"completed","request_id":id,"stop_reason":"end_turn","text":text})
+                }
+                Some(Err(error)) => {
+                    serde_json::json!({"status":"failed","request_id":id,"error":error.to_string()})
+                }
+            };
+            for client in state.connections.fanout(&session.0).await {
+                if let Ok(notification) = agent_client_protocol::UntypedMessage::new(
+                    "_cc.leafai/session/queueComplete",
+                    serde_json::json!({"sessionId":session.0,"request_id":id,"status":payload["status"]}),
+                ) {
+                    let _ = client.send_notification(notification);
+                }
+            }
+            let _ = tx.send(payload);
+        });
+        Ok((request_id, rx))
+    }
+
     /// The attachment extension is deliberately not a load/resume alias.
     async fn handle_session_attachment(
         state: &ServerState,
@@ -3443,6 +3705,19 @@ impl AcpServer {
         responder: agent_client_protocol::Responder<CloseSessionResponse>,
     ) {
         let session_id = DriftSessionId(req.session_id.0.to_string());
+        let _freeze = match state.connections.prompts.freeze(&session_id.0) {
+            Ok(freeze) => freeze,
+            Err(error) => {
+                let _ = responder.respond_with_error(AcpError::new(-32602, error));
+                return;
+            }
+        };
+        if let Some(token) = state.cancellations.lock().await.get(&session_id.0) {
+            token.cancel();
+        }
+        let lifecycle_lock = state.session_manager.turn_guard(&session_id).await;
+        let _lifecycle_guard = lifecycle_lock.lock().await;
+        state.connections.prompts.clear(&session_id.0);
         run_session_end_hook(&state.hooks, &session_id, "close").await;
         // Background commands and scripts belong to the session: with it gone there is nobody to
         // report to, and a command left running would go on unseen.
@@ -3592,6 +3867,10 @@ impl AcpServer {
                     serde_json::json!(state.connections.shared_with(&entry.metadata.id, &epoch)),
                 );
                 meta.insert("active".into(), serde_json::json!(active));
+                meta.insert(
+                    "queueLength".into(),
+                    serde_json::json!(state.connections.prompts.len(&entry.metadata.id)),
+                );
                 meta.insert("running".into(), serde_json::json!(running));
                 meta.insert("connectionCount".into(), serde_json::json!(connection_count));
 
@@ -3625,6 +3904,19 @@ impl AcpServer {
         responder: agent_client_protocol::Responder<DeleteSessionResponse>,
     ) {
         let session_id = DriftSessionId(req.session_id.0.to_string());
+        let _freeze = match state.connections.prompts.freeze(&session_id.0) {
+            Ok(freeze) => freeze,
+            Err(error) => {
+                let _ = responder.respond_with_error(AcpError::new(-32602, error));
+                return;
+            }
+        };
+        if let Some(token) = state.cancellations.lock().await.get(&session_id.0) {
+            token.cancel();
+        }
+        let lifecycle_lock = state.session_manager.turn_guard(&session_id).await;
+        let _lifecycle_guard = lifecycle_lock.lock().await;
+        state.connections.prompts.clear(&session_id.0);
         run_session_end_hook(&state.hooks, &session_id, "delete").await;
         if let Some(token) = state.cancellations.lock().await.get(&session_id.0) {
             token.cancel();
@@ -3824,30 +4116,206 @@ impl AcpServer {
         }
     }
 
+    /// The same streamed text/reasoning delivery for ordinary and queued
+    /// turns. Drain before admitting the next prompt.
+    fn session_stream(
+        state: &ServerState,
+        raw_id: &str,
+    ) -> (
+        Option<tokio::sync::mpsc::UnboundedSender<drift_provider::StreamDelta>>,
+        Option<tokio::task::JoinHandle<()>>,
+    ) {
+        if state.stream {
+            let (sd_tx, mut sd_rx) =
+                tokio::sync::mpsc::unbounded_channel::<drift_provider::StreamDelta>();
+            let stream_state = state.clone();
+            let stream_raw_id = raw_id.to_string();
+            let handle = tokio::spawn(async move {
+                // Reasoning deltas arrive token-by-token, which renders as choppy
+                // text on the client. Coalesce consecutive thinking pieces into
+                // one thought chunk, flushing when any of these happens first:
+                //   - ~1s of quiet since the last thinking delta (a debounce that
+                //     keeps a coherent thought together until the model pauses),
+                //   - answer text begins (the model moved past thinking), or
+                //   - the stream closes (the response — possibly tool-call-only —
+                //     completed).
+                // Answer text is forwarded immediately — except whitespace-only
+                // deltas: some models (agnes-2.0-flash) emit nothing but
+                // newlines on the text channel during tool-calling steps, with
+                // all real content in reasoning — forwarding those blank
+                // deltas renders as empty message bubbles on the client.
+                // Whitespace is therefore buffered in `pending_ws` and flushed
+                // as a prefix of the next non-whitespace delta (preserving
+                // intentional formatting like paragraph breaks), or silently
+                // dropped when the stream/turn ends without further real text.
+                // The sink spans the whole turn (several generations), so this
+                // buffering also swallows the blank text of later tool-call-
+                // only generations, not just a leading one.
+                let mut thinking = String::new();
+                let mut pending_ws = String::new();
+                // Deadline pushed forward on every thinking delta, so it fires ~1s
+                // after the model stops emitting reasoning rather than mid-thought.
+                let mut flush_deadline: Option<tokio::time::Instant> = None;
+
+                // Broadcasts to every connection currently attached to this
+                // session, not just the one that started this turn -- see
+                // `broadcast_session_update`'s doc. Per-connection send
+                // failures are logged there and don't stop the stream: with
+                // more than one attached client, one going away is not a
+                // reason to stop delivering to the others.
+                async fn send_thought(state: &ServerState, raw_id: &str, text: String) {
+                    broadcast_session_update(
+                        state,
+                        raw_id,
+                        SessionUpdate::AgentThoughtChunk(ContentChunk::new(
+                            create_text_content_block(text),
+                        )),
+                    )
+                    .await;
+                }
+
+                loop {
+                    let delta = match flush_deadline {
+                        Some(deadline) => tokio::select! {
+                            biased;
+                            d = sd_rx.recv() => d,
+                            _ = tokio::time::sleep_until(deadline) => {
+                                send_thought(
+                                    &stream_state,
+                                    &stream_raw_id,
+                                    std::mem::take(&mut thinking),
+                                )
+                                .await;
+                                flush_deadline = None;
+                                continue;
+                            }
+                        },
+                        None => sd_rx.recv().await,
+                    };
+
+                    match delta {
+                        Some(drift_provider::StreamDelta::Activity) => continue,
+                        Some(drift_provider::StreamDelta::Reasoning(r)) => {
+                            thinking.push_str(&r);
+                            // Reset the debounce: flush only once the model goes
+                            // quiet for ~1s, keeping a single thought intact.
+                            flush_deadline = Some(
+                                tokio::time::Instant::now() + std::time::Duration::from_secs(1),
+                            );
+                        }
+                        Some(drift_provider::StreamDelta::Text(t)) => {
+                            // Whitespace-only text: hold it back (don't flush
+                            // thinking, don't emit a bubble). It is prepended to
+                            // the next real delta so intentional formatting
+                            // (paragraph breaks) survives, and silently dropped
+                            // if none ever arrives.
+                            if t.trim().is_empty() {
+                                pending_ws.push_str(&t);
+                                continue;
+                            }
+                            // Real answer text is starting: flush pending thinking
+                            // first so it renders as a complete block before it.
+                            if !thinking.is_empty() {
+                                send_thought(
+                                    &stream_state,
+                                    &stream_raw_id,
+                                    std::mem::take(&mut thinking),
+                                )
+                                .await;
+                            }
+                            flush_deadline = None;
+                            let payload = format!("{}{t}", std::mem::take(&mut pending_ws));
+                            broadcast_session_update(
+                                &stream_state,
+                                &stream_raw_id,
+                                SessionUpdate::AgentMessageChunk(ContentChunk::new(
+                                    create_text_content_block(payload),
+                                )),
+                            )
+                            .await;
+                        }
+                        None => {
+                            // Stream closed: flush any trailing thinking.
+                            if !thinking.is_empty() {
+                                send_thought(
+                                    &stream_state,
+                                    &stream_raw_id,
+                                    std::mem::take(&mut thinking),
+                                )
+                                .await;
+                            }
+                            break;
+                        }
+                    }
+                }
+            });
+            (Some(sd_tx), Some(handle))
+        } else {
+            (None, None)
+        }
+    }
+
+    async fn admit_prompt(
+        state: &ServerState,
+        req: &PromptRequest,
+        epoch: &ConnectionEpoch,
+    ) -> Result<Option<crate::prompt_queue::Ticket>, AcpError> {
+        let id = req.session_id.0.as_ref();
+        let depth = crate::agent_conn::depth_from_meta(req.meta.as_ref());
+        if depth > 0 {
+            state.connections.enter_peer_mode(epoch).await;
+        }
+        if !state.connections.permits(id, epoch)
+            || (epoch.is_peer() && !Self::session_loadable(state, id).await)
+        {
+            return Err(AcpError::new(-32602, "session not found or not accessible"));
+        }
+        let raw_text = extract_text_from_prompt(&req.prompt);
+        let management = crate::plugin_invoke::parse(&raw_text).is_none()
+            && crate::slash::parse_slash(&raw_text).is_some();
+        if management {
+            return Ok(None);
+        }
+        state
+            .connections
+            .prompts
+            .enqueue(id, if epoch.is_peer() { "peer" } else { "client" })
+            .map(Some)
+            .map_err(|e| AcpError::new(-32602, e))
+    }
+
     async fn handle_prompt_request(
         state: ServerState,
         req: PromptRequest,
         responder: agent_client_protocol::Responder<PromptResponse>,
         connection: ConnectionTo<Client>,
         epoch: ConnectionEpoch,
+        ticket: Option<crate::prompt_queue::Ticket>,
     ) {
         let raw_id: String = req.session_id.0.to_string();
         debug!("Received prompt request for session: {}", raw_id);
 
         let session_id = DriftSessionId(raw_id.clone());
         let depth = crate::agent_conn::depth_from_meta(req.meta.as_ref());
-        if depth > 0 {
-            state.connections.enter_peer_mode(&epoch).await;
-        }
-        if !state.connections.permits(&raw_id, &epoch)
-            || (epoch.is_peer() && !Self::session_loadable(&state, &raw_id).await)
-        {
+        let management = ticket.is_none();
+        let _turn_guard = if let Some(ticket) = ticket {
+            let lock = state.session_manager.turn_guard(&session_id).await;
+            let Some(guard) = ticket.begin(lock).await else {
+                let _ = responder.respond(PromptResponse::new(StopReason::Cancelled));
+                return;
+            };
+            Some(guard)
+        } else {
+            None
+        };
+        if !state.connections.permits(&raw_id, &epoch) {
             let _ = responder
                 .respond_with_error(AcpError::new(-32602, "session not found or not accessible"));
             return;
         }
         let depth = if epoch.is_peer() { depth.max(1) } else { depth };
-        let _brother_depth = crate::agent_conn::BrotherDepthGuard::enter(&raw_id, depth);
+        let _brother_depth =
+            (!management).then(|| crate::agent_conn::BrotherDepthGuard::enter(&raw_id, depth));
 
         // Remember this connection for the session so a background task
         // started outside this handler's scope (schedule_wakeup's deferred
@@ -4052,6 +4520,9 @@ impl AcpServer {
         {
             let peer_command = raw_prompt_text.split_whitespace().next() == Some("/peer");
             let reply = match parsed {
+                Ok(crate::slash::SlashCommand::Prompt { .. }) if epoch.is_peer() => {
+                    "Local session prompt command is only available to direct users.".to_string()
+                }
                 Ok(crate::slash::SlashCommand::Peer(_)) if epoch.is_peer() => {
                     "Peer management slash commands are only available to direct users.".to_string()
                 }
@@ -4140,13 +4611,7 @@ impl AcpServer {
                 return;
             }
 
-            // Preempt any turn already in flight for this session, exactly
-            // as a real `session/prompt` turn does below -- a `!<command>`
-            // is just as much a "the user wants this now" signal as a fresh
-            // prompt.
-            if let Some(old_token) = state.cancellations.lock().await.get(&session_id.0) {
-                old_token.cancel();
-            }
+            // The session queue has already granted exclusive turn admission.
             let cancel_token = CancelToken::default();
             state.cancellations.lock().await.insert(session_id.0.clone(), cancel_token.clone());
 
@@ -4239,134 +4704,7 @@ impl AcpServer {
         // connection attached to this session as typed session updates (not
         // just the one that issued this `session/prompt` -- see
         // `broadcast_session_update`'s doc). Only created when --stream is on.
-        let (stream_sink, stream_handle) = if state.stream {
-            let (sd_tx, mut sd_rx) =
-                tokio::sync::mpsc::unbounded_channel::<drift_provider::StreamDelta>();
-            let stream_state = state.clone();
-            let stream_raw_id = raw_id.clone();
-            let handle = tokio::spawn(async move {
-                // Reasoning deltas arrive token-by-token, which renders as choppy
-                // text on the client. Coalesce consecutive thinking pieces into
-                // one thought chunk, flushing when any of these happens first:
-                //   - ~1s of quiet since the last thinking delta (a debounce that
-                //     keeps a coherent thought together until the model pauses),
-                //   - answer text begins (the model moved past thinking), or
-                //   - the stream closes (the response — possibly tool-call-only —
-                //     completed).
-                // Answer text is forwarded immediately — except whitespace-only
-                // deltas: some models (agnes-2.0-flash) emit nothing but
-                // newlines on the text channel during tool-calling steps, with
-                // all real content in reasoning — forwarding those blank
-                // deltas renders as empty message bubbles on the client.
-                // Whitespace is therefore buffered in `pending_ws` and flushed
-                // as a prefix of the next non-whitespace delta (preserving
-                // intentional formatting like paragraph breaks), or silently
-                // dropped when the stream/turn ends without further real text.
-                // The sink spans the whole turn (several generations), so this
-                // buffering also swallows the blank text of later tool-call-
-                // only generations, not just a leading one.
-                let mut thinking = String::new();
-                let mut pending_ws = String::new();
-                // Deadline pushed forward on every thinking delta, so it fires ~1s
-                // after the model stops emitting reasoning rather than mid-thought.
-                let mut flush_deadline: Option<tokio::time::Instant> = None;
-
-                // Broadcasts to every connection currently attached to this
-                // session, not just the one that started this turn -- see
-                // `broadcast_session_update`'s doc. Per-connection send
-                // failures are logged there and don't stop the stream: with
-                // more than one attached client, one going away is not a
-                // reason to stop delivering to the others.
-                async fn send_thought(state: &ServerState, raw_id: &str, text: String) {
-                    broadcast_session_update(
-                        state,
-                        raw_id,
-                        SessionUpdate::AgentThoughtChunk(ContentChunk::new(
-                            create_text_content_block(text),
-                        )),
-                    )
-                    .await;
-                }
-
-                loop {
-                    let delta = match flush_deadline {
-                        Some(deadline) => tokio::select! {
-                            biased;
-                            d = sd_rx.recv() => d,
-                            _ = tokio::time::sleep_until(deadline) => {
-                                send_thought(
-                                    &stream_state,
-                                    &stream_raw_id,
-                                    std::mem::take(&mut thinking),
-                                )
-                                .await;
-                                flush_deadline = None;
-                                continue;
-                            }
-                        },
-                        None => sd_rx.recv().await,
-                    };
-
-                    match delta {
-                        Some(drift_provider::StreamDelta::Activity) => continue,
-                        Some(drift_provider::StreamDelta::Reasoning(r)) => {
-                            thinking.push_str(&r);
-                            // Reset the debounce: flush only once the model goes
-                            // quiet for ~1s, keeping a single thought intact.
-                            flush_deadline = Some(
-                                tokio::time::Instant::now() + std::time::Duration::from_secs(1),
-                            );
-                        }
-                        Some(drift_provider::StreamDelta::Text(t)) => {
-                            // Whitespace-only text: hold it back (don't flush
-                            // thinking, don't emit a bubble). It is prepended to
-                            // the next real delta so intentional formatting
-                            // (paragraph breaks) survives, and silently dropped
-                            // if none ever arrives.
-                            if t.trim().is_empty() {
-                                pending_ws.push_str(&t);
-                                continue;
-                            }
-                            // Real answer text is starting: flush pending thinking
-                            // first so it renders as a complete block before it.
-                            if !thinking.is_empty() {
-                                send_thought(
-                                    &stream_state,
-                                    &stream_raw_id,
-                                    std::mem::take(&mut thinking),
-                                )
-                                .await;
-                            }
-                            flush_deadline = None;
-                            let payload = format!("{}{t}", std::mem::take(&mut pending_ws));
-                            broadcast_session_update(
-                                &stream_state,
-                                &stream_raw_id,
-                                SessionUpdate::AgentMessageChunk(ContentChunk::new(
-                                    create_text_content_block(payload),
-                                )),
-                            )
-                            .await;
-                        }
-                        None => {
-                            // Stream closed: flush any trailing thinking.
-                            if !thinking.is_empty() {
-                                send_thought(
-                                    &stream_state,
-                                    &stream_raw_id,
-                                    std::mem::take(&mut thinking),
-                                )
-                                .await;
-                            }
-                            break;
-                        }
-                    }
-                }
-            });
-            (Some(sd_tx), Some(handle))
-        } else {
-            (None, None)
-        };
+        let (stream_sink, stream_handle) = Self::session_stream(&state, &raw_id);
 
         // Usage update forwarder — always created (not gated on --stream) so
         // per-turn token usage is reported regardless of streaming mode.
@@ -4385,48 +4723,11 @@ impl AcpServer {
             }
         });
 
-        // Preempt any turn already running for this session (an overlapping
-        // or retried `session/prompt`, or a `schedule_wakeup` re-entry that
-        // hasn't finished yet): cancel it exactly as a `session/cancel`
-        // notification would. Two turns racing the same session's message
-        // history otherwise interleave their reads/writes into what is
-        // effectively a forked, incoherent conversation -- there is
-        // deliberately no queuing or rejection here, since a fresh prompt is
-        // a clear signal the user wants to redirect the agent now, not once
-        // whatever it was doing finishes.
-        if let Some(old_token) = state.cancellations.lock().await.get(&session_id.0) {
-            old_token.cancel();
-        }
-
-        // Register a cancellation token so a `session/cancel` notification can
-        // abort this turn. Removed in the cleanup below once the turn settles.
+        // Only the executing turn owns the cancellation token. Pending
+        // requests cannot replace it or interrupt the current execution.
         let cancel_token = CancelToken::default();
         state.cancellations.lock().await.insert(session_id.0.clone(), cancel_token.clone());
 
-        // Acquire this session's turn guard and hold it for this turn's
-        // entire body (released via `drop(turn_guard)` in the cleanup below).
-        // Cancelling the preempted turn above only signals its `select!` to
-        // resolve -- its in-flight history mutation (if any) still runs
-        // synchronously to completion first (see `SessionManager::
-        // add_messages`'s doc for why that's safe to let finish rather than
-        // abort mid-write), and its cleanup still needs to remove its own
-        // registry entries, including dropping *its* turn guard. Blocking
-        // here until that guard is free guarantees this turn never starts
-        // touching the session until the preempted one has fully unwound.
-        let turn_lock = state.session_manager.turn_guard(&session_id).await;
-        let turn_guard = turn_lock.lock().await;
-
-        // Append this prompt's user message only now, *inside* the turn
-        // guard. Appending it earlier (before the lock) let a prompt that had
-        // to wait for an un-preemptible in-flight turn (a `schedule_wakeup`
-        // re-entry holds the guard but registers no cancel token) wedge its
-        // user message mid-history; the old turn then kept appending after
-        // it and ended on its own assistant text, so when this turn finally
-        // started, the history's last message was `assistant` — which
-        // Anthropic rejects with "This model does not support assistant
-        // message prefill. The conversation must end with a user message."
-        // Inside the guard, this message is guaranteed to be the history's
-        // tail when generation begins.
         let user_message = if prompt_media.is_empty() {
             Message::User(user_text.clone().into())
         } else {
@@ -4517,12 +4818,8 @@ impl AcpServer {
             })),
         };
 
-        // Turn settled (or was cancelled) — deregister the token and release
-        // the turn guard so a preempting or subsequent `session/prompt` for
-        // this session can proceed. Guarded removal: if a preempting turn
-        // already replaced the registry entry with *its* token, leave it.
+        // Keep the turn guard through stream drainage, persistence and response.
         remove_cancel_token_if_same(&state.cancellations, &session_id.0, &cancel_token).await;
-        drop(turn_guard);
 
         drop(stream_sink);
         // Drain the streaming forwarder before the final PromptResponse is
@@ -6191,7 +6488,99 @@ impl AcpServer {
                     Err(error) => err_result(error),
                 }
             }
+            n if n == drift_tools::SESSION_LIST_TOOL_NAME => {
+                let depth = crate::agent_conn::session_depth(&session_id.0);
+                let mut entries = Vec::new();
+                for e in state.session_manager.list_active_session_entries().await {
+                    let target = &e.metadata.id;
+                    if !Self::local_prompt_access(state, &session_id.0, target, depth) {
+                        continue;
+                    }
+                    entries.push(serde_json::json!({"session_id":target,"title":e.metadata.name,"cwd":e.metadata.cwd,
+                        "running":state.cancellations.lock().await.get(target).is_some_and(|t|!t.is_cancelled()),
+                        "queue_length":state.connections.prompts.len(target)}));
+                }
+                entries.sort_by(|a, b| a["session_id"].as_str().cmp(&b["session_id"].as_str()));
+                ToolResult {
+                    name: tc.name.clone(),
+                    content: serde_json::json!({"sessions":entries}),
+                    is_error: false,
+                    id: tc.id.clone(),
+                }
+            }
+            n if n == drift_tools::PROMPT_TOOL_NAME => {
+                let Some(target) = tc.arguments["session_id"].as_str().filter(|s| !s.is_empty())
+                else {
+                    return err_result("session_id is required".into());
+                };
+                let Some(prompt) = tc.arguments["prompt"].as_str() else {
+                    return err_result("prompt is required".into());
+                };
+                let notify = match tc.arguments.get("notify") {
+                    None => true,
+                    Some(v) => match v.as_bool() {
+                        Some(v) => v,
+                        None => return err_result("notify must be boolean".into()),
+                    },
+                };
+                if target == session_id.0 {
+                    return err_result(
+                        "cannot prompt the current session; use schedule_wakeup".into(),
+                    );
+                }
+                let depth = crate::agent_conn::session_depth(&session_id.0);
+                if !Self::local_prompt_access(state, &session_id.0, target, depth)
+                    || !state
+                        .session_manager
+                        .session_exists(&DriftSessionId(target.to_string()))
+                        .await
+                {
+                    return err_result("session not found or not accessible".into());
+                }
+                // A synchronous cross-process wait may depend on this process;
+                // peer-origin turns must not create new synchronous waits.
+                if depth > 0 && !notify {
+                    return err_result("peer-origin turns require notify=true".into());
+                }
+                let _wait = if notify {
+                    None
+                } else {
+                    match state.connections.prompts.wait_edge(&session_id.0, target) {
+                        Ok(edge) => Some(edge),
+                        Err(e) => return err_result(e),
+                    }
+                };
+                let (id, completion) = match Self::enqueue_message(
+                    state.clone(),
+                    DriftSessionId(target.to_string()),
+                    prompt.to_string(),
+                    format!("local:{}", session_id.0),
+                    depth,
+                    None,
+                    Some(session_id.0.clone()),
+                ) {
+                    Ok(v) => v,
+                    Err(e) => return err_result(e),
+                };
+                let content = if notify {
+                    serde_json::json!({"status":"accepted","request_id":id,"session_id":target})
+                } else {
+                    match completion.await {
+                        Ok(v) => v,
+                        Err(_) => return err_result("queued turn failed".into()),
+                    }
+                };
+                let is_error =
+                    matches!(content["status"].as_str(), Some("failed" | "rejected" | "cancelled"));
+                ToolResult { name: tc.name.clone(), content, is_error, id: tc.id.clone() }
+            }
             n if n == drift_tools::AGENT_TALK_TOOL_NAME => {
+                if crate::agent_conn::session_depth(&session_id.0) > 0
+                    && (tc.arguments["action"] == "prompt" || tc.arguments.get("prompt").is_some())
+                    && tc.arguments["notify"] != true
+                {
+                    return err_result("peer-origin turns require notify=true".into());
+                }
                 match crate::agent_conn::talk(&tc.arguments).await {
                     Ok(content) => ToolResult {
                         name: tc.name.clone(),
@@ -6416,9 +6805,8 @@ impl AcpServer {
     ///   if so, yields entirely -- the human's own prompt already
     ///   supersedes this follow-up, and the just-appended summary is still
     ///   right there in history for that turn to see.
-    /// - Otherwise registers its own cancel token so a `session/prompt`
-    ///   arriving once this follow-up turn has already started can still
-    ///   preempt it exactly like any other turn.
+    /// - Registers its own cancel token after FIFO admission, so an explicit
+    ///   session/cancel can abort it like any other turn.
     ///
     /// `delay` staggers the very start of this call (typically zero, but see
     /// `spawn_delegate`'s multi-delegation stagger) -- purely a convenience
@@ -6434,8 +6822,14 @@ impl AcpServer {
                 tokio::time::sleep(delay).await;
             }
 
+            let Ok(ticket) = state.connections.prompts.enqueue(&session_id.0, "background") else {
+                tracing::warn!("session {} prompt queue full", session_id.0);
+                return;
+            };
             let turn_lock = state.session_manager.turn_guard(&session_id).await;
-            let turn_guard = turn_lock.lock().await;
+            let Some(turn_guard) = ticket.begin(turn_lock).await else {
+                return;
+            };
             if !crate::followup::claim(&state.session_manager, &session_id) {
                 return;
             }
@@ -6611,18 +7005,16 @@ impl AcpServer {
                 None => sleep.await,
             }
 
-            // Wait for this session's turn guard before touching its history
-            // at all (not just before running the loop below): a
-            // `schedule_wakeup` re-entry is not a fresh user action like a
-            // `session/prompt` (which does preempt an in-flight turn in
-            // `handle_prompt_request`) -- if the user is actively
-            // interacting with the session right now, injecting this
-            // background prompt mid-turn would land confusingly in the
-            // middle of an unrelated live conversation. Waiting for the
-            // guard means the injection and the loop that consumes it both
-            // happen only once any foreground turn has finished.
+            // Enter the same session queue as foreground turns. Inject the
+            // wakeup prompt only after the preceding turn has finished.
+            let Ok(ticket) = state.connections.prompts.enqueue(&session_id.0, "background") else {
+                tracing::warn!("session {} prompt queue full", session_id.0);
+                return;
+            };
             let turn_lock = state.session_manager.turn_guard(&session_id).await;
-            let turn_guard = turn_lock.lock().await;
+            let Some(turn_guard) = ticket.begin(turn_lock).await else {
+                return;
+            };
 
             // Register a cancel token for this wakeup turn. Without one, a
             // wakeup turn is un-preemptible: an incoming `session/prompt`
@@ -6779,7 +7171,7 @@ impl AcpServer {
                         if task_cancelled {
                             "cancelled via /task cancel"
                         } else {
-                            "preempted by an incoming prompt"
+                            "aborted by explicit cancellation"
                         },
                     );
                     // Preserve history like a cancelled foreground turn does.
@@ -6798,7 +7190,7 @@ impl AcpServer {
                         if task_cancelled {
                             "cancelled via /task cancel".to_string()
                         } else {
-                            "preempted by an incoming prompt".to_string()
+                            "aborted by explicit cancellation".to_string()
                         },
                     )
                     .await;
@@ -8674,6 +9066,16 @@ impl AcpServer {
             ));
         }
         for (name, description, schema) in [
+            (
+                drift_tools::SESSION_LIST_TOOL_NAME,
+                drift_tools::session_list_tool_description(),
+                drift_tools::session_list_tool_schema(),
+            ),
+            (
+                drift_tools::PROMPT_TOOL_NAME,
+                drift_tools::prompt_tool_description(),
+                drift_tools::prompt_tool_schema(),
+            ),
             (
                 drift_tools::AGENT_OPEN_TOOL_NAME,
                 drift_tools::agent_open_tool_description(),
@@ -20039,6 +20441,134 @@ steps:
         (state, session)
     }
 
+    #[tokio::test]
+    async fn local_prompt_tool_acknowledges_queue_and_sync_result_and_checks_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut state, source) = make_state_with_persisted_session(dir.path()).await;
+        let target = state.session_manager.create_session("Target".into()).await;
+        let foreign = state.session_manager.create_session("Foreign".into()).await;
+        assert_ne!(source.id, target.id);
+        let alice = ConnectionEpoch::new(ConnectionMeta::new(Some("alice".into())));
+        let bob = ConnectionEpoch::new(ConnectionMeta::new(Some("bob".into())));
+        state.connections.claim(&source.id.0, &alice);
+        state.connections.claim(&target.id.0, &alice);
+        state.connections.claim(&foreign.id.0, &bob);
+        state.provider = Arc::new(Mutex::new(MockProvider::new(vec![
+            GenerateResponse {
+                text: "LOCAL_NOTIFY_REPLY".into(),
+                is_finished: true,
+                ..Default::default()
+            },
+            GenerateResponse {
+                text: "LOCAL_SYNC_REPLY".into(),
+                is_finished: true,
+                ..Default::default()
+            },
+        ])));
+        let list = ToolCall {
+            id: Some("list".into()),
+            name: "session_list".into(),
+            arguments: serde_json::json!({}),
+        };
+        let list =
+            AcpServer::execute_special_tool(&state, &source.id, &None, &None, None, None, &list)
+                .await;
+        assert!(!list.is_error);
+        assert_eq!(list.content["sessions"].as_array().unwrap().len(), 2);
+        assert!(!list.content.to_string().contains(&foreign.id.0));
+        let call = |id: &str, text: &str, notify: bool| ToolCall {
+            id: Some("message".into()),
+            name: "prompt".into(),
+            arguments: serde_json::json!({"session_id":id,"prompt":text,"notify":notify}),
+        };
+        let refused = AcpServer::execute_special_tool(
+            &state,
+            &source.id,
+            &None,
+            &None,
+            None,
+            None,
+            &call(&foreign.id.0, "forbidden", true),
+        )
+        .await;
+        assert!(refused.is_error);
+        let self_call = AcpServer::execute_special_tool(
+            &state,
+            &source.id,
+            &None,
+            &None,
+            None,
+            None,
+            &call(&source.id.0, "self", false),
+        )
+        .await;
+        assert!(self_call.is_error);
+        let lock = state.session_manager.turn_guard(&target.id).await;
+        let guard = lock.lock().await;
+        let accepted = tokio::time::timeout(
+            Duration::from_secs(1),
+            AcpServer::execute_special_tool(
+                &state,
+                &source.id,
+                &None,
+                &None,
+                None,
+                None,
+                &call(&target.id.0, "test notification", true),
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(!accepted.is_error, "{:?}", accepted.content);
+        assert_eq!(accepted.content["status"], "accepted");
+        assert_eq!(state.connections.prompts.len(&target.id.0), 1);
+        assert!(
+            !format!("{:?}", state.session_manager.get_session(&target.id).await.unwrap().messages)
+                .contains("test notification")
+        );
+        drop(guard);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let data = state.session_manager.get_session(&target.id).await.unwrap();
+                if format!("{:?}", data.messages).contains("LOCAL_NOTIFY_REPLY") {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            AcpServer::execute_special_tool(
+                &state,
+                &source.id,
+                &None,
+                &None,
+                None,
+                None,
+                &call(&target.id.0, "test synchronous", false),
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(!result.is_error, "{:?}", result.content);
+        assert_eq!(result.content["text"], "LOCAL_SYNC_REPLY");
+        assert_eq!(result.content["status"], "completed");
+        let _depth = crate::agent_conn::BrotherDepthGuard::enter(&source.id.0, 1);
+        let blocked = AcpServer::execute_special_tool(
+            &state,
+            &source.id,
+            &None,
+            &None,
+            None,
+            None,
+            &call(&target.id.0, "private target", true),
+        )
+        .await;
+        assert!(blocked.is_error);
+    }
+
     // ========================================================================
     // Per-session cwd tests (make_session_context)
     // ========================================================================
@@ -20656,19 +21186,53 @@ steps:
     }
 
     #[tokio::test]
-    async fn an_input_source_line_cancels_the_turn_in_flight() {
+    async fn an_input_source_line_queues_behind_the_turn_in_flight() {
         use crate::input_source::InputHost;
         let dir = tempfile::tempdir().unwrap();
-        let (state, session) = make_state_with_persisted_session(dir.path()).await;
+        let (mut state, session) = make_state_with_persisted_session(dir.path()).await;
+        state.provider = Arc::new(Mutex::new(MockProvider::new(vec![GenerateResponse {
+            text: "answered queued input".to_string(),
+            is_finished: true,
+            ..Default::default()
+        }])));
+        // Model an active turn holding the same guard and cancellation
+        // token as a real ACP prompt.
+        let lock = state.session_manager.turn_guard(&session.id).await;
+        let guard = lock.lock().await;
         let running = CancelToken::default();
         state.cancellations.lock().await.insert(session.id.0.clone(), running.clone());
 
         let host = crate::input_acp::AcpInputHost::new(state.clone(), session.id.clone());
-        host.deliver("stop that, do this instead".to_string()).await;
+        host.deliver("next input".to_string()).await;
 
-        assert!(running.is_cancelled(), "the turn that was running must be interrupted");
+        assert!(!running.is_cancelled(), "new input must not abort the current turn");
+        assert_eq!(state.connections.prompts.len(&session.id.0), 1);
         let messages = state.session_manager.get_messages(&session.id).await.unwrap();
-        assert_eq!(user_texts(&messages), ["stop that, do this instead"]);
+        assert!(user_texts(&messages).is_empty(), "pending input must not mutate active history");
+
+        // Simulate normal completion, then allow the queued input to run.
+        remove_cancel_token_if_same(&state.cancellations, &session.id.0, &running).await;
+        drop(guard);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let messages = state.session_manager.get_messages(&session.id).await.unwrap();
+                if messages.iter().any(|m| match m {
+                    Message::Assistant(a) => matches!(
+                        &a.content,
+                        LanguageModelResponseContentType::Text(t) if t == "answered queued input"
+                    ),
+                    _ => false,
+                }) {
+                    assert_eq!(user_texts(&messages), ["next input"]);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("queued input must execute when the current turn finishes");
+        assert_eq!(state.connections.prompts.len(&session.id.0), 0);
+        assert!(!running.is_cancelled());
     }
 
     /// A mock model that records the role of the LAST message of every request it receives, so a

@@ -331,6 +331,21 @@ describe("prompting", () => {
     expect(state().app.open["s1"]!.items.map((i) => i.kind)).toEqual(["user", "assistant"]);
   });
 
+  test("the session remains busy until all queued prompt responses settle", async () => {
+    const { c, server, state } = await ready();
+    const a = c.send("s1", "first");
+    const b = c.send("s1", "second");
+    await tick();
+    const reqs = server.last.sent.filter(m => m.method === "session/prompt");
+    expect(reqs.length).toBe(2);
+    server.last.handlers.onMessage(JSON.stringify({id:reqs[0]!.id,result:{stopReason:"cancelled"}}));
+    await a;
+    expect(state().app.open["s1"]!.busy).toBe(true);
+    server.last.handlers.onMessage(JSON.stringify({id:reqs[1]!.id,result:{stopReason:"end_turn"}}));
+    await b;
+    expect(state().app.open["s1"]!.busy).toBe(false);
+  });
+
   test("an empty or blank message sends nothing", async () => {
     const { c, server } = await ready();
     const before = server.last.sent.length;
