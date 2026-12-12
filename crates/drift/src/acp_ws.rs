@@ -974,8 +974,6 @@ where
     Ok(())
 }
 
-/// `"429 Too Many Requests"`-style status text for the codes a gate may use.
-
 /// Constant-time `?token=` check. `None` means no listen secret is configured,
 /// which does not admit a cookieless client.
 fn listen_token_matches(query: &str, expected: Option<&str>) -> bool {

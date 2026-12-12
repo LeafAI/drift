@@ -92,9 +92,7 @@ struct Secret(String);
 impl Drop for Secret {
     fn drop(&mut self) {
         let mut bytes = std::mem::take(&mut self.0).into_bytes();
-        for byte in &mut bytes {
-            *byte = 0;
-        }
+        bytes.fill(0);
     }
 }
 
@@ -1117,12 +1115,14 @@ fn percent_decode(raw: &str) -> String {
     let mut out = Vec::new();
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(v) = u8::from_str_radix(&raw[i + 1..i + 3], 16) {
-                out.push(v);
-                i += 3;
-                continue;
-            }
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(v) = u8::from_str_radix(hex, 16)
+        {
+            out.push(v);
+            i += 3;
+            continue;
         }
         out.push(bytes[i]);
         i += 1;
@@ -1304,6 +1304,12 @@ mod tests {
                 break;
             }
         }
+    }
+
+    #[test]
+    fn percent_decoder_accepts_unicode_without_panicking() {
+        assert_eq!(percent_decode("%世"), "%世");
+        assert_eq!(percent_decode("%E4%B8%96"), "世");
     }
 
     #[test]
