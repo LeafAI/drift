@@ -20,7 +20,17 @@ use crate::acp_server::{AcpServer, AskResolution, ServerState, ToolResultSpill};
 
 /// Tools a script may not call: itself (runaway recursion) and the ones that start other agents or
 /// talk to the user, which a script has no business doing unattended.
-const NOT_CALLABLE: &[&str] = &["code_exec", "agent", "delegate", "delegation_check", "ask_user"];
+const NOT_CALLABLE: &[&str] = &[
+    "code_exec",
+    "agent",
+    "delegate",
+    "delegation_check",
+    "ask_user",
+    "agent_open",
+    "agent_talk",
+    "agent_close",
+    "agent_peers",
+];
 
 /// What a finished script produced.
 #[derive(Debug, Clone, PartialEq)]

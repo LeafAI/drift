@@ -451,3 +451,24 @@ body.resizing { cursor: col-resize; user-select: none; }
 .voice-toggle:hover { border-color: var(--line-strong); color: var(--text); background: var(--user); }
 .voice-toggle.on { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
 .voice-toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+/* Public-workspace sign-in: consistent with the landing page, theme aware. */
+.login { background: radial-gradient(ellipse at 20% 8%, var(--accent-soft), transparent 45%), var(--panel); padding: 32px 16px; }
+.login-card { width: min(420px, 100%); gap: 15px; padding: 30px; border-radius: 18px; }
+.login-brand { gap: 13px; margin-bottom: 2px; }
+.login-emoji { width: 43px; height: 43px; border-radius: 11px; background: var(--accent-soft); color: var(--accent); font-weight: 750; font-size: 32px; }
+.login-card h1 { font-size: 24px; letter-spacing: -0.035em; }
+.login-card .why { font-size: 14px; }
+.oauth-options { display: grid; gap: 9px; }
+.oauth-button { display: grid; grid-template-columns: 24px 1fr 15px; align-items: center; gap: 10px; min-height: 46px; padding: 10px 13px; border: 1px solid var(--line-strong); border-radius: 9px; background: var(--elevated); color: var(--text); text-decoration: none; font-size: 14px; font-weight: 600; }
+.oauth-button:hover { background: var(--hover); border-color: var(--accent); }
+.oauth-button:focus-visible,.login-links a:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+.oauth-arrow { color: var(--muted); }
+.login-divider { display: flex; align-items: center; gap: 11px; color: var(--muted); font-size: 12px; margin: 2px 0; }
+.login-divider::before,.login-divider::after { content: ""; flex: 1; height: 1px; background: var(--line); }
+.login-links { display: flex; align-items: center; justify-content: space-between; gap: 12px; border-top: 1px solid var(--line); padding-top: 13px; margin-top: 4px; font-size: 12px; }
+.login-links a { color: var(--muted); text-decoration: none; }
+.login-links a:hover { color: var(--accent); text-decoration: underline; }
+.login-discovery { margin: 0; color: var(--muted); font-size: 13px; }
+.login-retry { border: 0; background: none; color: inherit; text-decoration: underline; padding: 0; }
+@media (max-width: 480px) { .login-card { padding: 22px; } }

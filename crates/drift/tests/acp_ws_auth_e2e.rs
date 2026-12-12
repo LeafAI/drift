@@ -275,8 +275,9 @@ async fn websocket_without_a_session_is_refused_once_users_are_configured() {
 }
 
 #[tokio::test]
-async fn shared_token_is_not_a_side_door_when_users_are_configured() {
-    // `--listen-secret` + a user table: the cookie is the only way in.
+async fn listen_secret_admits_when_users_are_configured_and_a_wrong_token_does_not() {
+    // Cookie login and `--listen-secret` are both doors. A wrong token is 401,
+    // not a second chance at the cookie gate.
     let hash = hash_with_cli("alice-pw").await;
     let home = TempDir::new().unwrap();
     write_config(home.path(), &[("alice", &hash)], "");
@@ -301,7 +302,9 @@ async fn shared_token_is_not_a_side_door_when_users_are_configured() {
         .spawn()
         .unwrap();
     wait_ready(&addr).await;
-    assert_eq!(ws_status(&addr, None, "?token=s3cret").await, 401, "token must no longer admit");
+    assert_eq!(ws_status(&addr, None, "?token=s3cret").await, 101);
+    assert_eq!(ws_status(&addr, None, "?token=nope").await, 401);
+    assert_eq!(ws_status(&addr, None, "").await, 401);
 }
 
 #[tokio::test]
@@ -701,4 +704,281 @@ async fn a_remote_bind_with_logins_and_no_tls_is_refused_at_startup() {
     assert!(!status.success(), "must refuse to start");
     let log = std::fs::read_to_string(home.path().join("drift-stderr.log")).unwrap_or_default();
     assert!(log.contains("without TLS"), "got: {log}");
+}
+
+// OAuth-only configuration must activate the same gate as password login.
+async fn oauth_fixture(base: &str) -> Fixture {
+    let home = TempDir::new().unwrap();
+    let addr = format!("127.0.0.1:{}", free_port().await);
+    let mut cfg = format!("web:\n  auth:\n    oauth:\n      public_url: http://{addr}\n");
+    for (name, subject) in [("google", "sub-1"), ("github", "42"), ("gitlab", "42")] {
+        cfg.push_str(&format!("      {name}:\n        client_id: {name}-test\n        client_secret: {name}-secret\n        users:\n          '{subject}': alice\n"));
+        if name == "gitlab" {
+            cfg.push_str(&format!("        base_url: {base}\n"));
+        }
+    }
+    write_config(home.path(), &[], &cfg);
+    let server = spawn(home.path(), &addr);
+    wait_ready(&addr).await;
+    Fixture { home_path: home.path().to_path_buf(), _home: home, addr, _server: server }
+}
+
+fn oauth_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(IO_TIMEOUT)
+        .build()
+        .unwrap()
+}
+
+fn oauth_cookie(r: &reqwest::Response, name: &str) -> String {
+    r.headers()
+        .get_all("set-cookie")
+        .iter()
+        .map(|v| v.to_str().unwrap())
+        .find(|v| v.starts_with(&format!("{name}=")))
+        .expect("missing cookie")
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string()
+}
+
+async fn oauth_start(
+    c: &reqwest::Client,
+    f: &Fixture,
+    name: &str,
+    next: Option<&str>,
+) -> (reqwest::Url, String) {
+    let mut req = c.get(format!("http://{}/auth/oauth/{name}/start", f.addr));
+    if let Some(next) = next {
+        req = req.query(&[("next", next)]);
+    }
+    let r = req.send().await.unwrap();
+    assert_eq!(r.status(), 302);
+    let cookie = oauth_cookie(&r, "drift_oauth_state");
+    let h = r.headers()["set-cookie"].to_str().unwrap();
+    assert!(h.contains("HttpOnly") && h.contains("SameSite=Lax") && h.contains("Path=/auth/oauth"));
+    let url = reqwest::Url::parse(r.headers()["location"].to_str().unwrap()).unwrap();
+    let q: std::collections::HashMap<_, _> = url.query_pairs().collect();
+    assert_eq!(q["state"], cookie.split_once('=').unwrap().1);
+    assert_eq!(q["response_type"], "code");
+    assert_eq!(q["code_challenge_method"], "S256");
+    assert_eq!(q["code_challenge"].len(), 43);
+    assert_eq!(q["client_id"], format!("{name}-test"));
+    assert_eq!(q["redirect_uri"], format!("http://{}/auth/oauth/{name}/callback", f.addr));
+    assert!(!url.as_str().contains("secret"));
+    (url, cookie)
+}
+
+async fn oauth_callback(
+    c: &reqwest::Client,
+    f: &Fixture,
+    name: &str,
+    state: &str,
+    cookie: Option<&str>,
+    code: &str,
+) -> reqwest::Response {
+    let mut req = c
+        .get(format!("http://{}/auth/oauth/{name}/callback", f.addr))
+        .query(&[("state", state), ("code", code)])
+        .header("origin", "https://provider.example");
+    if let Some(cookie) = cookie {
+        req = req.header("cookie", cookie);
+    }
+    req.send().await.unwrap()
+}
+
+async fn oauth_ws(f: &Fixture, cookie: &str) {
+    let mut req = format!("ws://{}/acp", f.addr).into_client_request().unwrap();
+    req.headers_mut().insert("cookie", cookie.parse().unwrap());
+    let (mut ws, r) =
+        timeout(IO_TIMEOUT, tokio_tungstenite::connect_async(req)).await.unwrap().unwrap();
+    assert_eq!(r.status(), 101);
+    ws.close(None).await.unwrap();
+}
+
+fn oauth_form(r: &wiremock::Request) -> std::collections::HashMap<String, String> {
+    let mut url = reqwest::Url::parse("http://localhost/").unwrap();
+    url.set_query(Some(std::str::from_utf8(&r.body).unwrap()));
+    url.query_pairs().into_owned().collect()
+}
+
+fn oauth_pkce(verifier: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut result = String::new();
+    let (mut bits, mut n) = (0u32, 0);
+    for byte in Sha256::digest(verifier.as_bytes()) {
+        bits = (bits << 8) | u32::from(byte);
+        n += 8;
+        while n >= 6 {
+            n -= 6;
+            result.push(alphabet[((bits >> n) & 63) as usize] as char);
+        }
+    }
+    if n > 0 {
+        result.push(alphabet[((bits << (6 - n)) & 63) as usize] as char);
+    }
+    result
+}
+
+#[tokio::test]
+async fn oauth_provider_redirects_and_state_rejections() {
+    let mock = wiremock::MockServer::start().await;
+    let f = oauth_fixture(&mock.uri()).await;
+    let c = oauth_client();
+    assert_eq!(ws_status(&f.addr, None, "").await, 401);
+    let methods = c.get(format!("http://{}/auth/methods", f.addr)).send().await.unwrap();
+    assert_eq!(methods.status(), 200);
+    assert_eq!(
+        methods.json::<serde_json::Value>().await.unwrap(),
+        serde_json::json!({"password":false,"oauth":["google","github","gitlab"]})
+    );
+    let gitlab = format!("{}/oauth/authorize", mock.uri());
+    for (name, endpoint, scope) in [
+        ("google", "https://accounts.google.com/o/oauth2/v2/auth", "openid email"),
+        ("github", "https://github.com/login/oauth/authorize", "read:user"),
+        ("gitlab", gitlab.as_str(), "read_user"),
+    ] {
+        let (url, cookie) = oauth_start(&c, &f, name, None).await;
+        assert_eq!(url.as_str().split('?').next().unwrap(), endpoint);
+        let q: std::collections::HashMap<_, _> = url.query_pairs().collect();
+        assert_eq!(q["scope"], scope);
+        if name == "google" {
+            assert_eq!(q["access_type"], "offline");
+            assert_eq!(q["prompt"], "consent");
+        }
+        for (state, supplied) in
+            [(q["state"].as_ref(), None), ("wrong-state", Some(cookie.as_str()))]
+        {
+            let r = oauth_callback(&c, &f, name, state, supplied, "fake").await;
+            assert_eq!(r.status(), 400);
+            assert!(!r.headers().contains_key("set-cookie"));
+        }
+        let r = c
+            .get(format!("http://{}/auth/oauth/{name}/start", f.addr))
+            .query(&[("next", "https://evil.example/callback")])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 400);
+    }
+    let (_, cookie) = oauth_start(&c, &f, "gitlab", None).await;
+    let state = cookie.split_once('=').unwrap().1;
+    assert_eq!(oauth_callback(&c, &f, "github", state, Some(&cookie), "fake").await.status(), 400);
+    assert_eq!(oauth_callback(&c, &f, "gitlab", state, Some(&cookie), "fake").await.status(), 400);
+    assert!(mock.received_requests().await.unwrap().is_empty());
+    assert_eq!(
+        c.get(format!("http://{}/auth/oauth/unknown/start", f.addr)).send().await.unwrap().status(),
+        404
+    );
+}
+
+#[tokio::test]
+async fn oauth_gitlab_exchange_refresh_logout_and_replay() {
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let mock = MockServer::start().await;
+    let f = oauth_fixture(&mock.uri()).await;
+    let c = oauth_client();
+    let next = "http://127.0.0.1:43111/cb/test";
+    let (url, state_cookie) = oauth_start(&c, &f, "gitlab", Some(next)).await;
+    let q: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
+    let challenge = q["code_challenge"].clone();
+    let redirect = q["redirect_uri"].clone();
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .and(header("accept", "application/json"))
+        .and(move |r: &wiremock::Request| {
+            let f = oauth_form(r);
+            f.get("grant_type").is_some_and(|v| v == "authorization_code")
+                && f.get("code").is_some_and(|v| v == "test-code")
+                && f.get("client_id").is_some_and(|v| v == "gitlab-test")
+                && f.get("client_secret").is_some_and(|v| v == "gitlab-secret")
+                && f.get("redirect_uri") == Some(&redirect)
+                && f.get("code_verifier").is_some_and(|v| oauth_pkce(v) == challenge)
+        })
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "access_token": "access-only", "refresh_token": "refresh-original"
+        })))
+        .expect(1)
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v4/user"))
+        .and(header("authorization", "Bearer access-only"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"id": 42})))
+        .expect(1)
+        .mount(&mock)
+        .await;
+    let r = oauth_callback(&c, &f, "gitlab", &q["state"], Some(&state_cookie), "test-code").await;
+    assert_eq!(r.status(), 302);
+    let session = oauth_cookie(&r, "drift_session");
+    let url = reqwest::Url::parse(r.headers()["location"].to_str().unwrap()).unwrap();
+    assert_eq!(url.as_str().split('?').next().unwrap(), next);
+    let returned: std::collections::HashMap<_, _> = url.query_pairs().collect();
+    assert_eq!(returned["drift_session"], session.split_once('=').unwrap().1);
+    assert_eq!(returned["refresh_token"], "refresh-original");
+    assert!(!url.as_str().contains("access-only"));
+    assert!(
+        r.headers()
+            .get_all("set-cookie")
+            .iter()
+            .any(|h| h.to_str().unwrap().starts_with("drift_oauth_state=;"))
+    );
+    assert!(!r.text().await.unwrap().contains("access-only"));
+    oauth_ws(&f, &session).await;
+    assert_eq!(
+        oauth_callback(&c, &f, "gitlab", &q["state"], Some(&state_cookie), "test-code")
+            .await
+            .status(),
+        400
+    );
+    assert_eq!(
+        post(&f.addr, "/auth/logout", "", &format!("Cookie: {session}\r\n")).await.status,
+        200
+    );
+    assert_eq!(ws_status(&f.addr, Some(&session), "").await, 401);
+
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .and(|r: &wiremock::Request| {
+            let f = oauth_form(r);
+            f.get("grant_type").is_some_and(|v| v == "refresh_token")
+                && f.get("refresh_token").is_some_and(|v| v == "refresh-original")
+                && f.get("client_id").is_some_and(|v| v == "gitlab-test")
+                && f.get("client_secret").is_some_and(|v| v == "gitlab-secret")
+        })
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "access_token": "access-renewed", "refresh_token": "refresh-rotated"
+        })))
+        .expect(1)
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v4/user"))
+        .and(header("authorization", "Bearer access-renewed"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"id": 42})))
+        .expect(1)
+        .mount(&mock)
+        .await;
+    let endpoint = format!("http://{}/auth/oauth/gitlab/refresh", f.addr);
+    let body = serde_json::json!({"refresh_token": "refresh-original"});
+    assert_eq!(c.post(&endpoint).json(&body).send().await.unwrap().status(), 403);
+    let r = c
+        .post(&endpoint)
+        .header("origin", format!("http://{}", f.addr))
+        .header("x-drift-csrf", "1")
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let new_session = oauth_cookie(&r, "drift_session");
+    assert_ne!(new_session, session);
+    assert_eq!(r.json::<serde_json::Value>().await.unwrap()["refresh_token"], "refresh-rotated");
+    oauth_ws(&f, &new_session).await;
+    mock.verify().await;
 }

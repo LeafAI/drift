@@ -272,6 +272,7 @@ where
     }
 
     let headers = parse_headers(&head);
+    let method = request_method(&head).unwrap_or_default();
     let client = resolve_client(
         peer,
         tls_here,
@@ -284,10 +285,21 @@ where
     // so without this check any web page a user visits could open a socket to
     // this server from the user's own browser. Checked before the token so a
     // cross-site probe learns nothing about whether its guess was close.
-    match options
-        .origin_policy
-        .check(headers.get("origin").map(String::as_str), headers.get("host").map(String::as_str))
-    {
+    // OAuth callbacks are top-level navigations from the provider. Their
+    // Origin is absent or is the provider, so the same-host check does not
+    // apply. The state cookie binds the request instead.
+    let oauth_navigation = method.eq_ignore_ascii_case("GET")
+        && path.starts_with("/auth/oauth/")
+        && !path.ends_with("/refresh");
+    let origin_decision = if oauth_navigation {
+        OriginDecision::Allowed
+    } else {
+        options.origin_policy.check(
+            headers.get("origin").map(String::as_str),
+            headers.get("host").map(String::as_str),
+        )
+    };
+    match origin_decision {
         OriginDecision::Allowed => {}
         OriginDecision::MissingRejected => {
             info!("Rejected WebSocket connection from {}: missing Origin header", client.ip);
@@ -344,6 +356,7 @@ where
         return handle_gate_request(
             &mut stream,
             path,
+            query,
             kind,
             &head,
             &headers,
@@ -363,24 +376,30 @@ where
         .await;
     }
 
-    // WebSocket admission. When a gate is installed it is the *only* way in:
-    // installing one must not leave a weaker side door (a shared `?token=`
-    // secret nobody rotates) open next to it. Without a gate the historical
-    // `?token=` check is unchanged.
+    // WebSocket admission. A valid session cookie wins. Otherwise, when a
+    // listen secret is set, `?token=` admits a machine client with no username.
+    // A wrong or missing token is 401 and is not given a second chance. The
+    // listen secret is never consulted on `/auth/*`. Without a gate the
+    // historical `?token=` check below is unchanged.
     let session: Option<Arc<dyn LiveSession>> = if let Some(gate) = &options.gate {
         let info = ClientInfo { ip: client.ip, secure: client.secure };
         match gate.admit(headers.get("cookie").map(String::as_str), info).await {
             Admission::Allowed(session) => Some(session),
             Admission::Denied => {
-                info!("Rejected WebSocket connection from {}: no valid session", client.ip);
-                write_http_response(
-                    &mut stream,
-                    "401 Unauthorized",
-                    "text/plain",
-                    "login required",
-                )
-                .await?;
-                return Ok(());
+                if !listen_token_matches(query, secret.as_deref()) {
+                    let message = if secret.is_some() { "invalid token" } else { "login required" };
+                    info!("Rejected WebSocket connection from {}: {message}", client.ip);
+                    record_abnormal_access(
+                        options.audit_log.as_deref(),
+                        "ws_rejected",
+                        client.ip,
+                        &format!("{message} on {path}"),
+                    );
+                    write_http_response(&mut stream, "401 Unauthorized", "text/plain", message)
+                        .await?;
+                    return Ok(());
+                }
+                None
             }
         }
     } else {
@@ -815,6 +834,7 @@ where
 async fn handle_gate_request<S>(
     stream: &mut S,
     path: &str,
+    query: &str,
     kind: RouteKind,
     head: &[u8],
     headers: &std::collections::HashMap<String, String>,
@@ -826,43 +846,55 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let method = request_method(head).unwrap_or_default();
-    match check_csrf(&method, headers, &options.origin_policy) {
-        CsrfDecision::Ok => {}
-        CsrfDecision::MissingHeader => {
-            record_abnormal_access(
-                options.audit_log.as_deref(),
-                "csrf_rejected",
-                client.ip,
-                &format!("missing X-Drift-Csrf header on {path}"),
-            );
+    if kind == RouteKind::Navigation {
+        if !method.eq_ignore_ascii_case("GET") {
             return write_json_response(
                 stream,
-                "403 Forbidden",
-                &serde_json::json!({"error": "missing X-Drift-Csrf header"}),
+                "405 Method Not Allowed",
+                &serde_json::json!({"error": "method not allowed"}),
                 &[],
             )
             .await;
         }
-        CsrfDecision::BadOrigin => {
-            info!("Rejected {path} from {}: origin/method not allowed", client.ip);
-            record_abnormal_access(
-                options.audit_log.as_deref(),
-                "csrf_rejected",
-                client.ip,
-                &format!("origin/method not allowed on {path}"),
-            );
-            return write_json_response(
-                stream,
-                "403 Forbidden",
-                &serde_json::json!({"error": "origin not allowed"}),
-                &[],
-            )
-            .await;
+    } else {
+        match check_csrf(&method, headers, &options.origin_policy) {
+            CsrfDecision::Ok => {}
+            CsrfDecision::MissingHeader => {
+                record_abnormal_access(
+                    options.audit_log.as_deref(),
+                    "csrf_rejected",
+                    client.ip,
+                    &format!("missing X-Drift-Csrf header on {path}"),
+                );
+                return write_json_response(
+                    stream,
+                    "403 Forbidden",
+                    &serde_json::json!({"error": "missing X-Drift-Csrf header"}),
+                    &[],
+                )
+                .await;
+            }
+            CsrfDecision::BadOrigin => {
+                info!("Rejected {path} from {}: origin/method not allowed", client.ip);
+                record_abnormal_access(
+                    options.audit_log.as_deref(),
+                    "csrf_rejected",
+                    client.ip,
+                    &format!("origin/method not allowed on {path}"),
+                );
+                return write_json_response(
+                    stream,
+                    "403 Forbidden",
+                    &serde_json::json!({"error": "origin not allowed"}),
+                    &[],
+                )
+                .await;
+            }
         }
     }
 
     let body = match kind {
-        RouteKind::NoBody => Vec::new(),
+        RouteKind::NoBody | RouteKind::Navigation => Vec::new(),
         RouteKind::WithBody => match read_auth_body(stream, head, headers).await {
             Ok(b) => b,
             Err(msg) => {
@@ -888,6 +920,7 @@ where
             path,
             client: ClientInfo { ip: client.ip, secure: client.secure },
             cookie: headers.get("cookie").map(String::as_str),
+            query,
             body: &body,
         })
         .await;
@@ -941,11 +974,25 @@ where
     Ok(())
 }
 
-/// `"429 Too Many Requests"`-style status text for the codes a gate may use.
+/// Constant-time `?token=` check. `None` means no listen secret is configured,
+/// which does not admit a cookieless client.
+fn listen_token_matches(query: &str, expected: Option<&str>) -> bool {
+    let Some(expected) = expected else {
+        return false;
+    };
+    let Some(provided) = query_param(query, "token") else {
+        return false;
+    };
+    let (got, want) = (provided.as_bytes(), expected.as_bytes());
+    got.len() == want.len() && constant_time_eq::constant_time_eq(got, want)
+}
+
 fn status_line(code: u16) -> String {
     let reason = match code {
         200 => "OK",
+        302 => "Found",
         304 => "Not Modified",
+        405 => "Method Not Allowed",
         400 => "Bad Request",
         401 => "Unauthorized",
         403 => "Forbidden",
@@ -1217,6 +1264,20 @@ mod tests {
         }
     }
 
+    struct DenyGate;
+    #[async_trait::async_trait]
+    impl ConnectionGate for DenyGate {
+        fn route(&self, _path: &str) -> Option<RouteKind> {
+            None
+        }
+        async fn handle(&self, _r: GateRequest<'_>) -> GateResponse {
+            GateResponse { status: 404, body: serde_json::json!({}), headers: vec![] }
+        }
+        async fn admit(&self, _c: Option<&str>, _i: ClientInfo) -> Admission {
+            Admission::Denied
+        }
+    }
+
     /// A port nothing is listening on, found without ever holding a socket (a
     /// held probe socket can leak into a child process spawned by a parallel test).
     async fn unused_port() -> u16 {
@@ -1240,6 +1301,35 @@ mod tests {
             tls: None,
             trusted_proxies: Default::default(),
             // As `main` builds it: no allow-list, and no `Origin` is fine (a CLI client).
+            origin_policy: OriginPolicy::new(Vec::<String>::new()),
+            keepalive: KeepaliveConfig::default(),
+            gate,
+            web: None,
+            audit_log: None,
+        };
+        tokio::spawn(async move {
+            let _ = serve(options, link).await;
+        });
+        for _ in 0..100 {
+            if tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
+                return port;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("listener never came up");
+    }
+
+    async fn serve_secret(
+        link: Arc<dyn AgentLink>,
+        gate: Option<Arc<dyn ConnectionGate>>,
+        secret: &str,
+    ) -> u16 {
+        let port = unused_port().await;
+        let options = ServeOptions {
+            addr: format!("127.0.0.1:{port}").parse().unwrap(),
+            secret: Some(secret.to_string()),
+            tls: None,
+            trusted_proxies: Default::default(),
             origin_policy: OriginPolicy::new(Vec::<String>::new()),
             keepalive: KeepaliveConfig::default(),
             gate,
@@ -1318,6 +1408,64 @@ mod tests {
         ws.send(Message::text("x")).await.unwrap();
         let _ = ws.next().await;
         assert_eq!(*log.opened_for.lock().unwrap(), vec![Some("alice".to_string())]);
+    }
+
+    #[tokio::test]
+    async fn a_listen_secret_admits_beside_a_gate_and_a_wrong_token_does_not() {
+        let log = Arc::new(LinkLog::default());
+        let port = serve_secret(
+            Arc::new(RecordingLink { log: log.clone(), fail_open: false }),
+            Some(Arc::new(DenyGate)),
+            "s3cr3t",
+        )
+        .await;
+        let bad = raw_get(port, "/acp?token=nope").await;
+        assert!(bad.starts_with("HTTP/1.1 401"), "{bad}");
+        assert!(bad.contains("invalid token"), "{bad}");
+        assert!(log.opened_for.lock().unwrap().is_empty());
+        let login = raw_get(port, "/auth/login?token=s3cr3t").await;
+        assert!(!login.contains("101"), "the listen secret must not log in: {login}");
+        let mut ws = connect_query(port, "token=s3cr3t").await;
+        ws.send(Message::text("x")).await.unwrap();
+        let _ = ws.next().await;
+        assert_eq!(*log.opened_for.lock().unwrap(), vec![None]);
+    }
+
+    #[tokio::test]
+    async fn a_gate_that_accepts_the_cookie_does_not_also_require_the_listen_secret() {
+        let log = Arc::new(LinkLog::default());
+        let port = serve_secret(
+            Arc::new(RecordingLink { log: log.clone(), fail_open: false }),
+            Some(Arc::new(AliceGate(CancellationToken::new()))),
+            "s3cr3t",
+        )
+        .await;
+        let mut ws = connect(port).await;
+        ws.send(Message::text("x")).await.unwrap();
+        let _ = ws.next().await;
+        assert_eq!(*log.opened_for.lock().unwrap(), vec![Some("alice".to_string())]);
+    }
+
+    async fn raw_get(port: u16, path: &str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut sock = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        sock.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = vec![0u8; 1024];
+        let n = sock.read(&mut buf).await.unwrap_or(0);
+        String::from_utf8_lossy(&buf[..n]).into_owned()
+    }
+
+    async fn connect_query(
+        port: u16,
+        query: &str,
+    ) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>
+    {
+        let (ws, _) =
+            tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/acp?{query}"))
+                .await
+                .expect("websocket connects");
+        ws
     }
 
     #[tokio::test]

@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
-  CSRF_HEADER, MAX_RETRY_SECONDS, MIN_RETRY_SECONDS, browserAuthApi, login, loginMessage, logout, probeLogin, retrySeconds,
+  CSRF_HEADER, MAX_RETRY_SECONDS, MIN_RETRY_SECONDS, browserAuthApi, login, loginMessage, logout, probeLogin, retrySeconds, signInMethods, oauthStartPath,
   type Fetch,
 } from "./api";
 
@@ -153,5 +153,25 @@ describe("messages", () => {
   });
   test("a wrong username and a wrong password get the same message", () => {
     expect(loginMessage({ kind: "invalid" })).toBe("Invalid username or password.");
+  });
+});
+
+describe("sign-in discovery", () => {
+  test("only configured recognized providers appear, in stable order", async () => {
+    const {f,calls} = fake(() => res(200, {password:true,oauth:["gitlab","google","github","google","https://evil.test"]}));
+    expect(await signInMethods(f)).toEqual({password:true,oauth:["google","github","gitlab"]});
+    expect(calls[0]!.url).toBe("/auth/methods");
+    expect(calls[0]!.init.method).toBe("GET");
+    expect(calls[0]!.init.cache).toBe("no-store");
+    expect(oauthStartPath("gitlab")).toBe("/auth/oauth/gitlab/start");
+  });
+  test("OAuth-only and password-only remain distinct", async () => {
+    expect(await signInMethods(fake(() => res(200,{password:false,oauth:["gitlab"]})).f)).toEqual({password:false,oauth:["gitlab"]});
+    expect(await signInMethods(fake(() => res(200,{password:true,oauth:[]})).f)).toEqual({password:true,oauth:[]});
+    expect(await signInMethods(fake(() => res(404)).f)).toEqual({password:true,oauth:[]});
+  });
+  test("invalid discovery and server errors fail visibly", async () => {
+    await expect(signInMethods(fake(() => res(200,{password:"yes",oauth:[]})).f)).rejects.toThrow();
+    await expect(signInMethods(fake(() => res(503)).f)).rejects.toThrow();
   });
 });

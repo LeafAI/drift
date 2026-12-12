@@ -488,13 +488,13 @@ export class Controller {
     try {
       const client = this.requireClient();
       const providers = await client.listProviders(sessionId);
-      const updates: Partial<UiState> = { providers };
+      let updates: Partial<UiState> = { providers };
       if (sessionId) {
         const label = providers.active.providerName || providers.active.providerType || providers.defaultProvider || "default";
-        updates.sessionProviders = {
+        updates = { ...updates, sessionProviders: {
           ...this.store.get().sessionProviders,
           [sessionId]: { label, model: providers.active.model || providers.defaultModel },
-        };
+        }};
       }
       this.set(updates);
     } catch {

@@ -101,7 +101,9 @@ serde_yaml = { workspace = true }
 async-trait = "0.1"
 libc = "0.2"
 rustyline = { workspace = true, optional = true }
-tokio-tungstenite = "0.30.0"
+tokio-tungstenite = { version = "0.30.0", features = ["rustls-tls-webpki-roots"] }
+hyper-util = { version = "0.1", features = ["client-proxy"] }
+futures-util = "0.3"
 constant_time_eq = "0.5.0"
 # Admission policy for the WebSocket/HTTP transport (`ws_access`): CIDR
 # matching for `--trust-proxy`. Already in the lockfile via reqwest/hyper-util.

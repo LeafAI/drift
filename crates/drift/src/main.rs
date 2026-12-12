@@ -6,7 +6,10 @@
 pub mod acp_permission;
 pub mod acp_server;
 pub mod acp_ws;
+pub mod agent_conn;
 pub mod agent_link;
+pub mod agent_oauth;
+pub mod agent_peers;
 pub mod agents;
 pub(crate) mod background_exec;
 #[cfg(feature = "chat")]
@@ -33,6 +36,7 @@ pub(crate) mod input_source;
 pub mod log_writer;
 mod loop_diagnostics;
 pub mod memory_tools;
+mod peer_slash;
 pub mod plugin_invoke;
 pub mod plugin_manager;
 pub mod provider_set;

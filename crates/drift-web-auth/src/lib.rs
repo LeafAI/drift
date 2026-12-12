@@ -18,6 +18,7 @@ pub mod audit;
 pub mod config;
 pub mod cookie;
 pub mod gate;
+pub mod oauth;
 pub mod password;
 pub mod session;
 pub mod state;
@@ -27,6 +28,7 @@ pub use audit::{AuditEvent, AuditLog, audit_line};
 pub use config::{ConfigError, WebAuthConfig};
 pub use cookie::{SESSION_COOKIE, clear_cookie, session_cookie, token_from_cookie_header};
 pub use gate::WebAuthGate;
+pub use oauth::OAuthBroker;
 pub use password::{
     MAX_PASSWORD_BYTES, MAX_USERNAME_BYTES, UserTable, UserTableError, VerifyError, VerifyPool,
     hash_password, is_valid_password_hash,

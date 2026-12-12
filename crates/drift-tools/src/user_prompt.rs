@@ -20,6 +20,22 @@ pub trait UserPrompter: Send + Sync {
     /// Presents `question` with `options` to the user and returns their
     /// answer, or `None` if cancelled or no interactive user is available.
     async fn ask_question(&self, question: &str, options: &[String]) -> Option<UserAnswer>;
+
+    /// Shows an external sign-in URL while its callback is awaited elsewhere.
+    /// Returning means cancellation. The terminal can show a notice instead
+    /// of taking ownership of stdin; ACP clients can retain a Cancel dialog.
+    async fn wait_for_external_auth(&self, message: &str) {
+        let _ = self.ask_question(message, &["Cancel".to_string()]).await;
+    }
+
+    /// Asks the user to type a secret. The returned string is for the agent
+    /// process only: callers must not log it, store it in the session, or
+    /// put it in a tool result. `None` means cancelled or no interactive user.
+    /// The default is `None` so a prompter that only answers `ask_user`
+    /// cannot accidentally supply a credential.
+    async fn ask_secret(&self, _purpose: &str) -> Option<String> {
+        None
+    }
 }
 
 #[cfg(test)]

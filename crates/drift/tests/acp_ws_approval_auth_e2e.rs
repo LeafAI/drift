@@ -371,3 +371,60 @@ async fn a_session_belongs_to_its_creator_even_if_someone_else_attaches_first() 
     read_until(&mut a, |v| (v.get("id") == Some(&json!(3))).then_some(())).await;
     assert_eq!(fetch_hits(&r.mock).await, 1);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explicit_attachment_checks_owner_and_does_not_join_pending_approvals() {
+    let r = rig().await;
+    let (alice, mallory) =
+        (login(&r.addr, "alice", "alice-pw").await, login(&r.addr, "mallory", "mallory-pw").await);
+    let mut a = connect(&r.addr, &alice).await;
+    initialize(&mut a).await;
+    let session = create_session(&mut a, &r.cwd).await;
+    send(&mut a,json!({"jsonrpc":"2.0","id":21,"method":"session/prompt","params":{"sessionId":session,"prompt":[{"type":"text","text":"/peer allow"}]}})).await;
+    read_until(&mut a, |v| (v.get("id") == Some(&json!(21))).then_some(())).await;
+
+    let mut observer = connect(&r.addr, &alice).await;
+    initialize(&mut observer).await;
+    let mut foreign = connect(&r.addr, &mallory).await;
+    initialize(&mut foreign).await;
+
+    prompt(&mut a, &session).await;
+    let (req_id, _) = read_until(&mut a, permission_request).await;
+    send(
+        &mut foreign,
+        json!({"jsonrpc":"2.0","id":22,"method":"_cc.leafai/session/attach",
+        "params":{"sessionId":session}}),
+    )
+    .await;
+    let result =
+        read_until(&mut foreign, |v| (v.get("id") == Some(&json!(22))).then(|| v.clone())).await;
+    assert!(result.get("error").is_some(), "foreign observer joined session: {result}");
+    send(
+        &mut observer,
+        json!({"jsonrpc":"2.0","id":23,"method":"_cc.leafai/session/attach",
+        "params":{"sessionId":session}}),
+    )
+    .await;
+    let result =
+        read_until(&mut observer, |v| (v.get("id") == Some(&json!(23))).then(|| v.clone())).await;
+    assert_eq!(result["result"]["attached"], true);
+    assert_eq!(result["result"]["running"], true);
+    assert!(
+        silent_for(&mut observer, Duration::from_millis(400), permission_request).await.is_none(),
+        "attach-only observer was offered an approval"
+    );
+    send(
+        &mut observer,
+        json!({"jsonrpc":"2.0","id":24,"method":"_cc.leafai/session/detach",
+        "params":{"sessionId":session}}),
+    )
+    .await;
+    let result =
+        read_until(&mut observer, |v| (v.get("id") == Some(&json!(24))).then(|| v.clone())).await;
+    assert_eq!(result["result"]["detached"], true);
+    assert_eq!(result["result"]["running"], true);
+    assert_eq!(fetch_hits(&r.mock).await, 0);
+    answer(&mut a, req_id, "allow-once").await;
+    read_until(&mut a, |v| (v.get("id") == Some(&json!(3))).then_some(())).await;
+    assert_eq!(fetch_hits(&r.mock).await, 1);
+}
