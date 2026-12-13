@@ -139,6 +139,8 @@ cargo build --release
 
 See [BUILD.md](BUILD.md) for optional Cargo features (`web`, `web-auth`, `multiuser`), minimal builds, and feature-gated tests.
 
+Nightly packages include the embedded Web UI and web authentication; Bun is not required to run them. Source builds need `--features web,web-auth` for the same functionality.
+
 For browser sign-in, OAuth-only deployments, remote agent connections and session sharing, see [Agent peers and authentication](docs/agent-peers.md).
 
 ### Test
