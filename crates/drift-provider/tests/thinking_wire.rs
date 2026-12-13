@@ -176,3 +176,34 @@ async fn qwen_request_override_preserves_unrelated_provider_extra_body() {
     assert_eq!(bodies[1]["enable_thinking"], false);
     assert_eq!(bodies[1]["thinking_budget"], 128);
 }
+
+#[tokio::test]
+async fn sonnet_55_exposes_and_sends_all_effort_levels_across_transports() {
+    for (ty, bearer) in [("anthropic", false), ("anthropic", true), ("anthropic-compatible", false)]
+    {
+        let server = server().await;
+        let mut config = DriftProviderConfig::new(ty, "claude-sonnet-5-5")
+            .with_api_key("test-key")
+            .with_base_url(&server.uri());
+        if bearer {
+            config.auth_type = Some("bearer".into());
+        }
+        assert_eq!(config.thinking_levels(), ["default", "low", "medium", "high", "xhigh", "max"]);
+        let mut provider = DriftProvider::new(config).unwrap();
+        let levels = ["low", "medium", "high", "xhigh", "max"];
+        for level in levels {
+            send(&mut provider, Some(level), false).await;
+            send(&mut provider, Some(level), true).await;
+        }
+        send(&mut provider, None, false).await;
+        let bodies = bodies(&server).await;
+        assert_eq!(bodies.len(), 11, "{ty}/{bearer}");
+        for (i, level) in levels.iter().enumerate() {
+            for body in &bodies[i * 2..i * 2 + 2] {
+                assert_eq!(body["output_config"]["effort"], *level, "{ty}/{bearer}: {body}");
+                assert_ne!(body["thinking"]["type"], "disabled");
+            }
+        }
+        assert!(bodies[10].get("output_config").is_none());
+    }
+}

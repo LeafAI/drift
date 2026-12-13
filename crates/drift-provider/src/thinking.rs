@@ -33,6 +33,8 @@ enum Wire {
 }
 
 const STANDARD: &[&str] = &["default", "low", "medium", "high"];
+const CLAUDE_MAX: &[&str] = &["default", "low", "medium", "high", "max"];
+const CLAUDE_ALL: &[&str] = &["default", "low", "medium", "high", "xhigh", "max"];
 const LOW_HIGH: &[&str] = &["default", "low", "high"];
 const OPENAI: &[&str] = &["default", "minimal", "low", "medium", "high"];
 const OPENAI_NEW: &[&str] = &["default", "none", "low", "medium", "high", "xhigh"];
@@ -162,25 +164,37 @@ fn openai_levels(model: &str) -> Option<&'static [&'static str]> {
     }
 }
 
-fn claude_effort_model(model: &str) -> bool {
-    // Opus 4.5 and adaptive-thinking generation 4.6+ support output_config.effort.
+/// Model-specific effort support, per the Claude Platform effort reference.
+/// https://platform.claude.com/docs/en/build-with-claude/effort
+/// Do not offer xhigh on Sonnet 4.6 or Opus 4.6, nor max on Opus 4.5.
+fn claude_effort_levels(model: &str) -> Option<&'static [&'static str]> {
     let model = model.replace('.', "-");
-    [
-        "claude-opus-4-5",
-        "claude-opus-4-6",
-        "claude-opus-4-7",
-        "claude-opus-4-8",
-        "claude-sonnet-4-6",
-        "claude-sonnet-4-7",
-        "claude-sonnet-4-8",
-        "claude-opus-5",
+    let matches_model = |name: &str| {
+        model == name || model.strip_prefix(name).is_some_and(|suffix| suffix.starts_with('-'))
+    };
+    if [
         "claude-sonnet-5",
-        "claude-haiku-5",
+        "claude-opus-5",
+        "claude-haiku-5-5",
         "claude-fable-5",
         "claude-mythos-5",
+        "claude-opus-4-7",
+        "claude-opus-4-8",
     ]
     .iter()
-    .any(|prefix| model.starts_with(prefix))
+    .any(|name| matches_model(name))
+    {
+        Some(CLAUDE_ALL)
+    } else if ["claude-sonnet-4-6", "claude-opus-4-6", "claude-mythos-preview"]
+        .iter()
+        .any(|name| matches_model(name))
+    {
+        Some(CLAUDE_MAX)
+    } else if matches_model("claude-opus-4-5") {
+        Some(STANDARD)
+    } else {
+        None
+    }
 }
 
 pub(crate) fn profile(config: &DriftProviderConfig) -> Option<ThinkingProfile> {
@@ -203,7 +217,7 @@ pub(crate) fn profile(config: &DriftProviderConfig) -> Option<ThinkingProfile> {
                 Some(make(Wire::ChatEffort, STANDARD))
             }
             ThinkingControl::AnthropicEffort if anthropic => {
-                Some(make(Wire::ClaudeEffort, STANDARD))
+                Some(make(Wire::ClaudeEffort, claude_effort_levels(&model).unwrap_or(STANDARD)))
             }
             ThinkingControl::Deepseek if compatible => Some(make(Wire::Deepseek, DEEPSEEK)),
             ThinkingControl::Deepseek if anthropic => Some(make(Wire::AnthropicDeepseek, DEEPSEEK)),
@@ -258,7 +272,7 @@ pub(crate) fn profile(config: &DriftProviderConfig) -> Option<ThinkingProfile> {
         if model.starts_with("minimax-m3.1-flash") || model.starts_with("minimax-m4") {
             return Some(make(Wire::ClaudeEffort, STANDARD));
         }
-        return claude_effort_model(&model).then(|| make(Wire::ClaudeEffort, STANDARD));
+        return claude_effort_levels(&model).map(|levels| make(Wire::ClaudeEffort, levels));
     }
     if responses {
         return openai_levels(&model).map(|levels| make(Wire::Responses, levels));
@@ -379,6 +393,57 @@ mod tests {
         config.thinking_control = Some(ThinkingControl::Disabled);
         assert!(config.thinking_levels().is_empty());
     }
+    #[test]
+    fn claude_effort_options_follow_model_capabilities() {
+        for provider in ["anthropic", "anthropic-native", "anthropic-compatible"] {
+            for (model, levels) in [
+                ("claude-sonnet-5-5", CLAUDE_ALL),
+                ("gateway/claude-sonnet-5.5", CLAUDE_ALL),
+                ("claude-sonnet-5", CLAUDE_ALL),
+                ("claude-opus-5-5", CLAUDE_ALL),
+                ("claude-haiku-5-5", CLAUDE_ALL),
+                ("claude-fable-5-1", CLAUDE_ALL),
+                ("claude-mythos-5-2", CLAUDE_ALL),
+                ("claude-opus-4-7", CLAUDE_ALL),
+                ("claude-opus-4-8", CLAUDE_ALL),
+                ("claude-sonnet-4-6", CLAUDE_MAX),
+                ("claude-opus-4-6", CLAUDE_MAX),
+                ("claude-mythos-preview", CLAUDE_MAX),
+                ("claude-opus-4-5-20251101", STANDARD),
+            ] {
+                let mut config = DriftProviderConfig::new(provider, model);
+                assert_eq!(config.thinking_levels(), levels, "{provider}/{model}");
+                config.thinking_control = Some(ThinkingControl::AnthropicEffort);
+                assert_eq!(
+                    config.thinking_levels(),
+                    levels,
+                    "explicit dialect: {provider}/{model}"
+                );
+            }
+            assert!(
+                DriftProviderConfig::new(provider, "claude-haiku-4-5").thinking_levels().is_empty()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn claude_extra_high_and_max_remain_native_and_model_specific() {
+        let new = profile(&DriftProviderConfig::new("anthropic", "claude-sonnet-5-5")).unwrap();
+        let old = profile(&DriftProviderConfig::new("anthropic", "claude-sonnet-4-6")).unwrap();
+        for level in ["xhigh", "max"] {
+            let body = crate::with_reasoning_effort(Some(level.into()), async {
+                new.request_fields(Some("medium"), None)
+            })
+            .await;
+            assert_eq!(body["output_config"]["effort"], level);
+        }
+        let body = crate::with_reasoning_effort(Some("xhigh".into()), async {
+            old.request_fields(Some("medium"), None)
+        })
+        .await;
+        assert_eq!(body["output_config"]["effort"], "medium");
+    }
+
     #[test]
     fn provider_wire_fields_are_distinct() {
         let p = |wire, levels| ThinkingProfile::new(wire, levels);

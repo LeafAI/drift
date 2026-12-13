@@ -404,6 +404,9 @@ a newly selected/fallback model uses that model's default instead.
   GLM/Kimi hybrid models: native On/Off, not artificial depth levels.
 - Alibaba Model Studio Qwen: enable_thinking + thinking_budget on older hybrid
   models, or reasoning_effort on newer models. Anthropic-compatible Qwen\n  endpoints use native thinking.budget_tokens or output_config.effort.
+- Claude Sonnet 5.5/5, Opus 5/4.7/4.8, Haiku 5.5 and Fable/Mythos 5
+  offer low, medium, high, xhigh and max; Sonnet/Opus 4.6 offer max but
+  not xhigh, and Opus 4.5 offers low, medium and high.
 - Claude models supporting effort, over API-key, native bearer, or compatible
   Messages transports: output_config.effort. Older budget-only Claude models
   are not advertised until signed thinking-block replay is supported.
