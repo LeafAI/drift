@@ -1265,24 +1265,30 @@ async fn chat_peer_interactive_mode_routes_input_remotely_and_leaves_session_ope
         .unwrap();
     let mut input = child.stdin.take().unwrap();
     let mut output = BufReader::new(child.stdout.take().unwrap());
-    let mut transcript = String::new();
+    let mut transcript = Vec::new();
     async fn expect_text(
         output: &mut BufReader<ChildStdout>,
-        transcript: &mut String,
+        transcript: &mut Vec<u8>,
         marker: &str,
     ) {
+        // PeerFocus prints and flushes streamed text chunks without a newline.
+        // A chunk may follow the RPC completion line, so read_line can wait
+        // forever while the child waits for the next command. Match raw bytes
+        // across reads (including split UTF-8) instead of waiting for lines.
         let result = timeout(Duration::from_secs(15), async {
-            while !transcript.contains(marker) {
-                let mut line = String::new();
-                if output.read_line(&mut line).await.unwrap() == 0 {
+            while !transcript.windows(marker.len()).any(|w| w == marker.as_bytes()) {
+                if output.read_buf(transcript).await.unwrap() == 0 {
                     return false;
                 }
-                transcript.push_str(&line);
             }
             true
         })
         .await;
-        assert!(matches!(result, Ok(true)), "missing {marker}; transcript: {transcript:?}");
+        assert!(
+            matches!(result, Ok(true)),
+            "missing {marker}; transcript: {:?}",
+            String::from_utf8_lossy(transcript)
+        );
     }
     input.write_all(format!("/peer open 127.0.0.1 {port} token\n").as_bytes()).await.unwrap();
     expect_text(&mut output, &mut transcript, "input is hidden").await;
@@ -1300,7 +1306,7 @@ async fn chat_peer_interactive_mode_routes_input_remotely_and_leaves_session_ope
     input.write_all(b"exit\n").await.unwrap();
     drop(input);
     assert!(timeout(Duration::from_secs(10), child.wait()).await.unwrap().unwrap().success());
-    assert!(!transcript.contains("fake-test-token"));
+    assert!(!String::from_utf8_lossy(&transcript).contains("fake-test-token"));
     let list = session_rpc(&mut monitor, 3, "session/list", json!({})).await;
     assert_eq!(session_entry(&list, &sid)["_meta"]["active"], true);
     let local_requests = local_llm.received_requests().await.unwrap();
@@ -1576,5 +1582,85 @@ async fn queued_prompts_are_fifo_and_abort_only_cancels_active_turn() {
     assert!(last_messages[2].contains("THIRD_KEEP"));
     let list = session_rpc(&mut control, 12, "session/list", json!({})).await;
     assert_eq!(session_entry(&list, &sid)["_meta"]["queueLength"], 0);
+    let _ = child.kill().await;
+}
+
+#[tokio::test]
+async fn thinking_level_is_advertised_and_applied_to_non_chatgpt_sessions() {
+    let llm = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(chat_completion_body("thinking reply")),
+        )
+        .mount(&llm)
+        .await;
+    let home = TempDir::new().unwrap();
+    write_config(home.path(), &llm.uri());
+    let config = home.path().join(".drift/config.yaml");
+    let yaml =
+        std::fs::read_to_string(&config).unwrap().replace("model: gpt-4o-mini", "model: glm-5.2");
+    std::fs::write(config, yaml).unwrap();
+    let addr = format!("127.0.0.1:{}", free_port().await);
+    let mut child = spawn_drift_ws(home.path(), &addr);
+    wait_for_ws_server(&addr).await;
+    let mut ws = connect_ws(&addr).await;
+    session_rpc(&mut ws, 1, "initialize", json!({"protocolVersion":1,"clientCapabilities":{}}))
+        .await;
+    let created =
+        session_rpc(&mut ws, 2, "session/new", json!({"cwd":home.path(),"mcpServers":[]})).await;
+    let sid = created["result"]["sessionId"].as_str().unwrap().to_string();
+    assert_eq!(
+        created["result"]["_meta"]["thinkingLevel"]["options"],
+        json!(["default", "none", "high", "max"])
+    );
+    let invalid = session_rpc(
+        &mut ws,
+        3,
+        "session/set_config_option",
+        json!({"sessionId":sid,"configId":"reasoning_effort","value":"medium"}),
+    )
+    .await;
+    assert!(invalid.get("error").is_some(), "{invalid}");
+    let changed = session_rpc(
+        &mut ws,
+        4,
+        "session/set_config_option",
+        json!({"sessionId":sid,"configId":"reasoning_effort","value":"max"}),
+    )
+    .await;
+    assert_eq!(changed["result"]["_meta"]["thinkingLevel"]["currentValue"], "max");
+    let reply = session_rpc(
+        &mut ws,
+        5,
+        "session/prompt",
+        json!({"sessionId":sid,"prompt":[{"type":"text","text":"test effort"}]}),
+    )
+    .await;
+    assert_eq!(reply["result"]["stopReason"], "end_turn", "{reply}");
+    let restored = session_rpc(
+        &mut ws,
+        6,
+        "session/set_config_option",
+        json!({"sessionId":sid,"configId":"reasoning_effort","value":"default"}),
+    )
+    .await;
+    assert_eq!(restored["result"]["_meta"]["thinkingLevel"]["currentValue"], "default");
+    let reply = session_rpc(
+        &mut ws,
+        7,
+        "session/prompt",
+        json!({"sessionId":sid,"prompt":[{"type":"text","text":"test default"}]}),
+    )
+    .await;
+    assert_eq!(reply["result"]["stopReason"], "end_turn", "{reply}");
+    let requests = llm.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 2);
+    let first: Value = serde_json::from_slice(&requests[0].body).unwrap();
+    let second: Value = serde_json::from_slice(&requests[1].body).unwrap();
+    assert_eq!(first["reasoning_effort"], "max");
+    assert_eq!(first["thinking"]["type"], "enabled");
+    assert!(second.get("reasoning_effort").is_none());
+    assert!(second.get("thinking").is_none());
     let _ = child.kill().await;
 }

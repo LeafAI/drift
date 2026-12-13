@@ -348,6 +348,14 @@ export function App({ controller }: { controller: Controller }) {
               disabled={!connected || session.replaying}
               pending={session.pending ?? 0}
               busy={session.busy}
+              thinkingControl={session.thinkingLevel && (
+                <label className="composer-thinking">
+                  <select aria-label="Thinking level" value={session.thinkingLevel.currentValue}
+                    disabled={!connected || session.busy} onChange={e => void controller.setThinkingLevel(session.id, e.target.value)}>
+                    {session.thinkingLevel.options.map(value => <option key={value} value={value}>{value === "default" ? "Default" : value === "none" ? "Off" : value === "on" ? "On" : value === "xhigh" ? "Extra high" : value[0]!.toUpperCase() + value.slice(1)}</option>)}
+                  </select>
+                </label>
+              )}
               commands={commands}
               history={userHistory}
               initialText={draftsRef.current[session.id] ?? ""}

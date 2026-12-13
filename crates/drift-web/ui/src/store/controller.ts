@@ -16,7 +16,7 @@ import type { PermissionResolved, SessionUpdate } from "../acp/types";
 import { endpointFor, type Endpoint, type Location } from "../lib/connection-url";
 import {
   activateSession, addQueuedPrompt, queueProgress, removeQueuedPrompt, setPromoting, addLocalUserMessage, applyToSession, beginReplay, closeTab, emptyApp, endReplay,
-  openSession, removeSession, setBusy, setModes, setSessionList, type AppState,
+  openSession, removeSession, setBusy, setModes, setThinkingLevel, setSessionList, type AppState,
 } from "./model";
 import { createStore, type Store } from "./store";
 
@@ -497,6 +497,7 @@ export class Controller {
       const providers = await client.listProviders(sessionId);
       let updates: Partial<UiState> = { providers };
       if (sessionId) {
+        this.setApp(app => setThinkingLevel(app, sessionId, providers.active.thinkingLevel ?? null));
         const label = providers.active.providerName || providers.active.providerType || providers.defaultProvider || "default";
         updates = { ...updates, sessionProviders: {
           ...this.store.get().sessionProviders,
@@ -512,7 +513,7 @@ export class Controller {
   async newSession(provider?: NewProviderInput): Promise<string | null> {
     return this.guarded(async (client) => {
       const created = await client.newSession(this.opts.cwd ?? "");
-      this.setApp((app) => setModes(openSession(app, created.id, "Untitled"), created.id, created.modes));
+      this.setApp((app) => setThinkingLevel(setModes(openSession(app, created.id, "Untitled"), created.id, created.modes), created.id, created.thinkingLevel ?? null));
       if (provider) {
         const res = await client.setProvider({ sessionId: created.id, ...provider } as ProviderSetInput);
         const label = "providerName" in provider ? provider.providerName : (res.providerType || provider.providerType);
@@ -522,9 +523,8 @@ export class Controller {
             [created.id]: { label, model: res.model || provider.model || "" },
           },
         });
-      } else {
-        void this.refreshProviders(created.id);
       }
+      void this.refreshProviders(created.id);
       await this.refreshSessions();
       this.setApp((app) => ({ ...app, activeId: created.id }));
       return created.id;
@@ -541,9 +541,17 @@ export class Controller {
           [sessionId]: { label, model: applied.model || provider.model || "" },
         },
       });
+      void this.refreshProviders(sessionId);
       return true;
     });
     return res === true;
+  }
+
+  async setThinkingLevel(id: string, value: string): Promise<void> {
+    await this.guarded(async client => {
+      const level = await client.setThinkingLevel(id, value);
+      if (this.client === client) this.setApp(app => setThinkingLevel(app, id, level));
+    });
   }
 
   async load(id: string): Promise<void> {
@@ -551,7 +559,7 @@ export class Controller {
       this.setApp((app) => beginReplay(app, id));
       this.armReplayTimer(id);
       const loaded = await client.loadSession(id, this.cwdFor(id));
-      this.setApp((app) => setModes(app, id, loaded.modes));
+      this.setApp((app) => setThinkingLevel(setModes(app, id, loaded.modes), id, loaded.thinkingLevel ?? null));
       void this.refreshProviders(id);
     });
   }

@@ -45,13 +45,17 @@ pub(crate) struct ChatGptClient {
     pub https_proxy: Option<String>,
     pub custom_headers: std::collections::HashMap<String, String>,
     pub reasoning_effort: Option<String>,
+    pub(crate) thinking_profile: Option<crate::thinking::ThinkingProfile>,
 }
 
 impl ChatGptClient {
     pub fn new(base_url: String, model: String, auth_json_path: PathBuf) -> Self {
+        let thinking_profile =
+            crate::thinking::profile(&crate::DriftProviderConfig::new("openai-chatgpt", &model));
         Self {
             base_url,
             model,
+            thinking_profile,
             auth_json_path,
             http_proxy: None,
             https_proxy: None,
@@ -267,9 +271,9 @@ impl ChatGptClient {
             tool_choice: "auto".to_string(),
             parallel_tool_calls: true,
             reasoning: self
-                .reasoning_effort
-                .as_ref()
-                .map(|effort| ReasoningParams { effort: effort.clone() }),
+                .thinking_profile
+                .and_then(|profile| profile.selected(self.reasoning_effort.as_deref()))
+                .map(|effort| ReasoningParams { effort }),
             store: false,
             include: vec!["reasoning.encrypted_content".to_string()],
             prompt_cache_key,
@@ -1240,6 +1244,18 @@ mod tests {
         let body =
             serde_json::to_value(client("m").build_request(&tool_turn("m"), None, true)).unwrap();
         assert!(body["input"][3]["output"].is_string());
+    }
+
+    #[tokio::test]
+    async fn session_effort_is_request_scoped_and_default_is_preserved() {
+        let client = client("m").with_reasoning_effort(Some("low".into()));
+        let messages = Messages::new();
+        let effort = crate::with_reasoning_effort(Some("high".into()), async {
+            client.build_request(&messages, None, false).reasoning.unwrap().effort
+        })
+        .await;
+        assert_eq!(effort, "high");
+        assert_eq!(client.build_request(&messages, None, false).reasoning.unwrap().effort, "low");
     }
 
     #[test]

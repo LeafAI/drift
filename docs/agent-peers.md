@@ -382,3 +382,39 @@ synchronous completion, set notify=false explicitly; the new default is
 asynchronous. Update saved tool allowlists to name agent_session and/or
 agent_prompt according to the required capabilities. The human-facing
 /peer command syntax and ACP wire methods are unchanged.
+
+
+## Session thinking level (ACP)
+
+For providers/models with native thinking controls, session/new, session/load and
+session/resume advertise _meta.thinkingLevel; provider/list reports
+active.thinkingLevel. Set it via the standard session/set_config_option:
+
+    {"sessionId":"SID","configId":"reasoning_effort","value":"high"}
+
+The response acknowledges the selection. Options are model-specific and include
+default, none (Off), on, minimal, low, medium, high, xhigh or max where supported. Default
+uses the provider configuration or upstream default. A selection unsupported by
+a newly selected/fallback model uses that model's default instead.
+
+- OpenAI Responses and ChatGPT subscription: reasoning.effort.
+- OpenAI-compatible reasoning models (including Gemini and GPT-OSS): reasoning_effort.
+- DeepSeek and GLM 5.2+: native thinking/effort controls, with model-specific levels.
+- Kimi K3: top-level reasoning_effort (low/high/max); Xiaomi MiMo and older
+  GLM/Kimi hybrid models: native On/Off, not artificial depth levels.
+- Alibaba Model Studio Qwen: enable_thinking + thinking_budget on older hybrid
+  models, or reasoning_effort on newer models. Anthropic-compatible Qwen\n  endpoints use native thinking.budget_tokens or output_config.effort.
+- Claude Sonnet 5.5/5, Opus 5/4.7/4.8, Haiku 5.5 and Fable/Mythos 5
+  offer low, medium, high, xhigh and max; Sonnet/Opus 4.6 offer max but
+  not xhigh, and Opus 4.5 offers low, medium and high.
+- Claude models supporting effort, over API-key, native bearer, or compatible
+  Messages transports: output_config.effort. Older budget-only Claude models
+  are not advertised until signed thinking-block replay is supported.
+
+For a custom gateway or model alias, set provider config thinking_control to
+reasoning_effort, deepseek, qwen_budget, qwen_effort, anthropic_effort,
+thinking_toggle, or disabled. The override must match the endpoint's native
+protocol; it is not a prompt-based simulation. Upstream model restrictions
+still apply. The configured reasoning_effort supplies the default.
+The setting is stored per session and applied on each model request without
+mutating the shared provider. No attachment or composer styling changes.
