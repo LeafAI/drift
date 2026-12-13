@@ -12,7 +12,35 @@ for rapidly customizing agent behavior.
 
 ![Drift terminal demo](assets/demo.gif)
 
-![Drift web UI demo](assets/web-demo.gif)
+![Drift home page](assets/home-page.png)
+
+![Drift web UI live diffs and tool trace](assets/live-diffs-and-tools.gif)
+
+<details>
+<summary>More Web UI &amp; Multi-Agent Demos (OAuth 2.0, Agent Peers, Voice I/O, Guardrails)</summary>
+
+**Google, GitHub &amp; GitLab OAuth 2.0 Sign-In**
+![Drift OAuth 2.0 sign-in](assets/oauth2-login.png)
+
+**Remote Agent Peers over OAuth 2.0 WebSocket (`agent_open`, `agent_session`, `agent_prompt`)**
+![Remote agent peers over WebSocket](assets/agent-peers-ws.gif)
+
+**Sibling Session Coordination (`prompt`)**
+![Sibling session prompt tool](assets/brother-session-prompt.gif)
+
+**Multilingual Voice Dictation (`Auto`, `EN`, `中文`, `粵語`, `日本語`, `한국어`, `ES`, `FR`, `DE`)**
+![Multilingual voice dictation](assets/voice-dictation.gif)
+
+**Hands-Free Readback (`_speak` ACP Client Tool)**
+![Hands-free _speak readback](assets/speak-aloud.gif)
+
+**Human-in-the-Loop Approval Guardrails**
+![Approval guardrails](assets/approval-guardrails.gif)
+
+**Slash Commands &amp; Multi-Session Tabs**
+![Composer slash commands and tabs](assets/composer-and-tabs.gif)
+
+</details>
 
 ## Why Drift?
 
