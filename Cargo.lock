@@ -1099,6 +1099,7 @@ dependencies = [
  "agent-client-protocol",
  "aisdk",
  "async-trait",
+ "base64 0.22.1",
  "chrono",
  "clap",
  "constant_time_eq 0.5.0",

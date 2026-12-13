@@ -104,7 +104,7 @@ fn convert_user(
 ) -> Vec<ImportedMessage> {
     match message.get("content") {
         Some(serde_json::Value::String(text)) => vec![ImportedMessage {
-            message: StoredMessage::User { content: text.clone() },
+            message: StoredMessage::User { content: text.clone(), media: vec![] },
             timestamp,
         }],
         Some(serde_json::Value::Array(blocks)) => blocks
@@ -113,7 +113,10 @@ fn convert_user(
                 match block.get("type").and_then(|v| v.as_str()) {
                     Some("text") => {
                         block.get("text").and_then(|v| v.as_str()).map(|text| ImportedMessage {
-                            message: StoredMessage::User { content: text.to_string() },
+                            message: StoredMessage::User {
+                                content: text.to_string(),
+                                media: vec![],
+                            },
                             timestamp,
                         })
                     }
@@ -579,7 +582,9 @@ mod tests {
             r#"{"type":"user","message":{"role":"user","content":"ping"},"timestamp":"2026-07-22T09:31:22.030Z"}"#,
         );
         assert_eq!(msgs.len(), 1);
-        assert!(matches!(&msgs[0].message, StoredMessage::User { content } if content == "ping"));
+        assert!(
+            matches!(&msgs[0].message, StoredMessage::User { content, .. } if content == "ping")
+        );
         assert!(msgs[0].timestamp.is_some());
     }
 
@@ -758,7 +763,7 @@ mod tests {
         assert_eq!(parsed.messages.len(), 2);
         assert!(matches!(
             &parsed.messages[0].message,
-            StoredMessage::User { content } if content.contains("summary here")
+            StoredMessage::User { content, .. } if content.contains("summary here")
         ));
         assert!(matches!(
             &parsed.messages[1].message,
@@ -785,7 +790,7 @@ mod tests {
         assert_eq!(parsed.messages.len(), 1);
         assert!(matches!(
             &parsed.messages[0].message,
-            StoredMessage::User { content } if content == "summary B"
+            StoredMessage::User { content, .. } if content == "summary B"
         ));
         assert_eq!(parsed.invalidated_messages, 3); // one, summary A, two
     }
