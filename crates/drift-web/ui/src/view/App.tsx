@@ -278,6 +278,15 @@ export function App({ controller }: { controller: Controller }) {
                   )}
                 </button>
               )}
+              {session.thinkingLevel && (
+                <label className="mode">
+                  <span>Thinking</span>
+                  <select aria-label="Thinking level" value={session.thinkingLevel.currentValue}
+                    disabled={!connected || session.busy} onChange={e => void controller.setThinkingLevel(session.id, e.target.value)}>
+                    {session.thinkingLevel.options.map(value => <option key={value} value={value}>{value === "default" ? "Default" : value === "xhigh" ? "Extra high" : value[0]!.toUpperCase() + value.slice(1)}</option>)}
+                  </select>
+                </label>
+              )}
               <ChangesToggle session={session} open={panelOpen} onToggle={() => setPanelOpen((v) => !v)} />
             </header>
             <Chat key={`chat-${session.id}`} session={session} onStop={() => controller.stop(session.id)} />

@@ -1,3 +1,4 @@
+import type { ThinkingLevel } from "../acp/client";
 /**
  * The UI's state, and the pure function that folds protocol updates into it.
  *
@@ -56,6 +57,7 @@ export interface SessionState {
   /** True while a prompt is in flight. */
   readonly busy: boolean;
   readonly pending?: number;
+  readonly thinkingLevel?: ThinkingLevel | null;
   readonly nextKey: number;
 }
 
@@ -258,6 +260,11 @@ export function applyToSession(app: AppState, id: string, update: SessionUpdate,
 export function setBusy(app: AppState, id: string, busy: boolean, pending = 0): AppState {
   const s = app.open[id];
   return s ? { ...app, open: { ...app.open, [id]: { ...s, busy, pending } } } : app;
+}
+
+export function setThinkingLevel(app: AppState, id: string, thinkingLevel: ThinkingLevel | null): AppState {
+  const s = app.open[id];
+  return s ? { ...app, open: { ...app.open, [id]: { ...s, thinkingLevel } } } : app;
 }
 
 export function setModes(app: AppState, id: string, modes: ModeState | null): AppState {

@@ -375,3 +375,21 @@ synchronous completion, set notify=false explicitly; the new default is
 asynchronous. Update saved tool allowlists to name agent_session and/or
 agent_prompt according to the required capabilities. The human-facing
 /peer command syntax and ACP wire methods are unchanged.
+
+
+## Session thinking level (ACP)
+
+For the ChatGPT subscription provider, session/new, session/load and session/resume
+advertise _meta.thinkingLevel, and provider/list reports active.thinkingLevel.
+Set it with the standard session/set_config_option request:
+
+    {"sessionId":"SID","configId":"reasoning_effort","value":"high"}
+
+The result acknowledges the current selection in _meta.thinkingLevel. Values:
+default, minimal, low, medium, high, xhigh. The default restores the configured
+provider effort (or the upstream default if unset). Individual upstream models
+may reject levels they do not support; Drift does not silently substitute a
+different level. Other providers do not advertise this option and reject writes.
+The value is stored per session, survives restore, and applies to subsequent
+model generations without mutating the shared provider. No attachment or
+composer layout changes are required.

@@ -691,6 +691,24 @@ pub fn create_client_aisdk_tool(
     }
 }
 
+// Request-scoped reasoning effort. Scope the future rather than mutating the
+// shared provider, so cancellation, fallback and concurrent sessions cannot
+// leave another session's settings installed.
+tokio::task_local! {
+    static SESSION_REASONING_EFFORT: Option<String>;
+}
+
+pub async fn with_reasoning_effort<T>(
+    effort: Option<String>,
+    request: impl std::future::Future<Output = T>,
+) -> T {
+    SESSION_REASONING_EFFORT.scope(effort, request).await
+}
+
+pub(crate) fn session_reasoning_effort() -> Option<String> {
+    SESSION_REASONING_EFFORT.try_with(Clone::clone).ok().flatten()
+}
+
 // ============================================================================
 // Section: TextGenerator Trait
 // ============================================================================

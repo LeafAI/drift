@@ -266,10 +266,9 @@ impl ChatGptClient {
             tools,
             tool_choice: "auto".to_string(),
             parallel_tool_calls: true,
-            reasoning: self
-                .reasoning_effort
-                .as_ref()
-                .map(|effort| ReasoningParams { effort: effort.clone() }),
+            reasoning: crate::session_reasoning_effort()
+                .or_else(|| self.reasoning_effort.clone())
+                .map(|effort| ReasoningParams { effort }),
             store: false,
             include: vec!["reasoning.encrypted_content".to_string()],
             prompt_cache_key,
@@ -1240,6 +1239,18 @@ mod tests {
         let body =
             serde_json::to_value(client("m").build_request(&tool_turn("m"), None, true)).unwrap();
         assert!(body["input"][3]["output"].is_string());
+    }
+
+    #[tokio::test]
+    async fn session_effort_is_request_scoped_and_default_is_preserved() {
+        let client = client("m").with_reasoning_effort(Some("low".into()));
+        let messages = Messages::new();
+        let effort = crate::with_reasoning_effort(Some("high".into()), async {
+            client.build_request(&messages, None, false).reasoning.unwrap().effort
+        })
+        .await;
+        assert_eq!(effort, "high");
+        assert_eq!(client.build_request(&messages, None, false).reasoning.unwrap().effort, "low");
     }
 
     #[test]

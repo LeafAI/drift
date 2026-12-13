@@ -149,6 +149,8 @@ pub struct Session {
     pub name: String,
     pub created_at: u64,
     pub workflow: Option<WorkflowDefinition>,
+    #[serde(default)]
+    pub config: HashMap<String, String>,
     #[serde(skip)]
     pub messages: Vec<Message>,
     /// Per-message "may be summarized by `/compact`" flag, lockstep with
@@ -212,6 +214,7 @@ impl Session {
             name,
             created_at,
             workflow: None,
+            config: HashMap::new(),
             messages: Vec::new(),
             compactable: Vec::new(),
             message_times: Vec::new(),
@@ -236,6 +239,7 @@ impl Session {
             name,
             created_at,
             workflow: None,
+            config: HashMap::new(),
             messages: Vec::new(),
             compactable: Vec::new(),
             message_times: Vec::new(),
@@ -1483,6 +1487,8 @@ impl SessionManager {
         config_id: &str,
         value: &str,
     ) -> Result<(), CoreError> {
+        let persist_guard = self.persist_guard(id).await;
+        let _held = persist_guard.lock().await;
         let store = {
             let sessions = self.sessions.read().await;
             let session =
@@ -1492,8 +1498,6 @@ impl SessionManager {
         if let Some(store) = store {
             let config_id = config_id.to_string();
             let value = value.to_string();
-            let persist_guard = self.persist_guard(id).await;
-            let _held = persist_guard.lock().await;
             Self::persist_blocking(move || {
                 let mut metadata = store.load_metadata()?;
                 metadata.config.insert(config_id, value);
@@ -1501,7 +1505,16 @@ impl SessionManager {
             })
             .await?;
         }
+        let mut sessions = self.sessions.write().await;
+        let session =
+            sessions.get_mut(id).ok_or_else(|| CoreError::SessionNotFound(id.0.clone()))?;
+        session.config.insert(config_id.to_string(), value.to_string());
         Ok(())
+    }
+
+    /// Read the live value without disk I/O, including in nonpersistent sessions.
+    pub async fn session_config_option(&self, id: &SessionId, config_id: &str) -> Option<String> {
+        self.sessions.read().await.get(id)?.config.get(config_id).cloned()
     }
 
     /// Returns whether persistence is configured for this manager.
@@ -1599,6 +1612,7 @@ impl SessionManager {
             name: metadata.name.clone(),
             created_at,
             workflow: None,
+            config: metadata.config.clone(),
             messages,
             compactable,
             message_times,
@@ -3120,6 +3134,10 @@ steps:
         let session = manager.create_session("Config Test".to_string()).await;
 
         manager.set_session_config_option(&session.id, "temperature", "0.7").await.unwrap();
+        assert_eq!(
+            manager.session_config_option(&session.id, "temperature").await.as_deref(),
+            Some("0.7")
+        );
 
         let session_dir = dir.path().join("sessions").join("test-project").join(&session.id.0);
         let metadata_path = session_dir.join("metadata.json");
@@ -3499,6 +3517,13 @@ steps:
         let content = std::fs::read_to_string(&metadata_path).unwrap();
         assert!(content.contains("\"theme\""));
         assert!(content.contains("\"dark\""));
+        let restored =
+            SessionManager::with_persistence(dir.path().to_path_buf(), "test-project".to_string());
+        restored.restore_session(&session.id).await.unwrap();
+        assert_eq!(
+            restored.session_config_option(&session.id, "theme").await.as_deref(),
+            Some("dark")
+        );
     }
 
     #[tokio::test]

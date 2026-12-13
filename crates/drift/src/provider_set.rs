@@ -342,7 +342,7 @@ pub(crate) async fn handle_list_providers(
         .collect();
 
     let default_model = state.model.read().await.clone();
-    let active =
+    let mut active =
         if let Some(sid) = params.session_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             let overrides = state.provider_overrides.lock().await;
             if let Some(ov) = overrides.get(sid) {
@@ -366,6 +366,15 @@ pub(crate) async fn handle_list_providers(
             })
         };
 
+    if let Some(sid) = params.session_id.as_deref()
+        && let Some(thinking) = crate::acp_server::AcpServer::thinking_option(
+            state,
+            &drift_core::SessionId(sid.to_string()),
+        )
+        .await
+    {
+        active["thinkingLevel"] = thinking;
+    }
     Ok(serde_json::json!({
         "providers": providers,
         "defaultProvider": default_name,
