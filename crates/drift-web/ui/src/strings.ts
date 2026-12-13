@@ -12,6 +12,7 @@ export const t = {
   composerPlaceholder: "Type / for commands · Enter to send · Shift+Enter for new line",
   send: "Send",
   sendQueued: "Send",
+  queuePrompt: "Queue",
   sendQueuedHint: "Queue this prompt (Enter)",
   sendImmediately: "Send immediately",
   sendImmediatelyHint: "Abort the current turn and insert this prompt at the head of the queue",

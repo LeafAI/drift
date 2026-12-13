@@ -211,6 +211,7 @@ fn launch(chrome: PathBuf) -> (Browser, TempDir) {
         LaunchOptions::default_builder()
             .path(Some(chrome))
             .headless(true)
+            .window_size(Some((1280, 900)))
             .user_data_dir(Some(profile.path().to_path_buf()))
             .args(args.to_vec())
             .idle_browser_timeout(Duration::from_secs(120))
@@ -271,6 +272,74 @@ macro_rules! browser_test {
 }
 
 // ---------------------------------------------------------------------------
+
+browser_test!(mobile_workspace_drawers_and_composer_fit_small_viewports, |chrome| {
+    let reply = format!(
+        "Mobile reply.\n\n| Column | Wide column |\n| --- | --- |\n| test | {} |\n\n\x60\x60\x60text\n{}\n\x60\x60\x60",
+        "wide".repeat(45),
+        "line".repeat(100)
+    );
+    let r = rig(&reply, &[]).await;
+    let url = format!("http://{}/app", r.addr);
+    tokio::task::spawn_blocking(move || {
+        use headless_chrome::protocol::cdp::Emulation::SetDeviceMetricsOverride;
+        let (browser, _profile) = launch(chrome);
+        let tab = browser.new_tab().unwrap();
+        let resize = |width: f64, height: f64| {
+            let metrics: SetDeviceMetricsOverride = serde_json::from_value(json!({"width":width as u32,"height":height as u32,"deviceScaleFactor":1.0,"mobile":width<=900.0})).unwrap();
+            tab.call_method(metrics).unwrap();
+        };
+        resize(390.0, 844.0);
+        tab.navigate_to(&url).unwrap();
+        wait_for(&tab,"phone workspace","innerWidth <= 420 && !!document.querySelector('.app') && !document.querySelector('.banner')");
+        wait_for(&tab,"sidebar closed by default","!document.querySelector('.sidebar') && !!document.querySelector('.empty-sidebar-toggle')");
+        tab.wait_for_element(".empty-sidebar-toggle").unwrap().click().unwrap();
+        wait_for(&tab,"session drawer","!!document.querySelector('.sidebar') && document.querySelector('main').inert");
+        tab.wait_for_element("button.new").unwrap().click().unwrap();
+        wait_for(&tab,"new session and dismissed drawer","!!document.querySelector('textarea:not([disabled])') && !document.querySelector('.sidebar') && !document.querySelector('.changes') && !document.querySelector('main').inert");
+        let fits = r#"(() => {
+            const visible = visualViewport;
+            const main = document.querySelector('.main').getBoundingClientRect();
+            const composer = document.querySelector('.composer').getBoundingClientRect();
+            const text = document.querySelector('.composer textarea').getBoundingClientRect();
+            const send = document.querySelector('.composer .send').getBoundingClientRect();
+            const now = document.querySelector('.composer .send-now').getBoundingClientRect();
+            const chat = document.querySelector('.chat').getBoundingClientRect();
+            const within = r => r.left >= -1 && r.right <= innerWidth + 1 && r.top >= visible.offsetTop - 1 && r.bottom <= visible.offsetTop + visible.height + 1;
+            return document.documentElement.scrollWidth <= innerWidth + 1
+              && main.width >= innerWidth - 2 && within(composer) && within(text)
+              && within(send) && within(now) && send.height >= 44 && now.height >= 44 && chat.height > 50;
+        })()"#;
+        for (w,h) in [(320.0,700.0),(390.0,844.0),(768.0,900.0),(390.0,420.0),(844.0,390.0)] {
+            resize(w,h);
+            wait_for(&tab,"requested emulated viewport",&format!("innerWidth === {w} && innerHeight === {h}"));
+            wait_for(&tab,"composer and full-width chat fit resized viewport",fits);
+        }
+        resize(390.0,844.0);
+        wait_for(&tab,"phone viewport","innerWidth <= 420");
+        tab.wait_for_element(".top .sidebar-toggle").unwrap().click().unwrap();
+        wait_for(&tab,"session drawer opened","!!document.querySelector('.sidebar') && document.querySelector('main').inert");
+        tab.press_key("Escape").unwrap();
+        wait_for(&tab,"session drawer dismissed","!document.querySelector('.sidebar') && !document.querySelector('main').inert");
+        tab.wait_for_element(".top .toggle").unwrap().click().unwrap();
+        wait_for(&tab,"changes drawer opened","!!document.querySelector('.changes') && document.querySelector('main').inert");
+        assert_eq!(js(&tab,"document.querySelector('.changes').getBoundingClientRect().right <= innerWidth + 1"),Value::Bool(true));
+        tab.wait_for_element(".changes .close").unwrap().click().unwrap();
+        wait_for(&tab,"changes drawer dismissed","!document.querySelector('.changes') && !document.querySelector('main').inert");
+        tab.wait_for_element(".composer textarea").unwrap().click().unwrap();
+        tab.type_str("normal phone prompt").unwrap();
+        tab.wait_for_element(".composer .send").unwrap().click().unwrap();
+        wait_for(&tab,"normal reply","document.querySelector('.chat').innerText.includes('Mobile reply.')");
+        wait_for(&tab,"wide content contained","!!document.querySelector('.md pre') && document.querySelector('.chat').scrollWidth <= document.querySelector('.chat').clientWidth + 1");
+        wait_for(&tab,"send label returns after completion","document.querySelector('.composer .send').textContent === 'Send'");
+        tab.wait_for_element(".composer textarea").unwrap().click().unwrap();
+        tab.type_str("urgent phone prompt").unwrap();
+        tab.wait_for_element(".composer .send-now").unwrap().click().unwrap();
+        wait_for(&tab,"urgent prompt displayed","document.querySelector('.chat').innerText.includes('urgent phone prompt')");
+        resize(1280.0,900.0);
+        wait_for(&tab,"desktop layout restored","innerWidth > 900 && !!document.querySelector('.sidebar') && !!document.querySelector('.changes') && !document.querySelector('main').inert");
+    }).await.unwrap();
+});
 
 browser_test!(a_message_typed_in_the_page_gets_a_reply_from_the_real_server, |chrome| {
     let r = rig("Hello from the **mock** model.", &[]).await;

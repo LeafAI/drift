@@ -21,9 +21,10 @@ interface Props {
   onDraftChange?(text: string): void;
   onSend(text: string, immediate?: boolean): void;
   pending?: number;
+  busy?: boolean;
 }
 
-export function Composer({ disabled, commands, history = [], initialText = "", onDraftChange, onSend, pending = 0 }: Props) {
+export function Composer({ disabled, commands, history = [], initialText = "", onDraftChange, onSend, pending = 0, busy = false }: Props) {
   const [text, setText] = useState(initialText);
   const [pick, setPick] = useState(0);
   const [historyIndex, setHistoryIndex] = useState<number | null>(null);
@@ -260,7 +261,7 @@ export function Composer({ disabled, commands, history = [], initialText = "", o
         <button type="button" className="send-now" title={t.sendImmediatelyHint}
           disabled={disabled || !text.trim()} onClick={() => submit(true)}>{t.sendImmediately}</button>
         <button type="submit" className="send" title={t.sendQueuedHint}
-          disabled={disabled || !text.trim()}>{t.sendQueued}</button>
+          disabled={disabled || !text.trim()}>{busy ? t.queuePrompt : t.sendQueued}</button>
       </div>
     </form>
   );
