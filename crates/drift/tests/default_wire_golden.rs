@@ -30,6 +30,9 @@
 //! queueLength, and the new abort/prompt/queue commands. The /cancel and /input
 //! descriptions reflect non-preemptive execution; other frames remain exact.
 //!
+//! The peer tool split replaces the advertised agent_talk name with agent_prompt
+//! and agent_session; all other wire fields and frames remain exact.
+//!
 //! To re-record from a baseline binary:
 //! `DRIFT_GOLDEN_RECORD=1 DRIFT_GOLDEN_BIN=/path/to/old/drift cargo test -p drift --test default_wire_golden`
 

@@ -820,6 +820,85 @@ async fn ensure_attached(client: &AcpClient, id: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Validate a model-facing tool's fields before accessing any peer.
+fn check_fields(args: &Value, allowed: &[&str]) -> Result<(), String> {
+    let fields = args.as_object().ok_or("tool arguments must be an object")?;
+    if let Some(key) = fields.keys().find(|k| !allowed.contains(&k.as_str())) {
+        return Err(format!("unexpected argument: {key}"));
+    }
+    Ok(())
+}
+
+fn session_args(args: &Value) -> Result<(), String> {
+    check_fields(args, &["agent_key", "action", "session_id", "cwd", "cursor", "state"])?;
+    required_arg(args, "agent_key")?;
+    let action = required_arg(args, "action")?;
+    let allowed = match action {
+        "list" => &["agent_key", "action", "cwd", "cursor", "state"][..],
+        "new" => {
+            required_arg(args, "cwd")?;
+            &["agent_key", "action", "cwd"][..]
+        }
+        "attach" | "detach" | "resume" | "load" | "abort" | "close" | "delete" => {
+            required_arg(args, "session_id")?;
+            &["agent_key", "action", "session_id"][..]
+        }
+        _ => {
+            return Err("unsupported agent_session action; use agent_prompt to send prompts".into());
+        }
+    };
+    check_fields(args, allowed)?;
+    for field in ["cwd", "cursor", "state"] {
+        if args.get(field).is_some_and(|v| !v.is_string()) {
+            return Err(format!("{field} must be a string"));
+        }
+    }
+    if args.get("state").is_some_and(|v| !matches!(v.as_str(), Some("all" | "active" | "running")))
+    {
+        return Err("state must be all, active or running".into());
+    }
+    Ok(())
+}
+
+fn prompt_args(args: &Value, depth: u32) -> Result<Value, String> {
+    check_fields(args, &["agent_key", "session_id", "prompt", "notify"])?;
+    let agent_key = required_arg(args, "agent_key")?;
+    let session_id = required_arg(args, "session_id")?;
+    let prompt = required_arg(args, "prompt")?;
+    let notify = args
+        .get("notify")
+        .map(|v| v.as_bool().ok_or("notify must be boolean"))
+        .transpose()?
+        .unwrap_or(true);
+    if depth > 0 && !notify {
+        return Err("peer-origin turns require notify=true".into());
+    }
+    Ok(
+        json!({"agent_key":agent_key,"session_id":session_id,"action":"prompt","prompt":prompt,"notify":notify}),
+    )
+}
+
+pub async fn agent_session(args: &Value) -> Result<Value, String> {
+    agent_session_at(&drift_dir()?, args).await
+}
+
+async fn agent_session_at(dir: &Path, args: &Value) -> Result<Value, String> {
+    session_args(args)?;
+    talk_at(dir, args).await
+}
+
+pub async fn agent_prompt(args: &Value, depth: u32) -> Result<Value, String> {
+    agent_prompt_at(&drift_dir()?, args, depth).await
+}
+
+async fn agent_prompt_at(dir: &Path, args: &Value, depth: u32) -> Result<Value, String> {
+    let args = prompt_args(args, depth)?;
+    talk_at(dir, &args).await
+}
+
+/// Compatibility dispatcher used internally by /peer and interactive chat.
+/// Unlike the model-facing agent_prompt, a human send without --notify
+/// remains synchronous.
 pub async fn talk(args: &Value) -> Result<Value, String> {
     talk_at(&drift_dir()?, args).await
 }
@@ -842,7 +921,7 @@ async fn talk_at_cancellable(
 ) -> Result<Value, String> {
     let key = required_arg(args, "agent_key")?;
     let action = match args.get("action") {
-        Some(v) => v.as_str().ok_or("invalid agent_talk action")?,
+        Some(v) => v.as_str().ok_or("invalid remote session action")?,
         None if args.get("prompt").is_some() => "prompt",
         None => return Err("action is required".into()),
     };
@@ -1019,6 +1098,8 @@ async fn talk_at_cancellable(
                     let reason =
                         result.get("stopReason").and_then(Value::as_str).unwrap_or("end_turn");
                     body["stop_reason"] = json!(reason);
+                    body["status"] =
+                        json!(if reason == "cancelled" { "cancelled" } else { "completed" });
                     body["text"] = json!(text);
                 }
                 _ => {
@@ -1029,7 +1110,7 @@ async fn talk_at_cancellable(
                 }
             }
         }
-        _ => return Err("unsupported agent_talk action".into()),
+        _ => return Err("unsupported remote session action".into()),
     }
     Ok(body)
 }
@@ -1535,6 +1616,137 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(3), server).await.unwrap().unwrap();
     }
 
+    #[test]
+    fn split_peer_tools_validate_arguments_without_transport() {
+        assert!(session_args(&json!({"agent_key":"a1","action":"list"})).is_ok());
+        assert!(session_args(&json!({"agent_key":"a1","action":"abort","session_id":"s"})).is_ok());
+        for args in [
+            json!({"agent_key":"a1"}),
+            json!({"agent_key":"a1","action":"prompt","prompt":"no","session_id":"s"}),
+            json!({"agent_key":"a1","action":"list","notify":true}),
+            json!({"agent_key":"a1","action":"new"}),
+            json!({"agent_key":"a1","action":"abort"}),
+            json!({"agent_key":"a1","action":"cancel","session_id":"s"}),
+            json!({"agent_key":"a1","action":"list","state":"invalid"}),
+        ] {
+            assert!(session_args(&args).is_err(), "{args}");
+        }
+        let valid = json!({"agent_key":"a1","session_id":"s","prompt":"hello"});
+        assert_eq!(prompt_args(&valid, 0).unwrap()["notify"], true);
+        assert_eq!(prompt_args(&valid, 1).unwrap()["notify"], true);
+        let mut sync = valid.clone();
+        sync["notify"] = json!(false);
+        assert_eq!(prompt_args(&sync, 0).unwrap()["notify"], false);
+        assert!(prompt_args(&sync, 1).unwrap_err().contains("peer-origin"));
+        for args in [
+            json!({"agent_key":"a1","session_id":"s"}),
+            json!({"agent_key":"a1","session_id":"s","prompt":"  "}),
+            json!({"agent_key":"a1","session_id":"s","prompt":"hello","action":"delete"}),
+            json!({"agent_key":"a1","session_id":"s","prompt":"hello","notify":"true"}),
+        ] {
+            assert!(prompt_args(&args, 0).is_err(), "{args}");
+        }
+    }
+
+    #[tokio::test]
+    async fn agent_prompt_defaults_to_acknowledged_queue_delivery() {
+        use crate::acp_server::{
+            SESSION_ATTACH_CAPABILITY, SESSION_ATTACH_METHOD, SESSION_DETACH_METHOD,
+            SESSION_ENQUEUE_METHOD, SESSION_QUEUE_CAPABILITY,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let mut notifications = Vec::new();
+            let mut cancels = 0;
+            while let Some(Ok(message)) = ws.next().await {
+                if !message.is_text() {
+                    continue;
+                }
+                let frame: Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
+                let params = &frame["params"];
+                let result = match frame["method"].as_str().unwrap() {
+                    "initialize" => json!({"protocolVersion":1,"agentCapabilities":{"_meta":{
+                        (SESSION_ATTACH_CAPABILITY):{"version":1,"attach":SESSION_ATTACH_METHOD,"detach":SESSION_DETACH_METHOD},
+                        (SESSION_QUEUE_CAPABILITY):{"version":1,"enqueue":SESSION_ENQUEUE_METHOD}
+                    }}}),
+                    "session/list" => {
+                        json!({"sessions":[{"sessionId":"s","cwd":"/remote","_meta":{"active":true}}]})
+                    }
+                    SESSION_ATTACH_METHOD => json!({"sessionId":"s","attached":true}),
+                    SESSION_ENQUEUE_METHOD => {
+                        assert_eq!(params["sessionId"], "s");
+                        let notify = params["notify"].as_bool().unwrap();
+                        notifications.push(notify);
+                        if notify {
+                            json!({"status":"accepted","request_id":"p1"})
+                        } else {
+                            json!({"status":"completed","request_id":"p2","text":"reply","stop_reason":"end_turn"})
+                        }
+                    }
+                    "session/cancel" => {
+                        assert_eq!(params["sessionId"], "s");
+                        cancels += 1;
+                        continue;
+                    }
+                    method => panic!("unexpected method {method}"),
+                };
+                let response = json!({"jsonrpc":"2.0","id":frame["id"],"result":result});
+                if ws.send(Message::text(response.to_string())).await.is_err() {
+                    break;
+                }
+            }
+            (notifications, cancels)
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let opened = open_peer_at(
+            "local",
+            dir.path(),
+            PeerDraft {
+                address: "127.0.0.1".into(),
+                port,
+                tls: Some(false),
+                auth: PeerAuth::Token,
+                description: None,
+            },
+            Some(&SecretPrompter(Some("token".into()))),
+        )
+        .await
+        .unwrap();
+        let key = opened["agent_key"].as_str().unwrap();
+        let list =
+            agent_session_at(dir.path(), &json!({"agent_key":key,"action":"list"})).await.unwrap();
+        assert_eq!(list["sessions"][0]["sessionId"], "s");
+        let args = json!({"agent_key":key,"session_id":"s","prompt":"review"});
+        let result = agent_prompt_at(dir.path(), &args, 1).await.unwrap();
+        assert_eq!(result["status"], "accepted");
+        assert_eq!(result["request_id"], "p1");
+        assert_eq!(result["session_id"], "s");
+        assert!(result.get("text").is_none());
+        let mut sync = args.clone();
+        sync["notify"] = json!(false);
+        assert!(agent_prompt_at(dir.path(), &sync, 1).await.is_err());
+        let result = agent_prompt_at(dir.path(), &sync, 0).await.unwrap();
+        assert_eq!(result["status"], "completed");
+        assert_eq!(result["text"], "reply");
+        let abort = agent_session_at(
+            dir.path(),
+            &json!({"agent_key":key,"action":"abort","session_id":"s"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(abort["cancel_sent"], true);
+        // A subsequent request flushes the preceding notification on the wire.
+        agent_session_at(dir.path(), &json!({"agent_key":key,"action":"list"})).await.unwrap();
+        close_peer_at(dir.path(), key).unwrap();
+        let (sent, cancels) =
+            tokio::time::timeout(std::time::Duration::from_secs(3), server).await.unwrap().unwrap();
+        assert_eq!(sent, vec![true, false]);
+        assert_eq!(cancels, 1);
+    }
+
     #[tokio::test]
     async fn extension_actions_and_auto_attach_are_exposed_on_the_same_connection() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1613,7 +1825,7 @@ mod tests {
         let call = |args: Value| async {
             let mut args = args;
             args["agent_key"] = json!(key);
-            talk_at(dir.path(), &args).await
+            agent_session_at(dir.path(), &args).await
         };
         let first = call(json!({"action":"attach","session_id":"active"})).await.unwrap();
         assert_eq!(first["result"]["attached"], true);
@@ -1623,9 +1835,29 @@ mod tests {
             call(json!({"action":"attach","session_id":"stored"})).await.unwrap_err(),
             "session is not active or not accessible"
         );
-        let result = call(json!({"session_id":"active","prompt":"hello"})).await.unwrap();
+        let args = json!({"agent_key":key,"session_id":"active","prompt":"hello"});
+        assert!(
+            agent_prompt_at(dir.path(), &args, 0)
+                .await
+                .unwrap_err()
+                .contains("does not support acknowledged prompt queues")
+        );
+        let result = agent_prompt_at(
+            dir.path(),
+            &json!({"agent_key":key,"session_id":"active","prompt":"hello","notify":false}),
+            0,
+        )
+        .await
+        .unwrap();
         assert_eq!(result["text"], "hello");
-        let result = call(json!({"session_id":"stored","prompt":"hello"})).await.unwrap();
+        assert_eq!(result["status"], "completed");
+        let result = agent_prompt_at(
+            dir.path(),
+            &json!({"agent_key":key,"session_id":"stored","prompt":"hello","notify":false}),
+            0,
+        )
+        .await
+        .unwrap();
         assert_eq!(result["text"], "hello");
         close_peer_at(dir.path(), key).unwrap();
         let calls =

@@ -1,11 +1,11 @@
 # Outbound agents and authentication
 
-Status: `agent_peers`, `agent_open`, `agent_talk`, and `agent_close` are offered to the model. Token, password, and OAuth dials are implemented. A listen secret still admits a machine client when `web.auth` is on; a wrong secret is `401` and is not accepted on `/auth/*`. Google, GitHub, and GitLab sign-in is authorization code with PKCE. The provider subject is bound to a local user and success sets `drift_session`. Outbound OAuth uses a `127.0.0.1` loopback. Refresh tokens live only in `~/.drift/agent-oauth.json` and are used before the user is asked again. A prompt whose `_meta.brotherDepth` is 1 or more cannot call `agent_open`.
+Status: `agent_peers`, `agent_open`, `agent_session`, `agent_prompt`, and `agent_close` are offered to the model. Token, password, and OAuth dials are implemented. A listen secret still admits a machine client when `web.auth` is on; a wrong secret is `401` and is not accepted on `/auth/*`. Google, GitHub, and GitLab sign-in is authorization code with PKCE. The provider subject is bound to a local user and success sets `drift_session`. Outbound OAuth uses a `127.0.0.1` loopback. Refresh tokens live only in `~/.drift/agent-oauth.json` and are used before the user is asked again. A prompt whose `_meta.brotherDepth` is 1 or more cannot call `agent_open`.
 
 This document is the spec for two related pieces:
 
 1. How a drift WebSocket listener admits a client (password, listen secret, and Google / GitHub / GitLab OAuth).
-2. How this drift, acting as an ACP client, talks to another drift (`agent_open`, `agent_talk`, `agent_close`, `agent_peers`) without the model ever seeing a credential.
+2. How this drift, acting as an ACP client, talks to another drift (`agent_open`, `agent_session`, `agent_prompt`, `agent_close`, `agent_peers`) without the model ever seeing a credential.
 
 ## Admission
 
@@ -110,20 +110,23 @@ The same address, port, TLS flag, and auth method return the existing key. A new
 
 The key is not a secret and not a bearer token for the remote. It is the id of a record in `~/.drift/agent-peers.yaml`.
 
-## agent_talk and agent_close
+## agent_session, agent_prompt and agent_close
 
-Both require agent_key and an open connection. Neither accepts credentials.
+All require agent_key and an open connection. None accepts credentials.
+
+### agent_session
+
+Pass an explicit action. This tool does not accept prompt or notify.
 
 | Action | ACP method | Additional arguments |
 | --- | --- | --- |
-| list | session/list | optional cwd, cursor |
+| list | session/list | optional cwd, cursor, state |
 | new | session/new | remote cwd |
 | attach | _cc.leafai/session/attach | session_id (must already be active) |
 | detach | _cc.leafai/session/detach | session_id |
 | resume | session/resume | session_id |
 | load | session/load | session_id |
-| prompt | session/prompt | session_id, prompt |
-| cancel | session/cancel | session_id |
+| abort | session/cancel | session_id |
 | close | session/close | session_id |
 | delete | session/delete | session_id |
 
@@ -141,7 +144,21 @@ detach removes only this connection's subscription to the named session, never
 closes or cancels it. Unknown or closed sessions cannot be attached. An
 already attached connection is not duplicated.
 
-For prompt, the client attaches an active remote session when the extension
+### agent_prompt
+
+Use the same messaging arguments as the local prompt tool, plus agent_key:
+
+```json
+{"agent_key":"a1","session_id":"SID","prompt":"Review the implementation.","notify":true}
+```
+
+The default is notify=true, just like prompt. Omit notify to get an
+acknowledged queue acceptance and request_id; pass false to await the result.
+For a standard ACP peer that does not advertise Drift's queue extension,
+use explicit notify=false; asynchronous acceptance is not simulated.
+Peer-origin turns may only use notify=true.
+
+The client attaches an active remote session when the extension
 is advertised, otherwise resumes an existing session. A persisted but
 inactive session is resumed. Missing IDs are rejected; only the explicit new
 action creates a session in the peer tools. A peer without the extension can
@@ -227,7 +244,7 @@ For `google`, `github`, and `gitlab`, this process binds `127.0.0.1` on an ephem
 The same connection manager is exposed in terminal chat and ACP clients via
 the deterministic /peer command. These operations do not invoke the local LLM.
 Peer handles and connections are shared with agent_open, agent_peers,
-agent_talk and agent_close in the same Drift process.
+agent_session, agent_prompt and agent_close in the same Drift process.
 
 | Command | Effect |
 | --- | --- |
@@ -244,8 +261,9 @@ agent_talk and agent_close in the same Drift process.
 | /peer a1 detach SID | Remove this connection's subscription |
 | /peer a1 resume SID | Restore an existing session without replay |
 | /peer a1 load SID | Load an existing session and display its text history |
-| /peer a1 send SID MESSAGE | Prompt the specified session |
-| /peer a1 cancel SID | Send a session/cancel notification |
+| /peer a1 send SID MESSAGE | Prompt the specified session and wait for the response |
+| /peer a1 send SID --notify MESSAGE | Prompt and return after acknowledged acceptance |
+| /peer a1 abort SID | Abort only the running turn (cancel remains an alias) |
 | /peer a1 close SID | Close the remote session, preserving persisted history |
 | /peer a1 delete SID | Permanently delete after explicit interactive confirmation |
 
@@ -253,7 +271,7 @@ Never put credentials in a slash command. Token and password authentication
 use masked terminal input or ACP credential prompts. OAuth uses the existing
 browser callback and refresh flow; reopening a remembered peer reuses its
 handle, not a previously bound session. All list pages are followed by the
-slash command. For agent_talk, the list action accepts optional state values
+slash command. For agent_session, the list action accepts optional state values
 all, active, and running, and preserves the returned pagination cursor.
 
 For terminal chat, /peer a1 enter SID switches the terminal to a named remote
@@ -329,9 +347,10 @@ process-local and is not persisted across restart.
   notify=false waits for the correlated result. Synchronous wait cycles
   and self-targets are rejected. Local tools enforce the same owner; peer
   originated turns also require the target to be shared.
-- agent_talk's prompt action accepts notify=true for acknowledged delivery
-  without waiting. The default remains notify=false. /peer a1 send SID
-  --notify MESSAGE is its terminal equivalent. A queue-capable peer advertises
+- agent_prompt defaults to notify=true for acknowledged delivery without
+  waiting. Explicit notify=false waits for the response. /peer a1 send SID
+  --notify MESSAGE is its asynchronous terminal equivalent; human sends
+  without --notify remain synchronous. A queue-capable peer advertises
   cc.leafai/sessionQueue version 1, and accepts the
   _cc.leafai/session/enqueue RPC with sessionId, prompt and notify. Acknowledged
   messages survive a sender disconnect; acceptance is not completion.
@@ -344,3 +363,15 @@ process-local and is not persisted across restart.
 
 Local session discovery currently covers active sessions only. Restoring
 inactive local sessions safely requires durable ownership metadata.
+
+
+### Migration from agent_talk
+
+The former mixed-purpose model tool agent_talk has been replaced, not
+advertised as an alias. Replace management calls with agent_session and an
+explicit action (use abort in place of cancel). Replace messaging calls
+with agent_prompt, removing the action field. If a caller depended on
+synchronous completion, set notify=false explicitly; the new default is
+asynchronous. Update saved tool allowlists to name agent_session and/or
+agent_prompt according to the required capabilities. The human-facing
+/peer command syntax and ACP wire methods are unchanged.
