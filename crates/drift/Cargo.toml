@@ -131,6 +131,10 @@ drift-confine = { path = "../drift-confine", optional = true }
 # No-echo password prompt for `drift auth hash-password` (web-auth only).
 rpassword = { version = "7", optional = true }
 
+# Native console echo suppression for interactive peer credentials.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console"], optional = true }
+
 [features]
 default = ["chat", "headless-browser"]
 # Interactive terminal chat mode (`drift chat`, and the default dispatch
@@ -139,7 +143,7 @@ default = ["chat", "headless-browser"]
 # a build embedded in something other than a terminal (e.g. driven purely
 # over ACP, or on a platform with no interactive terminal concept) can drop
 # it and the `rustyline` dependency it pulls in.
-chat = ["dep:rustyline"]
+chat = ["dep:rustyline", "dep:windows-sys"]
 # `web_fetch`'s `headless: true` mode (launches a real Chrome/Chromium via
 # `drift-tools`'s `headless_chrome` dependency). See that crate's own
 # `headless-browser` feature doc for the rationale; this just forwards it.
