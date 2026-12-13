@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { SlashCommand } from "../acp/types";
 import { keyAction, matchCommands, slashQuery, stepHistory } from "../lib/composer-keys";
 import {
@@ -22,10 +22,18 @@ interface Props {
   onSend(text: string): void;
   pending?: number;
   busy?: boolean;
+  /** Optional functional controls; omitted until the corresponding capability exists. */
+  attachmentControl?: ReactNode;
+  thinkingControl?: ReactNode;
 }
 
-export function Composer({ disabled, commands, history = [], initialText = "", onDraftChange, onSend, pending = 0, busy = false }: Props) {
+export function Composer({ disabled, commands, history = [], initialText = "", onDraftChange, onSend, pending = 0, busy = false, attachmentControl, thinkingControl }: Props) {
   const [text, setText] = useState(initialText);
+  const [expanded, setExpanded] = useState(initialText.includes("\n"));
+  const boxRef = useRef<HTMLDivElement>(null);
+  const leadingRef = useRef<HTMLDivElement>(null);
+  const actionsRef = useRef<HTMLDivElement>(null);
+  const measureRef = useRef<HTMLSpanElement>(null);
   const [pick, setPick] = useState(0);
   const [historyIndex, setHistoryIndex] = useState<number | null>(null);
   const [listening, setListening] = useState(false);
@@ -41,6 +49,46 @@ export function Composer({ disabled, commands, history = [], initialText = "", o
   const query = slashQuery(text);
   const matches = useMemo(() => (query === null ? [] : matchCommands(commands, query)), [commands, query]);
   const showPicker = matches.length > 0;
+
+  // Measure against the hypothetical compact row, not the current textarea
+  // width. This prevents the layout oscillating when a wrapped draft expands
+  // to the full width. ResizeObserver also handles rotation and future controls.
+  useLayoutEffect(() => {
+    const box = boxRef.current;
+    const input = inputRef.current;
+    const actions = actionsRef.current;
+    const leading = leadingRef.current;
+    const measure = measureRef.current;
+    if (!box || !input || !actions || !leading || !measure) return;
+    const layout = () => {
+      const style = getComputedStyle(box);
+      const inputStyle = getComputedStyle(input);
+      const available = box.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight)
+        - actions.offsetWidth - leading.offsetWidth;
+      const textWidth = available - parseFloat(inputStyle.paddingLeft) - parseFloat(inputStyle.paddingRight);
+      const next = text.includes("\n") || textWidth < 80 || measure.getBoundingClientRect().width > textWidth;
+      if (next !== expanded) {
+        setExpanded(next);
+        return;
+      }
+      // Explicitly size the textarea on browsers without field-sizing: content.
+      input.style.height = "0px";
+      input.style.height = String(input.scrollHeight) + "px";
+    };
+    layout();
+    let frame = 0;
+    const observer = new ResizeObserver(() => {
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(layout);
+    });
+    observer.observe(box);
+    observer.observe(actions);
+    observer.observe(leading);
+    return () => {
+      observer.disconnect();
+      cancelAnimationFrame(frame);
+    };
+  }, [text, expanded, pending, speechLang, attachmentControl, thinkingControl]);
 
   const stopDictation = () => {
     const rec = recRef.current;
@@ -153,7 +201,9 @@ export function Composer({ disabled, commands, history = [], initialText = "", o
         </ul>
       )}
       {speechError && <div className="speech-err" role="status">{speechError}</div>}
-      <div className="composer-box">
+      <div ref={boxRef} className={`composer-box${expanded ? " expanded" : ""}`}>
+        <div ref={leadingRef} className="composer-leading">{attachmentControl}</div>
+        <div className="composer-measure" aria-hidden="true"><span ref={measureRef}>{text}</span></div>
         <textarea
           ref={inputRef}
           aria-label="Message"
@@ -218,8 +268,9 @@ export function Composer({ disabled, commands, history = [], initialText = "", o
             if (action === "send") { e.preventDefault(); submit(); }
           }}
         />
-        <div className="composer-actions">
+        <div ref={actionsRef} className="composer-actions">
           {pending > 0 && <span className="composer-queue" role="status">{pending} pending</span>}
+          {thinkingControl}
           {speechCtor && (
             <>
               <select
