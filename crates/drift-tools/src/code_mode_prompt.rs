@@ -60,7 +60,7 @@ Results of the tools scripts chain most (field names are exact):
 - directory_list -> { files: string[], directories: string[] }
 - file_exists -> { exists, is_file, is_dir }
 - shell_exec -> { stdout, stderr, exit_code }
-- file_edit -> { path, mode, replacements }; file_write -> { path, bytes_written } Permissions, hooks and approvals apply to each call exactly as if you had called the tool yourself, so a call may be refused. `code_exec` itself, `agent`, `delegate`, `ask_user`, `agent_open`, `agent_talk`, `agent_close` and `agent_peers` cannot be called from a script.
+- file_edit -> { path, mode, replacements }; file_write -> { path, bytes_written } Permissions, hooks and approvals apply to each call exactly as if you had called the tool yourself, so a call may be refused. `code_exec` itself, `agent`, `delegate`, `ask_user`, `agent_open`, `agent_session`, `agent_prompt`, `agent_close`, `agent_peers`, `prompt` and `session_list` cannot be called from a script.
 
 Output: only `text(value)` output and the script's final `return` value come back to you (objects are printed as JSON). Everything else the script handles stays out of your context, so print a summary, not raw data. Output beyond ~16 KB is cut. Limits: 50 tool calls and 120 seconds per script.
 
@@ -140,9 +140,12 @@ mod tests {
             "delegate",
             "ask_user",
             "agent_open",
-            "agent_talk",
+            "agent_session",
+            "agent_prompt",
             "agent_close",
             "agent_peers",
+            "prompt",
+            "session_list",
         ] {
             assert!(d.contains(name), "{name}");
         }

@@ -6619,20 +6619,27 @@ impl AcpServer {
                     matches!(content["status"].as_str(), Some("failed" | "rejected" | "cancelled"));
                 ToolResult { name: tc.name.clone(), content, is_error, id: tc.id.clone() }
             }
-            n if n == drift_tools::AGENT_TALK_TOOL_NAME => {
-                if crate::agent_conn::session_depth(&session_id.0) > 0
-                    && (tc.arguments["action"] == "prompt" || tc.arguments.get("prompt").is_some())
-                    && tc.arguments["notify"] != true
-                {
-                    return err_result("peer-origin turns require notify=true".into());
-                }
-                match crate::agent_conn::talk(&tc.arguments).await {
+            n if n == drift_tools::AGENT_SESSION_TOOL_NAME => {
+                match crate::agent_conn::agent_session(&tc.arguments).await {
                     Ok(content) => ToolResult {
                         name: tc.name.clone(),
                         content,
                         is_error: false,
                         id: tc.id.clone(),
                     },
+                    Err(error) => err_result(error),
+                }
+            }
+            n if n == drift_tools::AGENT_PROMPT_TOOL_NAME => {
+                let depth = crate::agent_conn::session_depth(&session_id.0);
+                match crate::agent_conn::agent_prompt(&tc.arguments, depth).await {
+                    Ok(content) => {
+                        let is_error = matches!(
+                            content["status"].as_str(),
+                            Some("failed" | "rejected" | "cancelled")
+                        );
+                        ToolResult { name: tc.name.clone(), content, is_error, id: tc.id.clone() }
+                    }
                     Err(error) => err_result(error),
                 }
             }
@@ -9127,9 +9134,14 @@ impl AcpServer {
                 drift_tools::agent_open_tool_schema(),
             ),
             (
-                drift_tools::AGENT_TALK_TOOL_NAME,
-                drift_tools::agent_talk_tool_description(),
-                drift_tools::agent_talk_tool_schema(),
+                drift_tools::AGENT_SESSION_TOOL_NAME,
+                drift_tools::agent_session_tool_description(),
+                drift_tools::agent_session_tool_schema(),
+            ),
+            (
+                drift_tools::AGENT_PROMPT_TOOL_NAME,
+                drift_tools::agent_prompt_tool_description(),
+                drift_tools::agent_prompt_tool_schema(),
             ),
             (
                 drift_tools::AGENT_CLOSE_TOOL_NAME,
@@ -16055,6 +16067,37 @@ steps:
             names
         );
         assert_eq!(names.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn split_peer_tools_are_advertised_and_independently_filterable() {
+        let state = make_state_with_parts(
+            empty_mock_provider(),
+            Arc::new(ToolRegistry::new()),
+            Arc::new(RecordingMcpClient::new(vec![])),
+        );
+        let all = AcpServer::build_llm_tool_list(&state, None, SessionContext::test()).await;
+        let names = all.tools.lock().unwrap().iter().map(|t| t.name.clone()).collect::<Vec<_>>();
+        for name in [
+            "prompt",
+            "session_list",
+            "agent_prompt",
+            "agent_session",
+            "agent_open",
+            "agent_close",
+            "agent_peers",
+        ] {
+            assert!(names.iter().any(|n| n == name), "missing {name}");
+        }
+        assert!(!names.iter().any(|n| n == "agent_talk"));
+        for name in ["agent_prompt", "agent_session"] {
+            let filter = vec![name.to_string()];
+            let list =
+                AcpServer::build_llm_tool_list(&state, Some(&filter), SessionContext::test()).await;
+            let actual =
+                list.tools.lock().unwrap().iter().map(|t| t.name.clone()).collect::<Vec<_>>();
+            assert_eq!(actual, filter);
+        }
     }
 
     #[tokio::test]
