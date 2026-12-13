@@ -1265,24 +1265,30 @@ async fn chat_peer_interactive_mode_routes_input_remotely_and_leaves_session_ope
         .unwrap();
     let mut input = child.stdin.take().unwrap();
     let mut output = BufReader::new(child.stdout.take().unwrap());
-    let mut transcript = String::new();
+    let mut transcript = Vec::new();
     async fn expect_text(
         output: &mut BufReader<ChildStdout>,
-        transcript: &mut String,
+        transcript: &mut Vec<u8>,
         marker: &str,
     ) {
+        // PeerFocus prints and flushes streamed text chunks without a newline.
+        // A chunk may follow the RPC completion line, so read_line can wait
+        // forever while the child waits for the next command. Match raw bytes
+        // across reads (including split UTF-8) instead of waiting for lines.
         let result = timeout(Duration::from_secs(15), async {
-            while !transcript.contains(marker) {
-                let mut line = String::new();
-                if output.read_line(&mut line).await.unwrap() == 0 {
+            while !transcript.windows(marker.len()).any(|w| w == marker.as_bytes()) {
+                if output.read_buf(transcript).await.unwrap() == 0 {
                     return false;
                 }
-                transcript.push_str(&line);
             }
             true
         })
         .await;
-        assert!(matches!(result, Ok(true)), "missing {marker}; transcript: {transcript:?}");
+        assert!(
+            matches!(result, Ok(true)),
+            "missing {marker}; transcript: {:?}",
+            String::from_utf8_lossy(transcript)
+        );
     }
     input.write_all(format!("/peer open 127.0.0.1 {port} token\n").as_bytes()).await.unwrap();
     expect_text(&mut output, &mut transcript, "input is hidden").await;
@@ -1300,7 +1306,7 @@ async fn chat_peer_interactive_mode_routes_input_remotely_and_leaves_session_ope
     input.write_all(b"exit\n").await.unwrap();
     drop(input);
     assert!(timeout(Duration::from_secs(10), child.wait()).await.unwrap().unwrap().success());
-    assert!(!transcript.contains("fake-test-token"));
+    assert!(!String::from_utf8_lossy(&transcript).contains("fake-test-token"));
     let list = session_rpc(&mut monitor, 3, "session/list", json!({})).await;
     assert_eq!(session_entry(&list, &sid)["_meta"]["active"], true);
     let local_requests = local_llm.received_requests().await.unwrap();
