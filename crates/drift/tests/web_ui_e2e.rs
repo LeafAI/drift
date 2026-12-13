@@ -318,12 +318,18 @@ browser_test!(mobile_workspace_drawers_and_composer_fit_small_viewports, |chrome
             const main = document.querySelector('.main').getBoundingClientRect();
             const composer = document.querySelector('.composer').getBoundingClientRect();
             const text = document.querySelector('.composer textarea').getBoundingClientRect();
-            const send = document.querySelector('.composer .send').getBoundingClientRect();
+            const sendButton = document.querySelector('.composer-box .send');
+            if (!sendButton) return false;
+            const send = sendButton.getBoundingClientRect();
+            const box = document.querySelector('.composer-box').getBoundingClientRect();
+            const circular = getComputedStyle(sendButton).borderRadius === '50%' && Math.abs(send.width - send.height) < 1;
             const chat = document.querySelector('.chat').getBoundingClientRect();
             const within = r => r.left >= -1 && r.right <= innerWidth + 1 && r.top >= visible.offsetTop - 1 && r.bottom <= visible.offsetTop + visible.height + 1;
             return document.documentElement.scrollWidth <= innerWidth + 1
               && main.width >= innerWidth - 2 && within(composer) && within(text)
-              && within(send) && send.height >= 44 && send.width >= 44 && chat.height > 50;
+              && within(send) && send.height >= 44 && send.width >= 44 && circular
+              && send.right <= box.right - 1 && send.bottom <= box.bottom - 1
+              && send.top >= text.bottom - 1 && send.left >= box.left + 1 && chat.height > 50;
         })()"#;
         for (w,h) in [(320.0,700.0),(390.0,844.0),(768.0,900.0),(390.0,420.0),(844.0,390.0)] {
             resize(w,h);
@@ -332,6 +338,14 @@ browser_test!(mobile_workspace_drawers_and_composer_fit_small_viewports, |chrome
         }
         resize(390.0,844.0);
         wait_for(&tab,"phone viewport","innerWidth <= 420");
+        tab.wait_for_element(".composer textarea").unwrap().click().unwrap();
+        tab.type_str("First line").unwrap();
+        tab.press_key_with_modifiers("Enter", Some(&[headless_chrome::browser::tab::ModifierKey::Shift])).unwrap();
+        tab.type_str("Second line").unwrap();
+        wait_for(&tab,"multiline composer keeps the circle inside its border",fits);
+        // Clear through the native textarea setter so React sees the input event.
+        js(&tab, "(() => { const el = document.querySelector('.composer textarea'); Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(el, ''); el.dispatchEvent(new Event('input', {bubbles:true})); return true; })()");
+        wait_for(&tab,"empty composer disables send","document.querySelector('.composer-box .send').disabled");
         tab.wait_for_element(".top .sidebar-toggle").unwrap().click().unwrap();
         wait_for(&tab,"session drawer opened","!!document.querySelector('.sidebar') && document.querySelector('main').inert");
         tab.press_key("Escape").unwrap();
