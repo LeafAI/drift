@@ -59,3 +59,15 @@ jobs:
 
       - name: Check web + web-auth build
         run: cargo check -p drift --features web,web-auth
+
+
+  windows-check:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # Match the default features of the nightly Windows binary. Check on
+      # every PR, rather than discovering Unix-only calls at release time.
+      - name: Check Windows release targets
+        run: cargo check --locked -p drift --release --all-targets

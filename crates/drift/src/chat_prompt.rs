@@ -145,39 +145,98 @@ impl UserPrompter for TerminalUserPrompter {
     }
 }
 
+// Interactive secrets must never fall back to an echoing console. For piped
+// stdin (including scripted clients), no terminal echo mode needs changing.
+#[cfg(unix)]
 struct EchoGuard {
-    saved: Option<libc::termios>,
+    saved: libc::termios,
 }
 
+#[cfg(unix)]
 impl EchoGuard {
-    fn suppress() -> Self {
+    fn suppress() -> std::io::Result<Self> {
         let mut saved = std::mem::MaybeUninit::<libc::termios>::uninit();
-        let rc = unsafe { libc::tcgetattr(0, saved.as_mut_ptr()) };
-        if rc != 0 {
-            return Self { saved: None };
+        // SAFETY: tcgetattr initializes saved on success; fd 0 is stdin.
+        if unsafe { libc::tcgetattr(0, saved.as_mut_ptr()) } != 0 {
+            return Err(std::io::Error::last_os_error());
         }
         let saved = unsafe { saved.assume_init() };
         let mut quiet = saved;
         quiet.c_lflag &= !libc::ECHO;
-        unsafe {
-            libc::tcsetattr(0, libc::TCSANOW, &quiet);
+        // SAFETY: quiet is an initialized termios for this terminal.
+        if unsafe { libc::tcsetattr(0, libc::TCSANOW, &quiet) } != 0 {
+            return Err(std::io::Error::last_os_error());
         }
-        Self { saved: Some(saved) }
+        Ok(Self { saved })
     }
 }
 
+#[cfg(unix)]
 impl Drop for EchoGuard {
     fn drop(&mut self) {
-        if let Some(saved) = self.saved {
-            unsafe {
-                libc::tcsetattr(0, libc::TCSANOW, &saved);
-            }
+        // SAFETY: saved is the original mode of stdin.
+        unsafe { libc::tcsetattr(0, libc::TCSANOW, &self.saved) };
+    }
+}
+
+#[cfg(windows)]
+struct EchoGuard {
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    saved: u32,
+}
+
+#[cfg(windows)]
+impl EchoGuard {
+    fn suppress() -> std::io::Result<Self> {
+        use windows_sys::Win32::System::Console::{
+            ENABLE_ECHO_INPUT, GetConsoleMode, GetStdHandle, STD_INPUT_HANDLE, SetConsoleMode,
+        };
+        // SAFETY: GetStdHandle returns a borrowed standard input handle;
+        // GetConsoleMode checks its validity and initializes saved on success.
+        let handle = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+        let mut saved = 0;
+        if unsafe { GetConsoleMode(handle, &mut saved) } == 0 {
+            return Err(std::io::Error::last_os_error());
         }
+        // Preserve all other console flags (including line input).
+        if unsafe { SetConsoleMode(handle, saved & !ENABLE_ECHO_INPUT) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Self { handle, saved })
+    }
+}
+
+#[cfg(windows)]
+impl Drop for EchoGuard {
+    fn drop(&mut self) {
+        // SAFETY: the borrowed stdin handle is not closed by this guard.
+        unsafe { windows_sys::Win32::System::Console::SetConsoleMode(self.handle, self.saved) };
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+struct EchoGuard;
+
+#[cfg(not(any(unix, windows)))]
+impl EchoGuard {
+    fn suppress() -> std::io::Result<Self> {
+        Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "masked input is unsupported"))
     }
 }
 
 pub(crate) fn read_secret_blocking() -> String {
-    let _guard = EchoGuard::suppress();
+    use std::io::IsTerminal;
+    let _guard = if std::io::stdin().is_terminal() {
+        match EchoGuard::suppress() {
+            Ok(guard) => Some(guard),
+            Err(_) => {
+                eprintln!("Cannot disable terminal echo; credential input cancelled.");
+                return String::new();
+            }
+        }
+    } else {
+        None
+    };
     read_line_blocking()
 }
 
