@@ -2652,6 +2652,11 @@ impl AcpServer {
             Some(over) => (over.model, over.api_key_suffix),
             None => (state.model.read().await.clone(), state.api_key_suffix.read().await.clone()),
         };
+        if let Some(thinking) =
+            Self::thinking_option(state, &DriftSessionId(session_id.to_string())).await
+        {
+            meta.insert("thinkingLevel".into(), thinking);
+        }
         meta.insert("model".to_string(), serde_json::Value::String(model));
         meta.insert(
             "apiKeySuffix".to_string(),
@@ -3131,8 +3136,14 @@ impl AcpServer {
 
         let mode_state = Self::build_session_mode_state(&state, &session.id.0).await;
         let acp_session_id: SessionId = session.id.0.clone().into();
-        let _ = responder
-            .respond(NewSessionResponse::new(acp_session_id.clone()).modes(Some(mode_state)));
+        let mut response = NewSessionResponse::new(acp_session_id.clone()).modes(Some(mode_state));
+        if let Some(thinking) =
+            Self::thinking_option(&state, &DriftSessionId(acp_session_id.0.to_string())).await
+        {
+            response =
+                response.meta(serde_json::Map::from_iter([("thinkingLevel".into(), thinking)]));
+        }
+        let _ = responder.respond(response);
         Self::advertise_commands(&connection, acp_session_id);
     }
 
@@ -4044,6 +4055,33 @@ impl AcpServer {
     /// option shape to formally advertise it as a discoverable config option).
     const SYSTEM_PROMPT_CONFIG_ID: &str = "system_prompt";
 
+    const THINKING_CONFIG_ID: &str = "reasoning_effort";
+    const THINKING_LEVELS: &[&str] =
+        &["default", "none", "on", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+    pub(crate) async fn thinking_option(
+        state: &ServerState,
+        session_id: &DriftSessionId,
+    ) -> Option<serde_json::Value> {
+        let config = match state.provider_overrides.lock().await.get(&session_id.0) {
+            Some(over) => Some(over.config.clone()),
+            None => state.provider_config.clone(),
+        }?;
+        let levels = config.thinking_levels();
+        if levels.is_empty() {
+            return None;
+        }
+        let value = state
+            .session_manager
+            .session_config_option(session_id, Self::THINKING_CONFIG_ID)
+            .await
+            .filter(|value| levels.contains(&value.as_str()))
+            .unwrap_or_else(|| "default".into());
+        Some(
+            serde_json::json!({"id":Self::THINKING_CONFIG_ID,"name":"Thinking level","category":"thought_level","type":"select","currentValue":value,"options":levels,"providerDefault":config.reasoning_effort}),
+        )
+    }
+
     /// Handles session/set_config_option — updates a config value in persistent
     /// metadata, with one special case: `config_id: "system_prompt"` replaces
     /// the session's live active system prompt (see
@@ -4073,6 +4111,39 @@ impl AcpServer {
             .or_else(|| req.value.as_bool().map(|b| b.to_string()))
             .unwrap_or_default();
 
+        if config_id == Self::THINKING_CONFIG_ID {
+            let Some(option) = Self::thinking_option(&state, &session_id).await else {
+                let _ = responder.respond_with_error(
+                    AcpError::invalid_params()
+                        .data("thinking level is not supported by the active model"),
+                );
+                return;
+            };
+            if !option["options"]
+                .as_array()
+                .is_some_and(|options| options.iter().any(|level| level.as_str() == Some(&value)))
+            {
+                let _ = responder.respond_with_error(
+                    AcpError::invalid_params()
+                        .data("unsupported thinking level for the active model"),
+                );
+                return;
+            }
+            if let Err(error) = state
+                .session_manager
+                .set_session_config_option(&session_id, &config_id, &value)
+                .await
+            {
+                let _ = responder.respond_with_error(AcpError::new(-32603, error.to_string()));
+                return;
+            }
+            let meta = serde_json::Map::from_iter([(
+                "thinkingLevel".into(),
+                Self::thinking_option(&state, &session_id).await.unwrap_or(serde_json::Value::Null),
+            )]);
+            let _ = responder.respond(SetSessionConfigOptionResponse::new(vec![]).meta(meta));
+            return;
+        }
         if config_id == Self::SYSTEM_PROMPT_CONFIG_ID {
             let effective_prompt = if value.trim().is_empty() {
                 info!(
@@ -9667,14 +9738,22 @@ impl AcpServer {
         // generation completed, even though only the actual generation
         // itself needs this lock.
         provider.set_tool_documentation(tool_docs);
-        match stream_sink {
-            Some(sink) => {
-                provider
-                    .generate_text_with_tools_streaming(messages, Some(tool_list), sink.clone())
-                    .await
+        let effort = state
+            .session_manager
+            .session_config_option(session_id, Self::THINKING_CONFIG_ID)
+            .await
+            .filter(|value| value != "default" && Self::THINKING_LEVELS.contains(&value.as_str()));
+        drift_provider::with_reasoning_effort(effort, async {
+            match stream_sink {
+                Some(sink) => {
+                    provider
+                        .generate_text_with_tools_streaming(messages, Some(tool_list), sink.clone())
+                        .await
+                }
+                None => provider.generate_text_with_tools(messages, Some(tool_list)).await,
             }
-            None => provider.generate_text_with_tools(messages, Some(tool_list)).await,
-        }
+        })
+        .await
     }
 
     /// Builds the prompt for the summarization call from the messages being

@@ -55,6 +55,8 @@ pub(crate) struct AnthropicNativeClient {
     pub base_url: String,
     pub api_key: String,
     pub model: String,
+    pub(crate) thinking_profile: Option<crate::thinking::ThinkingProfile>,
+    pub(crate) default_reasoning_effort: Option<String>,
     pub http_proxy: Option<String>,
     pub https_proxy: Option<String>,
     /// Skip TLS certificate verification (for transparent MITM proxy).
@@ -125,6 +127,8 @@ impl AnthropicNativeClient {
             base_url,
             api_key,
             model,
+            thinking_profile: None,
+            default_reasoning_effort: None,
             http_proxy: None,
             https_proxy: None,
             tls_skip_verify: false,
@@ -471,6 +475,15 @@ impl AnthropicNativeClient {
             system,
             stream: Some(stream),
             tools: native_tools,
+            thinking_fields: self
+                .thinking_profile
+                .map(|p| {
+                    p.request_fields(
+                        self.default_reasoning_effort.as_deref(),
+                        Some(max_tokens.unwrap_or(Self::DEFAULT_MAX_TOKENS)),
+                    )
+                })
+                .unwrap_or_default(),
             temperature,
             top_p: None,
             top_k: None,
@@ -1300,6 +1313,8 @@ pub(crate) struct NativeRequest {
     pub tools: Option<Vec<NativeTool>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub temperature: Option<f32>,
+    #[serde(flatten)]
+    pub thinking_fields: serde_json::Map<String, serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub top_p: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1670,6 +1685,7 @@ mod tests {
     #[test]
     fn native_request_with_system_serializes_as_array_with_cache_control() {
         let request = NativeRequest {
+            thinking_fields: Default::default(),
             model: "claude-sonnet-4-5".into(),
             max_tokens: 1024,
             messages: vec![],
@@ -1701,6 +1717,7 @@ mod tests {
     #[test]
     fn native_request_without_system_omits_field() {
         let request = NativeRequest {
+            thinking_fields: Default::default(),
             model: "claude-sonnet-4-5".into(),
             max_tokens: 1024,
             messages: vec![],

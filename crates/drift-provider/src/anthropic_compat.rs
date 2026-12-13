@@ -166,6 +166,8 @@ pub(crate) struct AnthropicCompatClient {
     pub base_url: String,
     pub api_key: String,
     pub model: String,
+    pub(crate) thinking_profile: Option<crate::thinking::ThinkingProfile>,
+    pub(crate) default_reasoning_effort: Option<String>,
     /// When true, tool calls / tool results are flattened into plain text (the
     /// legacy wire format for endpoints that reject native content blocks).
     /// Default false: assistant tool calls serialize as `tool_use` blocks and
@@ -191,6 +193,8 @@ impl AnthropicCompatClient {
             base_url,
             api_key,
             model,
+            thinking_profile: None,
+            default_reasoning_effort: None,
             flatten_tool_messages: false,
             http_proxy: None,
             https_proxy: None,
@@ -818,6 +822,15 @@ impl AnthropicCompatClient {
             system,
             stream: Some(stream),
             tools: anthropic_tools,
+            thinking_fields: self
+                .thinking_profile
+                .map(|p| {
+                    p.request_fields(
+                        self.default_reasoning_effort.as_deref(),
+                        Some(max_tokens.unwrap_or(DEFAULT_MAX_TOKENS)),
+                    )
+                })
+                .unwrap_or_default(),
             temperature,
             top_p: None,
             top_k: None,
@@ -1145,6 +1158,8 @@ struct AnthropicCompatRequest {
     pub tools: Option<Vec<AnthropicCompatTool>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub temperature: Option<f32>,
+    #[serde(flatten)]
+    pub thinking_fields: serde_json::Map<String, serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub top_p: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]

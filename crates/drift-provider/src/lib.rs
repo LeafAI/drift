@@ -26,6 +26,8 @@ pub mod aliyun;
 mod anthropic_compat;
 mod anthropic_native;
 mod chatgpt;
+mod thinking;
+pub use thinking::ThinkingControl;
 pub mod chatgpt_auth;
 mod claude_code;
 mod concurrency_lock;
@@ -691,6 +693,24 @@ pub fn create_client_aisdk_tool(
     }
 }
 
+// Request-scoped reasoning effort. Scope the future rather than mutating the
+// shared provider, so cancellation, fallback and concurrent sessions cannot
+// leave another session's settings installed.
+tokio::task_local! {
+    static SESSION_REASONING_EFFORT: Option<String>;
+}
+
+pub async fn with_reasoning_effort<T>(
+    effort: Option<String>,
+    request: impl std::future::Future<Output = T>,
+) -> T {
+    SESSION_REASONING_EFFORT.scope(effort, request).await
+}
+
+pub(crate) fn session_reasoning_effort() -> Option<String> {
+    SESSION_REASONING_EFFORT.try_with(Clone::clone).ok().flatten()
+}
+
 // ============================================================================
 // Section: TextGenerator Trait
 // ============================================================================
@@ -1290,11 +1310,14 @@ pub struct DriftProviderConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chatgpt_auth_path: Option<String>,
 
-    /// `provider_type: "openai-chatgpt"` only: the `reasoning.effort` sent with every request
+    /// Default reasoning effort for providers/models with native thinking controls
     /// (for example `low`, `medium`, `high`). Unset sends nothing and the model's own default
     /// applies. Reasoning is output you are billed for, so this is the main quota control.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
+    /// Override automatic model detection for compatible gateways or disable the control.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_control: Option<ThinkingControl>,
 
     /// Model calls one user turn may make before drift pauses and asks the user to continue.
     /// Every call resends the whole conversation. `0` means unlimited; unset uses
@@ -1386,6 +1409,7 @@ impl DriftProviderConfig {
             max_concurrency: 0,
             chatgpt_auth_path: None,
             reasoning_effort: None,
+            thinking_control: None,
             max_generations_per_turn: None,
             region: None,
             workspace_id: None,
@@ -1800,6 +1824,8 @@ impl DriftProvider {
 
         let mut client =
             anthropic_native::AnthropicNativeClient::new(base_url, api_key, config.model.clone());
+        client.thinking_profile = thinking::profile(config);
+        client.default_reasoning_effort = config.reasoning_effort.clone();
         if let Some(ref url) = config.http_proxy {
             client = client.with_http_proxy(url.clone());
         }
@@ -1848,6 +1874,7 @@ impl DriftProvider {
 
         let mut client = ChatGptClient::new(base_url, config.model.clone(), auth_path)
             .with_reasoning_effort(config.reasoning_effort.clone());
+        client.thinking_profile = thinking::profile(config);
         if let Some(ref url) = config.http_proxy {
             client = client.with_http_proxy(url.clone());
         }
@@ -1971,6 +1998,8 @@ impl DriftProvider {
 
         let mut client = AnthropicCompatClient::new(base_url, api_key, config.model.clone())
             .with_flatten_tool_messages(config.flatten_tool_messages);
+        client.thinking_profile = thinking::profile(config);
+        client.default_reasoning_effort = config.reasoning_effort.clone();
         if let Some(ref url) = config.http_proxy {
             client = client.with_http_proxy(url.clone());
         }
@@ -2413,6 +2442,15 @@ impl DriftProvider {
 
         if let Some(temp) = config.temperature {
             builder.temperature = Some((temp * 100.0) as u32);
+        }
+
+        if let Some(profile) = thinking::profile(config)
+            && let Some(level) = profile.selected(config.reasoning_effort.as_deref())
+        {
+            if profile.omit_temperature(&level) {
+                builder.temperature = None;
+            }
+            builder = builder.body(profile.body(&level, config.effective_max_tokens()));
         }
 
         builder

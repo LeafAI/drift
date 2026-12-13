@@ -66,8 +66,26 @@ export type PermissionOutcome =
   | { readonly outcome: "cancelled" }
   | { readonly outcome: "selected"; readonly optionId: string; readonly reason?: string };
 
+export interface ThinkingLevel {
+  readonly currentValue: string;
+  readonly options: readonly string[];
+  readonly providerDefault: string | null;
+}
+
+export function parseThinkingLevel(value: unknown): ThinkingLevel | null {
+  if (!isRecord(value) || value.id !== "reasoning_effort" || typeof value.currentValue !== "string" || !Array.isArray(value.options)) return null;
+  const options = value.options.filter((v): v is string => typeof v === "string");
+  if (!options.includes(value.currentValue)) return null;
+  return { currentValue: value.currentValue, options, providerDefault: typeof value.providerDefault === "string" ? value.providerDefault : null };
+}
+
+function responseThinkingLevel(value: unknown): ThinkingLevel | null {
+  return isRecord(value) && isRecord(value._meta) ? parseThinkingLevel(value._meta.thinkingLevel) : null;
+}
+
 export interface LoadedSession {
   readonly modes: ModeState | null;
+  readonly thinkingLevel?: ThinkingLevel | null;
 }
 
 export interface ConfiguredProvider {
@@ -104,6 +122,7 @@ export interface ActiveProviderInfo {
   readonly providerType?: string;
   readonly model: string;
   readonly overridden: boolean;
+  readonly thinkingLevel?: ThinkingLevel | null;
 }
 
 export interface ProviderListResult {
@@ -174,10 +193,10 @@ export class AcpClient {
     return parseSessionList(await this.rpc.request("session/list", {}));
   }
 
-  async newSession(cwd: string): Promise<{ id: string; modes: ModeState | null }> {
+  async newSession(cwd: string): Promise<{ id: string; modes: ModeState | null; thinkingLevel?: ThinkingLevel | null }> {
     const r = await this.rpc.request("session/new", { cwd, mcpServers: [] });
     if (!isRecord(r) || typeof r.sessionId !== "string") throw new Error("the server did not return a session id");
-    return { id: r.sessionId, modes: parseModes(r.modes) };
+    return { id: r.sessionId, modes: parseModes(r.modes), ...(responseThinkingLevel(r) ? {thinkingLevel: responseThinkingLevel(r)} : {}) };
   }
 
   /**
@@ -187,7 +206,7 @@ export class AcpClient {
    */
   async loadSession(id: string, cwd: string): Promise<LoadedSession> {
     const r = await this.rpc.request("session/load", { sessionId: id, cwd, mcpServers: [] });
-    return { modes: isRecord(r) ? parseModes(r.modes) : null };
+    return { modes: isRecord(r) ? parseModes(r.modes) : null, ...(responseThinkingLevel(r) ? {thinkingLevel: responseThinkingLevel(r)} : {}) };
   }
 
   /** Sends a prompt and resolves when the turn ends. */
@@ -206,6 +225,13 @@ export class AcpClient {
 
   cancel(sessionId: string): void {
     this.rpc.notify("session/cancel", { sessionId });
+  }
+
+  async setThinkingLevel(sessionId: string, value: string): Promise<ThinkingLevel> {
+    const result = await this.rpc.request("session/set_config_option", { sessionId, configId: "reasoning_effort", value });
+    const level = responseThinkingLevel(result);
+    if (!level) throw new Error("Server did not acknowledge thinking level");
+    return level;
   }
 
   async setMode(sessionId: string, modeId: string): Promise<void> {
@@ -236,6 +262,7 @@ export class AcpClient {
         providerType: typeof rawActive.providerType === "string" ? rawActive.providerType : undefined,
         model: typeof rawActive.model === "string" ? rawActive.model : "",
         overridden: rawActive.overridden === true,
+        ...(parseThinkingLevel(rawActive.thinkingLevel) ? { thinkingLevel: parseThinkingLevel(rawActive.thinkingLevel) } : {}),
       },
     };
   }

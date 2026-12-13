@@ -672,10 +672,13 @@ pub struct ProviderConfig {
     #[serde(default)]
     pub chatgpt_auth_path: Option<String>,
 
-    /// `type: "openai-chatgpt"` only: `reasoning.effort` sent with every request (for example
+    /// Default native reasoning effort sent with supported model requests (for example
     /// `low`). See [`drift_provider::DriftProviderConfig::reasoning_effort`].
     #[serde(default)]
     pub reasoning_effort: Option<String>,
+    /// Native control dialect for custom gateways; absent uses model auto-detection.
+    #[serde(default)]
+    pub thinking_control: Option<drift_provider::ThinkingControl>,
 
     /// Model calls one user turn may make before drift pauses; `0` is unlimited. See
     /// [`drift_provider::DriftProviderConfig::max_generations_per_turn`].
@@ -1256,6 +1259,7 @@ impl DriftConfig {
         if let Some(path) = provider_entry.and_then(|p| p.chatgpt_auth_path.clone()) {
             config = config.with_chatgpt_auth_path(path);
         }
+        config.thinking_control = provider_entry.and_then(|p| p.thinking_control);
         if let Some(effort) = provider_entry.and_then(|p| p.reasoning_effort.clone()) {
             drift_provider::DriftProviderConfig::validate_reasoning_effort(&effort)
                 .map_err(|e| format!("provider {provider_name:?}: {e}"))?;

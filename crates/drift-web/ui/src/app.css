@@ -580,3 +580,9 @@ body.resizing { cursor: col-resize; user-select: none; }
 .promote-prompt { display:grid; place-items:center; flex-shrink:0; width:44px; height:44px; border:1px solid var(--line); border-radius:10px; background:var(--elevated); color:var(--accent); }
 .promote-prompt:hover:not(:disabled) { background:var(--accent-soft); border-color:var(--accent); }
 .promote-prompt:disabled { opacity:.5; cursor:default; }
+
+/* Thinking-level control in the existing adaptive composer. */
+.composer-thinking { display: inline-flex; align-items: center; min-width: 0; }
+.composer-thinking select { border: 0; background: transparent; color: var(--muted); font: inherit; cursor: pointer; max-width: 120px; min-height: 36px; }
+.composer-thinking select:disabled { cursor: default; opacity: .6; }
+@media (max-width: 900px) { .composer-thinking select { font-size: 16px; min-height: 44px; max-width: 96px; } }

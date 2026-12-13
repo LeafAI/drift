@@ -202,6 +202,41 @@ fn tool_names(seen: &Seen) -> Vec<String> {
 }
 
 #[tokio::test]
+async fn thinking_effort_is_session_local_and_survives_restore() {
+    let dir = tempfile::tempdir().unwrap();
+    let auth = auth_file(dir.path());
+    let (backend, seen) = backend(vec![
+        Step::Sse(text_done("one")),
+        Step::Sse(text_done("two")),
+        Step::Sse(text_done("three")),
+        Step::Sse(text_done("four")),
+    ])
+    .await;
+    let sessions = dir.path().join("sessions");
+    let state = server_state(&backend.uri(), &auth, &sessions, None);
+    let a = state.session_manager.create_session("high".into()).await.id;
+    let b = state.session_manager.create_session("default".into()).await.id;
+    state.session_manager.set_session_config_option(&a, "reasoning_effort", "high").await.unwrap();
+    assert_eq!(run_turn(&state, &a, "one").await, "one");
+    assert_eq!(run_turn(&state, &b, "two").await, "two");
+    drop(state);
+    let restored = server_state(&backend.uri(), &auth, &sessions, None);
+    restored.session_manager.restore_session(&a).await.unwrap();
+    assert_eq!(run_turn(&restored, &a, "three").await, "three");
+    restored
+        .session_manager
+        .set_session_config_option(&a, "reasoning_effort", "default")
+        .await
+        .unwrap();
+    assert_eq!(run_turn(&restored, &a, "four").await, "four");
+    let levels: Vec<_> = recorded(&seen)
+        .iter()
+        .map(|call| call.body["reasoning"]["effort"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(levels, vec!["high", "low", "high", "low"]);
+}
+
+#[tokio::test]
 async fn a_tool_using_task_spends_the_minimum_quota() {
     let dir = tempfile::tempdir().unwrap();
     let auth = auth_file(dir.path());
