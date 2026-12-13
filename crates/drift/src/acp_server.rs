@@ -819,6 +819,120 @@ pub(crate) fn extract_text_from_prompt(blocks: &[ContentBlock]) -> String {
         .join("\n")
 }
 
+// Inline attachments are bounded before queue admission. Do not resolve
+// client-provided URIs to server files or network resources.
+const MAX_ATTACHMENTS: usize = 8;
+const MAX_ATTACHMENT_IMAGE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_ATTACHMENT_TEXT_BYTES: usize = 256 * 1024;
+const MAX_ATTACHMENT_WIRE_BYTES: usize = 8 * 1024 * 1024;
+
+fn validate_attachments(blocks: &[ContentBlock]) -> Result<(), String> {
+    use agent_client_protocol::schema::v1::EmbeddedResourceResource;
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let mut count = 0;
+    let mut total = 0usize;
+    for block in blocks {
+        let size = match block {
+            ContentBlock::Text(_) => continue,
+            ContentBlock::Image(image) => {
+                if !matches!(
+                    image.mime_type.as_str(),
+                    "image/png" | "image/jpeg" | "image/webp" | "image/gif"
+                ) || image.data.len() > MAX_ATTACHMENT_IMAGE_BYTES.div_ceil(3) * 4
+                {
+                    return Err("unsupported image format or image exceeds 4 MiB".into());
+                }
+                let bytes = STANDARD.decode(&image.data).map_err(|_| "invalid base64 image")?;
+                let valid = match image.mime_type.as_str() {
+                    "image/png" => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+                    "image/jpeg" => bytes.starts_with(&[0xff, 0xd8, 0xff]),
+                    "image/webp" => bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP"),
+                    "image/gif" => bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a"),
+                    _ => false,
+                };
+                if !valid
+                    || bytes.len() > MAX_ATTACHMENT_IMAGE_BYTES
+                    || drift_tools::validate_and_cap_tool_media(
+                        &image.data,
+                        &image.mime_type,
+                        MAX_ATTACHMENT_IMAGE_BYTES,
+                        drift_tools::DEFAULT_MAX_DIMENSION_PX,
+                    )
+                    .is_none()
+                {
+                    return Err("invalid image payload".into());
+                }
+                image.data.len()
+            }
+            ContentBlock::Resource(resource) => match &resource.resource {
+                EmbeddedResourceResource::TextResourceContents(text) => {
+                    if text.text.len() > MAX_ATTACHMENT_TEXT_BYTES
+                        || text.uri.len() > 1024
+                        || text.text.contains('\0')
+                    {
+                        return Err(
+                            "embedded text attachment exceeds 256 KiB or contains invalid data"
+                                .into(),
+                        );
+                    }
+                    text.text.len() + text.uri.len()
+                }
+                _ => return Err(
+                    "binary embedded resources are not supported; attach an image or UTF-8 text"
+                        .into(),
+                ),
+            },
+            // Keep legacy audio ingestion available to native clients, but
+            // don't advertise unsupported audio as a browser feature.
+            ContentBlock::Audio(audio) => {
+                if audio.data.len() > MAX_ATTACHMENT_IMAGE_BYTES.div_ceil(3) * 4
+                    || STANDARD.decode(&audio.data).is_err()
+                {
+                    return Err("invalid or oversized audio attachment".into());
+                }
+                audio.data.len()
+            }
+            _ => return Err("resource references are not fetched; provide inline content".into()),
+        };
+        count += 1;
+        total = total.saturating_add(size);
+        if count > MAX_ATTACHMENTS || total > MAX_ATTACHMENT_WIRE_BYTES {
+            return Err("attachment limit: 8 files and 8 MiB encoded payload per prompt".into());
+        }
+    }
+    Ok(())
+}
+
+fn attachment_text(blocks: &[ContentBlock]) -> String {
+    use agent_client_protocol::schema::v1::EmbeddedResourceResource;
+    let mut content = Vec::new();
+    for block in blocks {
+        match block {
+            ContentBlock::Resource(resource) => {
+                if let EmbeddedResourceResource::TextResourceContents(text) = &resource.resource {
+                    content.push(format!(
+                        "Attached text resource: {}\n---\n{}\n---",
+                        text.uri, text.text
+                    ));
+                }
+            }
+            ContentBlock::Image(image) => content.push(format!(
+                "[Attached image: {}]",
+                image.uri.as_deref().unwrap_or(&image.mime_type)
+            )),
+            ContentBlock::Audio(audio) => {
+                content.push(format!("[Attached audio: {}]", audio.mime_type))
+            }
+            _ => {}
+        }
+    }
+    content.join("\n\n")
+}
+
+fn has_attachments(blocks: &[ContentBlock]) -> bool {
+    blocks.iter().any(|block| !matches!(block, ContentBlock::Text(_)))
+}
+
 /// Extracts media attachments (images, audio) from a list of ContentBlocks,
 /// for a client that pastes/attaches a file directly into a `session/prompt`
 /// (e.g. a screenshot) rather than the model reading one via a tool. Only
@@ -2482,6 +2596,7 @@ impl AcpServer {
             InitializeResponse::new(req.protocol_version)
                 .agent_capabilities(
                     AgentCapabilities::new()
+                        .prompt_capabilities(agent_client_protocol::schema::v1::PromptCapabilities::new().image(true).embedded_context(true))
                         .load_session(true)
                         .session_capabilities(session_capabilities)
                         .meta(serde_json::Map::from_iter([(
@@ -2820,10 +2935,20 @@ impl AcpServer {
         for message in &messages {
             match StoredMessage::from(message) {
                 StoredMessage::System { .. } => {}
-                StoredMessage::User { content } => {
+                StoredMessage::User { content, media } => {
                     send(SessionUpdate::UserMessageChunk(ContentChunk::new(
                         create_text_content_block(content),
                     )));
+                    for image in media.into_iter().filter(|m| m.mime_type.starts_with("image/")) {
+                        send(SessionUpdate::UserMessageChunk(ContentChunk::new(
+                            ContentBlock::Image(
+                                agent_client_protocol::schema::v1::ImageContent::new(
+                                    image.data,
+                                    image.mime_type,
+                                ),
+                            ),
+                        )));
+                    }
                 }
                 StoredMessage::Assistant { content, reasoning } => {
                     if let Some(reasoning) = reasoning.filter(|r| !r.is_empty()) {
@@ -4275,6 +4400,8 @@ impl AcpServer {
         {
             return Err(AcpError::new(-32602, "session not found or not accessible"));
         }
+        validate_attachments(&req.prompt).map_err(|e| AcpError::invalid_params().data(e))?;
+        let attached = has_attachments(&req.prompt);
         let raw_text = extract_text_from_prompt(&req.prompt);
         let priority = req
             .meta
@@ -4289,7 +4416,7 @@ impl AcpServer {
                     "priority insertion is reserved for direct users",
                 ));
             }
-            if raw_text.trim().is_empty() || raw_text.len() > 256 * 1024 {
+            if (raw_text.trim().is_empty() && !attached) || raw_text.len() > 256 * 1024 {
                 return Err(AcpError::new(
                     -32602,
                     "inserted prompt must be nonempty and at most 256 KiB",
@@ -4305,7 +4432,8 @@ impl AcpServer {
                 .map(Some)
                 .map_err(|e| AcpError::new(-32602, e));
         }
-        let management = crate::plugin_invoke::parse(&raw_text).is_none()
+        let management = !attached
+            && crate::plugin_invoke::parse(&raw_text).is_none()
             && crate::slash::parse_slash(&raw_text).is_some();
         if management {
             return Ok(None);
@@ -4473,7 +4601,8 @@ impl AcpServer {
             .as_ref()
             .and_then(|m| m.get("cc.leafai/insert"))
             .and_then(serde_json::Value::as_bool)
-            == Some(true);
+            == Some(true)
+            || has_attachments(&req.prompt);
         // Client-attached media (e.g. a pasted screenshot): collected once,
         // up front, and carried through to the real user message below
         // regardless of which text-resolution branch (plain prompt vs.
@@ -4697,7 +4826,14 @@ impl AcpServer {
         // replaces the effective prompt text with its resolved content; a
         // plain prompt (or a failed/absent invocation, already handled above)
         // uses the raw text as before.
-        let user_text = plugin_prompt_override.unwrap_or(raw_prompt_text);
+        let mut user_text = plugin_prompt_override.unwrap_or(raw_prompt_text);
+        let attachments = attachment_text(&req.prompt);
+        if !attachments.is_empty() {
+            if !user_text.is_empty() {
+                user_text.push_str("\n\n");
+            }
+            user_text.push_str(&attachments);
+        }
 
         // UserPromptSubmit hooks: run before the prompt becomes part of the
         // conversation. A `deny` decision blocks the turn from ever starting,
@@ -11820,6 +11956,21 @@ mod tests {
             }
             _ => panic!("Expected Text content block"),
         }
+    }
+
+    #[test]
+    fn attachment_admission_accepts_inline_text_and_rejects_invalid_images_and_blobs() {
+        let resource:ContentBlock=serde_json::from_value(serde_json::json!({"type":"resource","resource":{"uri":"attachment:///notes.txt","mimeType":"text/plain","text":"example"}})).unwrap();
+        assert!(validate_attachments(std::slice::from_ref(&resource)).is_ok());
+        assert!(attachment_text(std::slice::from_ref(&resource)).contains("example"));
+        let image = ContentBlock::Image(agent_client_protocol::schema::v1::ImageContent::new(
+            "aGVsbG8=",
+            "image/png",
+        ));
+        assert!(validate_attachments(&[image]).is_err());
+        let blob:ContentBlock=serde_json::from_value(serde_json::json!({"type":"resource","resource":{"uri":"file:///etc/passwd","mimeType":"application/octet-stream","blob":"aGVsbG8="}})).unwrap();
+        assert!(validate_attachments(&[blob]).is_err());
+        assert!(validate_attachments(&vec![resource; MAX_ATTACHMENTS + 1]).is_err());
     }
 
     #[test]

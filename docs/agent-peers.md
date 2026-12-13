@@ -375,3 +375,27 @@ synchronous completion, set notify=false explicitly; the new default is
 asynchronous. Update saved tool allowlists to name agent_session and/or
 agent_prompt according to the required capabilities. The human-facing
 /peer command syntax and ACP wire methods are unchanged.
+
+
+## Session attachments
+
+Drift advertises ACP promptCapabilities.image and embeddedContext. A client
+can append standard image content blocks (base64, MIME type, optional URI)
+and resource blocks with inline UTF-8 text to session/prompt. Attachments
+are admitted in the same queue as their accompanying prompt; attachment-only
+prompts are allowed. Attached prompts are literal, not slash or shell commands.
+
+The web picker accepts PNG, JPEG, WebP, GIF and UTF-8 text/source documents,
+including pasted images. Limits are eight files, 4 MiB per image, 256 KiB
+per text document and 8 MiB aggregate encoded attachment payload. Resource
+URIs are labels only, never fetched or treated as server paths. Binary
+embedded resources (including PDFs and office files) and resource links
+are rejected rather than silently omitted. Native media is still subject
+to the selected provider/model's modality support; audio is not advertised
+by the browser. Images are validated and capped before generation.
+
+User media is retained in the persisted session messages and reloaded on
+resume. Text document contents are included in the user message. This
+version stores the bounded media inline, increasing session storage size;
+tool-result media remains transient. The attachment picker does not
+require or introduce the mobile composer styling PR.

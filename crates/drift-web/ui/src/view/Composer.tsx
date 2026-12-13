@@ -1,3 +1,4 @@
+import { readAttachment, validateAttachmentList, noAttachments, MAX_ATTACHMENTS, type Attachment, type AttachmentCapabilities } from "../lib/attachments";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { SlashCommand } from "../acp/types";
 import { keyAction, matchCommands, slashQuery, stepHistory } from "../lib/composer-keys";
@@ -19,12 +20,37 @@ interface Props {
   history?: readonly string[];
   initialText?: string;
   onDraftChange?(text: string): void;
-  onSend(text: string, immediate?: boolean): void;
+  onSend(text: string, immediate?: boolean, attachments?: readonly Attachment[]): void;
+  attachmentCapabilities?: AttachmentCapabilities;
   pending?: number;
 }
 
-export function Composer({ disabled, commands, history = [], initialText = "", onDraftChange, onSend, pending = 0 }: Props) {
+export function Composer({ disabled, commands, history = [], initialText = "", onDraftChange, onSend, pending = 0, attachmentCapabilities = noAttachments }: Props) {
   const [text, setText] = useState(initialText);
+  const [attachments, setAttachments] = useState<Attachment[]>([]);
+  const [readingFiles, setReadingFiles] = useState(false);
+  const [attachmentError, setAttachmentError] = useState<string | null>(null);
+  const fileInput = useRef<HTMLInputElement>(null);
+  const canAttach = attachmentCapabilities.image || attachmentCapabilities.embeddedContext;
+  const addFiles = async (files: readonly File[]) => {
+    if (disabled || readingFiles || !canAttach) return;
+    setAttachmentError(null);
+    setReadingFiles(true);
+    try {
+      if (files.length + attachments.length > MAX_ATTACHMENTS) throw new Error("Attach at most 8 files");
+      const next = [...attachments];
+      for (const file of files) {
+        next.push(await readAttachment(file, attachmentCapabilities));
+        validateAttachmentList(next);
+      }
+      setAttachments(next);
+    } catch (error) {
+      setAttachmentError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setReadingFiles(false);
+    }
+  };
+
   const [pick, setPick] = useState(0);
   const [historyIndex, setHistoryIndex] = useState<number | null>(null);
   const [listening, setListening] = useState(false);
@@ -126,9 +152,11 @@ export function Composer({ disabled, commands, history = [], initialText = "", o
 
   const submit = (immediate = false) => {
     const trimmed = text.trim();
-    if (!trimmed || disabled) return;
+    if ((!trimmed && !attachments.length) || disabled || readingFiles) return;
     if (listening) stopDictation();
-    onSend(trimmed, immediate);
+    onSend(trimmed, immediate, attachments);
+    setAttachments([]);
+    setAttachmentError(null);
     setText("");
     onDraftChange?.("");
     setPick(0);
@@ -152,7 +180,23 @@ export function Composer({ disabled, commands, history = [], initialText = "", o
         </ul>
       )}
       {speechError && <div className="speech-err" role="status">{speechError}</div>}
+      {attachments.length > 0 && <div className="attachment-list" aria-label="Selected attachments">
+        {attachments.map((file, i) => <span className="attachment-chip" key={i}>
+          <span>{file.name}</span><button type="button" aria-label={"Remove " + file.name}
+            disabled={readingFiles} onClick={() => setAttachments(list => list.filter((_, n) => n !== i))}>×</button>
+        </span>)}
+      </div>}
+      {attachmentError && <div className="attachment-error" role="alert">{attachmentError}</div>}
       <div className="composer-box">
+        {canAttach && <>
+          <input ref={fileInput} type="file" multiple hidden
+            accept={[attachmentCapabilities.image ? "image/png,image/jpeg,image/webp,image/gif" : "", attachmentCapabilities.embeddedContext ? "text/*,.txt,.md,.csv,.tsv,.json,.jsonl,.yaml,.yml,.toml,.xml,.log,.py,.rs,.go,.js,.ts,.sql,.sh" : ""].filter(Boolean).join(",")}
+            onChange={e => { const files = Array.from(e.currentTarget.files ?? []); e.currentTarget.value = ""; void addFiles(files); }} />
+          <button type="button" className="attachment-add" title="Attach files" aria-label="Attach files"
+            disabled={disabled || readingFiles || attachments.length >= MAX_ATTACHMENTS} onClick={() => fileInput.current?.click()}>
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+          </button>
+        </>}
         <textarea
           ref={inputRef}
           aria-label="Message"
@@ -160,6 +204,10 @@ export function Composer({ disabled, commands, history = [], initialText = "", o
           value={text}
           rows={1}
           disabled={disabled}
+          onPaste={e => {
+            const images = Array.from(e.clipboardData.files).filter(file => file.type.startsWith("image/"));
+            if (canAttach && images.length) { e.preventDefault(); void addFiles(images); }
+          }}
           onChange={(e) => {
             if (listening) stopDictation();
             setSpeechError(null);
@@ -258,9 +306,9 @@ export function Composer({ disabled, commands, history = [], initialText = "", o
       <div className="composer-actions">
         {pending > 0 && <span className="composer-queue" role="status">{pending} pending</span>}
         <button type="button" className="send-now" title={t.sendImmediatelyHint}
-          disabled={disabled || !text.trim()} onClick={() => submit(true)}>{t.sendImmediately}</button>
+          disabled={disabled || readingFiles || (!text.trim() && !attachments.length)} onClick={() => submit(true)}>{t.sendImmediately}</button>
         <button type="submit" className="send" title={t.sendQueuedHint}
-          disabled={disabled || !text.trim()}>{t.sendQueued}</button>
+          disabled={disabled || readingFiles || (!text.trim() && !attachments.length)}>{t.sendQueued}</button>
       </div>
     </form>
   );

@@ -50,7 +50,7 @@ function Banner({ controller }: { controller: Controller }) {
 }
 
 export function App({ controller }: { controller: Controller }) {
-  const { app, status, error, approvals, notices, loginEnabled, providers, sessionProviders } = useStore(controller.store);
+  const { app, attachmentCapabilities, status, error, approvals, notices, loginEnabled, providers, sessionProviders } = useStore(controller.store);
   const session = app.activeId ? app.open[app.activeId] : undefined;
   const connected = status.kind === "connected";
   const commands = useMemo(() => session?.commands ?? [], [session?.commands]);
@@ -284,12 +284,13 @@ export function App({ controller }: { controller: Controller }) {
             <Composer
               key={`composer-${session.id}`}
               disabled={!connected || session.replaying}
+              attachmentCapabilities={attachmentCapabilities}
               pending={session.pending ?? 0}
               commands={commands}
               history={userHistory}
               initialText={draftsRef.current[session.id] ?? ""}
               onDraftChange={(text) => { draftsRef.current[session.id] = text; }}
-              onSend={(text, immediate) => void controller.send(session.id, text, immediate)}
+              onSend={(text, immediate, attachments) => void controller.send(session.id, text, immediate, attachments)}
             />
           </>
         )}

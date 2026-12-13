@@ -1,3 +1,4 @@
+import { noAttachments, type AttachmentCapabilities, type AttachmentBlock } from "../lib/attachments";
 import type { ClientToolDefinition } from "../lib/tts";
 /**
  * The ACP client: the calls the UI makes, and routing of what the server sends.
@@ -129,6 +130,7 @@ export type ProviderSetInput =
 
 export class AcpClient {
   private readonly rpc: RpcConnection;
+  attachmentCapabilities: AttachmentCapabilities = noAttachments;
 
   constructor(
     socket: Socket,
@@ -157,11 +159,14 @@ export class AcpClient {
 
   async initialize(): Promise<void> {
     const hasTools = this.events.clientTools && this.events.clientTools.length > 0;
-    await this.rpc.request("initialize", {
+    const response = await this.rpc.request("initialize", {
       protocolVersion: 1,
       clientCapabilities: {},
       ...(hasTools ? { _meta: { clientTools: this.events.clientTools } } : {}),
     });
+    const caps = isRecord(response) && isRecord(response.agentCapabilities) ? response.agentCapabilities : {};
+    const prompt = isRecord(caps.promptCapabilities) ? caps.promptCapabilities : {};
+    this.attachmentCapabilities = { image: prompt.image === true, embeddedContext: prompt.embeddedContext === true };
   }
 
   async listSessions(): Promise<SessionSummary[]> {
@@ -185,9 +190,9 @@ export class AcpClient {
   }
 
   /** Sends a prompt and resolves when the turn ends. */
-  async prompt(sessionId: string, text: string, immediate = false): Promise<StopReason> {
+  async prompt(sessionId: string, text: string, immediate = false, attachments: readonly AttachmentBlock[] = []): Promise<StopReason> {
     const r = await this.rpc.request("session/prompt", {
-      sessionId, prompt: [{ type: "text", text }],
+      sessionId, prompt: [{ type: "text", text }, ...attachments],
       ...(immediate ? { _meta: { "cc.leafai/insert": true } } : {}),
     });
     return isRecord(r) && typeof r.stopReason === "string" ? r.stopReason : "end_turn";

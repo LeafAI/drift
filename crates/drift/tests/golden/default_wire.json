@@ -8,9 +8,9 @@
         "agentCapabilities": {
           "loadSession": true,
           "promptCapabilities": {
-            "image": false,
+            "image": true,
             "audio": false,
-            "embeddedContext": false
+            "embeddedContext": true
           },
           "mcpCapabilities": {
             "http": false,
@@ -599,9 +599,9 @@
         "agentCapabilities": {
           "loadSession": true,
           "promptCapabilities": {
-            "image": false,
+            "image": true,
             "audio": false,
-            "embeddedContext": false
+            "embeddedContext": true
           },
           "mcpCapabilities": {
             "http": false,
@@ -1674,9 +1674,9 @@
         "agentCapabilities": {
           "loadSession": true,
           "promptCapabilities": {
-            "image": false,
+            "image": true,
             "audio": false,
-            "embeddedContext": false
+            "embeddedContext": true
           },
           "mcpCapabilities": {
             "http": false,
@@ -2602,9 +2602,9 @@
         "agentCapabilities": {
           "loadSession": true,
           "promptCapabilities": {
-            "image": false,
+            "image": true,
             "audio": false,
-            "embeddedContext": false
+            "embeddedContext": true
           },
           "mcpCapabilities": {
             "http": false,

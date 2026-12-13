@@ -1,3 +1,4 @@
+import { attachmentSummary, noAttachments, type Attachment, type AttachmentCapabilities } from "../lib/attachments";
 import { SPEAK_TOOL_NAME, SPEAK_TOOL_SCHEMA, isSpeechSupported, loadSpeechEnabled, speakText, stopSpeech, unlockSpeech } from "../lib/tts";
 /**
  * Ties the socket, the ACP client and the state together.
@@ -66,6 +67,7 @@ export interface SessionProviderDisplay {
 
 export interface UiState {
   readonly app: AppState;
+  readonly attachmentCapabilities?: AttachmentCapabilities;
   /** Whether this server uses passwords: shows "Sign out". `null` until known. */
   readonly loginEnabled: boolean | null;
   readonly status: ConnectionStatus;
@@ -205,7 +207,7 @@ export class Controller {
       await client.initialize();
       if (gen !== this.generation) return;
       this.attempt = 0;
-      this.set({ status: { kind: "connected" }, error: null });
+      this.set({ status: { kind: "connected" }, error: null, attachmentCapabilities: client.attachmentCapabilities });
       void this.learnWhetherLoginIsEnabled();
       await this.refreshSessions();
       void this.refreshProviders();
@@ -220,6 +222,7 @@ export class Controller {
 
   private onClosed(wasOpen: boolean, code: number): void {
     this.client = null;
+    this.set({ attachmentCapabilities: noAttachments });
     this.promptCounts.clear();
     // Nothing waiting on the user can be answered over a dead socket.
     this.failPendingApprovals();
@@ -557,14 +560,14 @@ export class Controller {
     return this.store.get().app.sessions.find((s) => s.id === id)?.cwd || (this.opts.cwd ?? "");
   }
 
-  async send(id: string, text: string, immediate = false): Promise<void> {
+  async send(id: string, text: string, immediate = false, attachments: readonly Attachment[] = []): Promise<void> {
     const trimmed = text.trim();
-    if (!trimmed) return;
+    if (!trimmed && !attachments.length) return;
     await this.guarded(async (client) => {
       this.promptCounts.set(id, (this.promptCounts.get(id) ?? 0) + 1);
-      this.setApp((app) => setBusy(addLocalUserMessage(app, id, trimmed), id, true, Math.max(0, (this.promptCounts.get(id) ?? 1) - 1)));
+      this.setApp((app) => setBusy(addLocalUserMessage(app, id, [trimmed, attachmentSummary(attachments)].filter(Boolean).join("\n\n")), id, true, Math.max(0, (this.promptCounts.get(id) ?? 1) - 1)));
       try {
-        await client.prompt(id, trimmed, immediate);
+        await client.prompt(id, trimmed, immediate, attachments.map(file => file.block));
       } finally {
         if (this.client === client) {
           const remaining = Math.max(0, (this.promptCounts.get(id) ?? 1) - 1);

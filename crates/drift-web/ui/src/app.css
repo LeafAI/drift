@@ -479,3 +479,14 @@ body.resizing { cursor: col-resize; user-select: none; }
 .composer .send-now:hover:not(:disabled) { border-color:var(--bad); color:var(--bad); background:var(--hover); }
 .composer .send-now:disabled { opacity:.45; cursor:default; }
 .composer .send { font-size:13px; min-height:34px; }
+
+
+/* Attachment feature controls (independent of the composer layout). */
+.attachment-add { flex: 0 0 36px; width: 36px; height: 36px; padding: 0; display: inline-grid; place-items: center; border: 0; border-radius: 50%; color: var(--muted); background: transparent; }
+.attachment-add:hover:not(:disabled) { background: var(--hover); color: var(--text); }
+.attachment-add:disabled { opacity: .45; }
+.attachment-list { display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; }
+.attachment-chip { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; min-width: 0; border: 1px solid var(--line); border-radius: 10px; padding: 4px 8px; font-size: 12px; }
+.attachment-chip > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.attachment-chip button { flex-shrink: 0; border: 0; background: transparent; color: var(--muted); }
+.attachment-error { color: var(--bad); font-size: 12px; }
