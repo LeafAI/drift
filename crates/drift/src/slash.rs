@@ -145,6 +145,17 @@ pub enum SlashCommand {
     Nudge(NudgeCommand),
     /// `/cancel` — cancel the turn currently in flight, if any.
     Cancel,
+    Insert {
+        text: String,
+    },
+    Prompt {
+        id: String,
+        text: String,
+    },
+    Queue {
+        action: String,
+        id: Option<String>,
+    },
     /// `/task ...` — manage background tasks (e.g. `web_crawl`).
     Task(TaskCommand),
     /// `/input ...` — use a process's standard output as the user's input.
@@ -384,7 +395,34 @@ pub fn parse_slash(text: &str) -> Option<Result<SlashCommand, String>> {
             _ => Some(Err(mark_usage(name))),
         },
         "help" => Some(Ok(SlashCommand::Help)),
-        "cancel" => Some(Ok(SlashCommand::Cancel)),
+        "cancel" | "abort" => Some(Ok(SlashCommand::Cancel)),
+        "insert" => Some(if args.trim().is_empty() {
+            Err("Usage: /insert <message>".into())
+        } else {
+            Ok(SlashCommand::Insert { text: args.trim().into() })
+        }),
+        "prompt" => {
+            let args = args.trim_start();
+            let split = args.find(char::is_whitespace).unwrap_or(args.len());
+            let id = &args[..split];
+            let text = args[split..].trim_start();
+            Some(if id.is_empty() || text.is_empty() {
+                Err("Usage: /prompt <session_id> <message>".into())
+            } else {
+                Ok(SlashCommand::Prompt { id: id.into(), text: text.into() })
+            })
+        }
+        "queue" => {
+            let words = args.split_whitespace().collect::<Vec<_>>();
+            Some(match words.as_slice() {
+                [] | ["list"] => Ok(SlashCommand::Queue { action: "list".into(), id: None }),
+                ["clear"] => Ok(SlashCommand::Queue { action: "clear".into(), id: None }),
+                ["remove", id] => {
+                    Ok(SlashCommand::Queue { action: "remove".into(), id: Some(id.to_string()) })
+                }
+                _ => Err("Usage: /queue [list | remove <id> | clear]".into()),
+            })
+        }
         "plan" => Some(Ok(SlashCommand::Plan)),
         "metadata" => Some(Ok(SlashCommand::Metadata)),
         "mode" => {
@@ -598,17 +636,20 @@ pub fn command_specs() -> Vec<AvailableCommand> {
         .input(AvailableCommandInput::Unstructured(UnstructuredCommandInput::new(
             "[off | {429|plan-not-empty[:sec]} <prompt>]",
         ))),
-        AvailableCommand::new(
-            "cancel",
-            "Cancel the turn currently in flight (generation and queued tool calls).",
-        ),
+        AvailableCommand::new("abort", "Abort the current turn; pending prompts remain queued."),
+        AvailableCommand::new("insert","Abort the active turn and insert a literal prompt at the head of the queue.")
+            .input(AvailableCommandInput::Unstructured(UnstructuredCommandInput::new("<message>"))),
+        AvailableCommand::new("prompt","Queue a message to another accessible local session.")
+            .input(AvailableCommandInput::Unstructured(UnstructuredCommandInput::new("<session_id> <message>"))),
+        AvailableCommand::new("queue", "List or remove pending session prompts.")
+            .input(AvailableCommandInput::Unstructured(UnstructuredCommandInput::new("[list | remove <id> | clear]"))),
+        AvailableCommand::new("cancel", "Alias for /abort."),
         AvailableCommand::new("task", "Manage background tasks (e.g. web_crawl).").input(
             AvailableCommandInput::Unstructured(UnstructuredCommandInput::new("[cancel <id>]")),
         ),
         AvailableCommand::new(
             "input",
-            "Use a process's stdout as your input: each line it prints interrupts the current \
-             turn and starts a new one.",
+            "Use a process's stdout as your input: each line aborts the active turn and inserts a prompt at the head of the queue.",
         )
         .input(AvailableCommandInput::Unstructured(UnstructuredCommandInput::new(
             "[<cmd> [argv...] | stop [<id>|<cmd>]]",
@@ -676,7 +717,10 @@ const HELP_GROUPS: &[(&str, &[&str])] = &[
     ("Remote Agents", &["peer"]),
     (
         "Workflow Control",
-        &["nudge", "cancel", "task", "input", "plan", "metadata", "mode", "delegate"],
+        &[
+            "nudge", "abort", "insert", "prompt", "queue", "cancel", "task", "input", "plan",
+            "metadata", "mode", "delegate",
+        ],
     ),
     ("Plugins", &["skill:<plugin>:<skill>", "cmd:<plugin>:<command>", "agent:<plugin>:<agent>"]),
     ("General", &["help"]),
@@ -1075,6 +1119,9 @@ pub async fn dispatch(
             // signal the token registered for the in-flight turn, which the
             // turn's `tokio::select!` is awaiting. Dropping the turn future
             // aborts the provider call and any queued tool execution.
+            if state.connections.prompts.abort(&session_id.0) {
+                return "Turn cancelled.".to_string();
+            }
             let token = state.cancellations.lock().await.get(&session_id.0).cloned();
             match token {
                 Some(token) => {
@@ -1082,6 +1129,57 @@ pub async fn dispatch(
                     "Turn cancelled.".to_string()
                 }
                 None => "No turn in progress.".to_string(),
+            }
+        }
+        SlashCommand::Insert { text } => {
+            match crate::acp_server::AcpServer::enqueue_message(
+                state.clone(),
+                session_id.clone(),
+                text,
+                "client-insert".into(),
+                0,
+                None,
+                None,
+            ) {
+                Ok((request_id, _)) => {
+                    serde_json::json!({"status":"accepted","request_id":request_id}).to_string()
+                }
+                Err(error) => error,
+            }
+        }
+        SlashCommand::Prompt { id, text } => {
+            let target = drift_core::SessionId(id.clone());
+            if id == session_id.0 {
+                "Use a normal prompt for the current session.".into()
+            } else if !crate::acp_server::AcpServer::local_prompt_access(
+                state,
+                &session_id.0,
+                &id,
+                0,
+            ) || !state.session_manager.session_exists(&target).await
+            {
+                "Local session not found or not accessible.".into()
+            } else {
+                match crate::acp_server::AcpServer::enqueue_message(state.clone(),target,text,
+                    format!("local:{}",session_id.0),0,None,Some(session_id.0.clone())) {
+                    Ok((request_id,_))=>serde_json::json!({"status":"accepted","session_id":id,"request_id":request_id}).to_string(),
+                    Err(error)=>error
+                }
+            }
+        }
+        SlashCommand::Queue { action, id } => {
+            let q = &state.connections.prompts;
+            match action.as_str() {
+                "clear" => format!("Removed {} pending prompt(s).", q.clear(&session_id.0)),
+                "remove" => {
+                    if q.remove(&session_id.0, id.as_deref().unwrap_or("")) {
+                        "Pending prompt removed.".into()
+                    } else {
+                        "No matching pending prompt.".into()
+                    }
+                }
+                _ => serde_json::json!({"session_id":session_id.0,"pending":q.list(&session_id.0)})
+                    .to_string(),
             }
         }
         SlashCommand::Input(cmd) => {
@@ -1785,6 +1883,10 @@ mod tests {
                 "help",
                 "memory",
                 "nudge",
+                "abort",
+                "insert",
+                "prompt",
+                "queue",
                 "cancel",
                 "task",
                 "input",

@@ -1446,3 +1446,135 @@ async fn peer_sharing_is_opt_in_and_deny_revokes_existing_access() {
     );
     let _ = child.kill().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn queued_prompts_are_fifo_and_abort_only_cancels_active_turn() {
+    let llm = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(|req: &wiremock::Request| {
+            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            let last = body["messages"].as_array().unwrap().last().unwrap()["content"].to_string();
+            let reply = if last.contains("FIRST_SLOW") {
+                "FIRST_REPLY"
+            } else if last.contains("SECOND_KEEP") {
+                "SECOND_REPLY"
+            } else {
+                "THIRD_REPLY"
+            };
+            let result = ResponseTemplate::new(200).set_body_json(chat_completion_body(reply));
+            if last.contains("FIRST_SLOW") {
+                result.set_delay(Duration::from_secs(10))
+            } else {
+                result
+            }
+        })
+        .mount(&llm)
+        .await;
+    let home = TempDir::new().unwrap();
+    write_config(home.path(), &llm.uri());
+    let addr = format!("127.0.0.1:{}", free_port().await);
+    let mut child = spawn_drift_ws(home.path(), &addr);
+    wait_for_ws_server(&addr).await;
+    let mut a = connect_ws(&addr).await;
+    let mut b = connect_ws(&addr).await;
+    let mut c = connect_ws(&addr).await;
+    for ws in [&mut a, &mut b, &mut c] {
+        session_rpc(ws, 1, "initialize", json!({"protocolVersion":1,"clientCapabilities":{}}))
+            .await;
+    }
+    let sid = session_rpc(&mut a, 2, "session/new", json!({"cwd":home.path(),"mcpServers":[]}))
+        .await["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(slash_peer_rpc(&mut a, &sid, 3, "/peer allow", None).await["shared"], true);
+    send_json(&mut a,&json!({"jsonrpc":"2.0","id":4,"method":"session/prompt","params":{"sessionId":sid,"prompt":[{"type":"text","text":"FIRST_SLOW"}]}})).await;
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if llm.received_requests().await.unwrap().len() == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .unwrap();
+    // A second ordinary ACP request waits; it may not cancel the first.
+    send_json(&mut b,&json!({"jsonrpc":"2.0","id":5,"method":"session/prompt","params":{"sessionId":sid,"prompt":[{"type":"text","text":"SECOND_KEEP"}]}})).await;
+    timeout(Duration::from_secs(4), async {
+        loop {
+            let list = session_rpc(&mut c, 6, "session/list", json!({})).await;
+            if session_entry(&list, &sid)["_meta"]["queueLength"] == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    // Third and fourth prompts accepted immediately, independent of the sender.
+    let started = std::time::Instant::now();
+    let removed = session_rpc(
+        &mut c,
+        7,
+        "_cc.leafai/session/enqueue",
+        json!({"sessionId":sid,"prompt":"REMOVE_THIS","notify":true}),
+    )
+    .await;
+    let kept = session_rpc(
+        &mut c,
+        8,
+        "_cc.leafai/session/enqueue",
+        json!({"sessionId":sid,"prompt":"THIRD_KEEP","notify":true}),
+    )
+    .await;
+    assert_eq!(removed["result"]["status"], "accepted");
+    assert_eq!(kept["result"]["status"], "accepted");
+    assert!(started.elapsed() < Duration::from_secs(3));
+    let removed_id = removed["result"]["request_id"].as_str().unwrap();
+    let kept_id = kept["result"]["request_id"].as_str().unwrap().to_string();
+    let list = session_rpc(&mut c, 9, "session/list", json!({})).await;
+    assert_eq!(session_entry(&list, &sid)["_meta"]["queueLength"], 3);
+    assert_eq!(llm.received_requests().await.unwrap().len(), 1);
+    drop(c);
+    // Queue control must work out of band even while A's model is waiting.
+    let mut control = connect_ws(&addr).await;
+    session_rpc(
+        &mut control,
+        1,
+        "initialize",
+        json!({"protocolVersion":1,"clientCapabilities":{}}),
+    )
+    .await;
+    let removed_reply =
+        slash_peer_rpc(&mut control, &sid, 10, &format!("/queue remove {removed_id}"), None).await;
+    assert!(removed_reply.as_str().unwrap().contains("Pending prompt removed"), "{removed_reply}");
+    let abort = slash_peer_rpc(&mut control, &sid, 11, "/abort", None).await;
+    assert!(abort.as_str().unwrap().contains("Turn cancelled"), "{abort}");
+    let first = read_until(&mut a, |v| (v["id"] == 4).then(|| v.clone())).await;
+    assert_eq!(first["result"]["stopReason"], "cancelled");
+    let second = read_until(&mut b, |v| (v["id"] == 5).then(|| v.clone())).await;
+    assert_eq!(second["result"]["stopReason"], "end_turn");
+    let finished = read_until(&mut a, |v| {
+        (v["method"] == "_cc.leafai/session/queueComplete" && v["params"]["request_id"] == kept_id)
+            .then(|| v.clone())
+    })
+    .await;
+    assert_eq!(finished["params"]["status"], "completed");
+    let requests = llm.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 3);
+    let last_messages: Vec<String> = requests
+        .iter()
+        .map(|r| {
+            let v: Value = serde_json::from_slice(&r.body).unwrap();
+            v["messages"].as_array().unwrap().last().unwrap()["content"].to_string()
+        })
+        .collect();
+    assert!(last_messages[0].contains("FIRST_SLOW"));
+    assert!(last_messages[1].contains("SECOND_KEEP"));
+    assert!(last_messages[2].contains("THIRD_KEEP"));
+    let list = session_rpc(&mut control, 12, "session/list", json!({})).await;
+    assert_eq!(session_entry(&list, &sid)["_meta"]["queueLength"], 0);
+    let _ = child.kill().await;
+}

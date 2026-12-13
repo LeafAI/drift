@@ -39,6 +39,7 @@ pub mod memory_tools;
 mod peer_slash;
 pub mod plugin_invoke;
 pub mod plugin_manager;
+mod prompt_queue;
 pub mod provider_set;
 #[cfg(test)]
 mod quota_regression;

@@ -83,7 +83,7 @@ pub fn depth_from_meta(meta: Option<&serde_json::Map<String, Value>>) -> u32 {
         .min(u64::from(u32::MAX)) as u32
 }
 
-fn session_depth(session_id: &str) -> u32 {
+pub(crate) fn session_depth(session_id: &str) -> u32 {
     depths().lock().unwrap_or_else(|p| p.into_inner()).get(session_id).copied().unwrap_or(0)
 }
 
@@ -265,6 +265,15 @@ impl AcpClient {
         self.attached.lock().unwrap_or_else(|p| p.into_inner()).remove(id);
     }
 
+    fn supports_queue(&self) -> bool {
+        let caps = self.capabilities.lock().unwrap_or_else(|p| p.into_inner());
+        caps.get("_meta")
+            .and_then(|m| m.get(crate::acp_server::SESSION_QUEUE_CAPABILITY))
+            .is_some_and(|v| {
+                v["version"] == 1 && v["enqueue"] == crate::acp_server::SESSION_ENQUEUE_METHOD
+            })
+    }
+
     fn supports_attachment(&self) -> bool {
         let capabilities = self.capabilities.lock().unwrap_or_else(|p| p.into_inner());
         capabilities
@@ -297,6 +306,8 @@ impl AcpClient {
         let history_session = (method == "session/load")
             .then(|| params.get("sessionId").and_then(Value::as_str).map(str::to_string))
             .flatten();
+        let wait_for_turn = prompt_session.is_some()
+            || (method == crate::acp_server::SESSION_ENQUEUE_METHOD && params["notify"] == false);
         let frame = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
         self.tx
             .send(WireCommand::Request {
@@ -312,7 +323,7 @@ impl AcpClient {
             .map_err(|_| "peer connection closed")?;
         // Do not replay a request after transport loss: the peer may have
         // already executed it. Non-prompt control operations have a deadline.
-        if prompt_session.is_some() {
+        if wait_for_turn {
             rx.await.map_err(|_| "peer connection closed")?
         } else {
             tokio::time::timeout(std::time::Duration::from_secs(60), rx)
@@ -890,7 +901,7 @@ async fn talk_at_cancellable(
             body["session_id"] = json!(id);
             body["result"] = result;
         }
-        "cancel" => {
+        "cancel" | "abort" => {
             let id = required_arg(args, "session_id")?;
             client.cancel(id)?;
             body["session_id"] = json!(id);
@@ -925,6 +936,14 @@ async fn talk_at_cancellable(
                 }
                 "prompt" => {
                     let prompt = required_arg(args, "prompt")?;
+                    let notify = args
+                        .get("notify")
+                        .map(|v| v.as_bool().ok_or("notify must be boolean"))
+                        .transpose()?
+                        .unwrap_or(false);
+                    if notify && !client.supports_queue() {
+                        return Err("peer does not support acknowledged prompt queues".into());
+                    }
                     if let Some(cancel) = cancel {
                         tokio::select! {
                             biased;
@@ -936,6 +955,42 @@ async fn talk_at_cancellable(
                         }
                     } else {
                         ensure_attached(&client, id).await?;
+                    }
+                    if client.supports_queue() {
+                        // The queue-capable RPC returns its own correlated result.
+                        // Do not hold the local attachment lock while waiting for
+                        // the turn; later notifications may be accepted meanwhile.
+                        drop(_guard);
+                        let future = client.rpc(
+                            crate::acp_server::SESSION_ENQUEUE_METHOD,
+                            json!({"sessionId":id,"prompt":prompt,"notify":notify}),
+                            None,
+                        );
+                        tokio::pin!(future);
+                        let (result, _) = if let Some(cancel) = cancel {
+                            tokio::select! {
+                                biased;
+                                result=&mut future=>result?,
+                                ()=cancel.cancelled()=>{
+                                    if notify { return Err("acceptance interrupted; delivery status unknown".into()); }
+                                    client.cancel(id)?;
+                                    tokio::time::timeout(std::time::Duration::from_secs(15),&mut future).await
+                                        .map_err(|_|"Remote cancellation sent; completion not confirmed")??
+                                }
+                            }
+                        } else {
+                            future.await?
+                        };
+                        if let Some(error) = result["error"].as_str() {
+                            return Err(error.to_string());
+                        }
+                        body["session_id"] = json!(id);
+                        for key in ["status", "request_id", "text", "stop_reason"] {
+                            if let Some(value) = result.get(key) {
+                                body[key] = value.clone();
+                            }
+                        }
+                        return Ok(body);
                     }
                     let future = client.rpc(
                         "session/prompt",

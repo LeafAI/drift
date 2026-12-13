@@ -185,8 +185,11 @@ export class AcpClient {
   }
 
   /** Sends a prompt and resolves when the turn ends. */
-  async prompt(sessionId: string, text: string): Promise<StopReason> {
-    const r = await this.rpc.request("session/prompt", { sessionId, prompt: [{ type: "text", text }] });
+  async prompt(sessionId: string, text: string, immediate = false): Promise<StopReason> {
+    const r = await this.rpc.request("session/prompt", {
+      sessionId, prompt: [{ type: "text", text }],
+      ...(immediate ? { _meta: { "cc.leafai/insert": true } } : {}),
+    });
     return isRecord(r) && typeof r.stopReason === "string" ? r.stopReason : "end_turn";
   }
 

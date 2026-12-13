@@ -26,6 +26,10 @@
 //! /peer command, and additive sharing/runtime fields in session/list. All existing
 //! conversation, tool and permission frames remain subject to exact comparison.
 //!
+//! A fourth deliberate edit records the queue capability, local messaging tools,
+//! queueLength, and the new abort/prompt/queue commands. The /cancel and /input
+//! descriptions reflect non-preemptive execution; other frames remain exact.
+//!
 //! To re-record from a baseline binary:
 //! `DRIFT_GOLDEN_RECORD=1 DRIFT_GOLDEN_BIN=/path/to/old/drift cargo test -p drift --test default_wire_golden`
 

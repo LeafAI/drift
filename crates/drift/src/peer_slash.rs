@@ -30,7 +30,7 @@ pub enum PeerCommand {
     Leave,
 }
 
-pub const USAGE: &str = "Usage: /peer list | /peer allowed | /peer allow [sid] | /peer deny [sid] | /peer open <address> <port> <auth> [--tls|--no-tls] [--description <label>] | /peer open <key> | /peer close <key> | /peer <key> list [--active|--running] [--cwd <path>] | /peer <key> new <cwd> | /peer <key> <attach|detach|resume|load|enter|cancel|close|delete> <sid> | /peer <key> send <sid> <message> | /peer leave";
+pub const USAGE: &str = "Usage: /peer list | /peer allowed | /peer allow [sid] | /peer deny [sid] | /peer open <address> <port> <auth> [--tls|--no-tls] [--description <label>] | /peer open <key> | /peer close <key> | /peer <key> list [--active|--running] [--cwd <path>] | /peer <key> new <cwd> | /peer <key> <attach|detach|resume|load|enter|abort|cancel|close|delete> <sid> | /peer <key> send <sid> [--notify] <message> | /peer leave";
 
 fn split_word(s: &str) -> (&str, &str) {
     let s = s.trim_start();
@@ -120,6 +120,13 @@ pub fn parse(args: &str) -> Result<PeerCommand, String> {
                 }
                 "send" => {
                     let (id, message) = split_word(tail);
+                    let (flag, remaining) = split_word(message);
+                    let message = if flag == "--notify" {
+                        args["notify"] = json!(true);
+                        remaining
+                    } else {
+                        message
+                    };
                     if id.is_empty() || message.trim().is_empty() {
                         return Err(usage());
                     }
@@ -127,8 +134,8 @@ pub fn parse(args: &str) -> Result<PeerCommand, String> {
                     args["session_id"] = json!(id);
                     args["prompt"] = json!(message);
                 }
-                "attach" | "detach" | "resume" | "load" | "enter" | "cancel" | "close"
-                | "delete" => {
+                "attach" | "detach" | "resume" | "load" | "enter" | "abort" | "cancel"
+                | "close" | "delete" => {
                     let (id, extra) = split_word(tail);
                     if id.is_empty() || !extra.is_empty() {
                         return Err(usage());
@@ -136,7 +143,7 @@ pub fn parse(args: &str) -> Result<PeerCommand, String> {
                     if action == "enter" {
                         return Ok(PeerCommand::Enter { key: key.to_string(), id: id.to_string() });
                     }
-                    args["action"] = json!(action);
+                    args["action"] = json!(if action == "abort" { "cancel" } else { action });
                     args["session_id"] = json!(id);
                 }
                 _ => return Err(usage()),
@@ -220,7 +227,7 @@ pub async fn execute(
                 Ok(value)
             } else { conn::talk(&args).await }
         }
-        PeerCommand::Enter { .. } | PeerCommand::Leave => Err("Interactive peer mode is available only in terminal chat; use /peer <key> send <sid> <message> in ACP clients.".into()),
+        PeerCommand::Enter { .. } | PeerCommand::Leave => Err("Interactive peer mode is available only in terminal chat; use /peer <key> send <sid> [--notify] <message> in ACP clients.".into()),
     }
 }
 
@@ -367,6 +374,18 @@ mod tests {
         assert!(parse("a1 delete sid extra").is_err());
         assert!(parse("open remote 0 github").is_err());
     }
+    #[test]
+    fn notify_send_and_abort_are_parsed() {
+        let PeerCommand::Session { args, .. } = parse("a1 send sid --notify hello world").unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(args["notify"], true);
+        assert_eq!(args["prompt"], "hello world");
+        let PeerCommand::Session { args, .. } = parse("a1 abort sid").unwrap() else { panic!() };
+        assert_eq!(args["action"], "cancel");
+    }
+
     #[test]
     fn all_session_actions_parse() {
         for action in ["attach", "detach", "resume", "load", "cancel", "close", "delete"] {

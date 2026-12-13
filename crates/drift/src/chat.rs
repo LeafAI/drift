@@ -224,7 +224,8 @@ pub(crate) async fn run_chat(args: AcpArgs) -> Result<(), Box<dyn Error>> {
     let (source_tx, mut source_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     let (ended_tx, mut ended_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
     // A message from a source that interrupted a turn, to run as the next one.
-    let mut pending: Option<String> = None;
+    let mut pending: std::collections::VecDeque<(String, crate::prompt_queue::Ticket)> =
+        Default::default();
     let ask_mode = state.permissions.mode.wants_interactive_prompter();
 
     // Ctrl-C's job in chat mode, in priority order: if a `!<command>` escape
@@ -247,7 +248,9 @@ pub(crate) async fn run_chat(args: AcpArgs) -> Result<(), Box<dyn Error>> {
     let mut peer_focus: Option<PeerFocus> = None;
 
     loop {
-        let (line, from_source) = if let Some(text) = pending.take() {
+        let mut pending_ticket = None;
+        let (line, mut from_source) = if let Some((text, ticket)) = pending.pop_front() {
+            pending_ticket = Some(ticket);
             (text, true)
         } else if let Some(kb) = &keyboard {
             screen.show_prompt();
@@ -279,6 +282,17 @@ pub(crate) async fn run_chat(args: AcpArgs) -> Result<(), Box<dyn Error>> {
             }
         };
         screen.prompt_visible.store(false, std::sync::atomic::Ordering::SeqCst);
+        let user_insert = !from_source
+            && matches!(
+                crate::slash::parse_slash(line.trim()),
+                Some(Ok(crate::slash::SlashCommand::Insert { .. }))
+            );
+        let line = if user_insert {
+            from_source = true;
+            line.trim().strip_prefix("/insert").unwrap_or("").trim_start().to_string()
+        } else {
+            line
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -370,6 +384,7 @@ pub(crate) async fn run_chat(args: AcpArgs) -> Result<(), Box<dyn Error>> {
                     let same_stream = result.as_ref().ok().is_some_and(|result| {
                         peer_focus.as_ref().is_some_and(|focus| {
                             result["action"] == "prompt"
+                                && result["status"] != "accepted"
                                 && result["agent_key"] == focus.key
                                 && result["session_id"] == focus.id
                         })
@@ -404,7 +419,7 @@ pub(crate) async fn run_chat(args: AcpArgs) -> Result<(), Box<dyn Error>> {
                 println!("Remote view ended; use /leave or enter a shared session again.");
                 continue;
             }
-            let args = if trimmed == "/cancel" {
+            let args = if matches!(trimmed, "/cancel" | "/abort") {
                 serde_json::json!({"agent_key":focus.key,"session_id":focus.id,"action":"cancel"})
             } else {
                 serde_json::json!({"agent_key":focus.key,"session_id":focus.id,"prompt":trimmed})
@@ -525,10 +540,39 @@ pub(crate) async fn run_chat(args: AcpArgs) -> Result<(), Box<dyn Error>> {
             if command.is_empty() {
                 println!("Usage: !<command>");
             } else {
-                run_shell_escape(command, use_color, &sh_pid_tx).await;
+                match state.connections.prompts.enqueue(&session_id.0, "terminal-shell") {
+                    Ok(ticket) => {
+                        let lock = state.session_manager.turn_guard(&session_id).await;
+                        if let Some(_guard) = ticket.begin(lock).await {
+                            run_shell_escape(command, use_color, &sh_pid_tx).await;
+                        }
+                    }
+                    Err(e) => println!("{e}"),
+                }
             }
             continue;
         }
+
+        let ticket = match pending_ticket.map(Ok).unwrap_or_else(|| {
+            if from_source {
+                state
+                    .connections
+                    .prompts
+                    .insert(&session_id.0, if user_insert { "client-insert" } else { "input" })
+            } else {
+                state.connections.prompts.enqueue(&session_id.0, "terminal")
+            }
+        }) {
+            Ok(ticket) => ticket,
+            Err(e) => {
+                println!("{e}");
+                continue;
+            }
+        };
+        let lock = state.session_manager.turn_guard(&session_id).await;
+        let Some(_turn_guard) = ticket.begin(lock).await else {
+            continue;
+        };
 
         // UserPromptSubmit hooks: same contract as ACP mode -- a `deny`
         // blocks the turn before the prompt enters history (the hook's
@@ -566,7 +610,7 @@ pub(crate) async fn run_chat(args: AcpArgs) -> Result<(), Box<dyn Error>> {
             );
         }
 
-        let cancel_token = CancelToken::default();
+        let cancel_token = _turn_guard.token();
         let (usage_tx, mut usage_rx) = tokio::sync::mpsc::unbounded_channel();
         let (prompt_tx, mut prompt_rx) = tokio::sync::mpsc::unbounded_channel::<PromptRequest>();
 
@@ -806,28 +850,26 @@ pub(crate) async fn run_chat(args: AcpArgs) -> Result<(), Box<dyn Error>> {
             use futures::FutureExt;
             std::panic::AssertUnwindSafe(turn).catch_unwind()
         };
-        let mut interrupted = false;
-        let result = tokio::select! {
-            biased;
-            _ = cancel_token.cancelled() => None,
-            Some(text) = source_rx.recv() => {
-                // An input source printed a line: this turn stops and the line becomes the next.
-                interrupted = true;
-                cancel_token.cancel();
-                let mut text = text;
-                while let Ok(more) = source_rx.try_recv() {
-                    text.push('\n');
-                    text.push_str(&more);
+        let mut interrupted_by_input = false;
+        let result = {
+            tokio::pin!(turn);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = cancel_token.cancelled() => break None,
+                    Some(text) = source_rx.recv() => {
+                        match state.connections.prompts.insert(&session_id.0,"input") {
+                            Ok(ticket)=>{ pending.push_front((text,ticket)); interrupted_by_input=true; break None; },
+                            Err(e)=>println!("Input prompt rejected: {e}"),
+                        }
+                    }
+                    r = &mut turn => break Some(r.unwrap_or_else(|payload| {
+                        Err(crate::acp_server::AcpServerError::Internal(format!(
+                            "turn panicked: {}",crate::acp_server::panic_message(payload.as_ref())
+                        )))
+                    })),
                 }
-                pending = Some(text);
-                None
             }
-            r = turn => Some(r.unwrap_or_else(|payload| {
-                Err(crate::acp_server::AcpServerError::Internal(format!(
-                    "turn panicked: {}",
-                    crate::acp_server::panic_message(payload.as_ref())
-                )))
-            })),
         };
         state.cancellations.lock().await.remove(&session_id.0);
         let _ = turn_token_tx.send(None);
@@ -857,7 +899,7 @@ pub(crate) async fn run_chat(args: AcpArgs) -> Result<(), Box<dyn Error>> {
             println!();
         }
         match result {
-            None if interrupted => {
+            None if interrupted_by_input => {
                 println!("{}", crate::chat_color::yellow(use_color, "(interrupted by input)"))
             }
             None => println!("{}", crate::chat_color::yellow(use_color, "(cancelled)")),

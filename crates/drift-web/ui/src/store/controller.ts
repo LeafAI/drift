@@ -120,6 +120,7 @@ export class Controller {
   private attempt = 0;
   private reconnectTimer: unknown = null;
   private replayTimers = new Map<string, unknown>();
+  private promptCounts = new Map<string, number>();
   private disposed = false;
   private generation = 0;
   private resolvers = new Map<string, (outcome: PermissionOutcome) => void>();
@@ -155,6 +156,7 @@ export class Controller {
     this.replayTimers.clear();
     this.client?.closed(new Error("disposed"));
     this.client = null;
+    this.promptCounts.clear();
   }
 
   private connect(): void {
@@ -218,6 +220,7 @@ export class Controller {
 
   private onClosed(wasOpen: boolean, code: number): void {
     this.client = null;
+    this.promptCounts.clear();
     // Nothing waiting on the user can be answered over a dead socket.
     this.failPendingApprovals();
     if (wasOpen && code === CLOSE_SESSION_ENDED) {
@@ -322,6 +325,7 @@ export class Controller {
     }
     this.client?.closed(new Error("signed out"));
     this.client = null;
+    this.promptCounts.clear();
     this.requireLogin("signed_out");
     await auth.logout();
   }
@@ -553,15 +557,21 @@ export class Controller {
     return this.store.get().app.sessions.find((s) => s.id === id)?.cwd || (this.opts.cwd ?? "");
   }
 
-  async send(id: string, text: string): Promise<void> {
+  async send(id: string, text: string, immediate = false): Promise<void> {
     const trimmed = text.trim();
     if (!trimmed) return;
     await this.guarded(async (client) => {
-      this.setApp((app) => setBusy(addLocalUserMessage(app, id, trimmed), id, true));
+      this.promptCounts.set(id, (this.promptCounts.get(id) ?? 0) + 1);
+      this.setApp((app) => setBusy(addLocalUserMessage(app, id, trimmed), id, true, Math.max(0, (this.promptCounts.get(id) ?? 1) - 1)));
       try {
-        await client.prompt(id, trimmed);
+        await client.prompt(id, trimmed, immediate);
       } finally {
-        this.setApp((app) => setBusy(app, id, false));
+        if (this.client === client) {
+          const remaining = Math.max(0, (this.promptCounts.get(id) ?? 1) - 1);
+          if (remaining) this.promptCounts.set(id, remaining);
+          else this.promptCounts.delete(id);
+          this.setApp((app) => setBusy(app, id, remaining > 0, Math.max(0, remaining - 1)));
+        }
       }
     });
   }

@@ -29,6 +29,14 @@
               "attach": "_cc.leafai/session/attach",
               "detach": "_cc.leafai/session/detach",
               "sharing": "opt-in"
+            },
+            "cc.leafai/sessionQueue": {
+              "version": 1,
+              "enqueue": "_cc.leafai/session/enqueue",
+              "discipline": "fifo",
+              "limit": 64,
+              "insert": "cc.leafai/insert",
+              "priorityReserve": 1
             }
           }
         },
@@ -67,10 +75,12 @@
             "memory_list",
             "memory_promote",
             "plan",
+            "prompt",
             "report_findings",
             "schedule_wakeup",
             "script_exec",
             "session_info_update",
+            "session_list",
             "shell_exec",
             "skill",
             "web_crawl",
@@ -184,8 +194,33 @@
               }
             },
             {
+              "name": "abort",
+              "description": "Abort the current turn; pending prompts remain queued."
+            },
+            {
+              "name": "insert",
+              "description": "Abort the active turn and insert a literal prompt at the head of the queue.",
+              "input": {
+                "hint": "<message>"
+              }
+            },
+            {
+              "name": "prompt",
+              "description": "Queue a message to another accessible local session.",
+              "input": {
+                "hint": "<session_id> <message>"
+              }
+            },
+            {
+              "name": "queue",
+              "description": "List or remove pending session prompts.",
+              "input": {
+                "hint": "[list | remove <id> | clear]"
+              }
+            },
+            {
               "name": "cancel",
-              "description": "Cancel the turn currently in flight (generation and queued tool calls)."
+              "description": "Alias for /abort."
             },
             {
               "name": "task",
@@ -196,7 +231,7 @@
             },
             {
               "name": "input",
-              "description": "Use a process's stdout as your input: each line it prints interrupts the current turn and starts a new one.",
+              "description": "Use a process's stdout as your input: each line aborts the active turn and inserts a prompt at the head of the queue.",
               "input": {
                 "hint": "[<cmd> [argv...] | stop [<id>|<cmd>]]"
               }
@@ -313,6 +348,7 @@
               "effectiveMode": "bypass",
               "shared": false,
               "active": true,
+              "queueLength": 0,
               "running": false,
               "connectionCount": 1
             }
@@ -435,8 +471,33 @@
               }
             },
             {
+              "name": "abort",
+              "description": "Abort the current turn; pending prompts remain queued."
+            },
+            {
+              "name": "insert",
+              "description": "Abort the active turn and insert a literal prompt at the head of the queue.",
+              "input": {
+                "hint": "<message>"
+              }
+            },
+            {
+              "name": "prompt",
+              "description": "Queue a message to another accessible local session.",
+              "input": {
+                "hint": "<session_id> <message>"
+              }
+            },
+            {
+              "name": "queue",
+              "description": "List or remove pending session prompts.",
+              "input": {
+                "hint": "[list | remove <id> | clear]"
+              }
+            },
+            {
               "name": "cancel",
-              "description": "Cancel the turn currently in flight (generation and queued tool calls)."
+              "description": "Alias for /abort."
             },
             {
               "name": "task",
@@ -447,7 +508,7 @@
             },
             {
               "name": "input",
-              "description": "Use a process's stdout as your input: each line it prints interrupts the current turn and starts a new one.",
+              "description": "Use a process's stdout as your input: each line aborts the active turn and inserts a prompt at the head of the queue.",
               "input": {
                 "hint": "[<cmd> [argv...] | stop [<id>|<cmd>]]"
               }
@@ -558,6 +619,14 @@
               "attach": "_cc.leafai/session/attach",
               "detach": "_cc.leafai/session/detach",
               "sharing": "opt-in"
+            },
+            "cc.leafai/sessionQueue": {
+              "version": 1,
+              "enqueue": "_cc.leafai/session/enqueue",
+              "discipline": "fifo",
+              "limit": 64,
+              "insert": "cc.leafai/insert",
+              "priorityReserve": 1
             }
           }
         },
@@ -596,10 +665,12 @@
             "memory_list",
             "memory_promote",
             "plan",
+            "prompt",
             "report_findings",
             "schedule_wakeup",
             "script_exec",
             "session_info_update",
+            "session_list",
             "shell_exec",
             "skill",
             "web_crawl",
@@ -713,8 +784,33 @@
               }
             },
             {
+              "name": "abort",
+              "description": "Abort the current turn; pending prompts remain queued."
+            },
+            {
+              "name": "insert",
+              "description": "Abort the active turn and insert a literal prompt at the head of the queue.",
+              "input": {
+                "hint": "<message>"
+              }
+            },
+            {
+              "name": "prompt",
+              "description": "Queue a message to another accessible local session.",
+              "input": {
+                "hint": "<session_id> <message>"
+              }
+            },
+            {
+              "name": "queue",
+              "description": "List or remove pending session prompts.",
+              "input": {
+                "hint": "[list | remove <id> | clear]"
+              }
+            },
+            {
               "name": "cancel",
-              "description": "Cancel the turn currently in flight (generation and queued tool calls)."
+              "description": "Alias for /abort."
             },
             {
               "name": "task",
@@ -725,7 +821,7 @@
             },
             {
               "name": "input",
-              "description": "Use a process's stdout as your input: each line it prints interrupts the current turn and starts a new one.",
+              "description": "Use a process's stdout as your input: each line aborts the active turn and inserts a prompt at the head of the queue.",
               "input": {
                 "hint": "[<cmd> [argv...] | stop [<id>|<cmd>]]"
               }
@@ -1138,6 +1234,7 @@
               "effectiveMode": "bypass",
               "shared": false,
               "active": true,
+              "queueLength": 0,
               "running": false,
               "connectionCount": 1
             }
@@ -1260,8 +1357,33 @@
               }
             },
             {
+              "name": "abort",
+              "description": "Abort the current turn; pending prompts remain queued."
+            },
+            {
+              "name": "insert",
+              "description": "Abort the active turn and insert a literal prompt at the head of the queue.",
+              "input": {
+                "hint": "<message>"
+              }
+            },
+            {
+              "name": "prompt",
+              "description": "Queue a message to another accessible local session.",
+              "input": {
+                "hint": "<session_id> <message>"
+              }
+            },
+            {
+              "name": "queue",
+              "description": "List or remove pending session prompts.",
+              "input": {
+                "hint": "[list | remove <id> | clear]"
+              }
+            },
+            {
               "name": "cancel",
-              "description": "Cancel the turn currently in flight (generation and queued tool calls)."
+              "description": "Alias for /abort."
             },
             {
               "name": "task",
@@ -1272,7 +1394,7 @@
             },
             {
               "name": "input",
-              "description": "Use a process's stdout as your input: each line it prints interrupts the current turn and starts a new one.",
+              "description": "Use a process's stdout as your input: each line aborts the active turn and inserts a prompt at the head of the queue.",
               "input": {
                 "hint": "[<cmd> [argv...] | stop [<id>|<cmd>]]"
               }
@@ -1571,6 +1693,14 @@
               "attach": "_cc.leafai/session/attach",
               "detach": "_cc.leafai/session/detach",
               "sharing": "opt-in"
+            },
+            "cc.leafai/sessionQueue": {
+              "version": 1,
+              "enqueue": "_cc.leafai/session/enqueue",
+              "discipline": "fifo",
+              "limit": 64,
+              "insert": "cc.leafai/insert",
+              "priorityReserve": 1
             }
           }
         },
@@ -1609,10 +1739,12 @@
             "memory_list",
             "memory_promote",
             "plan",
+            "prompt",
             "report_findings",
             "schedule_wakeup",
             "script_exec",
             "session_info_update",
+            "session_list",
             "shell_exec",
             "skill",
             "web_crawl",
@@ -1726,8 +1858,33 @@
               }
             },
             {
+              "name": "abort",
+              "description": "Abort the current turn; pending prompts remain queued."
+            },
+            {
+              "name": "insert",
+              "description": "Abort the active turn and insert a literal prompt at the head of the queue.",
+              "input": {
+                "hint": "<message>"
+              }
+            },
+            {
+              "name": "prompt",
+              "description": "Queue a message to another accessible local session.",
+              "input": {
+                "hint": "<session_id> <message>"
+              }
+            },
+            {
+              "name": "queue",
+              "description": "List or remove pending session prompts.",
+              "input": {
+                "hint": "[list | remove <id> | clear]"
+              }
+            },
+            {
               "name": "cancel",
-              "description": "Cancel the turn currently in flight (generation and queued tool calls)."
+              "description": "Alias for /abort."
             },
             {
               "name": "task",
@@ -1738,7 +1895,7 @@
             },
             {
               "name": "input",
-              "description": "Use a process's stdout as your input: each line it prints interrupts the current turn and starts a new one.",
+              "description": "Use a process's stdout as your input: each line aborts the active turn and inserts a prompt at the head of the queue.",
               "input": {
                 "hint": "[<cmd> [argv...] | stop [<id>|<cmd>]]"
               }
@@ -2092,6 +2249,7 @@
               "effectiveMode": "ask",
               "shared": false,
               "active": true,
+              "queueLength": 0,
               "running": false,
               "connectionCount": 1
             }
@@ -2214,8 +2372,33 @@
               }
             },
             {
+              "name": "abort",
+              "description": "Abort the current turn; pending prompts remain queued."
+            },
+            {
+              "name": "insert",
+              "description": "Abort the active turn and insert a literal prompt at the head of the queue.",
+              "input": {
+                "hint": "<message>"
+              }
+            },
+            {
+              "name": "prompt",
+              "description": "Queue a message to another accessible local session.",
+              "input": {
+                "hint": "<session_id> <message>"
+              }
+            },
+            {
+              "name": "queue",
+              "description": "List or remove pending session prompts.",
+              "input": {
+                "hint": "[list | remove <id> | clear]"
+              }
+            },
+            {
               "name": "cancel",
-              "description": "Cancel the turn currently in flight (generation and queued tool calls)."
+              "description": "Alias for /abort."
             },
             {
               "name": "task",
@@ -2226,7 +2409,7 @@
             },
             {
               "name": "input",
-              "description": "Use a process's stdout as your input: each line it prints interrupts the current turn and starts a new one.",
+              "description": "Use a process's stdout as your input: each line aborts the active turn and inserts a prompt at the head of the queue.",
               "input": {
                 "hint": "[<cmd> [argv...] | stop [<id>|<cmd>]]"
               }
@@ -2437,6 +2620,14 @@
               "attach": "_cc.leafai/session/attach",
               "detach": "_cc.leafai/session/detach",
               "sharing": "opt-in"
+            },
+            "cc.leafai/sessionQueue": {
+              "version": 1,
+              "enqueue": "_cc.leafai/session/enqueue",
+              "discipline": "fifo",
+              "limit": 64,
+              "insert": "cc.leafai/insert",
+              "priorityReserve": 1
             }
           }
         },
@@ -2475,10 +2666,12 @@
             "memory_list",
             "memory_promote",
             "plan",
+            "prompt",
             "report_findings",
             "schedule_wakeup",
             "script_exec",
             "session_info_update",
+            "session_list",
             "shell_exec",
             "skill",
             "web_crawl",
@@ -2592,8 +2785,33 @@
               }
             },
             {
+              "name": "abort",
+              "description": "Abort the current turn; pending prompts remain queued."
+            },
+            {
+              "name": "insert",
+              "description": "Abort the active turn and insert a literal prompt at the head of the queue.",
+              "input": {
+                "hint": "<message>"
+              }
+            },
+            {
+              "name": "prompt",
+              "description": "Queue a message to another accessible local session.",
+              "input": {
+                "hint": "<session_id> <message>"
+              }
+            },
+            {
+              "name": "queue",
+              "description": "List or remove pending session prompts.",
+              "input": {
+                "hint": "[list | remove <id> | clear]"
+              }
+            },
+            {
               "name": "cancel",
-              "description": "Cancel the turn currently in flight (generation and queued tool calls)."
+              "description": "Alias for /abort."
             },
             {
               "name": "task",
@@ -2604,7 +2822,7 @@
             },
             {
               "name": "input",
-              "description": "Use a process's stdout as your input: each line it prints interrupts the current turn and starts a new one.",
+              "description": "Use a process's stdout as your input: each line aborts the active turn and inserts a prompt at the head of the queue.",
               "input": {
                 "hint": "[<cmd> [argv...] | stop [<id>|<cmd>]]"
               }
@@ -2795,6 +3013,7 @@
               "effectiveMode": "enforce",
               "shared": false,
               "active": true,
+              "queueLength": 0,
               "running": false,
               "connectionCount": 1
             }
@@ -2917,8 +3136,33 @@
               }
             },
             {
+              "name": "abort",
+              "description": "Abort the current turn; pending prompts remain queued."
+            },
+            {
+              "name": "insert",
+              "description": "Abort the active turn and insert a literal prompt at the head of the queue.",
+              "input": {
+                "hint": "<message>"
+              }
+            },
+            {
+              "name": "prompt",
+              "description": "Queue a message to another accessible local session.",
+              "input": {
+                "hint": "<session_id> <message>"
+              }
+            },
+            {
+              "name": "queue",
+              "description": "List or remove pending session prompts.",
+              "input": {
+                "hint": "[list | remove <id> | clear]"
+              }
+            },
+            {
               "name": "cancel",
-              "description": "Cancel the turn currently in flight (generation and queued tool calls)."
+              "description": "Alias for /abort."
             },
             {
               "name": "task",
@@ -2929,7 +3173,7 @@
             },
             {
               "name": "input",
-              "description": "Use a process's stdout as your input: each line it prints interrupts the current turn and starts a new one.",
+              "description": "Use a process's stdout as your input: each line aborts the active turn and inserts a prompt at the head of the queue.",
               "input": {
                 "hint": "[<cmd> [argv...] | stop [<id>|<cmd>]]"
               }

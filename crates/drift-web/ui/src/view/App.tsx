@@ -284,11 +284,12 @@ export function App({ controller }: { controller: Controller }) {
             <Composer
               key={`composer-${session.id}`}
               disabled={!connected || session.replaying}
+              pending={session.pending ?? 0}
               commands={commands}
               history={userHistory}
               initialText={draftsRef.current[session.id] ?? ""}
               onDraftChange={(text) => { draftsRef.current[session.id] = text; }}
-              onSend={(text) => void controller.send(session.id, text)}
+              onSend={(text, immediate) => void controller.send(session.id, text, immediate)}
             />
           </>
         )}
