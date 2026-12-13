@@ -219,7 +219,9 @@ button { cursor: pointer; }
 .composer { position: relative; display: flex; flex-direction: column; gap: 6px; align-items: stretch; padding: 10px var(--chat-pad) 18px; }
 .composer-box { position: relative; flex: 1; min-width: 0; display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; padding: 6px 8px 6px 16px; border: 1px solid var(--line); border-radius: 999px; background: var(--elevated); box-shadow: var(--shadow-sm); transition: border-color 0.15s, box-shadow 0.15s; }
 .composer-box:focus-within { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
-.composer textarea { grid-column: 2; grid-row: 1; display: block; width: 100%; min-width: 0; resize: none; padding: 6px 6px 6px 0; border: 0; background: transparent; min-height: 44px; max-height: 40vh; overflow-y: auto; }
+.composer textarea { grid-column: 2; grid-row: 1; display: block; width: 100%; min-width: 0; resize: none; padding: 6px 6px 6px 0; line-height: 24px; border: 0; background: transparent; min-height: 44px; max-height: 40vh; overflow-y: auto; }
+/* Center the single text line, not just its 44px textarea box. */
+.composer-box:not(.expanded) textarea { height: 44px; padding-block: 10px; overflow-y: hidden; }
 .composer-leading { grid-column: 1; grid-row: 1; display: flex; align-items: center; }
 .composer-leading:not(:empty) { padding-right: 8px; }
 .composer-measure { position: absolute; width: 0; height: 0; overflow: hidden; visibility: hidden; pointer-events: none; }

@@ -324,9 +324,12 @@ browser_test!(mobile_workspace_drawers_and_composer_fit_small_viewports, |chrome
             const boxElement = document.querySelector('.composer-box');
             const box = boxElement.getBoundingClientRect();
             const expanded = boxElement.classList.contains('expanded');
+            const inputStyle = getComputedStyle(document.querySelector('.composer textarea'));
+            const lineCenter = text.top + parseFloat(inputStyle.borderTopWidth) + parseFloat(inputStyle.paddingTop) + parseFloat(inputStyle.lineHeight) / 2;
+            const buttonCenter = (send.top + send.bottom) / 2;
             const layoutFits = expanded
               ? send.top >= text.bottom - 1
-              : send.left >= text.right - 1 && Math.abs((send.top + send.bottom) / 2 - (text.top + text.bottom) / 2) < 2;
+              : send.left >= text.right - 1 && Math.abs(buttonCenter - lineCenter) < 1;
             const circular = getComputedStyle(sendButton).borderRadius === '50%' && Math.abs(send.width - send.height) < 1;
             const chat = document.querySelector('.chat').getBoundingClientRect();
             const within = r => r.left >= -1 && r.right <= innerWidth + 1 && r.top >= visible.offsetTop - 1 && r.bottom <= visible.offsetTop + visible.height + 1;
@@ -347,6 +350,7 @@ browser_test!(mobile_workspace_drawers_and_composer_fit_small_viewports, |chrome
         wait_for(&tab,"empty composer is a single-row pill","!document.querySelector('.composer-box').classList.contains('expanded')");
         tab.type_str("First line").unwrap();
         wait_for(&tab,"short draft stays on a single row","!document.querySelector('.composer-box').classList.contains('expanded')");
+        wait_for(&tab,"single-line draft text is vertically centered",fits);
         tab.press_key_with_modifiers("Enter", Some(&[headless_chrome::browser::tab::ModifierKey::Shift])).unwrap();
         tab.type_str("Second line").unwrap();
         wait_for(&tab,"multiline composer expands","document.querySelector('.composer-box').classList.contains('expanded')");
@@ -354,7 +358,7 @@ browser_test!(mobile_workspace_drawers_and_composer_fit_small_viewports, |chrome
         // Clear through the native textarea setter so React sees the input event.
         js(&tab, "(() => { const el = document.querySelector('.composer textarea'); Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(el, ''); el.dispatchEvent(new Event('input', {bubbles:true})); return true; })()");
         wait_for(&tab,"empty composer collapses and disables send","document.querySelector('.composer-box .send').disabled && !document.querySelector('.composer-box').classList.contains('expanded')");
-        tab.type_str(&"wide text ".repeat(24)).unwrap();
+        js(&tab, "(() => { const el = document.querySelector('.composer textarea'); Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(el, 'wide text '.repeat(24)); el.dispatchEvent(new Event('input', {bubbles:true})); return true; })()");
         wait_for(&tab,"soft-wrapped draft expands","document.querySelector('.composer-box').classList.contains('expanded')");
         wait_for(&tab,"wrapped draft fits",fits);
         js(&tab, "(() => { const el = document.querySelector('.composer textarea'); Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(el, ''); el.dispatchEvent(new Event('input', {bubbles:true})); return true; })()");

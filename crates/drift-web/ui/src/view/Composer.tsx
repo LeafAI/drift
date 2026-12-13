@@ -71,6 +71,11 @@ export function Composer({ disabled, commands, history = [], initialText = "", o
         setExpanded(next);
         return;
       }
+      if (!expanded) {
+        // Let CSS center the single line in the fixed-height compact input.
+        input.style.removeProperty("height");
+        return;
+      }
       // Explicitly size the textarea on browsers without field-sizing: content.
       input.style.height = "0px";
       input.style.height = String(input.scrollHeight) + "px";
