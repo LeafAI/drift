@@ -39,6 +39,8 @@ This guide covers prerequisites, Cargo feature flags, build/install commands, bu
 
 ## Common Build & Install Commands
 
+Nightly releases on Linux, macOS and Windows (including Debian packages) enable the default features plus `web,web-auth`. The embedded UI needs Bun only during compilation. The optional `multiuser` worker feature remains a separate build choice.
+
 Run all commands from the repository root. The workspace `[profile.release]` enables `strip = true`, `lto = true`, and `codegen-units = 1`.
 
 - **Default release build** (`chat` + `headless-browser`):

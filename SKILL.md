@@ -32,7 +32,7 @@ cargo build --release -p drift
 # With bundled browser Web UI & cookie authentication (requires Bun: https://bun.sh)
 cargo build --release -p drift --features web,web-auth
 ```
-The default nightly and Cargo builds do not enable `web` or `web-auth`. For a website with browser sign-in, build with both features as above. Bun is needed at build time, not at runtime.
+Nightly binaries include the embedded website and browser authentication (`web,web-auth`) along with the default features. Plain Cargo builds do not enable these optional features. Bun is needed only when building the website from source, not when running a prebuilt nightly binary. Older nightlies may lack these features; verify using the endpoint checks in section 3.
 
 See `BUILD.md` for all Cargo feature flags (`chat`, `headless-browser`, `web`, `web-auth`, `multiuser`) and minimal builds.
 
@@ -146,7 +146,7 @@ Useful in-chat commands:
 
 When stdin is piped (or invoked explicitly with `drift acp` without a listener), Drift speaks ACP JSON-RPC over stdio. A WebSocket listener also serves the browser UI if the binary has the `web` feature.
 
-**Build and install a website-enabled binary first** (install Bun from https://bun.sh before building):
+**Install a website-enabled binary first.** Use the current nightly package, or build from source with both features (install Bun from https://bun.sh before building):
 
 ```bash
 cargo install --git https://github.com/LeafAI/drift drift --features web,web-auth

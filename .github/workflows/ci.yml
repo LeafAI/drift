@@ -66,8 +66,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - uses: oven-sh/setup-bun@v2
       - uses: Swatinem/rust-cache@v2
-      # Match the default features of the nightly Windows binary. Check on
+      # Match the features of the nightly Windows binary. Check on
       # every PR, rather than discovering Unix-only calls at release time.
       - name: Check Windows release targets
-        run: cargo check --locked -p drift --release --all-targets
+        run: cargo check --locked -p drift --release --features web,web-auth --all-targets
