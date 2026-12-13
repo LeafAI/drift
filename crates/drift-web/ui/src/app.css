@@ -470,9 +470,6 @@ body.resizing { cursor: col-resize; user-select: none; }
 
 .composer-actions { display:flex; align-items:center; justify-content:flex-end; flex-wrap:wrap; gap:8px; }
 .composer-queue { margin-right:auto; color:var(--muted); font-size:12px; }
-.composer .send-now { background:transparent; color:var(--text); border:1px solid var(--line); border-radius:9px; padding:8px 12px; font-size:13px; cursor:pointer; }
-.composer .send-now:hover:not(:disabled) { border-color:var(--bad); color:var(--bad); background:var(--hover); }
-.composer .send-now:disabled { opacity:.45; cursor:default; }
 .composer .send { font-size:13px; min-height:34px; }
 
 /* ---- phones and narrow tablets: keep chat full-width, open one drawer on demand ---- */
@@ -537,7 +534,7 @@ body.resizing { cursor: col-resize; user-select: none; }
   .composer { flex-shrink: 0; padding: 6px max(10px, env(safe-area-inset-right)) max(8px, env(safe-area-inset-bottom)) max(10px, env(safe-area-inset-left)); }
   .composer-box { min-width: 0; flex: 0 1 auto; padding: 4px 6px 4px 10px; }
   .composer textarea { min-width: 0; min-height: 44px; max-height: min(calc(var(--visible-height, 100dvh) * .24), 180px); }
-  .composer .mic, .composer .mic-lang, .composer .send, .composer .send-now { min-height: 44px; }
+  .composer .mic, .composer .mic-lang, .composer .send { min-height: 44px; }
   .composer .mic { width: 44px; }
   .composer .mic-lang { max-width: 100px; }
   .composer-actions { min-width: 0; }
@@ -561,3 +558,14 @@ body.resizing { cursor: col-resize; user-select: none; }
   .composer textarea { max-height: 70px; }
   .chat { padding-top: 8px; }
 }
+
+
+/* Pending messages are not part of the completed transcript until admitted. */
+.queued-prompts { display:flex; flex-direction:column; align-items:flex-end; gap:8px; margin: 0 0 12px; }
+.queued-prompt { display:flex; align-items:center; gap:8px; max-width:94%; min-width:0; padding:8px 10px 8px 14px; border:1px dashed var(--line-strong); border-radius:14px; background:var(--panel); }
+.queued-text { min-width:0; white-space:pre-wrap; overflow-wrap:anywhere; }
+.queued-label { display:block; color:var(--muted); font-size:11px; font-weight:600; margin-bottom:2px; }
+.promote-prompt { display:grid; place-items:center; flex-shrink:0; width:44px; height:44px; border:1px solid var(--line); border-radius:10px; background:var(--elevated); color:var(--accent); }
+.promote-prompt:hover:not(:disabled) { background:var(--accent-soft); border-color:var(--accent); }
+.promote-prompt:disabled { opacity:.5; cursor:default; }
+.composer .send { min-width:44px; min-height:44px; padding:8px; }

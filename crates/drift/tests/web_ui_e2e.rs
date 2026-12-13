@@ -84,7 +84,23 @@ async fn rig(reply: &str, extra_args: &[&str]) -> Rig {
     let mock = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/chat/completions"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(completion(reply)))
+        .respond_with({
+            let reply = reply.to_string();
+            move |request: &wiremock::Request| {
+                let body: Value = serde_json::from_slice(&request.body).unwrap_or(Value::Null);
+                let last = body["messages"]
+                    .as_array()
+                    .and_then(|m| m.last())
+                    .map(|m| m["content"].to_string())
+                    .unwrap_or_default();
+                let response = ResponseTemplate::new(200).set_body_json(completion(&reply));
+                if last.contains("SLOW_PROMOTION_TEST") {
+                    response.set_delay(Duration::from_secs(15))
+                } else {
+                    response
+                }
+            }
+        })
         .mount(&mock)
         .await;
     let home = TempDir::new().unwrap();
@@ -303,12 +319,11 @@ browser_test!(mobile_workspace_drawers_and_composer_fit_small_viewports, |chrome
             const composer = document.querySelector('.composer').getBoundingClientRect();
             const text = document.querySelector('.composer textarea').getBoundingClientRect();
             const send = document.querySelector('.composer .send').getBoundingClientRect();
-            const now = document.querySelector('.composer .send-now').getBoundingClientRect();
             const chat = document.querySelector('.chat').getBoundingClientRect();
             const within = r => r.left >= -1 && r.right <= innerWidth + 1 && r.top >= visible.offsetTop - 1 && r.bottom <= visible.offsetTop + visible.height + 1;
             return document.documentElement.scrollWidth <= innerWidth + 1
               && main.width >= innerWidth - 2 && within(composer) && within(text)
-              && within(send) && within(now) && send.height >= 44 && now.height >= 44 && chat.height > 50;
+              && within(send) && send.height >= 44 && send.width >= 44 && chat.height > 50;
         })()"#;
         for (w,h) in [(320.0,700.0),(390.0,844.0),(768.0,900.0),(390.0,420.0),(844.0,390.0)] {
             resize(w,h);
@@ -331,11 +346,16 @@ browser_test!(mobile_workspace_drawers_and_composer_fit_small_viewports, |chrome
         tab.wait_for_element(".composer .send").unwrap().click().unwrap();
         wait_for(&tab,"normal reply","document.querySelector('.chat').innerText.includes('Mobile reply.')");
         wait_for(&tab,"wide content contained","!!document.querySelector('.md pre') && document.querySelector('.chat').scrollWidth <= document.querySelector('.chat').clientWidth + 1");
-        wait_for(&tab,"send label returns after completion","document.querySelector('.composer .send').textContent === 'Send'");
-        tab.wait_for_element(".composer textarea").unwrap().click().unwrap();
-        tab.type_str("urgent phone prompt").unwrap();
-        tab.wait_for_element(".composer .send-now").unwrap().click().unwrap();
-        wait_for(&tab,"urgent prompt displayed","document.querySelector('.chat').innerText.includes('urgent phone prompt')");
+        wait_for(&tab,"send returns after completion","document.querySelector('.composer .send').getAttribute('aria-label') === 'Send'");
+        assert_eq!(js(&tab,"!!document.querySelector('.composer .send svg') && !document.querySelector('.composer .send-now')"),Value::Bool(true));
+        type_and_send(&tab,"SLOW_PROMOTION_TEST");
+        wait_for(&tab,"active slow turn","document.querySelector('.msg.user:last-of-type')?.textContent.includes('SLOW_PROMOTION_TEST') || Array.from(document.querySelectorAll('.msg.user')).some(e=>e.textContent.includes('SLOW_PROMOTION_TEST'))");
+        type_and_send(&tab,"ordinary pending");
+        type_and_send(&tab,"urgent pending");
+        wait_for(&tab,"two queued messages","document.querySelectorAll('.queued-prompt .promote-prompt:not([disabled])').length === 2");
+        assert_eq!(js(&tab,"document.querySelectorAll('.msg.user .bubble').length"),json!(2));
+        tab.wait_for_element(".queued-prompt:last-child .promote-prompt").unwrap().click().unwrap();
+        wait_for(&tab,"both queued messages execute once in priority order","Array.from(document.querySelectorAll('.msg.user .bubble')).map(e=>e.textContent).slice(-2).join('|') === 'urgent pending|ordinary pending' && !document.querySelector('.queued-prompt') && !document.querySelector('.working')");
         resize(1280.0,900.0);
         wait_for(&tab,"desktop layout restored","innerWidth > 900 && !!document.querySelector('.sidebar') && !!document.querySelector('.changes') && !document.querySelector('main').inert");
     }).await.unwrap();

@@ -356,6 +356,13 @@ process-local and is not persisted across restart.
   messages survive a sender disconnect; acceptance is not completion.
   Older peers without the capability retain synchronous ACP session/prompt,
   and reject notify=true rather than simulating reliable acceptance.
+- The web composer always sends an ordinary prompt. Pending messages submitted
+  by that browser connection have a lightning action that promotes the same
+  ticket to the queue head and aborts the active turn atomically. The capability
+  advertises _cc.leafai/session/promote and queueProgress. A stale promotion
+  does not abort any turn; peer clients cannot promote. Progress is opt-in via
+  cc.leafai/queueRequest and correlated to the submitting connection. Queue
+  rows are not a persistent cross-client queue view.
 - session/list reports queueLength alongside active and running. The queue
   completion notification carries the request ID and terminal status.
 - Close/delete abort the active turn and discard pending requests before

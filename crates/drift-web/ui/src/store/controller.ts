@@ -15,7 +15,7 @@ import type { OpenSocket } from "../acp/socket";
 import type { PermissionResolved, SessionUpdate } from "../acp/types";
 import { endpointFor, type Endpoint, type Location } from "../lib/connection-url";
 import {
-  activateSession, addLocalUserMessage, applyToSession, beginReplay, closeTab, emptyApp, endReplay,
+  activateSession, addQueuedPrompt, queueProgress, removeQueuedPrompt, setPromoting, addLocalUserMessage, applyToSession, beginReplay, closeTab, emptyApp, endReplay,
   openSession, removeSession, setBusy, setModes, setSessionList, type AppState,
 } from "./model";
 import { createStore, type Store } from "./store";
@@ -121,6 +121,7 @@ export class Controller {
   private reconnectTimer: unknown = null;
   private replayTimers = new Map<string, unknown>();
   private promptCounts = new Map<string, number>();
+  private nextPromptId = 0;
   private disposed = false;
   private generation = 0;
   private resolvers = new Map<string, (outcome: PermissionOutcome) => void>();
@@ -183,6 +184,7 @@ export class Controller {
     });
     client = new AcpClient(socket, {
       onUpdate: (sid, u) => this.onUpdate(sid, u),
+      onQueueProgress: (sid, clientId, status, requestId) => this.setApp(app => queueProgress(app, sid, clientId, status, requestId)),
       onPermissionRequest: (req) => this.onPermission(req),
       ...(isSpeechSupported()
         ? {
@@ -221,6 +223,7 @@ export class Controller {
   private onClosed(wasOpen: boolean, code: number): void {
     this.client = null;
     this.promptCounts.clear();
+    this.setApp(app => ({...app, open: Object.fromEntries(Object.entries(app.open).map(([id, s]) => [id, {...s, queued: [], busy: false, pending: 0}]))}));
     // Nothing waiting on the user can be answered over a dead socket.
     this.failPendingApprovals();
     if (wasOpen && code === CLOSE_SESSION_ENDED) {
@@ -562,16 +565,37 @@ export class Controller {
     if (!trimmed) return;
     await this.guarded(async (client) => {
       this.promptCounts.set(id, (this.promptCounts.get(id) ?? 0) + 1);
-      this.setApp((app) => setBusy(addLocalUserMessage(app, id, trimmed), id, true, Math.max(0, (this.promptCounts.get(id) ?? 1) - 1)));
+      const clientId = client.supportsQueuePromotion && !immediate ? String(++this.nextPromptId) : undefined;
+      this.setApp((app) => setBusy(clientId === undefined ? addLocalUserMessage(app, id, trimmed) : addQueuedPrompt(app, id, clientId, trimmed), id, true, Math.max(0, (this.promptCounts.get(id) ?? 1) - 1)));
       try {
-        await client.prompt(id, trimmed, immediate);
+        const reason = await client.prompt(id, trimmed, immediate, clientId);
+        if (clientId !== undefined && this.client === client && this.store.get().app.open[id]?.queued?.some(p => p.clientId === clientId) && reason === "cancelled") {
+          this.addNotice("Queued message was removed before execution.", "info");
+        }
       } finally {
         if (this.client === client) {
+          if (clientId !== undefined) this.setApp(app => removeQueuedPrompt(app, id, clientId));
           const remaining = Math.max(0, (this.promptCounts.get(id) ?? 1) - 1);
           if (remaining) this.promptCounts.set(id, remaining);
           else this.promptCounts.delete(id);
           this.setApp((app) => setBusy(app, id, remaining > 0, Math.max(0, remaining - 1)));
         }
+      }
+    });
+  }
+
+  async promotePrompt(id: string, requestId: string): Promise<void> {
+    const entry = this.store.get().app.open[id]?.queued?.find(p => p.requestId === requestId);
+    if (!entry || entry.promoting) return;
+    await this.guarded(async client => {
+      this.setApp(app => setPromoting(app, id, requestId, true));
+      try {
+        const promoted = await client.promotePrompt(id, requestId);
+        if (this.client !== client) return;
+        if (promoted) this.setApp(app => setPromoting(app, id, requestId, false, true));
+        else this.addNotice("The message is no longer queued; the running turn was not interrupted.", "info");
+      } finally {
+        if (this.client === client) this.setApp(app => setPromoting(app, id, requestId, false));
       }
     });
   }

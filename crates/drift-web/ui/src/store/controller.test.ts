@@ -35,11 +35,11 @@ class FakeServer {
   };
   get last() { return this.sockets[this.sockets.length - 1]!; }
   /** Opens the newest socket and answers initialize + session/list. */
-  async connect(sessions: unknown[] = [], idx = this.sockets.length - 1) {
+  async connect(sessions: unknown[] = [], idx = this.sockets.length - 1, queuePromotion = false) {
     const s = this.sockets[idx]!;
     s.handlers.onOpen();
     await tick();
-    this.answer(s, "initialize", { protocolVersion: 1 });
+    this.answer(s, "initialize", { protocolVersion: 1, ...(queuePromotion ? { agentCapabilities: { _meta: { "cc.leafai/sessionQueue": { promote: "_cc.leafai/session/promote", progress: "_cc.leafai/session/queueProgress" } } } } : {}) });
     await tick();
     this.answer(s, "session/list", { sessions });
     await tick();
@@ -310,9 +310,9 @@ describe("loading a session", () => {
 });
 
 describe("prompting", () => {
-  async function ready() {
+  async function ready(queuePromotion = false) {
     const r = rig(); r.c.start();
-    await r.server.connect([SESSION]);
+    await r.server.connect([SESSION], undefined, queuePromotion);
     const p = r.c.load("s1"); await tick();
     r.server.answer(r.server.last, "session/load", {});
     await p;
@@ -344,6 +344,38 @@ describe("prompting", () => {
     server.last.handlers.onMessage(JSON.stringify({id:reqs[1]!.id,result:{stopReason:"end_turn"}}));
     await b;
     expect(state().app.open["s1"]!.busy).toBe(false);
+  });
+
+  test("queue progress tracks the exact request, promotion does not resend, and transcript follows execution order", async () => {
+    const { c, server, state } = await ready(true);
+    const a = c.send("s1", "active");
+    const b = c.send("s1", "first pending");
+    const d = c.send("s1", "second pending");
+    await tick();
+    const reqs = server.last.sent.filter(m => m.method === "session/prompt");
+    expect(reqs.length).toBe(3);
+    const progress = (i: number, status: "queued" | "started") => server.push(server.last, "_cc.leafai/session/queueProgress", {
+      sessionId:"s1", client_id:reqs[i]!.params._meta["cc.leafai/queueRequest"], request_id:status === "queued" ? "p"+i : null, status,
+    });
+    progress(0,"queued"); progress(0,"started"); progress(1,"queued"); progress(2,"queued");
+    expect(state().app.open.s1!.queued?.map(p=>p.text)).toEqual(["first pending","second pending"]);
+    expect(state().app.open.s1!.items.map(i=>i.kind === "user" ? i.text : i.kind)).toEqual(["active"]);
+    const promoting=c.promotePrompt("s1","p2"); await tick();
+    expect(server.last.sent.at(-1)).toMatchObject({method:"_cc.leafai/session/promote",params:{sessionId:"s1",request_id:"p2"}});
+    expect(state().app.open.s1!.queued?.[1]?.promoting).toBe(true);
+    server.answer(server.last,"_cc.leafai/session/promote",{promoted:true,request_id:"p2"}); await promoting;
+    expect(state().app.open.s1!.queued?.map(p=>p.requestId)).toEqual(["p2","p1"]);
+    expect(server.last.sent.filter(m=>m.method==="session/prompt").length).toBe(3);
+    const finish=(i:number,stopReason:string)=>server.last.handlers.onMessage(JSON.stringify({id:reqs[i]!.id,result:{stopReason}}));
+    finish(0,"cancelled"); progress(2,"started"); server.push(server.last,"session/update",chunk("s1","urgent reply"));
+    finish(2,"end_turn"); progress(1,"started"); server.push(server.last,"session/update",chunk("s1","ordinary reply")); finish(1,"end_turn");
+    await Promise.all([a,b,d]);
+    expect(state().app.open.s1!.queued).toEqual([]);
+    expect(state().app.open.s1!.items.map(i=>i.kind === "user" ? i.text : i.kind)).toEqual(["active","second pending","assistant","first pending","assistant"]);
+    expect(state().app.open.s1!.busy).toBe(false);
+    const count=server.last.sent.length;
+    await c.promotePrompt("s1","p2");
+    expect(server.last.sent.length).toBe(count);
   });
 
   test("an empty or blank message sends nothing", async () => {

@@ -19,7 +19,7 @@ interface Props {
   history?: readonly string[];
   initialText?: string;
   onDraftChange?(text: string): void;
-  onSend(text: string, immediate?: boolean): void;
+  onSend(text: string): void;
   pending?: number;
   busy?: boolean;
 }
@@ -125,11 +125,11 @@ export function Composer({ disabled, commands, history = [], initialText = "", o
     startDictation(speechLang, text);
   };
 
-  const submit = (immediate = false) => {
+  const submit = () => {
     const trimmed = text.trim();
     if (!trimmed || disabled) return;
     if (listening) stopDictation();
-    onSend(trimmed, immediate);
+    onSend(trimmed);
     setText("");
     onDraftChange?.("");
     setPick(0);
@@ -258,10 +258,12 @@ export function Composer({ disabled, commands, history = [], initialText = "", o
       </div>
       <div className="composer-actions">
         {pending > 0 && <span className="composer-queue" role="status">{pending} pending</span>}
-        <button type="button" className="send-now" title={t.sendImmediatelyHint}
-          disabled={disabled || !text.trim()} onClick={() => submit(true)}>{t.sendImmediately}</button>
-        <button type="submit" className="send" title={t.sendQueuedHint}
-          disabled={disabled || !text.trim()}>{busy ? t.queuePrompt : t.sendQueued}</button>
+        <button type="submit" className="send" title={busy ? t.queuePrompt : t.sendQueuedHint}
+          aria-label={busy ? t.queuePrompt : t.sendQueued} disabled={disabled || !text.trim()}>
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+            <path d="M12 19V5m-7 7 7-7 7 7" />
+          </svg>
+        </button>
       </div>
     </form>
   );

@@ -43,6 +43,13 @@ export interface Usage {
   readonly size: number;
 }
 
+export interface QueuedPrompt {
+  readonly clientId: string;
+  readonly text: string;
+  readonly requestId: string | null;
+  readonly promoting?: boolean;
+}
+
 export interface SessionState {
   readonly id: string;
   readonly title: string;
@@ -56,6 +63,7 @@ export interface SessionState {
   /** True while a prompt is in flight. */
   readonly busy: boolean;
   readonly pending?: number;
+  readonly queued?: readonly QueuedPrompt[];
   readonly nextKey: number;
 }
 
@@ -258,6 +266,35 @@ export function applyToSession(app: AppState, id: string, update: SessionUpdate,
 export function setBusy(app: AppState, id: string, busy: boolean, pending = 0): AppState {
   const s = app.open[id];
   return s ? { ...app, open: { ...app.open, [id]: { ...s, busy, pending } } } : app;
+}
+
+function updateQueued(app: AppState, id: string, update: (queued: readonly QueuedPrompt[]) => readonly QueuedPrompt[]): AppState {
+  const s = app.open[id];
+  return s ? { ...app, open: { ...app.open, [id]: { ...s, queued: update(s.queued ?? []) } } } : app;
+}
+
+export function addQueuedPrompt(app: AppState, id: string, clientId: string, text: string): AppState {
+  return updateQueued(app, id, q => [...q, { clientId, text, requestId: null }]);
+}
+
+export function queueProgress(app: AppState, id: string, clientId: string, status: "queued" | "started", requestId: string | null): AppState {
+  const entry = app.open[id]?.queued?.find(p => p.clientId === clientId);
+  if (!entry) return app;
+  if (status === "queued") return updateQueued(app, id, q => q.map(p => p.clientId === clientId ? { ...p, requestId } : p));
+  return addLocalUserMessage(removeQueuedPrompt(app, id, clientId), id, entry.text);
+}
+
+export function removeQueuedPrompt(app: AppState, id: string, clientId: string): AppState {
+  return updateQueued(app, id, q => q.filter(p => p.clientId !== clientId));
+}
+
+export function setPromoting(app: AppState, id: string, requestId: string, promoting: boolean, promoted = false): AppState {
+  return updateQueued(app, id, q => {
+    const entry = q.find(p => p.requestId === requestId);
+    if (!entry) return q;
+    const updated = { ...entry, promoting };
+    return promoted ? [updated, ...q.filter(p => p !== entry)] : q.map(p => p === entry ? updated : p);
+  });
 }
 
 export function setModes(app: AppState, id: string, modes: ModeState | null): AppState {

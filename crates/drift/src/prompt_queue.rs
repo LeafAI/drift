@@ -161,6 +161,22 @@ impl PromptQueues {
             .get(session)
             .map_or(0, VecDeque::len)
     }
+    /// Move the existing pending ticket, not a copy of its prompt. Check
+    /// membership and cancel the active turn under the same queue mutex.
+    /// A stale click must never cancel a turn after its target has started.
+    pub fn promote(&self, session: &str, id: &str) -> bool {
+        let mut queues = self.0.queues.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(queue) = queues.pending.get_mut(session) else { return false };
+        let Some(pos) = queue.iter().position(|e| e.id == id) else { return false };
+        let entry = queue.remove(pos).expect("position exists");
+        queue.push_front(entry);
+        if let Some(token) = queues.active.get(session) {
+            token.cancel();
+        }
+        self.0.changed.notify_waiters();
+        true
+    }
+
     pub fn remove(&self, session: &str, id: &str) -> bool {
         let mut queues = self.0.queues.lock().unwrap_or_else(|p| p.into_inner());
         let Some(queue) = queues.pending.get_mut(session) else { return false };
@@ -290,6 +306,39 @@ mod tests {
         drop(freeze);
         assert!(q.enqueue("a", "new").is_ok());
     }
+    #[tokio::test]
+    async fn promotion_moves_existing_ticket_and_stale_click_does_not_abort() {
+        let q = PromptQueues::default();
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        let active = q.enqueue("s", "active").unwrap().begin(lock.clone()).await.unwrap();
+        let a = q.enqueue("s", "first").unwrap();
+        let b = q.enqueue("s", "second").unwrap();
+        let id = b.id().to_string();
+        let mut a = tokio::spawn(a.begin(lock.clone()));
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(20), &mut a).await.is_err());
+        assert!(!q.promote("other", &id));
+        assert!(!active.token().is_cancelled());
+        assert!(q.promote("s", &id));
+        assert!(active.token().is_cancelled());
+        assert_eq!(q.len("s"), 2);
+        assert_eq!(q.list("s")[0]["request_id"], id);
+        drop(active);
+        let b = tokio::time::timeout(std::time::Duration::from_secs(2), b.begin(lock.clone()))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!q.promote("s", &id));
+        assert!(!b.token().is_cancelled());
+        drop(b);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), a)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_some()
+        );
+    }
+
     #[tokio::test]
     async fn priority_insert_aborts_active_and_overtakes_waiting_head() {
         let q = PromptQueues::default();

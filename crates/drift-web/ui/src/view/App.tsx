@@ -342,7 +342,7 @@ export function App({ controller }: { controller: Controller }) {
               <ChangesToggle session={session} open={panelOpen} onToggle={() => setPanelOpen(!panelOpen)} />
               </div>
             </header>
-            <Chat key={`chat-${session.id}`} session={session} onStop={() => controller.stop(session.id)} />
+            <Chat key={`chat-${session.id}`} session={session} connected={connected} onStop={() => controller.stop(session.id)} onPromote={(id) => void controller.promotePrompt(session.id, id)} />
             <Composer
               key={`composer-${session.id}`}
               disabled={!connected || session.replaying}
@@ -352,7 +352,7 @@ export function App({ controller }: { controller: Controller }) {
               history={userHistory}
               initialText={draftsRef.current[session.id] ?? ""}
               onDraftChange={(text) => { draftsRef.current[session.id] = text; }}
-              onSend={(text, immediate) => void controller.send(session.id, text, immediate)}
+              onSend={(text) => void controller.send(session.id, text)}
             />
           </>
         )}

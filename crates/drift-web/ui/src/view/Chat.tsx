@@ -85,7 +85,7 @@ function ToolGroup({ tools }: { tools: readonly ToolRecord[] }) {
   );
 }
 
-export function Chat({ session, onStop }: { session: SessionState; onStop?: () => void }) {
+export function Chat({ session, onStop, onPromote, connected = true }: { session: SessionState; onStop?: () => void; onPromote?: (requestId: string) => void; connected?: boolean }) {
   const end = useRef<HTMLDivElement>(null);
   const stuck = useRef(true);
   const scroller = useRef<HTMLDivElement>(null);
@@ -144,6 +144,22 @@ export function Chat({ session, onStop }: { session: SessionState; onStop?: () =
           <span>{t.running}…</span>
           {onStop && <button type="button" className="stop" onClick={onStop}>{t.stop}</button>}
         </div>
+      )}
+      {(session.queued ?? []).length > 0 && (
+        <section className="queued-prompts" aria-label="Queued messages">
+          {(session.queued ?? []).map(p => (
+            <div className="queued-prompt" key={p.clientId}>
+              <div className="queued-text"><span className="queued-label">{p.requestId ? "Queued" : "Sending…"}</span><div>{p.text}</div></div>
+              {p.requestId && onPromote && <button type="button" className="promote-prompt" aria-label={t.sendImmediately}
+                title={t.sendImmediatelyHint} disabled={!connected || p.promoting}
+                onClick={() => onPromote(p.requestId!)}>
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <path d="m13 2-9 12h7l-1 8 10-12h-7l1-8z"/>
+                </svg>
+              </button>}
+            </div>
+          ))}
+        </section>
       )}
       <div ref={end} />
       </div>
