@@ -135,6 +135,7 @@ fn launch(chrome: PathBuf) -> (Browser, TempDir) {
         LaunchOptions::default_builder()
             .path(Some(chrome))
             .headless(true)
+            .window_size(Some((1280, 900)))
             .user_data_dir(Some(profile.path().to_path_buf()))
             .args(args.to_vec())
             .idle_browser_timeout(Duration::from_secs(120))

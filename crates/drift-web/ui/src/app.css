@@ -217,14 +217,25 @@ button { cursor: pointer; }
 
 /* ---- composer ---- */
 .composer { position: relative; display: flex; flex-direction: column; gap: 6px; align-items: stretch; padding: 10px var(--chat-pad) 18px; }
-.composer-box { flex: 1; display: flex; align-items: flex-end; gap: 4px; padding: 5px 8px 5px 14px; border: 1px solid var(--line); border-radius: 14px; background: var(--elevated); box-shadow: var(--shadow-sm); transition: border-color 0.15s, box-shadow 0.15s; }
+.composer-box { position: relative; flex: 1; min-width: 0; display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; padding: 6px 8px 6px 16px; border: 1px solid var(--line); border-radius: 999px; background: var(--elevated); box-shadow: var(--shadow-sm); transition: border-color 0.15s, box-shadow 0.15s; }
 .composer-box:focus-within { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
-.composer textarea { flex: 1; resize: none; padding: 6px 0; border: 0; background: transparent; min-height: 34px; max-height: 40vh; field-sizing: content; }
+.composer textarea { grid-column: 2; grid-row: 1; display: block; width: 100%; min-width: 0; resize: none; padding: 6px 6px 6px 0; line-height: 24px; border: 0; background: transparent; min-height: 44px; max-height: 40vh; overflow-y: auto; }
+/* Center the single text line, not just its 44px textarea box. */
+.composer-box:not(.expanded) textarea { height: 44px; padding-block: 10px; overflow-y: hidden; }
+.composer-leading { grid-column: 1; grid-row: 1; display: flex; align-items: center; }
+.composer-leading:not(:empty) { padding-right: 8px; }
+.composer-measure { position: absolute; width: 0; height: 0; overflow: hidden; visibility: hidden; pointer-events: none; }
+.composer-measure span { display: inline-block; white-space: pre; }
+.composer-box.expanded { border-radius: 24px; row-gap: 2px; }
+.composer-box.expanded textarea { grid-column: 1 / -1; grid-row: 1; }
+.composer-box.expanded .composer-leading { grid-row: 2; }
+.composer-box.expanded .composer-actions { grid-row: 2; grid-column: 2 / -1; justify-self: end; max-width: 100%; }
 .composer textarea:focus-visible { outline: none; }
 .composer .send, .composer .stop { padding: 10px 16px; border: 0; border-radius: 12px; background: var(--accent); color: #fff; font-weight: 500; transition: background-color 0.15s, opacity 0.15s; }
-.composer .send { padding: 9px 14px; font-size: 16px; line-height: 1; display: inline-flex; align-items: center; justify-content: center; }
+.composer .send { flex: 0 0 44px; width: 44px; height: 44px; padding: 0; border-radius: 50%; line-height: 1; display: inline-flex; align-items: center; justify-content: center; }
 .composer .send:hover:not(:disabled) { background: var(--accent-hover); }
 .composer .send:disabled { opacity: 0.45; cursor: default; }
+.composer .send:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .composer .stop { background: var(--bad); }
 .composer .mic { flex-shrink: 0; width: 34px; height: 34px; display: inline-flex; align-items: center; justify-content: center; border: 0; border-radius: 50%; background: transparent; color: var(--muted); transition: background-color 0.15s, color 0.15s; }
 .composer .mic:hover:not(:disabled) { color: var(--text); background: var(--hover); }
@@ -334,21 +345,16 @@ tr.fold button { border: 0; background: transparent; color: var(--muted); font: 
 }
 
 /* ---- medium screens: three columns do not fit, so the changes panel goes under the chat ---- */
-@media (max-width: 1060px) and (min-width: 721px) {
+@media (max-width: 1060px) and (min-width: 901px) {
   .app.with-panel .layer { grid-template-columns: var(--sidebar-w, 260px) minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) minmax(0, 40vh); }
   .app.with-panel .sidebar { grid-row: 1 / span 2; }
+  .app.sidebar-collapsed.with-panel .layer { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) minmax(0, 40vh); }
   .app.with-panel .changes { border-left: 0; border-top: 1px solid var(--line); }
   .resizer-right { display: none; }
 }
 .top { flex-wrap: wrap; }
-
-/* ---- narrow screens: the sidebar becomes a strip above the chat ---- */
-@media (max-width: 720px) {
-  .layer, .app.with-panel .layer { grid-template-columns: 1fr; grid-template-rows: auto minmax(0, 1fr); }
-  .changes { border-left: 0; border-top: 1px solid var(--line); max-height: 50vh; }
-  .sidebar { border-right: 0; border-bottom: 1px solid var(--line); max-height: 38vh; }
-  .resizer { display: none; }
-}
+.top-controls { display: contents; }
+.drawer-backdrop { display: none; }
 
 /* ---- panel resizers ---- */
 body.resizing { cursor: col-resize; user-select: none; }
@@ -473,9 +479,104 @@ body.resizing { cursor: col-resize; user-select: none; }
 .login-retry { border: 0; background: none; color: inherit; text-decoration: underline; padding: 0; }
 @media (max-width: 480px) { .login-card { padding: 22px; } }
 
-.composer-actions { display:flex; align-items:center; justify-content:flex-end; flex-wrap:wrap; gap:8px; }
-.composer-queue { margin-right:auto; color:var(--muted); font-size:12px; }
-.composer .send-now { background:transparent; color:var(--text); border:1px solid var(--line); border-radius:9px; padding:8px 12px; font-size:13px; cursor:pointer; }
-.composer .send-now:hover:not(:disabled) { border-color:var(--bad); color:var(--bad); background:var(--hover); }
-.composer .send-now:disabled { opacity:.45; cursor:default; }
-.composer .send { font-size:13px; min-height:34px; }
+.composer-actions { grid-column: 3; grid-row: 1; display: flex; align-items: center; justify-content: flex-end; gap: 6px; width: max-content; min-width: 0; padding-left: 4px; }
+.composer-box.expanded .composer-actions { flex-wrap: wrap; }
+.composer-queue { flex: 0 0 auto; color: var(--muted); font-size: 12px; white-space: nowrap; }
+
+/* ---- phones and narrow tablets: keep chat full-width, open one drawer on demand ---- */
+@media (max-width: 900px) {
+  .app {
+    position: fixed;
+    top: var(--visible-top, 0px);
+    left: 0;
+    right: 0;
+    height: 100vh;
+    height: 100dvh;
+    height: var(--visible-height, 100dvh);
+    overflow: hidden;
+  }
+  .layer, .app.with-panel .layer, .app.sidebar-collapsed .layer,
+  .app.sidebar-collapsed.with-panel .layer {
+    position: relative;
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr);
+  }
+  .main { --chat-pad: 12px; grid-area: 1 / 1; overflow: hidden; }
+  .drawer-backdrop { display: block; position: absolute; inset: 0; z-index: 20; border: 0; padding: 0; background: rgba(0, 0, 0, .42); }
+  .app .sidebar, .app .changes {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    z-index: 21;
+    max-height: none;
+    min-width: 0;
+    min-height: 0;
+    padding-top: max(12px, env(safe-area-inset-top));
+    padding-bottom: max(12px, env(safe-area-inset-bottom));
+    box-shadow: var(--shadow-md);
+    overscroll-behavior: contain;
+  }
+  .app .sidebar { left: 0; width: min(340px, calc(100% - 36px)); border-right: 1px solid var(--line); padding-left: max(12px, env(safe-area-inset-left)); }
+  .app .changes { right: 0; width: min(560px, 100%); border-left: 1px solid var(--line); padding-top: env(safe-area-inset-top); padding-right: env(safe-area-inset-right); }
+  .resizer { display: none; }
+  .top { display: flex; gap: 4px 8px; padding: max(6px, env(safe-area-inset-top)) max(8px, env(safe-area-inset-right)) 6px max(8px, env(safe-area-inset-left)); min-height: 0; }
+  .top .stabs { flex: 1 1 0; min-width: 0; }
+  .top-controls { display: flex; align-items: center; flex: 1 0 100%; gap: 6px; flex-wrap: wrap; min-width: 0; max-width: 100%; }
+  .top .mode { min-width: 0; }
+  .top .mode > span { display: none; }
+  .top .mode select { width: auto; max-width: min(112px, 34vw); }
+  .top .provider-btn { flex: 1 1 80px; min-width: 0; max-width: none; }
+  .top .usage { font-size: 11px; white-space: nowrap; flex: 0 1 auto; }
+  .top .toggle { white-space: nowrap; }
+  .sidebar-toggle, .signout, .voice-toggle { min-width: 44px; min-height: 44px; }
+  .stab, .stab-btn, .stab-close { min-height: 44px; }
+  .stab-close { min-width: 36px; }
+  .top select, .top .provider-btn, .top .toggle { min-height: 36px; }
+  .sidebar .new-row .new, .sidebar .new-provider, .session, .del, .theme-switch button { min-height: 44px; }
+  .sidebar .del { visibility: visible; min-width: 44px; }
+  .search, .composer textarea, .dialog input, .dialog select, .dialog textarea, .login input { font-size: 16px; }
+  .chat-wrap, .chat { min-width: 0; min-height: 0; }
+  .chat { padding: 16px max(var(--chat-pad), env(safe-area-inset-right)) 12px max(var(--chat-pad), env(safe-area-inset-left)); overscroll-behavior: contain; }
+  .bubble { max-width: 94%; }
+  .msg { min-width: 0; }
+  .md img { max-width: 100%; height: auto; }
+  .md pre, .md .table-wrap, .tool pre, .thought pre { max-width: 100%; overflow: auto; }
+  .tool .name, .thought pre { overflow-wrap: anywhere; }
+  .composer { flex-shrink: 0; padding: 6px max(10px, env(safe-area-inset-right)) max(8px, env(safe-area-inset-bottom)) max(10px, env(safe-area-inset-left)); }
+  .composer-box { flex: 0 1 auto; padding: 4px 6px 4px 12px; }
+  .composer-measure { font-size: 16px; }
+  .composer textarea { min-width: 0; min-height: 44px; max-height: min(calc(var(--visible-height, 100dvh) * .24), 180px); }
+  .composer .mic, .composer .mic-lang, .composer .send { min-height: 44px; }
+  .composer .mic { width: 44px; }
+  .composer .mic-lang { max-width: 100px; }
+  .composer-actions { min-width: 0; }
+  .composer-queue { overflow-wrap: anywhere; }
+  .composer .commands { max-height: min(calc(var(--visible-height, 100dvh) * .32), 240px); overflow-y: auto; }
+  .working { flex-wrap: wrap; }
+  .working .stop, .scroll-bottom { min-height: 44px; }
+  .scroll-bottom { width: 44px; }
+  .ctop .close { min-width: 44px; min-height: 44px; }
+  .ftree-row, .tree button { min-height: 40px; }
+  .scrim { inset: var(--visible-top, 0px) 0 auto; height: var(--visible-height, 100dvh); padding: 10px; padding-bottom: max(10px, env(safe-area-inset-bottom)); }
+  .dialog { max-height: 100%; min-width: 0; padding: 16px; }
+  .choice, .dialog .actions button { min-height: 44px; }
+  .dialog .actions { flex-wrap: wrap; }
+  .notices { bottom: max(12px, env(safe-area-inset-bottom)); }
+  .login { min-height: 100dvh; padding: max(16px, env(safe-area-inset-top)) 16px max(16px, env(safe-area-inset-bottom)); }
+  .login-card { max-width: 100%; }
+}
+@media (max-width: 900px) and (max-height: 450px) {
+  .top .usage { display: none; }
+  .composer textarea { max-height: 70px; }
+  .chat { padding-top: 8px; }
+}
+
+
+/* Pending messages are not part of the completed transcript until admitted. */
+.queued-prompts { display:flex; flex-direction:column; align-items:flex-end; gap:8px; margin: 0 0 12px; }
+.queued-prompt { display:flex; align-items:center; gap:8px; max-width:94%; min-width:0; padding:8px 10px 8px 14px; border:1px dashed var(--line-strong); border-radius:14px; background:var(--panel); }
+.queued-text { min-width:0; white-space:pre-wrap; overflow-wrap:anywhere; }
+.queued-label { display:block; color:var(--muted); font-size:11px; font-weight:600; margin-bottom:2px; }
+.promote-prompt { display:grid; place-items:center; flex-shrink:0; width:44px; height:44px; border:1px solid var(--line); border-radius:10px; background:var(--elevated); color:var(--accent); }
+.promote-prompt:hover:not(:disabled) { background:var(--accent-soft); border-color:var(--accent); }
+.promote-prompt:disabled { opacity:.5; cursor:default; }

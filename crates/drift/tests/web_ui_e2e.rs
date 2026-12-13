@@ -84,7 +84,23 @@ async fn rig(reply: &str, extra_args: &[&str]) -> Rig {
     let mock = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/chat/completions"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(completion(reply)))
+        .respond_with({
+            let reply = reply.to_string();
+            move |request: &wiremock::Request| {
+                let body: Value = serde_json::from_slice(&request.body).unwrap_or(Value::Null);
+                let last = body["messages"]
+                    .as_array()
+                    .and_then(|m| m.last())
+                    .map(|m| m["content"].to_string())
+                    .unwrap_or_default();
+                let response = ResponseTemplate::new(200).set_body_json(completion(&reply));
+                if last.contains("SLOW_PROMOTION_TEST") {
+                    response.set_delay(Duration::from_secs(15))
+                } else {
+                    response
+                }
+            }
+        })
         .mount(&mock)
         .await;
     let home = TempDir::new().unwrap();
@@ -211,6 +227,7 @@ fn launch(chrome: PathBuf) -> (Browser, TempDir) {
         LaunchOptions::default_builder()
             .path(Some(chrome))
             .headless(true)
+            .window_size(Some((1280, 900)))
             .user_data_dir(Some(profile.path().to_path_buf()))
             .args(args.to_vec())
             .idle_browser_timeout(Duration::from_secs(120))
@@ -271,6 +288,109 @@ macro_rules! browser_test {
 }
 
 // ---------------------------------------------------------------------------
+
+browser_test!(mobile_workspace_drawers_and_composer_fit_small_viewports, |chrome| {
+    let reply = format!(
+        "Mobile reply.\n\n| Column | Wide column |\n| --- | --- |\n| test | {} |\n\n\x60\x60\x60text\n{}\n\x60\x60\x60",
+        "wide".repeat(45),
+        "line".repeat(100)
+    );
+    let r = rig(&reply, &[]).await;
+    let url = format!("http://{}/app", r.addr);
+    tokio::task::spawn_blocking(move || {
+        use headless_chrome::protocol::cdp::Emulation::SetDeviceMetricsOverride;
+        let (browser, _profile) = launch(chrome);
+        let tab = browser.new_tab().unwrap();
+        let resize = |width: f64, height: f64| {
+            let metrics: SetDeviceMetricsOverride = serde_json::from_value(json!({"width":width as u32,"height":height as u32,"deviceScaleFactor":1.0,"mobile":width<=900.0})).unwrap();
+            tab.call_method(metrics).unwrap();
+        };
+        resize(390.0, 844.0);
+        tab.navigate_to(&url).unwrap();
+        wait_for(&tab,"phone workspace","innerWidth <= 420 && !!document.querySelector('.app') && !document.querySelector('.banner')");
+        wait_for(&tab,"sidebar closed by default","!document.querySelector('.sidebar') && !!document.querySelector('.empty-sidebar-toggle')");
+        tab.wait_for_element(".empty-sidebar-toggle").unwrap().click().unwrap();
+        wait_for(&tab,"session drawer","!!document.querySelector('.sidebar') && document.querySelector('main').inert");
+        tab.wait_for_element("button.new").unwrap().click().unwrap();
+        wait_for(&tab,"new session and dismissed drawer","!!document.querySelector('textarea:not([disabled])') && !document.querySelector('.sidebar') && !document.querySelector('.changes') && !document.querySelector('main').inert");
+        let fits = r#"(() => {
+            const visible = visualViewport;
+            const main = document.querySelector('.main').getBoundingClientRect();
+            const composer = document.querySelector('.composer').getBoundingClientRect();
+            const text = document.querySelector('.composer textarea').getBoundingClientRect();
+            const sendButton = document.querySelector('.composer-box .send');
+            if (!sendButton) return false;
+            const send = sendButton.getBoundingClientRect();
+            const boxElement = document.querySelector('.composer-box');
+            const box = boxElement.getBoundingClientRect();
+            const expanded = boxElement.classList.contains('expanded');
+            const inputStyle = getComputedStyle(document.querySelector('.composer textarea'));
+            const lineCenter = text.top + parseFloat(inputStyle.borderTopWidth) + parseFloat(inputStyle.paddingTop) + parseFloat(inputStyle.lineHeight) / 2;
+            const buttonCenter = (send.top + send.bottom) / 2;
+            const layoutFits = expanded
+              ? send.top >= text.bottom - 1
+              : send.left >= text.right - 1 && Math.abs(buttonCenter - lineCenter) < 1;
+            const circular = getComputedStyle(sendButton).borderRadius === '50%' && Math.abs(send.width - send.height) < 1;
+            const chat = document.querySelector('.chat').getBoundingClientRect();
+            const within = r => r.left >= -1 && r.right <= innerWidth + 1 && r.top >= visible.offsetTop - 1 && r.bottom <= visible.offsetTop + visible.height + 1;
+            return document.documentElement.scrollWidth <= innerWidth + 1
+              && main.width >= innerWidth - 2 && within(composer) && within(text)
+              && within(send) && send.height >= 44 && send.width >= 44 && circular
+              && send.right <= box.right - 1 && send.bottom <= box.bottom - 1
+              && layoutFits && send.left >= box.left + 1 && chat.height > 50;
+        })()"#;
+        for (w,h) in [(320.0,700.0),(390.0,844.0),(768.0,900.0),(390.0,420.0),(844.0,390.0)] {
+            resize(w,h);
+            wait_for(&tab,"requested emulated viewport",&format!("innerWidth === {w} && innerHeight === {h}"));
+            wait_for(&tab,"composer and full-width chat fit resized viewport",fits);
+        }
+        resize(390.0,844.0);
+        wait_for(&tab,"phone viewport","innerWidth <= 420");
+        tab.wait_for_element(".composer textarea").unwrap().click().unwrap();
+        wait_for(&tab,"empty composer is a single-row pill","!document.querySelector('.composer-box').classList.contains('expanded')");
+        tab.type_str("First line").unwrap();
+        wait_for(&tab,"short draft stays on a single row","!document.querySelector('.composer-box').classList.contains('expanded')");
+        wait_for(&tab,"single-line draft text is vertically centered",fits);
+        tab.press_key_with_modifiers("Enter", Some(&[headless_chrome::browser::tab::ModifierKey::Shift])).unwrap();
+        tab.type_str("Second line").unwrap();
+        wait_for(&tab,"multiline composer expands","document.querySelector('.composer-box').classList.contains('expanded')");
+        wait_for(&tab,"multiline composer keeps the circle inside its border",fits);
+        // Clear through the native textarea setter so React sees the input event.
+        js(&tab, "(() => { const el = document.querySelector('.composer textarea'); Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(el, ''); el.dispatchEvent(new Event('input', {bubbles:true})); return true; })()");
+        wait_for(&tab,"empty composer collapses and disables send","document.querySelector('.composer-box .send').disabled && !document.querySelector('.composer-box').classList.contains('expanded')");
+        js(&tab, "(() => { const el = document.querySelector('.composer textarea'); Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(el, 'wide text '.repeat(24)); el.dispatchEvent(new Event('input', {bubbles:true})); return true; })()");
+        wait_for(&tab,"soft-wrapped draft expands","document.querySelector('.composer-box').classList.contains('expanded')");
+        wait_for(&tab,"wrapped draft fits",fits);
+        js(&tab, "(() => { const el = document.querySelector('.composer textarea'); Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(el, ''); el.dispatchEvent(new Event('input', {bubbles:true})); return true; })()");
+        wait_for(&tab,"cleared wrapped draft collapses","!document.querySelector('.composer-box').classList.contains('expanded') && document.querySelector('.composer-box .send').disabled");
+        tab.wait_for_element(".top .sidebar-toggle").unwrap().click().unwrap();
+        wait_for(&tab,"session drawer opened","!!document.querySelector('.sidebar') && document.querySelector('main').inert");
+        tab.press_key("Escape").unwrap();
+        wait_for(&tab,"session drawer dismissed","!document.querySelector('.sidebar') && !document.querySelector('main').inert");
+        tab.wait_for_element(".top .toggle").unwrap().click().unwrap();
+        wait_for(&tab,"changes drawer opened","!!document.querySelector('.changes') && document.querySelector('main').inert");
+        assert_eq!(js(&tab,"document.querySelector('.changes').getBoundingClientRect().right <= innerWidth + 1"),Value::Bool(true));
+        tab.wait_for_element(".changes .close").unwrap().click().unwrap();
+        wait_for(&tab,"changes drawer dismissed","!document.querySelector('.changes') && !document.querySelector('main').inert");
+        tab.wait_for_element(".composer textarea").unwrap().click().unwrap();
+        tab.type_str("normal phone prompt").unwrap();
+        tab.wait_for_element(".composer .send").unwrap().click().unwrap();
+        wait_for(&tab,"normal reply","document.querySelector('.chat').innerText.includes('Mobile reply.')");
+        wait_for(&tab,"wide content contained","!!document.querySelector('.md pre') && document.querySelector('.chat').scrollWidth <= document.querySelector('.chat').clientWidth + 1");
+        wait_for(&tab,"send returns after completion","document.querySelector('.composer .send').getAttribute('aria-label') === 'Send'");
+        assert_eq!(js(&tab,"!!document.querySelector('.composer .send svg') && !document.querySelector('.composer .send-now')"),Value::Bool(true));
+        type_and_send(&tab,"SLOW_PROMOTION_TEST");
+        wait_for(&tab,"active slow turn","document.querySelector('.msg.user:last-of-type')?.textContent.includes('SLOW_PROMOTION_TEST') || Array.from(document.querySelectorAll('.msg.user')).some(e=>e.textContent.includes('SLOW_PROMOTION_TEST'))");
+        type_and_send(&tab,"ordinary pending");
+        type_and_send(&tab,"urgent pending");
+        wait_for(&tab,"two queued messages","document.querySelectorAll('.queued-prompt .promote-prompt:not([disabled])').length === 2");
+        assert_eq!(js(&tab,"document.querySelectorAll('.msg.user .bubble').length"),json!(2));
+        tab.wait_for_element(".queued-prompt:last-child .promote-prompt").unwrap().click().unwrap();
+        wait_for(&tab,"both queued messages execute once in priority order","Array.from(document.querySelectorAll('.msg.user .bubble')).map(e=>e.textContent).slice(-2).join('|') === 'urgent pending|ordinary pending' && !document.querySelector('.queued-prompt') && !document.querySelector('.working')");
+        resize(1280.0,900.0);
+        wait_for(&tab,"desktop layout restored","innerWidth > 900 && !!document.querySelector('.sidebar') && !!document.querySelector('.changes') && !document.querySelector('main').inert");
+    }).await.unwrap();
+});
 
 browser_test!(a_message_typed_in_the_page_gets_a_reply_from_the_real_server, |chrome| {
     let r = rig("Hello from the **mock** model.", &[]).await;

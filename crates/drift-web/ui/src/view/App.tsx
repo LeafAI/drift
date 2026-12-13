@@ -20,7 +20,7 @@ import {
 import { useTheme } from "../lib/theme";
 import { t } from "../strings";
 import { formatTokens } from "./format";
-import { useStore } from "./hooks";
+import { useCompactLayout, useStore, useVisibleViewport } from "./hooks";
 import { ApprovalDialog } from "./ApprovalDialog";
 import { Chat } from "./Chat";
 import { Composer } from "./Composer";
@@ -61,7 +61,17 @@ export function App({ controller }: { controller: Controller }) {
     }
     return out;
   }, [session?.items]);
-  const [panelOpen, setPanelOpen] = useState(true);
+  const compact = useCompactLayout();
+  useVisibleViewport();
+  const [desktopPanelOpen, setDesktopPanelOpen] = useState(true);
+  const [drawer, setDrawer] = useState<"sessions" | "changes" | null>(null);
+  const panelOpen = compact ? drawer === "changes" : desktopPanelOpen;
+  const setPanelOpen = (open: boolean) => {
+    if (compact) {
+      if (open && document.activeElement instanceof HTMLElement) drawerTrigger.current = document.activeElement;
+      setDrawer(open ? "changes" : null);
+    } else setDesktopPanelOpen(open);
+  };
   const [speechEnabled, setSpeechEnabled] = useState(() => loadSpeechEnabled());
   const speechSupported = useMemo(() => isSpeechSupported(), []);
   useEffect(() => {
@@ -78,8 +88,51 @@ export function App({ controller }: { controller: Controller }) {
       window.removeEventListener("keydown", onFirstGesture);
     };
   }, [speechSupported, speechEnabled]);
-  const [sidebarOpen, setSidebarOpen] = useState(() => !loadSidebarCollapsed());
   const [providerModal, setProviderModal] = useState<"switch" | "create" | null>(null);
+  const [desktopSidebarOpen, setDesktopSidebarOpen] = useState(() => !loadSidebarCollapsed());
+  const sidebarOpen = compact ? drawer === "sessions" : desktopSidebarOpen;
+  const setSidebarOpen = (open: boolean) => {
+    if (compact) {
+      if (open && document.activeElement instanceof HTMLElement) drawerTrigger.current = document.activeElement;
+      setDrawer(open ? "sessions" : null);
+    } else {
+      setDesktopSidebarOpen(open);
+      saveSidebarCollapsed(!open);
+    }
+  };
+  const drawerOpen = compact && drawer !== null && (drawer !== "changes" || !!session);
+  const drawerTrigger = useRef<HTMLElement | null>(null);
+  useEffect(() => {
+    if (!compact) setDrawer(null);
+  }, [compact]);
+  useEffect(() => {
+    if (!session && drawer === "changes") setDrawer(null);
+  }, [!!session, drawer]);
+  useEffect(() => {
+    if (!drawerOpen || providerModal || approvals.length) return;
+    const selector = drawer === "sessions" ? ".sidebar .sidebar-toggle" : ".changes .close";
+    const frame = requestAnimationFrame(() => document.querySelector<HTMLElement>(selector)?.focus());
+    const escape = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !event.defaultPrevented) {
+        event.preventDefault();
+        setDrawer(null);
+      }
+    };
+    window.addEventListener("keydown", escape);
+    return () => {
+      cancelAnimationFrame(frame);
+      window.removeEventListener("keydown", escape);
+    };
+  }, [drawerOpen, drawer, providerModal, approvals.length]);
+  useEffect(() => {
+    if (drawerOpen) return;
+    const trigger = drawerTrigger.current;
+    drawerTrigger.current = null;
+    if (trigger && !providerModal && !approvals.length) {
+      if (trigger.isConnected) trigger.focus();
+      else if (compact) document.querySelector<HTMLElement>(".main .sidebar-toggle")?.focus();
+    }
+  }, [drawerOpen, providerModal, approvals.length, compact]);
   const [theme, setTheme] = useTheme();
   const [sidebarWidth, setSidebarWidth] = useState(() => loadSidebarWidth());
   const [panelWidth, setPanelWidth] = useState(() => loadPanelWidth());
@@ -107,18 +160,22 @@ export function App({ controller }: { controller: Controller }) {
     <div className={`app${session && panelOpen ? " with-panel" : ""}${!sidebarOpen ? " sidebar-collapsed" : ""}`}>
       {/* While a decision is pending, nothing behind it can be clicked or typed into. */}
       <div ref={layerRef} className="layer" inert={approvals.length > 0}>
+      {drawerOpen && (
+        <button type="button" className="drawer-backdrop" tabIndex={-1}
+          aria-label="Close panel" onClick={() => setDrawer(null)} />
+      )}
       {sidebarOpen && (
       <Sidebar
         sessions={app.sessions}
         activeId={app.activeId}
         theme={theme}
         onThemeChange={setTheme}
-        onSelect={(id) => controller.select(id)}
-        onNew={() => void controller.newSession()}
-        onNewWithProvider={() => setProviderModal("create")}
+        onSelect={(id) => { if (compact) setDrawer(null); void controller.select(id); }}
+        onNew={() => { if (compact) setDrawer(null); void controller.newSession(); }}
+        onNewWithProvider={() => { if (compact) setDrawer(null); setProviderModal("create"); }}
         onDelete={(id) => { delete draftsRef.current[id]; void controller.remove(id); }}
         onSignOut={loginEnabled ? () => void controller.signOut() : undefined}
-        onCollapse={() => { setSidebarOpen(false); saveSidebarCollapsed(true); }}
+        onCollapse={() => setSidebarOpen(false)}
         resizer={
           <ResizeHandle
             side="left"
@@ -142,14 +199,15 @@ export function App({ controller }: { controller: Controller }) {
         }
       />
       )}
-      <main className="main">
+      <main className="main" inert={drawerOpen}>
         {!session && !sidebarOpen && (
           <button
             type="button"
             className="sidebar-toggle empty-sidebar-toggle"
             aria-label={t.expandSidebar}
+            aria-expanded={sidebarOpen}
             title={t.expandSidebar}
-            onClick={() => { setSidebarOpen(true); saveSidebarCollapsed(false); }}
+            onClick={() => setSidebarOpen(true)}
           >
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
               <rect x="3" y="3" width="18" height="18" rx="2" />
@@ -176,8 +234,9 @@ export function App({ controller }: { controller: Controller }) {
                   type="button"
                   className="sidebar-toggle"
                   aria-label={t.expandSidebar}
+                  aria-expanded={sidebarOpen}
                   title={t.expandSidebar}
-                  onClick={() => { setSidebarOpen(true); saveSidebarCollapsed(false); }}
+                  onClick={() => setSidebarOpen(true)}
                 >
                   <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                     <rect x="3" y="3" width="18" height="18" rx="2" />
@@ -218,10 +277,12 @@ export function App({ controller }: { controller: Controller }) {
                   );
                 })}
               </div>
+              <div className="top-controls">
               {session.modes && (
                 <label className="mode">
                   <span>{t.mode}</span>
                   <select
+                    aria-label={t.mode}
                     value={session.modes.current}
                     onChange={(e) => void controller.setMode(session.id, e.target.value)}
                     disabled={!connected}
@@ -278,18 +339,20 @@ export function App({ controller }: { controller: Controller }) {
                   )}
                 </button>
               )}
-              <ChangesToggle session={session} open={panelOpen} onToggle={() => setPanelOpen((v) => !v)} />
+              <ChangesToggle session={session} open={panelOpen} onToggle={() => setPanelOpen(!panelOpen)} />
+              </div>
             </header>
-            <Chat key={`chat-${session.id}`} session={session} onStop={() => controller.stop(session.id)} />
+            <Chat key={`chat-${session.id}`} session={session} connected={connected} onStop={() => controller.stop(session.id)} onPromote={(id) => void controller.promotePrompt(session.id, id)} />
             <Composer
               key={`composer-${session.id}`}
               disabled={!connected || session.replaying}
               pending={session.pending ?? 0}
+              busy={session.busy}
               commands={commands}
               history={userHistory}
               initialText={draftsRef.current[session.id] ?? ""}
               onDraftChange={(text) => { draftsRef.current[session.id] = text; }}
-              onSend={(text, immediate) => void controller.send(session.id, text, immediate)}
+              onSend={(text) => void controller.send(session.id, text)}
             />
           </>
         )}

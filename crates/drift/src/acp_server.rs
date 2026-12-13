@@ -123,6 +123,8 @@ pub(crate) const SESSION_DETACH_METHOD: &str = "_cc.leafai/session/detach";
 pub(crate) const SESSION_REVOKED_METHOD: &str = "_cc.leafai/session/revoked";
 pub(crate) const SESSION_ATTACH_CAPABILITY: &str = "cc.leafai/sessionAttachment";
 pub(crate) const SESSION_ENQUEUE_METHOD: &str = "_cc.leafai/session/enqueue";
+pub(crate) const SESSION_PROMOTE_METHOD: &str = "_cc.leafai/session/promote";
+const SESSION_QUEUE_PROGRESS: &str = "_cc.leafai/session/queueProgress";
 pub(crate) const SESSION_QUEUE_CAPABILITY: &str = "cc.leafai/sessionQueue";
 
 /// Registry of cancellation tokens keyed by ACP session id.
@@ -2264,6 +2266,9 @@ impl AcpServer {
                                 return Ok(());
                             }
                         };
+                        if let Some(ticket) = ticket.as_ref() {
+                            Self::queue_progress(&connection, &prompt, "queued", Some(ticket.id()));
+                        }
                         let spawn_conn = connection.clone();
                         let task = async move {
                             use futures::FutureExt;
@@ -2328,6 +2333,10 @@ impl AcpServer {
                                     if m == SESSION_ATTACH_METHOD || m == SESSION_DETACH_METHOD {
                                         Self::handle_session_attachment(&state, other, cx, epoch)
                                             .await;
+                                        return Ok(());
+                                    }
+                                    if m == SESSION_PROMOTE_METHOD {
+                                        Self::handle_promote(&state, other, &epoch);
                                         return Ok(());
                                     }
                                     if m == SESSION_ENQUEUE_METHOD {
@@ -2489,7 +2498,7 @@ impl AcpServer {
                             serde_json::json!({"version":1,"attach":SESSION_ATTACH_METHOD,"detach":SESSION_DETACH_METHOD,"sharing":"opt-in"}),
                         ),(
                             SESSION_QUEUE_CAPABILITY.to_string(),
-                            serde_json::json!({"version":1,"enqueue":SESSION_ENQUEUE_METHOD,"discipline":"fifo","limit":64,"insert":"cc.leafai/insert","priorityReserve":1}),
+                            serde_json::json!({"version":1,"enqueue":SESSION_ENQUEUE_METHOD,"discipline":"fifo","limit":64,"insert":"cc.leafai/insert","priorityReserve":1,"promote":SESSION_PROMOTE_METHOD,"progress":SESSION_QUEUE_PROGRESS}),
                         )])),
                 )
                 .meta(meta),
@@ -4260,6 +4269,53 @@ impl AcpServer {
         }
     }
 
+    /// Opt-in progress for browser requests. Unicast correlation metadata
+    /// never changes the standard ACP prompt response or other clients' wire.
+    fn queue_progress(
+        connection: &ConnectionTo<Client>,
+        req: &PromptRequest,
+        status: &str,
+        request_id: Option<&str>,
+    ) {
+        let Some(client_id) = req
+            .meta
+            .as_ref()
+            .and_then(|m| m.get("cc.leafai/queueRequest"))
+            .and_then(serde_json::Value::as_str)
+            .filter(|v| !v.is_empty() && v.len() <= 128)
+        else {
+            return;
+        };
+        if let Ok(notification) = agent_client_protocol::UntypedMessage::new(
+            SESSION_QUEUE_PROGRESS,
+            serde_json::json!({"sessionId":req.session_id.0,"client_id":client_id,"request_id":request_id,"status":status}),
+        ) {
+            let _ = connection.send_notification(notification);
+        }
+    }
+
+    fn handle_promote(state: &ServerState, message: Dispatch, epoch: &ConnectionEpoch) {
+        let Dispatch::Request(request, responder) = message else { return };
+        let result = (|| {
+            let id = request
+                .params
+                .get("sessionId")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(AcpError::invalid_params)?;
+            let request_id = request
+                .params
+                .get("request_id")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(AcpError::invalid_params)?;
+            if epoch.is_peer() || !state.connections.permits(id, epoch) {
+                return Err(AcpError::new(-32602, "session not found or not accessible"));
+            }
+            let promoted = state.connections.prompts.promote(id, request_id);
+            Ok(serde_json::json!({"promoted":promoted,"request_id":request_id}))
+        })();
+        let _ = responder.respond_with_result(result);
+    }
+
     async fn admit_prompt(
         state: &ServerState,
         req: &PromptRequest,
@@ -4363,6 +4419,8 @@ impl AcpServer {
                 .respond_with_error(AcpError::new(-32602, "session not found or not accessible"));
             return;
         }
+
+        Self::queue_progress(&connection, &req, "started", None);
 
         // Wire up the session-scope memory path unconditionally, before the
         // session-exists branch below: `MemoryBinding`'s session-scope

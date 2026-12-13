@@ -36,7 +36,9 @@
               "discipline": "fifo",
               "limit": 64,
               "insert": "cc.leafai/insert",
-              "priorityReserve": 1
+              "priorityReserve": 1,
+              "promote": "_cc.leafai/session/promote",
+              "progress": "_cc.leafai/session/queueProgress"
             }
           }
         },
@@ -627,7 +629,9 @@
               "discipline": "fifo",
               "limit": 64,
               "insert": "cc.leafai/insert",
-              "priorityReserve": 1
+              "priorityReserve": 1,
+              "promote": "_cc.leafai/session/promote",
+              "progress": "_cc.leafai/session/queueProgress"
             }
           }
         },
@@ -1702,7 +1706,9 @@
               "discipline": "fifo",
               "limit": 64,
               "insert": "cc.leafai/insert",
-              "priorityReserve": 1
+              "priorityReserve": 1,
+              "promote": "_cc.leafai/session/promote",
+              "progress": "_cc.leafai/session/queueProgress"
             }
           }
         },
@@ -2630,7 +2636,9 @@
               "discipline": "fifo",
               "limit": 64,
               "insert": "cc.leafai/insert",
-              "priorityReserve": 1
+              "priorityReserve": 1,
+              "promote": "_cc.leafai/session/promote",
+              "progress": "_cc.leafai/session/queueProgress"
             }
           }
         },

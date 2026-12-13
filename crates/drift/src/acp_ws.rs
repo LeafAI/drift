@@ -196,6 +196,15 @@ pub(crate) async fn serve(options: ServeOptions, link: Arc<dyn AgentLink>) -> Ac
     let listener = TcpListener::bind(addr).await.map_err(|e| {
         AcpServerError::ToolError(format!("failed to bind WebSocket listener on {addr}: {e}"))
     })?;
+    serve_bound(listener, options, link).await
+}
+
+async fn serve_bound(
+    listener: TcpListener,
+    options: ServeOptions,
+    link: Arc<dyn AgentLink>,
+) -> AcpServerResult<()> {
+    let addr = listener.local_addr().map_err(|e| AcpServerError::ToolError(e.to_string()))?;
     let scheme = if options.tls.is_some() { "wss" } else { "ws" };
     info!("ACP WebSocket transport listening on {scheme}://{addr}/acp");
     if let Some(tls) = &options.tls {
@@ -1278,23 +1287,10 @@ mod tests {
         }
     }
 
-    /// A port nothing is listening on, found without ever holding a socket (a
-    /// held probe socket can leak into a child process spawned by a parallel test).
-    async fn unused_port() -> u16 {
-        use std::sync::atomic::AtomicU16;
-        static NEXT: AtomicU16 = AtomicU16::new(0);
-        loop {
-            let step = NEXT.fetch_add(1, Ordering::Relaxed);
-            let port =
-                41_000 + ((std::process::id() as u16).wrapping_mul(131).wrapping_add(step) % 9_000);
-            if tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_err() {
-                return port;
-            }
-        }
-    }
-
     async fn serve_with(link: Arc<dyn AgentLink>, gate: Option<Arc<dyn ConnectionGate>>) -> u16 {
-        let port = unused_port().await;
+        // Bind once to an OS-assigned port; probing and rebinding races other tests.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
         let options = ServeOptions {
             addr: format!("127.0.0.1:{port}").parse().unwrap(),
             secret: None,
@@ -1308,15 +1304,9 @@ mod tests {
             audit_log: None,
         };
         tokio::spawn(async move {
-            let _ = serve(options, link).await;
+            serve_bound(listener, options, link).await.expect("test listener failed");
         });
-        for _ in 0..100 {
-            if tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
-                return port;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        panic!("listener never came up");
+        port
     }
 
     async fn serve_secret(
@@ -1324,7 +1314,9 @@ mod tests {
         gate: Option<Arc<dyn ConnectionGate>>,
         secret: &str,
     ) -> u16 {
-        let port = unused_port().await;
+        // Bind once to an OS-assigned port; probing and rebinding races other tests.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
         let options = ServeOptions {
             addr: format!("127.0.0.1:{port}").parse().unwrap(),
             secret: Some(secret.to_string()),
@@ -1337,15 +1329,9 @@ mod tests {
             audit_log: None,
         };
         tokio::spawn(async move {
-            let _ = serve(options, link).await;
+            serve_bound(listener, options, link).await.expect("test listener failed");
         });
-        for _ in 0..100 {
-            if tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
-                return port;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        panic!("listener never came up");
+        port
     }
 
     async fn connect(

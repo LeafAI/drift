@@ -40,6 +40,7 @@ export interface ClientEvents {
   /** Handler for `_`-prefixed ACP extension tool calls invoked by the server. */
   onExtToolRequest?(method: string, params: unknown): Promise<unknown>;
   onProtocolWarning?(message: string): void;
+  onQueueProgress?(sessionId: string, clientId: string, status: "queued" | "started", requestId: string | null): void;
 }
 
 export interface PermissionOption {
@@ -129,6 +130,7 @@ export type ProviderSetInput =
 
 export class AcpClient {
   private readonly rpc: RpcConnection;
+  supportsQueuePromotion = false;
 
   constructor(
     socket: Socket,
@@ -157,11 +159,15 @@ export class AcpClient {
 
   async initialize(): Promise<void> {
     const hasTools = this.events.clientTools && this.events.clientTools.length > 0;
-    await this.rpc.request("initialize", {
+    const response = await this.rpc.request("initialize", {
       protocolVersion: 1,
       clientCapabilities: {},
       ...(hasTools ? { _meta: { clientTools: this.events.clientTools } } : {}),
     });
+    const capabilities = isRecord(response) && isRecord(response.agentCapabilities) ? response.agentCapabilities : {};
+    const meta = isRecord(capabilities._meta) ? capabilities._meta : {};
+    const queue = meta["cc.leafai/sessionQueue"];
+    this.supportsQueuePromotion = isRecord(queue) && queue.promote === "_cc.leafai/session/promote" && queue.progress === "_cc.leafai/session/queueProgress";
   }
 
   async listSessions(): Promise<SessionSummary[]> {
@@ -185,12 +191,17 @@ export class AcpClient {
   }
 
   /** Sends a prompt and resolves when the turn ends. */
-  async prompt(sessionId: string, text: string, immediate = false): Promise<StopReason> {
+  async prompt(sessionId: string, text: string, immediate = false, clientId?: string): Promise<StopReason> {
     const r = await this.rpc.request("session/prompt", {
       sessionId, prompt: [{ type: "text", text }],
-      ...(immediate ? { _meta: { "cc.leafai/insert": true } } : {}),
+      ...(clientId !== undefined ? { _meta: { "cc.leafai/queueRequest": clientId } } : immediate ? { _meta: { "cc.leafai/insert": true } } : {}),
     });
     return isRecord(r) && typeof r.stopReason === "string" ? r.stopReason : "end_turn";
+  }
+
+  async promotePrompt(sessionId: string, requestId: string): Promise<boolean> {
+    const result = await this.rpc.request("_cc.leafai/session/promote", { sessionId, request_id: requestId });
+    return isRecord(result) && result.promoted === true;
   }
 
   cancel(sessionId: string): void {
@@ -279,6 +290,14 @@ export class AcpClient {
   // ---- inbound -----------------------------------------------------------------
 
   private onNotification(method: string, params: unknown): void {
+    if (method === "_cc.leafai/session/queueProgress" && isRecord(params)) {
+      const { sessionId, client_id, request_id, status } = params;
+      if (typeof sessionId === "string" && typeof client_id === "string" &&
+          (status === "started" || (status === "queued" && typeof request_id === "string"))) {
+        this.events.onQueueProgress?.(sessionId, client_id, status, typeof request_id === "string" ? request_id : null);
+      }
+      return;
+    }
     if (method !== "session/update") return; // unknown notifications are ignored
     const parsed = parseSessionUpdate(params);
     if (parsed) this.events.onUpdate(parsed.sessionId, parsed.update);

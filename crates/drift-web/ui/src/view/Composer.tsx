@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { SlashCommand } from "../acp/types";
 import { keyAction, matchCommands, slashQuery, stepHistory } from "../lib/composer-keys";
 import {
@@ -19,12 +19,21 @@ interface Props {
   history?: readonly string[];
   initialText?: string;
   onDraftChange?(text: string): void;
-  onSend(text: string, immediate?: boolean): void;
+  onSend(text: string): void;
   pending?: number;
+  busy?: boolean;
+  /** Optional functional controls; omitted until the corresponding capability exists. */
+  attachmentControl?: ReactNode;
+  thinkingControl?: ReactNode;
 }
 
-export function Composer({ disabled, commands, history = [], initialText = "", onDraftChange, onSend, pending = 0 }: Props) {
+export function Composer({ disabled, commands, history = [], initialText = "", onDraftChange, onSend, pending = 0, busy = false, attachmentControl, thinkingControl }: Props) {
   const [text, setText] = useState(initialText);
+  const [expanded, setExpanded] = useState(initialText.includes("\n"));
+  const boxRef = useRef<HTMLDivElement>(null);
+  const leadingRef = useRef<HTMLDivElement>(null);
+  const actionsRef = useRef<HTMLDivElement>(null);
+  const measureRef = useRef<HTMLSpanElement>(null);
   const [pick, setPick] = useState(0);
   const [historyIndex, setHistoryIndex] = useState<number | null>(null);
   const [listening, setListening] = useState(false);
@@ -40,6 +49,51 @@ export function Composer({ disabled, commands, history = [], initialText = "", o
   const query = slashQuery(text);
   const matches = useMemo(() => (query === null ? [] : matchCommands(commands, query)), [commands, query]);
   const showPicker = matches.length > 0;
+
+  // Measure against the hypothetical compact row, not the current textarea
+  // width. This prevents the layout oscillating when a wrapped draft expands
+  // to the full width. ResizeObserver also handles rotation and future controls.
+  useLayoutEffect(() => {
+    const box = boxRef.current;
+    const input = inputRef.current;
+    const actions = actionsRef.current;
+    const leading = leadingRef.current;
+    const measure = measureRef.current;
+    if (!box || !input || !actions || !leading || !measure) return;
+    const layout = () => {
+      const style = getComputedStyle(box);
+      const inputStyle = getComputedStyle(input);
+      const available = box.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight)
+        - actions.offsetWidth - leading.offsetWidth;
+      const textWidth = available - parseFloat(inputStyle.paddingLeft) - parseFloat(inputStyle.paddingRight);
+      const next = text.includes("\n") || textWidth < 80 || measure.getBoundingClientRect().width > textWidth;
+      if (next !== expanded) {
+        setExpanded(next);
+        return;
+      }
+      if (!expanded) {
+        // Let CSS center the single line in the fixed-height compact input.
+        input.style.removeProperty("height");
+        return;
+      }
+      // Explicitly size the textarea on browsers without field-sizing: content.
+      input.style.height = "0px";
+      input.style.height = String(input.scrollHeight) + "px";
+    };
+    layout();
+    let frame = 0;
+    const observer = new ResizeObserver(() => {
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(layout);
+    });
+    observer.observe(box);
+    observer.observe(actions);
+    observer.observe(leading);
+    return () => {
+      observer.disconnect();
+      cancelAnimationFrame(frame);
+    };
+  }, [text, expanded, pending, speechLang, attachmentControl, thinkingControl]);
 
   const stopDictation = () => {
     const rec = recRef.current;
@@ -124,11 +178,11 @@ export function Composer({ disabled, commands, history = [], initialText = "", o
     startDictation(speechLang, text);
   };
 
-  const submit = (immediate = false) => {
+  const submit = () => {
     const trimmed = text.trim();
     if (!trimmed || disabled) return;
     if (listening) stopDictation();
-    onSend(trimmed, immediate);
+    onSend(trimmed);
     setText("");
     onDraftChange?.("");
     setPick(0);
@@ -152,7 +206,9 @@ export function Composer({ disabled, commands, history = [], initialText = "", o
         </ul>
       )}
       {speechError && <div className="speech-err" role="status">{speechError}</div>}
-      <div className="composer-box">
+      <div ref={boxRef} className={`composer-box${expanded ? " expanded" : ""}`}>
+        <div ref={leadingRef} className="composer-leading">{attachmentControl}</div>
+        <div className="composer-measure" aria-hidden="true"><span ref={measureRef}>{text}</span></div>
         <textarea
           ref={inputRef}
           aria-label="Message"
@@ -217,50 +273,53 @@ export function Composer({ disabled, commands, history = [], initialText = "", o
             if (action === "send") { e.preventDefault(); submit(); }
           }}
         />
-        {speechCtor && (
-          <>
-            <select
-              className="mic-lang"
-              aria-label={t.micLangLabel}
-              title={t.micLangLabel}
-              value={speechLang}
-              disabled={disabled}
-              onChange={(e) => {
-                const next = e.target.value;
-                setSpeechLang(next);
-                saveSpeechLang(next);
-                if (listening) {
-                  stopDictation();
-                  startDictation(next, text);
-                }
-              }}
-            >
-              {SPEECH_LANGS.map((opt) => (
-                <option key={opt.code || "auto"} value={opt.code}>{opt.label}</option>
-              ))}
-            </select>
-            <button
-              type="button"
-              className={`mic${listening ? " on" : ""}`}
-              aria-label={listening ? t.micStop : t.micStart}
-              aria-pressed={listening}
-              title={listening ? t.micStop : t.micStart}
-              disabled={disabled}
-              onClick={toggleDictation}
-            >
-              <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor" aria-hidden="true">
-                <path d="M12 14c1.66 0 3-1.34 3-3V5c0-1.66-1.34-3-3-3S9 3.34 9 5v6c0 1.66 1.34 3 3 3zm5.3-3c0 3-2.54 5.1-5.3 5.1S6.7 14 6.7 11H5c0 3.41 2.72 6.23 6 6.72V21h2v-3.28c3.28-.48 6-3.3 6-6.72h-1.7z" />
-              </svg>
-            </button>
-          </>
-        )}
-      </div>
-      <div className="composer-actions">
-        {pending > 0 && <span className="composer-queue" role="status">{pending} pending</span>}
-        <button type="button" className="send-now" title={t.sendImmediatelyHint}
-          disabled={disabled || !text.trim()} onClick={() => submit(true)}>{t.sendImmediately}</button>
-        <button type="submit" className="send" title={t.sendQueuedHint}
-          disabled={disabled || !text.trim()}>{t.sendQueued}</button>
+        <div ref={actionsRef} className="composer-actions">
+          {pending > 0 && <span className="composer-queue" role="status">{pending} pending</span>}
+          {thinkingControl}
+          {speechCtor && (
+            <>
+              <select
+                className="mic-lang"
+                aria-label={t.micLangLabel}
+                title={t.micLangLabel}
+                value={speechLang}
+                disabled={disabled}
+                onChange={(e) => {
+                  const next = e.target.value;
+                  setSpeechLang(next);
+                  saveSpeechLang(next);
+                  if (listening) {
+                    stopDictation();
+                    startDictation(next, text);
+                  }
+                }}
+              >
+                {SPEECH_LANGS.map((opt) => (
+                  <option key={opt.code || "auto"} value={opt.code}>{opt.label}</option>
+                ))}
+              </select>
+              <button
+                type="button"
+                className={`mic${listening ? " on" : ""}`}
+                aria-label={listening ? t.micStop : t.micStart}
+                aria-pressed={listening}
+                title={listening ? t.micStop : t.micStart}
+                disabled={disabled}
+                onClick={toggleDictation}
+              >
+                <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor" aria-hidden="true">
+                  <path d="M12 14c1.66 0 3-1.34 3-3V5c0-1.66-1.34-3-3-3S9 3.34 9 5v6c0 1.66 1.34 3 3 3zm5.3-3c0 3-2.54 5.1-5.3 5.1S6.7 14 6.7 11H5c0 3.41 2.72 6.23 6 6.72V21h2v-3.28c3.28-.48 6-3.3 6-6.72h-1.7z" />
+                </svg>
+              </button>
+            </>
+          )}
+          <button type="submit" className="send" title={busy ? t.queuePrompt : t.sendQueuedHint}
+            aria-label={busy ? t.queuePrompt : t.sendQueued} disabled={disabled || !text.trim()}>
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M12 19V5m-7 7 7-7 7 7" />
+            </svg>
+          </button>
+        </div>
       </div>
     </form>
   );
