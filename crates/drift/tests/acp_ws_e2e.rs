@@ -1664,3 +1664,75 @@ async fn thinking_level_is_advertised_and_applied_to_non_chatgpt_sessions() {
     assert!(second.get("thinking").is_none());
     let _ = child.kill().await;
 }
+
+#[tokio::test]
+async fn inline_attachments_reach_provider_and_survive_session_load() {
+    let llm = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(chat_completion_body("attachment reply")),
+        )
+        .mount(&llm)
+        .await;
+    let home = TempDir::new().unwrap();
+    write_config(home.path(), &llm.uri());
+    // The shared WS rig disables persistence; this test explicitly exercises restart.
+    let spawn_persistent = |addr: &str| {
+        Command::new(env!("CARGO_BIN_EXE_drift"))
+            .args(["--log-level", "error", "acp", "--loop", "__e2e_none__", "--listen", addr])
+            .env("HOME", home.path())
+            .env("USERPROFILE", home.path())
+            .current_dir(home.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap()
+    };
+    let addr = format!("127.0.0.1:{}", free_port().await);
+    let mut child = spawn_persistent(&addr);
+    wait_for_ws_server(&addr).await;
+    let mut ws = connect_ws(&addr).await;
+    let init =
+        session_rpc(&mut ws, 1, "initialize", json!({"protocolVersion":1,"clientCapabilities":{}}))
+            .await;
+    assert_eq!(init["result"]["agentCapabilities"]["promptCapabilities"]["image"], true);
+    assert_eq!(init["result"]["agentCapabilities"]["promptCapabilities"]["embeddedContext"], true);
+    let sid = session_rpc(&mut ws, 2, "session/new", json!({"cwd":home.path(),"mcpServers":[]}))
+        .await["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let bad=session_rpc(&mut ws,3,"session/prompt",json!({"sessionId":sid,"prompt":[{"type":"image","data":"not base64","mimeType":"image/png"}]})).await;
+    assert!(bad.get("error").is_some(), "{bad}");
+    let image = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+    let response=session_rpc(&mut ws,4,"session/prompt",json!({"sessionId":sid,"prompt":[
+        {"type":"resource","resource":{"uri":"attachment:///notes.txt","text":"ATTACHED_TEXT_MARKER","mimeType":"text/plain"}},
+        {"type":"image","uri":"attachment:///pixel.png","mimeType":"image/png","data":image}
+    ]})).await;
+    assert_eq!(response["result"]["stopReason"], "end_turn", "{response}");
+    let requests = llm.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    let body = String::from_utf8_lossy(&requests[0].body);
+    assert!(body.contains("ATTACHED_TEXT_MARKER"), "{body}");
+    assert!(body.contains(image), "image did not reach provider");
+    let _ = child.kill().await;
+    let addr = format!("127.0.0.1:{}", free_port().await);
+    let mut child = spawn_persistent(&addr);
+    wait_for_ws_server(&addr).await;
+    let mut ws = connect_ws(&addr).await;
+    session_rpc(&mut ws, 1, "initialize", json!({"protocolVersion":1,"clientCapabilities":{}}))
+        .await;
+    send_json(&mut ws,&json!({"jsonrpc":"2.0","id":2,"method":"session/load","params":{"sessionId":sid,"cwd":home.path(),"mcpServers":[]}})).await;
+    let image_update = read_until(&mut ws, |v| {
+        (v["method"] == "session/update"
+            && v["params"]["update"]["sessionUpdate"] == "user_message_chunk"
+            && v["params"]["update"]["content"]["type"] == "image")
+            .then(|| v.clone())
+    })
+    .await;
+    assert_eq!(image_update["params"]["update"]["content"]["data"], image);
+    let _ = child.kill().await;
+}

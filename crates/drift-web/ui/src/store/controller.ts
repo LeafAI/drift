@@ -1,3 +1,4 @@
+import { attachmentSummary, noAttachments, type Attachment, type AttachmentCapabilities } from "../lib/attachments";
 import { SPEAK_TOOL_NAME, SPEAK_TOOL_SCHEMA, isSpeechSupported, loadSpeechEnabled, speakText, stopSpeech, unlockSpeech } from "../lib/tts";
 /**
  * Ties the socket, the ACP client and the state together.
@@ -66,6 +67,7 @@ export interface SessionProviderDisplay {
 
 export interface UiState {
   readonly app: AppState;
+  readonly attachmentCapabilities?: AttachmentCapabilities;
   /** Whether this server uses passwords: shows "Sign out". `null` until known. */
   readonly loginEnabled: boolean | null;
   readonly status: ConnectionStatus;
@@ -207,7 +209,7 @@ export class Controller {
       await client.initialize();
       if (gen !== this.generation) return;
       this.attempt = 0;
-      this.set({ status: { kind: "connected" }, error: null });
+      this.set({ status: { kind: "connected" }, error: null, attachmentCapabilities: client.attachmentCapabilities });
       void this.learnWhetherLoginIsEnabled();
       await this.refreshSessions();
       void this.refreshProviders();
@@ -222,6 +224,7 @@ export class Controller {
 
   private onClosed(wasOpen: boolean, code: number): void {
     this.client = null;
+    this.set({ attachmentCapabilities: noAttachments });
     this.promptCounts.clear();
     this.setApp(app => ({...app, open: Object.fromEntries(Object.entries(app.open).map(([id, s]) => [id, {...s, queued: [], busy: false, pending: 0}]))}));
     // Nothing waiting on the user can be answered over a dead socket.
@@ -568,15 +571,16 @@ export class Controller {
     return this.store.get().app.sessions.find((s) => s.id === id)?.cwd || (this.opts.cwd ?? "");
   }
 
-  async send(id: string, text: string, immediate = false): Promise<void> {
+  async send(id: string, text: string, immediate = false, attachments: readonly Attachment[] = []): Promise<void> {
     const trimmed = text.trim();
-    if (!trimmed) return;
+    if (!trimmed && !attachments.length) return;
     await this.guarded(async (client) => {
       this.promptCounts.set(id, (this.promptCounts.get(id) ?? 0) + 1);
+      const summary = [trimmed, attachmentSummary(attachments)].filter(Boolean).join("\n\n");
       const clientId = client.supportsQueuePromotion && !immediate ? String(++this.nextPromptId) : undefined;
-      this.setApp((app) => setBusy(clientId === undefined ? addLocalUserMessage(app, id, trimmed) : addQueuedPrompt(app, id, clientId, trimmed), id, true, Math.max(0, (this.promptCounts.get(id) ?? 1) - 1)));
+      this.setApp((app) => setBusy(clientId === undefined ? addLocalUserMessage(app, id, summary) : addQueuedPrompt(app, id, clientId, summary), id, true, Math.max(0, (this.promptCounts.get(id) ?? 1) - 1)));
       try {
-        const reason = await client.prompt(id, trimmed, immediate, clientId);
+        const reason = await client.prompt(id, trimmed, immediate, clientId, attachments.map(file => file.block));
         if (clientId !== undefined && this.client === client && this.store.get().app.open[id]?.queued?.some(p => p.clientId === clientId) && reason === "cancelled") {
           this.addNotice("Queued message was removed before execution.", "info");
         }

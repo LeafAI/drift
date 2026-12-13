@@ -84,7 +84,7 @@ fn to_aisdk_message(m: &StoredMessage) -> Message {
 
     match m {
         StoredMessage::System { content } => Message::System(SystemMessage::new(content.clone())),
-        StoredMessage::User { content } => Message::User(UserMessage::new(content.clone())),
+        StoredMessage::User { content, .. } => Message::User(UserMessage::new(content.clone())),
         StoredMessage::Assistant { content, reasoning } => {
             if let Some(reasoning) = reasoning {
                 Message::Assistant(AssistantMessage::new(

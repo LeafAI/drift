@@ -70,6 +70,7 @@ assets = [
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
 
 [dependencies]
+base64 = "0.22"
 clap = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }

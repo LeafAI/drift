@@ -1,3 +1,4 @@
+import { readAttachment, validateAttachmentList, noAttachments, MAX_ATTACHMENTS, type Attachment, type AttachmentCapabilities } from "../lib/attachments";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { SlashCommand } from "../acp/types";
 import { keyAction, matchCommands, slashQuery, stepHistory } from "../lib/composer-keys";
@@ -19,7 +20,8 @@ interface Props {
   history?: readonly string[];
   initialText?: string;
   onDraftChange?(text: string): void;
-  onSend(text: string): void;
+  onSend(text: string, attachments?: readonly Attachment[]): void;
+  attachmentCapabilities?: AttachmentCapabilities;
   pending?: number;
   busy?: boolean;
   /** Optional functional controls; omitted until the corresponding capability exists. */
@@ -27,13 +29,36 @@ interface Props {
   thinkingControl?: ReactNode;
 }
 
-export function Composer({ disabled, commands, history = [], initialText = "", onDraftChange, onSend, pending = 0, busy = false, attachmentControl, thinkingControl }: Props) {
+export function Composer({ disabled, commands, history = [], initialText = "", onDraftChange, onSend, pending = 0, busy = false, attachmentControl, thinkingControl, attachmentCapabilities = noAttachments }: Props) {
   const [text, setText] = useState(initialText);
   const [expanded, setExpanded] = useState(initialText.includes("\n"));
   const boxRef = useRef<HTMLDivElement>(null);
   const leadingRef = useRef<HTMLDivElement>(null);
   const actionsRef = useRef<HTMLDivElement>(null);
   const measureRef = useRef<HTMLSpanElement>(null);
+  const [attachments, setAttachments] = useState<Attachment[]>([]);
+  const [readingFiles, setReadingFiles] = useState(false);
+  const [attachmentError, setAttachmentError] = useState<string | null>(null);
+  const fileInput = useRef<HTMLInputElement>(null);
+  const canAttach = attachmentCapabilities.image || attachmentCapabilities.embeddedContext;
+  const addFiles = async (files: readonly File[]) => {
+    if (disabled || readingFiles || !canAttach) return;
+    setAttachmentError(null);
+    setReadingFiles(true);
+    try {
+      if (files.length + attachments.length > MAX_ATTACHMENTS) throw new Error("Attach at most 8 files");
+      const next = [...attachments];
+      for (const file of files) {
+        next.push(await readAttachment(file, attachmentCapabilities));
+        validateAttachmentList(next);
+      }
+      setAttachments(next);
+    } catch (error) {
+      setAttachmentError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setReadingFiles(false);
+    }
+  };
   const [pick, setPick] = useState(0);
   const [historyIndex, setHistoryIndex] = useState<number | null>(null);
   const [listening, setListening] = useState(false);
@@ -180,9 +205,11 @@ export function Composer({ disabled, commands, history = [], initialText = "", o
 
   const submit = () => {
     const trimmed = text.trim();
-    if (!trimmed || disabled) return;
+    if ((!trimmed && !attachments.length) || disabled || readingFiles) return;
     if (listening) stopDictation();
-    onSend(trimmed);
+    onSend(trimmed, attachments);
+    setAttachments([]);
+    setAttachmentError(null);
     setText("");
     onDraftChange?.("");
     setPick(0);
@@ -206,8 +233,25 @@ export function Composer({ disabled, commands, history = [], initialText = "", o
         </ul>
       )}
       {speechError && <div className="speech-err" role="status">{speechError}</div>}
+      {attachments.length > 0 && <div className="attachment-list" aria-label="Selected attachments">
+        {attachments.map((file, i) => <span className="attachment-chip" key={i}>
+          <span>{file.name}</span><button type="button" aria-label={"Remove " + file.name}
+            disabled={readingFiles} onClick={() => setAttachments(list => list.filter((_, n) => n !== i))}>×</button>
+        </span>)}
+      </div>}
+      {attachmentError && <div className="attachment-error" role="alert">{attachmentError}</div>}
       <div ref={boxRef} className={`composer-box${expanded ? " expanded" : ""}`}>
-        <div ref={leadingRef} className="composer-leading">{attachmentControl}</div>
+        <div ref={leadingRef} className="composer-leading">{attachmentControl}
+        {canAttach && <>
+          <input ref={fileInput} type="file" multiple hidden
+            accept={[attachmentCapabilities.image ? "image/png,image/jpeg,image/webp,image/gif" : "", attachmentCapabilities.embeddedContext ? "text/*,.txt,.md,.csv,.tsv,.json,.jsonl,.yaml,.yml,.toml,.xml,.log,.py,.rs,.go,.js,.ts,.sql,.sh" : ""].filter(Boolean).join(",")}
+            onChange={e => { const files = Array.from(e.currentTarget.files ?? []); e.currentTarget.value = ""; void addFiles(files); }} />
+          <button type="button" className="attachment-add" title="Attach files" aria-label="Attach files"
+            disabled={disabled || readingFiles || attachments.length >= MAX_ATTACHMENTS} onClick={() => fileInput.current?.click()}>
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+          </button>
+        </>}
+        </div>
         <div className="composer-measure" aria-hidden="true"><span ref={measureRef}>{text}</span></div>
         <textarea
           ref={inputRef}
@@ -216,6 +260,10 @@ export function Composer({ disabled, commands, history = [], initialText = "", o
           value={text}
           rows={1}
           disabled={disabled}
+          onPaste={e => {
+            const images = Array.from(e.clipboardData.files).filter(file => file.type.startsWith("image/"));
+            if (canAttach && images.length) { e.preventDefault(); void addFiles(images); }
+          }}
           onChange={(e) => {
             if (listening) stopDictation();
             setSpeechError(null);
@@ -314,7 +362,7 @@ export function Composer({ disabled, commands, history = [], initialText = "", o
             </>
           )}
           <button type="submit" className="send" title={busy ? t.queuePrompt : t.sendQueuedHint}
-            aria-label={busy ? t.queuePrompt : t.sendQueued} disabled={disabled || !text.trim()}>
+            aria-label={busy ? t.queuePrompt : t.sendQueued} disabled={disabled || readingFiles || (!text.trim() && !attachments.length)}>
             <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
               <path d="M12 19V5m-7 7 7-7 7 7" />
             </svg>

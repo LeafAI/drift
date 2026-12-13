@@ -212,21 +212,19 @@ pub struct StoredToolCall {
 ///
 /// Mirrors `aisdk::core::messages::Message` but with serde derives for JSON I/O.
 ///
-/// Deliberately does NOT mirror `Message::User`'s/`ToolResultInfo`'s `media`
-/// field: an image/media attachment can be arbitrarily large (a screenshot
-/// easily runs to hundreds of KB of base64), and persisting it on every
-/// save would bloat `messages.json` for what is normally a one-turn,
-/// throwaway attachment. A restored session's `User`/`Tool` messages
-/// therefore always have empty media, even if the original turn carried an
-/// image -- the text/JSON description of what was attached (if the tool or
-/// prompt included one) survives; the pixels don't.
+/// User attachments are persisted with the user message so a restored
+/// session retains the original input. Tool-result media remain transient.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "role")]
 pub enum StoredMessage {
     #[serde(rename = "system")]
     System { content: String },
     #[serde(rename = "user")]
-    User { content: String },
+    User {
+        content: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        media: Vec<StoredUserMedia>,
+    },
     #[serde(rename = "assistant")]
     Assistant {
         content: String,
@@ -270,6 +268,12 @@ pub enum StoredMessage {
     },
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoredUserMedia {
+    pub data: String,
+    pub mime_type: String,
+}
+
 fn default_true() -> bool {
     true
 }
@@ -296,7 +300,17 @@ impl From<&Message> for StoredMessage {
     fn from(msg: &Message) -> Self {
         match msg {
             Message::System(s) => StoredMessage::System { content: s.content.clone() },
-            Message::User(u) => StoredMessage::User { content: u.content.clone() },
+            Message::User(u) => StoredMessage::User {
+                content: u.content.clone(),
+                media: u
+                    .media
+                    .iter()
+                    .map(|m| StoredUserMedia {
+                        data: m.data.clone(),
+                        mime_type: m.mime_type.clone(),
+                    })
+                    .collect(),
+            },
             Message::Assistant(a) => match &a.content {
                 LanguageModelResponseContentType::ToolCall(info) => StoredMessage::ToolCall {
                     tool_name: info.tool.name.clone(),
@@ -368,7 +382,18 @@ impl StoredMessage {
             StoredMessage::System { content } => {
                 Message::System(SystemMessage::new(content.clone()))
             }
-            StoredMessage::User { content } => Message::User(UserMessage::new(content.clone())),
+            StoredMessage::User { content, media } => Message::User(UserMessage::with_media(
+                content.clone(),
+                media
+                    .iter()
+                    .map(|m| {
+                        aisdk::core::messages::MediaContent::new(
+                            m.data.clone(),
+                            m.mime_type.clone(),
+                        )
+                    })
+                    .collect(),
+            )),
             StoredMessage::Assistant { content, reasoning } => {
                 if let Some(reasoning) = reasoning {
                     Message::Assistant(AssistantMessage::new(
@@ -1911,6 +1936,25 @@ mod tests {
     // ========================================================================
 
     #[test]
+    fn user_media_survives_session_store_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path(), "p", "id").unwrap();
+        let msg = Message::User(UserMessage::with_media(
+            "image".to_string(),
+            vec![aisdk::core::messages::MediaContent::new("aGVsbG8=", "image/png")],
+        ));
+        store.save_messages(&[msg], &[true], &[chrono::Utc::now()]).unwrap();
+        let (restored, _, _) = store.load_messages().unwrap();
+        let Message::User(user) = &restored[0] else { panic!("expected user") };
+        assert_eq!(user.media.len(), 1);
+        assert_eq!(user.media[0].data, "aGVsbG8=");
+        assert_eq!(user.media[0].mime_type, "image/png");
+        let old: StoredMessage =
+            serde_json::from_value(serde_json::json!({"role":"user","content":"old"})).unwrap();
+        assert!(matches!(old,StoredMessage::User{media,..} if media.is_empty()));
+    }
+
+    #[test]
     fn compactable_and_ts_round_trip_and_default_when_absent() {
         let dir = tempfile::tempdir().unwrap();
         let store = SessionStore::new(dir.path(), "p", "id").unwrap();
@@ -1954,26 +1998,20 @@ mod tests {
     }
 
     #[test]
-    fn test_stored_message_user_media_is_never_persisted() {
+    fn test_stored_message_user_media_is_persisted() {
         let msg = Message::User(UserMessage::with_media(
             "what is this?",
             vec![aisdk::core::messages::MediaContent::new("aGVsbG8=", "image/png")],
         ));
-        let stored = StoredMessage::from(&msg);
-
-        // The base64 payload must never reach the serialized YAML/JSON form.
-        let yaml = serde_yaml::to_string(&stored).unwrap();
-        assert!(!yaml.contains("aGVsbG8="), "media data leaked into persisted form: {yaml}");
-        assert!(!yaml.contains("media"), "media field leaked into persisted form: {yaml}");
-
-        let restored = stored.to_aisdk_message();
-        match restored {
-            Message::User(u) => {
-                assert_eq!(u.content, "what is this?", "text content still round-trips");
-                assert!(u.media.is_empty(), "a restored session's media must always be empty");
-            }
-            _ => panic!("Expected User message"),
-        }
+        let yaml = serde_yaml::to_string(&StoredMessage::from(&msg)).unwrap();
+        let stored: StoredMessage = serde_yaml::from_str(&yaml).unwrap();
+        let Message::User(user) = stored.to_aisdk_message() else {
+            panic!("Expected User message")
+        };
+        assert_eq!(user.content, "what is this?");
+        assert_eq!(user.media.len(), 1);
+        assert_eq!(user.media[0].data, "aGVsbG8=");
+        assert_eq!(user.media[0].mime_type, "image/png");
     }
 
     #[test]

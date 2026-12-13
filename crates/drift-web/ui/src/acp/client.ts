@@ -1,3 +1,4 @@
+import { noAttachments, type AttachmentCapabilities, type AttachmentBlock } from "../lib/attachments";
 import type { ClientToolDefinition } from "../lib/tts";
 /**
  * The ACP client: the calls the UI makes, and routing of what the server sends.
@@ -150,6 +151,7 @@ export type ProviderSetInput =
 export class AcpClient {
   private readonly rpc: RpcConnection;
   supportsQueuePromotion = false;
+  attachmentCapabilities: AttachmentCapabilities = noAttachments;
 
   constructor(
     socket: Socket,
@@ -187,6 +189,8 @@ export class AcpClient {
     const meta = isRecord(capabilities._meta) ? capabilities._meta : {};
     const queue = meta["cc.leafai/sessionQueue"];
     this.supportsQueuePromotion = isRecord(queue) && queue.promote === "_cc.leafai/session/promote" && queue.progress === "_cc.leafai/session/queueProgress";
+    const prompt = isRecord(capabilities.promptCapabilities) ? capabilities.promptCapabilities : {};
+    this.attachmentCapabilities = { image: prompt.image === true, embeddedContext: prompt.embeddedContext === true };
   }
 
   async listSessions(): Promise<SessionSummary[]> {
@@ -210,9 +214,9 @@ export class AcpClient {
   }
 
   /** Sends a prompt and resolves when the turn ends. */
-  async prompt(sessionId: string, text: string, immediate = false, clientId?: string): Promise<StopReason> {
+  async prompt(sessionId: string, text: string, immediate = false, clientId?: string, attachments: readonly AttachmentBlock[] = []): Promise<StopReason> {
     const r = await this.rpc.request("session/prompt", {
-      sessionId, prompt: [{ type: "text", text }],
+      sessionId, prompt: [{ type: "text", text }, ...attachments],
       ...(clientId !== undefined ? { _meta: { "cc.leafai/queueRequest": clientId } } : immediate ? { _meta: { "cc.leafai/insert": true } } : {}),
     });
     return isRecord(r) && typeof r.stopReason === "string" ? r.stopReason : "end_turn";
