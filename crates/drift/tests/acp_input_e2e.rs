@@ -4,6 +4,10 @@
 //! result comes back as a message the model then answers, that `/task` lists and cancels it, and
 //! that it is killed when its session closes or the process ends.
 
+// All fixtures launch POSIX shell commands; process-tree checks additionally
+// use Unix signals and kill(1). Keep this suite on its supported platforms.
+#![cfg(unix)]
+
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -174,7 +178,6 @@ impl Client {
     }
 }
 
-#[cfg(unix)]
 fn signal(c: &Client, name: &str) {
     let pid = c.child.id().expect("running");
     let status = std::process::Command::new("kill")
@@ -184,7 +187,6 @@ fn signal(c: &Client, name: &str) {
     assert!(status.success());
 }
 
-#[cfg(unix)]
 fn alive(pid: i32) -> bool {
     std::process::Command::new("kill")
         .args(["-0", &pid.to_string()])
@@ -394,7 +396,6 @@ async fn closing_the_session_kills_an_input_source() {
     wait_until("the input source to die", 10, || !alive(pid)).await;
 }
 
-#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_process_ending_kills_an_input_source() {
     for how in ["client closes the channel", "SIGTERM", "SIGINT"] {
