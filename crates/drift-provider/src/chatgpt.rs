@@ -45,13 +45,17 @@ pub(crate) struct ChatGptClient {
     pub https_proxy: Option<String>,
     pub custom_headers: std::collections::HashMap<String, String>,
     pub reasoning_effort: Option<String>,
+    pub(crate) thinking_profile: Option<crate::thinking::ThinkingProfile>,
 }
 
 impl ChatGptClient {
     pub fn new(base_url: String, model: String, auth_json_path: PathBuf) -> Self {
+        let thinking_profile =
+            crate::thinking::profile(&crate::DriftProviderConfig::new("openai-chatgpt", &model));
         Self {
             base_url,
             model,
+            thinking_profile,
             auth_json_path,
             http_proxy: None,
             https_proxy: None,
@@ -266,8 +270,9 @@ impl ChatGptClient {
             tools,
             tool_choice: "auto".to_string(),
             parallel_tool_calls: true,
-            reasoning: crate::session_reasoning_effort()
-                .or_else(|| self.reasoning_effort.clone())
+            reasoning: self
+                .thinking_profile
+                .and_then(|profile| profile.selected(self.reasoning_effort.as_deref()))
                 .map(|effort| ReasoningParams { effort }),
             store: false,
             include: vec!["reasoning.encrypted_content".to_string()],

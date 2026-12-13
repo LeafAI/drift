@@ -4047,7 +4047,8 @@ impl AcpServer {
     const SYSTEM_PROMPT_CONFIG_ID: &str = "system_prompt";
 
     const THINKING_CONFIG_ID: &str = "reasoning_effort";
-    const THINKING_LEVELS: &[&str] = &["default", "minimal", "low", "medium", "high", "xhigh"];
+    const THINKING_LEVELS: &[&str] =
+        &["default", "none", "on", "minimal", "low", "medium", "high", "xhigh", "max"];
 
     pub(crate) async fn thinking_option(
         state: &ServerState,
@@ -4057,16 +4058,18 @@ impl AcpServer {
             Some(over) => Some(over.config.clone()),
             None => state.provider_config.clone(),
         }?;
-        if config.provider_type != "openai-chatgpt" {
+        let levels = config.thinking_levels();
+        if levels.is_empty() {
             return None;
         }
         let value = state
             .session_manager
             .session_config_option(session_id, Self::THINKING_CONFIG_ID)
             .await
+            .filter(|value| levels.contains(&value.as_str()))
             .unwrap_or_else(|| "default".into());
         Some(
-            serde_json::json!({"id":Self::THINKING_CONFIG_ID,"name":"Thinking level","category":"thought_level","type":"select","currentValue":value,"options":Self::THINKING_LEVELS,"providerDefault":config.reasoning_effort}),
+            serde_json::json!({"id":Self::THINKING_CONFIG_ID,"name":"Thinking level","category":"thought_level","type":"select","currentValue":value,"options":levels,"providerDefault":config.reasoning_effort}),
         )
     }
 
@@ -4100,16 +4103,20 @@ impl AcpServer {
             .unwrap_or_default();
 
         if config_id == Self::THINKING_CONFIG_ID {
-            if !Self::THINKING_LEVELS.contains(&value.as_str()) {
-                let _ = responder.respond_with_error(
-                    AcpError::invalid_params().data("unsupported thinking level"),
-                );
-                return;
-            }
-            if Self::thinking_option(&state, &session_id).await.is_none() {
+            let Some(option) = Self::thinking_option(&state, &session_id).await else {
                 let _ = responder.respond_with_error(
                     AcpError::invalid_params()
-                        .data("thinking level is not supported by the active provider"),
+                        .data("thinking level is not supported by the active model"),
+                );
+                return;
+            };
+            if !option["options"]
+                .as_array()
+                .is_some_and(|options| options.iter().any(|level| level.as_str() == Some(&value)))
+            {
+                let _ = responder.respond_with_error(
+                    AcpError::invalid_params()
+                        .data("unsupported thinking level for the active model"),
                 );
                 return;
             }

@@ -283,7 +283,7 @@ export function App({ controller }: { controller: Controller }) {
                   <span>Thinking</span>
                   <select aria-label="Thinking level" value={session.thinkingLevel.currentValue}
                     disabled={!connected || session.busy} onChange={e => void controller.setThinkingLevel(session.id, e.target.value)}>
-                    {session.thinkingLevel.options.map(value => <option key={value} value={value}>{value === "default" ? "Default" : value === "xhigh" ? "Extra high" : value[0]!.toUpperCase() + value.slice(1)}</option>)}
+                    {session.thinkingLevel.options.map(value => <option key={value} value={value}>{value === "default" ? "Default" : value === "none" ? "Off" : value === "on" ? "On" : value === "xhigh" ? "Extra high" : value[0]!.toUpperCase() + value.slice(1)}</option>)}
                   </select>
                 </label>
               )}
