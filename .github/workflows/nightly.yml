@@ -17,9 +17,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - target: x86_64-unknown-linux-gnu
+          - target: x86_64-unknown-linux-musl
             os: ubuntu-latest
-          - target: aarch64-unknown-linux-gnu
+          - target: aarch64-unknown-linux-musl
             os: ubuntu-24.04-arm
     runs-on: ${{ matrix.os }}
     steps:
@@ -40,7 +40,7 @@ jobs:
         # needs to resolve real runtime library dependencies (e.g. libc, libssl)
         # into the package's control file — without it the .deb builds but
         # silently declares no dependencies at all.
-        run: sudo apt-get update && sudo apt-get install -y pkg-config libssl-dev dpkg-dev
+        run: sudo apt-get update && sudo apt-get install -y musl-tools pkg-config dpkg-dev
 
       # taiki-e/install-action's cargo-deb manifest only ships x86_64-linux
       # prebuilt binaries (no aarch64), so it can't cover both matrix
