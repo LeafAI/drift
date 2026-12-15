@@ -1,0 +1,58 @@
+name: Windows installers
+
+on:
+  workflow_call:
+  pull_request:
+    paths:
+      - 'packaging/windows/**'
+      - 'Makefile'
+      - '.github/workflows/windows-installers.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    container: debian:trixie-slim
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install packaging tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends make file mono-mcs wixl msitools nsis unzip
+      - uses: actions/download-artifact@v4
+        if: github.event_name != 'pull_request'
+        with:
+          name: drift-release-x86_64-pc-windows-msvc
+          path: input
+      - name: Package the nightly executable or a small PR test process
+        run: |
+          if [ "${{ github.event_name }}" = pull_request ]; then
+            echo 'class Probe { static void Main() { System.Threading.Thread.Sleep(-1); } }' > probe.cs
+            mcs -platform:x64 -out:drift.exe probe.cs
+          else
+            unzip 'input/*.zip' drift.exe
+          fi
+          make exe WINDOWS_BIN=drift.exe OUT_DIR=dist
+          cd dist
+          for file in *.msi *.exe; do sha256sum "$file" > "$file.sha256"; done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: drift-release-windows-installers
+          path: dist/*
+          retention-days: 2
+
+  test:
+    needs: package
+    runs-on: windows-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: drift-release-windows-installers
+          path: dist
+      - name: Install, kill, verify restart and uninstall
+        shell: pwsh
+        run: ./packaging/windows/test.ps1

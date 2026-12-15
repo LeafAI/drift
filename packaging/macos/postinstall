@@ -1,0 +1,18 @@
+#!/bin/sh
+set -eu
+
+# Never load a job from an installation targeting another volume.
+[ "${3:-/}" = / ] || exit 0
+
+# With nobody signed in, launchd will pick up the agent at the next GUI login.
+uid=$(/usr/bin/stat -f %u /dev/console)
+[ "$uid" -ne 0 ] || exit 0
+domain="gui/$uid"
+/bin/launchctl print "$domain" >/dev/null 2>&1 || exit 0
+
+# Reload the definition on upgrade. Only manage the package's own job.
+label=com.leafai.drift
+if /bin/launchctl print "$domain/$label" >/dev/null 2>&1; then
+    /bin/launchctl bootout "$domain/$label"
+fi
+/bin/launchctl bootstrap "$domain" "/Library/LaunchAgents/$label.plist"

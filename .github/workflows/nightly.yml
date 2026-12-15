@@ -36,18 +36,7 @@ jobs:
           key: ${{ matrix.target }}
 
       - name: Install build dependencies
-        # dpkg-dev provides dpkg-shlibdeps, which cargo-deb's `depends = "$auto"`
-        # needs to resolve real runtime library dependencies (e.g. libc, libssl)
-        # into the package's control file — without it the .deb builds but
-        # silently declares no dependencies at all.
-        run: sudo apt-get update && sudo apt-get install -y musl-tools pkg-config dpkg-dev
-
-      # taiki-e/install-action's cargo-deb manifest only ships x86_64-linux
-      # prebuilt binaries (no aarch64), so it can't cover both matrix
-      # entries — install from source instead, which works identically on
-      # both architectures.
-      - name: Install cargo-deb
-        run: cargo install cargo-deb --locked
+        run: sudo apt-get update && sudo apt-get install -y musl-tools pkg-config dpkg-dev rpm cpio file
 
       - name: Build release binary
         run: cargo build --locked --release -p drift --features "$DRIFT_RELEASE_FEATURES" --target ${{ matrix.target }}
@@ -55,16 +44,12 @@ jobs:
       - name: Verify embedded website and OAuth
         run: python3 scripts/smoke-nightly-web.py target/${{ matrix.target }}/release/drift
 
-      - name: Build .deb package
+      - name: Build and verify Debian and RPM packages
         run: |
-          cargo deb -p drift --no-build --features "$DRIFT_RELEASE_FEATURES" --target ${{ matrix.target }} \
-            --deb-version "0.1.0~nightly.$(date -u +%Y%m%d)+${GITHUB_SHA::7}"
-
-      - name: Verify Debian package contains the website-enabled binary
-        run: |
-          mkdir -p "$RUNNER_TEMP/drift-deb-smoke"
-          dpkg-deb -x target/debian/*.deb "$RUNNER_TEMP/drift-deb-smoke"
-          python3 scripts/smoke-nightly-web.py "$RUNNER_TEMP/drift-deb-smoke/usr/bin/drift"
+          make linux-test LINUX_BIN="target/${{ matrix.target }}/release/drift" OUT_DIR=dist \
+            NIGHTLY="$(date -u +%Y%m%d%H%M).${GITHUB_SHA::7}"
+          cd dist
+          for file in *.deb *.rpm; do sha256sum "$file" > "$file.sha256"; done
 
       - name: Package release tarball
         run: |
@@ -74,7 +59,6 @@ jobs:
           tar -C dist/pkg -czf "dist/drift-nightly-${{ matrix.target }}.tar.gz" drift LICENSE README.md SKILL.md
           (cd dist && sha256sum "drift-nightly-${{ matrix.target }}.tar.gz" > "drift-nightly-${{ matrix.target }}.tar.gz.sha256")
           rm -rf dist/pkg
-          cp target/debian/*.deb dist/
 
       - uses: actions/upload-artifact@v4
         with:
@@ -170,8 +154,12 @@ jobs:
           path: dist/*
           retention-days: 2
 
+  windows-installers:
+    needs: build-windows
+    uses: ./.github/workflows/windows-installers.yml
+
   publish:
-    needs: [build, build-macos, build-windows]
+    needs: [build, build-macos, build-windows, windows-installers]
     if: github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
@@ -195,6 +183,6 @@ jobs:
           gh release delete nightly-latest --yes --cleanup-tag || true
           gh release create nightly-latest dist/* \
             --title "Nightly build ($(date -u +%Y-%m-%d))" \
-            --notes "Automated nightly binaries (.tar.gz for Linux/macOS, .zip for Windows, and .deb for Debian/Ubuntu) with embedded Web UI and OAuth 2.0/password sign-in from commit ${GITHUB_SHA}. This release is replaced daily — only the latest nightly build is kept." \
+            --notes "Automated nightly binaries (.tar.gz for Linux/macOS, .zip, portable .exe, setup .exe and .msi for Windows, .deb for Debian/Ubuntu and .rpm for Red Hat) with embedded Web UI and OAuth 2.0/password sign-in from commit ${GITHUB_SHA}. This release is replaced daily — only the latest nightly build is kept." \
             --prerelease \
             --target "${GITHUB_SHA}"
