@@ -116,6 +116,8 @@ export interface ReadFileResult {
   readonly truncated: boolean;
   readonly size: number;
   readonly content: string | null;
+  readonly mimeType?: string;
+  readonly encoding?: "utf8" | "base64";
 }
 
 export interface ActiveProviderInfo {
@@ -309,12 +311,16 @@ export class AcpClient {
   async readFile(sessionId: string, path: string): Promise<ReadFileResult> {
     const r = await this.rpc.request("workspace/read_file", { sessionId, path });
     if (!isRecord(r)) throw new Error("malformed workspace/read_file response");
+    const mimeType = typeof r.mimeType === "string" ? r.mimeType : undefined;
+    const encoding = r.encoding === "base64" || r.encoding === "utf8" ? r.encoding : undefined;
     return {
       path: typeof r.path === "string" ? r.path : path,
       binary: r.binary === true,
       truncated: r.truncated === true,
       size: typeof r.size === "number" ? r.size : 0,
       content: typeof r.content === "string" ? r.content : null,
+      ...(mimeType ? { mimeType } : {}),
+      ...(encoding ? { encoding } : {}),
     };
   }
 

@@ -6,6 +6,8 @@
 
 use std::path::{Component, Path, PathBuf};
 
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
+
 use agent_client_protocol::{Dispatch, Error as AcpError, UntypedMessage};
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt;
@@ -18,6 +20,7 @@ pub(crate) const WORKSPACE_READ_FILE_METHOD: &str = "workspace/read_file";
 
 const MAX_DIR_ENTRIES: usize = 1000;
 const MAX_READ_BYTES: usize = 512 * 1024;
+const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -63,6 +66,10 @@ struct ReadFileResult {
     truncated: bool,
     size: u64,
     content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mime_type: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    encoding: Option<&'static str>,
 }
 
 pub(crate) async fn handle_dispatch(state: &ServerState, message: Dispatch) -> bool {
@@ -122,7 +129,33 @@ fn validate_relative_path(raw: &str) -> Result<PathBuf, AcpError> {
     Ok(clean)
 }
 
+fn format_rel_components(p: &Path) -> String {
+    p.components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
 async fn resolve_within_root(root: &Path, rel: &str) -> Result<(PathBuf, String), AcpError> {
+    if rel.contains('\0') {
+        return Err(AcpError::invalid_params().data("path contains null byte"));
+    }
+    let p = Path::new(rel);
+    if p.is_absolute() {
+        if p.components().any(|c| matches!(c, Component::ParentDir)) {
+            return Err(AcpError::invalid_params().data("path escapes workspace"));
+        }
+        let canonical = tokio::fs::canonicalize(p)
+            .await
+            .map_err(|e| AcpError::invalid_params().data(format!("path not found: {e}")))?;
+        let rel_stripped = canonical
+            .strip_prefix(root)
+            .map_err(|_| AcpError::invalid_params().data("path escapes workspace"))?;
+        return Ok((canonical.clone(), format_rel_components(rel_stripped)));
+    }
     let clean = validate_relative_path(rel)?;
     let joined = if clean.as_os_str().is_empty() { root.to_path_buf() } else { root.join(&clean) };
     let canonical = tokio::fs::canonicalize(&joined)
@@ -131,15 +164,22 @@ async fn resolve_within_root(root: &Path, rel: &str) -> Result<(PathBuf, String)
     if !canonical.starts_with(root) {
         return Err(AcpError::invalid_params().data("path escapes workspace"));
     }
-    let norm = clean
-        .components()
-        .filter_map(|c| match c {
-            Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("/");
-    Ok((canonical, norm))
+    Ok((canonical, format_rel_components(&clean)))
+}
+
+fn image_mime_for_path(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        "bmp" => Some("image/bmp"),
+        "ico" => Some("image/x-icon"),
+        "avif" => Some("image/avif"),
+        "svg" => Some("image/svg+xml"),
+        _ => None,
+    }
 }
 
 async fn list_dir_inner(root: &Path, rel: &str) -> Result<ListDirResult, AcpError> {
@@ -195,7 +235,11 @@ async fn read_file_inner(root: &Path, rel: &str) -> Result<ReadFileResult, AcpEr
         return Err(AcpError::invalid_params().data("file path is required"));
     }
     let (target, norm) = resolve_within_root(root, rel).await?;
-    let meta = tokio::fs::metadata(&target)
+    read_file_at(&target, norm).await
+}
+
+async fn read_file_at(target: &Path, norm: String) -> Result<ReadFileResult, AcpError> {
+    let meta = tokio::fs::metadata(target)
         .await
         .map_err(|e| AcpError::invalid_params().data(format!("cannot stat file: {e}")))?;
     if !meta.is_file() {
@@ -203,7 +247,53 @@ async fn read_file_inner(root: &Path, rel: &str) -> Result<ReadFileResult, AcpEr
     }
 
     let size = meta.len();
-    let file = tokio::fs::File::open(&target)
+    let image_mime = image_mime_for_path(target);
+    if let Some(mime) = image_mime
+        && mime != "image/svg+xml"
+    {
+        if size > MAX_IMAGE_BYTES as u64 {
+            return Ok(ReadFileResult {
+                path: norm,
+                binary: true,
+                truncated: true,
+                size,
+                content: None,
+                mime_type: Some(mime),
+                encoding: None,
+            });
+        }
+        let mut buf = Vec::with_capacity(size as usize);
+        tokio::fs::File::open(target)
+            .await
+            .map_err(|e| AcpError::internal_error().data(format!("cannot open file: {e}")))?
+            .take((MAX_IMAGE_BYTES + 1) as u64)
+            .read_to_end(&mut buf)
+            .await
+            .map_err(|e| AcpError::internal_error().data(format!("cannot read file: {e}")))?;
+        let truncated = buf.len() > MAX_IMAGE_BYTES;
+        if truncated {
+            return Ok(ReadFileResult {
+                path: norm,
+                binary: true,
+                truncated: true,
+                size,
+                content: None,
+                mime_type: Some(mime),
+                encoding: None,
+            });
+        }
+        return Ok(ReadFileResult {
+            path: norm,
+            binary: true,
+            truncated: false,
+            size,
+            content: Some(BASE64_STANDARD.encode(&buf)),
+            mime_type: Some(mime),
+            encoding: Some("base64"),
+        });
+    }
+
+    let file = tokio::fs::File::open(target)
         .await
         .map_err(|e| AcpError::internal_error().data(format!("cannot open file: {e}")))?;
     let mut buf = Vec::with_capacity((size as usize).min(MAX_READ_BYTES + 1));
@@ -219,7 +309,15 @@ async fn read_file_inner(root: &Path, rel: &str) -> Result<ReadFileResult, AcpEr
 
     let is_binary = buf.iter().take(8192).any(|&b| b == 0);
     if is_binary {
-        return Ok(ReadFileResult { path: norm, binary: true, truncated, size, content: None });
+        return Ok(ReadFileResult {
+            path: norm,
+            binary: true,
+            truncated,
+            size,
+            content: None,
+            mime_type: image_mime,
+            encoding: None,
+        });
     }
 
     match String::from_utf8(buf) {
@@ -229,8 +327,18 @@ async fn read_file_inner(root: &Path, rel: &str) -> Result<ReadFileResult, AcpEr
             truncated,
             size,
             content: Some(content),
+            mime_type: image_mime,
+            encoding: Some("utf8"),
         }),
-        Err(_) => Ok(ReadFileResult { path: norm, binary: true, truncated, size, content: None }),
+        Err(_) => Ok(ReadFileResult {
+            path: norm,
+            binary: true,
+            truncated,
+            size,
+            content: None,
+            mime_type: image_mime,
+            encoding: None,
+        }),
     }
 }
 
@@ -249,6 +357,40 @@ async fn handle_list_dir(
     serde_json::to_value(res).map_err(|e| AcpError::internal_error().data(e.to_string()))
 }
 
+async fn resolve_session_changed_file(
+    state: &ServerState,
+    session_id: Option<&str>,
+    raw_path: &str,
+) -> Option<PathBuf> {
+    let sid = session_id?.trim();
+    if sid.is_empty() || raw_path.contains('\0') {
+        return None;
+    }
+    let req_path = Path::new(raw_path);
+    if !req_path.is_absolute() || req_path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return None;
+    }
+    let canonical = tokio::fs::canonicalize(req_path).await.ok()?;
+    let changes = state
+        .session_manager
+        .load_changes(&drift_core::SessionId(sid.to_string()))
+        .await;
+    for entry in changes {
+        let Some(recorded) = entry.get("path").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if recorded == raw_path {
+            return Some(canonical);
+        }
+        if let Ok(rec_canonical) = tokio::fs::canonicalize(recorded).await
+            && rec_canonical == canonical
+        {
+            return Some(canonical);
+        }
+    }
+    None
+}
+
 async fn handle_read_file(
     state: &ServerState,
     request: UntypedMessage,
@@ -256,7 +398,19 @@ async fn handle_read_file(
     let params: ReadFileParams = serde_json::from_value(request.params)
         .map_err(|e| AcpError::invalid_params().data(e.to_string()))?;
     let root = resolve_session_root(state, params.session_id.as_deref()).await?;
-    let res = read_file_inner(&root, &params.path).await?;
+    let res = match read_file_inner(&root, &params.path).await {
+        Ok(res) => res,
+        Err(err) => {
+            if let Some(target) =
+                resolve_session_changed_file(state, params.session_id.as_deref(), &params.path)
+                    .await
+            {
+                read_file_at(&target, params.path).await?
+            } else {
+                return Err(err);
+            }
+        }
+    };
     serde_json::to_value(res).map_err(|e| AcpError::internal_error().data(e.to_string()))
 }
 
@@ -312,5 +466,42 @@ mod tests {
         let bin = read_file_inner(&root, "blob.bin").await.unwrap();
         assert!(bin.binary);
         assert!(bin.content.is_none());
+        assert!(bin.mime_type.is_none());
+    }
+
+    #[tokio::test]
+    async fn read_file_accepts_absolute_path_within_workspace() {
+        let dir = tempdir().unwrap();
+        let root = tokio::fs::canonicalize(dir.path()).await.unwrap();
+        tokio::fs::create_dir_all(root.join("plans/case")).await.unwrap();
+        tokio::fs::write(root.join("plans/case/meeting.md"), b"# Notes\n").await.unwrap();
+
+        let abs = root.join("plans/case/meeting.md");
+        let res = read_file_inner(&root, abs.to_str().unwrap()).await.unwrap();
+        assert!(!res.binary);
+        assert_eq!(res.path, "plans/case/meeting.md");
+        assert_eq!(res.content.as_deref(), Some("# Notes\n"));
+    }
+
+    #[tokio::test]
+    async fn read_file_returns_base64_for_images_and_utf8_for_svg() {
+        let dir = tempdir().unwrap();
+        let root = tokio::fs::canonicalize(dir.path()).await.unwrap();
+        let png_bytes = [0x89u8, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00];
+        tokio::fs::write(root.join("shot.png"), &png_bytes).await.unwrap();
+        tokio::fs::write(root.join("icon.svg"), b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>").await.unwrap();
+
+        let png = read_file_inner(&root, "shot.png").await.unwrap();
+        assert!(png.binary);
+        assert!(!png.truncated);
+        assert_eq!(png.mime_type, Some("image/png"));
+        assert_eq!(png.encoding, Some("base64"));
+        assert_eq!(png.content.as_deref(), Some(BASE64_STANDARD.encode(png_bytes).as_str()));
+
+        let svg = read_file_inner(&root, "icon.svg").await.unwrap();
+        assert!(!svg.binary);
+        assert_eq!(svg.mime_type, Some("image/svg+xml"));
+        assert_eq!(svg.encoding, Some("utf8"));
+        assert!(svg.content.unwrap().contains("<svg"));
     }
 }
