@@ -371,10 +371,7 @@ async fn resolve_session_changed_file(
         return None;
     }
     let canonical = tokio::fs::canonicalize(req_path).await.ok()?;
-    let changes = state
-        .session_manager
-        .load_changes(&drift_core::SessionId(sid.to_string()))
-        .await;
+    let changes = state.session_manager.load_changes(&drift_core::SessionId(sid.to_string())).await;
     for entry in changes {
         let Some(recorded) = entry.get("path").and_then(|v| v.as_str()) else {
             continue;
@@ -489,7 +486,9 @@ mod tests {
         let root = tokio::fs::canonicalize(dir.path()).await.unwrap();
         let png_bytes = [0x89u8, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00];
         tokio::fs::write(root.join("shot.png"), &png_bytes).await.unwrap();
-        tokio::fs::write(root.join("icon.svg"), b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>").await.unwrap();
+        tokio::fs::write(root.join("icon.svg"), b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>")
+            .await
+            .unwrap();
 
         let png = read_file_inner(&root, "shot.png").await.unwrap();
         assert!(png.binary);
