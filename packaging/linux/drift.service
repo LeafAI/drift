@@ -1,0 +1,14 @@
+[Unit]
+Description=Drift ACP server
+ConditionUser=!root
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+WorkingDirectory=%h
+ExecStart=/usr/bin/drift acp --listen 127.0.0.1:8765 --stream
+Restart=always
+RestartSec=10s
+
+[Install]
+WantedBy=default.target

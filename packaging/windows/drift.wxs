@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="*" Name="Drift" Language="1033" Version="$(var.Version)"
+           Manufacturer="LeafAI" UpgradeCode="52AAED5C-AB95-4660-947E-592C3DC20D62">
+    <Package InstallerVersion="500" Compressed="yes" InstallScope="perUser"/>
+    <MajorUpgrade AllowSameVersionUpgrades="yes"
+                  DowngradeErrorMessage="A newer version of Drift is already installed."/>
+    <Media Id="1" Cabinet="drift.cab" EmbedCab="yes"/>
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="LocalAppDataFolder">
+        <Directory Id="INSTALLDIR" Name="Drift">
+          <Component Id="Agent" Guid="3F1BC756-2722-48F9-B840-C59B9010C224" Win64="yes">
+            <File Id="Drift" Source="drift.exe"/>
+            <File Id="Supervisor" Source="DriftAgent.exe"/>
+            <RegistryValue Root="HKCU" Key="Software\Microsoft\Windows\CurrentVersion\Run"
+                           Name="LeafAI.Drift" Type="string" Value="&quot;[#Supervisor]&quot;" KeyPath="yes"/>
+            <RemoveFolder Id="CleanDir" On="uninstall"/>
+          </Component>
+        </Directory>
+      </Directory>
+    </Directory>
+    <Feature Id="Main" Title="Drift" Level="1"><ComponentRef Id="Agent"/></Feature>
+    <CustomAction Id="StopDrift" FileKey="Supervisor" ExeCommand="--stop" Return="ignore"/>
+    <CustomAction Id="StartDrift" FileKey="Supervisor" ExeCommand="" Return="asyncNoWait"/>
+    <InstallExecuteSequence>
+      <Custom Action="StopDrift" Before="InstallValidate">Installed</Custom>
+      <Custom Action="StartDrift" After="InstallFinalize">NOT REMOVE</Custom>
+    </InstallExecuteSequence>
+  </Product>
+</Wix>

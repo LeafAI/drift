@@ -8,7 +8,7 @@ This guide covers prerequisites, Cargo feature flags, build/install commands, bu
 - **Git**: Required for fetching workspace git dependencies and for embedding `DRIFT_GIT_SHA` at build time (falls back to `unknown` if unavailable).
 - **Bun** *(only for `--features web`)*: Install from [bun.sh](https://bun.sh) if you want to bundle and embed the browser UI from `crates/drift-web/ui` (not needed for default builds or if `DRIFT_WEB_PREBUILT_DIST` is set).
 - **Chrome / Chromium** *(runtime, for `headless-browser`)*: Required at runtime when using `web_fetch` with `headless: true`.
-- **`cargo-deb`** *(optional)*: Required only if packaging a `.deb` archive.
+- **`cargo-deb`** *(optional)*: Only needed for the CLI-only `cargo deb` package.
 
 ---
 
@@ -73,6 +73,68 @@ Run all commands from the repository root. The workspace `[profile.release]` ena
   ```sh
   cargo deb -p drift
   ```
+
+---
+
+## Linux and Windows installers
+
+Build from the repository root on Linux. All targets use the release features
+`web,web-auth` plus Cargo defaults. Outputs go to `target/` or `OUT_DIR`.
+The installers start `drift acp --listen 127.0.0.1:8765 --stream` in the user's
+home directory and restart it after clean exits or crashes. Stop any previous
+listener before installing. Only one session at a time can own port 8765.
+
+### Debian and Red Hat
+
+Install Rust, Bun, musl development tools, make, file, binutils and the relevant
+packager (`dpkg-deb` or `rpmbuild`). On Debian/Ubuntu, the following builds both
+formats for the host architecture (x86-64 or ARM64) and checks the contents.
+
+```sh
+sudo apt-get install make file binutils musl-tools pkg-config dpkg-dev rpm cpio
+rustup target add "$(uname -m)-unknown-linux-musl"
+make deb rpm
+make linux-test
+```
+
+To reuse a static release executable, pass `LINUX_BIN=/path/to/drift`.
+The packages install `/usr/bin/drift` and a systemd user unit, enabled at login.
+On hosts supporting `systemctl --user --machine=user@.host`, the package also
+tries to reload active user sessions immediately. To start it manually or check
+logs, run these commands as the signed-in user.
+
+```sh
+systemctl --user daemon-reload
+systemctl --user restart drift.service
+journalctl --user -u drift.service
+```
+
+Use `systemctl --user mask --now drift.service` to opt out for one user.
+Use `systemctl --user unmask drift.service` to restore login startup.
+The packages leave `~/.drift` intact on removal.
+
+### Windows x64
+
+`make exe` and `make msi` produce all three files in one pass. The portable
+`drift-<version>-windows-x64.exe` runs the CLI directly. The `-setup.exe` embeds
+the same MSI as the standalone `.msi`. Choose one installer. Both install to
+`%LOCALAPPDATA%\Drift` for the current user and register a windowless .NET
+Framework supervisor in the user's Windows Run key. It restarts Drift after
+10 seconds. Uninstall through Installed apps to stop the supervisor and remove
+the login entry. The installers are unsigned.
+
+The nightly workflow builds Drift with MSVC on Windows, then packages it on
+Debian 13 using the following commands.
+
+```sh
+sudo apt-get install make file mono-mcs wixl msitools nsis
+make exe WINDOWS_BIN=/path/to/drift.exe
+```
+
+To cross-compile instead, install Rust, Bun, clang, lld, `cargo-xwin` and the
+`x86_64-pc-windows-msvc` Rust target, then run `make msi` without `WINDOWS_BIN`.
+The Windows runner tests both installers, login registration, process restart
+and removal. Pull requests use a small test executable. Nightlies use Drift.
 
 ---
 
