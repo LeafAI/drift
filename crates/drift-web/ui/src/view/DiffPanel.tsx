@@ -1,12 +1,22 @@
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import type { ListDirResult, ReadFileResult, WorkspaceEntry } from "../acp/client";
+import { RpcError } from "../acp/rpc";
 import { buildLedger, cumulativeDiff, displayPath, editDiff, splitPath, type FileEntry } from "../diff/ledger";
 import type { DiffResult, Fold, Line, Row } from "../diff/engine";
 import { highlightLine, languageFor } from "../diff/highlight";
 import { formatBytes, unavailableMessage } from "../diff/format";
 import { buildChangedIndex, closeFileTab, normalizeRelPath, openFileTab, type ActivePanelTab, type ChangedIndex } from "../diff/panel-tabs";
+import { isRasterImageKind, previewKindFor } from "../diff/preview";
 import type { SessionState } from "../store/model";
 import { t } from "../strings";
+import { FilePreview } from "./FilePreview";
+
+function formatRpcError(e: unknown): string {
+  if (e instanceof RpcError && typeof e.data === "string" && e.data.length > 0) {
+    return `${e.message}: ${e.data}`;
+  }
+  return e instanceof Error ? e.message : String(e);
+}
 
 /** The tool-call ids in transcript order, which is the order edits happened in. */
 function toolOrder(session: SessionState): string[] {
@@ -300,7 +310,8 @@ export function DiffPanel({
   const [dirs, setDirs] = useState<Record<string, DirCacheState>>({});
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [fileCache, setFileCache] = useState<Record<string, FileCacheState>>({});
-  const [fileViewMode, setFileViewMode] = useState<Record<string, "diff" | "source">>({});
+  const [fileViewMode, setFileViewMode] = useState<Record<string, "diff" | "preview" | "source">>({});
+  const [fullscreen, setFullscreen] = useState(false);
 
   // Reset per-session tabs and directory/file caches when switching sessions.
   useEffect(() => {
@@ -311,7 +322,17 @@ export function DiffPanel({
     setExpanded({});
     setFileCache({});
     setFileViewMode({});
+    setFullscreen(false);
   }, [session.id, base]);
+
+  useEffect(() => {
+    if (!fullscreen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setFullscreen(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [fullscreen]);
 
   const effectiveBase = workspaceRoot || base;
   const changedIndex = useMemo(() => buildChangedIndex(ledger.files, effectiveBase), [ledger.files, effectiveBase]);
@@ -352,7 +373,7 @@ export function DiffPanel({
           [dirPath]: {
             entries: prev[dirPath]?.entries ?? [],
             loading: false,
-            error: e instanceof Error ? e.message : String(e),
+            error: formatRpcError(e),
             truncated: false,
           },
         }));
@@ -374,7 +395,7 @@ export function DiffPanel({
       } catch (e) {
         setFileCache((prev) => ({
           ...prev,
-          [relPath]: { loading: false, error: e instanceof Error ? e.message : String(e) },
+          [relPath]: { loading: false, error: formatRpcError(e) },
         }));
       }
     },
@@ -388,13 +409,15 @@ export function DiffPanel({
     }
   }, [activeTab.kind, dirs, loadDir]);
 
-  // Load file content when viewing an unchanged file or switching a changed file to Source view.
+  // Load file content when viewing an unchanged file or switching a changed file to Source/Preview view.
   useEffect(() => {
     if (activeTab.kind !== "file") return;
     const path = activeTab.path;
     const hasDiff = changedIndex.byPath.has(path);
-    const mode = fileViewMode[path] ?? (hasDiff ? "diff" : "source");
-    if (mode === "source" && !fileCache[path] && onReadFile) {
+    const kind = previewKindFor(path);
+    const defaultMode = hasDiff ? "diff" : kind ? "preview" : "source";
+    const mode = fileViewMode[path] ?? defaultMode;
+    if ((mode === "source" || mode === "preview") && !fileCache[path] && onReadFile) {
       void loadFile(path);
     }
   }, [activeTab, changedIndex, fileViewMode, fileCache, loadFile, onReadFile]);
@@ -440,8 +463,8 @@ export function DiffPanel({
   const activeFilePath = activeTab.kind === "file" ? activeTab.path : null;
 
   return (
-    <aside className="changes" aria-label={t.changes}>
-      {resizer}
+    <aside className={fullscreen ? "changes fullscreen" : "changes"} aria-label={t.changes}>
+      {!fullscreen && resizer}
       <header className="ctop">
         <div className="ptabs" role="tablist" aria-label={t.changes}>
           <button
@@ -492,6 +515,22 @@ export function DiffPanel({
             );
           })}
         </div>
+        <button
+          type="button"
+          className="panel-expand"
+          aria-label={fullscreen ? t.exitFullscreen : t.enterFullscreen}
+          aria-pressed={fullscreen}
+          title={fullscreen ? t.exitFullscreen : t.enterFullscreen}
+          onClick={() => setFullscreen((f) => !f)}
+        >
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+            {fullscreen ? (
+              <path d="M4 14h6v6M20 10h-6V4M14 10l7-7M10 14l-7 7" />
+            ) : (
+              <path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7" />
+            )}
+          </svg>
+        </button>
         <button type="button" className="close" aria-label={t.closePanel} onClick={onClose}>×</button>
       </header>
 
@@ -563,6 +602,8 @@ export function DiffPanel({
             const path = activeTab.path;
             const changed = changedIndex.byPath.get(path);
             const cached = fileCache[path];
+            const kind = previewKindFor(path);
+            const raster = isRasterImageKind(kind);
             if (changed) {
               const mode = fileViewMode[path] ?? "diff";
               const toggle = onReadFile ? (
@@ -574,13 +615,24 @@ export function DiffPanel({
                   >
                     {t.diffView}
                   </button>
-                  <button
-                    type="button"
-                    className={mode === "source" ? "on" : undefined}
-                    onClick={() => setFileViewMode((prev) => ({ ...prev, [path]: "source" }))}
-                  >
-                    {t.sourceView}
-                  </button>
+                  {kind && (
+                    <button
+                      type="button"
+                      className={mode === "preview" ? "on" : undefined}
+                      onClick={() => setFileViewMode((prev) => ({ ...prev, [path]: "preview" }))}
+                    >
+                      {t.previewView}
+                    </button>
+                  )}
+                  {!raster && (
+                    <button
+                      type="button"
+                      className={mode === "source" ? "on" : undefined}
+                      onClick={() => setFileViewMode((prev) => ({ ...prev, [path]: "source" }))}
+                    >
+                      {t.sourceView}
+                    </button>
+                  )}
                 </div>
               ) : undefined;
               return (
@@ -590,7 +642,14 @@ export function DiffPanel({
                   base={effectiveBase}
                   modeToggle={toggle}
                   sourceView={
-                    mode === "source" ? (
+                    mode === "preview" ? (
+                      <FilePreview
+                        path={path}
+                        file={cached?.data}
+                        loading={cached?.loading ?? false}
+                        error={cached?.error}
+                      />
+                    ) : mode === "source" ? (
                       <SourceLines
                         path={path}
                         file={cached?.data}
@@ -603,18 +662,47 @@ export function DiffPanel({
               );
             }
             const { dir, name } = splitPath(path);
+            const mode = fileViewMode[path] ?? (kind ? "preview" : "source");
+            const toggle = kind && !raster ? (
+              <div className="view-mode">
+                <button
+                  type="button"
+                  className={mode === "preview" ? "on" : undefined}
+                  onClick={() => setFileViewMode((prev) => ({ ...prev, [path]: "preview" }))}
+                >
+                  {t.previewView}
+                </button>
+                <button
+                  type="button"
+                  className={mode === "source" ? "on" : undefined}
+                  onClick={() => setFileViewMode((prev) => ({ ...prev, [path]: "source" }))}
+                >
+                  {t.sourceView}
+                </button>
+              </div>
+            ) : undefined;
             return (
               <section className="file" data-path={path}>
                 <header>
                   <span className="fname">{name}</span>
                   <span className="fdir">{dir}</span>
+                  {toggle}
                 </header>
-                <SourceLines
-                  path={path}
-                  file={cached?.data}
-                  loading={cached?.loading ?? false}
-                  error={cached?.error}
-                />
+                {mode === "preview" ? (
+                  <FilePreview
+                    path={path}
+                    file={cached?.data}
+                    loading={cached?.loading ?? false}
+                    error={cached?.error}
+                  />
+                ) : (
+                  <SourceLines
+                    path={path}
+                    file={cached?.data}
+                    loading={cached?.loading ?? false}
+                    error={cached?.error}
+                  />
+                )}
               </section>
             );
           })()}
