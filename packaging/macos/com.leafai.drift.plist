@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.leafai.drift</string>
+    <key>LimitLoadToSessionType</key>
+    <string>Aqua</string>
+    <key>ProgramArguments</key>
+    <array>
+        <!-- launchd does not expand $HOME in WorkingDirectory. Replace the
+             shell with Drift so launchd manages and signals Drift directly. -->
+        <string>/bin/sh</string>
+        <string>-c</string>
+        <string>cd "$HOME" &amp;&amp; exec "$@"</string>
+        <string>drift</string>
+        <string>/usr/local/bin/drift</string>
+        <string>acp</string>
+        <string>--listen</string>
+        <string>127.0.0.1:8765</string>
+        <string>--stream</string>
+    </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    </dict>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>ThrottleInterval</key>
+    <integer>10</integer>
+    <key>ProcessType</key>
+    <string>Background</string>
+</dict>
+</plist>

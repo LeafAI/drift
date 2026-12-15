@@ -76,6 +76,43 @@ Run all commands from the repository root. The workspace `[profile.release]` ena
 
 ---
 
+## macOS installer and background service
+
+With the Xcode command line tools, Rust and Bun installed, run `make pkg` on
+macOS. It builds a native release with the nightly features (`web,web-auth`
+plus defaults) and writes an unsigned installer to
+`target/drift-<version>-macos-<arch>.pkg`. Run `make pkg-test` as the console
+user to build and test the package with Python 3, a temporary home, and a
+separate loopback port. The test leaves the installed service alone.
+
+Before opening the package, stop any manually started listener on port 8765.
+Installer requires administrator privileges to install `/usr/local/bin/drift`
+and `/Library/LaunchAgents/com.leafai.drift.plist`. It loads or reloads the
+agent for the current GUI user. If nobody is signed in, it starts at login.
+
+The LaunchAgent runs the following command from the user's home directory,
+using their `~/.drift/config.yaml`. The installer leaves user settings intact.
+
+```sh
+/usr/local/bin/drift acp --listen 127.0.0.1:8765 --stream
+```
+
+Each GUI login loads the agent. Only one session at a time can bind the fixed
+port. At logout the agent stops. While logged in, launchd restarts Drift after
+both clean exits and crashes, throttling rapid starts to once per 10 seconds.
+
+```sh
+# Inspect the agent or restart it after changing configuration.
+launchctl print "gui/$(id -u)/com.leafai.drift"
+launchctl kickstart -k "gui/$(id -u)/com.leafai.drift"
+
+# Stop for this login session, then start again when ready.
+launchctl bootout "gui/$(id -u)/com.leafai.drift"
+launchctl bootstrap "gui/$(id -u)" /Library/LaunchAgents/com.leafai.drift.plist
+```
+
+---
+
 ## Build-Time Metadata & Environment Variables
 
 - **`DRIFT_GIT_SHA` & `DRIFT_BUILD_TIME`**: Automatically injected by `crates/drift/build.rs` using `git rev-parse --short HEAD` (or `unknown`) and the UTC build timestamp (`%Y-%m-%dT%H:%M:%SZ`).
