@@ -2222,6 +2222,7 @@ mod tests {
                 client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
                 client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
                 active_wakeups: Default::default(),
+                resolved_path: None,
                 provider_overrides: Default::default(),
                 config: Arc::new(crate::config::DriftConfig::default()),
             };
@@ -2293,6 +2294,7 @@ mod tests {
                 client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
                 client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
                 active_wakeups: Default::default(),
+                resolved_path: None,
                 provider_overrides: Default::default(),
                 config: Arc::new(crate::config::DriftConfig::default()),
             };
@@ -2449,6 +2451,7 @@ mod tests {
                 client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
                 client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
                 active_wakeups: Default::default(),
+                resolved_path: None,
                 provider_overrides: Default::default(),
                 config: Arc::new(crate::config::DriftConfig::default()),
             };
@@ -2595,6 +2598,7 @@ mod tests {
                 client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
                 client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
                 active_wakeups: Default::default(),
+                resolved_path: None,
                 provider_overrides: Default::default(),
                 config: Arc::new(crate::config::DriftConfig::default()),
             };
@@ -2722,6 +2726,7 @@ mod tests {
                 .await
                 .unwrap();
             let state = ServerState {
+                resolved_path: None,
                 provider_config: None,
                 max_generations_per_turn: None,
                 provider: Arc::new(Mutex::new(MockProvider::new(vec![])))
@@ -2950,6 +2955,7 @@ mod tests {
                 client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
                 client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
                 active_wakeups: Default::default(),
+                resolved_path: None,
                 provider_overrides: Default::default(),
                 config: Arc::new(crate::config::DriftConfig::default()),
             };

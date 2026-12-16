@@ -905,6 +905,7 @@ mod tests {
             session_dir: dir.to_path_buf(),
             cwd: dir.to_path_buf(),
             session_manager: None,
+            path_override: None,
         }
     }
 

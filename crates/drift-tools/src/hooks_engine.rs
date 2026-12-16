@@ -138,6 +138,18 @@ pub async fn run_hooks(
     matcher_value: &str,
     input: &serde_json::Value,
 ) -> HookOutcome {
+    run_hooks_with_path(config, event, matcher_value, input, None).await
+}
+
+/// Like [`run_hooks`], but applies an optional `PATH` override to each
+/// spawned hook subprocess when provided.
+pub async fn run_hooks_with_path(
+    config: &HooksConfig,
+    event: HookEvent,
+    matcher_value: &str,
+    input: &serde_json::Value,
+    path_override: Option<&std::ffi::OsStr>,
+) -> HookOutcome {
     let groups = config.groups_for(event);
     if groups.is_empty() {
         return HookOutcome::default();
@@ -157,8 +169,10 @@ pub async fn run_hooks(
             let command = handler.command.clone();
             let timeout = handler.timeout.map(Duration::from_secs).unwrap_or(DEFAULT_HOOK_TIMEOUT);
             let input_bytes = input_bytes.clone();
+            let path_override = path_override.map(std::ffi::OsStr::to_os_string);
             handles.push(tokio::spawn(async move {
-                let outcome = run_one_hook(&command, &input_bytes, timeout).await;
+                let outcome =
+                    run_one_hook(&command, &input_bytes, timeout, path_override.as_deref()).await;
                 SingleHookResult { command, outcome }
             }));
         }
@@ -188,16 +202,23 @@ pub async fn run_hooks(
 /// `args` support is deferred), writes `input` to its stdin, and classifies
 /// the result per the exit-code/JSON contract documented on
 /// [`RawHookOutcome`].
-async fn run_one_hook(command: &str, input: &[u8], timeout: Duration) -> RawHookOutcome {
-    let mut child = match Command::new("sh")
-        .arg("-c")
+async fn run_one_hook(
+    command: &str,
+    input: &[u8],
+    timeout: Duration,
+    path_override: Option<&std::ffi::OsStr>,
+) -> RawHookOutcome {
+    let mut cmd = Command::new("sh");
+    cmd.arg("-c")
         .arg(command)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-    {
+        .kill_on_drop(true);
+    if let Some(path) = path_override {
+        cmd.env("PATH", path);
+    }
+    let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(e) => return RawHookOutcome::SpawnFailed { error: e.to_string() },
     };

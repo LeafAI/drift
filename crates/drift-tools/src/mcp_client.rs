@@ -118,11 +118,16 @@ type McpServerEntry = (String, Arc<McpRunningService>);
 
 pub struct McpClientManager {
     servers: Mutex<Vec<McpServerEntry>>,
+    path_override: Option<std::ffi::OsString>,
 }
 
 impl McpClientManager {
     pub fn new() -> Self {
-        Self { servers: Mutex::new(Vec::new()) }
+        Self { servers: Mutex::new(Vec::new()), path_override: None }
+    }
+
+    pub fn with_path(path_override: Option<std::ffi::OsString>) -> Self {
+        Self { servers: Mutex::new(Vec::new()), path_override }
     }
 
     pub async fn server_count(&self) -> usize {
@@ -176,6 +181,9 @@ impl McpClientManager {
 
         let mut cmd = tokio::process::Command::new(command);
         cmd.args(args);
+        if let Some(ref path) = self.path_override {
+            cmd.env("PATH", path);
+        }
         let child = TokioChildProcess::new(cmd)?;
         let handler = DriftClientHandler;
         let running_service = handler.serve(child).await?;

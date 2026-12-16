@@ -892,7 +892,7 @@ async fn build_acp_server(
 
     let compaction = cfg.resolve_compaction(&provider_name);
 
-    let mcp_client_manager = McpClientManager::new();
+    let mcp_client_manager = McpClientManager::with_path(cfg.resolve_path());
     let permission_runtime = crate::acp_permission::PermissionRuntime::new(
         cfg.permission_mode(),
         cfg.classify_permission_set(),
@@ -1352,7 +1352,7 @@ async fn run_loops(args: LoopsArgs) -> Result<(), Box<dyn Error>> {
 
         let compaction = cfg.resolve_compaction(&provider_name);
 
-        let mcp_client_manager = McpClientManager::new();
+        let mcp_client_manager = McpClientManager::with_path(cfg.resolve_path());
         let permission_runtime = crate::acp_permission::PermissionRuntime::new(
             cfg.permission_mode(),
             cfg.classify_permission_set(),

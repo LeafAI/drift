@@ -3,8 +3,9 @@
 use drift_core::permissions::PermissionSet;
 use drift_provider::DriftProviderConfig;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
 
 const CONFIG_DIR: &str = ".drift";
 const CONFIG_FILE: &str = "config.yaml";
@@ -38,6 +39,9 @@ pub enum ConfigError {
          falling back to allow-all permissions)"
     )]
     Parse { path: PathBuf, source: serde_yaml::Error },
+
+    #[error("invalid config {path:?}: {message}")]
+    Validation { path: PathBuf, message: String },
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -70,6 +74,11 @@ pub struct DriftConfig {
     /// Applied via --profiles CLI flag; merged left-to-right.
     #[serde(default)]
     pub profiles: HashMap<String, ProfileConfig>,
+
+    /// Custom `PATH` entries applied to spawned subprocesses (`shell_exec`,
+    /// hooks, stdio MCP servers, and `!command` shell escapes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<PathConfig>,
 
     /// Tool permission policy. Absent → allow everything (backward compatible).
     #[serde(default)]
@@ -709,6 +718,43 @@ pub struct ProfileConfig {
     pub env: HashMap<String, String>,
 }
 
+/// Custom `PATH` configuration in `~/.drift/config.yaml`.
+///
+/// Accepts either a shorthand list of directories (prepended to `PATH`) or a
+/// structured mapping with `prepend`, `append`, and `replace`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum PathConfig {
+    /// Shorthand list: treated as `prepend`.
+    Prepend(Vec<String>),
+    /// Explicit `prepend` / `append` / `replace` controls.
+    Structured(PathConfigStructured),
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PathConfigStructured {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prepend: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub append: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replace: Option<Vec<String>>,
+}
+
+impl PathConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        if let Self::Structured(s) = self
+            && s.replace.is_some()
+            && (!s.prepend.is_empty() || !s.append.is_empty())
+        {
+            return Err("`path.replace` cannot be combined with `path.prepend` or `path.append`"
+                .to_string());
+        }
+        Ok(())
+    }
+}
+
 /// Prose vs. fixed-outline compaction summary. `Structured` asks the model for
 /// a fixed set of sections (primary intent, files/code touched, errors/fixes,
 /// pending tasks, etc.) so a compacted session stays actionable for
@@ -937,8 +983,88 @@ impl DriftConfig {
         }
         let contents = std::fs::read_to_string(path)
             .map_err(|source| ConfigError::Read { path: path.to_path_buf(), source })?;
-        serde_yaml::from_str(&contents)
-            .map_err(|source| ConfigError::Parse { path: path.to_path_buf(), source })
+        let cfg: Self = serde_yaml::from_str(&contents)
+            .map_err(|source| ConfigError::Parse { path: path.to_path_buf(), source })?;
+        if let Some(ref p) = cfg.path {
+            p.validate()
+                .map_err(|message| ConfigError::Validation { path: path.to_path_buf(), message })?;
+        }
+        Ok(cfg)
+    }
+
+    /// Resolves `config.yaml`'s `path` setting against the current process
+    /// `PATH` and `HOME`. Returns `None` when no `path` customization is
+    /// configured.
+    pub fn resolve_path(&self) -> Option<OsString> {
+        let base = std::env::var_os("PATH");
+        let home = home_dir();
+        self.resolve_path_with(base.as_deref(), home.as_deref())
+    }
+
+    /// Pure/testable helper for [`Self::resolve_path`].
+    pub fn resolve_path_with(
+        &self,
+        base_path: Option<&OsStr>,
+        home: Option<&Path>,
+    ) -> Option<OsString> {
+        let cfg = self.path.as_ref()?;
+        let (prepend, append, replace): (&[String], &[String], Option<&[String]>) = match cfg {
+            PathConfig::Prepend(list) => (list.as_slice(), &[], None),
+            PathConfig::Structured(s) => {
+                (s.prepend.as_slice(), s.append.as_slice(), s.replace.as_deref())
+            }
+        };
+
+        let mut seen = HashSet::<PathBuf>::new();
+        let mut out = Vec::<PathBuf>::new();
+
+        let mut push_unique = |p: PathBuf, warn_if_missing: bool| {
+            if p.as_os_str().is_empty() {
+                return;
+            }
+            if warn_if_missing {
+                if p.is_relative() {
+                    tracing::warn!(path = %p.display(), "Configured PATH entry is relative");
+                } else if !p.exists() {
+                    tracing::warn!(path = %p.display(), "Configured PATH entry does not exist");
+                }
+            }
+            if seen.insert(p.clone()) {
+                out.push(p);
+            }
+        };
+
+        if let Some(replace_entries) = replace {
+            for entry in replace_entries {
+                if let Some(expanded) = expand_path_entry(entry, home) {
+                    push_unique(expanded, true);
+                }
+            }
+        } else {
+            for entry in prepend {
+                if let Some(expanded) = expand_path_entry(entry, home) {
+                    push_unique(expanded, true);
+                }
+            }
+            if let Some(base) = base_path {
+                for p in std::env::split_paths(base) {
+                    push_unique(p, false);
+                }
+            }
+            for entry in append {
+                if let Some(expanded) = expand_path_entry(entry, home) {
+                    push_unique(expanded, true);
+                }
+            }
+        }
+
+        match std::env::join_paths(out) {
+            Ok(joined) => Some(joined),
+            Err(err) => {
+                tracing::warn!("Failed to join configured PATH entries: {err}");
+                None
+            }
+        }
     }
 
     /// Builds the [`PermissionSet`] enforced on tool execution.
@@ -1297,6 +1423,25 @@ impl DriftConfig {
 fn config_path() -> PathBuf {
     let home = home_dir().unwrap_or_else(|| PathBuf::from("."));
     home.join(CONFIG_DIR).join(CONFIG_FILE)
+}
+
+fn expand_path_entry(entry: &str, home: Option<&Path>) -> Option<PathBuf> {
+    let trimmed = entry.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed == "~" || trimmed == "$HOME" || trimmed == "${HOME}" {
+        return Some(home.map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from(trimmed)));
+    }
+    for prefix in ["~/", "~\\", "$HOME/", "$HOME\\", "${HOME}/", "${HOME}\\"] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            return Some(match home {
+                Some(h) => h.join(rest),
+                None => PathBuf::from(trimmed),
+            });
+        }
+    }
+    Some(PathBuf::from(trimmed))
 }
 
 fn home_dir() -> Option<PathBuf> {
@@ -2390,5 +2535,84 @@ profiles:
         let (hp, _hsp, _env) =
             cfg.resolve_provider_profiles("openai", &["cn".into()]).expect("should resolve");
         assert_eq!(hp.as_deref(), Some("http://127.0.0.1:7890"));
+    }
+
+    #[test]
+    fn test_path_config_shorthand_prepend_and_home_expansion() {
+        let yaml = r#"
+path:
+  - ~/.cargo/bin
+  - $HOME/.local/bin
+  - ${HOME}/.bun/bin
+  - /usr/bin
+"#;
+        let cfg: DriftConfig = serde_yaml::from_str(yaml).unwrap();
+        let base = std::env::join_paths(["/usr/bin", "/bin"]).unwrap();
+        let resolved = cfg.resolve_path_with(Some(&base), Some(Path::new("/Users/alice"))).unwrap();
+        let parts: Vec<PathBuf> = std::env::split_paths(&resolved).collect();
+        assert_eq!(
+            parts,
+            vec![
+                PathBuf::from("/Users/alice/.cargo/bin"),
+                PathBuf::from("/Users/alice/.local/bin"),
+                PathBuf::from("/Users/alice/.bun/bin"),
+                PathBuf::from("/usr/bin"),
+                PathBuf::from("/bin"),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_path_config_structured_prepend_and_append() {
+        let yaml = r#"
+path:
+  prepend:
+    - /opt/first/bin
+  append:
+    - /opt/last/bin
+"#;
+        let cfg: DriftConfig = serde_yaml::from_str(yaml).unwrap();
+        let base = std::env::join_paths(["/usr/bin", "/bin"]).unwrap();
+        let resolved = cfg.resolve_path_with(Some(&base), None).unwrap();
+        let parts: Vec<PathBuf> = std::env::split_paths(&resolved).collect();
+        assert_eq!(
+            parts,
+            vec![
+                PathBuf::from("/opt/first/bin"),
+                PathBuf::from("/usr/bin"),
+                PathBuf::from("/bin"),
+                PathBuf::from("/opt/last/bin"),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_path_config_replace_ignores_base_path() {
+        let yaml = r#"
+path:
+  replace:
+    - ~/.local/bin
+    - /usr/bin
+"#;
+        let cfg: DriftConfig = serde_yaml::from_str(yaml).unwrap();
+        let base = std::env::join_paths(["/should/not/appear"]).unwrap();
+        let resolved = cfg.resolve_path_with(Some(&base), Some(Path::new("/home/bob"))).unwrap();
+        let parts: Vec<PathBuf> = std::env::split_paths(&resolved).collect();
+        assert_eq!(
+            parts,
+            vec![PathBuf::from("/home/bob/.local/bin"), PathBuf::from("/usr/bin")]
+        );
+    }
+
+    #[test]
+    fn test_path_config_rejects_replace_with_prepend_or_append() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            tmp.path(),
+            "path:\n  replace: [/usr/bin]\n  prepend: [/opt/bin]\n",
+        )
+        .unwrap();
+        let err = DriftConfig::load_from(tmp.path()).unwrap_err();
+        assert!(matches!(err, ConfigError::Validation { .. }), "got: {err}");
     }
 }
