@@ -49,6 +49,7 @@ export interface QueuedPrompt {
   readonly text: string;
   readonly requestId: string | null;
   readonly promoting?: boolean;
+  readonly removing?: boolean;
 }
 
 export interface SessionState {
@@ -296,6 +297,14 @@ export function setPromoting(app: AppState, id: string, requestId: string, promo
     if (!entry) return q;
     const updated = { ...entry, promoting };
     return promoted ? [updated, ...q.filter(p => p !== entry)] : q.map(p => p === entry ? updated : p);
+  });
+}
+
+export function setRemoving(app: AppState, id: string, requestId: string, removing: boolean, removed = false): AppState {
+  return updateQueued(app, id, q => {
+    const entry = q.find(p => p.requestId === requestId);
+    if (!entry) return q;
+    return removed ? q.filter(p => p !== entry) : q.map(p => p === entry ? { ...entry, removing } : p);
   });
 }
 

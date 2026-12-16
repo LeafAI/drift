@@ -580,6 +580,9 @@ body.resizing { cursor: col-resize; user-select: none; }
 .promote-prompt { display:grid; place-items:center; flex-shrink:0; width:44px; height:44px; border:1px solid var(--line); border-radius:10px; background:var(--elevated); color:var(--accent); }
 .promote-prompt:hover:not(:disabled) { background:var(--accent-soft); border-color:var(--accent); }
 .promote-prompt:disabled { opacity:.5; cursor:default; }
+.remove-queued { display:grid; place-items:center; flex-shrink:0; width:44px; height:44px; border:1px solid var(--line); border-radius:10px; background:var(--elevated); color:var(--muted); }
+.remove-queued:hover:not(:disabled) { background:color-mix(in srgb, var(--bad) 12%, transparent); border-color:var(--bad); color:var(--bad); }
+.remove-queued:disabled { opacity:.5; cursor:default; }
 
 /* Thinking-level control in the existing adaptive composer. */
 .composer-thinking { display: inline-flex; align-items: center; min-width: 0; }

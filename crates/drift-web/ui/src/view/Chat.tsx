@@ -85,7 +85,7 @@ function ToolGroup({ tools }: { tools: readonly ToolRecord[] }) {
   );
 }
 
-export function Chat({ session, onStop, onPromote, connected = true }: { session: SessionState; onStop?: () => void; onPromote?: (requestId: string) => void; connected?: boolean }) {
+export function Chat({ session, onStop, onPromote, onRemoveQueued, connected = true }: { session: SessionState; onStop?: () => void; onPromote?: (requestId: string) => void; onRemoveQueued?: (requestId: string) => void; connected?: boolean }) {
   const end = useRef<HTMLDivElement>(null);
   const stuck = useRef(true);
   const scroller = useRef<HTMLDivElement>(null);
@@ -151,10 +151,21 @@ export function Chat({ session, onStop, onPromote, connected = true }: { session
             <div className="queued-prompt" key={p.clientId}>
               <div className="queued-text"><span className="queued-label">{p.requestId ? "Queued" : "Sending…"}</span><div>{p.text}</div></div>
               {p.requestId && onPromote && <button type="button" className="promote-prompt" aria-label={t.sendImmediately}
-                title={t.sendImmediatelyHint} disabled={!connected || p.promoting}
+                title={t.sendImmediatelyHint} disabled={!connected || p.promoting || p.removing}
                 onClick={() => onPromote(p.requestId!)}>
                 <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                   <path d="m13 2-9 12h7l-1 8 10-12h-7l1-8z"/>
+                </svg>
+              </button>}
+              {p.requestId && onRemoveQueued && <button type="button" className="remove-queued" aria-label={t.removeQueued}
+                title={t.removeQueuedHint} disabled={!connected || p.promoting || p.removing}
+                onClick={() => onRemoveQueued(p.requestId!)}>
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <path d="M3 6h18"/>
+                  <path d="M8 6V4h8v2"/>
+                  <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/>
+                  <line x1="10" y1="11" x2="10" y2="17"/>
+                  <line x1="14" y1="11" x2="14" y2="17"/>
                 </svg>
               </button>}
             </div>

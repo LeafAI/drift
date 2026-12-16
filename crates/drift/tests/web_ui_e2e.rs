@@ -382,11 +382,14 @@ browser_test!(mobile_workspace_drawers_and_composer_fit_small_viewports, |chrome
         type_and_send(&tab,"SLOW_PROMOTION_TEST");
         wait_for(&tab,"active slow turn","document.querySelector('.msg.user:last-of-type')?.textContent.includes('SLOW_PROMOTION_TEST') || Array.from(document.querySelectorAll('.msg.user')).some(e=>e.textContent.includes('SLOW_PROMOTION_TEST'))");
         type_and_send(&tab,"ordinary pending");
+        type_and_send(&tab,"drop pending");
         type_and_send(&tab,"urgent pending");
-        wait_for(&tab,"two queued messages","document.querySelectorAll('.queued-prompt .promote-prompt:not([disabled])').length === 2");
+        wait_for(&tab,"three queued messages","document.querySelectorAll('.queued-prompt .promote-prompt:not([disabled])').length === 3 && document.querySelectorAll('.queued-prompt .remove-queued:not([disabled])').length === 3");
         assert_eq!(js(&tab,"document.querySelectorAll('.msg.user .bubble').length"),json!(2));
+        tab.wait_for_element(".queued-prompt:nth-child(2) .remove-queued").unwrap().click().unwrap();
+        wait_for(&tab,"deleted queued message disappears","document.querySelectorAll('.queued-prompt').length === 2 && !Array.from(document.querySelectorAll('.queued-prompt')).some(e=>e.textContent.includes('drop pending'))");
         tab.wait_for_element(".queued-prompt:last-child .promote-prompt").unwrap().click().unwrap();
-        wait_for(&tab,"both queued messages execute once in priority order","Array.from(document.querySelectorAll('.msg.user .bubble')).map(e=>e.textContent).slice(-2).join('|') === 'urgent pending|ordinary pending' && !document.querySelector('.queued-prompt') && !document.querySelector('.working')");
+        wait_for(&tab,"remaining queued messages execute once in priority order","Array.from(document.querySelectorAll('.msg.user .bubble')).map(e=>e.textContent).slice(-2).join('|') === 'urgent pending|ordinary pending' && !document.querySelector('.queued-prompt') && !document.querySelector('.working')");
         resize(1280.0,900.0);
         wait_for(&tab,"desktop layout restored","innerWidth > 900 && !!document.querySelector('.sidebar') && !!document.querySelector('.changes') && !document.querySelector('main').inert");
     }).await.unwrap();

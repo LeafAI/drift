@@ -342,7 +342,7 @@ export function App({ controller }: { controller: Controller }) {
               <ChangesToggle session={session} open={panelOpen} onToggle={() => setPanelOpen(!panelOpen)} />
               </div>
             </header>
-            <Chat key={`chat-${session.id}`} session={session} connected={connected} onStop={() => controller.stop(session.id)} onPromote={(id) => void controller.promotePrompt(session.id, id)} />
+            <Chat key={`chat-${session.id}`} session={session} connected={connected} onStop={() => controller.stop(session.id)} onPromote={(id) => void controller.promotePrompt(session.id, id)} onRemoveQueued={(id) => void controller.removeQueuedPrompt(session.id, id)} />
             <Composer
               key={`composer-${session.id}`}
               disabled={!connected || session.replaying}

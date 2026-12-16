@@ -39,7 +39,7 @@ class FakeServer {
     const s = this.sockets[idx]!;
     s.handlers.onOpen();
     await tick();
-    this.answer(s, "initialize", { protocolVersion: 1, ...(queuePromotion ? { agentCapabilities: { _meta: { "cc.leafai/sessionQueue": { promote: "_cc.leafai/session/promote", progress: "_cc.leafai/session/queueProgress" } } } } : {}) });
+    this.answer(s, "initialize", { protocolVersion: 1, ...(queuePromotion ? { agentCapabilities: { _meta: { "cc.leafai/sessionQueue": { promote: "_cc.leafai/session/promote", dequeue: "_cc.leafai/session/dequeue", progress: "_cc.leafai/session/queueProgress" } } } } : {}) });
     await tick();
     this.answer(s, "session/list", { sessions });
     await tick();
@@ -376,6 +376,48 @@ describe("prompting", () => {
     const count=server.last.sent.length;
     await c.promotePrompt("s1","p2");
     expect(server.last.sent.length).toBe(count);
+  });
+
+  test("removing a queued message dequeues it cleanly without running it or showing a stale notice", async () => {
+    const { c, server, state } = await ready(true);
+    const a = c.send("s1", "active");
+    const b = c.send("s1", "drop me");
+    const d = c.send("s1", "keep me");
+    await tick();
+    const reqs = server.last.sent.filter(m => m.method === "session/prompt");
+    const progress = (i: number, status: "queued" | "started") => server.push(server.last, "_cc.leafai/session/queueProgress", {
+      sessionId: "s1", client_id: reqs[i]!.params._meta["cc.leafai/queueRequest"], request_id: status === "queued" ? "p" + i : null, status,
+    });
+    progress(0, "queued"); progress(0, "started"); progress(1, "queued"); progress(2, "queued");
+    expect(state().app.open.s1!.queued?.map(p => p.text)).toEqual(["drop me", "keep me"]);
+
+    const removing = c.removeQueuedPrompt("s1", "p1");
+    await tick();
+    expect(server.last.sent.at(-1)).toMatchObject({ method: "_cc.leafai/session/dequeue", params: { sessionId: "s1", request_id: "p1" } });
+    expect(state().app.open.s1!.queued?.[0]?.removing).toBe(true);
+    server.answer(server.last, "_cc.leafai/session/dequeue", { removed: true, request_id: "p1" });
+    await removing;
+    expect(state().app.open.s1!.queued?.map(p => p.text)).toEqual(["keep me"]);
+
+    const finish = (i: number, stopReason: string) => server.last.handlers.onMessage(JSON.stringify({ id: reqs[i]!.id, result: { stopReason } }));
+    finish(1, "cancelled");
+    await b;
+    expect(state().notices.some(n => n.text.includes("removed before execution"))).toBe(false);
+
+    // A stale remove (message already started) notifies without clearing other state.
+    const stale = c.removeQueuedPrompt("s1", "p2");
+    await tick();
+    server.answer(server.last, "_cc.leafai/session/dequeue", { removed: false, request_id: "p2" });
+    await stale;
+    expect(state().notices.some(n => n.text.includes("no longer queued"))).toBe(true);
+
+    finish(0, "end_turn");
+    progress(2, "started");
+    finish(2, "end_turn");
+    await Promise.all([a, d]);
+    expect(state().app.open.s1!.queued).toEqual([]);
+    expect(state().app.open.s1!.items.map(i => i.kind === "user" ? i.text : i.kind)).toEqual(["active", "keep me"]);
+    expect(state().app.open.s1!.busy).toBe(false);
   });
 
   test("an empty or blank message sends nothing", async () => {
