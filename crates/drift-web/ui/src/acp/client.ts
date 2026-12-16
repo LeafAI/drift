@@ -153,6 +153,7 @@ export type ProviderSetInput =
 export class AcpClient {
   private readonly rpc: RpcConnection;
   supportsQueuePromotion = false;
+  supportsQueueDequeue = false;
   attachmentCapabilities: AttachmentCapabilities = noAttachments;
 
   constructor(
@@ -191,6 +192,7 @@ export class AcpClient {
     const meta = isRecord(capabilities._meta) ? capabilities._meta : {};
     const queue = meta["cc.leafai/sessionQueue"];
     this.supportsQueuePromotion = isRecord(queue) && queue.promote === "_cc.leafai/session/promote" && queue.progress === "_cc.leafai/session/queueProgress";
+    this.supportsQueueDequeue = isRecord(queue) && queue.dequeue === "_cc.leafai/session/dequeue" && queue.progress === "_cc.leafai/session/queueProgress";
     const prompt = isRecord(capabilities.promptCapabilities) ? capabilities.promptCapabilities : {};
     this.attachmentCapabilities = { image: prompt.image === true, embeddedContext: prompt.embeddedContext === true };
   }
@@ -227,6 +229,11 @@ export class AcpClient {
   async promotePrompt(sessionId: string, requestId: string): Promise<boolean> {
     const result = await this.rpc.request("_cc.leafai/session/promote", { sessionId, request_id: requestId });
     return isRecord(result) && result.promoted === true;
+  }
+
+  async dequeuePrompt(sessionId: string, requestId: string): Promise<boolean> {
+    const result = await this.rpc.request("_cc.leafai/session/dequeue", { sessionId, request_id: requestId });
+    return isRecord(result) && result.removed === true;
   }
 
   cancel(sessionId: string): void {

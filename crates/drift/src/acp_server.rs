@@ -124,6 +124,7 @@ pub(crate) const SESSION_REVOKED_METHOD: &str = "_cc.leafai/session/revoked";
 pub(crate) const SESSION_ATTACH_CAPABILITY: &str = "cc.leafai/sessionAttachment";
 pub(crate) const SESSION_ENQUEUE_METHOD: &str = "_cc.leafai/session/enqueue";
 pub(crate) const SESSION_PROMOTE_METHOD: &str = "_cc.leafai/session/promote";
+pub(crate) const SESSION_DEQUEUE_METHOD: &str = "_cc.leafai/session/dequeue";
 const SESSION_QUEUE_PROGRESS: &str = "_cc.leafai/session/queueProgress";
 pub(crate) const SESSION_QUEUE_CAPABILITY: &str = "cc.leafai/sessionQueue";
 
@@ -2453,6 +2454,10 @@ impl AcpServer {
                                         Self::handle_promote(&state, other, &epoch);
                                         return Ok(());
                                     }
+                                    if m == SESSION_DEQUEUE_METHOD {
+                                        Self::handle_dequeue(&state, other, &epoch);
+                                        return Ok(());
+                                    }
                                     if m == SESSION_ENQUEUE_METHOD {
                                         Self::handle_enqueue(&state, other, cx, epoch).await;
                                         return Ok(());
@@ -2613,7 +2618,7 @@ impl AcpServer {
                             serde_json::json!({"version":1,"attach":SESSION_ATTACH_METHOD,"detach":SESSION_DETACH_METHOD,"sharing":"opt-in"}),
                         ),(
                             SESSION_QUEUE_CAPABILITY.to_string(),
-                            serde_json::json!({"version":1,"enqueue":SESSION_ENQUEUE_METHOD,"discipline":"fifo","limit":64,"insert":"cc.leafai/insert","priorityReserve":1,"promote":SESSION_PROMOTE_METHOD,"progress":SESSION_QUEUE_PROGRESS}),
+                            serde_json::json!({"version":1,"enqueue":SESSION_ENQUEUE_METHOD,"discipline":"fifo","limit":64,"insert":"cc.leafai/insert","priorityReserve":1,"promote":SESSION_PROMOTE_METHOD,"dequeue":SESSION_DEQUEUE_METHOD,"progress":SESSION_QUEUE_PROGRESS}),
                         )])),
                 )
                 .meta(meta),
@@ -4508,6 +4513,28 @@ impl AcpServer {
             }
             let promoted = state.connections.prompts.promote(id, request_id);
             Ok(serde_json::json!({"promoted":promoted,"request_id":request_id}))
+        })();
+        let _ = responder.respond_with_result(result);
+    }
+
+    fn handle_dequeue(state: &ServerState, message: Dispatch, epoch: &ConnectionEpoch) {
+        let Dispatch::Request(request, responder) = message else { return };
+        let result = (|| {
+            let id = request
+                .params
+                .get("sessionId")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(AcpError::invalid_params)?;
+            let request_id = request
+                .params
+                .get("request_id")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(AcpError::invalid_params)?;
+            if epoch.is_peer() || !state.connections.permits(id, epoch) {
+                return Err(AcpError::new(-32602, "session not found or not accessible"));
+            }
+            let removed = state.connections.prompts.remove(id, request_id);
+            Ok(serde_json::json!({"removed":removed,"request_id":request_id}))
         })();
         let _ = responder.respond_with_result(result);
     }

@@ -16,6 +16,8 @@ export const t = {
   sendQueuedHint: "Queue this prompt (Enter)",
   sendImmediately: "Send immediately",
   sendImmediatelyHint: "Abort the current turn and insert this prompt at the head of the queue",
+  removeQueued: "Remove from queue",
+  removeQueuedHint: "Remove this queued message before it runs",
   stop: "Abort",
   thinking: "Thinking",
   usedTools: (n: number) => `Used ${n} ${n === 1 ? "tool" : "tools"}`,

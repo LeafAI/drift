@@ -16,7 +16,7 @@ import type { OpenSocket } from "../acp/socket";
 import type { PermissionResolved, SessionUpdate } from "../acp/types";
 import { endpointFor, type Endpoint, type Location } from "../lib/connection-url";
 import {
-  activateSession, addQueuedPrompt, queueProgress, removeQueuedPrompt, setPromoting, addLocalUserMessage, applyToSession, beginReplay, closeTab, emptyApp, endReplay,
+  activateSession, addQueuedPrompt, queueProgress, removeQueuedPrompt, setPromoting, setRemoving, addLocalUserMessage, applyToSession, beginReplay, closeTab, emptyApp, endReplay,
   openSession, removeSession, setBusy, setModes, setThinkingLevel, setSessionList, type AppState,
 } from "./model";
 import { createStore, type Store } from "./store";
@@ -598,7 +598,7 @@ export class Controller {
 
   async promotePrompt(id: string, requestId: string): Promise<void> {
     const entry = this.store.get().app.open[id]?.queued?.find(p => p.requestId === requestId);
-    if (!entry || entry.promoting) return;
+    if (!entry || entry.promoting || entry.removing) return;
     await this.guarded(async client => {
       this.setApp(app => setPromoting(app, id, requestId, true));
       try {
@@ -608,6 +608,23 @@ export class Controller {
         else this.addNotice("The message is no longer queued; the running turn was not interrupted.", "info");
       } finally {
         if (this.client === client) this.setApp(app => setPromoting(app, id, requestId, false));
+      }
+    });
+  }
+
+  async removeQueuedPrompt(id: string, requestId: string): Promise<void> {
+    const entry = this.store.get().app.open[id]?.queued?.find(p => p.requestId === requestId);
+    if (!entry || entry.promoting || entry.removing) return;
+    await this.guarded(async client => {
+      if (!client.supportsQueueDequeue) return;
+      this.setApp(app => setRemoving(app, id, requestId, true));
+      try {
+        const removed = await client.dequeuePrompt(id, requestId);
+        if (this.client !== client) return;
+        if (removed) this.setApp(app => setRemoving(app, id, requestId, false, true));
+        else this.addNotice("The message is no longer queued.", "info");
+      } finally {
+        if (this.client === client) this.setApp(app => setRemoving(app, id, requestId, false));
       }
     });
   }
