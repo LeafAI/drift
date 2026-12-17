@@ -37,10 +37,7 @@ fn main() {
 
     let pid = win["pid"].as_i64().unwrap();
     let window_id = win["window_id"].as_u64().unwrap();
-    println!(
-        "\nTarget window: id={window_id} pid={pid} owner={}",
-        win["owner_name"]
-    );
+    println!("\nTarget window: id={window_id} pid={pid} owner={}", win["owner_name"]);
 
     println!("\n=== window_tree (max_depth=2) ===");
     match WindowTreeTool.execute(&json!({ "pid": pid, "max_depth": 2 }), &ctx) {

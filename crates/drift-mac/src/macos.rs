@@ -4,11 +4,10 @@ use std::ffi::c_void;
 
 use accessibility_sys::{
     AXError, AXUIElementCopyAttributeValue, AXUIElementCreateApplication,
-    AXUIElementCreateSystemWide, AXUIElementPerformAction, AXUIElementRef,
-    AXValueGetValue, AXValueRef, kAXChildrenAttribute, kAXEnabledAttribute, kAXErrorSuccess,
-    kAXFocusedAttribute, kAXPositionAttribute, kAXPressAction, kAXRoleAttribute,
-    kAXSizeAttribute, kAXTitleAttribute, kAXValueAttribute, kAXValueTypeCGPoint,
-    kAXValueTypeCGSize,
+    AXUIElementCreateSystemWide, AXUIElementPerformAction, AXUIElementRef, AXValueGetValue,
+    AXValueRef, kAXChildrenAttribute, kAXEnabledAttribute, kAXErrorSuccess, kAXFocusedAttribute,
+    kAXPositionAttribute, kAXPressAction, kAXRoleAttribute, kAXSizeAttribute, kAXTitleAttribute,
+    kAXValueAttribute, kAXValueTypeCGPoint, kAXValueTypeCGSize,
 };
 use core_foundation::array::{CFArray, CFArrayRef};
 use core_foundation::base::{CFRelease, CFTypeRef, TCFType};
@@ -20,9 +19,7 @@ use core_graphics::display::{
     CGPoint, CGSize, CGWindowListCopyWindowInfo, kCGNullWindowID,
     kCGWindowListExcludeDesktopElements, kCGWindowListOptionOnScreenOnly,
 };
-use core_graphics::event::{
-    CGEvent, CGEventTapLocation, CGEventType, CGMouseButton,
-};
+use core_graphics::event::{CGEvent, CGEventTapLocation, CGEventType, CGMouseButton};
 use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
 
 use crate::types::{Bounds, OcrObservation, UiElement, WindowInfo};
@@ -99,15 +96,7 @@ pub fn list_windows(on_screen_only: bool) -> Result<Vec<WindowInfo>, String> {
         let bounds = dict_get_bounds(&dict_ref, "kCGWindowBounds")
             .unwrap_or_else(|| Bounds::new(0.0, 0.0, 0.0, 0.0));
 
-        windows.push(WindowInfo {
-            window_id,
-            owner_name,
-            pid,
-            title,
-            layer,
-            on_screen,
-            bounds,
-        });
+        windows.push(WindowInfo { window_id, owner_name, pid, title, layer, on_screen, bounds });
     }
 
     Ok(windows)
@@ -116,9 +105,8 @@ pub fn list_windows(on_screen_only: bool) -> Result<Vec<WindowInfo>, String> {
 fn ax_copy_attr(el: AXUIElementRef, attr: &str) -> Result<CFTypeRef, AXError> {
     let cf_attr = CFString::new(attr);
     let mut value: CFTypeRef = std::ptr::null();
-    let err = unsafe {
-        AXUIElementCopyAttributeValue(el, cf_attr.as_concrete_TypeRef(), &mut value)
-    };
+    let err =
+        unsafe { AXUIElementCopyAttributeValue(el, cf_attr.as_concrete_TypeRef(), &mut value) };
     if err != kAXErrorSuccess {
         return Err(err);
     }
@@ -203,15 +191,7 @@ fn walk_ax_element(el: AXUIElementRef, depth: usize, max_depth: usize) -> UiElem
         }
     }
 
-    UiElement {
-        role,
-        title,
-        value,
-        enabled,
-        focused,
-        bounds,
-        children,
-    }
+    UiElement { role, title, value, enabled, focused, bounds, children }
 }
 
 /// Inspect the accessibility UI element tree for `pid`.
@@ -231,17 +211,9 @@ pub fn mouse_click(x: f64, y: f64, right: bool, double: bool) -> Result<(), Stri
         .map_err(|_| "failed to create CGEventSource".to_string())?;
     let point = CGPoint::new(x, y);
     let (down_type, up_type, button) = if right {
-        (
-            CGEventType::RightMouseDown,
-            CGEventType::RightMouseUp,
-            CGMouseButton::Right,
-        )
+        (CGEventType::RightMouseDown, CGEventType::RightMouseUp, CGMouseButton::Right)
     } else {
-        (
-            CGEventType::LeftMouseDown,
-            CGEventType::LeftMouseUp,
-            CGMouseButton::Left,
-        )
+        (CGEventType::LeftMouseDown, CGEventType::LeftMouseUp, CGMouseButton::Left)
     };
 
     let clicks = if double { 2 } else { 1 };
@@ -315,7 +287,8 @@ pub fn window_ocr(
         .find(|w| w.window_id == window_id)
         .ok_or_else(|| format!("window_id {window_id} not found"))?;
 
-    let cg_img = with_window_on_screen(&win, focus_if_needed, || capture_window_cgimage(window_id))?;
+    let cg_img =
+        with_window_on_screen(&win, focus_if_needed, || capture_window_cgimage(window_id))?;
 
     let options = NSDictionary::new();
     let handler = unsafe {
@@ -360,11 +333,7 @@ pub fn window_ocr(
                     bbox.size.width,
                     bbox.size.height,
                 );
-                observations.push(OcrObservation {
-                    text,
-                    confidence,
-                    bounds,
-                });
+                observations.push(OcrObservation { text, confidence, bounds });
             }
         }
     }
@@ -398,7 +367,8 @@ pub fn window_capture(
         return Err(format!("window_id {window_id} has empty bounds"));
     }
 
-    let cg_img = with_window_on_screen(&win, focus_if_needed, || capture_window_cgimage(window_id))?;
+    let cg_img =
+        with_window_on_screen(&win, focus_if_needed, || capture_window_cgimage(window_id))?;
     let rgb = cgimage_to_rgb8(&cg_img)?;
     let img = image::DynamicImage::ImageRgb8(rgb);
 
@@ -413,12 +383,8 @@ pub fn window_capture(
 
     let x0 = ((region.x - win.bounds.x) * scale_x).floor().max(0.0) as u32;
     let y0 = ((region.y - win.bounds.y) * scale_y).floor().max(0.0) as u32;
-    let x1 = ((region.x + region.width - win.bounds.x) * scale_x)
-        .ceil()
-        .min(img_w as f64) as u32;
-    let y1 = ((region.y + region.height - win.bounds.y) * scale_y)
-        .ceil()
-        .min(img_h as f64) as u32;
+    let x1 = ((region.x + region.width - win.bounds.x) * scale_x).ceil().min(img_w as f64) as u32;
+    let y1 = ((region.y + region.height - win.bounds.y) * scale_y).ceil().min(img_h as f64) as u32;
 
     if x1 <= x0 || y1 <= y0 {
         return Err("requested region does not intersect window bounds".into());
@@ -431,10 +397,8 @@ pub fn window_capture(
     let dest_path = match output_path {
         Some(p) => PathBuf::from(p),
         None => {
-            let nonce = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
+            let nonce =
+                SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
             std::env::temp_dir().join(format!("drift_capture_{window_id}_{nonce}.png"))
         }
     };
@@ -449,12 +413,7 @@ pub fn window_capture(
         .save(&dest_path)
         .map_err(|e| format!("failed to save cropped PNG to {}: {e}", dest_path.display()))?;
 
-    Ok((
-        win.bounds,
-        dest_path.to_string_lossy().into_owned(),
-        crop_w,
-        crop_h,
-    ))
+    Ok((win.bounds, dest_path.to_string_lossy().into_owned(), crop_w, crop_h))
 }
 
 fn format_hex_rgb(r: u8, g: u8, b: u8) -> String {
@@ -482,7 +441,8 @@ pub fn window_color(
         return Err(format!("window_id {window_id} has empty bounds"));
     }
 
-    let cg_img = with_window_on_screen(&win, focus_if_needed, || capture_window_cgimage(window_id))?;
+    let cg_img =
+        with_window_on_screen(&win, focus_if_needed, || capture_window_cgimage(window_id))?;
     let rgb = cgimage_to_rgb8(&cg_img)?;
 
     let (img_w, img_h) = rgb.dimensions();
@@ -495,12 +455,8 @@ pub fn window_color(
 
     let x0 = ((region.x - win.bounds.x) * scale_x).floor().max(0.0) as u32;
     let y0 = ((region.y - win.bounds.y) * scale_y).floor().max(0.0) as u32;
-    let x1 = ((region.x + region.width - win.bounds.x) * scale_x)
-        .ceil()
-        .min(img_w as f64) as u32;
-    let y1 = ((region.y + region.height - win.bounds.y) * scale_y)
-        .ceil()
-        .min(img_h as f64) as u32;
+    let x1 = ((region.x + region.width - win.bounds.x) * scale_x).ceil().min(img_w as f64) as u32;
+    let y1 = ((region.y + region.height - win.bounds.y) * scale_y).ceil().min(img_h as f64) as u32;
 
     if x1 <= x0 || y1 <= y0 {
         return Err("requested region does not intersect window bounds".into());
@@ -571,11 +527,8 @@ pub fn window_color(
         fg_g += *g as u64;
         fg_b += *b as u64;
     }
-    let fg = (
-        (fg_r / top_n as u64) as u8,
-        (fg_g / top_n as u64) as u8,
-        (fg_b / top_n as u64) as u8,
-    );
+    let fg =
+        ((fg_r / top_n as u64) as u8, (fg_g / top_n as u64) as u8, (fg_b / top_n as u64) as u8);
 
     Ok((
         win.bounds,
@@ -599,12 +552,10 @@ where
 
     use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication, NSWorkspace};
 
-    let prev_pid = NSWorkspace::sharedWorkspace()
-        .frontmostApplication()
-        .map(|app| app.processIdentifier());
+    let prev_pid =
+        NSWorkspace::sharedWorkspace().frontmostApplication().map(|app| app.processIdentifier());
 
-    if let Some(target_app) =
-        NSRunningApplication::runningApplicationWithProcessIdentifier(win.pid)
+    if let Some(target_app) = NSRunningApplication::runningApplicationWithProcessIdentifier(win.pid)
     {
         #[allow(deprecated)]
         let _ = target_app
@@ -615,10 +566,7 @@ where
     for _ in 0..15 {
         std::thread::sleep(std::time::Duration::from_millis(100));
         if let Ok(windows) = list_windows(false) {
-            if windows
-                .iter()
-                .any(|w| w.window_id == win.window_id && w.on_screen)
-            {
+            if windows.iter().any(|w| w.window_id == win.window_id && w.on_screen) {
                 break;
             }
         }
@@ -642,9 +590,7 @@ where
 }
 
 /// Convert a retained `CGImage` into an `image::RgbImage` directly in memory.
-fn cgimage_to_rgb8(
-    cg_img: &objc2_core_graphics::CGImage,
-) -> Result<image::RgbImage, String> {
+fn cgimage_to_rgb8(cg_img: &objc2_core_graphics::CGImage) -> Result<image::RgbImage, String> {
     use objc2_core_graphics::CGImage;
 
     let width = CGImage::width(Some(cg_img));
@@ -653,9 +599,7 @@ fn cgimage_to_rgb8(
     let bpr = CGImage::bytes_per_row(Some(cg_img));
 
     if width == 0 || height == 0 || bpp < 32 {
-        return Err(format!(
-            "unsupported CGImage format: {width}x{height} bpp={bpp}"
-        ));
+        return Err(format!("unsupported CGImage format: {width}x{height} bpp={bpp}"));
     }
 
     let provider = CGImage::data_provider(Some(cg_img))
@@ -697,9 +641,11 @@ fn ensure_app_kit_init() {
 
 /// Capture a window directly in memory using `ScreenCaptureKit` (`SCScreenshotManager`).
 /// Returns the retained `CGImage` without spawning `/usr/sbin/screencapture` or writing to disk.
-fn capture_window_cgimage(window_id: u32) -> Result<objc2_core_foundation::CFRetained<objc2_core_graphics::CGImage>, String> {
-    use std::sync::{Arc, Mutex};
+fn capture_window_cgimage(
+    window_id: u32,
+) -> Result<objc2_core_foundation::CFRetained<objc2_core_graphics::CGImage>, String> {
     use std::sync::mpsc;
+    use std::sync::{Arc, Mutex};
 
     use block2::RcBlock;
     use objc2::AnyThread;
@@ -727,8 +673,12 @@ fn capture_window_cgimage(window_id: u32) -> Result<objc2_core_foundation::CFRet
         } else {
             let retained = unsafe { Retained::retain(content) };
             match retained {
-                Some(c) => { let _ = sender.send(Ok(c)); }
-                None => { let _ = sender.send(Err("failed to retain SCShareableContent".into())); }
+                Some(c) => {
+                    let _ = sender.send(Ok(c));
+                }
+                None => {
+                    let _ = sender.send(Err("failed to retain SCShareableContent".into()));
+                }
             }
         }
     });
@@ -759,7 +709,9 @@ fn capture_window_cgimage(window_id: u32) -> Result<objc2_core_foundation::CFRet
         return Err(format!("SCWindow {window_id} has empty frame"));
     }
 
-    let filter = unsafe { SCContentFilter::initWithDesktopIndependentWindow(SCContentFilter::alloc(), &sc_win) };
+    let filter = unsafe {
+        SCContentFilter::initWithDesktopIndependentWindow(SCContentFilter::alloc(), &sc_win)
+    };
     let cfg = unsafe { SCStreamConfiguration::new() };
     unsafe {
         cfg.setWidth(frame.size.width.ceil() as usize);
@@ -792,7 +744,5 @@ fn capture_window_cgimage(window_id: u32) -> Result<objc2_core_foundation::CFRet
         );
     }
 
-    rx_img
-        .recv()
-        .map_err(|_| "SCScreenshotManager completion channel dropped".to_string())?
+    rx_img.recv().map_err(|_| "SCScreenshotManager completion channel dropped".to_string())?
 }

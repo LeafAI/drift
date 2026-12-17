@@ -34,9 +34,7 @@ pub fn register_tools(registry: &mut ToolRegistry) {
 
 #[cfg(not(target_os = "macos"))]
 fn unsupported_platform(tool: &str) -> Box<dyn std::error::Error + Send + Sync> {
-    Box::new(ToolError::ExecutionError(format!(
-        "{tool} is only supported on macOS"
-    )))
+    Box::new(ToolError::ExecutionError(format!("{tool} is only supported on macOS")))
 }
 
 /// Lists open OS windows with metadata and global screen `bounds`.
@@ -72,12 +70,9 @@ impl Tool for WindowListTool {
     ) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
         #[cfg(target_os = "macos")]
         {
-            let on_screen_only = input
-                .get("on_screen_only")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            let windows = macos::list_windows(on_screen_only)
-                .map_err(ToolError::ExecutionError)?;
+            let on_screen_only =
+                input.get("on_screen_only").and_then(|v| v.as_bool()).unwrap_or(false);
+            let windows = macos::list_windows(on_screen_only).map_err(ToolError::ExecutionError)?;
             Ok(json!({ "windows": windows }))
         }
         #[cfg(not(target_os = "macos"))]
@@ -135,12 +130,8 @@ impl Tool for WindowTreeTool {
                 .and_then(|v| v.as_i64())
                 .ok_or_else(|| ToolError::InvalidInput("missing 'pid' field".into()))?
                 as i32;
-            let max_depth = input
-                .get("max_depth")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(8) as usize;
-            let tree = macos::window_tree(pid, max_depth)
-                .map_err(ToolError::ExecutionError)?;
+            let max_depth = input.get("max_depth").and_then(|v| v.as_u64()).unwrap_or(8) as usize;
+            let tree = macos::window_tree(pid, max_depth).map_err(ToolError::ExecutionError)?;
             Ok(serde_json::to_value(tree)?)
         }
         #[cfg(not(target_os = "macos"))]
@@ -218,15 +209,11 @@ impl Tool for WindowActionTool {
                         .ok_or_else(|| ToolError::InvalidInput("missing 'y' field".into()))?;
                     let right = action == "right_click";
                     let double = action == "double_click";
-                    macos::mouse_click(x, y, right, double)
-                        .map_err(ToolError::ExecutionError)?;
+                    macos::mouse_click(x, y, right, double).map_err(ToolError::ExecutionError)?;
                     Ok(json!({ "ok": true, "action": action, "x": x, "y": y }))
                 }
                 "ax_press" => {
-                    let pid = input
-                        .get("pid")
-                        .and_then(|v| v.as_i64())
-                        .map(|p| p as i32);
+                    let pid = input.get("pid").and_then(|v| v.as_i64()).map(|p| p as i32);
                     macos::ax_press(pid).map_err(ToolError::ExecutionError)?;
                     Ok(json!({ "ok": true, "action": action }))
                 }
@@ -238,9 +225,9 @@ impl Tool for WindowActionTool {
                     macos::type_text(text).map_err(ToolError::ExecutionError)?;
                     Ok(json!({ "ok": true, "action": action, "length": text.len() }))
                 }
-                other => Err(Box::new(ToolError::InvalidInput(format!(
-                    "unsupported action: {other}"
-                )))),
+                other => {
+                    Err(Box::new(ToolError::InvalidInput(format!("unsupported action: {other}"))))
+                }
             }
         }
         #[cfg(not(target_os = "macos"))]
@@ -302,16 +289,10 @@ impl Tool for WindowOcrTool {
             let languages: Vec<String> = input
                 .get("languages")
                 .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|v| v.as_str().map(String::from))
-                        .collect()
-                })
+                .map(|arr| arr.iter().filter_map(|v| v.as_str().map(String::from)).collect())
                 .unwrap_or_default();
-            let focus_if_needed = input
-                .get("focus_if_needed")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
+            let focus_if_needed =
+                input.get("focus_if_needed").and_then(|v| v.as_bool()).unwrap_or(false);
             let (bounds, observations) = macos::window_ocr(window_id, &languages, focus_if_needed)
                 .map_err(ToolError::ExecutionError)?;
             Ok(json!({
@@ -403,15 +384,12 @@ impl Tool for WindowColorTool {
                 .get("height")
                 .and_then(|v| v.as_f64())
                 .ok_or_else(|| ToolError::InvalidInput("missing 'height' field".into()))?;
-            let focus_if_needed = input
-                .get("focus_if_needed")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
+            let focus_if_needed =
+                input.get("focus_if_needed").and_then(|v| v.as_bool()).unwrap_or(false);
 
             let region = Bounds::new(x, y, width, height);
-            let (window_bounds, colors) =
-                macos::window_color(window_id, region, focus_if_needed)
-                    .map_err(ToolError::ExecutionError)?;
+            let (window_bounds, colors) = macos::window_color(window_id, region, focus_if_needed)
+                .map_err(ToolError::ExecutionError)?;
 
             Ok(json!({
                 "window_id": window_id,
@@ -508,10 +486,8 @@ impl Tool for WindowCaptureTool {
                 .and_then(|v| v.as_f64())
                 .ok_or_else(|| ToolError::InvalidInput("missing 'height' field".into()))?;
             let output_path = input.get("output_path").and_then(|v| v.as_str());
-            let focus_if_needed = input
-                .get("focus_if_needed")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
+            let focus_if_needed =
+                input.get("focus_if_needed").and_then(|v| v.as_bool()).unwrap_or(false);
 
             let region = Bounds::new(x, y, width, height);
             let (window_bounds, path, width_px, height_px) =
