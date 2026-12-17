@@ -4,18 +4,27 @@ import type { Controller } from "../store/controller";
 import {
   clampPanelWidth,
   clampSidebarWidth,
+  makeSessionLayout,
+  MAX_LAYOUT_COLS,
+  MAX_LAYOUT_ROWS,
+  layoutCapacity,
+  layoutDims,
   loadPanelWidth,
+  loadSessionLayout,
   loadSidebarCollapsed,
   loadSidebarWidth,
   PANEL_DEFAULT,
   PANEL_MAX,
   PANEL_MIN,
   savePanelWidth,
+  saveSessionLayout,
   saveSidebarCollapsed,
   saveSidebarWidth,
+  type SessionLayout,
   SIDEBAR_DEFAULT,
   SIDEBAR_MAX,
   SIDEBAR_MIN,
+  visibleSessionIds,
 } from "../lib/layout";
 import { useTheme } from "../lib/theme";
 import { t } from "../strings";
@@ -136,6 +145,14 @@ export function App({ controller }: { controller: Controller }) {
   const [theme, setTheme] = useTheme();
   const [sidebarWidth, setSidebarWidth] = useState(() => loadSidebarWidth());
   const [panelWidth, setPanelWidth] = useState(() => loadPanelWidth());
+  const [sessionLayout, setSessionLayout] = useState<SessionLayout>(() => loadSessionLayout());
+  const effectiveLayout: SessionLayout = compact ? "1x1" : sessionLayout;
+  const { cols: gridCols, rows: gridRows } = layoutDims(effectiveLayout);
+  const gridCap = layoutCapacity(effectiveLayout);
+  const paneIds = useMemo(
+    () => visibleSessionIds(app.openOrder, app.activeId, effectiveLayout),
+    [app.openOrder, app.activeId, effectiveLayout],
+  );
   const layerRef = useRef<HTMLDivElement>(null);
   const sidebarWidthRef = useRef(sidebarWidth);
   const panelWidthRef = useRef(panelWidth);
@@ -339,30 +356,80 @@ export function App({ controller }: { controller: Controller }) {
                   )}
                 </button>
               )}
+              {!compact && (
+                <LayoutPicker
+                  value={sessionLayout}
+                  onChange={(next) => {
+                    setSessionLayout(next);
+                    saveSessionLayout(next);
+                  }}
+                />
+              )}
               <ChangesToggle session={session} open={panelOpen} onToggle={() => setPanelOpen(!panelOpen)} />
               </div>
             </header>
-            <Chat key={`chat-${session.id}`} session={session} connected={connected} onStop={() => controller.stop(session.id)} onPromote={(id) => void controller.promotePrompt(session.id, id)} onRemoveQueued={(id) => void controller.removeQueuedPrompt(session.id, id)} />
-            <Composer
-              key={`composer-${session.id}`}
-              disabled={!connected || session.replaying}
-              attachmentCapabilities={attachmentCapabilities}
-              pending={session.pending ?? 0}
-              busy={session.busy}
-              thinkingControl={session.thinkingLevel && (
-                <label className="composer-thinking">
-                  <select aria-label="Thinking level" value={session.thinkingLevel.currentValue}
-                    disabled={!connected || session.busy} onChange={e => void controller.setThinkingLevel(session.id, e.target.value)}>
-                    {session.thinkingLevel.options.map(value => <option key={value} value={value}>{value === "default" ? "Default" : value === "none" ? "Off" : value === "on" ? "On" : value === "xhigh" ? "Extra high" : value[0]!.toUpperCase() + value.slice(1)}</option>)}
-                  </select>
-                </label>
-              )}
-              commands={commands}
-              history={userHistory}
-              initialText={draftsRef.current[session.id] ?? ""}
-              onDraftChange={(text) => { draftsRef.current[session.id] = text; }}
-              onSend={(text, attachments) => void controller.send(session.id, text, false, attachments)}
-            />
+            {effectiveLayout === "1x1" ? (
+              <>
+                <Chat key={`chat-${session.id}`} session={session} connected={connected} onStop={() => controller.stop(session.id)} onPromote={(id) => void controller.promotePrompt(session.id, id)} onRemoveQueued={(id) => void controller.removeQueuedPrompt(session.id, id)} />
+                <Composer
+                  key={`composer-${session.id}`}
+                  disabled={!connected || session.replaying}
+                  attachmentCapabilities={attachmentCapabilities}
+                  pending={session.pending ?? 0}
+                  busy={session.busy}
+                  thinkingControl={session.thinkingLevel && (
+                    <label className="composer-thinking">
+                      <select aria-label="Thinking level" value={session.thinkingLevel.currentValue}
+                        disabled={!connected || session.busy} onChange={e => void controller.setThinkingLevel(session.id, e.target.value)}>
+                        {session.thinkingLevel.options.map(value => <option key={value} value={value}>{value === "default" ? "Default" : value === "none" ? "Off" : value === "on" ? "On" : value === "xhigh" ? "Extra high" : value[0]!.toUpperCase() + value.slice(1)}</option>)}
+                      </select>
+                    </label>
+                  )}
+                  commands={commands}
+                  history={userHistory}
+                  initialText={draftsRef.current[session.id] ?? ""}
+                  onDraftChange={(text) => { draftsRef.current[session.id] = text; }}
+                  onSend={(text, attachments) => void controller.send(session.id, text, false, attachments)}
+                />
+              </>
+            ) : (
+              <div
+                className="session-grid"
+                style={{
+                  gridTemplateColumns: `repeat(${gridCols}, minmax(0, 1fr))`,
+                  gridTemplateRows: `repeat(${gridRows}, minmax(0, 1fr))`,
+                }}
+              >
+                {paneIds.map((id) => {
+                  const s = app.open[id];
+                  if (!s) return null;
+                  return (
+                    <SessionPane
+                      key={`pane-${id}`}
+                      session={s}
+                      active={id === app.activeId}
+                      connected={connected}
+                      attachmentCapabilities={attachmentCapabilities}
+                      initialText={draftsRef.current[id] ?? ""}
+                      onDraftChange={(text) => { draftsRef.current[id] = text; }}
+                      onFocus={() => { if (app.activeId !== id) void controller.select(id); }}
+                      onClose={() => { delete draftsRef.current[id]; controller.closeTab(id); }}
+                      onStop={() => controller.stop(id)}
+                      onPromote={(rid) => void controller.promotePrompt(id, rid)}
+                      onRemoveQueued={(rid) => void controller.removeQueuedPrompt(id, rid)}
+                      onThinkingChange={(level) => void controller.setThinkingLevel(id, level)}
+                      onSend={(text, attachments) => void controller.send(id, text, false, attachments)}
+                    />
+                  );
+                })}
+                {Array.from({ length: Math.max(0, gridCap - paneIds.length) }).map((_, i) => (
+                  <div key={`empty-${i}`} className="session-pane empty">
+                    <span>{t.emptyPaneHint}</span>
+                    <button type="button" onClick={() => void controller.newSession()}>+ {t.newSession}</button>
+                  </div>
+                ))}
+              </div>
+            )}
           </>
         )}
       </main>
@@ -436,5 +503,193 @@ function ChangesToggle({ session, open, onToggle }: { session: import("../store/
     <button type="button" className="toggle" aria-pressed={open} onClick={onToggle}>
       {t.openPanel}{ledger.files.length > 0 ? ` (${ledger.files.length})` : ""}
     </button>
+  );
+}
+
+function SessionPane({
+  session,
+  active,
+  connected,
+  attachmentCapabilities,
+  initialText,
+  onDraftChange,
+  onFocus,
+  onClose,
+  onStop,
+  onPromote,
+  onRemoveQueued,
+  onThinkingChange,
+  onSend,
+}: {
+  session: import("../store/model").SessionState;
+  active: boolean;
+  connected: boolean;
+  attachmentCapabilities?: import("../lib/attachments").AttachmentCapabilities;
+  initialText: string;
+  onDraftChange(text: string): void;
+  onFocus(): void;
+  onClose(): void;
+  onStop(): void;
+  onPromote(requestId: string): void;
+  onRemoveQueued(requestId: string): void;
+  onThinkingChange(level: string): void;
+  onSend(text: string, attachments?: readonly import("../lib/attachments").Attachment[]): void;
+}) {
+  const commands = useMemo(() => session.commands ?? [], [session.commands]);
+  const userHistory = useMemo(() => {
+    const out: string[] = [];
+    for (const it of session.items) {
+      if (it.kind === "user" && it.text && out[out.length - 1] !== it.text) out.push(it.text);
+    }
+    return out;
+  }, [session.items]);
+
+  return (
+    <section
+      className={`session-pane${active ? " active" : ""}`}
+      aria-label={session.title}
+      onPointerDown={onFocus}
+      onFocus={onFocus}
+    >
+      <div className="pane-head">
+        {(session.busy || session.replaying) && <span className="stab-dot" aria-hidden="true" />}
+        <span className="pane-title" title={session.title}>{session.title}</span>
+        <button
+          type="button"
+          className="stab-close"
+          aria-label={t.closeTab(session.title)}
+          title={t.closeTab(session.title)}
+          onClick={(e) => { e.stopPropagation(); onClose(); }}
+        >
+          ×
+        </button>
+      </div>
+      <Chat
+        session={session}
+        connected={connected}
+        onStop={onStop}
+        onPromote={onPromote}
+        onRemoveQueued={onRemoveQueued}
+      />
+      <Composer
+        disabled={!connected || session.replaying}
+        attachmentCapabilities={attachmentCapabilities}
+        pending={session.pending ?? 0}
+        busy={session.busy}
+        thinkingControl={session.thinkingLevel && (
+          <label className="composer-thinking">
+            <select
+              aria-label="Thinking level"
+              value={session.thinkingLevel.currentValue}
+              disabled={!connected || session.busy}
+              onChange={(e) => onThinkingChange(e.target.value)}
+            >
+              {session.thinkingLevel.options.map((value) => (
+                <option key={value} value={value}>
+                  {value === "default" ? "Default" : value === "none" ? "Off" : value === "on" ? "On" : value === "xhigh" ? "Extra high" : value[0]!.toUpperCase() + value.slice(1)}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
+        commands={commands}
+        history={userHistory}
+        initialText={initialText}
+        onDraftChange={onDraftChange}
+        onSend={onSend}
+      />
+    </section>
+  );
+}
+
+function LayoutPicker({
+  value,
+  onChange,
+}: {
+  value: SessionLayout;
+  onChange(next: SessionLayout): void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [hover, setHover] = useState<{ rows: number; cols: number } | null>(null);
+  const wrapRef = useRef<HTMLDivElement>(null);
+  const current = layoutDims(value);
+  const preview = hover ?? current;
+
+  useEffect(() => {
+    if (!open) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) setOpen(false);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setOpen(false);
+    };
+    window.addEventListener("pointerdown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [open]);
+
+  const rows = Array.from({ length: MAX_LAYOUT_ROWS }, (_, i) => i + 1);
+  const cols = Array.from({ length: MAX_LAYOUT_COLS }, (_, i) => i + 1);
+
+  return (
+    <div className="layout-picker-wrap" ref={wrapRef}>
+      <button
+        type="button"
+        className={`layout-trigger${open ? " open" : ""}`}
+        aria-haspopup="menu"
+        aria-expanded={open}
+        aria-label={`${t.sessionLayout}: ${current.rows}×${current.cols}`}
+        title={t.sessionLayout}
+        onClick={() => {
+          setHover(null);
+          setOpen((v) => !v);
+        }}
+      >
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <rect x="3" y="3" width="7" height="7" />
+          <rect x="14" y="3" width="7" height="7" />
+          <rect x="14" y="14" width="7" height="7" />
+          <rect x="3" y="14" width="7" height="7" />
+        </svg>
+        <span>{current.rows}×{current.cols}</span>
+      </button>
+      {open && (
+        <div
+          className="layout-popover"
+          role="menu"
+          aria-label={t.sessionLayout}
+          onPointerLeave={() => setHover(null)}
+        >
+          <div className="layout-grid-cells">
+            {rows.flatMap((r) =>
+              cols.map((c) => {
+                const inRange = r <= preview.rows && c <= preview.cols;
+                const isCurrent = r <= current.rows && c <= current.cols;
+                return (
+                  <button
+                    key={`${r}x${c}`}
+                    type="button"
+                    role="menuitem"
+                    aria-label={`${r}×${c}`}
+                    className={`layout-cell${inRange ? " in-range" : ""}${!hover && isCurrent ? " current" : ""}`}
+                    onPointerEnter={() => setHover({ rows: r, cols: c })}
+                    onFocus={() => setHover({ rows: r, cols: c })}
+                    onClick={() => {
+                      onChange(makeSessionLayout(r, c));
+                      setOpen(false);
+                      setHover(null);
+                    }}
+                  />
+                );
+              }),
+            )}
+          </div>
+          <div className="layout-grid-label">{preview.rows} × {preview.cols}</div>
+        </div>
+      )}
+    </div>
   );
 }

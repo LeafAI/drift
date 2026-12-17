@@ -125,4 +125,11 @@ export const t = {
   micUnavailable: "Voice input failed — check your microphone or network",
   micUnsupportedBrowser: "Voice input did not start — this browser may not support built-in speech recognition (try Chrome or Edge)",
   micLangLabel: "Speech language",
+  copyMessage: "Copy message",
+  copyMessagePng: "Copy as PNG",
+  copied: "Copied",
+  downloadedPng: "Saved PNG",
+  copyFailed: "Copy failed",
+  sessionLayout: "Session layout",
+  emptyPaneHint: "Open a session from the sidebar",
 } as const;

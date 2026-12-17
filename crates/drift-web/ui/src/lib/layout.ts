@@ -85,3 +85,71 @@ export function saveSidebarCollapsed(
     // Ignore storage errors.
   }
 }
+
+export const MAX_LAYOUT_ROWS = 4;
+export const MAX_LAYOUT_COLS = 4;
+
+type LayoutDim = 1 | 2 | 3 | 4;
+export type SessionLayout = `${LayoutDim}x${LayoutDim}`;
+
+export const SESSION_LAYOUT_DEFAULT: SessionLayout = "1x1";
+
+const SESSION_LAYOUT_KEY = "drift.sessionLayout";
+
+export function makeSessionLayout(rows: number, cols: number): SessionLayout {
+  const r = Math.min(MAX_LAYOUT_ROWS, Math.max(1, Math.round(rows))) as LayoutDim;
+  const c = Math.min(MAX_LAYOUT_COLS, Math.max(1, Math.round(cols))) as LayoutDim;
+  return `${r}x${c}`;
+}
+
+export function isSessionLayout(value: unknown): value is SessionLayout {
+  return typeof value === "string" && /^[1-4]x[1-4]$/.test(value);
+}
+
+/** Dimensions for a row×column layout preset (e.g. "1x2" is 1 row, 2 columns). */
+export function layoutDims(layout: SessionLayout): { rows: number; cols: number } {
+  const [r, c] = layout.split("x").map(Number);
+  return { rows: r || 1, cols: c || 1 };
+}
+
+export function layoutCapacity(layout: SessionLayout): number {
+  const { cols, rows } = layoutDims(layout);
+  return cols * rows;
+}
+
+export function visibleSessionIds(
+  openOrder: readonly string[],
+  activeId: string | null,
+  layout: SessionLayout,
+): string[] {
+  const cap = layoutCapacity(layout);
+  if (cap <= 1) return activeId && openOrder.includes(activeId) ? [activeId] : openOrder.slice(0, 1);
+  if (openOrder.length <= cap) return [...openOrder];
+  const base = openOrder.slice(0, cap);
+  if (activeId && openOrder.includes(activeId) && !base.includes(activeId)) {
+    base[base.length - 1] = activeId;
+  }
+  return base;
+}
+
+export function loadSessionLayout(storage?: Pick<Storage, "getItem"> | null): SessionLayout {
+  try {
+    const store = storage ?? (typeof localStorage !== "undefined" ? localStorage : null);
+    const raw = store?.getItem(SESSION_LAYOUT_KEY);
+    return isSessionLayout(raw) ? raw : SESSION_LAYOUT_DEFAULT;
+  } catch {
+    return SESSION_LAYOUT_DEFAULT;
+  }
+}
+
+export function saveSessionLayout(
+  layout: SessionLayout,
+  storage?: Pick<Storage, "setItem"> | null,
+): void {
+  try {
+    const store = storage ?? (typeof localStorage !== "undefined" ? localStorage : null);
+    store?.setItem(SESSION_LAYOUT_KEY, layout);
+  } catch {
+    // Ignore storage errors.
+  }
+}
