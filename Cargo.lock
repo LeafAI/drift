@@ -68,7 +68,7 @@ dependencies = [
 [[package]]
 name = "aisdk"
 version = "0.5.2"
-source = "git+https://github.com/LeafAI/aisdk.git?rev=e39a362#e39a362d5d2a2cdb22a2e05604f3d9a99bd7888d"
+source = "git+https://github.com/LeafAI/aisdk.git?rev=d75549d#d75549d69d54e5bf95dd26d31fb24f8b2e35a111"
 dependencies = [
  "aisdk-macros",
  "async-trait",
@@ -89,7 +89,7 @@ dependencies = [
 [[package]]
 name = "aisdk-macros"
 version = "0.3.0"
-source = "git+https://github.com/LeafAI/aisdk.git?rev=e39a362#e39a362d5d2a2cdb22a2e05604f3d9a99bd7888d"
+source = "git+https://github.com/LeafAI/aisdk.git?rev=d75549d#d75549d69d54e5bf95dd26d31fb24f8b2e35a111"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -4227,7 +4227,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.2",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
@@ -5055,7 +5055,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.48.0",
 ]
 
 [[package]]
