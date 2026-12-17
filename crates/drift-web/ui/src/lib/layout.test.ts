@@ -58,8 +58,8 @@ describe("layout widths", () => {
 describe("session layouts", () => {
   test("dims and capacity match each preset", () => {
     expect(layoutDims("1x1")).toEqual({ cols: 1, rows: 1 });
-    expect(layoutDims("2x1")).toEqual({ cols: 2, rows: 1 });
-    expect(layoutDims("1x2")).toEqual({ cols: 1, rows: 2 });
+    expect(layoutDims("2x1")).toEqual({ rows: 2, cols: 1 });
+    expect(layoutDims("1x2")).toEqual({ rows: 1, cols: 2 });
     expect(layoutDims("2x2")).toEqual({ cols: 2, rows: 2 });
     expect(layoutDims("3x3")).toEqual({ cols: 3, rows: 3 });
     expect(layoutCapacity("3x3")).toBe(9);

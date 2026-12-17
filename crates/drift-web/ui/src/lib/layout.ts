@@ -97,9 +97,10 @@ export function isSessionLayout(value: unknown): value is SessionLayout {
   return typeof value === "string" && (SESSION_LAYOUTS as readonly string[]).includes(value);
 }
 
-export function layoutDims(layout: SessionLayout): { cols: number; rows: number } {
-  const [c, r] = layout.split("x").map(Number);
-  return { cols: c || 1, rows: r || 1 };
+/** Dimensions for a row×column layout preset (e.g. "1x2" is 1 row, 2 columns). */
+export function layoutDims(layout: SessionLayout): { rows: number; cols: number } {
+  const [r, c] = layout.split("x").map(Number);
+  return { rows: r || 1, cols: c || 1 };
 }
 
 export function layoutCapacity(layout: SessionLayout): number {
