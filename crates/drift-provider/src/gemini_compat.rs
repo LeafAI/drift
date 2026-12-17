@@ -241,10 +241,11 @@ impl GeminiCompatClient {
         let tail = buffer.trim();
         if let Some(data) = tail.strip_prefix("data:") {
             let data = data.trim();
-            if !data.is_empty() && data != "[DONE]" {
-                if let Ok(event) = serde_json::from_str::<Value>(data) {
-                    acc.apply_event(&event, Some(&sink));
-                }
+            if !data.is_empty()
+                && data != "[DONE]"
+                && let Ok(event) = serde_json::from_str::<Value>(data)
+            {
+                acc.apply_event(&event, Some(&sink));
             }
         }
 
@@ -481,37 +482,37 @@ impl StreamAccumulator {
         else {
             return;
         };
-        if let Some(r) = delta.get("reasoning_content").and_then(Value::as_str) {
-            if !r.is_empty() {
-                if let Some(s) = sink {
-                    let _ = s.send(StreamDelta::Reasoning(r.to_string()));
-                }
-                self.reasoning.push_str(r);
+        if let Some(r) = delta.get("reasoning_content").and_then(Value::as_str)
+            && !r.is_empty()
+        {
+            if let Some(s) = sink {
+                let _ = s.send(StreamDelta::Reasoning(r.to_string()));
             }
+            self.reasoning.push_str(r);
         }
-        if let Some(t) = delta.get("content").and_then(Value::as_str) {
-            if !t.is_empty() {
-                if let Some(s) = sink {
-                    let _ = s.send(StreamDelta::Text(t.to_string()));
-                }
-                self.text.push_str(t);
+        if let Some(t) = delta.get("content").and_then(Value::as_str)
+            && !t.is_empty()
+        {
+            if let Some(s) = sink {
+                let _ = s.send(StreamDelta::Text(t.to_string()));
             }
+            self.text.push_str(t);
         }
         if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
             for (pos, call) in calls.iter().enumerate() {
                 let idx =
                     call.get("index").and_then(Value::as_u64).map(|i| i as usize).unwrap_or(pos);
                 let entry = self.tool_calls.entry(idx).or_default();
-                if let Some(id) = call.get("id").and_then(Value::as_str) {
-                    if !id.is_empty() {
-                        entry.id = id.to_string();
-                    }
+                if let Some(id) = call.get("id").and_then(Value::as_str)
+                    && !id.is_empty()
+                {
+                    entry.id = id.to_string();
                 }
                 if let Some(func) = call.get("function") {
-                    if let Some(name) = func.get("name").and_then(Value::as_str) {
-                        if !name.is_empty() {
-                            entry.name.push_str(name);
-                        }
+                    if let Some(name) = func.get("name").and_then(Value::as_str)
+                        && !name.is_empty()
+                    {
+                        entry.name.push_str(name);
                     }
                     if let Some(args) = func.get("arguments").and_then(Value::as_str) {
                         entry.arguments.push_str(args);
