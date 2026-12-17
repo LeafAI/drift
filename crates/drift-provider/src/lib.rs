@@ -10,6 +10,7 @@ use aisdk::core::language_model::LanguageModelStreamChunkType;
 use aisdk::core::messages::Messages;
 use aisdk::core::tools::{ToolExecute, ToolList};
 use aisdk::error::Error as AiSdkError;
+use aisdk::providers::ToolCallExtraContent;
 use aisdk::providers::anthropic::Anthropic;
 use aisdk::providers::deepseek::Deepseek;
 use aisdk::providers::llama::Llama;
@@ -20,14 +21,12 @@ use anthropic_native::AnthropicNativeClient;
 use chatgpt::ChatGptClient;
 use futures::Stream;
 use futures::StreamExt;
-use gemini_compat::GeminiCompatClient;
 use serde::{Deserialize, Serialize};
 
 pub mod aliyun;
 mod anthropic_compat;
 mod anthropic_native;
 mod chatgpt;
-mod gemini_compat;
 mod thinking;
 pub use thinking::ThinkingControl;
 pub mod chatgpt_auth;
@@ -946,7 +945,13 @@ impl DriftProvider {
                 }
                 let mut req = builder.build();
                 let mut resp = req.stream_text().await?;
-                let mut generated = Self::drain_stream(&mut resp.stream, &sink).await?;
+                let mut generated = Self::drain_stream(
+                    &mut resp.stream,
+                    &sink,
+                    &self.config.provider_type,
+                    &self.config.model,
+                )
+                .await?;
                 // aisdk populates usage from the stream's Done chunk; available
                 // only after the stream is fully drained.
                 let u = resp.usage().await;
@@ -985,17 +990,6 @@ impl DriftProvider {
             }
             ProviderEnum::ChatGpt(client) => {
                 client.generate_text_with_tools_streaming(&messages, tools.as_ref(), sink).await
-            }
-            ProviderEnum::GeminiCompat(client) => {
-                client
-                    .generate_text_with_tools_streaming(
-                        &messages,
-                        tools.as_ref(),
-                        self.config.effective_max_tokens(),
-                        self.config.temperature,
-                        sink,
-                    )
-                    .await
             }
         }
     }
@@ -1650,7 +1644,6 @@ enum ProviderEnum {
     AnthropicCompatible(AnthropicCompatClient),
     AnthropicNative(AnthropicNativeClient),
     ChatGpt(ChatGptClient),
-    GeminiCompat(GeminiCompatClient),
 }
 
 impl ProviderEnum {
@@ -1665,9 +1658,55 @@ impl ProviderEnum {
             ProviderEnum::AnthropicCompatible(c) => c.name(),
             ProviderEnum::AnthropicNative(c) => c.name(),
             ProviderEnum::ChatGpt(c) => c.name(),
-            ProviderEnum::GeminiCompat(c) => c.name().to_string(),
         }
     }
+}
+
+/// Re-attaches any persisted OpenAI-compatible `tool_calls[].extra_content`
+/// (e.g., Gemini `thought_signature`) from `drift_core::ProviderReplay` onto
+/// `aisdk`'s `ToolCallInfo::extensions` before sending the request.
+fn inject_tool_call_extra_content(messages: &mut Messages, provider: &str, model: &str) {
+    for msg in messages.iter_mut() {
+        let aisdk::core::Message::Assistant(assistant) = msg else { continue };
+        let aisdk::core::language_model::LanguageModelResponseContentType::ReasonedResponse {
+            tool_calls,
+            extensions,
+            ..
+        } = &mut assistant.content
+        else {
+            continue;
+        };
+        let replay = extensions.get::<drift_core::ProviderReplay>();
+        let items = replay.items_for(provider, model);
+        if items.is_empty() {
+            continue;
+        }
+        for item in items {
+            let Some(id) = item.get("tool_call_id").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            let Some(extra) = item.get("extra_content") else {
+                continue;
+            };
+            if let Some(tc) = tool_calls.iter_mut().find(|tc| tc.tool.id == id) {
+                tc.extensions.get_mut::<ToolCallExtraContent>().value = Some(extra.clone());
+            }
+        }
+    }
+}
+
+/// Builds a `ProviderReplay` from `extra_content` entries captured off
+/// `aisdk`'s `ToolCallExtraContent` extension.
+fn build_tool_call_extra_content_replay(
+    provider: &str,
+    model: &str,
+    items: Vec<serde_json::Value>,
+) -> Option<drift_core::ProviderReplay> {
+    (!items.is_empty()).then(|| drift_core::ProviderReplay {
+        provider: provider.to_string(),
+        model: model.to_string(),
+        items,
+    })
 }
 
 // ============================================================================
@@ -1973,12 +2012,6 @@ impl DriftProvider {
         api_key: String,
         base_url: String,
     ) -> DriftProviderResult<ProviderEnum> {
-        if gemini_compat::is_gemini_openai_endpoint(&base_url) {
-            return Ok(ProviderEnum::GeminiCompat(GeminiCompatClient::new(
-                config, api_key, base_url,
-            )?));
-        }
-
         let builder = OpenAICompatible::<DynamicModel>::builder()
             .model_name(config.model.clone())
             .api_key(api_key)
@@ -2112,17 +2145,6 @@ impl DriftProvider {
                 let mut req = builder.build();
                 (req.generate_text().await?, true)
             }
-            ProviderEnum::GeminiCompat(client) => {
-                let resp = client
-                    .generate_text(
-                        &messages,
-                        None,
-                        self.config.effective_max_tokens(),
-                        self.config.temperature,
-                    )
-                    .await?;
-                return Ok(resp);
-            }
             ProviderEnum::AnthropicNative(client) => {
                 return client
                     .generate_text(
@@ -2148,7 +2170,12 @@ impl DriftProvider {
             }
         };
 
-        Self::extract_tool_calls_from_response(response, input_includes_cached)
+        Self::extract_tool_calls_from_response(
+            response,
+            input_includes_cached,
+            &self.config.provider_type,
+            &self.config.model,
+        )
     }
 
     /// Convenience method to generate text from messages.
@@ -2229,17 +2256,6 @@ impl DriftProvider {
                 }
                 let mut req = builder.build();
                 req.generate_text().await?
-            }
-            ProviderEnum::GeminiCompat(client) => {
-                let resp = client
-                    .generate_text(
-                        &messages,
-                        tools.as_ref(),
-                        self.config.effective_max_tokens(),
-                        self.config.temperature,
-                    )
-                    .await?;
-                return Ok(resp.text);
             }
             ProviderEnum::AnthropicNative(client) => {
                 return client
@@ -2366,16 +2382,6 @@ impl DriftProvider {
                 let mut req = builder.build();
                 (req.generate_text().await?, true)
             }
-            ProviderEnum::GeminiCompat(client) => {
-                return client
-                    .generate_text(
-                        &messages,
-                        tools.as_ref(),
-                        self.config.effective_max_tokens(),
-                        self.config.temperature,
-                    )
-                    .await;
-            }
             ProviderEnum::AnthropicNative(client) => {
                 return client
                     .generate_text(
@@ -2401,7 +2407,12 @@ impl DriftProvider {
             }
         };
 
-        Self::extract_tool_calls_from_response(response, input_includes_cached)
+        Self::extract_tool_calls_from_response(
+            response,
+            input_includes_cached,
+            &self.config.provider_type,
+            &self.config.model,
+        )
     }
 
     /// Extracts tool calls from the generation response.
@@ -2412,6 +2423,8 @@ impl DriftProvider {
     fn extract_tool_calls_from_response(
         response: aisdk::core::language_model::generate_text::GenerateTextResponse,
         input_includes_cached: bool,
+        provider_type: &str,
+        model: &str,
     ) -> DriftProviderResult<GenerateResponse> {
         // aisdk's `tool_calls()`/`tool_results()` aggregate across the WHOLE
         // message history, including the prior tool call we re-send when the
@@ -2420,16 +2433,27 @@ impl DriftProvider {
         // would still surface the historical call and the loop would never end.
         let last_step = response.last_step();
 
+        let mut replay_items: Vec<serde_json::Value> = Vec::new();
         let tool_calls: Vec<ToolCall> = last_step
             .as_ref()
             .and_then(|step| step.tool_calls())
             .map(|calls| {
                 calls
                     .into_iter()
-                    .map(|info| ToolCall {
-                        name: info.tool.name,
-                        arguments: info.input,
-                        id: Some(info.tool.id),
+                    .map(|info| {
+                        if let Some(extra) =
+                            info.extensions.get::<ToolCallExtraContent>().value.clone()
+                        {
+                            replay_items.push(serde_json::json!({
+                                "tool_call_id": info.tool.id,
+                                "extra_content": extra,
+                            }));
+                        }
+                        ToolCall {
+                            name: info.tool.name,
+                            arguments: info.input,
+                            id: Some(info.tool.id),
+                        }
                     })
                     .collect()
             })
@@ -2465,7 +2489,11 @@ impl DriftProvider {
         let usage = Some(token_usage_from_aisdk(&aisdk_usage, input_includes_cached));
 
         Ok(GenerateResponse {
-            provider_replay: None,
+            provider_replay: build_tool_call_extra_content_replay(
+                provider_type,
+                model,
+                replay_items,
+            ),
             text,
             tool_calls,
             tool_results,
@@ -2486,6 +2514,9 @@ impl DriftProvider {
         aisdk::core::language_model::request::OptionsStage,
     > {
         use aisdk::core::LanguageModelRequest;
+
+        let mut messages = messages;
+        inject_tool_call_extra_content(&mut messages, &config.provider_type, &config.model);
 
         let mut builder = LanguageModelRequest::builder().model(model).messages(messages);
 
@@ -2517,11 +2548,14 @@ impl DriftProvider {
     async fn drain_stream(
         stream: &mut aisdk::core::language_model::LanguageModelStream,
         sink: &tokio::sync::mpsc::UnboundedSender<StreamDelta>,
+        provider_type: &str,
+        model: &str,
     ) -> DriftProviderResult<GenerateResponse> {
         let mut text = String::new();
         let mut reasoning = String::new();
         let mut tool_calls: Vec<ToolCall> = Vec::new();
         let mut tool_results: Vec<ToolResult> = Vec::new();
+        let mut replay_items: Vec<serde_json::Value> = Vec::new();
         let mut failure: Option<(String, Option<reqwest::StatusCode>)> = None;
 
         while let Some(chunk) = stream.next().await {
@@ -2535,6 +2569,13 @@ impl DriftProvider {
                     reasoning.push_str(&r);
                 }
                 LanguageModelStreamChunkType::ToolCallAvailable(info) => {
+                    if let Some(extra) = info.extensions.get::<ToolCallExtraContent>().value.clone()
+                    {
+                        replay_items.push(serde_json::json!({
+                            "tool_call_id": info.tool.id,
+                            "extra_content": extra,
+                        }));
+                    }
                     tool_calls.push(ToolCall {
                         name: info.tool.name,
                         arguments: info.input,
@@ -2580,7 +2621,11 @@ impl DriftProvider {
         }
 
         Ok(GenerateResponse {
-            provider_replay: None,
+            provider_replay: build_tool_call_extra_content_replay(
+                provider_type,
+                model,
+                replay_items,
+            ),
             text,
             tool_calls,
             tool_results,
@@ -2623,18 +2668,6 @@ impl DriftProvider {
                 let builder = Self::build_request_builder(p.clone(), messages, &self.config);
                 let mut req = builder.build();
                 req.stream_text().await?
-            }
-            ProviderEnum::GeminiCompat(client) => {
-                let resp = client
-                    .generate_text(
-                        &messages,
-                        None,
-                        self.config.effective_max_tokens(),
-                        self.config.temperature,
-                    )
-                    .await?;
-                let text = resp.text;
-                return Ok(Box::pin(futures::stream::once(async move { Ok(text) })));
             }
             ProviderEnum::AnthropicNative(client) => {
                 return client
@@ -4525,7 +4558,10 @@ mod tests {
         drop(tx_chunks);
 
         let (sink, mut rx) = tokio::sync::mpsc::unbounded_channel::<StreamDelta>();
-        let out = DriftProvider::drain_stream(&mut stream, &sink).await.expect("drain ok");
+        let out =
+            DriftProvider::drain_stream(&mut stream, &sink, "openai-compatible", "test-model")
+                .await
+                .expect("drain ok");
 
         assert_eq!(out.text, "answer");
         assert_eq!(out.reasoning_content.as_deref(), Some("think"));
@@ -4678,5 +4714,70 @@ mod tests {
     fn generate_response_usage_defaults_to_none() {
         let r = GenerateResponse::default();
         assert!(r.usage.is_none(), "usage must default to None for backward compatibility");
+    }
+    #[test]
+    fn tool_call_extra_content_replay_injects_only_for_matching_provider_and_model() {
+        let sig = serde_json::json!({"google": {"thought_signature": "sig_abc"}});
+        let replay = build_tool_call_extra_content_replay(
+            "openai-compatible",
+            "gemini-3-flash-preview",
+            vec![serde_json::json!({
+                "tool_call_id": "call_1",
+                "extra_content": sig,
+            })],
+        )
+        .expect("replay should be constructed");
+
+        let mut tc1 = aisdk::core::tools::ToolCallInfo::new("bash");
+        tc1.id("call_1");
+        let mut tc2 = aisdk::core::tools::ToolCallInfo::new("read");
+        tc2.id("call_2");
+        let extensions = aisdk::extensions::Extensions::default();
+        extensions.insert(replay);
+
+        let mut messages = vec![aisdk::core::Message::Assistant(aisdk::core::AssistantMessage {
+            content:
+                aisdk::core::language_model::LanguageModelResponseContentType::ReasonedResponse {
+                    reasoning: String::new(),
+                    text: String::new(),
+                    tool_calls: vec![tc1, tc2],
+                    extensions,
+                },
+            usage: None,
+        })];
+
+        // Mismatched provider/model must not inject.
+        inject_tool_call_extra_content(&mut messages, "openai-compatible", "other-model");
+        if let aisdk::core::Message::Assistant(a) = &messages[0]
+            && let aisdk::core::language_model::LanguageModelResponseContentType::ReasonedResponse {
+                tool_calls,
+                ..
+            } = &a.content
+        {
+            assert!(tool_calls[0].extensions.get::<ToolCallExtraContent>().value.is_none());
+        } else {
+            panic!("unexpected message shape");
+        }
+
+        // Matching provider/model injects onto the matching tool_call_id only.
+        inject_tool_call_extra_content(
+            &mut messages,
+            "openai-compatible",
+            "gemini-3-flash-preview",
+        );
+        if let aisdk::core::Message::Assistant(a) = &messages[0]
+            && let aisdk::core::language_model::LanguageModelResponseContentType::ReasonedResponse {
+                tool_calls,
+                ..
+            } = &a.content
+        {
+            assert_eq!(
+                tool_calls[0].extensions.get::<ToolCallExtraContent>().value.as_ref(),
+                Some(&sig)
+            );
+            assert!(tool_calls[1].extensions.get::<ToolCallExtraContent>().value.is_none());
+        } else {
+            panic!("unexpected message shape");
+        }
     }
 }
