@@ -85,3 +85,61 @@ export function saveSidebarCollapsed(
     // Ignore storage errors.
   }
 }
+
+export type SessionLayout = "1x1" | "2x1" | "1x2" | "2x2" | "3x3";
+
+export const SESSION_LAYOUTS: readonly SessionLayout[] = ["1x1", "2x1", "1x2", "2x2", "3x3"];
+export const SESSION_LAYOUT_DEFAULT: SessionLayout = "1x1";
+
+const SESSION_LAYOUT_KEY = "drift.sessionLayout";
+
+export function isSessionLayout(value: unknown): value is SessionLayout {
+  return typeof value === "string" && (SESSION_LAYOUTS as readonly string[]).includes(value);
+}
+
+export function layoutDims(layout: SessionLayout): { cols: number; rows: number } {
+  const [c, r] = layout.split("x").map(Number);
+  return { cols: c || 1, rows: r || 1 };
+}
+
+export function layoutCapacity(layout: SessionLayout): number {
+  const { cols, rows } = layoutDims(layout);
+  return cols * rows;
+}
+
+export function visibleSessionIds(
+  openOrder: readonly string[],
+  activeId: string | null,
+  layout: SessionLayout,
+): string[] {
+  const cap = layoutCapacity(layout);
+  if (cap <= 1) return activeId && openOrder.includes(activeId) ? [activeId] : openOrder.slice(0, 1);
+  if (openOrder.length <= cap) return [...openOrder];
+  const base = openOrder.slice(0, cap);
+  if (activeId && openOrder.includes(activeId) && !base.includes(activeId)) {
+    base[base.length - 1] = activeId;
+  }
+  return base;
+}
+
+export function loadSessionLayout(storage?: Pick<Storage, "getItem"> | null): SessionLayout {
+  try {
+    const store = storage ?? (typeof localStorage !== "undefined" ? localStorage : null);
+    const raw = store?.getItem(SESSION_LAYOUT_KEY);
+    return isSessionLayout(raw) ? raw : SESSION_LAYOUT_DEFAULT;
+  } catch {
+    return SESSION_LAYOUT_DEFAULT;
+  }
+}
+
+export function saveSessionLayout(
+  layout: SessionLayout,
+  storage?: Pick<Storage, "setItem"> | null,
+): void {
+  try {
+    const store = storage ?? (typeof localStorage !== "undefined" ? localStorage : null);
+    store?.setItem(SESSION_LAYOUT_KEY, layout);
+  } catch {
+    // Ignore storage errors.
+  }
+}
