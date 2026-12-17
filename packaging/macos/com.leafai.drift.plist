@@ -12,7 +12,7 @@
              shell with Drift so launchd manages and signals Drift directly. -->
         <string>/bin/sh</string>
         <string>-c</string>
-        <string>cd "$HOME" &amp;&amp; exec "$@"</string>
+        <string>cd "$HOME" &amp;&amp; mkdir -p "$HOME/.drift" &amp;&amp; exec "$@" 2&gt;&gt;"$HOME/.drift/drift.stderr.log"</string>
         <string>drift</string>
         <string>/usr/local/bin/drift</string>
         <string>acp</string>

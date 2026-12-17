@@ -17,6 +17,7 @@ tracing = { workspace = true }
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation = "0.10"
 core-graphics = "0.24"
+foreign-types-shared = "0.3"
 accessibility-sys = "0.1"
 image = { version = "0.25", default-features = false, features = ["png"] }
 objc2 = "0.6.5"

@@ -3,30 +3,68 @@
 use std::ffi::c_void;
 
 use accessibility_sys::{
-    AXError, AXUIElementCopyAttributeValue, AXUIElementCreateApplication,
-    AXUIElementCreateSystemWide, AXUIElementPerformAction, AXUIElementRef, AXValueGetValue,
-    AXValueRef, kAXChildrenAttribute, kAXEnabledAttribute, kAXErrorSuccess, kAXFocusedAttribute,
+    AXError, AXUIElementCopyAttributeValue, AXUIElementCopyElementAtPosition,
+    AXUIElementCreateApplication, AXUIElementCreateSystemWide, AXUIElementPerformAction,
+    AXUIElementRef, AXValueGetTypeID, AXValueGetValue, AXValueRef, kAXChildrenAttribute,
+    kAXEnabledAttribute, kAXErrorSuccess, kAXFocusedAttribute, kAXFocusedUIElementAttribute,
     kAXPositionAttribute, kAXPressAction, kAXRoleAttribute, kAXSizeAttribute, kAXTitleAttribute,
     kAXValueAttribute, kAXValueTypeCGPoint, kAXValueTypeCGSize,
 };
 use core_foundation::array::{CFArray, CFArrayRef};
-use core_foundation::base::{CFRelease, CFTypeRef, TCFType};
+use core_foundation::base::{CFGetTypeID, CFRelease, CFTypeRef, TCFType};
 use core_foundation::boolean::CFBoolean;
 use core_foundation::dictionary::{CFDictionary, CFDictionaryRef};
 use core_foundation::number::CFNumber;
 use core_foundation::string::CFString;
 use core_graphics::display::{
-    CGPoint, CGSize, CGWindowListCopyWindowInfo, kCGNullWindowID,
-    kCGWindowListExcludeDesktopElements, kCGWindowListOptionOnScreenOnly,
+    CGDisplayBounds, CGGetActiveDisplayList, CGPoint, CGSize, CGWindowListCopyWindowInfo,
+    kCGNullWindowID, kCGWindowListExcludeDesktopElements, kCGWindowListOptionIncludingWindow,
+    kCGWindowListOptionOnScreenOnly,
 };
 use core_graphics::event::{CGEvent, CGEventTapLocation, CGEventType, CGMouseButton};
 use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
 
 use crate::types::{Bounds, OcrObservation, UiElement, WindowInfo};
 
+unsafe extern "C" {
+    fn AXIsProcessTrusted() -> bool;
+    fn CGPreflightScreenCaptureAccess() -> bool;
+}
+
+/// Check whether this process currently holds macOS Accessibility permission.
+pub fn has_accessibility_permission() -> bool {
+    unsafe { AXIsProcessTrusted() }
+}
+
+/// Check whether this process currently holds macOS Screen Recording permission.
+pub fn has_screen_recording_permission() -> bool {
+    unsafe { CGPreflightScreenCaptureAccess() }
+}
+
+fn require_accessibility_permission(tool: &str) -> Result<(), String> {
+    if !has_accessibility_permission() {
+        return Err(format!(
+            "{tool} requires macOS Accessibility permission (missing or invalidated after binary rebuild). Re-enable Drift in System Settings > Privacy & Security > Accessibility and restart."
+        ));
+    }
+    Ok(())
+}
+
+fn require_screen_recording_permission(tool: &str) -> Result<(), String> {
+    if !has_screen_recording_permission() {
+        return Err(format!(
+            "{tool} requires macOS Screen Recording permission (missing or invalidated after binary rebuild — note that macOS may report this as declined even when the binary hash changed). Re-enable Drift in System Settings > Privacy & Security > Screen Recording and restart."
+        ));
+    }
+    Ok(())
+}
+
 fn dict_get_i64(dict: &CFDictionary<CFString, *const c_void>, key: &str) -> Option<i64> {
     let cf_key = CFString::new(key);
     let val = dict.find(&cf_key)?;
+    if (*val).is_null() || unsafe { CFGetTypeID(*val) != CFNumber::type_id() } {
+        return None;
+    }
     let num = unsafe { CFNumber::wrap_under_get_rule((*val) as *const _) };
     num.to_i64()
 }
@@ -34,6 +72,9 @@ fn dict_get_i64(dict: &CFDictionary<CFString, *const c_void>, key: &str) -> Opti
 fn dict_get_bool(dict: &CFDictionary<CFString, *const c_void>, key: &str) -> Option<bool> {
     let cf_key = CFString::new(key);
     let val = dict.find(&cf_key)?;
+    if (*val).is_null() || unsafe { CFGetTypeID(*val) != CFBoolean::type_id() } {
+        return None;
+    }
     let b = unsafe { CFBoolean::wrap_under_get_rule((*val) as *const _) };
     Some(b.into())
 }
@@ -41,6 +82,9 @@ fn dict_get_bool(dict: &CFDictionary<CFString, *const c_void>, key: &str) -> Opt
 fn dict_get_string(dict: &CFDictionary<CFString, *const c_void>, key: &str) -> Option<String> {
     let cf_key = CFString::new(key);
     let val = dict.find(&cf_key)?;
+    if (*val).is_null() || unsafe { CFGetTypeID(*val) != CFString::type_id() } {
+        return None;
+    }
     let s = unsafe { CFString::wrap_under_get_rule((*val) as *const _) };
     Some(s.to_string())
 }
@@ -48,6 +92,9 @@ fn dict_get_string(dict: &CFDictionary<CFString, *const c_void>, key: &str) -> O
 fn dict_get_f64(dict: &CFDictionary<CFString, *const c_void>, key: &str) -> Option<f64> {
     let cf_key = CFString::new(key);
     let val = dict.find(&cf_key)?;
+    if (*val).is_null() || unsafe { CFGetTypeID(*val) != CFNumber::type_id() } {
+        return None;
+    }
     let num = unsafe { CFNumber::wrap_under_get_rule((*val) as *const _) };
     num.to_f64()
 }
@@ -64,7 +111,178 @@ fn dict_get_bounds(dict: &CFDictionary<CFString, *const c_void>, key: &str) -> O
     Some(Bounds::new(x, y, width, height))
 }
 
-/// Enumerate open OS windows using CoreGraphics (`CGWindowListCopyWindowInfo`).
+/// Query active displays and their bounds in global top-left screen coordinates.
+fn active_display_bounds() -> Vec<(u32, Bounds)> {
+    const MAX_DISPLAYS: u32 = 16;
+    let mut ids = [0u32; MAX_DISPLAYS as usize];
+    let mut count: u32 = 0;
+    let err = unsafe { CGGetActiveDisplayList(MAX_DISPLAYS, ids.as_mut_ptr(), &mut count) };
+    if err != 0 {
+        return Vec::new();
+    }
+    ids.into_iter()
+        .take(count as usize)
+        .map(|id| {
+            let r = unsafe { CGDisplayBounds(id) };
+            (id, Bounds::new(r.origin.x, r.origin.y, r.size.width, r.size.height))
+        })
+        .collect()
+}
+
+/// Find the display ID containing `bounds`' center, or with the largest intersection area.
+fn display_for_bounds(bounds: &Bounds, displays: &[(u32, Bounds)]) -> Option<u32> {
+    if displays.is_empty() || bounds.width <= 0.0 || bounds.height <= 0.0 {
+        return None;
+    }
+    let (cx, cy) = bounds.center();
+    if let Some((id, _)) = displays
+        .iter()
+        .find(|(_, d)| cx >= d.x && cx < d.x + d.width && cy >= d.y && cy < d.y + d.height)
+    {
+        return Some(*id);
+    }
+    displays
+        .iter()
+        .map(|(id, d)| {
+            let ix = (bounds.x + bounds.width).min(d.x + d.width) - bounds.x.max(d.x);
+            let iy = (bounds.y + bounds.height).min(d.y + d.height) - bounds.y.max(d.y);
+            let area = if ix > 0.0 && iy > 0.0 { ix * iy } else { 0.0 };
+            (*id, area)
+        })
+        .filter(|(_, area)| *area > 0.0)
+        .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+        .map(|(id, _)| id)
+}
+
+/// Map `space_id -> 1-based space_index` within each managed display via SkyLight/CGS.
+fn space_index_map() -> std::collections::HashMap<u64, u32> {
+    unsafe extern "C" {
+        fn CGSMainConnectionID() -> i32;
+        fn CGSCopyManagedDisplaySpaces(cid: i32) -> CFArrayRef;
+    }
+    let mut map = std::collections::HashMap::new();
+    let cid = unsafe { CGSMainConnectionID() };
+    if cid == 0 {
+        return map;
+    }
+    let raw = unsafe { CGSCopyManagedDisplaySpaces(cid) };
+    if raw.is_null() {
+        return map;
+    }
+    let displays: CFArray<CFDictionary<CFString, *const c_void>> =
+        unsafe { CFArray::wrap_under_create_rule(raw) };
+    for i in 0..displays.len() {
+        let Some(disp_dict) = displays.get(i) else { continue };
+        let key = CFString::new("Spaces");
+        let Some(spaces_ptr) = disp_dict.find(&key) else { continue };
+        let spaces: CFArray<CFDictionary<CFString, *const c_void>> =
+            unsafe { CFArray::wrap_under_get_rule((*spaces_ptr) as CFArrayRef) };
+        for j in 0..spaces.len() {
+            let Some(sp_dict) = spaces.get(j) else { continue };
+            if let Some(id) = dict_get_i64(&sp_dict, "ManagedSpaceID") {
+                map.insert(id as u64, (j + 1) as u32);
+            }
+        }
+    }
+    map
+}
+
+/// Return the primary Space ID for a single `window_id` via SkyLight/CGS.
+fn space_id_for_window(window_id: u32) -> Option<u64> {
+    unsafe extern "C" {
+        fn CGSMainConnectionID() -> i32;
+        fn CGSCopySpacesForWindows(cid: i32, mask: i32, window_ids: CFArrayRef) -> CFArrayRef;
+    }
+    const K_CGS_ALL_SPACES_MASK: i32 = 0x7;
+    let cid = unsafe { CGSMainConnectionID() };
+    if cid == 0 {
+        return None;
+    }
+    let wid_num = CFNumber::from(window_id as i32);
+    let wid_arr = CFArray::from_CFTypes(&[wid_num]);
+    let raw = unsafe {
+        CGSCopySpacesForWindows(cid, K_CGS_ALL_SPACES_MASK, wid_arr.as_concrete_TypeRef())
+    };
+    if raw.is_null() {
+        return None;
+    }
+    let spaces: CFArray<CFNumber> = unsafe { CFArray::wrap_under_create_rule(raw) };
+    spaces.get(0).and_then(|n| n.to_i64()).map(|id| id as u64)
+}
+
+/// Best-effort backfill of missing window titles (common on other Spaces) using ScreenCaptureKit.
+fn backfill_titles_from_sck(windows: &mut [WindowInfo]) {
+    if !has_screen_recording_permission() {
+        return;
+    }
+    let needs_title = windows.iter().any(|w| {
+        w.layer == 0 && w.title.is_none() && w.bounds.width > 0.0 && w.bounds.height > 0.0
+    });
+    if !needs_title {
+        return;
+    }
+
+    use block2::RcBlock;
+    use objc2::rc::Retained;
+    use objc2_foundation::NSError;
+    use objc2_screen_capture_kit::SCShareableContent;
+    use std::sync::{Arc, Mutex, mpsc};
+
+    ensure_app_kit_init();
+    let (tx, rx) = mpsc::channel::<Option<Retained<SCShareableContent>>>();
+    let tx = Arc::new(Mutex::new(Some(tx)));
+    let block = RcBlock::new(move |content: *mut SCShareableContent, err: *mut NSError| {
+        let sender = tx.lock().ok().and_then(|mut g| g.take());
+        let Some(sender) = sender else { return };
+        if !err.is_null() || content.is_null() {
+            let _ = sender.send(None);
+        } else {
+            let _ = sender.send(unsafe { Retained::retain(content) });
+        }
+    });
+    unsafe {
+        SCShareableContent::getShareableContentExcludingDesktopWindows_onScreenWindowsOnly_completionHandler(
+            true,
+            false,
+            &block,
+        );
+    }
+    let Ok(Some(content)) = rx.recv_timeout(std::time::Duration::from_millis(400)) else {
+        return;
+    };
+    let mut titles = std::collections::HashMap::new();
+    let sc_wins = unsafe { content.windows() };
+    for sc_w in sc_wins.iter() {
+        let id = unsafe { sc_w.windowID() };
+        if let Some(t) = unsafe { sc_w.title() } {
+            let s = t.to_string();
+            if !s.is_empty() {
+                titles.insert(id, s);
+            }
+        }
+    }
+    for w in windows.iter_mut() {
+        if w.title.is_none() {
+            if let Some(t) = titles.remove(&w.window_id) {
+                w.title = Some(t);
+            }
+        }
+    }
+}
+
+/// Fast single-window on-screen check (avoids copying the full window list during polling).
+fn is_window_on_screen(window_id: u32) -> bool {
+    let raw = unsafe { CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow, window_id) };
+    if raw.is_null() {
+        return false;
+    }
+    let array: CFArray<CFDictionary<CFString, *const c_void>> =
+        unsafe { CFArray::wrap_under_create_rule(raw as CFArrayRef) };
+    array.get(0).and_then(|dict| dict_get_bool(&dict, "kCGWindowIsOnscreen")).unwrap_or(false)
+}
+
+/// Enumerate open OS windows using CoreGraphics (`CGWindowListCopyWindowInfo`),
+/// enriched with `display_id`, `space_id`/`space_index`, and best-effort title backfill.
 pub fn list_windows(on_screen_only: bool) -> Result<Vec<WindowInfo>, String> {
     let options = if on_screen_only {
         kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements
@@ -82,6 +300,9 @@ pub fn list_windows(on_screen_only: bool) -> Result<Vec<WindowInfo>, String> {
     let array: CFArray<CFDictionary<CFString, *const c_void>> =
         unsafe { CFArray::wrap_under_create_rule(raw as CFArrayRef) };
 
+    let displays = active_display_bounds();
+    let spaces_idx = space_index_map();
+
     let mut windows = Vec::with_capacity(array.len() as usize);
     for i in 0..array.len() {
         let Some(dict_ref) = array.get(i) else {
@@ -95,9 +316,25 @@ pub fn list_windows(on_screen_only: bool) -> Result<Vec<WindowInfo>, String> {
         let on_screen = dict_get_bool(&dict_ref, "kCGWindowIsOnscreen").unwrap_or(false);
         let bounds = dict_get_bounds(&dict_ref, "kCGWindowBounds")
             .unwrap_or_else(|| Bounds::new(0.0, 0.0, 0.0, 0.0));
+        let display_id = display_for_bounds(&bounds, &displays);
+        let space_id = if layer == 0 { space_id_for_window(window_id) } else { None };
+        let space_index = space_id.and_then(|sid| spaces_idx.get(&sid).copied());
 
-        windows.push(WindowInfo { window_id, owner_name, pid, title, layer, on_screen, bounds });
+        windows.push(WindowInfo {
+            window_id,
+            owner_name,
+            pid,
+            title,
+            layer,
+            on_screen,
+            bounds,
+            display_id,
+            space_id,
+            space_index,
+        });
     }
+
+    backfill_titles_from_sck(&mut windows);
 
     Ok(windows)
 }
@@ -118,13 +355,53 @@ fn ax_get_string(el: AXUIElementRef, attr: &str) -> Option<String> {
     if raw.is_null() {
         return None;
     }
+    let type_id = unsafe { CFGetTypeID(raw) };
+    if type_id != CFString::type_id() {
+        unsafe { CFRelease(raw) };
+        return None;
+    }
     let s = unsafe { CFString::wrap_under_create_rule(raw as *const _) };
     Some(s.to_string())
+}
+
+/// Read `kAXValueAttribute` safely, handling `CFString`, `CFBoolean`, and `CFNumber`
+/// without aborting on non-string values (common on checkboxes, sliders, and windows).
+fn ax_get_value_string(el: AXUIElementRef) -> Option<String> {
+    let raw = ax_copy_attr(el, kAXValueAttribute).ok()?;
+    if raw.is_null() {
+        return None;
+    }
+    let type_id = unsafe { CFGetTypeID(raw) };
+    if type_id == CFString::type_id() {
+        let s = unsafe { CFString::wrap_under_create_rule(raw as *const _) };
+        return Some(s.to_string());
+    }
+    if type_id == CFBoolean::type_id() {
+        let b: bool = unsafe { CFBoolean::wrap_under_create_rule(raw as *const _) }.into();
+        return Some(b.to_string());
+    }
+    if type_id == CFNumber::type_id() {
+        let n = unsafe { CFNumber::wrap_under_create_rule(raw as *const _) };
+        if let Some(i) = n.to_i64() {
+            return Some(i.to_string());
+        }
+        if let Some(f) = n.to_f64() {
+            return Some(f.to_string());
+        }
+        return None;
+    }
+    unsafe { CFRelease(raw) };
+    None
 }
 
 fn ax_get_bool(el: AXUIElementRef, attr: &str) -> Option<bool> {
     let raw = ax_copy_attr(el, attr).ok()?;
     if raw.is_null() {
+        return None;
+    }
+    let type_id = unsafe { CFGetTypeID(raw) };
+    if type_id != CFBoolean::type_id() {
+        unsafe { CFRelease(raw) };
         return None;
     }
     let b = unsafe { CFBoolean::wrap_under_create_rule(raw as *const _) };
@@ -133,25 +410,38 @@ fn ax_get_bool(el: AXUIElementRef, attr: &str) -> Option<bool> {
 
 fn ax_get_bounds(el: AXUIElementRef) -> Option<Bounds> {
     let pos_raw = ax_copy_attr(el, kAXPositionAttribute).ok()?;
-    let size_raw = ax_copy_attr(el, kAXSizeAttribute).ok()?;
+    if pos_raw.is_null() {
+        return None;
+    }
+    let Ok(size_raw) = ax_copy_attr(el, kAXSizeAttribute) else {
+        unsafe { CFRelease(pos_raw) };
+        return None;
+    };
+    if size_raw.is_null() {
+        unsafe { CFRelease(pos_raw) };
+        return None;
+    }
 
+    let ax_value_tid = unsafe { AXValueGetTypeID() };
     let mut point = CGPoint::new(0.0, 0.0);
     let mut size = CGSize::new(0.0, 0.0);
 
-    let ok_pos = unsafe {
-        AXValueGetValue(
-            pos_raw as AXValueRef,
-            kAXValueTypeCGPoint,
-            (&mut point as *mut CGPoint) as *mut c_void,
-        )
-    };
-    let ok_size = unsafe {
-        AXValueGetValue(
-            size_raw as AXValueRef,
-            kAXValueTypeCGSize,
-            (&mut size as *mut CGSize) as *mut c_void,
-        )
-    };
+    let ok_pos = unsafe { CFGetTypeID(pos_raw) == ax_value_tid }
+        && unsafe {
+            AXValueGetValue(
+                pos_raw as AXValueRef,
+                kAXValueTypeCGPoint,
+                (&mut point as *mut CGPoint) as *mut c_void,
+            )
+        };
+    let ok_size = unsafe { CFGetTypeID(size_raw) == ax_value_tid }
+        && unsafe {
+            AXValueGetValue(
+                size_raw as AXValueRef,
+                kAXValueTypeCGSize,
+                (&mut size as *mut CGSize) as *mut c_void,
+            )
+        };
 
     unsafe {
         CFRelease(pos_raw);
@@ -168,7 +458,7 @@ fn ax_get_bounds(el: AXUIElementRef) -> Option<Bounds> {
 fn walk_ax_element(el: AXUIElementRef, depth: usize, max_depth: usize) -> UiElement {
     let role = ax_get_string(el, kAXRoleAttribute).unwrap_or_else(|| "Unknown".into());
     let title = ax_get_string(el, kAXTitleAttribute).filter(|s| !s.is_empty());
-    let value = ax_get_string(el, kAXValueAttribute).filter(|s| !s.is_empty());
+    let value = ax_get_value_string(el).filter(|s| !s.is_empty());
     let enabled = ax_get_bool(el, kAXEnabledAttribute);
     let focused = ax_get_bool(el, kAXFocusedAttribute);
     let bounds = ax_get_bounds(el);
@@ -177,15 +467,19 @@ fn walk_ax_element(el: AXUIElementRef, depth: usize, max_depth: usize) -> UiElem
     if depth < max_depth {
         if let Ok(children_raw) = ax_copy_attr(el, kAXChildrenAttribute) {
             if !children_raw.is_null() {
-                let arr: CFArray<*const c_void> =
-                    unsafe { CFArray::wrap_under_create_rule(children_raw as CFArrayRef) };
-                for i in 0..arr.len() {
-                    if let Some(child_ptr) = arr.get(i) {
-                        let child_el = (*child_ptr) as AXUIElementRef;
-                        if !child_el.is_null() {
-                            children.push(walk_ax_element(child_el, depth + 1, max_depth));
+                if unsafe { CFGetTypeID(children_raw) == CFArray::<*const c_void>::type_id() } {
+                    let arr: CFArray<*const c_void> =
+                        unsafe { CFArray::wrap_under_create_rule(children_raw as CFArrayRef) };
+                    for i in 0..arr.len() {
+                        if let Some(child_ptr) = arr.get(i) {
+                            let child_el = (*child_ptr) as AXUIElementRef;
+                            if !child_el.is_null() {
+                                children.push(walk_ax_element(child_el, depth + 1, max_depth));
+                            }
                         }
                     }
+                } else {
+                    unsafe { CFRelease(children_raw) };
                 }
             }
         }
@@ -196,6 +490,7 @@ fn walk_ax_element(el: AXUIElementRef, depth: usize, max_depth: usize) -> UiElem
 
 /// Inspect the accessibility UI element tree for `pid`.
 pub fn window_tree(pid: i32, max_depth: usize) -> Result<UiElement, String> {
+    require_accessibility_permission("window_tree")?;
     let app = unsafe { AXUIElementCreateApplication(pid) };
     if app.is_null() {
         return Err(format!("AXUIElementCreateApplication failed for pid {pid}"));
@@ -207,9 +502,23 @@ pub fn window_tree(pid: i32, max_depth: usize) -> Result<UiElement, String> {
 
 /// Perform a pointer click at global screen coordinates `(x, y)` (top-left origin).
 pub fn mouse_click(x: f64, y: f64, right: bool, double: bool) -> Result<(), String> {
+    require_accessibility_permission("window_action")?;
     let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
         .map_err(|_| "failed to create CGEventSource".to_string())?;
     let point = CGPoint::new(x, y);
+
+    // Move the cursor to the target position first so the window server updates
+    // hit-testing before the mouse down event arrives.
+    if let Ok(move_ev) = CGEvent::new_mouse_event(
+        source.clone(),
+        CGEventType::MouseMoved,
+        point,
+        CGMouseButton::Left,
+    ) {
+        move_ev.post(CGEventTapLocation::HID);
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+
     let (down_type, up_type, button) = if right {
         (CGEventType::RightMouseDown, CGEventType::RightMouseUp, CGMouseButton::Right)
     } else {
@@ -217,55 +526,400 @@ pub fn mouse_click(x: f64, y: f64, right: bool, double: bool) -> Result<(), Stri
     };
 
     let clicks = if double { 2 } else { 1 };
-    for _ in 0..clicks {
+    for i in 0..clicks {
         let down = CGEvent::new_mouse_event(source.clone(), down_type, point, button)
             .map_err(|_| "failed to create mouse down CGEvent".to_string())?;
         let up = CGEvent::new_mouse_event(source.clone(), up_type, point, button)
             .map_err(|_| "failed to create mouse up CGEvent".to_string())?;
         down.post(CGEventTapLocation::HID);
+        std::thread::sleep(std::time::Duration::from_millis(5));
         up.post(CGEventTapLocation::HID);
+        if i + 1 < clicks {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
     }
     Ok(())
 }
 
-/// Type Unicode text into the currently focused element using `CGEvent` keyboard events.
+/// Type Unicode text into the currently focused element using batched `CGEvent` keyboard events.
+///
+/// Chunks regular text up to 16 UTF-16 code units per event (avoiding per-character sleeps),
+/// while emitting real virtual key events for `\n`, `\r`, and `\t`.
 pub fn type_text(text: &str) -> Result<(), String> {
+    use core_graphics::event::CGEventFlags;
+    require_accessibility_permission("window_action")?;
     let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
         .map_err(|_| "failed to create CGEventSource".to_string())?;
-    for ch in text.chars() {
-        let mut buf = [0u16; 2];
-        let utf16 = ch.encode_utf16(&mut buf);
 
+    const CHUNK_UTF16_LIMIT: usize = 16;
+
+    let flush_chunk = |utf16: &[u16]| -> Result<(), String> {
+        if utf16.is_empty() {
+            return Ok(());
+        }
         let down = CGEvent::new_keyboard_event(source.clone(), 0, true)
             .map_err(|_| "failed to create key down CGEvent".to_string())?;
+        down.set_flags(CGEventFlags::CGEventFlagNull);
         down.set_string_from_utf16_unchecked(utf16);
         down.post(CGEventTapLocation::HID);
 
         let up = CGEvent::new_keyboard_event(source.clone(), 0, false)
             .map_err(|_| "failed to create key up CGEvent".to_string())?;
-        up.set_string_from_utf16_unchecked(utf16);
+        up.set_flags(CGEventFlags::CGEventFlagNull);
         up.post(CGEventTapLocation::HID);
+        if utf16.len() >= CHUNK_UTF16_LIMIT {
+            std::thread::sleep(std::time::Duration::from_micros(400));
+        }
+        Ok(())
+    };
+
+    let send_keycode = |keycode: u16| -> Result<(), String> {
+        let down = CGEvent::new_keyboard_event(source.clone(), keycode, true)
+            .map_err(|_| "failed to create key down CGEvent".to_string())?;
+        let up = CGEvent::new_keyboard_event(source.clone(), keycode, false)
+            .map_err(|_| "failed to create key up CGEvent".to_string())?;
+        down.post(CGEventTapLocation::HID);
+        up.post(CGEventTapLocation::HID);
+        std::thread::sleep(std::time::Duration::from_micros(400));
+        Ok(())
+    };
+
+    let mut chunk: Vec<u16> = Vec::with_capacity(CHUNK_UTF16_LIMIT);
+    let mut char_buf = [0u16; 2];
+
+    for ch in text.chars() {
+        match ch {
+            '\n' | '\r' => {
+                flush_chunk(&chunk)?;
+                chunk.clear();
+                send_keycode(0x24)?; // Return
+            }
+            '\t' => {
+                flush_chunk(&chunk)?;
+                chunk.clear();
+                send_keycode(0x30)?; // Tab
+            }
+            _ => {
+                let encoded = ch.encode_utf16(&mut char_buf);
+                if chunk.len() + encoded.len() > CHUNK_UTF16_LIMIT {
+                    flush_chunk(&chunk)?;
+                    chunk.clear();
+                }
+                chunk.extend_from_slice(encoded);
+            }
+        }
     }
+    flush_chunk(&chunk)?;
     Ok(())
 }
 
-/// Trigger `AXPress` on the currently focused UI element (or application root if `pid` is provided).
-pub fn ax_press(pid: Option<i32>) -> Result<(), String> {
-    let target = if let Some(p) = pid {
+/// Human-readable description for common macOS `AXError` codes.
+fn ax_error_message(err: AXError) -> &'static str {
+    match err {
+        0 => "success",
+        -25200 => "failure",
+        -25201 => "illegal argument",
+        -25202 => "invalid UI element",
+        -25203 => "invalid observer",
+        -25204 => "cannot complete",
+        -25205 => "attribute unsupported",
+        -25206 => "action unsupported (this element does not support AXPress)",
+        -25207 => "notification already registered",
+        -25208 => "notification not registered",
+        -25209 => "notification unsupported",
+        -25210 => "parameterized attribute unsupported",
+        -25211 => "accessibility API disabled",
+        -25212 => "no value",
+        -25213 => "not enough precision",
+        _ => "unknown accessibility error",
+    }
+}
+
+/// Depth-first search for an AX element matching `role` and/or `title`.
+/// Returns a retained `AXUIElementRef` (caller must `CFRelease`).
+fn find_ax_element(
+    el: AXUIElementRef,
+    role: Option<&str>,
+    title: Option<&str>,
+    depth: usize,
+    max_depth: usize,
+) -> Option<AXUIElementRef> {
+    if depth > 0 {
+        let role_ok = match role {
+            Some(want) => ax_get_string(el, kAXRoleAttribute).as_deref() == Some(want),
+            None => true,
+        };
+        let title_ok = match title {
+            Some(want) => ax_get_string(el, kAXTitleAttribute).as_deref() == Some(want),
+            None => true,
+        };
+        if role_ok && title_ok {
+            unsafe extern "C" {
+                fn CFRetain(cf: CFTypeRef) -> CFTypeRef;
+            }
+            unsafe { CFRetain(el as CFTypeRef) };
+            return Some(el);
+        }
+    }
+    if depth >= max_depth {
+        return None;
+    }
+    let children_raw = ax_copy_attr(el, kAXChildrenAttribute).ok()?;
+    if children_raw.is_null() {
+        return None;
+    }
+    if unsafe { CFGetTypeID(children_raw) != CFArray::<*const c_void>::type_id() } {
+        unsafe { CFRelease(children_raw) };
+        return None;
+    }
+    let arr: CFArray<*const c_void> =
+        unsafe { CFArray::wrap_under_create_rule(children_raw as CFArrayRef) };
+    for i in 0..arr.len() {
+        if let Some(child_ptr) = arr.get(i) {
+            let child_el = (*child_ptr) as AXUIElementRef;
+            if !child_el.is_null()
+                && let Some(found) = find_ax_element(child_el, role, title, depth + 1, max_depth)
+            {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+/// Trigger `AXPress` on a control selected by `(role, title)`, or at global coordinates `(x, y)`,
+/// or on the currently focused UI element (scoped to `pid` when provided, otherwise system-wide).
+pub fn ax_press(
+    pid: Option<i32>,
+    pos: Option<(f64, f64)>,
+    role: Option<&str>,
+    title: Option<&str>,
+) -> Result<(), String> {
+    require_accessibility_permission("window_action")?;
+    let root = if let Some(p) = pid {
         unsafe { AXUIElementCreateApplication(p) }
     } else {
         unsafe { AXUIElementCreateSystemWide() }
     };
-    if target.is_null() {
-        return Err("failed to create AXUIElement target".into());
+    if root.is_null() {
+        return Err("failed to create AXUIElement root".into());
     }
+
+    let target: AXUIElementRef = if role.is_some() || title.is_some() {
+        let found = find_ax_element(root, role, title, 0, 12);
+        unsafe { CFRelease(root as CFTypeRef) };
+        match found {
+            Some(el) => el,
+            None => {
+                return Err(format!("no UI element found matching role={role:?}, title={title:?}"));
+            }
+        }
+    } else if let Some((x, y)) = pos {
+        let mut hit: AXUIElementRef = std::ptr::null_mut();
+        let err = unsafe { AXUIElementCopyElementAtPosition(root, x as f32, y as f32, &mut hit) };
+        unsafe { CFRelease(root as CFTypeRef) };
+        if err != kAXErrorSuccess || hit.is_null() {
+            return Err(format!(
+                "AXUIElementCopyElementAtPosition({x}, {y}) failed with error {err}: {}",
+                ax_error_message(err)
+            ));
+        }
+        hit
+    } else {
+        let raw = ax_copy_attr(root, kAXFocusedUIElementAttribute);
+        unsafe { CFRelease(root as CFTypeRef) };
+        match raw {
+            Ok(ptr) if !ptr.is_null() => ptr as AXUIElementRef,
+            Ok(_) => return Err("no focused UI element found for AXPress".into()),
+            Err(err) => {
+                return Err(format!(
+                    "failed to query kAXFocusedUIElementAttribute for AXPress (error {err}: {})",
+                    ax_error_message(err)
+                ));
+            }
+        }
+    };
+
     let action = CFString::new(kAXPressAction);
     let err = unsafe { AXUIElementPerformAction(target, action.as_concrete_TypeRef()) };
     unsafe { CFRelease(target as CFTypeRef) };
     if err != kAXErrorSuccess {
-        return Err(format!("AXUIElementPerformAction(AXPress) failed with error {err}"));
+        return Err(format!(
+            "AXUIElementPerformAction(AXPress) failed with error {err}: {}",
+            ax_error_message(err)
+        ));
     }
     Ok(())
+}
+
+/// Map a human-readable key name to its macOS virtual keycode (US QWERTY ANSI layout).
+pub fn key_name_to_code(key: &str) -> Option<u16> {
+    match key.trim().to_ascii_lowercase().as_str() {
+        // Letters
+        "a" => Some(0x00),
+        "s" => Some(0x01),
+        "d" => Some(0x02),
+        "f" => Some(0x03),
+        "h" => Some(0x04),
+        "g" => Some(0x05),
+        "z" => Some(0x06),
+        "x" => Some(0x07),
+        "c" => Some(0x08),
+        "v" => Some(0x09),
+        "b" => Some(0x0B),
+        "q" => Some(0x0C),
+        "w" => Some(0x0D),
+        "e" => Some(0x0E),
+        "r" => Some(0x0F),
+        "y" => Some(0x10),
+        "t" => Some(0x11),
+        "o" => Some(0x1F),
+        "u" => Some(0x20),
+        "i" => Some(0x22),
+        "p" => Some(0x23),
+        "l" => Some(0x25),
+        "j" => Some(0x26),
+        "k" => Some(0x28),
+        "n" => Some(0x2D),
+        "m" => Some(0x2E),
+        // Digits
+        "1" => Some(0x12),
+        "2" => Some(0x13),
+        "3" => Some(0x14),
+        "4" => Some(0x15),
+        "6" => Some(0x16),
+        "5" => Some(0x17),
+        "=" | "equal" => Some(0x18),
+        "9" => Some(0x19),
+        "7" => Some(0x1A),
+        "-" | "minus" => Some(0x1B),
+        "8" => Some(0x1C),
+        "0" => Some(0x1D),
+        "]" | "rightbracket" => Some(0x1E),
+        "[" | "leftbracket" => Some(0x21),
+        "'" | "quote" => Some(0x27),
+        ";" | "semicolon" => Some(0x29),
+        "\\" | "backslash" => Some(0x2A),
+        "," | "comma" => Some(0x2B),
+        "/" | "slash" => Some(0x2C),
+        "." | "period" => Some(0x2F),
+        "`" | "grave" | "backtick" => Some(0x32),
+        // Control & whitespace
+        "return" | "enter" => Some(0x24),
+        "tab" => Some(0x30),
+        "space" => Some(0x31),
+        "delete" | "backspace" => Some(0x33),
+        "escape" | "esc" => Some(0x35),
+        "forwarddelete" | "del" => Some(0x75),
+        // Navigation
+        "left" | "arrowleft" => Some(0x7B),
+        "right" | "arrowright" => Some(0x7C),
+        "down" | "arrowdown" => Some(0x7D),
+        "up" | "arrowup" => Some(0x7E),
+        "home" => Some(0x73),
+        "end" => Some(0x77),
+        "pageup" | "pgup" => Some(0x74),
+        "pagedown" | "pgdn" => Some(0x79),
+        // Function keys
+        "f1" => Some(0x7A),
+        "f2" => Some(0x78),
+        "f3" => Some(0x63),
+        "f4" => Some(0x76),
+        "f5" => Some(0x60),
+        "f6" => Some(0x61),
+        "f7" => Some(0x62),
+        "f8" => Some(0x64),
+        "f9" => Some(0x65),
+        "f10" => Some(0x6D),
+        "f11" => Some(0x67),
+        "f12" => Some(0x6F),
+        "f13" => Some(0x69),
+        "f14" => Some(0x6B),
+        "f15" => Some(0x71),
+        "f16" => Some(0x6A),
+        "f17" => Some(0x40),
+        "f18" => Some(0x4F),
+        "f19" => Some(0x50),
+        "f20" => Some(0x5A),
+        // Modifiers (standalone press if needed)
+        "cmd" | "command" | "meta" | "super" => Some(0x37),
+        "shift" => Some(0x38),
+        "capslock" => Some(0x39),
+        "alt" | "option" | "opt" => Some(0x3A),
+        "ctrl" | "control" => Some(0x3B),
+        "fn" => Some(0x3F),
+        _ => None,
+    }
+}
+
+/// Build `CGEventFlags` from a slice of modifier names (`cmd`, `shift`, `alt`/`option`, `ctrl`, `fn`).
+fn parse_modifiers(modifiers: &[String]) -> Result<core_graphics::event::CGEventFlags, String> {
+    use core_graphics::event::CGEventFlags;
+    let mut flags = CGEventFlags::CGEventFlagNull;
+    for m in modifiers {
+        match m.trim().to_ascii_lowercase().as_str() {
+            "cmd" | "command" | "meta" | "super" => flags |= CGEventFlags::CGEventFlagCommand,
+            "shift" => flags |= CGEventFlags::CGEventFlagShift,
+            "alt" | "option" | "opt" => flags |= CGEventFlags::CGEventFlagAlternate,
+            "ctrl" | "control" => flags |= CGEventFlags::CGEventFlagControl,
+            "fn" => flags |= CGEventFlags::CGEventFlagSecondaryFn,
+            other => return Err(format!("unknown modifier '{other}'")),
+        }
+    }
+    Ok(flags)
+}
+
+/// Send a keyboard event (key press, down, or up) with optional modifiers.
+/// If `pid` is provided, posts directly to that process via `CGEventPostToPid`;
+/// otherwise posts to the global HID event stream.
+pub fn press_key(
+    key: &str,
+    modifiers: &[String],
+    action: &str,
+    pid: Option<i32>,
+    repeat: usize,
+) -> Result<u16, String> {
+    use core_graphics::event::CGEventFlags;
+    use foreign_types_shared::ForeignType;
+
+    require_accessibility_permission("window_press")?;
+
+    unsafe extern "C" {
+        fn CGEventPostToPid(pid: i32, event: core_graphics::sys::CGEventRef);
+    }
+
+    let keycode = key_name_to_code(key).ok_or_else(|| format!("unknown key '{key}'"))?;
+    let flags = parse_modifiers(modifiers)?;
+    let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
+        .map_err(|_| "failed to create CGEventSource".to_string())?;
+
+    let send_one = |is_down: bool| -> Result<(), String> {
+        let ev = CGEvent::new_keyboard_event(source.clone(), keycode, is_down)
+            .map_err(|_| "failed to create keyboard CGEvent".to_string())?;
+        if flags != CGEventFlags::CGEventFlagNull {
+            ev.set_flags(flags);
+        }
+        if let Some(target_pid) = pid {
+            unsafe { CGEventPostToPid(target_pid, ev.as_ptr()) };
+        } else {
+            ev.post(CGEventTapLocation::HID);
+        }
+        Ok(())
+    };
+
+    let count = repeat.max(1);
+    for _ in 0..count {
+        match action {
+            "press" => {
+                send_one(true)?;
+                send_one(false)?;
+            }
+            "down" => send_one(true)?,
+            "up" => send_one(false)?,
+            other => return Err(format!("unsupported action '{other}' (use press, down, or up)")),
+        }
+    }
+    Ok(keycode)
 }
 
 /// Capture a window by `window_id` and run Apple Vision OCR (`VNRecognizeTextRequest`),
@@ -562,13 +1216,11 @@ where
             .activateWithOptions(NSApplicationActivationOptions::ActivateIgnoringOtherApps);
     }
 
-    // Wait briefly for the Space-switch animation to finish so WindowServer backs the surface.
-    for _ in 0..15 {
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        if let Ok(windows) = list_windows(false) {
-            if windows.iter().any(|w| w.window_id == win.window_id && w.on_screen) {
-                break;
-            }
+    // Poll briefly with a single-window check so we return and restore focus quickly.
+    for _ in 0..60 {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        if is_window_on_screen(win.window_id) {
+            break;
         }
     }
 
@@ -644,6 +1296,7 @@ fn ensure_app_kit_init() {
 fn capture_window_cgimage(
     window_id: u32,
 ) -> Result<objc2_core_foundation::CFRetained<objc2_core_graphics::CGImage>, String> {
+    require_screen_recording_permission("window_capture/window_ocr")?;
     use std::sync::mpsc;
     use std::sync::{Arc, Mutex};
 

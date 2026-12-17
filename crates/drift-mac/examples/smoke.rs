@@ -19,8 +19,15 @@ fn main() {
 
     for w in windows.iter().take(5) {
         println!(
-            "  id={} pid={} owner={:?} title={:?} bounds={}",
-            w["window_id"], w["pid"], w["owner_name"], w["title"], w["bounds"]
+            "  id={} pid={} owner={:?} title={:?} display={} space={} (#{}) bounds={}",
+            w["window_id"],
+            w["pid"],
+            w["owner_name"],
+            w["title"],
+            w["display_id"],
+            w["space_id"],
+            w["space_index"],
+            w["bounds"]
         );
     }
 

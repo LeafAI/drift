@@ -9,6 +9,7 @@
 //! - `window_ocr`
 //! - `window_color`
 //! - `window_capture`
+//! - `window_press`
 
 pub mod types;
 
@@ -30,6 +31,7 @@ pub fn register_tools(registry: &mut ToolRegistry) {
     registry.register("window_ocr", WindowOcrTool);
     registry.register("window_color", WindowColorTool);
     registry.register("window_capture", WindowCaptureTool);
+    registry.register("window_press", WindowPressTool);
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -46,7 +48,7 @@ impl Tool for WindowListTool {
     }
 
     fn description(&self) -> &str {
-        "Lists open OS windows with window_id, owner_name, pid, title, layer, on_screen, and global screen bounds ({ x, y, width, height })."
+        "Lists open OS windows with window_id, owner_name, pid, title, layer, on_screen, display_id, space_id, space_index, and global screen bounds ({ x, y, width, height })."
     }
 
     fn parameters_schema(&self) -> Schema {
@@ -56,6 +58,10 @@ impl Tool for WindowListTool {
                 "on_screen_only": {
                     "type": "boolean",
                     "description": "When true, return only windows on the current active desktop/Space (default: false to also include windows on other desktops/Spaces)."
+                },
+                "normal_layer_only": {
+                    "type": "boolean",
+                    "description": "When true, return only standard app windows (layer == 0) with non-empty bounds, filtering out menu bar, status bar, and system overlay windows (default: true)."
                 }
             },
             "additionalProperties": false
@@ -72,8 +78,18 @@ impl Tool for WindowListTool {
         {
             let on_screen_only =
                 input.get("on_screen_only").and_then(|v| v.as_bool()).unwrap_or(false);
-            let windows = macos::list_windows(on_screen_only).map_err(ToolError::ExecutionError)?;
-            Ok(json!({ "windows": windows }))
+            let normal_layer_only =
+                input.get("normal_layer_only").and_then(|v| v.as_bool()).unwrap_or(true);
+            let mut windows =
+                macos::list_windows(on_screen_only).map_err(ToolError::ExecutionError)?;
+            if normal_layer_only {
+                windows.retain(|w| w.layer == 0 && w.bounds.width > 0.0 && w.bounds.height > 0.0);
+            }
+            let has_screen_recording_permission = macos::has_screen_recording_permission();
+            Ok(json!({
+                "has_screen_recording_permission": has_screen_recording_permission,
+                "windows": windows,
+            }))
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -178,6 +194,14 @@ impl Tool for WindowActionTool {
                 "pid": {
                     "type": "integer",
                     "description": "Target process ID for accessibility actions."
+                },
+                "role": {
+                    "type": "string",
+                    "description": "Optional AX role to match for 'ax_press' (e.g. 'AXButton', 'AXCheckBox')."
+                },
+                "title": {
+                    "type": "string",
+                    "description": "Optional AX title to match for 'ax_press' (e.g. 'OK', 'Submit'). Preferred over coordinates when a window may move, resize, or be occluded."
                 }
             },
             "required": ["action"],
@@ -214,7 +238,16 @@ impl Tool for WindowActionTool {
                 }
                 "ax_press" => {
                     let pid = input.get("pid").and_then(|v| v.as_i64()).map(|p| p as i32);
-                    macos::ax_press(pid).map_err(ToolError::ExecutionError)?;
+                    let role = input.get("role").and_then(|v| v.as_str());
+                    let title = input.get("title").and_then(|v| v.as_str());
+                    let pos = match (
+                        input.get("x").and_then(|v| v.as_f64()),
+                        input.get("y").and_then(|v| v.as_f64()),
+                    ) {
+                        (Some(x), Some(y)) => Some((x, y)),
+                        _ => None,
+                    };
+                    macos::ax_press(pid, pos, role, title).map_err(ToolError::ExecutionError)?;
                     Ok(json!({ "ok": true, "action": action }))
                 }
                 "type" => {
@@ -265,7 +298,7 @@ impl Tool for WindowOcrTool {
                 },
                 "focus_if_needed": {
                     "type": "boolean",
-                    "description": "If true and the window is off-screen/on another Space, activate its app briefly to capture and then restore the previously frontmost app (default: false)."
+                    "description": "If true and the window is off-screen/on another Space and cannot be captured in place, attempt to activate its app briefly to capture and then restore the previously frontmost app (minimized windows are typically captured in place by ScreenCaptureKit without changing focus; default: false)."
                 }
             },
             "required": ["window_id"],
@@ -347,7 +380,7 @@ impl Tool for WindowColorTool {
                 },
                 "focus_if_needed": {
                     "type": "boolean",
-                    "description": "If true and the window is off-screen/on another Space, activate its app briefly to capture and then restore the previously frontmost app (default: false)."
+                    "description": "If true and the window is off-screen/on another Space and cannot be captured in place, attempt to activate its app briefly to capture and then restore the previously frontmost app (minimized windows are typically captured in place by ScreenCaptureKit without changing focus; default: false)."
                 }
             },
             "required": ["window_id", "x", "y", "width", "height"],
@@ -448,7 +481,7 @@ impl Tool for WindowCaptureTool {
                 },
                 "focus_if_needed": {
                     "type": "boolean",
-                    "description": "If true and the window is off-screen/on another Space, activate its app briefly to capture and then restore the previously frontmost app (default: false)."
+                    "description": "If true and the window is off-screen/on another Space and cannot be captured in place, attempt to activate its app briefly to capture and then restore the previously frontmost app (minimized windows are typically captured in place by ScreenCaptureKit without changing focus; default: false)."
                 }
             },
             "required": ["window_id", "x", "y", "width", "height"],
@@ -507,6 +540,91 @@ impl Tool for WindowCaptureTool {
         {
             let _ = input;
             Err(unsupported_platform("window_capture"))
+        }
+    }
+}
+
+/// Sends keyboard events (single key, shortcut with modifiers, key down/up, or repeated press).
+pub struct WindowPressTool;
+
+impl Tool for WindowPressTool {
+    fn name(&self) -> &str {
+        "window_press"
+    }
+
+    fn description(&self) -> &str {
+        "Sends a keyboard event (press, down, or up) for a named key with optional modifiers (cmd, shift, alt/option, ctrl, fn), optional repeat count, and optional target pid."
+    }
+
+    fn parameters_schema(&self) -> Schema {
+        serde_json::from_value(json!({
+            "type": "object",
+            "properties": {
+                "key": {
+                    "type": "string",
+                    "description": "Key name (e.g. a-z, 0-9, return/enter, tab, space, escape/esc, delete/backspace, forwarddelete/del, left, right, up, down, home, end, pageup, pagedown, f1-f20, punctuation)."
+                },
+                "modifiers": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Optional modifier keys held during the event: cmd/command, shift, alt/option, ctrl/control, fn."
+                },
+                "action": {
+                    "type": "string",
+                    "enum": ["press", "down", "up"],
+                    "description": "Event action: 'press' (down then up, default), 'down', or 'up'."
+                },
+                "pid": {
+                    "type": "integer",
+                    "description": "Optional target process ID to receive the event directly via CGEventPostToPid. When omitted, posts to the global HID event stream."
+                },
+                "repeat": {
+                    "type": "integer",
+                    "description": "Number of times to repeat the action (default: 1)."
+                }
+            },
+            "required": ["key"],
+            "additionalProperties": false
+        }))
+        .unwrap()
+    }
+
+    fn execute(
+        &self,
+        input: &Value,
+        _ctx: &SessionContext,
+    ) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
+        #[cfg(target_os = "macos")]
+        {
+            let key = input
+                .get("key")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| ToolError::InvalidInput("missing 'key' field".into()))?;
+            let modifiers: Vec<String> = input
+                .get("modifiers")
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+                .unwrap_or_default();
+            let action = input.get("action").and_then(|v| v.as_str()).unwrap_or("press");
+            let pid = input.get("pid").and_then(|v| v.as_i64()).map(|p| p as i32);
+            let repeat = input.get("repeat").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
+
+            let keycode = macos::press_key(key, &modifiers, action, pid, repeat)
+                .map_err(ToolError::ExecutionError)?;
+
+            Ok(json!({
+                "key": key,
+                "keycode": keycode,
+                "modifiers": modifiers,
+                "action": action,
+                "pid": pid,
+                "repeat": repeat.max(1),
+            }))
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = input;
+            Err(unsupported_platform("window_press"))
         }
     }
 }

@@ -49,6 +49,12 @@ pub struct WindowInfo {
     pub layer: i32,
     pub on_screen: bool,
     pub bounds: Bounds,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_id: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub space_id: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub space_index: Option<u32>,
 }
 
 /// A node in an accessibility UI tree returned by `window_tree`.

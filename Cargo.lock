@@ -1309,6 +1309,7 @@ dependencies = [
  "core-graphics",
  "drift-core",
  "drift-tools",
+ "foreign-types-shared",
  "image",
  "objc2",
  "objc2-app-kit",
