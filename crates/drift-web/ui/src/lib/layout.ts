@@ -86,9 +86,34 @@ export function saveSidebarCollapsed(
   }
 }
 
-export type SessionLayout = "1x1" | "2x1" | "1x2" | "2x2" | "3x3";
+export type SessionLayout =
+  | "1x1"
+  | "1x2"
+  | "2x1"
+  | "2x2"
+  | "2x3"
+  | "3x2"
+  | "3x3"
+  | "2x4"
+  | "4x2"
+  | "3x4"
+  | "4x3"
+  | "4x4";
 
-export const SESSION_LAYOUTS: readonly SessionLayout[] = ["1x1", "2x1", "1x2", "2x2", "3x3"];
+export const SESSION_LAYOUTS: readonly SessionLayout[] = [
+  "1x1",
+  "1x2",
+  "2x1",
+  "2x2",
+  "2x3",
+  "3x2",
+  "3x3",
+  "2x4",
+  "4x2",
+  "3x4",
+  "4x3",
+  "4x4",
+];
 export const SESSION_LAYOUT_DEFAULT: SessionLayout = "1x1";
 
 const SESSION_LAYOUT_KEY = "drift.sessionLayout";

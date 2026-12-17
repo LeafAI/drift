@@ -61,8 +61,12 @@ describe("session layouts", () => {
     expect(layoutDims("2x1")).toEqual({ rows: 2, cols: 1 });
     expect(layoutDims("1x2")).toEqual({ rows: 1, cols: 2 });
     expect(layoutDims("2x2")).toEqual({ cols: 2, rows: 2 });
-    expect(layoutDims("3x3")).toEqual({ cols: 3, rows: 3 });
+    expect(layoutDims("2x3")).toEqual({ rows: 2, cols: 3 });
+    expect(layoutDims("3x2")).toEqual({ rows: 3, cols: 2 });
+    expect(layoutDims("3x3")).toEqual({ rows: 3, cols: 3 });
+    expect(layoutDims("4x4")).toEqual({ rows: 4, cols: 4 });
     expect(layoutCapacity("3x3")).toBe(9);
+    expect(layoutCapacity("4x4")).toBe(16);
   });
 
   test("visibleSessionIds keeps activeId visible when open sessions exceed capacity", () => {
