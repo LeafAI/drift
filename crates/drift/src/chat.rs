@@ -77,7 +77,7 @@ async fn build_chat_state(args: &AcpArgs) -> Result<ServerState, Box<dyn Error>>
 
     let compaction = cfg.resolve_compaction(&provider_name);
 
-    let mcp_client_manager = McpClientManager::new();
+    let mcp_client_manager = McpClientManager::with_path(cfg.resolve_path());
 
     let permission_runtime =
         PermissionRuntime::new(cfg.permission_mode(), cfg.classify_permission_set());
@@ -544,7 +544,13 @@ pub(crate) async fn run_chat(args: AcpArgs) -> Result<(), Box<dyn Error>> {
                     Ok(ticket) => {
                         let lock = state.session_manager.turn_guard(&session_id).await;
                         if let Some(_guard) = ticket.begin(lock).await {
-                            run_shell_escape(command, use_color, &sh_pid_tx).await;
+                            run_shell_escape(
+                                command,
+                                use_color,
+                                &sh_pid_tx,
+                                state.resolved_path.as_deref(),
+                            )
+                            .await;
                         }
                     }
                     Err(e) => println!("{e}"),
@@ -997,9 +1003,13 @@ async fn run_shell_escape(
     command: &str,
     use_color: bool,
     sh_pid_tx: &tokio::sync::watch::Sender<Option<u32>>,
+    path_override: Option<&std::ffi::OsStr>,
 ) {
     let mut cmd = tokio::process::Command::new("sh");
     cmd.arg("-c").arg(command);
+    if let Some(path) = path_override {
+        cmd.env("PATH", path);
+    }
     #[cfg(unix)]
     cmd.process_group(0);
 

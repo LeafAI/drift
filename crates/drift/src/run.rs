@@ -414,7 +414,7 @@ pub async fn run_script(args: RunArgs) -> Result<(), Box<dyn std::error::Error>>
 
     let provider = DriftProvider::new(provider_builder)?;
     let boxed: Box<dyn TextGenerator> = Box::new(provider);
-    let mcp_manager = Arc::new(McpClientManager::new());
+    let mcp_manager = Arc::new(McpClientManager::with_path(cfg.resolve_path()));
     super::auto_connect_mcp_servers(&mcp_manager).await;
 
     // Memory: 4-scope hierarchy (global, user, project, session)

@@ -96,6 +96,10 @@ pub struct SessionContext {
     /// this field) — tools needing it must handle that case explicitly
     /// rather than assuming it is always populated.
     pub session_manager: Option<SessionManager>,
+    /// Optional resolved `PATH` override from `config.yaml`'s `path` setting,
+    /// applied to spawned child processes (`shell_exec`, etc.) without mutating
+    /// global process environment state.
+    pub path_override: Option<std::ffi::OsString>,
 }
 
 // Manual `Debug`: `SessionManager` does not implement it (it holds live
@@ -109,6 +113,7 @@ impl std::fmt::Debug for SessionContext {
             .field("session_dir", &self.session_dir)
             .field("cwd", &self.cwd)
             .field("session_manager", &self.session_manager.is_some())
+            .field("path_override", &self.path_override)
             .finish()
     }
 }
@@ -122,6 +127,7 @@ impl SessionContext {
             session_dir: std::path::PathBuf::from("."),
             cwd: std::path::PathBuf::from("."),
             session_manager: None,
+            path_override: None,
         }
     }
 }

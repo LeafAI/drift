@@ -271,6 +271,7 @@ mod tests {
             session_dir: tmp.path().to_path_buf(),
             cwd: tmp.path().to_path_buf(),
             session_manager: None,
+            path_override: None,
         };
         let config_path = tmp.path().join("plugins.yaml");
         let input = serde_json::json!({"command": "plan"});
@@ -286,6 +287,7 @@ mod tests {
             session_dir: tmp.path().to_path_buf(),
             cwd: tmp.path().to_path_buf(),
             session_manager: None,
+            path_override: None,
         };
         let config_path = tmp.path().join("plugins.yaml");
         let input = serde_json::json!({"command": "missing"});
@@ -358,6 +360,7 @@ mod tests {
             session_dir: tmp.path().to_path_buf(),
             cwd: tmp.path().to_path_buf(),
             session_manager: Some(manager.clone()),
+            path_override: None,
         };
 
         let input = serde_json::json!({"agent": "demo:reviewer"});

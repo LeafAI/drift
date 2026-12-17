@@ -88,6 +88,9 @@ impl Tool for ShellExecTool {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        if let Some(ref path) = ctx.path_override {
+            cmd.env("PATH", path);
+        }
         if let Some(cwd) = input["cwd"].as_str() {
             // An explicit "cwd" input is user/model intent: resolve it
             // against the session's own cwd (never the process cwd) and set
@@ -232,6 +235,7 @@ mod tests {
             session_dir: dir.path().to_path_buf(),
             cwd: dir.path().to_path_buf(),
             session_manager: None,
+            path_override: None,
         };
 
         // No explicit "cwd" input: must run in the session's own cwd, not
@@ -345,5 +349,32 @@ mod tests {
         let input = serde_json::json!({"command": "sleep 0.2; echo done"});
         let result = ShellExecTool.execute(&input, &SessionContext::test()).unwrap();
         assert!(result["stdout"].as_str().unwrap().contains("done"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_shell_exec_applies_path_override() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("drift-custom-path-tool");
+        std::fs::write(&bin, "#!/bin/sh\necho custom-ok\n").unwrap();
+        let mut perms = std::fs::metadata(&bin).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&bin, perms).unwrap();
+
+        let mut ctx = SessionContext::test();
+        ctx.cwd = dir.path().to_path_buf();
+        ctx.path_override = Some(
+            std::env::join_paths([
+                dir.path(),
+                std::path::Path::new("/usr/bin"),
+                std::path::Path::new("/bin"),
+            ])
+            .unwrap(),
+        );
+        let input = serde_json::json!({"command": "drift-custom-path-tool"});
+        let result = ShellExecTool.execute(&input, &ctx).unwrap();
+        assert_eq!(result["exit_code"].as_i64().unwrap(), 0, "{result:?}");
+        assert_eq!(result["stdout"].as_str().unwrap().trim(), "custom-ok");
     }
 }

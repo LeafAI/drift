@@ -759,6 +759,10 @@ pub struct ServerState {
     /// (unlike `provider_overrides`, nothing installs a *new* named
     /// provider at runtime -- only `config.yaml` entries are ever named).
     pub(crate) config: Arc<crate::config::DriftConfig>,
+    /// Resolved `PATH` override from `config.yaml`'s `path` setting, cached
+    /// once at startup and propagated to `SessionContext`, hooks, and shell
+    /// escapes.
+    pub(crate) resolved_path: Option<std::ffi::OsString>,
 }
 
 impl ServerState {
@@ -1225,7 +1229,14 @@ async fn run_post_tool_use_hook(
         "tool_response": result.content,
         "is_error": result.is_error,
     });
-    let outcome = run_hooks(hooks, HookEvent::PostToolUse, &result.name, &input).await;
+    let outcome = drift_tools::hooks_engine::run_hooks_with_path(
+        hooks,
+        HookEvent::PostToolUse,
+        &result.name,
+        &input,
+        ctx.path_override.as_deref(),
+    )
+    .await;
     if outcome.additional_context.is_empty() {
         return result;
     }
@@ -2061,6 +2072,7 @@ impl AcpServer {
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
             provider_overrides: Default::default(),
+            resolved_path: config.resolve_path(),
             config,
         };
 
@@ -8391,6 +8403,7 @@ impl AcpServer {
             session_dir,
             cwd,
             session_manager: Some(state.session_manager.clone()),
+            path_override: state.resolved_path.clone(),
         }
     }
 
@@ -8604,11 +8617,12 @@ impl AcpServer {
             let mut args = tool_call.arguments.clone();
 
             if let Some(hooks) = hooks {
-                let pre_outcome = run_hooks(
+                let pre_outcome = drift_tools::hooks_engine::run_hooks_with_path(
                     hooks,
                     HookEvent::PreToolUse,
                     &tool_call.name,
                     &pre_tool_use_input(&session_context, &tool_call.name, &args, &tool_call.id),
+                    session_context.path_override.as_deref(),
                 )
                 .await;
                 match pre_outcome.decision {
@@ -9657,7 +9671,14 @@ impl AcpServer {
                     "keep_recent": keep,
                 }),
             );
-            let outcome = run_hooks(&state.hooks, HookEvent::PreCompact, "", &input).await;
+            let outcome = drift_tools::hooks_engine::run_hooks_with_path(
+                &state.hooks,
+                HookEvent::PreCompact,
+                "",
+                &input,
+                state.resolved_path.as_deref(),
+            )
+            .await;
             if !matches!(outcome.decision, HookDecision::None) {
                 tracing::debug!(
                     "PreCompact hook returned {:?} for session {}; PreCompact decisions \
@@ -9753,7 +9774,14 @@ impl AcpServer {
                     "message_count": new_count,
                 }),
             );
-            run_hooks(&state.hooks, HookEvent::PostCompact, "", &input).await;
+            drift_tools::hooks_engine::run_hooks_with_path(
+                &state.hooks,
+                HookEvent::PostCompact,
+                "",
+                &input,
+                state.resolved_path.as_deref(),
+            )
+            .await;
         }
         Ok(summarized_count)
     }
@@ -10776,6 +10804,7 @@ pub(crate) mod tests_support {
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            resolved_path: None,
             provider_overrides: Default::default(),
             config: Arc::new(crate::config::DriftConfig::default()),
         }
@@ -10986,6 +11015,7 @@ mod tests {
         let sid = session.id;
         session_manager.add_message(&sid, Message::User("hi".into())).await.unwrap();
         let state = ServerState {
+            resolved_path: None,
             provider_config: None,
             provider: std::sync::Arc::new(tokio::sync::Mutex::new(provider))
                 as std::sync::Arc<tokio::sync::Mutex<dyn TextGenerator>>,
@@ -11063,6 +11093,7 @@ mod tests {
             session_manager.add_message(&sid, m).await.unwrap();
         }
         let state = ServerState {
+            resolved_path: None,
             provider_config: None,
             provider: std::sync::Arc::new(tokio::sync::Mutex::new(provider))
                 as std::sync::Arc<tokio::sync::Mutex<dyn TextGenerator>>,
@@ -11149,6 +11180,7 @@ mod tests {
         session_manager.set_message_compactable(&sid, 2, false).await.unwrap();
 
         let state = ServerState {
+            resolved_path: None,
             provider_config: None,
             provider: std::sync::Arc::new(tokio::sync::Mutex::new(provider))
                 as std::sync::Arc<tokio::sync::Mutex<dyn TextGenerator>>,
@@ -11242,6 +11274,7 @@ mod tests {
         }
 
         let state = ServerState {
+            resolved_path: None,
             provider_config: None,
             provider: std::sync::Arc::new(tokio::sync::Mutex::new(provider))
                 as std::sync::Arc<tokio::sync::Mutex<dyn TextGenerator>>,
@@ -11329,6 +11362,7 @@ mod tests {
         session_manager.add_message(&sid, Message::User(UserMessage::new("u1"))).await.unwrap();
 
         let state = ServerState {
+            resolved_path: None,
             provider_config: None,
             provider: std::sync::Arc::new(tokio::sync::Mutex::new(provider))
                 as std::sync::Arc<tokio::sync::Mutex<dyn TextGenerator>>,
@@ -11424,6 +11458,7 @@ mod tests {
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            resolved_path: None,
             provider_overrides: Default::default(),
             config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
@@ -13360,6 +13395,7 @@ mod tests {
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            resolved_path: None,
             provider_overrides: Default::default(),
             config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
@@ -13428,6 +13464,7 @@ mod tests {
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            resolved_path: None,
             provider_overrides: Default::default(),
             config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
@@ -13496,6 +13533,7 @@ mod tests {
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            resolved_path: None,
             provider_overrides: Default::default(),
             config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
@@ -13567,6 +13605,7 @@ mod tests {
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            resolved_path: None,
             provider_overrides: Default::default(),
             config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
@@ -13637,6 +13676,7 @@ mod tests {
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            resolved_path: None,
             provider_overrides: Default::default(),
             config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
@@ -13737,6 +13777,7 @@ mod tests {
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            resolved_path: None,
             provider_overrides: Default::default(),
             config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
@@ -13869,6 +13910,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            resolved_path: None,
             provider_overrides: Default::default(),
             config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
@@ -13924,6 +13966,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            resolved_path: None,
             provider_overrides: Default::default(),
             config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         }
@@ -14235,6 +14278,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            resolved_path: None,
             provider_overrides: Default::default(),
             config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
@@ -14286,6 +14330,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            resolved_path: None,
             provider_overrides: Default::default(),
             config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
@@ -14359,6 +14404,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            resolved_path: None,
             provider_overrides: Default::default(),
             config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
@@ -14559,6 +14605,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            resolved_path: None,
             provider_overrides: Default::default(),
             config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
@@ -14677,6 +14724,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            resolved_path: None,
             provider_overrides: Default::default(),
             config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
@@ -14811,6 +14859,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            resolved_path: None,
             provider_overrides: Default::default(),
             config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
@@ -14899,6 +14948,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            resolved_path: None,
             provider_overrides: Default::default(),
             config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
@@ -14990,6 +15040,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            resolved_path: None,
             provider_overrides: Default::default(),
             config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
@@ -15076,6 +15127,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            resolved_path: None,
             provider_overrides: Default::default(),
             config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
@@ -15142,6 +15194,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            resolved_path: None,
             provider_overrides: Default::default(),
             config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
@@ -15288,6 +15341,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            resolved_path: None,
             provider_overrides: Default::default(),
             config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
@@ -15970,6 +16024,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            resolved_path: None,
             provider_overrides: Default::default(),
             config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         }
@@ -16114,6 +16169,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            resolved_path: None,
             provider_overrides: Default::default(),
             config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
@@ -16174,6 +16230,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            resolved_path: None,
             provider_overrides: Default::default(),
             config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         }
@@ -17668,6 +17725,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            resolved_path: None,
             provider_overrides: Default::default(),
             config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
@@ -17974,6 +18032,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            resolved_path: None,
             provider_overrides: Default::default(),
             config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
@@ -18359,6 +18418,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            resolved_path: None,
             provider_overrides: Default::default(),
             config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
@@ -18421,6 +18481,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            resolved_path: None,
             provider_overrides: Default::default(),
             config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
@@ -18475,6 +18536,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            resolved_path: None,
             provider_overrides: Default::default(),
             config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
@@ -18528,6 +18590,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            resolved_path: None,
             provider_overrides: Default::default(),
             config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
@@ -18584,6 +18647,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            resolved_path: None,
             provider_overrides: Default::default(),
             config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
@@ -18702,6 +18766,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            resolved_path: None,
             provider_overrides: Default::default(),
             config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
@@ -18763,6 +18828,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            resolved_path: None,
             provider_overrides: Default::default(),
             config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
@@ -18825,6 +18891,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            resolved_path: None,
             provider_overrides: Default::default(),
             config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
@@ -18889,6 +18956,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            resolved_path: None,
             provider_overrides: Default::default(),
             config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
@@ -18950,6 +19018,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            resolved_path: None,
             provider_overrides: Default::default(),
             config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
@@ -19006,6 +19075,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            resolved_path: None,
             provider_overrides: Default::default(),
             config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
@@ -19050,6 +19120,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            resolved_path: None,
             provider_overrides: Default::default(),
             config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
@@ -19088,6 +19159,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            resolved_path: None,
             provider_overrides: Default::default(),
             config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
@@ -19141,6 +19213,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            resolved_path: None,
             provider_overrides: Default::default(),
             config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
@@ -19185,6 +19258,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            resolved_path: None,
             provider_overrides: Default::default(),
             config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
@@ -19339,6 +19413,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            resolved_path: None,
             provider_overrides: Default::default(),
             config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
@@ -19427,6 +19502,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            resolved_path: None,
             provider_overrides: Default::default(),
             config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
@@ -19513,6 +19589,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            resolved_path: None,
             provider_overrides: Default::default(),
             config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
@@ -19587,6 +19664,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            resolved_path: None,
             provider_overrides: Default::default(),
             config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
@@ -19680,6 +19758,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            resolved_path: None,
             provider_overrides: Default::default(),
             config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
@@ -19764,6 +19843,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            resolved_path: None,
             provider_overrides: Default::default(),
             config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
@@ -19851,6 +19931,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            resolved_path: None,
             provider_overrides: Default::default(),
             config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
@@ -20545,6 +20626,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            resolved_path: None,
             provider_overrides: Default::default(),
             config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
@@ -20612,6 +20694,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            resolved_path: None,
             provider_overrides: Default::default(),
             config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
@@ -20698,6 +20781,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            resolved_path: None,
             provider_overrides: Default::default(),
             config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
@@ -20766,6 +20850,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            resolved_path: None,
             provider_overrides: Default::default(),
             config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
@@ -20838,6 +20923,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            resolved_path: None,
             provider_overrides: Default::default(),
             config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
@@ -22912,6 +22998,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            resolved_path: None,
             provider_overrides: Default::default(),
             config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
@@ -23051,6 +23138,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            resolved_path: None,
             provider_overrides: Default::default(),
             config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
@@ -23167,6 +23255,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            resolved_path: None,
             provider_overrides: Default::default(),
             config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
@@ -23264,6 +23353,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            resolved_path: None,
             provider_overrides: Default::default(),
             config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
@@ -24000,6 +24090,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            resolved_path: None,
             provider_overrides: Default::default(),
             config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
@@ -24061,6 +24152,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            resolved_path: None,
             provider_overrides: Default::default(),
             config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
@@ -24323,6 +24415,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            resolved_path: None,
             provider_overrides: Default::default(),
             config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
@@ -24405,6 +24498,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            resolved_path: None,
             provider_overrides: Default::default(),
             config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
@@ -24515,6 +24609,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            resolved_path: None,
             provider_overrides: Default::default(),
             config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
@@ -24620,6 +24715,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            resolved_path: None,
             provider_overrides: Default::default(),
             config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
@@ -24734,6 +24830,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            resolved_path: None,
             provider_overrides: Default::default(),
             config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
@@ -24873,6 +24970,7 @@ steps:
             .await;
 
         let state = ServerState {
+            resolved_path: None,
             provider_config: None,
             provider: std::sync::Arc::new(tokio::sync::Mutex::new(provider))
                 as std::sync::Arc<tokio::sync::Mutex<dyn TextGenerator>>,
@@ -24945,6 +25043,7 @@ steps:
             .unwrap();
 
         let state = ServerState {
+            resolved_path: None,
             provider_config: None,
             provider: std::sync::Arc::new(tokio::sync::Mutex::new(provider))
                 as std::sync::Arc<tokio::sync::Mutex<dyn TextGenerator>>,
@@ -25023,6 +25122,7 @@ steps:
             .await;
 
         let state = ServerState {
+            resolved_path: None,
             provider_config: None,
             provider: std::sync::Arc::new(tokio::sync::Mutex::new(provider))
                 as std::sync::Arc<tokio::sync::Mutex<dyn TextGenerator>>,
@@ -25243,6 +25343,7 @@ steps:
         let sid = session.id;
 
         let state = ServerState {
+            resolved_path: None,
             provider_config: None,
             provider: std::sync::Arc::new(tokio::sync::Mutex::new(provider))
                 as std::sync::Arc<tokio::sync::Mutex<dyn TextGenerator>>,
@@ -25331,6 +25432,7 @@ steps:
             .await;
 
         let state = ServerState {
+            resolved_path: None,
             provider_config: None,
             provider: std::sync::Arc::new(tokio::sync::Mutex::new(provider))
                 as std::sync::Arc<tokio::sync::Mutex<dyn TextGenerator>>,
@@ -25443,6 +25545,7 @@ steps:
             .await;
 
         let state = ServerState {
+            resolved_path: None,
             provider_config: None,
             provider: std::sync::Arc::new(tokio::sync::Mutex::new(provider))
                 as std::sync::Arc<tokio::sync::Mutex<dyn TextGenerator>>,
@@ -25523,6 +25626,7 @@ steps:
         session_manager: &SessionManager,
     ) -> ServerState {
         ServerState {
+            resolved_path: None,
             provider_config: None,
             provider,
             tool_registry: std::sync::Arc::new(ToolRegistry::new()),
@@ -25869,6 +25973,7 @@ steps:
             client_capabilities: Arc::new(tokio::sync::RwLock::new(None)),
             client_ext_tools: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             active_wakeups: Default::default(),
+            resolved_path: None,
             provider_overrides: Default::default(),
             config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
@@ -26034,6 +26139,7 @@ steps:
         }
 
         let state = ServerState {
+            resolved_path: None,
             provider_config: None,
             provider: std::sync::Arc::new(tokio::sync::Mutex::new(provider))
                 as std::sync::Arc<tokio::sync::Mutex<dyn TextGenerator>>,
@@ -26168,6 +26274,7 @@ steps:
         let marker = marker_dir.path().join("stop-ran");
         let (base, mock) = tool_free_continuation_fixture();
         let state = ServerState {
+            resolved_path: None,
             hooks: hooks_config_for(
                 "Stop",
                 None,
