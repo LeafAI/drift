@@ -758,6 +758,8 @@ pub(crate) fn build_tool_registry(
         tool_registry
             .register("memory_promote", memory_tools::MemoryPromoteTool::new(Arc::clone(mem)));
     }
+    #[cfg(feature = "mac")]
+    drift_mac::register_tools(&mut tool_registry);
     tool_registry
 }
 

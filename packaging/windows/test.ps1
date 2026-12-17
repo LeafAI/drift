@@ -49,15 +49,29 @@ try {
     if ($entry -ne "`"$root\DriftAgent.exe`"") { throw "Unexpected login entry $entry" }
     Stop-Process -Id $current -Force
     Wait-Drift $current
-    Invoke-Installer "msiexec.exe" "/x `"$msi`" /qn /norestart"
+    Invoke-Installer "msiexec.exe" "/x `"$msi`" /qn /norestart /l*v uninstall.log"
     Invoke-Installer $setup "/S"
     Wait-Drift
 } catch {
-    if (Test-Path install.log) { Get-Content install.log -Tail 100 }
+    if (Test-Path uninstall.log) {
+        Write-Host "=== uninstall.log ==="
+        Get-Content uninstall.log -Tail 120
+    } elseif (Test-Path install.log) {
+        Write-Host "=== install.log ==="
+        Get-Content install.log -Tail 100
+    }
     throw
 } finally {
     if (Test-Path "$root\DriftAgent.exe") {
-        Invoke-Installer "msiexec.exe" "/x `"$msi`" /qn /norestart"
+        try {
+            Invoke-Installer "msiexec.exe" "/x `"$msi`" /qn /norestart /l*v uninstall-cleanup.log"
+        } catch {
+            if (Test-Path uninstall-cleanup.log) {
+                Write-Host "=== uninstall-cleanup.log ==="
+                Get-Content uninstall-cleanup.log -Tail 120
+            }
+            throw
+        }
     }
 }
 if ((Test-Path "$root\drift.exe") -or (Get-Process DriftAgent -ErrorAction SilentlyContinue) -or

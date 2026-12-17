@@ -20,14 +20,17 @@ pkg-test: pkg
 OUT_DIR ?= $(CARGO_TARGET_DIR)
 LINUX_TARGET ?= $(shell uname -m)-unknown-linux-musl
 WINDOWS_TARGET := x86_64-pc-windows-msvc
-RELEASE_FLAGS = --locked --release -p drift --features web,web-auth --target-dir "$(CARGO_TARGET_DIR)"
+RELEASE_FEATURES = web,web-auth
+MACOS_RELEASE_FEATURES = web,web-auth,mac
+RELEASE_FLAGS = --locked --release -p drift --features $(if $(filter Darwin,$(shell uname -s)),$(MACOS_RELEASE_FEATURES),$(RELEASE_FEATURES)) --target-dir "$(CARGO_TARGET_DIR)"
+CROSS_RELEASE_FLAGS = --locked --release -p drift --features $(RELEASE_FEATURES) --target-dir "$(CARGO_TARGET_DIR)"
 
 .PHONY: deb rpm linux-build linux-test exe msi windows-build
 
 ifndef LINUX_BIN
 LINUX_BIN := $(CARGO_TARGET_DIR)/$(LINUX_TARGET)/release/drift
 linux-build:
-	$(CARGO) build $(RELEASE_FLAGS) --target $(LINUX_TARGET)
+	$(CARGO) build $(CROSS_RELEASE_FLAGS) --target $(LINUX_TARGET)
 endif
 
 deb rpm: linux-build
@@ -39,7 +42,7 @@ linux-test: deb rpm
 ifndef WINDOWS_BIN
 WINDOWS_BIN := $(CARGO_TARGET_DIR)/$(WINDOWS_TARGET)/release/drift.exe
 windows-build:
-	$(CARGO) xwin build $(RELEASE_FLAGS) --target $(WINDOWS_TARGET)
+	$(CARGO) xwin build $(CROSS_RELEASE_FLAGS) --target $(WINDOWS_TARGET)
 endif
 
 # The EXE setup embeds the MSI. A single invocation emits both and the portable CLI.

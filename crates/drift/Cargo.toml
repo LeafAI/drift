@@ -128,6 +128,8 @@ drift-web-auth = { path = "../drift-web-auth", optional = true }
 # `drift-confine` crates, and a build without it has no `worker` subcommand at all.
 drift-link = { path = "../drift-link", optional = true }
 drift-confine = { path = "../drift-confine", optional = true }
+# Optional macOS window sensing and control tools (`--features mac`).
+drift-mac = { path = "../drift-mac", optional = true }
 # No-echo password prompt for `drift auth hash-password` (web-auth only).
 rpassword = { version = "7", optional = true }
 
@@ -162,6 +164,8 @@ web-auth = ["dep:drift-web-auth", "dep:rpassword"]
 web = ["dep:drift-web"]
 # `drift worker`: the per-user agent process of a multi-user deployment. Off by default.
 multiuser = ["dep:drift-link", "dep:drift-confine"]
+# macOS window sensing and control tools (`window_list`, `window_tree`, `window_action`, `window_ocr`).
+mac = ["dep:drift-mac"]
 
 [dev-dependencies]
 flate2 = "1"

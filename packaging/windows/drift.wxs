@@ -23,7 +23,7 @@
     <CustomAction Id="StopDrift" FileKey="Supervisor" ExeCommand="--stop" Return="ignore"/>
     <CustomAction Id="StartDrift" FileKey="Supervisor" ExeCommand="" Return="asyncNoWait"/>
     <InstallExecuteSequence>
-      <Custom Action="StopDrift" Before="InstallValidate">Installed</Custom>
+      <Custom Action="StopDrift" After="CostFinalize">Installed</Custom>
       <Custom Action="StartDrift" After="InstallFinalize">NOT REMOVE</Custom>
     </InstallExecuteSequence>
   </Product>
