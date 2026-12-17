@@ -17,6 +17,7 @@ use crate::acp_server::ServerState;
 
 pub(crate) const WORKSPACE_LIST_DIR_METHOD: &str = "workspace/list_dir";
 pub(crate) const WORKSPACE_READ_FILE_METHOD: &str = "workspace/read_file";
+pub(crate) const SESSION_PLAN_METHOD: &str = "session/plan";
 
 const MAX_DIR_ENTRIES: usize = 1000;
 const MAX_READ_BYTES: usize = 512 * 1024;
@@ -72,6 +73,18 @@ struct ReadFileResult {
     encoding: Option<&'static str>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionPlanParams {
+    session_id: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionPlanResult {
+    items: Vec<drift_core::plan::PlanItem>,
+}
+
 pub(crate) async fn handle_dispatch(state: &ServerState, message: Dispatch) -> bool {
     let Dispatch::Request(request, responder) = message else {
         return false;
@@ -80,12 +93,29 @@ pub(crate) async fn handle_dispatch(state: &ServerState, message: Dispatch) -> b
     let result = match method.as_str() {
         WORKSPACE_LIST_DIR_METHOD => handle_list_dir(state, request).await,
         WORKSPACE_READ_FILE_METHOD => handle_read_file(state, request).await,
+        SESSION_PLAN_METHOD => handle_session_plan(state, request).await,
         _ => return false,
     };
     if let Err(e) = responder.respond_with_result(result) {
         warn!("{method}: failed to send response: {e}");
     }
     true
+}
+
+async fn handle_session_plan(
+    state: &ServerState,
+    request: UntypedMessage,
+) -> Result<serde_json::Value, AcpError> {
+    let params: SessionPlanParams = serde_json::from_value(request.params().clone())
+        .map_err(|e| AcpError::invalid_params().data(e.to_string()))?;
+    let sid = drift_core::SessionId(params.session_id);
+    let items = state
+        .session_manager
+        .get_plan(&sid)
+        .await
+        .map_err(|e| AcpError::internal_error().data(e.to_string()))?;
+    serde_json::to_value(SessionPlanResult { items })
+        .map_err(|e| AcpError::internal_error().data(e.to_string()))
 }
 
 async fn resolve_session_root(

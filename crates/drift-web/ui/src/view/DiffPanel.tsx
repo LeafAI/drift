@@ -6,6 +6,7 @@ import type { DiffResult, Fold, Line, Row } from "../diff/engine";
 import { highlightLine, languageFor } from "../diff/highlight";
 import { formatBytes, unavailableMessage } from "../diff/format";
 import { buildChangedIndex, closeFileTab, normalizeRelPath, openFileTab, type ActivePanelTab, type ChangedIndex } from "../diff/panel-tabs";
+import { groupDelegationsBySession, groupPlanItemsBySession } from "../diff/session-tables";
 import { isRasterImageKind, previewKindFor } from "../diff/preview";
 import type { SessionState } from "../store/model";
 import { t } from "../strings";
@@ -290,6 +291,7 @@ function FolderNodes({
 
 export function DiffPanel({
   session,
+  sessions,
   base,
   onClose,
   onListDir,
@@ -297,12 +299,18 @@ export function DiffPanel({
   resizer,
 }: {
   session: SessionState;
+  sessions?: readonly SessionState[];
   base: string;
   onClose(): void;
   onListDir?: (path?: string) => Promise<ListDirResult>;
   onReadFile?: (path: string) => Promise<ReadFileResult>;
   resizer?: ReactNode;
 }) {
+  const allSessions = useMemo(() => (sessions && sessions.length > 0 ? sessions : [session]), [sessions, session]);
+  const planGroups = useMemo(() => groupPlanItemsBySession(allSessions), [allSessions]);
+  const delegationGroups = useMemo(() => groupDelegationsBySession(allSessions), [allSessions]);
+  const planCount = useMemo(() => planGroups.reduce((n, g) => n + g.items.length, 0), [planGroups]);
+  const delegationCount = useMemo(() => delegationGroups.reduce((n, g) => n + g.delegations.length, 0), [delegationGroups]);
   const ledger = useLedger(session);
   const [activeTab, setActiveTab] = useState<ActivePanelTab>({ kind: "changes" });
   const [openTabs, setOpenTabs] = useState<string[]>([]);
@@ -486,6 +494,26 @@ export function DiffPanel({
             <span>{t.changes}</span>
             {ledger.files.length > 0 && <span className="ptab-count">{ledger.files.length}</span>}
           </button>
+          <button
+            type="button"
+            role="tab"
+            className={`ptab-fixed${activeTab.kind === "plan" ? " on" : ""}`}
+            aria-selected={activeTab.kind === "plan"}
+            onClick={() => setActiveTab({ kind: "plan" })}
+          >
+            <span>{t.planTab}</span>
+            {planCount > 0 && <span className="ptab-count">{planCount}</span>}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            className={`ptab-fixed${activeTab.kind === "delegations" ? " on" : ""}`}
+            aria-selected={activeTab.kind === "delegations"}
+            onClick={() => setActiveTab({ kind: "delegations" })}
+          >
+            <span>{t.delegationsTab}</span>
+            {delegationCount > 0 && <span className="ptab-count">{delegationCount}</span>}
+          </button>
           {openTabs.map((path) => {
             const { name } = splitPath(path);
             const isActive = activeTab.kind === "file" && activeTab.path === path;
@@ -564,6 +592,74 @@ export function DiffPanel({
             </div>
           )}
         </>
+      )}
+
+      {activeTab.kind === "plan" && (
+        <div className="cbody">
+          {planGroups.length === 0 ? (
+            <div className="hint">{t.noPlanItems}</div>
+          ) : (
+            planGroups.map((group) => (
+              <section key={group.sessionId} className="file" data-session={group.sessionId}>
+                <header>
+                  <span className="fname">{group.sessionTitle}</span>
+                  <span className="fdir">{group.sessionId}</span>
+                </header>
+                <table className="diff" aria-label={`Plan items for ${group.sessionTitle}`}>
+                  <thead>
+                    <tr>
+                      <th>Item</th>
+                      <th>Status</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {group.items.map((item) => (
+                      <tr key={item.id}>
+                        <td>{item.text}</td>
+                        <td>{item.status}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </section>
+            ))
+          )}
+        </div>
+      )}
+
+      {activeTab.kind === "delegations" && (
+        <div className="cbody">
+          {delegationGroups.length === 0 ? (
+            <div className="hint">{t.noDelegations}</div>
+          ) : (
+            delegationGroups.map((group) => (
+              <section key={group.sessionId} className="file" data-session={group.sessionId}>
+                <header>
+                  <span className="fname">{group.sessionTitle}</span>
+                  <span className="fdir">{group.sessionId}</span>
+                </header>
+                <table className="diff" aria-label={`Delegation sessions for ${group.sessionTitle}`}>
+                  <thead>
+                    <tr>
+                      <th>Delegation</th>
+                      <th>Target</th>
+                      <th>Status</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {group.delegations.map((del) => (
+                      <tr key={del.id}>
+                        <td>{del.title}</td>
+                        <td>{del.targetSessionId ?? "—"}</td>
+                        <td>{del.status}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </section>
+            ))
+          )}
+        </div>
       )}
 
       {activeTab.kind === "files" && (

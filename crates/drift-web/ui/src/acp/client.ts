@@ -120,6 +120,12 @@ export interface ReadFileResult {
   readonly encoding?: "utf8" | "base64";
 }
 
+export interface PlanItem {
+  readonly id: string;
+  readonly content: string;
+  readonly status: string;
+}
+
 export interface ActiveProviderInfo {
   readonly providerName?: string | null;
   readonly providerType?: string;
@@ -293,6 +299,10 @@ export class AcpClient {
     await this.rpc.request("session/delete", { sessionId });
   }
 
+  async closeSession(sessionId: string): Promise<void> {
+    await this.rpc.request("session/close", { sessionId });
+  }
+
   async listDir(sessionId: string, path = ""): Promise<ListDirResult> {
     const r = await this.rpc.request("workspace/list_dir", { sessionId, path });
     if (!isRecord(r)) throw new Error("malformed workspace/list_dir response");
@@ -329,6 +339,23 @@ export class AcpClient {
       ...(mimeType ? { mimeType } : {}),
       ...(encoding ? { encoding } : {}),
     };
+  }
+
+  async getPlan(sessionId: string): Promise<PlanItem[]> {
+    const r = await this.rpc.request("session/plan", { sessionId });
+    if (!isRecord(r)) throw new Error("malformed session/plan response");
+    const rawItems = Array.isArray(r.items) ? r.items : [];
+    const items: PlanItem[] = [];
+    for (const item of rawItems) {
+      if (!isRecord(item)) continue;
+      const content = typeof item.content === "string" ? item.content : "";
+      const status = typeof item.status === "string" ? item.status : "open";
+      const id = typeof item.id === "string" ? item.id : String(items.length + 1);
+      if (content.length > 0) {
+        items.push({ id, content, status });
+      }
+    }
+    return items;
   }
 
   // ---- inbound -----------------------------------------------------------------

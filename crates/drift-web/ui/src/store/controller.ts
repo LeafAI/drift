@@ -659,6 +659,9 @@ export class Controller {
 
   closeTab(id: string): void {
     this.setApp((app) => closeTab(app, id));
+    void this.guarded(async (client) => {
+      await client.closeSession(id);
+    });
   }
 
   async listDir(sessionId: string, path = ""): Promise<ListDirResult> {

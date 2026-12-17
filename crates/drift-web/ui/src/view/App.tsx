@@ -340,6 +340,24 @@ export function App({ controller }: { controller: Controller }) {
                 </button>
               )}
               <ChangesToggle session={session} open={panelOpen} onToggle={() => setPanelOpen(!panelOpen)} />
+              <button
+                type="button"
+                className="sidebar-toggle"
+                aria-label={panelOpen ? "Collapse right drawer" : "Expand right drawer"}
+                aria-pressed={panelOpen}
+                title={panelOpen ? "Collapse right drawer" : "Expand right drawer"}
+                onClick={() => setPanelOpen(!panelOpen)}
+              >
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <rect x="3" y="3" width="18" height="18" rx="2" />
+                  <line x1="15" y1="3" x2="15" y2="21" />
+                  {panelOpen ? (
+                    <polyline points="10 10 12 12 10 14" />
+                  ) : (
+                    <polyline points="11 10 9 12 11 14" />
+                  )}
+                </svg>
+              </button>
               </div>
             </header>
             <Chat key={`chat-${session.id}`} session={session} connected={connected} onStop={() => controller.stop(session.id)} onPromote={(id) => void controller.promotePrompt(session.id, id)} onRemoveQueued={(id) => void controller.removeQueuedPrompt(session.id, id)} />
@@ -370,6 +388,7 @@ export function App({ controller }: { controller: Controller }) {
         <DiffPanel
           key={session.id}
           session={session}
+          sessions={Object.values(app.open)}
           base={baseOf(session.id, app.sessions)}
           onClose={() => setPanelOpen(false)}
           onListDir={(path) => controller.listDir(session.id, path)}
