@@ -20,12 +20,14 @@ use anthropic_native::AnthropicNativeClient;
 use chatgpt::ChatGptClient;
 use futures::Stream;
 use futures::StreamExt;
+use gemini_compat::GeminiCompatClient;
 use serde::{Deserialize, Serialize};
 
 pub mod aliyun;
 mod anthropic_compat;
 mod anthropic_native;
 mod chatgpt;
+mod gemini_compat;
 mod thinking;
 pub use thinking::ThinkingControl;
 pub mod chatgpt_auth;
@@ -984,6 +986,17 @@ impl DriftProvider {
             ProviderEnum::ChatGpt(client) => {
                 client.generate_text_with_tools_streaming(&messages, tools.as_ref(), sink).await
             }
+            ProviderEnum::GeminiCompat(client) => {
+                client
+                    .generate_text_with_tools_streaming(
+                        &messages,
+                        tools.as_ref(),
+                        self.config.effective_max_tokens(),
+                        self.config.temperature,
+                        sink,
+                    )
+                    .await
+            }
         }
     }
 }
@@ -1637,6 +1650,7 @@ enum ProviderEnum {
     AnthropicCompatible(AnthropicCompatClient),
     AnthropicNative(AnthropicNativeClient),
     ChatGpt(ChatGptClient),
+    GeminiCompat(GeminiCompatClient),
 }
 
 impl ProviderEnum {
@@ -1651,6 +1665,7 @@ impl ProviderEnum {
             ProviderEnum::AnthropicCompatible(c) => c.name(),
             ProviderEnum::AnthropicNative(c) => c.name(),
             ProviderEnum::ChatGpt(c) => c.name(),
+            ProviderEnum::GeminiCompat(c) => c.name().to_string(),
         }
     }
 }
@@ -1958,6 +1973,12 @@ impl DriftProvider {
         api_key: String,
         base_url: String,
     ) -> DriftProviderResult<ProviderEnum> {
+        if gemini_compat::is_gemini_openai_endpoint(&base_url) {
+            return Ok(ProviderEnum::GeminiCompat(GeminiCompatClient::new(
+                config, api_key, base_url,
+            )?));
+        }
+
         let builder = OpenAICompatible::<DynamicModel>::builder()
             .model_name(config.model.clone())
             .api_key(api_key)
@@ -2091,6 +2112,17 @@ impl DriftProvider {
                 let mut req = builder.build();
                 (req.generate_text().await?, true)
             }
+            ProviderEnum::GeminiCompat(client) => {
+                let resp = client
+                    .generate_text(
+                        &messages,
+                        None,
+                        self.config.effective_max_tokens(),
+                        self.config.temperature,
+                    )
+                    .await?;
+                return Ok(resp);
+            }
             ProviderEnum::AnthropicNative(client) => {
                 return client
                     .generate_text(
@@ -2197,6 +2229,17 @@ impl DriftProvider {
                 }
                 let mut req = builder.build();
                 req.generate_text().await?
+            }
+            ProviderEnum::GeminiCompat(client) => {
+                let resp = client
+                    .generate_text(
+                        &messages,
+                        tools.as_ref(),
+                        self.config.effective_max_tokens(),
+                        self.config.temperature,
+                    )
+                    .await?;
+                return Ok(resp.text);
             }
             ProviderEnum::AnthropicNative(client) => {
                 return client
@@ -2322,6 +2365,16 @@ impl DriftProvider {
                 builder = builder.stop_when(|_| true);
                 let mut req = builder.build();
                 (req.generate_text().await?, true)
+            }
+            ProviderEnum::GeminiCompat(client) => {
+                return client
+                    .generate_text(
+                        &messages,
+                        tools.as_ref(),
+                        self.config.effective_max_tokens(),
+                        self.config.temperature,
+                    )
+                    .await;
             }
             ProviderEnum::AnthropicNative(client) => {
                 return client
@@ -2570,6 +2623,18 @@ impl DriftProvider {
                 let builder = Self::build_request_builder(p.clone(), messages, &self.config);
                 let mut req = builder.build();
                 req.stream_text().await?
+            }
+            ProviderEnum::GeminiCompat(client) => {
+                let resp = client
+                    .generate_text(
+                        &messages,
+                        None,
+                        self.config.effective_max_tokens(),
+                        self.config.temperature,
+                    )
+                    .await?;
+                let text = resp.text;
+                return Ok(Box::pin(futures::stream::once(async move { Ok(text) })));
             }
             ProviderEnum::AnthropicNative(client) => {
                 return client
