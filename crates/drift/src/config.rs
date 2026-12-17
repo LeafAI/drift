@@ -2598,20 +2598,14 @@ path:
         let base = std::env::join_paths(["/should/not/appear"]).unwrap();
         let resolved = cfg.resolve_path_with(Some(&base), Some(Path::new("/home/bob"))).unwrap();
         let parts: Vec<PathBuf> = std::env::split_paths(&resolved).collect();
-        assert_eq!(
-            parts,
-            vec![PathBuf::from("/home/bob/.local/bin"), PathBuf::from("/usr/bin")]
-        );
+        assert_eq!(parts, vec![PathBuf::from("/home/bob/.local/bin"), PathBuf::from("/usr/bin")]);
     }
 
     #[test]
     fn test_path_config_rejects_replace_with_prepend_or_append() {
         let tmp = tempfile::NamedTempFile::new().unwrap();
-        std::fs::write(
-            tmp.path(),
-            "path:\n  replace: [/usr/bin]\n  prepend: [/opt/bin]\n",
-        )
-        .unwrap();
+        std::fs::write(tmp.path(), "path:\n  replace: [/usr/bin]\n  prepend: [/opt/bin]\n")
+            .unwrap();
         let err = DriftConfig::load_from(tmp.path()).unwrap_err();
         assert!(matches!(err, ConfigError::Validation { .. }), "got: {err}");
     }
