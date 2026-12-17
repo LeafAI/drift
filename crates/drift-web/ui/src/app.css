@@ -644,10 +644,18 @@ body.resizing { cursor: col-resize; user-select: none; }
 @media (max-width: 900px) { .msg-actions { opacity: 0.78; } .msg-action { width: 32px; height: 32px; } }
 
 /* ---- multi-session grid layout ---- */
-.layout-picker { display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0; padding: 0 6px; min-height: 28px; border: 1px solid var(--line); border-radius: 7px; background: var(--elevated); color: var(--muted); font-size: 12.5px; }
-.layout-picker select { border: 0; background: transparent; color: var(--text); font: inherit; padding: 2px 0; cursor: pointer; }
-.layout-picker select:focus-visible { outline: none; }
-.layout-picker:focus-within { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
+.layout-picker-wrap { position: relative; flex-shrink: 0; }
+.layout-trigger { display: inline-flex; align-items: center; gap: 5px; padding: 0 8px; min-height: 28px; border: 1px solid var(--line); border-radius: 7px; background: var(--elevated); color: var(--text); font-size: 12.5px; font-variant-numeric: tabular-nums; transition: border-color 0.15s, background-color 0.15s; }
+.layout-trigger svg { color: var(--muted); }
+.layout-trigger:hover, .layout-trigger.open { border-color: var(--accent); background: var(--hover); }
+.layout-trigger:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.layout-popover { position: absolute; top: calc(100% + 6px); right: 0; z-index: 40; padding: 10px; border: 1px solid var(--line); border-radius: 10px; background: var(--elevated); box-shadow: var(--shadow-md); }
+.layout-grid-cells { display: grid; grid-template-columns: repeat(4, 22px); grid-template-rows: repeat(4, 22px); gap: 4px; }
+.layout-cell { width: 22px; height: 22px; padding: 0; border: 1px solid var(--line-strong); border-radius: 4px; background: var(--panel); transition: background-color 0.08s, border-color 0.08s; }
+.layout-cell.in-range { background: var(--accent-soft); border-color: var(--accent); }
+.layout-cell.current { background: color-mix(in srgb, var(--accent) 22%, transparent); border-color: var(--accent); }
+.layout-cell:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.layout-grid-label { margin-top: 8px; text-align: center; font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums; color: var(--muted); }
 
 .session-grid { flex: 1; display: grid; gap: 8px; padding: 8px; min-width: 0; min-height: 0; background: var(--panel); overflow: hidden; }
 .session-pane { --chat-pad: 14px; display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--bg); border: 1px solid var(--line); border-radius: 10px; overflow: hidden; transition: border-color 0.15s, box-shadow 0.15s; }

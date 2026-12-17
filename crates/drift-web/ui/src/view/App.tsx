@@ -4,7 +4,9 @@ import type { Controller } from "../store/controller";
 import {
   clampPanelWidth,
   clampSidebarWidth,
-  isSessionLayout,
+  makeSessionLayout,
+  MAX_LAYOUT_COLS,
+  MAX_LAYOUT_ROWS,
   layoutCapacity,
   layoutDims,
   loadPanelWidth,
@@ -18,7 +20,6 @@ import {
   saveSessionLayout,
   saveSidebarCollapsed,
   saveSidebarWidth,
-  SESSION_LAYOUTS,
   type SessionLayout,
   SIDEBAR_DEFAULT,
   SIDEBAR_MAX,
@@ -356,29 +357,13 @@ export function App({ controller }: { controller: Controller }) {
                 </button>
               )}
               {!compact && (
-                <label className="layout-picker" title={t.sessionLayout}>
-                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                    <rect x="3" y="3" width="7" height="7" />
-                    <rect x="14" y="3" width="7" height="7" />
-                    <rect x="14" y="14" width="7" height="7" />
-                    <rect x="3" y="14" width="7" height="7" />
-                  </svg>
-                  <select
-                    aria-label={t.sessionLayout}
-                    value={sessionLayout}
-                    onChange={(e) => {
-                      const v = e.target.value;
-                      if (isSessionLayout(v)) {
-                        setSessionLayout(v);
-                        saveSessionLayout(v);
-                      }
-                    }}
-                  >
-                    {SESSION_LAYOUTS.map((l) => (
-                      <option key={l} value={l}>{l.replace("x", "×")}</option>
-                    ))}
-                  </select>
-                </label>
+                <LayoutPicker
+                  value={sessionLayout}
+                  onChange={(next) => {
+                    setSessionLayout(next);
+                    saveSessionLayout(next);
+                  }}
+                />
               )}
               <ChangesToggle session={session} open={panelOpen} onToggle={() => setPanelOpen(!panelOpen)} />
               </div>
@@ -614,5 +599,97 @@ function SessionPane({
         onSend={onSend}
       />
     </section>
+  );
+}
+
+function LayoutPicker({
+  value,
+  onChange,
+}: {
+  value: SessionLayout;
+  onChange(next: SessionLayout): void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [hover, setHover] = useState<{ rows: number; cols: number } | null>(null);
+  const wrapRef = useRef<HTMLDivElement>(null);
+  const current = layoutDims(value);
+  const preview = hover ?? current;
+
+  useEffect(() => {
+    if (!open) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) setOpen(false);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setOpen(false);
+    };
+    window.addEventListener("pointerdown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [open]);
+
+  const rows = Array.from({ length: MAX_LAYOUT_ROWS }, (_, i) => i + 1);
+  const cols = Array.from({ length: MAX_LAYOUT_COLS }, (_, i) => i + 1);
+
+  return (
+    <div className="layout-picker-wrap" ref={wrapRef}>
+      <button
+        type="button"
+        className={`layout-trigger${open ? " open" : ""}`}
+        aria-haspopup="menu"
+        aria-expanded={open}
+        aria-label={`${t.sessionLayout}: ${current.rows}×${current.cols}`}
+        title={t.sessionLayout}
+        onClick={() => {
+          setHover(null);
+          setOpen((v) => !v);
+        }}
+      >
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <rect x="3" y="3" width="7" height="7" />
+          <rect x="14" y="3" width="7" height="7" />
+          <rect x="14" y="14" width="7" height="7" />
+          <rect x="3" y="14" width="7" height="7" />
+        </svg>
+        <span>{current.rows}×{current.cols}</span>
+      </button>
+      {open && (
+        <div
+          className="layout-popover"
+          role="menu"
+          aria-label={t.sessionLayout}
+          onPointerLeave={() => setHover(null)}
+        >
+          <div className="layout-grid-cells">
+            {rows.flatMap((r) =>
+              cols.map((c) => {
+                const inRange = r <= preview.rows && c <= preview.cols;
+                const isCurrent = r <= current.rows && c <= current.cols;
+                return (
+                  <button
+                    key={`${r}x${c}`}
+                    type="button"
+                    role="menuitem"
+                    aria-label={`${r}×${c}`}
+                    className={`layout-cell${inRange ? " in-range" : ""}${!hover && isCurrent ? " current" : ""}`}
+                    onPointerEnter={() => setHover({ rows: r, cols: c })}
+                    onFocus={() => setHover({ rows: r, cols: c })}
+                    onClick={() => {
+                      onChange(makeSessionLayout(r, c));
+                      setOpen(false);
+                      setHover(null);
+                    }}
+                  />
+                );
+              }),
+            )}
+          </div>
+          <div className="layout-grid-label">{preview.rows} × {preview.cols}</div>
+        </div>
+      )}
+    </div>
   );
 }

@@ -86,40 +86,24 @@ export function saveSidebarCollapsed(
   }
 }
 
-export type SessionLayout =
-  | "1x1"
-  | "1x2"
-  | "2x1"
-  | "2x2"
-  | "2x3"
-  | "3x2"
-  | "3x3"
-  | "2x4"
-  | "4x2"
-  | "3x4"
-  | "4x3"
-  | "4x4";
+export const MAX_LAYOUT_ROWS = 4;
+export const MAX_LAYOUT_COLS = 4;
 
-export const SESSION_LAYOUTS: readonly SessionLayout[] = [
-  "1x1",
-  "1x2",
-  "2x1",
-  "2x2",
-  "2x3",
-  "3x2",
-  "3x3",
-  "2x4",
-  "4x2",
-  "3x4",
-  "4x3",
-  "4x4",
-];
+type LayoutDim = 1 | 2 | 3 | 4;
+export type SessionLayout = `${LayoutDim}x${LayoutDim}`;
+
 export const SESSION_LAYOUT_DEFAULT: SessionLayout = "1x1";
 
 const SESSION_LAYOUT_KEY = "drift.sessionLayout";
 
+export function makeSessionLayout(rows: number, cols: number): SessionLayout {
+  const r = Math.min(MAX_LAYOUT_ROWS, Math.max(1, Math.round(rows))) as LayoutDim;
+  const c = Math.min(MAX_LAYOUT_COLS, Math.max(1, Math.round(cols))) as LayoutDim;
+  return `${r}x${c}`;
+}
+
 export function isSessionLayout(value: unknown): value is SessionLayout {
-  return typeof value === "string" && (SESSION_LAYOUTS as readonly string[]).includes(value);
+  return typeof value === "string" && /^[1-4]x[1-4]$/.test(value);
 }
 
 /** Dimensions for a row×column layout preset (e.g. "1x2" is 1 row, 2 columns). */
