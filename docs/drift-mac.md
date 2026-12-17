@@ -1,0 +1,58 @@
+# `drift-mac` Specification
+
+Optional feature-gated crate (`--features mac` on `drift`) exposing macOS window sensing and control tools to the Drift agent.
+
+## Coordinate Contract
+
+All tools share a single global screen coordinate space (**top-left origin**, in points):
+
+```json
+{
+  "x": 120.0,
+  "y": 48.0,
+  "width": 96.0,
+  "height": 28.0
+}
+```
+
+* **`window_tree` (`AXUIElement`):** Reads `kAXPositionAttribute` and `kAXSizeAttribute` directly in global top-left screen coordinates. Nodes that do not expose position/size omit `bounds` (`null`).
+* **`window_ocr` (`ScreenCaptureKit` + `Vision`):** Converts normalized bottom-left `VNRecognizedTextObservation.boundingBox` values `[0..1]` against the captured window's CoreGraphics bounds (`kCGWindowBounds`) into the same global top-left `{ x, y, width, height }` coordinate space.
+
+## Tools
+
+Singular `window_` prefix across all tools (no `mac_` prefix), matching `drift-tools` conventions (`directory_list`, `memory_list`):
+
+| Tool | Purpose | Backing macOS API |
+| :--- | :--- | :--- |
+| `window_list` | Enumerate open windows (`window_id`, `owner_name`, `pid`, `title`, `layer`, `on_screen`, `bounds`) | CoreGraphics (`CGWindowListCopyWindowInfo`) |
+| `window_tree` | Inspect UI element hierarchy with `role`, `title`, `value`, `enabled`, `focused`, `bounds`, and `children` | Accessibility (`AXUIElement`) |
+| `window_action` | Invoke an accessibility action (e.g. `AXPress`) or click/type at screen coordinates | Accessibility (`AXUIElementPerformAction`) / CoreGraphics (`CGEvent`) |
+| `window_ocr` | Capture a window by `window_id` and run OCR returning recognized text + global `bounds` + `confidence` | `ScreenCaptureKit` + Vision (`VNRecognizeTextRequest`) |
+
+## Feature Gate
+
+* Workspace member: `crates/drift-mac` (auto-discovered via `members = ["crates/*"]`).
+* Optional dependency in `crates/drift/Cargo.toml`:
+  ```toml
+  drift-mac = { path = "../drift-mac", optional = true }
+  ```
+* Feature in `crates/drift/Cargo.toml`:
+  ```toml
+  mac = ["dep:drift-mac"]
+  ```
+* Registration in `crates/drift/src/main.rs`:
+  ```rust
+  #[cfg(feature = "mac")]
+  drift_mac::register_tools(&mut tool_registry);
+  ```
+
+## Cross-Platform Behavior
+
+Non-macOS builds compile cleanly; tool invocations return a structured error on non-macOS hosts.
+
+## Permissions & Signing (macOS)
+
+Running `drift` built with `--features mac` requires:
+1. **Accessibility** permission (for `AXUIElement` tree inspection and input events).
+2. **Screen Recording** permission (for window titles in `CGWindowListCopyWindowInfo` and `ScreenCaptureKit` capture).
+3. Consistent code signing (e.g. local Apple Development certificate) so macOS preserves permissions across rebuilds.

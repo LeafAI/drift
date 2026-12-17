@@ -12,7 +12,22 @@ domain="gui/$uid"
 
 # Reload the definition on upgrade. Only manage the package's own job.
 label=com.leafai.drift
+plist="/Library/LaunchAgents/$label.plist"
 if /bin/launchctl print "$domain/$label" >/dev/null 2>&1; then
-    /bin/launchctl bootout "$domain/$label"
+    /bin/launchctl bootout "$domain/$label" >/dev/null 2>&1 || true
+    # bootout is asynchronous; wait briefly for launchd to finish unloading.
+    attempts=0
+    while /bin/launchctl print "$domain/$label" >/dev/null 2>&1; do
+        attempts=$((attempts + 1))
+        if [ "$attempts" -ge 20 ]; then
+            break
+        fi
+        /bin/sleep 0.25
+    done
 fi
-/bin/launchctl bootstrap "$domain" "/Library/LaunchAgents/$label.plist"
+
+# Retry bootstrap once if launchd is still finishing a previous unload.
+if ! /bin/launchctl bootstrap "$domain" "$plist"; then
+    /bin/sleep 1
+    /bin/launchctl bootstrap "$domain" "$plist"
+fi

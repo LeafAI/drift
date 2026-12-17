@@ -1,0 +1,29 @@
+[package]
+name = "drift-mac"
+version = "0.1.0"
+edition = "2024"
+description = "Optional macOS window sensing and control tools for Drift."
+license.workspace = true
+
+[dependencies]
+drift-core = { path = "../drift-core" }
+drift-tools = { path = "../drift-tools", default-features = false }
+serde = { workspace = true }
+serde_json = { workspace = true }
+schemars = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = "0.10"
+core-graphics = "0.24"
+accessibility-sys = "0.1"
+image = { version = "0.25", default-features = false, features = ["png"] }
+objc2 = "0.6.5"
+objc2-foundation = "0.3.2"
+objc2-vision = "0.3.2"
+objc2-screen-capture-kit = "0.3.2"
+objc2-app-kit = "0.3.2"
+block2 = "0.6.2"
+objc2-core-graphics = "0.3.2"
+objc2-core-foundation = "0.3.2"
