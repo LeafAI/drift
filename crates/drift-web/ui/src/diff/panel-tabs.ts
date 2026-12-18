@@ -3,6 +3,8 @@ import { displayPath, type FileEntry } from "./ledger";
 export type ActivePanelTab =
   | { readonly kind: "changes" }
   | { readonly kind: "files" }
+  | { readonly kind: "plan" }
+  | { readonly kind: "delegations" }
   | { readonly kind: "file"; readonly path: string };
 
 export interface ChangedIndex {
