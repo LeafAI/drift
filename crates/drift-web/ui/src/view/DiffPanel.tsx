@@ -708,7 +708,7 @@ export function DiffPanel({
                     <span className="fname">{group.sessionTitle}</span>
                     <span className="fdir">{group.sessionId}</span>
                   </header>
-                  <table className="diff" aria-label={`Plan items for ${group.sessionTitle}`}>
+                  <table className="diff plan-table" aria-label={`Plan items for ${group.sessionTitle}`}>
                     <thead>
                       <tr>
                         <th>Item</th>
@@ -720,7 +720,7 @@ export function DiffPanel({
                         const mark = item.status === "closed" ? "[x]" : item.status === "in_progress" ? "[~]" : "[ ]";
                         return (
                           <tr key={item.id}>
-                            <td>{mark} {item.content}</td>
+                            <td title={item.content}>{mark} {item.content}</td>
                             <td>{item.status}</td>
                           </tr>
                         );

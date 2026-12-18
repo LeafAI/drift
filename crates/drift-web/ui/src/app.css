@@ -326,6 +326,12 @@ button { cursor: pointer; }
 .edits button.on { background: var(--user); border-color: var(--line-strong); }
 table.diff { width: 100%; border-collapse: collapse; font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; }
 table.diff td { padding: 0 8px; vertical-align: top; }
+table.plan-table { border: 1px solid var(--line); table-layout: fixed; }
+table.plan-table th, table.plan-table td { border: 1px solid var(--line); padding: 6px 10px; text-align: left; vertical-align: top; }
+table.plan-table th { background: var(--panel); font-weight: 600; }
+table.plan-table th:last-child, table.plan-table td:last-child { width: 96px; white-space: nowrap; }
+table.plan-table td:first-child { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+table.plan-table td:last-child { color: var(--muted); }
 .dl .no { width: 1%; min-width: 40px; text-align: right; color: var(--muted); user-select: none; white-space: nowrap; }
 .dl .mark { width: 1%; user-select: none; }
 .dl .code { white-space: pre-wrap; overflow-wrap: anywhere; }
