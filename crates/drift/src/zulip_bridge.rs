@@ -36,7 +36,7 @@ enum AcpInEvent {
 enum PendingRequest {
     Initialize,
     LoadSession { session_id: String },
-    NewSession { cwd: String, provider: Option<String> },
+    NewSession { cwd: String },
     Prompt { session_id: String },
 }
 
@@ -69,10 +69,7 @@ pub fn spawn_zulip_bridge(config: ZulipConfig, state: ServerState) -> tokio::tas
         let agent_state = state.clone();
         let agent_task = tokio::spawn(async move {
             let res = AcpServer::agent_component(agent_state, epoch)
-                .connect_to(ByteStreams::new(
-                    server_write.compat_write(),
-                    server_read.compat(),
-                ))
+                .connect_to(ByteStreams::new(server_write.compat_write(), server_read.compat()))
                 .await;
             if let Err(e) = res {
                 warn!("drift-zulip: ACP agent component exited with error: {e}");
@@ -267,10 +264,7 @@ pub fn spawn_zulip_bridge(config: ZulipConfig, state: ServerState) -> tokio::tas
                             next_rpc_id += 1;
                             pending.insert(
                                 rpc_id,
-                                PendingRequest::NewSession {
-                                    cwd: cwd.clone(),
-                                    provider: provider.clone(),
-                                },
+                                PendingRequest::NewSession { cwd: cwd.clone() },
                             );
                             info!(cwd = %cwd, provider = ?provider, "drift-zulip: sending ACP session/new");
                             let mut params = json!({
@@ -435,11 +429,8 @@ async fn handle_acp_message(
         // Server -> client request (has "id" and "method"), e.g. session/request_permission
         let req_id = val.get("id").cloned().unwrap_or(Value::Null);
         if method == "session/request_permission" {
-            let session_id = val
-                .pointer("/params/sessionId")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
+            let session_id =
+                val.pointer("/params/sessionId").and_then(Value::as_str).unwrap_or("").to_string();
             let title = val
                 .pointer("/params/toolCall/title")
                 .and_then(Value::as_str)
@@ -451,11 +442,8 @@ async fn handle_acp_message(
                     arr.iter()
                         .filter_map(|o| {
                             let id = o.get("optionId").and_then(Value::as_str)?.to_string();
-                            let label = o
-                                .get("name")
-                                .and_then(Value::as_str)
-                                .unwrap_or(&id)
-                                .to_string();
+                            let label =
+                                o.get("name").and_then(Value::as_str).unwrap_or(&id).to_string();
                             Some((id, label))
                         })
                         .collect()
@@ -470,13 +458,8 @@ async fn handle_acp_message(
                 bridge.push_session_chunk(&session_id, &format!("\n❓ {prompt_text}"));
                 bridge.flush(true).await;
                 bridge.end_session_turn(&session_id);
-                pending_permissions.insert(
-                    session_id,
-                    PendingPermission {
-                        rpc_id: req_id,
-                        options,
-                    },
-                );
+                pending_permissions
+                    .insert(session_id, PendingPermission { rpc_id: req_id, options });
             } else {
                 let option_id = options
                     .first()
@@ -522,10 +505,7 @@ async fn handle_acp_message(
         return;
     };
     if let Some(err) = val.get("error") {
-        let msg = err
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or("unknown ACP error");
+        let msg = err.get("message").and_then(Value::as_str).unwrap_or("unknown ACP error");
         warn!(rpc_id = id, "drift-zulip: ACP error response: {msg}");
         match req {
             PendingRequest::Prompt { session_id } => {
@@ -535,14 +515,10 @@ async fn handle_acp_message(
                 agent_turn_started.remove(&session_id);
             }
             PendingRequest::LoadSession { session_id } => {
-                bridge
-                    .reply_control(&format!("Failed to load `{session_id}`: {msg}"))
-                    .await;
+                bridge.reply_control(&format!("Failed to load `{session_id}`: {msg}")).await;
             }
-            PendingRequest::NewSession { cwd, provider: _ } => {
-                bridge
-                    .reply_control(&format!("Failed to create session in `{cwd}`: {msg}"))
-                    .await;
+            PendingRequest::NewSession { cwd } => {
+                bridge.reply_control(&format!("Failed to create session in `{cwd}`: {msg}")).await;
             }
             PendingRequest::Initialize => {}
         }
@@ -556,11 +532,9 @@ async fn handle_acp_message(
         PendingRequest::LoadSession { session_id } => {
             info!(session_id = %session_id, "drift-zulip: ACP session/load complete");
         }
-        PendingRequest::NewSession { cwd, provider: _ } => {
-            if let Some(session_id) = val
-                .pointer("/result/sessionId")
-                .and_then(Value::as_str)
-                .map(str::to_string)
+        PendingRequest::NewSession { cwd } => {
+            if let Some(session_id) =
+                val.pointer("/result/sessionId").and_then(Value::as_str).map(str::to_string)
             {
                 let name = PathBuf::from(&cwd)
                     .file_name()
@@ -576,10 +550,8 @@ async fn handle_acp_message(
             }
         }
         PendingRequest::Prompt { session_id } => {
-            let stop_reason = val
-                .pointer("/result/stopReason")
-                .and_then(Value::as_str)
-                .unwrap_or("end_turn");
+            let stop_reason =
+                val.pointer("/result/stopReason").and_then(Value::as_str).unwrap_or("end_turn");
             info!(session_id = %session_id, stop_reason = %stop_reason, "drift-zulip: ACP prompt complete");
             bridge.flush(true).await;
             bridge.end_session_turn(&session_id);
@@ -599,10 +571,7 @@ fn handle_session_update(
     let Some(update) = val.pointer("/params/update") else {
         return;
     };
-    let kind = update
-        .get("sessionUpdate")
-        .and_then(Value::as_str)
-        .unwrap_or("");
+    let kind = update.get("sessionUpdate").and_then(Value::as_str).unwrap_or("");
     match kind {
         "agent_message_chunk" => {
             if update.pointer("/content/type").and_then(Value::as_str) == Some("text")
@@ -624,24 +593,15 @@ fn handle_session_update(
             }
         }
         "tool_call" => {
-            let title = update
-                .get("title")
-                .and_then(Value::as_str)
-                .unwrap_or("tool");
-            let status = update
-                .get("status")
-                .and_then(Value::as_str)
-                .unwrap_or("in_progress");
+            let title = update.get("title").and_then(Value::as_str).unwrap_or("tool");
+            let status = update.get("status").and_then(Value::as_str).unwrap_or("in_progress");
             bridge.push_session_chunk(session_id, &format_tool_call(title, status));
         }
         "tool_call_update" => {
             if let Some(status) = update.get("status").and_then(Value::as_str)
                 && matches!(status, "completed" | "failed" | "error")
             {
-                let title = update
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .unwrap_or("tool");
+                let title = update.get("title").and_then(Value::as_str).unwrap_or("tool");
                 bridge.push_session_chunk(session_id, &format_tool_call(title, status));
             }
         }
@@ -676,20 +636,12 @@ async fn list_sessions(state: &ServerState) -> Vec<SessionSummary> {
     let sessions = state.session_manager.list_sessions().await;
     let mut rows = Vec::with_capacity(sessions.len());
     for s in sessions {
-        let message_count = state
-            .session_manager
-            .message_count(&s.id)
-            .await
-            .unwrap_or(0);
+        let message_count = state.session_manager.message_count(&s.id).await.unwrap_or(0);
         let updated_at = chrono::DateTime::from_timestamp(s.created_at as i64, 0)
             .map(|dt| dt.format("%Y-%m-%d %H:%M").to_string());
         rows.push(SessionSummary {
             id: s.id.0,
-            title: if s.name.trim().is_empty() {
-                "Untitled".to_string()
-            } else {
-                s.name
-            },
+            title: if s.name.trim().is_empty() { "Untitled".to_string() } else { s.name },
             cwd: s.cwd.map(|p| p.display().to_string()),
             message_count,
             updated_at,
@@ -729,10 +681,9 @@ fn list_persisted_sessions_in_dir(dir: &str, bridge: &ZulipBridge) -> Vec<Sessio
         let meta_path = entry_path.join("metadata.json");
         if let Ok(raw) = std::fs::read_to_string(&meta_path)
             && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+            && let Some(name) = val.get("name").and_then(|v| v.as_str())
         {
-            if let Some(name) = val.get("name").and_then(|v| v.as_str()) {
-                title = name.to_string();
-            }
+            title = name.to_string();
         }
         if title.trim().is_empty() {
             title = "Untitled".to_string();
