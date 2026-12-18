@@ -205,7 +205,7 @@ export class AcpClient {
   }
 
   async listSessions(): Promise<SessionSummary[]> {
-    return parseSessionList(await this.rpc.request("session/list", {}));
+    return parseSessionList(await this.rpc.request("session/list", { _meta: { "cc.leafai/sessionPoll": true } }));
   }
 
   async newSession(cwd: string): Promise<{ id: string; modes: ModeState | null; thinkingLevel?: ThinkingLevel | null }> {
@@ -219,8 +219,11 @@ export class AcpClient {
    * that arrive *after* this resolves -- there is no end marker -- so the
    * caller must treat the transcript as still filling in.
    */
-  async loadSession(id: string, cwd: string): Promise<LoadedSession> {
-    const r = await this.rpc.request("session/load", { sessionId: id, cwd, mcpServers: [] });
+  async loadSession(id: string, cwd: string, activeOnly = false): Promise<LoadedSession> {
+    const r = await this.rpc.request("session/load", {
+      sessionId: id, cwd, mcpServers: [],
+      ...(activeOnly && { _meta: { "cc.leafai/activeOnly": true } }),
+    });
     return { modes: isRecord(r) ? parseModes(r.modes) : null, ...(responseThinkingLevel(r) ? {thinkingLevel: responseThinkingLevel(r)} : {}) };
   }
 

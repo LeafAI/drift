@@ -273,7 +273,7 @@ impl ConnectionRegistry {
             .is_some_and(|owner| owner.as_deref() == epoch.owner())
     }
 
-    fn permits(&self, id: &str, epoch: &ConnectionEpoch) -> bool {
+    pub(crate) fn permits(&self, id: &str, epoch: &ConnectionEpoch) -> bool {
         if epoch.is_trusted_local() {
             return true;
         }
@@ -3473,9 +3473,20 @@ impl AcpServer {
     ) {
         let raw_id: String = req.session_id.0.to_string();
 
-        if !state.connections.permits(&raw_id, &epoch)
-            || !Self::session_loadable(&state, &raw_id).await
-        {
+        // An automatic tab must never restore a session closed after the poll.
+        let active_only = req
+            .meta
+            .as_ref()
+            .and_then(|m| m.get("cc.leafai/activeOnly"))
+            .and_then(serde_json::Value::as_bool)
+            == Some(true);
+        let accessible = state.connections.permits(&raw_id, &epoch)
+            && if active_only {
+                state.session_manager.session_exists(&DriftSessionId(raw_id.clone())).await
+            } else {
+                Self::session_loadable(&state, &raw_id).await
+            };
+        if !accessible {
             let _ = responder.respond_with_error(AcpError::new(
                 -32602,
                 format!("session not found: {}", raw_id),
@@ -3969,7 +3980,18 @@ impl AcpServer {
         // (the old behavior) would silently miss it. The `cwd` filter
         // itself is applied below, per-entry, exactly as before; only the
         // scan's scope changes here.
-        let mut entries = match state.session_manager.list_all_persisted_session_entries().await {
+        let summary = req
+            .meta
+            .as_ref()
+            .and_then(|m| m.get("cc.leafai/sessionPoll"))
+            .and_then(serde_json::Value::as_bool)
+            == Some(true);
+        let persisted = if summary {
+            state.session_manager.list_session_summaries().await
+        } else {
+            state.session_manager.list_all_persisted_session_entries().await
+        };
+        let mut entries = match persisted {
             Ok(entries) => entries,
             Err(e) => {
                 tracing::warn!("Failed to list persisted sessions: {}", e);
@@ -4012,6 +4034,18 @@ impl AcpServer {
                     .last_activity_at
                     .map(|ts| ts.to_rfc3339())
                     .unwrap_or_else(|| entry.metadata.created_at.clone());
+                let active = active_ids.contains(&entry.metadata.id);
+                if summary {
+                    let mut meta = serde_json::Map::new();
+                    meta.insert("active".into(), serde_json::json!(active));
+                    infos.push(
+                        SessionInfo::new(SessionId::from(entry.metadata.id), session_cwd)
+                            .title(entry.metadata.name)
+                            .updated_at(updated_at)
+                            .meta(Some(meta)),
+                    );
+                    continue;
+                }
                 let effective_mode = state
                     .permissions
                     .effective_mode(&entry.metadata.id)
@@ -4032,7 +4066,6 @@ impl AcpServer {
                 }
                 meta.insert("effectiveMode".to_string(), serde_json::Value::String(effective_mode));
 
-                let active = active_ids.contains(&entry.metadata.id);
                 let running = state
                     .cancellations
                     .lock()

@@ -205,8 +205,23 @@ export function applyUpdate(s: SessionState, update: SessionUpdate, now: number)
 // ---- app level ------------------------------------------------------------------
 
 export function setSessionList(app: AppState, sessions: readonly SessionSummary[]): AppState {
-  const sorted = [...sessions].sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : a.updatedAt > b.updatedAt ? -1 : 0));
-  return { ...app, sessions: sorted };
+  const sorted = [...sessions].sort((a, b) => {
+    const delta = Date.parse(b.updatedAt) - Date.parse(a.updatedAt);
+    return delta || b.updatedAt.localeCompare(a.updatedAt) || a.id.localeCompare(b.id);
+  });
+  if (sorted.length === app.sessions.length && sorted.every((s, i) => {
+    const old = app.sessions[i]!;
+    return s.id === old.id && s.title === old.title && s.cwd === old.cwd &&
+      s.updatedAt === old.updatedAt && s.active === old.active;
+  })) return app;
+
+  // Keep tab captions in sync without replacing transcripts or draft state.
+  const open = { ...app.open };
+  for (const s of sorted) {
+    const tab = open[s.id];
+    if (tab && tab.title !== s.title) open[s.id] = { ...tab, title: s.title };
+  }
+  return { ...app, open, sessions: sorted };
 }
 
 function withTab(order: readonly string[], id: string): readonly string[] {
@@ -240,11 +255,12 @@ export function closeTab(app: AppState, id: string): AppState {
 }
 
 /** Starts a load: history is about to be replayed, so start from a clean transcript. */
-export function beginReplay(app: AppState, id: string): AppState {
+export function beginReplay(app: AppState, id: string, activate = true): AppState {
   const existing = app.open[id] ?? newSession(id, app.sessions.find((x) => x.id === id)?.title);
   // History is replayed in full, so drop what we had rather than merge into it.
   const fresh: SessionState = { ...newSession(id, existing.title), modes: existing.modes, commands: existing.commands, replaying: true };
-  return { ...app, activeId: id, open: { ...app.open, [id]: fresh }, openOrder: withTab(app.openOrder, id) };
+  const activeId = activate || app.activeId === null ? id : app.activeId;
+  return { ...app, activeId, open: { ...app.open, [id]: fresh }, openOrder: withTab(app.openOrder, id) };
 }
 
 export function endReplay(app: AppState, id: string): AppState {

@@ -982,3 +982,136 @@ async fn oauth_gitlab_exchange_refresh_logout_and_replay() {
     oauth_ws(&f, &new_session).await;
     mock.verify().await;
 }
+
+async fn poll_rpc(
+    ws: &mut Ws,
+    id: u64,
+    method: &str,
+    params: serde_json::Value,
+) -> serde_json::Value {
+    use serde_json::{Value, json};
+    ws.send(Message::text(
+        json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}).to_string(),
+    ))
+    .await
+    .unwrap();
+    timeout(IO_TIMEOUT, async {
+        loop {
+            if let Message::Text(text) = ws.next().await.unwrap().unwrap() {
+                let frame: Value = serde_json::from_str(&text).unwrap();
+                if frame["id"] == id {
+                    return frame;
+                }
+            }
+        }
+    })
+    .await
+    .expect("waiting for ACP response")
+}
+
+#[cfg(feature = "zulip")]
+#[tokio::test]
+async fn a_zulip_session_is_discovered_and_loaded_only_by_its_mapped_web_user() {
+    use serde_json::json;
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{method, path},
+    };
+    let zulip = MockServer::start().await;
+    Mock::given(path("/api/v1/register"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"queue_id":"q","last_event_id":0})),
+        )
+        .mount(&zulip)
+        .await;
+    Mock::given(path("/api/v1/messages"))
+        .and(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id":1})))
+        .mount(&zulip)
+        .await;
+    let event = |id, sender| {
+        json!({"type":"message","id":id,"message":{
+            "id":id,"sender_id":sender,"sender_email":"user@example.test","type":"stream",
+            "subject":"control","display_recipient":"drift","content":"new ~"
+        }})
+    };
+    Mock::given(path("/api/v1/events"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"events":[
+            event(1,99),event(2,10),event(3,20)
+        ]})))
+        .up_to_n_times(1)
+        .mount(&zulip)
+        .await;
+    Mock::given(path("/api/v1/events"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_secs(5))
+                .set_body_json(json!({"events":[]})),
+        )
+        .mount(&zulip)
+        .await;
+    let config = format!(
+        "zulip:\n  server_url: {}\n  bot_email: bot@example.test\n  api_key: test\n  allowed_user_ids: [10,20,99]\n  user_map:\n    10: alice\n    20: bob\n",
+        zulip.uri()
+    );
+    let hash = hash_with_cli("alice-pw").await;
+    let f = start(&[("alice", &hash), ("bob", &hash)], &config).await;
+    let mut ids: Vec<String> = Vec::new();
+    for owner in ["alice", "bob"] {
+        let login = post(&f.addr, "/auth/login", &login_body(owner, "alice-pw"), "").await;
+        let mut ws = open_ws(&f.addr, &session_cookie_pair(&login)).await;
+        poll_rpc(&mut ws, 1, "initialize", json!({"protocolVersion":1,"clientCapabilities":{}}))
+            .await;
+        let poll = json!({"_meta":{"cc.leafai/sessionPoll":true}});
+        let mut entry = None;
+        for i in 2..52 {
+            let list = poll_rpc(&mut ws, i, "session/list", poll.clone()).await;
+            let rows = list["result"]["sessions"].as_array().unwrap();
+            if !rows.is_empty() {
+                assert_eq!(rows.len(), 1, "{list}");
+                entry = Some(rows[0].clone());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let row = entry.unwrap_or_else(|| panic!("no session for {owner}: {}", drift_log(&f)));
+        assert_eq!(row["_meta"]["active"], true);
+        assert!(row["_meta"].get("messageCount").is_none());
+        let id = row["sessionId"].as_str().unwrap();
+        let load = |id: &str| json!({"sessionId":id,"cwd":row["cwd"],"mcpServers":[],"_meta":{"cc.leafai/activeOnly":true}});
+        assert!(poll_rpc(&mut ws, 60, "session/load", load(id)).await.get("result").is_some());
+        if let Some(other) = ids.first() {
+            assert_ne!(id, other);
+            assert!(
+                poll_rpc(&mut ws, 61, "session/load", load(other)).await.get("error").is_some()
+            );
+        }
+        ids.push(id.to_owned());
+        let full = poll_rpc(&mut ws, 62, "session/list", json!({})).await;
+        assert_eq!(full["result"]["sessions"][0]["_meta"]["connectionCount"], 2);
+        if owner == "bob" {
+            // A stale automatic load must not revive a session after a close.
+            let close = poll_rpc(&mut ws, 63, "session/close", json!({"sessionId":id})).await;
+            assert!(close.get("result").is_some(), "{close}");
+            assert!(poll_rpc(&mut ws, 64, "session/load", load(id)).await.get("error").is_some());
+        }
+    }
+}
+
+#[tokio::test]
+async fn automatic_session_polls_do_not_extend_a_login() {
+    use serde_json::json;
+    let f = start_custom(&["session_idle_seconds: 1"], &[("DRIFT_WS_FAST_KEEPALIVE", "1")]).await;
+    let mut ws = open_ws(&f.addr, &login_cookie(&f.addr).await).await;
+    poll_rpc(&mut ws, 1, "initialize", json!({"protocolVersion":1,"clientCapabilities":{}})).await;
+    for id in 2..34 {
+        let req = json!({"jsonrpc":"2.0","id":id,"method":"session/list","params":{"_meta":{"cc.leafai/sessionPoll":true}}});
+        if ws.send(Message::text(req.to_string())).await.is_err() {
+            return;
+        }
+        if closed_within(&mut ws, Duration::from_millis(250)).await.is_some() {
+            return;
+        }
+    }
+    panic!("background session polls kept an idle login alive");
+}

@@ -25,6 +25,8 @@ export interface SessionSummary {
   readonly cwd: string;
   /** ISO-8601, or "" when the server did not say. */
   readonly updatedAt: string;
+  /** Whether the session is currently opened/active in memory on the server (`_meta.active`). */
+  readonly active?: boolean;
 }
 
 export function parseSessionList(result: unknown): SessionSummary[] {
@@ -34,11 +36,13 @@ export function parseSessionList(result: unknown): SessionSummary[] {
     if (!isRecord(raw)) continue;
     const id = str(raw.sessionId);
     if (!id) continue;
+    const active = isRecord(raw._meta) && typeof raw._meta.active === "boolean" ? raw._meta.active : undefined;
     out.push({
       id,
       title: str(raw.title)?.trim() || "Untitled",
       cwd: str(raw.cwd) ?? "",
       updatedAt: str(raw.updatedAt) ?? "",
+      ...(active !== undefined && { active }),
     });
   }
   return out;

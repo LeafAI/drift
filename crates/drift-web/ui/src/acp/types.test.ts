@@ -31,6 +31,18 @@ describe("session list", () => {
       expect(parseSessionList(bad)).toEqual([]);
     }
   });
+
+  test("parses _meta.active when present as a boolean", () => {
+    const list = parseSessionList({
+      sessions: [
+        { sessionId: "a", title: "Open", cwd: "/p", updatedAt: "2026-10-08T00:00:00Z", _meta: { active: true } },
+        { sessionId: "b", title: "Closed", cwd: "/p", updatedAt: "2026-10-08T00:00:00Z", _meta: { active: false } },
+        { sessionId: "c", title: "Bad", cwd: "/p", updatedAt: "2026-10-08T00:00:00Z", _meta: { active: "yes" } },
+      ],
+    });
+    expect(list.map((s) => s.active)).toEqual([true, false, undefined]);
+    expect("active" in list[2]!).toBe(false);
+  });
 });
 
 describe("modes", () => {

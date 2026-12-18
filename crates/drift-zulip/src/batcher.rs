@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub const MAX_ZULIP_MESSAGE_CHARS: usize = 9_000;
@@ -94,7 +95,7 @@ impl SessionBuffer {
 #[derive(Debug)]
 pub struct SessionBatcher {
     flush_interval: Duration,
-    bucket: TokenBucket,
+    bucket: Arc<Mutex<TokenBucket>>,
     sessions: HashMap<String, SessionBuffer>,
 }
 
@@ -102,7 +103,15 @@ impl SessionBatcher {
     pub fn new(requests_per_min: u32, flush_interval: Duration, now: Instant) -> Self {
         Self {
             flush_interval,
-            bucket: TokenBucket::new(requests_per_min, 10, now),
+            bucket: Arc::new(Mutex::new(TokenBucket::new(requests_per_min, 10, now))),
+            sessions: HashMap::new(),
+        }
+    }
+
+    pub(crate) fn for_account(&self) -> Self {
+        Self {
+            flush_interval: self.flush_interval,
+            bucket: Arc::clone(&self.bucket),
             sessions: HashMap::new(),
         }
     }
@@ -141,7 +150,7 @@ impl SessionBatcher {
 
     /// Apply backoff after receiving HTTP 429 from Zulip.
     pub fn apply_retry_after(&mut self, retry_after: Duration, now: Instant) {
-        self.bucket.pause_for(retry_after, now);
+        self.bucket.lock().unwrap_or_else(|p| p.into_inner()).pause_for(retry_after, now);
     }
 
     /// Remove a session's buffer when unpiped.
@@ -169,7 +178,7 @@ impl SessionBatcher {
             if !is_due {
                 continue;
             }
-            if !self.bucket.try_acquire(now) {
+            if !self.bucket.lock().unwrap_or_else(|p| p.into_inner()).try_acquire(now) {
                 break;
             }
             let Some(buf) = self.sessions.get_mut(&sid) else {
@@ -192,6 +201,23 @@ impl SessionBatcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn accounts_share_backoff_but_keep_separate_buffers() {
+        let now = Instant::now();
+        let mut alice = SessionBatcher::new(160, Duration::from_secs(1), now);
+        let mut bob = alice.for_account();
+        alice.push_chunk("a", "first", now);
+        bob.push_chunk("b", "second", now);
+        alice.apply_retry_after(Duration::from_secs(2), now);
+        assert!(bob.drain_ready(now, true).is_empty());
+        let later = now + Duration::from_secs(3);
+        assert_eq!(
+            bob.drain_ready(later, true),
+            vec![OutgoingOp::Send { topic: "b".into(), content: "second".into() }]
+        );
+        assert_eq!(alice.drain_ready(later, true).len(), 1);
+    }
 
     #[test]
     fn coalesces_streaming_chunks_and_edits_in_place() {

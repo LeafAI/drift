@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use thiserror::Error;
 
 pub const DEFAULT_CONTROL_TOPIC: &str = "control";
@@ -16,6 +16,10 @@ pub enum ConfigError {
     Missing(&'static str),
     #[error("max_requests_per_min ({0}) must be between 1 and {ZULIP_HARD_RATE_LIMIT_PER_MIN}")]
     InvalidRateLimit(u32),
+    #[error(
+        "zulip.user_map requires nonzero sender IDs and nonempty local usernames without surrounding whitespace"
+    )]
+    InvalidUserMap,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -40,6 +44,10 @@ pub struct ZulipConfig {
     /// Allowed Zulip numeric user IDs (recommended, immune to Zulip email privacy).
     #[serde(default)]
     pub allowed_user_ids: Vec<u64>,
+    /// Zulip sender ID to Drift username, after the ordinary allowlist check.
+    /// When set, unmapped senders cannot use the trusted local connection.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub user_map: BTreeMap<u64, String>,
     /// Legacy/optional allowed email addresses.
     #[serde(default)]
     pub allowed_users: Vec<String>,
@@ -101,6 +109,13 @@ impl ZulipConfig {
         if self.control_topic.trim().is_empty() {
             return Err(ConfigError::Missing("control_topic"));
         }
+        if self
+            .user_map
+            .iter()
+            .any(|(id, name)| *id == 0 || name.trim().is_empty() || name.trim() != name)
+        {
+            return Err(ConfigError::InvalidUserMap);
+        }
         if self.max_requests_per_min == 0
             || self.max_requests_per_min > ZULIP_HARD_RATE_LIMIT_PER_MIN
         {
@@ -161,6 +176,16 @@ zulip:
 "#;
         let cfg = ZulipConfig::from_yaml_str(yaml).unwrap();
         assert!(!cfg.enabled);
+    }
+
+    #[test]
+    fn rejects_invalid_account_mappings() {
+        for mapping in ["0: alice", "10: ''", "10: ' alice'"] {
+            let yaml = format!(
+                "zulip:\n  server_url: https://zulip.example.com\n  bot_email: bot@example.com\n  api_key: test\n  user_map:\n    {mapping}"
+            );
+            assert!(matches!(ZulipConfig::from_yaml_str(&yaml), Err(ConfigError::InvalidUserMap)));
+        }
     }
 
     #[test]

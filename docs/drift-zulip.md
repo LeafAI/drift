@@ -2,39 +2,17 @@
 
 ## Overview
 
-`drift-zulip` is a standalone, workspace-member Rust crate that bridges `drift` sessions to a Zulip stream via a Zulip bot. It acts strictly as a **peer ACP client** over WebSocket (`ws://127.0.0.1:8765/acp`), leaving terminal and web clients untouched.
-
-This enables emergency control and remote operation of `drift` sessions through Zulip.
-
-## Architecture
-
-```text
-Zulip Server (Stream: #drift)
-  ├── Topic: "control"      ◄── Bot commands (list / pipe / unpipe / piped / cancel)
-  ├── Topic: "<session_id>" ◄── Piped session A (bidirectional)
-  └── Topic: "<session_id>" ◄── Piped session B (bidirectional)
-           │  ▲
-   Zulip Event Queue (long-poll)   Zulip REST API (rate-limited batcher)
-           ▼  │
-   crates/drift-zulip
-   ├── config.rs    (YAML config, env overrides, validation)
-   ├── client.rs    (reqwest wrapper: register_queue, get_events, send_message, update_message)
-   ├── batcher.rs   (per-session coalescer, edit-in-place, global token bucket ≤ 160 req/min, 429 backoff)
-   ├── router.rs    (control commands, full session_id topic routing, approval replies)
-   ├── format.rs    (ACP updates → compact Zulip Markdown)
-   └── bridge.rs    (orchestrates ACP WS client, Zulip poll loop, and batcher)
-           │  ▲
-     ACP WebSocket (ws://127.0.0.1:8765/acp)
-           ▼  │
-     drift acp server (existing)
-```
+When `drift acp` starts with Zulip enabled, the bot reads a single Zulip event queue.
+It forwards commands and session messages to Drift over in-process ACP connections.
+Each mapped Drift account has its own connection, subscriptions and pending approvals.
+The connections share the bot's outbound streaming rate limit.
 
 ## Channel & Topic Convention
 
 All traffic lives in a single configured Zulip **stream** (default `drift`), separated by topic:
 
 - **Control topic** (configurable via `control_topic`, default `control`):
-  - Accepts commands from `allowed_users` only.
+  - Applies the sender rules below to commands and session replies.
   - Bot posts command replies and bridge health notices.
 - **Session topics** (`<session_id>`):
   - Uses the **full session ID** directly as the topic name — immutable, unique, and collision-free.
@@ -47,11 +25,13 @@ Parsed in the `control` topic (supports optional `@bot` mention prefix):
 
 | Command | Action |
 |---|---|
-| `list` / `sessions` | Lists sessions with full `id`, `title`, `status`, and `piped` flag |
-| `pipe <session_id>` | Subscribes and forwards session events to topic `<session_id>` |
-| `unpipe <session_id>` / `close <session_id>` | Detaches the session from Zulip forwarding (does not delete the session) |
-| `piped` | Lists currently piped session IDs |
-| `cancel <session_id>` | Sends `session/cancel` to abort an active turn |
+| `list` | Lists accessible active sessions |
+| `list <directory>` | Lists accessible saved sessions in that directory |
+| `new <directory> [provider]` | Creates a session and starts forwarding it |
+| `open <session_id>` / `pipe <session_id>` | Loads a session and forwards updates to its topic |
+| `sessions` / `piped` | Lists sessions opened through this account's bridge |
+| `close <session_id>` / `unpipe <session_id>` | Closes the active session in Drift and stops forwarding. Saved history remains on disk. |
+| `cancel <session_id>` | Cancels the active turn |
 
 ## Rate Limiting & Message Batching
 
@@ -75,15 +55,35 @@ zulip:
   api_key: ""                  # or read from DRIFT_ZULIP_API_KEY
   stream: "drift"
   control_topic: "control"
-  allowed_users:
-    - "rick@example.com"
+  allowed_user_ids: [123456, 234567]
+  user_map:
+    123456: alice
+    234567: bob
   max_requests_per_min: 160    # safely below Zulip's 200 req/user/min limit
   flush_interval_ms: 1500
 ```
 
+### Map Zulip senders to web accounts
+
+In `~/.drift/config.yaml`, use numeric Zulip sender IDs as `zulip.user_map` keys.
+Each value must match the local Drift username used for sign-in, either a key in
+`web.auth.users` or a value in `web.auth.oauth.<provider>.users`. In the example,
+a `new ~` command from sender `123456` opens a session as `alice`. Multiple IDs
+mapped to the same username share that account's sessions and approvals.
+
+- When either allowlist is populated, the sender must match `allowed_user_ids` or `allowed_users` (email). With both lists empty, the allowlist imposes no restriction.
+- With a nonempty `user_map`, Drift also requires an explicit mapping. It ignores unmapped senders, including allowlisted senders.
+- An omitted or empty `user_map` retains the shared trusted-local connection. Restrict the allowlist carefully in this mode.
+
+Drift reads this configuration at startup. A visible drift-web page refreshes the
+session list every 10 seconds and when it regains focus. Active sessions open in
+background tabs without moving focus away from the selected session. The poll
+itself does not extend the login idle timeout.
+
 ## Security & Resilience
 
-- **Allowlist:** Only messages from `allowed_users` (email) are processed in `control` and session topics.
-- **Loop prevention:** Messages authored by the bot's own `bot_email` / `sender_id` are ignored.
+- **Ownership** follows Drift's existing live ACP session rules. The mapping does not add a persistent owner to saved history after a session closes or the server restarts.
+- **Stream visibility** depends on Zulip membership. Anyone able to read the stream can read forwarded content and approvals. Use a private stream with trusted members.
+- **Loop prevention:** Messages authored by the bot's own `bot_email` are ignored.
 - **Approval replies:** When a session has a pending permission request or question, numbered options are shown in the topic and matching numeric/keyword replies resolve it before treating text as a new prompt.
 - **Event queue recovery:** Automatically re-registers the Zulip event queue on `BAD_EVENT_QUEUE_ID`.

@@ -55,6 +55,12 @@ pub enum DriftProviderError {
     #[error("Provider initialization failed: {0}")]
     InitializationError(String),
 
+    /// No generation progress. Retrying a partial answer could duplicate output or tools.
+    #[error(
+        "{model} produced no streaming progress for {seconds} seconds. Please retry or select another model."
+    )]
+    StreamIdle { model: String, seconds: u64 },
+
     /// Provider type is not supported.
     #[error("Provider type '{0}' is not supported")]
     UnsupportedProviderType(String),
@@ -1689,7 +1695,10 @@ fn inject_tool_call_extra_content(messages: &mut Messages, provider: &str, model
                 continue;
             };
             if let Some(tc) = tool_calls.iter_mut().find(|tc| tc.tool.id == id) {
-                tc.extensions.get_mut::<ToolCallExtraContent>().value = Some(extra.clone());
+                // SDK extension maps share storage across clones. Keep this
+                // request's signature out of history and fallback requests.
+                tc.extensions = aisdk::extensions::Extensions::default();
+                tc.extensions.insert(ToolCallExtraContent { value: Some(extra.clone()) });
             }
         }
     }
@@ -2558,7 +2567,39 @@ impl DriftProvider {
         let mut replay_items: Vec<serde_json::Value> = Vec::new();
         let mut failure: Option<(String, Option<reqwest::StatusCode>)> = None;
 
-        while let Some(chunk) = stream.next().await {
+        // Gemini's OpenAI endpoint can accept a request and then go silent.
+        // The SDK opens the HTTP connection on a worker, so the first next()
+        // includes waiting for headers. Time only the provider, never an
+        // inline tool or a human approval, and allow long active streams.
+        const GEMINI_IDLE_SECS: u64 = 90;
+        let gemini = provider_type.eq_ignore_ascii_case("openai-compatible")
+            && model.rsplit('/').next().is_some_and(|m| m.starts_with("gemini-"));
+        let mut in_tool = false;
+        let window = std::time::Duration::from_secs(GEMINI_IDLE_SECS);
+        let mut deadline = tokio::time::Instant::now() + window;
+        loop {
+            let next = if gemini && !in_tool {
+                tokio::time::timeout_at(deadline, stream.next()).await.map_err(|_| {
+                    DriftProviderError::StreamIdle {
+                        model: model.into(),
+                        seconds: GEMINI_IDLE_SECS,
+                    }
+                })?
+            } else {
+                stream.next().await
+            };
+            let Some(chunk) = next else { break };
+            use LanguageModelStreamChunkType as Chunk;
+            let progress = match &chunk {
+                Chunk::TextDelta(t)
+                | Chunk::ReasoningDelta(t)
+                | Chunk::ToolCallDelta { delta: t, .. } => !t.is_empty(),
+                Chunk::ToolCallStart(_) | Chunk::ToolCallEnd(_) => true,
+                _ => false,
+            };
+            if gemini && progress {
+                deadline = tokio::time::Instant::now() + window;
+            }
             match chunk {
                 LanguageModelStreamChunkType::TextDelta(t) => {
                     let _ = sink.send(StreamDelta::Text(t.clone()));
@@ -2568,7 +2609,14 @@ impl DriftProvider {
                     let _ = sink.send(StreamDelta::Reasoning(r.clone()));
                     reasoning.push_str(&r);
                 }
+                // Tool-only turns can make progress for a long time before
+                // emitting text. Keep the inactivity timer informed.
+                LanguageModelStreamChunkType::ToolCallStart(_)
+                | LanguageModelStreamChunkType::ToolCallDelta { .. } => {
+                    let _ = sink.send(StreamDelta::Activity);
+                }
                 LanguageModelStreamChunkType::ToolCallAvailable(info) => {
+                    in_tool = true;
                     if let Some(extra) = info.extensions.get::<ToolCallExtraContent>().value.clone()
                     {
                         replay_items.push(serde_json::json!({
@@ -2583,6 +2631,7 @@ impl DriftProvider {
                     });
                 }
                 LanguageModelStreamChunkType::ToolCallEnd(info) => {
+                    in_tool = false;
                     let (content, is_error) = match info.output {
                         Ok(v) => (v, false),
                         Err(e) => (serde_json::Value::String(e.to_string()), true),
@@ -2596,6 +2645,7 @@ impl DriftProvider {
                 }
                 LanguageModelStreamChunkType::Failed { message, status_code } => {
                     failure = Some((message, status_code));
+                    break;
                 }
                 _ => {}
             }
@@ -4524,6 +4574,65 @@ mod tests {
         assert_eq!(schema_json["type"], "object");
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn gemini_silence_times_out_before_or_after_output_even_with_empty_events() {
+        use aisdk::core::language_model::{LanguageModelStream, LanguageModelStreamChunkType as C};
+        use tokio::time::{Duration, Instant, sleep};
+
+        for partial in [false, true] {
+            let (tx, mut stream) = LanguageModelStream::new();
+            let (sink, _rx) = tokio::sync::mpsc::unbounded_channel();
+            let start = Instant::now();
+            let producer = tokio::spawn(async move {
+                if partial {
+                    tx.send(C::TextDelta("partial".into())).unwrap();
+                }
+                sleep(Duration::from_secs(60)).await;
+                tx.send(C::TextDelta(String::new())).unwrap();
+                tx.closed().await;
+            });
+            let err =
+                DriftProvider::drain_stream(&mut stream, &sink, "openai-compatible", "gemini-test")
+                    .await
+                    .unwrap_err();
+            assert!(matches!(err, DriftProviderError::StreamIdle { seconds: 90, .. }));
+            assert!(!is_transient(&err));
+            assert_eq!(start.elapsed(), Duration::from_secs(90));
+            drop(stream);
+            producer.await.unwrap();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn gemini_progress_resets_idle_window_and_tools_have_their_own_deadline() {
+        use aisdk::core::language_model::{LanguageModelStream, LanguageModelStreamChunkType as C};
+        use aisdk::core::{ToolCallInfo, ToolResultInfo};
+        use tokio::time::{Duration, sleep};
+        let (tx, mut stream) = LanguageModelStream::new();
+        let (sink, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let producer = tokio::spawn(async move {
+            for delta in [
+                C::ReasoningDelta("plan".into()),
+                C::TextDelta("OK".into()),
+                C::ToolCallDelta { id: "a".into(), delta: "{}".into() },
+                C::ToolCallAvailable(ToolCallInfo::new("demo")),
+            ] {
+                sleep(Duration::from_secs(65)).await;
+                tx.send(delta).unwrap();
+            }
+            sleep(Duration::from_secs(240)).await;
+            tx.send(C::ToolCallEnd(ToolResultInfo::new("demo"))).unwrap();
+            sleep(Duration::from_secs(5)).await;
+        });
+        let out =
+            DriftProvider::drain_stream(&mut stream, &sink, "openai-compatible", "gemini-test")
+                .await
+                .unwrap();
+        producer.await.unwrap();
+        assert_eq!(out.text, "OK");
+        assert_eq!(out.tool_results.len(), 1);
+    }
+
     #[tokio::test]
     async fn drain_stream_aggregates_text_reasoning_and_tool_calls() {
         use aisdk::core::language_model::LanguageModelStreamChunkType as C;
@@ -4759,6 +4868,8 @@ mod tests {
             panic!("unexpected message shape");
         }
 
+        // A fallback request is built from a clone of the original history.
+        let fallback_history = messages.clone();
         // Matching provider/model injects onto the matching tool_call_id only.
         inject_tool_call_extra_content(
             &mut messages,
@@ -4776,6 +4887,16 @@ mod tests {
                 Some(&sig)
             );
             assert!(tool_calls[1].extensions.get::<ToolCallExtraContent>().value.is_none());
+        } else {
+            panic!("unexpected message shape");
+        }
+        if let aisdk::core::Message::Assistant(a) = &fallback_history[0]
+            && let aisdk::core::language_model::LanguageModelResponseContentType::ReasonedResponse {
+                tool_calls,
+                ..
+            } = &a.content
+        {
+            assert!(tool_calls[0].extensions.get::<ToolCallExtraContent>().value.is_none());
         } else {
             panic!("unexpected message shape");
         }

@@ -882,4 +882,152 @@ describe("signing in and out", () => {
     expect(state().app.activeId).toBe("s2");
     expect(state().app.sessions.map((s) => s.id)).toEqual(["s1", "s2"]);
   });
+
+});
+
+describe("session polling", () => {
+  const active = { ...SESSION, _meta: { active: true } };
+
+  test("hidden pages pause polling and visible pages refresh immediately", async () => {
+    const previous = Object.getOwnPropertyDescriptor(globalThis, "document");
+    const page = Object.assign(new EventTarget(), { visibilityState: "hidden" });
+    Object.defineProperty(globalThis, "document", { configurable: true, value: page });
+    const { c, server, clock } = rig();
+    try {
+      c.start();
+      await server.connect([]);
+      const lists = () => server.last.sent.filter(m => m.method === "session/list").length;
+      clock.advance(20_000);
+      expect(lists()).toBe(1);
+      page.visibilityState = "visible";
+      page.dispatchEvent(new Event("visibilitychange"));
+      await tick();
+      expect(lists()).toBe(2);
+      server.answer(server.last, "session/list", { sessions: [] });
+      await tick();
+      c.dispose();
+      page.dispatchEvent(new Event("visibilitychange"));
+      clock.advance(20_000);
+      expect(lists()).toBe(2);
+    } finally {
+      if (previous) Object.defineProperty(globalThis, "document", previous);
+      else Reflect.deleteProperty(globalThis, "document");
+    }
+  });
+
+  test("shares pending polls and ignores an old response after the tab closes", async () => {
+    const { c, server, clock, state } = rig();
+    c.start();
+    await server.connect([active]);
+    server.answer(server.last, "session/load", {});
+    await tick();
+    clock.advance(20_000);
+    const lists = server.last.sent.filter(m => m.method === "session/list");
+    expect(lists).toHaveLength(2);
+    expect(lists[1].params._meta["cc.leafai/sessionPoll"]).toBe(true);
+    c.closeTab("s1");
+    server.answer(server.last, "session/close", {});
+    await tick();
+    server.answer(server.last, "session/list", { sessions: [active] });
+    await tick();
+    expect(state().app.openOrder).toEqual([]);
+    c.dispose();
+    expect(clock.pending).toBe(0);
+  });
+
+  test("a failed background load can retry and a remote close leaves the saved session listed", async () => {
+    const { c, server, clock, state } = rig();
+    c.start();
+    await server.connect([active]);
+    const load = server.last.sent.find(m => m.method === "session/load");
+    expect(load.params._meta["cc.leafai/activeOnly"]).toBe(true);
+    server.last.handlers.onMessage(JSON.stringify({
+      jsonrpc: "2.0", id: load.id, error: { code: -32602, message: "session not found" },
+    }));
+    await tick();
+    expect(state().app.openOrder).toEqual([]);
+    expect(state().error).toBeNull();
+    clock.advance(10_000);
+    server.answer(server.last, "session/list", { sessions: [active] });
+    await tick();
+    server.answer(server.last, "session/load", {});
+    await tick();
+    expect(state().app.openOrder).toEqual(["s1"]);
+    clock.advance(10_000);
+    server.answer(server.last, "session/list", { sessions: [{ ...SESSION, _meta: { active: false } }] });
+    await tick();
+    expect(state().app.openOrder).toEqual([]);
+    expect(state().app.sessions.map(s => s.id)).toEqual(["s1"]);
+    expect(server.last.sent.some(m => m.method === "session/close")).toBe(false);
+  });
+
+  test("reconnect restores each live tab once and preserves the selected tab", async () => {
+    const { c, server, clock, state } = rig();
+    const rows = [active, { ...active, sessionId: "s2" }];
+    c.start();
+    await server.connect(rows);
+    c.select("s2");
+    server.last.handlers.onClose(1006, "");
+    clock.advance(500);
+    await server.connect(rows);
+    clock.advance(10_000);
+    server.answer(server.last, "session/list", { sessions: [active, { ...rows[1], title: "Updated" }] });
+    await tick();
+    expect(server.last.sent.filter(m => m.method === "session/load").map(m => m.params.sessionId)).toEqual(["s1", "s2"]);
+    expect(state().app.activeId).toBe("s2");
+    expect(state().app.open.s2?.title).toBe("Updated");
+  });
+
+  test("auto-opens all active sessions on connect without stealing focus from the first", async () => {
+    const { c, server, state } = rig();
+    c.start();
+    await server.connect([
+      { sessionId: "older", title: "Older", cwd: "/p", updatedAt: "2026-10-01T00:00:00Z", _meta: { active: true } },
+      { sessionId: "newer", title: "Newer", cwd: "/p", updatedAt: "2026-10-08T00:00:00Z", _meta: { active: true } },
+      { sessionId: "idle", title: "Idle", cwd: "/p", updatedAt: "2026-10-09T00:00:00Z", _meta: { active: false } },
+    ]);
+    await tick();
+
+    const loads = server.last.sent.filter((m) => m.method === "session/load").map((m) => m.params.sessionId);
+    expect(loads).toEqual(["newer", "older"]);
+    expect(state().app.openOrder).toEqual(["newer", "older"]);
+    expect(state().app.activeId).toBe("newer");
+  });
+
+  test("poll opens sessions newly opened elsewhere without stealing focus, and skips closing tabs", async () => {
+    const { c, server, clock, state } = rig();
+    c.start();
+    await server.connect([
+      { sessionId: "s1", title: "Web", cwd: "/p", updatedAt: "2026-10-08T00:00:00Z", _meta: { active: true } },
+    ]);
+    await tick();
+    expect(state().app.activeId).toBe("s1");
+
+    // A session opened through Zulip shows up on the next poll and opens in the background.
+    clock.advance(10_000);
+    await tick();
+    server.answer(server.last, "session/list", {
+      sessions: [
+        { sessionId: "s1", title: "Web", cwd: "/p", updatedAt: "2026-10-08T00:00:00Z", _meta: { active: true } },
+        { sessionId: "z1", title: "Zulip", cwd: "/z", updatedAt: "2026-10-09T00:00:00Z", _meta: { active: true } },
+      ],
+    });
+    await tick();
+
+    expect(state().app.openOrder).toEqual(["s1", "z1"]);
+    expect(state().app.activeId).toBe("s1");
+
+    // Closing a tab does not reopen it while session/close is still in flight.
+    c.closeTab("z1");
+    clock.advance(10_000);
+    await tick();
+    server.answer(server.last, "session/list", {
+      sessions: [
+        { sessionId: "s1", title: "Web", cwd: "/p", updatedAt: "2026-10-08T00:00:00Z", _meta: { active: true } },
+        { sessionId: "z1", title: "Zulip", cwd: "/z", updatedAt: "2026-10-09T00:00:00Z", _meta: { active: true } },
+      ],
+    });
+    await tick();
+    expect(state().app.openOrder).toEqual(["s1"]);
+  });
 });

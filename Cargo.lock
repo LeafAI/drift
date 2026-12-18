@@ -77,7 +77,7 @@ dependencies = [
 [[package]]
 name = "aisdk"
 version = "0.5.2"
-source = "git+https://github.com/LeafAI/aisdk.git?rev=d75549d#d75549d69d54e5bf95dd26d31fb24f8b2e35a111"
+source = "git+https://github.com/LeafAI/aisdk.git?rev=088b93e603c0268ad652b623de5b2c8123a4d3b6#088b93e603c0268ad652b623de5b2c8123a4d3b6"
 dependencies = [
  "aisdk-macros",
  "async-trait",
@@ -98,7 +98,7 @@ dependencies = [
 [[package]]
 name = "aisdk-macros"
 version = "0.3.0"
-source = "git+https://github.com/LeafAI/aisdk.git?rev=d75549d#d75549d69d54e5bf95dd26d31fb24f8b2e35a111"
+source = "git+https://github.com/LeafAI/aisdk.git?rev=088b93e603c0268ad652b623de5b2c8123a4d3b6#088b93e603c0268ad652b623de5b2c8123a4d3b6"
 dependencies = [
  "proc-macro2",
  "quote",
