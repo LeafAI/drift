@@ -94,6 +94,12 @@ pub struct DriftConfig {
     #[serde(default)]
     pub web: WebConfig,
 
+    /// Zulip bot bridge settings (`zulip:`). Presence in config.yaml enables it automatically;
+    /// set `enabled: false` explicitly to disable without removing the block.
+    #[cfg(feature = "zulip")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zulip: Option<drift_zulip::ZulipConfig>,
+
     /// Stream ACP output incrementally. Default false (CLI `--stream` overrides).
     #[serde(default)]
     pub stream: bool,

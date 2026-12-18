@@ -1179,6 +1179,7 @@ dependencies = [
  "drift-tools",
  "drift-web",
  "drift-web-auth",
+ "drift-zulip",
  "flate2",
  "futures",
  "futures-util",
@@ -1492,6 +1493,19 @@ dependencies = [
  "tokio-util",
  "tracing",
  "wiremock",
+]
+
+[[package]]
+name = "drift-zulip"
+version = "0.1.0"
+dependencies = [
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "thiserror 1.0.69",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

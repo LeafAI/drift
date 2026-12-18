@@ -76,6 +76,7 @@ tokio = { workspace = true }
 tokio-util = { workspace = true }
 futures = "0.3"
 drift-core = { path = "../drift-core" }
+drift-zulip = { path = "../drift-zulip", optional = true }
 drift-approval = { path = "../drift-approval" }
 # The bundled browser UI, built with bun. Only with `--features web`.
 drift-web = { path = "../drift-web", optional = true, features = ["embed"] }
@@ -138,7 +139,7 @@ rpassword = { version = "7", optional = true }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console"], optional = true }
 
 [features]
-default = ["chat", "headless-browser"]
+default = ["chat", "headless-browser", "web", "web-auth", "zulip"]
 # Interactive terminal chat mode (`drift chat`, and the default dispatch
 # when stdin is a terminal): a REPL built on `rustyline` for line editing.
 # Meaningless without a real TTY, so it's a separate, default-on feature --
@@ -166,6 +167,8 @@ web = ["dep:drift-web"]
 multiuser = ["dep:drift-link", "dep:drift-confine"]
 # macOS window sensing and control tools (`window_list`, `window_tree`, `window_action`, `window_ocr`).
 mac = ["dep:drift-mac"]
+# Zulip bot bridge integration (`zulip:` in config.yaml). Enabled by default alongside `web` and `web-auth`.
+zulip = ["dep:drift-zulip"]
 
 [dev-dependencies]
 flate2 = "1"
