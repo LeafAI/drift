@@ -19,21 +19,9 @@ pub fn format_session_list(sessions: &[SessionSummary]) -> String {
         "| Session ID | Title | Folder | Msgs | Updated | Status | Open |\n|---|---|---|---:|---|---|---|\n",
     );
     for s in sessions {
-        let title = if s.title.trim().is_empty() {
-            "Untitled"
-        } else {
-            s.title.trim()
-        };
-        let cwd = s
-            .cwd
-            .as_deref()
-            .filter(|c| !c.trim().is_empty())
-            .unwrap_or("-");
-        let updated = s
-            .updated_at
-            .as_deref()
-            .filter(|u| !u.trim().is_empty())
-            .unwrap_or("-");
+        let title = if s.title.trim().is_empty() { "Untitled" } else { s.title.trim() };
+        let cwd = s.cwd.as_deref().filter(|c| !c.trim().is_empty()).unwrap_or("-");
+        let updated = s.updated_at.as_deref().filter(|u| !u.trim().is_empty()).unwrap_or("-");
         let status = if s.busy { "busy" } else { "idle" };
         let open = if s.piped { "yes" } else { "no" };
         out.push_str(&format!(

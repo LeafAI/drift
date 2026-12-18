@@ -56,13 +56,7 @@ impl ZulipBridge {
             Duration::from_millis(config.flush_interval_ms),
             Instant::now(),
         );
-        Self {
-            config,
-            client,
-            router,
-            batcher,
-            piped_sessions: HashSet::new(),
-        }
+        Self { config, client, router, batcher, piped_sessions: HashSet::new() }
     }
 
     pub fn piped_sessions(&self) -> &HashSet<String> {
@@ -76,9 +70,7 @@ impl ZulipBridge {
     /// Mark a session as opened/piped and announce it in its topic.
     pub async fn mark_opened(&mut self, session_id: &str, title: &str, cwd: Option<&str>) {
         self.piped_sessions.insert(session_id.to_string());
-        let cwd_note = cwd
-            .map(|c| format!(" in `{c}`"))
-            .unwrap_or_default();
+        let cwd_note = cwd.map(|c| format!(" in `{c}`")).unwrap_or_default();
         let _ = self
             .client
             .send_stream_message(
@@ -125,21 +117,19 @@ impl ZulipBridge {
         if msg.msg_type != "stream" {
             return BridgeAction::None;
         }
-        match self
-            .router
-            .route_with_sender_id(msg.sender_id, &msg.sender_email, &msg.subject, &msg.content)
-        {
+        match self.router.route_with_sender_id(
+            msg.sender_id,
+            &msg.sender_email,
+            &msg.subject,
+            &msg.content,
+        ) {
             RoutedMessage::Ignored => BridgeAction::None,
-            RoutedMessage::Control(cmd) => self.handle_control_command(cmd, available_sessions).await,
-            RoutedMessage::SessionInput {
-                session_id,
-                content,
-            } => {
+            RoutedMessage::Control(cmd) => {
+                self.handle_control_command(cmd, available_sessions).await
+            }
+            RoutedMessage::SessionInput { session_id, content } => {
                 if self.is_piped(&session_id) {
-                    BridgeAction::SessionInput {
-                        session_id,
-                        content,
-                    }
+                    BridgeAction::SessionInput { session_id, content }
                 } else {
                     BridgeAction::None
                 }
@@ -162,10 +152,7 @@ impl ZulipBridge {
                 }
                 let rows: Vec<SessionSummary> = available_sessions
                     .iter()
-                    .map(|s| SessionSummary {
-                        piped: self.is_piped(&s.id),
-                        ..s.clone()
-                    })
+                    .map(|s| SessionSummary { piped: self.is_piped(&s.id), ..s.clone() })
                     .collect();
                 format_session_list(&rows)
             }
@@ -176,10 +163,7 @@ impl ZulipBridge {
                     let rows: Vec<SessionSummary> = available_sessions
                         .iter()
                         .filter(|s| self.is_piped(&s.id))
-                        .map(|s| SessionSummary {
-                            piped: true,
-                            ..s.clone()
-                        })
+                        .map(|s| SessionSummary { piped: true, ..s.clone() })
                         .collect();
                     if rows.is_empty() {
                         let mut ids: Vec<&str> =
@@ -187,10 +171,7 @@ impl ZulipBridge {
                         ids.sort_unstable();
                         format!(
                             "Opened sessions:\n{}",
-                            ids.iter()
-                                .map(|id| format!("- `{id}`"))
-                                .collect::<Vec<_>>()
-                                .join("\n")
+                            ids.iter().map(|id| format!("- `{id}`")).collect::<Vec<_>>().join("\n")
                         )
                     } else {
                         format_session_list(&rows)
@@ -202,21 +183,18 @@ impl ZulipBridge {
                 let title = found.map(|s| s.title.as_str()).unwrap_or("Untitled");
                 let cwd = found.and_then(|s| s.cwd.as_deref());
                 self.mark_opened(&session_id, title, cwd).await;
-                action = BridgeAction::OpenSession {
-                    session_id: session_id.clone(),
-                };
+                action = BridgeAction::OpenSession { session_id: session_id.clone() };
                 format!("Opened `{session_id}` → topic `{session_id}`.")
             }
             ControlCommand::New { cwd, provider } => {
                 let expanded = expand_tilde(&cwd);
                 let msg = match provider.as_deref() {
-                    Some(p) => format!("Creating new session in `{expanded}` with provider `{p}`..."),
+                    Some(p) => {
+                        format!("Creating new session in `{expanded}` with provider `{p}`...")
+                    }
                     None => format!("Creating new session in `{expanded}`..."),
                 };
-                action = BridgeAction::NewSession {
-                    cwd: expanded,
-                    provider,
-                };
+                action = BridgeAction::NewSession { cwd: expanded, provider };
                 msg
             }
             ControlCommand::Close { session_id } | ControlCommand::Unpipe { session_id } => {
@@ -224,9 +202,7 @@ impl ZulipBridge {
                 if removed {
                     self.batcher.remove_session(&session_id);
                 }
-                action = BridgeAction::CloseSession {
-                    session_id: session_id.clone(),
-                };
+                action = BridgeAction::CloseSession { session_id: session_id.clone() };
                 if removed {
                     format!("Closed `{session_id}`.")
                 } else {
@@ -234,9 +210,7 @@ impl ZulipBridge {
                 }
             }
             ControlCommand::Cancel { session_id } => {
-                action = BridgeAction::CancelSession {
-                    session_id: session_id.clone(),
-                };
+                action = BridgeAction::CancelSession { session_id: session_id.clone() };
                 format!("Cancel requested for `{session_id}`.")
             }
             ControlCommand::Help => format_help(),
@@ -265,11 +239,7 @@ impl ZulipBridge {
                         Err(err) => self.handle_client_error("send_stream_message", err),
                     }
                 }
-                OutgoingOp::Update {
-                    message_id,
-                    topic,
-                    content,
-                } => {
+                OutgoingOp::Update { message_id, topic, content } => {
                     if let Err(err) = self.client.update_message(message_id, &content).await {
                         warn!(topic = %topic, message_id, "failed to update zulip message: {err}");
                         self.handle_client_error("update_message", err);

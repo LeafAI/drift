@@ -115,10 +115,7 @@ impl ZulipClient {
         if body.contains("BAD_EVENT_QUEUE_ID") {
             return Err(ZulipClientError::BadEventQueueId);
         }
-        Err(ZulipClientError::Api {
-            status: status.as_u16(),
-            message: body,
-        })
+        Err(ZulipClientError::Api { status: status.as_u16(), message: body })
     }
 
     pub async fn register_queue(&self) -> Result<RegisterQueueResponse, ZulipClientError> {
@@ -126,10 +123,7 @@ impl ZulipClient {
             .http
             .post(self.url("/register"))
             .basic_auth(&self.bot_email, Some(&self.api_key))
-            .form(&RegisterParams {
-                event_types: r#"["message"]"#,
-                apply_markdown: "false",
-            })
+            .form(&RegisterParams { event_types: r#"["message"]"#, apply_markdown: "false" })
             .send()
             .await?;
         let resp = Self::check_error(resp).await?;
@@ -166,12 +160,7 @@ impl ZulipClient {
             .http
             .post(self.url("/messages"))
             .basic_auth(&self.bot_email, Some(&self.api_key))
-            .form(&[
-                ("type", "stream"),
-                ("to", stream),
-                ("topic", topic),
-                ("content", content),
-            ])
+            .form(&[("type", "stream"), ("to", stream), ("topic", topic), ("content", content)])
             .send()
             .await?;
         let resp = Self::check_error(resp).await?;

@@ -126,10 +126,10 @@ pub fn expand_tilde(path: &str) -> String {
     if trimmed == "~" {
         return std::env::var("HOME").unwrap_or_else(|_| trimmed.to_string());
     }
-    if let Some(rest) = trimmed.strip_prefix("~/") {
-        if let Ok(home) = std::env::var("HOME") {
-            return format!("{}/{}", home.trim_end_matches('/'), rest);
-        }
+    if let Some(rest) = trimmed.strip_prefix("~/")
+        && let Ok(home) = std::env::var("HOME")
+    {
+        return format!("{}/{}", home.trim_end_matches('/'), rest);
     }
     trimmed.to_string()
 }
@@ -143,9 +143,7 @@ pub fn parse_control_command(input: &str) -> ControlCommand {
     let rest = parts.next().map(str::trim).filter(|s| !s.is_empty());
 
     match cmd.to_ascii_lowercase().as_str() {
-        "list" => ControlCommand::List {
-            dir: rest.map(str::to_string),
-        },
+        "list" => ControlCommand::List { dir: rest.map(str::to_string) },
         "sessions" | "piped" => ControlCommand::Sessions,
         "help" => ControlCommand::Help,
         "open" => match rest {

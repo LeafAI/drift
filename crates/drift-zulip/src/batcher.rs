@@ -64,15 +64,8 @@ impl TokenBucket {
 /// Outgoing delivery operation produced by the per-session batcher.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OutgoingOp {
-    Send {
-        topic: String,
-        content: String,
-    },
-    Update {
-        message_id: u64,
-        topic: String,
-        content: String,
-    },
+    Send { topic: String, content: String },
+    Update { message_id: u64, topic: String, content: String },
 }
 
 #[derive(Debug)]
@@ -116,10 +109,7 @@ impl SessionBatcher {
 
     /// Append a streaming chunk to a session's buffer.
     pub fn push_chunk(&mut self, session_id: &str, chunk: &str, now: Instant) {
-        let buf = self
-            .sessions
-            .entry(session_id.to_string())
-            .or_insert_with(SessionBuffer::new);
+        let buf = self.sessions.entry(session_id.to_string()).or_insert_with(SessionBuffer::new);
         if buf.text.len() + chunk.len() > MAX_ZULIP_MESSAGE_CHARS && !buf.text.is_empty() {
             buf.force_new_message = true;
             buf.text.clear();
@@ -173,8 +163,7 @@ impl SessionBatcher {
                 } else if force {
                     true
                 } else {
-                    buf.first_dirty_at
-                        .is_some_and(|t| now.duration_since(t) >= self.flush_interval)
+                    buf.first_dirty_at.is_some_and(|t| now.duration_since(t) >= self.flush_interval)
                 }
             };
             if !is_due {
@@ -187,15 +176,10 @@ impl SessionBatcher {
                 continue;
             };
             let op = match (buf.last_message_id, buf.force_new_message) {
-                (Some(message_id), false) => OutgoingOp::Update {
-                    message_id,
-                    topic: sid.clone(),
-                    content: buf.text.clone(),
-                },
-                _ => OutgoingOp::Send {
-                    topic: sid.clone(),
-                    content: buf.text.clone(),
-                },
+                (Some(message_id), false) => {
+                    OutgoingOp::Update { message_id, topic: sid.clone(), content: buf.text.clone() }
+                }
+                _ => OutgoingOp::Send { topic: sid.clone(), content: buf.text.clone() },
             };
             buf.dirty = false;
             buf.first_dirty_at = None;
@@ -225,10 +209,7 @@ mod tests {
         let ops = batcher.drain_ready(t0 + Duration::from_millis(1600), false);
         assert_eq!(
             ops,
-            vec![OutgoingOp::Send {
-                topic: sid.to_string(),
-                content: "Hello world".to_string(),
-            }]
+            vec![OutgoingOp::Send { topic: sid.to_string(), content: "Hello world".to_string() }]
         );
 
         batcher.record_message_id(sid, 42);
