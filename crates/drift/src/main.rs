@@ -54,6 +54,8 @@ mod usage_diagnostics;
 #[cfg(feature = "multiuser")]
 pub(crate) mod worker;
 pub mod workspace_files;
+#[cfg(feature = "zulip")]
+mod zulip_bridge;
 pub mod ws_access;
 pub mod ws_forward;
 pub mod ws_tls;
@@ -1048,6 +1050,13 @@ async fn serve_transports(
                 let stop = forward_stop.clone();
                 tokio::spawn(ws_forward::run(spec, stop))
             });
+            #[cfg(feature = "zulip")]
+            let zulip_task = cfg
+                .zulip
+                .as_ref()
+                .filter(|z| z.enabled)
+                .cloned()
+                .map(|z| zulip_bridge::spawn_zulip_bridge(z, server.state().clone()));
             let result = tokio::try_join!(
                 async { server.run().await.map_err(|e| format!("stdio transport error: {}", e)) },
                 async {
@@ -1058,6 +1067,10 @@ async fn serve_transports(
                 },
             );
             forward_stop.cancel();
+            #[cfg(feature = "zulip")]
+            if let Some(task) = zulip_task {
+                task.abort();
+            }
             if let Some(task) = forward_task {
                 let _ = task.await;
             }
