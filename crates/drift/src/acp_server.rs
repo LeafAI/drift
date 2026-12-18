@@ -160,6 +160,7 @@ pub(crate) struct ConnectionMeta {
     owner: Option<String>,
     peer: AtomicBool,
     closed: AtomicBool,
+    trusted_local: bool,
     /// This connection's identity to the approval broker. One per connection,
     /// however many sessions it attaches to.
     channel: drift_approval::ChannelId,
@@ -177,8 +178,17 @@ impl ConnectionMeta {
             owner,
             peer: AtomicBool::new(false),
             closed: AtomicBool::new(false),
+            trusted_local: false,
             channel: drift_approval::ChannelId::fresh(),
         }
+    }
+
+    pub(crate) fn new_trusted_local() -> Self {
+        Self { trusted_local: true, ..Self::new(None) }
+    }
+
+    pub(crate) fn is_trusted_local(&self) -> bool {
+        self.trusted_local
     }
 
     pub(crate) fn owner(&self) -> Option<&str> {
@@ -264,6 +274,9 @@ impl ConnectionRegistry {
     }
 
     fn permits(&self, id: &str, epoch: &ConnectionEpoch) -> bool {
+        if epoch.is_trusted_local() {
+            return true;
+        }
         !self.known_foreign(id, epoch) && (!epoch.is_peer() || self.shared_with(id, epoch))
     }
 
@@ -436,6 +449,9 @@ impl ConnectionRegistry {
     }
 
     fn known_foreign(&self, session_id: &str, epoch: &ConnectionEpoch) -> bool {
+        if epoch.is_trusted_local() {
+            return false;
+        }
         self.approvals.owner_of(session_id).is_some_and(|owner| owner.as_deref() != epoch.owner())
             || self
                 .shared
