@@ -65,7 +65,7 @@ pub fn spawn_zulip_bridge(config: ZulipConfig, state: ServerState) -> tokio::tas
         let (server_read, server_write) = tokio::io::split(server_io);
         let (client_read, mut client_write) = tokio::io::split(client_io);
 
-        let epoch: ConnectionEpoch = Arc::new(ConnectionMeta::default());
+        let epoch: ConnectionEpoch = Arc::new(ConnectionMeta::new_trusted_local());
         let agent_state = state.clone();
         let agent_task = tokio::spawn(async move {
             let res = AcpServer::agent_component(agent_state, epoch)
