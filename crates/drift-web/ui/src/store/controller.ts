@@ -9,7 +9,7 @@ import { SPEAK_TOOL_NAME, SPEAK_TOOL_SCHEMA, isSpeechSupported, loadSpeechEnable
  * fake socket and a fake clock.
  */
 
-import { AcpClient, type ListDirResult, type PermissionRequest, type PermissionOutcome, type ProviderListResult, type ProviderSetInput, type ReadFileResult } from "../acp/client";
+import { AcpClient, type ListDirResult, type PermissionRequest, type PlanItem, type PermissionOutcome, type ProviderListResult, type ProviderSetInput, type ReadFileResult } from "../acp/client";
 import type { AuthApi, LoginResult, Probe } from "../auth/api";
 import { settledText } from "../approval/model";
 import type { OpenSocket } from "../acp/socket";
@@ -670,6 +670,10 @@ export class Controller {
 
   async readFile(sessionId: string, path: string): Promise<ReadFileResult> {
     return this.requireClient().readFile(sessionId, path);
+  }
+
+  async getPlan(sessionId: string): Promise<PlanItem[]> {
+    return this.requireClient().getPlan(sessionId);
   }
 
   // ---- plumbing -------------------------------------------------------------------------

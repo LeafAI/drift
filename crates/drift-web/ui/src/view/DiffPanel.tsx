@@ -1,12 +1,12 @@
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
-import type { ListDirResult, ReadFileResult, WorkspaceEntry } from "../acp/client";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import type { ListDirResult, PlanItem, ReadFileResult, WorkspaceEntry } from "../acp/client";
 import { RpcError } from "../acp/rpc";
 import { buildLedger, cumulativeDiff, displayPath, editDiff, splitPath, type FileEntry } from "../diff/ledger";
 import type { DiffResult, Fold, Line, Row } from "../diff/engine";
 import { highlightLine, languageFor } from "../diff/highlight";
 import { formatBytes, unavailableMessage } from "../diff/format";
 import { buildChangedIndex, closeFileTab, normalizeRelPath, openFileTab, type ActivePanelTab, type ChangedIndex } from "../diff/panel-tabs";
-import { groupDelegationsBySession, groupPlanItemsBySession } from "../diff/session-tables";
+import { groupDelegationsBySession } from "../diff/session-tables";
 import { isRasterImageKind, previewKindFor } from "../diff/preview";
 import type { SessionState } from "../store/model";
 import { t } from "../strings";
@@ -296,6 +296,7 @@ export function DiffPanel({
   onClose,
   onListDir,
   onReadFile,
+  onGetPlan,
   resizer,
 }: {
   session: SessionState;
@@ -304,10 +305,60 @@ export function DiffPanel({
   onClose(): void;
   onListDir?: (path?: string) => Promise<ListDirResult>;
   onReadFile?: (path: string) => Promise<ReadFileResult>;
+  onGetPlan?: (sessionId: string) => Promise<PlanItem[]>;
   resizer?: ReactNode;
 }) {
   const allSessions = useMemo(() => (sessions && sessions.length > 0 ? sessions : [session]), [sessions, session]);
-  const planGroups = useMemo(() => groupPlanItemsBySession(allSessions), [allSessions]);
+  const [plansBySession, setPlansBySession] = useState<Record<string, PlanItem[]>>({});
+  const [planLoading, setPlanLoading] = useState(false);
+  const planVersion = allSessions
+    .map((s) => {
+      let planTools = 0;
+      for (const tool of Object.values(s.tools)) {
+        if (tool.title.toLowerCase().includes("plan")) planTools += 1;
+      }
+      return `${s.id}:${s.busy ? 1 : 0}:${planTools}`;
+    })
+    .join("|");
+  const onGetPlanRef = useRef(onGetPlan);
+  onGetPlanRef.current = onGetPlan;
+  const hasGetPlan = Boolean(onGetPlan);
+  useEffect(() => {
+    const fetchPlan = onGetPlanRef.current;
+    if (!hasGetPlan || !fetchPlan) return;
+    let cancelled = false;
+    setPlanLoading(true);
+    void Promise.all(
+      allSessions.map(async (s) => {
+        try {
+          const items = await fetchPlan(s.id);
+          return [s.id, items] as const;
+        } catch {
+          return [s.id, [] as PlanItem[]] as const;
+        }
+      }),
+    ).then((entries) => {
+      if (cancelled) return;
+      const next: Record<string, PlanItem[]> = {};
+      for (const [id, items] of entries) next[id] = items;
+      setPlansBySession(next);
+      setPlanLoading(false);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [hasGetPlan, planVersion]);
+  const planGroups = useMemo(
+    () =>
+      allSessions
+        .map((s) => ({
+          sessionId: s.id,
+          sessionTitle: s.title || s.id,
+          items: plansBySession[s.id] ?? [],
+        }))
+        .filter((g) => g.items.length > 0),
+    [allSessions, plansBySession],
+  );
   const delegationGroups = useMemo(() => groupDelegationsBySession(allSessions), [allSessions]);
   const planCount = useMemo(() => planGroups.reduce((n, g) => n + g.items.length, 0), [planGroups]);
   const delegationCount = useMemo(() => delegationGroups.reduce((n, g) => n + g.delegations.length, 0), [delegationGroups]);
@@ -597,7 +648,7 @@ export function DiffPanel({
       {activeTab.kind === "plan" && (
         <div className="cbody">
           {planGroups.length === 0 ? (
-            <div className="hint">{t.noPlanItems}</div>
+            <div className="hint">{planLoading ? t.loadingHistory : t.noPlanItems}</div>
           ) : (
             planGroups.map((group) => (
               <section key={group.sessionId} className="file" data-session={group.sessionId}>
@@ -613,12 +664,15 @@ export function DiffPanel({
                     </tr>
                   </thead>
                   <tbody>
-                    {group.items.map((item) => (
-                      <tr key={item.id}>
-                        <td>{item.text}</td>
-                        <td>{item.status}</td>
-                      </tr>
-                    ))}
+                    {group.items.map((item) => {
+                      const mark = item.status === "closed" ? "[x]" : item.status === "in_progress" ? "[~]" : "[ ]";
+                      return (
+                        <tr key={item.id}>
+                          <td>{mark} {item.content}</td>
+                          <td>{item.status}</td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </section>

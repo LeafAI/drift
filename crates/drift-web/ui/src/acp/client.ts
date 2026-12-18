@@ -122,6 +122,7 @@ export interface ReadFileResult {
 
 export interface PlanItem {
   readonly id: string;
+  readonly order: number;
   readonly content: string;
   readonly status: string;
 }
@@ -350,11 +351,18 @@ export class AcpClient {
       if (!isRecord(item)) continue;
       const content = typeof item.content === "string" ? item.content : "";
       const status = typeof item.status === "string" ? item.status : "open";
-      const id = typeof item.id === "string" ? item.id : String(items.length + 1);
+      const id =
+        typeof item.id === "number"
+          ? String(item.id)
+          : typeof item.id === "string" && item.id.length > 0
+            ? item.id
+            : String(items.length + 1);
+      const order = typeof item.order === "number" ? item.order : items.length + 1;
       if (content.length > 0) {
-        items.push({ id, content, status });
+        items.push({ id, order, content, status });
       }
     }
+    items.sort((a, b) => a.order - b.order || Number(a.id) - Number(b.id));
     return items;
   }
 
