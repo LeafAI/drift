@@ -230,6 +230,7 @@ fn backfill_titles_from_sck(windows: &mut [WindowInfo]) {
 
     ensure_app_kit_init();
     let (tx, rx) = mpsc::channel::<Option<Retained<SCShareableContent>>>();
+    #[allow(clippy::arc_with_non_send_sync)]
     let tx = Arc::new(Mutex::new(Some(tx)));
     let block = RcBlock::new(move |content: *mut SCShareableContent, err: *mut NSError| {
         let sender = tx.lock().ok().and_then(|mut g| g.take());
@@ -262,10 +263,10 @@ fn backfill_titles_from_sck(windows: &mut [WindowInfo]) {
         }
     }
     for w in windows.iter_mut() {
-        if w.title.is_none() {
-            if let Some(t) = titles.remove(&w.window_id) {
-                w.title = Some(t);
-            }
+        if w.title.is_none()
+            && let Some(t) = titles.remove(&w.window_id)
+        {
+            w.title = Some(t);
         }
     }
 }
@@ -464,24 +465,23 @@ fn walk_ax_element(el: AXUIElementRef, depth: usize, max_depth: usize) -> UiElem
     let bounds = ax_get_bounds(el);
 
     let mut children = Vec::new();
-    if depth < max_depth {
-        if let Ok(children_raw) = ax_copy_attr(el, kAXChildrenAttribute) {
-            if !children_raw.is_null() {
-                if unsafe { CFGetTypeID(children_raw) == CFArray::<*const c_void>::type_id() } {
-                    let arr: CFArray<*const c_void> =
-                        unsafe { CFArray::wrap_under_create_rule(children_raw as CFArrayRef) };
-                    for i in 0..arr.len() {
-                        if let Some(child_ptr) = arr.get(i) {
-                            let child_el = (*child_ptr) as AXUIElementRef;
-                            if !child_el.is_null() {
-                                children.push(walk_ax_element(child_el, depth + 1, max_depth));
-                            }
-                        }
+    if depth < max_depth
+        && let Ok(children_raw) = ax_copy_attr(el, kAXChildrenAttribute)
+        && !children_raw.is_null()
+    {
+        if unsafe { CFGetTypeID(children_raw) == CFArray::<*const c_void>::type_id() } {
+            let arr: CFArray<*const c_void> =
+                unsafe { CFArray::wrap_under_create_rule(children_raw as CFArrayRef) };
+            for i in 0..arr.len() {
+                if let Some(child_ptr) = arr.get(i) {
+                    let child_el = (*child_ptr) as AXUIElementRef;
+                    if !child_el.is_null() {
+                        children.push(walk_ax_element(child_el, depth + 1, max_depth));
                     }
-                } else {
-                    unsafe { CFRelease(children_raw) };
                 }
             }
+        } else {
+            unsafe { CFRelease(children_raw) };
         }
     }
 
@@ -1056,11 +1056,11 @@ pub fn window_capture(
             std::env::temp_dir().join(format!("drift_capture_{window_id}_{nonce}.png"))
         }
     };
-    if let Some(parent) = dest_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("failed to create output directory: {e}"))?;
-        }
+    if let Some(parent) = dest_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create output directory: {e}"))?;
     }
 
     cropped
@@ -1226,16 +1226,13 @@ where
 
     let res = f();
 
-    if let Some(pid) = prev_pid {
-        if pid != win.pid {
-            if let Some(prev_app) =
-                NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
-            {
-                #[allow(deprecated)]
-                let _ = prev_app
-                    .activateWithOptions(NSApplicationActivationOptions::ActivateIgnoringOtherApps);
-            }
-        }
+    if let Some(pid) = prev_pid
+        && pid != win.pid
+        && let Some(prev_app) = NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
+    {
+        #[allow(deprecated)]
+        let _ =
+            prev_app.activateWithOptions(NSApplicationActivationOptions::ActivateIgnoringOtherApps);
     }
 
     res
@@ -1314,6 +1311,7 @@ fn capture_window_cgimage(
 
     // 1. Fetch shareable content to find the matching SCWindow.
     let (tx_content, rx_content) = mpsc::channel::<Result<Retained<SCShareableContent>, String>>();
+    #[allow(clippy::arc_with_non_send_sync)]
     let tx_c = Arc::new(Mutex::new(Some(tx_content)));
     let content_block = RcBlock::new(move |content: *mut SCShareableContent, err: *mut NSError| {
         let sender = tx_c.lock().ok().and_then(|mut g| g.take());

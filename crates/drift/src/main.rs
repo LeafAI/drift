@@ -54,11 +54,11 @@ mod usage_diagnostics;
 #[cfg(feature = "multiuser")]
 pub(crate) mod worker;
 pub mod workspace_files;
-#[cfg(feature = "zulip")]
-mod zulip_bridge;
 pub mod ws_access;
 pub mod ws_forward;
 pub mod ws_tls;
+#[cfg(feature = "zulip")]
+mod zulip_bridge;
 
 use acp_server::AcpServer;
 use clap::{Parser, Subcommand};
