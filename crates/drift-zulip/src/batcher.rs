@@ -129,9 +129,14 @@ impl SessionBatcher {
         buf.first_dirty_at.get_or_insert(now);
     }
 
-    /// Mark the end of an assistant turn so the next chunk starts a new message.
+    /// Mark the end of an assistant turn so the next chunk starts a fresh message
+    /// without re-sending previous turn text.
     pub fn end_turn(&mut self, session_id: &str) {
         if let Some(buf) = self.sessions.get_mut(session_id) {
+            buf.text.clear();
+            buf.dirty = false;
+            buf.first_dirty_at = None;
+            buf.last_message_id = None;
             buf.force_new_message = true;
         }
     }

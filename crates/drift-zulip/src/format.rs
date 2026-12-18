@@ -3,6 +3,9 @@
 pub struct SessionSummary {
     pub id: String,
     pub title: String,
+    pub cwd: Option<String>,
+    pub message_count: usize,
+    pub updated_at: Option<String>,
     pub busy: bool,
     pub piped: bool,
 }
@@ -10,18 +13,33 @@ pub struct SessionSummary {
 /// Format the `list` / `sessions` table for Zulip Markdown.
 pub fn format_session_list(sessions: &[SessionSummary]) -> String {
     if sessions.is_empty() {
-        return "No active sessions.".to_string();
+        return "No sessions found.".to_string();
     }
-    let mut out = String::from("| Session ID | Title | Status | Piped |\n|---|---|---|---|\n");
+    let mut out = String::from(
+        "| Session ID | Title | Folder | Msgs | Updated | Status | Open |\n|---|---|---|---:|---|---|---|\n",
+    );
     for s in sessions {
         let title = if s.title.trim().is_empty() {
             "Untitled"
         } else {
             s.title.trim()
         };
+        let cwd = s
+            .cwd
+            .as_deref()
+            .filter(|c| !c.trim().is_empty())
+            .unwrap_or("-");
+        let updated = s
+            .updated_at
+            .as_deref()
+            .filter(|u| !u.trim().is_empty())
+            .unwrap_or("-");
         let status = if s.busy { "busy" } else { "idle" };
-        let piped = if s.piped { "yes" } else { "no" };
-        out.push_str(&format!("| `{}` | {} | {} | {} |\n", s.id, title, status, piped));
+        let open = if s.piped { "yes" } else { "no" };
+        out.push_str(&format!(
+            "| `{}` | {} | `{}` | {} | {} | {} | {} |\n",
+            s.id, title, cwd, s.message_count, updated, status, open
+        ));
     }
     out
 }
@@ -43,7 +61,7 @@ pub fn format_approval_prompt(title: &str, options: &[String]) -> String {
     for (idx, opt) in options.iter().enumerate() {
         out.push_str(&format!("{}. `{}`\n", idx + 1, opt));
     }
-    out.push_str("_Reply with the option number or label._");
+    out.push_str("Reply with the option number or label.");
     out
 }
 
@@ -51,10 +69,11 @@ pub fn format_approval_prompt(title: &str, options: &[String]) -> String {
 pub fn format_help() -> String {
     [
         "**drift-zulip commands:**",
-        "- `list` / `sessions` — list sessions with full IDs",
-        "- `pipe <session_id>` — forward session updates to topic `<session_id>`",
-        "- `unpipe <session_id>` / `close <session_id>` — stop forwarding",
-        "- `piped` — list currently piped session IDs",
+        "- `list [dir]` — list sessions (sorted by last updated and message count; supports `~`)",
+        "- `sessions` — list currently opened sessions",
+        "- `open <session_id>` — load a session in its working folder and pipe to topic `<session_id>`",
+        "- `new <cwd> [provider]` — create a new session in `<cwd>` (supports `~`), optionally using `[provider]`, and open it",
+        "- `close <session_id>` — close/unload the session and stop forwarding",
         "- `cancel <session_id>` — abort the session's active turn",
         "- `help` — show this message",
     ]
@@ -67,15 +86,21 @@ mod tests {
 
     #[test]
     fn formats_session_table_and_empty_state() {
-        assert_eq!(format_session_list(&[]), "No active sessions.");
+        assert_eq!(format_session_list(&[]), "No sessions found.");
         let table = format_session_list(&[SessionSummary {
             id: "019a-full-id".to_string(),
             title: "Debug build".to_string(),
+            cwd: Some("/Users/rick/src/drift".to_string()),
+            message_count: 42,
+            updated_at: Some("2026-12-17 15:48".to_string()),
             busy: true,
             piped: false,
         }]);
         assert!(table.contains("`019a-full-id`"));
         assert!(table.contains("Debug build"));
+        assert!(table.contains("/Users/rick/src/drift"));
+        assert!(table.contains("| 42 |"));
+        assert!(table.contains("2026-12-17 15:48"));
         assert!(table.contains("busy"));
     }
 

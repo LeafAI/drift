@@ -7,7 +7,26 @@ use crate::batcher::{OutgoingOp, SessionBatcher};
 use crate::client::{ZulipClient, ZulipClientError, ZulipMessage};
 use crate::config::ZulipConfig;
 use crate::format::{SessionSummary, format_help, format_session_list};
-use crate::router::{ControlCommand, RoutedMessage, Router};
+use crate::router::{ControlCommand, RoutedMessage, Router, expand_tilde};
+
+/// Actions requested by the Zulip bridge that require the host (`ServerState`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BridgeAction {
+    /// No host action needed.
+    None,
+    /// List persisted sessions on disk under `~/.drift/sessions/<project>/` (`~` already expanded).
+    ListSessionsInDir { dir: String },
+    /// Send a user prompt into a session.
+    SessionInput { session_id: String, content: String },
+    /// Load/open an existing session within its working folder.
+    OpenSession { session_id: String },
+    /// Create a new session in the specified directory (`~` already expanded).
+    NewSession { cwd: String, provider: Option<String> },
+    /// Close/unload a specific session.
+    CloseSession { session_id: String },
+    /// Cancel the active turn for a session.
+    CancelSession { session_id: String },
+}
 
 /// Stateful bridge orchestrating Zulip event polling, command routing,
 /// piped-session tracking, and rate-limited message delivery.
@@ -54,6 +73,35 @@ impl ZulipBridge {
         self.piped_sessions.contains(session_id)
     }
 
+    /// Mark a session as opened/piped and announce it in its topic.
+    pub async fn mark_opened(&mut self, session_id: &str, title: &str, cwd: Option<&str>) {
+        self.piped_sessions.insert(session_id.to_string());
+        let cwd_note = cwd
+            .map(|c| format!(" in `{c}`"))
+            .unwrap_or_default();
+        let _ = self
+            .client
+            .send_stream_message(
+                &self.config.stream,
+                session_id,
+                &format!(
+                    "Opened session **{title}** (`{session_id}`){cwd_note}. Replies in this topic are sent as input."
+                ),
+            )
+            .await;
+    }
+
+    /// Forward a status reply to the configured control topic.
+    pub async fn reply_control(&mut self, content: &str) {
+        if let Err(err) = self
+            .client
+            .send_stream_message(&self.config.stream, &self.config.control_topic, content)
+            .await
+        {
+            self.handle_client_error("control reply", err);
+        }
+    }
+
     /// Forward an ACP streaming chunk for a piped session into the batcher.
     pub fn push_session_chunk(&mut self, session_id: &str, chunk: &str) {
         if self.is_piped(session_id) {
@@ -68,30 +116,32 @@ impl ZulipBridge {
         }
     }
 
-    /// Handle an incoming Zulip message, returning any session input that should
-    /// be forwarded to the ACP WebSocket client.
+    /// Handle an incoming Zulip message, returning any host action required.
     pub async fn handle_message(
         &mut self,
         msg: &ZulipMessage,
         available_sessions: &[SessionSummary],
-    ) -> Option<(String, String)> {
+    ) -> BridgeAction {
         if msg.msg_type != "stream" {
-            return None;
+            return BridgeAction::None;
         }
-        match self.router.route_with_sender_id(msg.sender_id, &msg.sender_email, &msg.subject, &msg.content) {
-            RoutedMessage::Ignored => None,
-            RoutedMessage::Control(cmd) => {
-                self.handle_control_command(cmd, available_sessions).await;
-                None
-            }
+        match self
+            .router
+            .route_with_sender_id(msg.sender_id, &msg.sender_email, &msg.subject, &msg.content)
+        {
+            RoutedMessage::Ignored => BridgeAction::None,
+            RoutedMessage::Control(cmd) => self.handle_control_command(cmd, available_sessions).await,
             RoutedMessage::SessionInput {
                 session_id,
                 content,
             } => {
                 if self.is_piped(&session_id) {
-                    Some((session_id, content))
+                    BridgeAction::SessionInput {
+                        session_id,
+                        content,
+                    }
                 } else {
-                    None
+                    BridgeAction::None
                 }
             }
         }
@@ -101,9 +151,15 @@ impl ZulipBridge {
         &mut self,
         cmd: ControlCommand,
         available_sessions: &[SessionSummary],
-    ) {
+    ) -> BridgeAction {
+        let mut action = BridgeAction::None;
         let reply = match cmd {
-            ControlCommand::List => {
+            ControlCommand::List { dir } => {
+                if let Some(raw_dir) = dir {
+                    let expanded = expand_tilde(&raw_dir);
+                    action = BridgeAction::ListSessionsInDir { dir: expanded };
+                    return action;
+                }
                 let rows: Vec<SessionSummary> = available_sessions
                     .iter()
                     .map(|s| SessionSummary {
@@ -113,41 +169,74 @@ impl ZulipBridge {
                     .collect();
                 format_session_list(&rows)
             }
-            ControlCommand::Pipe { session_id } => {
-                self.piped_sessions.insert(session_id.clone());
-                let title = available_sessions
-                    .iter()
-                    .find(|s| s.id == session_id)
-                    .map(|s| s.title.as_str())
-                    .unwrap_or("Untitled");
-                let _ = self
-                    .client
-                    .send_stream_message(
-                        &self.config.stream,
-                        &session_id,
-                        &format!("Piped session **{title}** (`{session_id}`). Replies in this topic are sent as input."),
-                    )
-                    .await;
-                format!("Piped `{session_id}` → topic `{session_id}`.")
-            }
-            ControlCommand::Unpipe { session_id } => {
-                if self.piped_sessions.remove(&session_id) {
-                    self.batcher.remove_session(&session_id);
-                    format!("Stopped piping `{session_id}`.")
+            ControlCommand::Sessions | ControlCommand::Piped => {
+                if self.piped_sessions.is_empty() {
+                    "No sessions are currently opened.".to_string()
                 } else {
-                    format!("Session `{session_id}` is not currently piped.")
+                    let rows: Vec<SessionSummary> = available_sessions
+                        .iter()
+                        .filter(|s| self.is_piped(&s.id))
+                        .map(|s| SessionSummary {
+                            piped: true,
+                            ..s.clone()
+                        })
+                        .collect();
+                    if rows.is_empty() {
+                        let mut ids: Vec<&str> =
+                            self.piped_sessions.iter().map(String::as_str).collect();
+                        ids.sort_unstable();
+                        format!(
+                            "Opened sessions:\n{}",
+                            ids.iter()
+                                .map(|id| format!("- `{id}`"))
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        )
+                    } else {
+                        format_session_list(&rows)
+                    }
                 }
             }
-            ControlCommand::Piped => {
-                if self.piped_sessions.is_empty() {
-                    "No sessions are currently piped.".to_string()
+            ControlCommand::Open { session_id } | ControlCommand::Pipe { session_id } => {
+                let found = available_sessions.iter().find(|s| s.id == session_id);
+                let title = found.map(|s| s.title.as_str()).unwrap_or("Untitled");
+                let cwd = found.and_then(|s| s.cwd.as_deref());
+                self.mark_opened(&session_id, title, cwd).await;
+                action = BridgeAction::OpenSession {
+                    session_id: session_id.clone(),
+                };
+                format!("Opened `{session_id}` → topic `{session_id}`.")
+            }
+            ControlCommand::New { cwd, provider } => {
+                let expanded = expand_tilde(&cwd);
+                let msg = match provider.as_deref() {
+                    Some(p) => format!("Creating new session in `{expanded}` with provider `{p}`..."),
+                    None => format!("Creating new session in `{expanded}`..."),
+                };
+                action = BridgeAction::NewSession {
+                    cwd: expanded,
+                    provider,
+                };
+                msg
+            }
+            ControlCommand::Close { session_id } | ControlCommand::Unpipe { session_id } => {
+                let removed = self.piped_sessions.remove(&session_id);
+                if removed {
+                    self.batcher.remove_session(&session_id);
+                }
+                action = BridgeAction::CloseSession {
+                    session_id: session_id.clone(),
+                };
+                if removed {
+                    format!("Closed `{session_id}`.")
                 } else {
-                    let mut ids: Vec<&str> = self.piped_sessions.iter().map(String::as_str).collect();
-                    ids.sort_unstable();
-                    format!("Piped sessions:\n{}", ids.iter().map(|id| format!("- `{id}`")).collect::<Vec<_>>().join("\n"))
+                    format!("Requested close for `{session_id}`.")
                 }
             }
             ControlCommand::Cancel { session_id } => {
+                action = BridgeAction::CancelSession {
+                    session_id: session_id.clone(),
+                };
                 format!("Cancel requested for `{session_id}`.")
             }
             ControlCommand::Help => format_help(),
@@ -156,13 +245,8 @@ impl ZulipBridge {
             }
         };
 
-        if let Err(err) = self
-            .client
-            .send_stream_message(&self.config.stream, &self.config.control_topic, &reply)
-            .await
-        {
-            self.handle_client_error("control reply", err);
-        }
+        self.reply_control(&reply).await;
+        action
     }
 
     /// Flush all ready batched messages to Zulip while honoring the rate limit.

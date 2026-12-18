@@ -3,12 +3,27 @@ use std::collections::HashSet;
 /// Control commands accepted in the configured Zulip control topic.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ControlCommand {
-    List,
+    /// List sessions belonging to `dir` (supports `~` expansion).
+    List { dir: Option<String> },
+    /// List currently opened/piped sessions.
+    Sessions,
+    /// Load/open a session within its working folder and pipe it to its topic.
+    Open { session_id: String },
+    /// Create a new session in the specified `cwd` (supports `~` expansion), optionally specifying a provider name.
+    New { cwd: String, provider: Option<String> },
+    /// Close/unload a specific session and stop forwarding.
+    Close { session_id: String },
+    /// Legacy alias for `Open`.
     Pipe { session_id: String },
+    /// Legacy alias for `Close`.
     Unpipe { session_id: String },
+    /// Legacy alias for `Sessions`.
     Piped,
+    /// Abort the active turn for a session.
     Cancel { session_id: String },
+    /// Show help message.
     Help,
+    /// Unrecognized or malformed command.
     Unknown(String),
 }
 
@@ -105,28 +120,71 @@ impl Router {
     }
 }
 
+/// Expand a leading `~` or `~/` path using the `HOME` environment variable.
+pub fn expand_tilde(path: &str) -> String {
+    let trimmed = path.trim();
+    if trimmed == "~" {
+        return std::env::var("HOME").unwrap_or_else(|_| trimmed.to_string());
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        if let Ok(home) = std::env::var("HOME") {
+            return format!("{}/{}", home.trim_end_matches('/'), rest);
+        }
+    }
+    trimmed.to_string()
+}
+
 pub fn parse_control_command(input: &str) -> ControlCommand {
     let cleaned = strip_leading_mention(input.trim());
-    let mut parts = cleaned.split_whitespace();
+    let mut parts = cleaned.splitn(2, |c: char| c.is_whitespace());
     let Some(cmd) = parts.next() else {
         return ControlCommand::Help;
     };
-    let arg = parts.next().map(str::to_string);
+    let rest = parts.next().map(str::trim).filter(|s| !s.is_empty());
 
     match cmd.to_ascii_lowercase().as_str() {
-        "list" | "sessions" => ControlCommand::List,
-        "piped" => ControlCommand::Piped,
+        "list" => ControlCommand::List {
+            dir: rest.map(str::to_string),
+        },
+        "sessions" | "piped" => ControlCommand::Sessions,
         "help" => ControlCommand::Help,
-        "pipe" => match arg {
-            Some(session_id) => ControlCommand::Pipe { session_id },
+        "open" => match rest {
+            Some(session_id) => ControlCommand::Open {
+                session_id: session_id.split_whitespace().next().unwrap_or(session_id).to_string(),
+            },
+            None => ControlCommand::Unknown("usage: open <session_id>".to_string()),
+        },
+        "new" => match rest {
+            Some(arg) => {
+                let mut parts = arg.split_whitespace();
+                let cwd = parts.next().unwrap_or(arg).to_string();
+                let provider = parts.next().map(str::to_string);
+                ControlCommand::New { cwd, provider }
+            }
+            None => ControlCommand::Unknown("usage: new <cwd> [provider]".to_string()),
+        },
+        "close" => match rest {
+            Some(session_id) => ControlCommand::Close {
+                session_id: session_id.split_whitespace().next().unwrap_or(session_id).to_string(),
+            },
+            None => ControlCommand::Unknown("usage: close <session_id>".to_string()),
+        },
+        "pipe" => match rest {
+            Some(session_id) => ControlCommand::Pipe {
+                session_id: session_id.split_whitespace().next().unwrap_or(session_id).to_string(),
+            },
             None => ControlCommand::Unknown("usage: pipe <session_id>".to_string()),
         },
-        "unpipe" | "close" => match arg {
-            Some(session_id) => ControlCommand::Unpipe { session_id },
+        "unpipe" => match rest {
+            Some(session_id) => ControlCommand::Unpipe {
+                session_id: session_id.split_whitespace().next().unwrap_or(session_id).to_string(),
+            },
             None => ControlCommand::Unknown("usage: unpipe <session_id>".to_string()),
         },
-        "cancel" => match arg {
-            Some(session_id) => ControlCommand::Cancel { session_id },
+        "cancel" => match rest {
+            Some(session_id) => ControlCommand::Cancel {
+                session_id: session_id.split_whitespace().next().unwrap_or(session_id).to_string(),
+            },
             None => ControlCommand::Unknown("usage: cancel <session_id>".to_string()),
         },
         other => ControlCommand::Unknown(other.to_string()),
@@ -176,12 +234,46 @@ mod tests {
     }
 
     #[test]
-    fn parses_control_commands_with_and_without_mention() {
+    fn parses_optimized_control_commands() {
         let r = router();
         assert_eq!(
             r.route("rick@example.com", "control", "list"),
-            RoutedMessage::Control(ControlCommand::List)
+            RoutedMessage::Control(ControlCommand::List { dir: None })
         );
+        assert_eq!(
+            r.route("rick@example.com", "control", "list ~/src/oss/drift"),
+            RoutedMessage::Control(ControlCommand::List {
+                dir: Some("~/src/oss/drift".to_string())
+            })
+        );
+        assert_eq!(
+            r.route("rick@example.com", "control", "sessions"),
+            RoutedMessage::Control(ControlCommand::Sessions)
+        );
+        assert_eq!(
+            r.route("rick@example.com", "control", "open sess-abc-123-full"),
+            RoutedMessage::Control(ControlCommand::Open {
+                session_id: "sess-abc-123-full".to_string()
+            })
+        );
+        assert_eq!(
+            r.route("rick@example.com", "control", "new ~/src/my-project"),
+            RoutedMessage::Control(ControlCommand::New {
+                cwd: "~/src/my-project".to_string(),
+                provider: None,
+            })
+        );
+        assert_eq!(
+            r.route("rick@example.com", "control", "close sess-abc-123-full"),
+            RoutedMessage::Control(ControlCommand::Close {
+                session_id: "sess-abc-123-full".to_string()
+            })
+        );
+    }
+
+    #[test]
+    fn parses_legacy_pipe_and_unpipe_aliases() {
+        let r = router();
         assert_eq!(
             r.route("rick@example.com", "control", "@**drift-bot** pipe sess-abc-123-full"),
             RoutedMessage::Control(ControlCommand::Pipe {
@@ -189,7 +281,7 @@ mod tests {
             })
         );
         assert_eq!(
-            r.route("rick@example.com", "control", "close sess-abc-123-full"),
+            r.route("rick@example.com", "control", "unpipe sess-abc-123-full"),
             RoutedMessage::Control(ControlCommand::Unpipe {
                 session_id: "sess-abc-123-full".to_string()
             })
