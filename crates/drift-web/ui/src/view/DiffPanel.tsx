@@ -311,6 +311,7 @@ export function DiffPanel({
   const allSessions = useMemo(() => (sessions && sessions.length > 0 ? sessions : [session]), [sessions, session]);
   const [plansBySession, setPlansBySession] = useState<Record<string, PlanItem[]>>({});
   const [planLoading, setPlanLoading] = useState(false);
+  const [planFilter, setPlanFilter] = useState<"open" | "in_progress" | "closed" | "all">("open");
   const planVersion = allSessions
     .map((s) => {
       let planTools = 0;
@@ -348,19 +349,43 @@ export function DiffPanel({
       cancelled = true;
     };
   }, [hasGetPlan, planVersion]);
+  const planCounts = useMemo(() => {
+    let open = 0;
+    let inProgress = 0;
+    let closed = 0;
+    let all = 0;
+    for (const s of allSessions) {
+      for (const item of plansBySession[s.id] ?? []) {
+        all += 1;
+        if (item.status === "closed") closed += 1;
+        else if (item.status === "in_progress") {
+          inProgress += 1;
+          open += 1;
+        } else {
+          open += 1;
+        }
+      }
+    }
+    return { open, in_progress: inProgress, closed, all };
+  }, [allSessions, plansBySession]);
   const planGroups = useMemo(
     () =>
       allSessions
         .map((s) => ({
           sessionId: s.id,
           sessionTitle: s.title || s.id,
-          items: plansBySession[s.id] ?? [],
+          items: (plansBySession[s.id] ?? []).filter((item) => {
+            if (planFilter === "all") return true;
+            if (planFilter === "closed") return item.status === "closed";
+            if (planFilter === "in_progress") return item.status === "in_progress";
+            return item.status !== "closed";
+          }),
         }))
         .filter((g) => g.items.length > 0),
-    [allSessions, plansBySession],
+    [allSessions, plansBySession, planFilter],
   );
   const delegationGroups = useMemo(() => groupDelegationsBySession(allSessions), [allSessions]);
-  const planCount = useMemo(() => planGroups.reduce((n, g) => n + g.items.length, 0), [planGroups]);
+  const planCount = planCounts.open;
   const delegationCount = useMemo(() => delegationGroups.reduce((n, g) => n + g.delegations.length, 0), [delegationGroups]);
   const ledger = useLedger(session);
   const [activeTab, setActiveTab] = useState<ActivePanelTab>({ kind: "changes" });
@@ -647,42 +672,71 @@ export function DiffPanel({
 
       {activeTab.kind === "plan" && (
         <div className="cbody">
-          {planGroups.length === 0 ? (
-            <div className="hint">{planLoading ? t.loadingHistory : t.noPlanItems}</div>
-          ) : (
-            planGroups.map((group) => (
-              <section key={group.sessionId} className="file" data-session={group.sessionId}>
-                <header>
-                  <span className="fname">{group.sessionTitle}</span>
-                  <span className="fdir">{group.sessionId}</span>
-                </header>
-                <table className="diff" aria-label={`Plan items for ${group.sessionTitle}`}>
-                  <thead>
-                    <tr>
-                      <th>Item</th>
-                      <th>Status</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {group.items.map((item) => {
-                      const mark = item.status === "closed" ? "[x]" : item.status === "in_progress" ? "[~]" : "[ ]";
-                      return (
-                        <tr key={item.id}>
-                          <td>{mark} {item.content}</td>
-                          <td>{item.status}</td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </section>
-            ))
-          )}
+          <div className="edits" role="group" aria-label="Filter plan items">
+            {(
+              [
+                ["open", "Open"],
+                ["in_progress", "In progress"],
+                ["closed", "Closed"],
+                ["all", "All"],
+              ] as const
+            ).map(([key, label]) => (
+              <button
+                key={key}
+                type="button"
+                className={planFilter === key ? "on" : undefined}
+                aria-pressed={planFilter === key}
+                onClick={() => setPlanFilter(key)}
+              >
+                {label} ({planCounts[key]})
+              </button>
+            ))}
+          </div>
+          <div className="files">
+            {planGroups.length === 0 ? (
+              <div className="hint">
+                {planLoading
+                  ? t.loadingHistory
+                  : planCounts.all > 0
+                    ? `No ${planFilter.replace("_", " ")} plan items.`
+                    : t.noPlanItems}
+              </div>
+            ) : (
+              planGroups.map((group) => (
+                <section key={group.sessionId} className="file" data-session={group.sessionId}>
+                  <header>
+                    <span className="fname">{group.sessionTitle}</span>
+                    <span className="fdir">{group.sessionId}</span>
+                  </header>
+                  <table className="diff" aria-label={`Plan items for ${group.sessionTitle}`}>
+                    <thead>
+                      <tr>
+                        <th>Item</th>
+                        <th>Status</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {group.items.map((item) => {
+                        const mark = item.status === "closed" ? "[x]" : item.status === "in_progress" ? "[~]" : "[ ]";
+                        return (
+                          <tr key={item.id}>
+                            <td>{mark} {item.content}</td>
+                            <td>{item.status}</td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </section>
+              ))
+            )}
+          </div>
         </div>
       )}
 
       {activeTab.kind === "delegations" && (
         <div className="cbody">
+          <div className="files">
           {delegationGroups.length === 0 ? (
             <div className="hint">{t.noDelegations}</div>
           ) : (
@@ -713,6 +767,7 @@ export function DiffPanel({
               </section>
             ))
           )}
+          </div>
         </div>
       )}
 
