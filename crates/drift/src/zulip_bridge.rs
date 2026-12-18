@@ -634,22 +634,54 @@ async fn find_session_cwd(state: &ServerState, session_id: &str) -> Option<Strin
 
 async fn list_sessions(state: &ServerState) -> Vec<SessionSummary> {
     let sessions = state.session_manager.list_sessions().await;
-    let mut rows = Vec::with_capacity(sessions.len());
+    let mut rows: Vec<(std::time::SystemTime, SessionSummary)> = Vec::with_capacity(sessions.len());
+    let home = dirs::home_dir();
     for s in sessions {
         let message_count = state.session_manager.message_count(&s.id).await.unwrap_or(0);
-        let updated_at = chrono::DateTime::from_timestamp(s.created_at as i64, 0)
-            .map(|dt| dt.format("%Y-%m-%d %H:%M").to_string());
-        rows.push(SessionSummary {
-            id: s.id.0,
-            title: if s.name.trim().is_empty() { "Untitled".to_string() } else { s.name },
-            cwd: s.cwd.map(|p| p.display().to_string()),
-            message_count,
-            updated_at,
-            busy: false,
-            piped: false,
-        });
+        let updated_time = home
+            .as_ref()
+            .zip(s.cwd.as_ref())
+            .and_then(|(h, cwd)| {
+                let project = project_name_for_cwd(cwd);
+                let dir = h.join(".drift").join("sessions").join(project).join(&s.id.0);
+                std::fs::metadata(dir.join("messages.json"))
+                    .and_then(|m| m.modified())
+                    .or_else(|_| {
+                        std::fs::metadata(dir.join("metadata.json")).and_then(|m| m.modified())
+                    })
+                    .ok()
+            })
+            .unwrap_or_else(|| {
+                std::time::UNIX_EPOCH + std::time::Duration::from_secs(s.created_at)
+            });
+        let updated_at = if updated_time == std::time::UNIX_EPOCH {
+            None
+        } else {
+            Some(
+                chrono::DateTime::<chrono::Utc>::from(updated_time)
+                    .format("%Y-%m-%d %H:%M")
+                    .to_string(),
+            )
+        };
+        rows.push((
+            updated_time,
+            SessionSummary {
+                id: s.id.0,
+                title: if s.name.trim().is_empty() { "Untitled".to_string() } else { s.name },
+                cwd: s.cwd.map(|p| p.display().to_string()),
+                message_count,
+                updated_at,
+                busy: false,
+                piped: false,
+            },
+        ));
     }
-    rows
+    rows.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.message_count.cmp(&a.1.message_count))
+            .then_with(|| b.1.id.cmp(&a.1.id))
+    });
+    rows.into_iter().map(|(_, s)| s).collect()
 }
 
 fn list_persisted_sessions_in_dir(dir: &str, bridge: &ZulipBridge) -> Vec<SessionSummary> {
