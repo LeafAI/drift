@@ -28,6 +28,13 @@ pub enum BridgeAction {
     CancelSession { session_id: String },
 }
 
+/// ACP identity selected for an authorized Zulip message.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum BridgeAccount {
+    TrustedLocal,
+    User(String),
+}
+
 /// Stateful bridge orchestrating Zulip event polling, command routing,
 /// piped-session tracking, and rate-limited message delivery.
 pub struct ZulipBridge {
@@ -59,6 +66,17 @@ impl ZulipBridge {
         Self { config, client, router, batcher, piped_sessions: HashSet::new() }
     }
 
+    /// Share one HTTP pool and rate limit, but keep topics and buffers per account.
+    pub fn for_account(&self) -> Self {
+        Self {
+            config: self.config.clone(),
+            client: self.client.clone(),
+            router: self.router.clone(),
+            batcher: self.batcher.for_account(),
+            piped_sessions: HashSet::new(),
+        }
+    }
+
     pub fn piped_sessions(&self) -> &HashSet<String> {
         &self.piped_sessions
     }
@@ -81,6 +99,11 @@ impl ZulipBridge {
                 ),
             )
             .await;
+    }
+
+    pub fn mark_closed(&mut self, session_id: &str) {
+        self.piped_sessions.remove(session_id);
+        self.batcher.remove_session(session_id);
     }
 
     /// Forward a status reply to the configured control topic.
@@ -108,21 +131,48 @@ impl ZulipBridge {
         }
     }
 
-    /// Handle an incoming Zulip message, returning any host action required.
+    /// Reject unrelated streams, bot echoes and unauthorized senders before
+    /// creating an ACP connection or scanning the session store.
+    pub fn route_message(&self, msg: &ZulipMessage) -> Option<(BridgeAccount, RoutedMessage)> {
+        if msg.msg_type != "stream"
+            || msg.display_recipient.as_str() != Some(self.config.stream.as_str())
+        {
+            return None;
+        }
+        let account = if self.config.user_map.is_empty() {
+            BridgeAccount::TrustedLocal
+        } else {
+            BridgeAccount::User(self.config.user_map.get(&msg.sender_id)?.clone())
+        };
+        let routed = self.router.route_with_sender_id(
+            msg.sender_id,
+            &msg.sender_email,
+            &msg.subject,
+            &msg.content,
+        );
+        (routed != RoutedMessage::Ignored).then_some((account, routed))
+    }
+
+    /// Single-connection compatibility entry point. Mapped configurations
+    /// must dispatch via route_message so the host can select the ACP user.
     pub async fn handle_message(
         &mut self,
         msg: &ZulipMessage,
         available_sessions: &[SessionSummary],
     ) -> BridgeAction {
-        if msg.msg_type != "stream" {
+        let Some((BridgeAccount::TrustedLocal, routed)) = self.route_message(msg) else {
             return BridgeAction::None;
-        }
-        match self.router.route_with_sender_id(
-            msg.sender_id,
-            &msg.sender_email,
-            &msg.subject,
-            &msg.content,
-        ) {
+        };
+        self.handle_routed(routed, available_sessions).await
+    }
+
+    /// Process a message on the account selected by route_message.
+    pub async fn handle_routed(
+        &mut self,
+        routed: RoutedMessage,
+        available_sessions: &[SessionSummary],
+    ) -> BridgeAction {
+        match routed {
             RoutedMessage::Ignored => BridgeAction::None,
             RoutedMessage::Control(cmd) => {
                 self.handle_control_command(cmd, available_sessions).await
@@ -179,12 +229,8 @@ impl ZulipBridge {
                 }
             }
             ControlCommand::Open { session_id } | ControlCommand::Pipe { session_id } => {
-                let found = available_sessions.iter().find(|s| s.id == session_id);
-                let title = found.map(|s| s.title.as_str()).unwrap_or("Untitled");
-                let cwd = found.and_then(|s| s.cwd.as_deref());
-                self.mark_opened(&session_id, title, cwd).await;
-                action = BridgeAction::OpenSession { session_id: session_id.clone() };
-                format!("Opened `{session_id}` → topic `{session_id}`.")
+                // The host will announce and pipe only after ACP authorizes the load.
+                return BridgeAction::OpenSession { session_id };
             }
             ControlCommand::New { cwd, provider } => {
                 let expanded = expand_tilde(&cwd);
@@ -198,16 +244,7 @@ impl ZulipBridge {
                 msg
             }
             ControlCommand::Close { session_id } | ControlCommand::Unpipe { session_id } => {
-                let removed = self.piped_sessions.remove(&session_id);
-                if removed {
-                    self.batcher.remove_session(&session_id);
-                }
-                action = BridgeAction::CloseSession { session_id: session_id.clone() };
-                if removed {
-                    format!("Closed `{session_id}`.")
-                } else {
-                    format!("Requested close for `{session_id}`.")
-                }
+                return BridgeAction::CloseSession { session_id };
             }
             ControlCommand::Cancel { session_id } => {
                 action = BridgeAction::CancelSession { session_id: session_id.clone() };
@@ -288,5 +325,41 @@ impl ZulipBridge {
             }
         }
         Ok((next_id, messages))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mapping_restricts_the_allowlist_and_never_grants_trusted_access() {
+        let mut config = ZulipConfig::from_yaml_str(
+            r#"
+zulip:
+  server_url: https://zulip.example.com
+  bot_email: bot@example.com
+  api_key: test
+  allowed_user_ids: [10, 20]
+  user_map: {10: alice, 30: bob}
+"#,
+        )
+        .unwrap();
+        let bridge = ZulipBridge::new(config.clone());
+        let mut msg: ZulipMessage = serde_json::from_value(serde_json::json!({
+            "type":"stream", "display_recipient":"drift", "subject":"control",
+            "id":1, "sender_id":10, "sender_email":"user@example.com", "content":"sessions"
+        }))
+        .unwrap();
+        assert_eq!(bridge.route_message(&msg).unwrap().0, BridgeAccount::User("alice".into()));
+        msg.sender_id = 30;
+        assert!(bridge.route_message(&msg).is_none()); // mapped, outside allowlist
+        msg.sender_id = 20;
+        assert!(bridge.route_message(&msg).is_none()); // allowed, unmapped
+        config.user_map.clear();
+        let legacy = ZulipBridge::new(config);
+        assert_eq!(legacy.route_message(&msg).unwrap().0, BridgeAccount::TrustedLocal);
+        msg.display_recipient = serde_json::json!("elsewhere");
+        assert!(legacy.route_message(&msg).is_none());
     }
 }

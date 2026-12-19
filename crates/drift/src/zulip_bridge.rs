@@ -17,8 +17,8 @@ use agent_client_protocol::{ByteStreams, ConnectTo};
 use drift_core::SessionId;
 use drift_core::persistence::project_name_for_cwd;
 use drift_zulip::{
-    BridgeAction, SessionSummary, ZulipBridge, ZulipClient, ZulipClientError, ZulipConfig,
-    ZulipMessage, format_approval_prompt, format_session_list, format_tool_call,
+    BridgeAccount, BridgeAction, RoutedMessage, SessionSummary, ZulipBridge, ZulipClientError,
+    ZulipConfig, format_approval_prompt, format_session_list, format_tool_call,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -35,7 +35,8 @@ enum AcpInEvent {
 
 enum PendingRequest {
     Initialize,
-    LoadSession { session_id: String },
+    LoadSession { session_id: String, title: String, cwd: String },
+    CloseSession { session_id: String },
     NewSession { cwd: String },
     Prompt { session_id: String },
 }
@@ -60,15 +61,94 @@ pub fn spawn_zulip_bridge(config: ZulipConfig, state: ServerState) -> tokio::tas
             "drift-zulip: starting integrated full-agent bridge"
         );
 
+        let template = ZulipBridge::new(config);
+        let mut accounts = HashMap::new();
+        let mut workers = tokio::task::JoinSet::new();
+        let mut queue: Option<(String, i64)> = None;
+        loop {
+            let (queue_id, last_event_id) = match queue.take() {
+                Some(q) => q,
+                None => match template.register_event_queue().await {
+                    Ok(queue) => queue,
+                    Err(ZulipClientError::RateLimited { retry_after }) => {
+                        warn!(?retry_after, "drift-zulip: rate limited registering queue");
+                        tokio::time::sleep(retry_after).await;
+                        continue;
+                    }
+                    Err(e) => {
+                        warn!("drift-zulip: failed to register event queue: {e}");
+                        tokio::time::sleep(Duration::from_secs(3)).await;
+                        continue;
+                    }
+                },
+            };
+
+            match template.poll_events(&queue_id, last_event_id).await {
+                Ok((next_id, messages)) => {
+                    while let Some(result) = workers.try_join_next() {
+                        if let Err(err) = result {
+                            warn!("drift-zulip: account worker failed: {err}");
+                        }
+                    }
+                    for msg in messages {
+                        let Some((owner, routed)) = template.route_message(&msg) else { continue };
+                        let tx = accounts.entry(owner.clone()).or_insert_with(|| {
+                            let (tx, rx) = mpsc::channel(128);
+                            spawn_account(
+                                &mut workers,
+                                state.clone(),
+                                template.for_account(),
+                                owner.clone(),
+                                rx,
+                            );
+                            tx
+                        });
+                        if tx.send(routed).await.is_err() {
+                            accounts.remove(&owner);
+                        }
+                    }
+                    queue = Some((queue_id, next_id));
+                }
+                Err(ZulipClientError::BadEventQueueId) => {
+                    warn!("drift-zulip: event queue expired; re-registering");
+                    queue = None;
+                }
+                Err(ZulipClientError::RateLimited { retry_after }) => {
+                    warn!(?retry_after, "drift-zulip: rate limited polling events");
+                    queue = Some((queue_id, last_event_id));
+                    tokio::time::sleep(retry_after).await;
+                }
+                Err(e) => {
+                    warn!("drift-zulip: zulip poll error: {e}");
+                    queue = Some((queue_id, last_event_id));
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+            }
+        }
+    })
+}
+
+fn spawn_account(
+    workers: &mut tokio::task::JoinSet<()>,
+    state: ServerState,
+    mut bridge: ZulipBridge,
+    owner: BridgeAccount,
+    mut msg_rx: mpsc::Receiver<RoutedMessage>,
+) {
+    workers.spawn(async move {
         // 1. Connect an in-memory duplex stream to the real ACP agent component.
         let (server_io, client_io) = tokio::io::duplex(512 * 1024);
         let (server_read, server_write) = tokio::io::split(server_io);
         let (client_read, mut client_write) = tokio::io::split(client_io);
 
-        let epoch: ConnectionEpoch = Arc::new(ConnectionMeta::new_trusted_local());
+        let epoch: ConnectionEpoch = Arc::new(match owner {
+            BridgeAccount::User(user) => ConnectionMeta::new(Some(user)),
+            BridgeAccount::TrustedLocal => ConnectionMeta::new_trusted_local(),
+        });
+        let agent_epoch = epoch.clone();
         let agent_state = state.clone();
         let agent_task = tokio::spawn(async move {
-            let res = AcpServer::agent_component(agent_state, epoch)
+            let res = AcpServer::agent_component(agent_state, agent_epoch)
                 .connect_to(ByteStreams::new(server_write.compat_write(), server_read.compat()))
                 .await;
             if let Err(e) = res {
@@ -114,75 +194,7 @@ pub fn spawn_zulip_bridge(config: ZulipConfig, state: ServerState) -> tokio::tas
         )
         .await;
 
-        // 2. Spawn dedicated Zulip event-queue long-poll task so the 500ms flush
-        // timer never cancels an in-flight `/register` or `/events` request.
-        let (msg_tx, mut msg_rx) = mpsc::channel::<ZulipMessage>(128);
-        let poll_client = ZulipClient::new(
-            config.normalized_server_url(),
-            config.bot_email.clone(),
-            config.api_key.clone(),
-        );
-        let poll_task = tokio::spawn(async move {
-            let mut queue: Option<(String, i64)> = None;
-            loop {
-                let (queue_id, last_event_id) = match queue.take() {
-                    Some(q) => q,
-                    None => match poll_client.register_queue().await {
-                        Ok(res) => {
-                            info!(
-                                queue_id = %res.queue_id,
-                                last_event_id = res.last_event_id,
-                                "drift-zulip: registered event queue"
-                            );
-                            (res.queue_id, res.last_event_id)
-                        }
-                        Err(ZulipClientError::RateLimited { retry_after }) => {
-                            warn!(?retry_after, "drift-zulip: rate limited registering queue");
-                            tokio::time::sleep(retry_after).await;
-                            continue;
-                        }
-                        Err(e) => {
-                            warn!("drift-zulip: failed to register event queue: {e}");
-                            tokio::time::sleep(Duration::from_secs(3)).await;
-                            continue;
-                        }
-                    },
-                };
 
-                match poll_client.get_events(&queue_id, last_event_id).await {
-                    Ok(res) => {
-                        let mut next_id = last_event_id;
-                        for ev in res.events {
-                            if ev.id > next_id {
-                                next_id = ev.id;
-                            }
-                            if ev.event_type == "message"
-                                && let Some(msg) = ev.message
-                            {
-                                let _ = msg_tx.send(msg).await;
-                            }
-                        }
-                        queue = Some((queue_id, next_id));
-                    }
-                    Err(ZulipClientError::BadEventQueueId) => {
-                        warn!("drift-zulip: event queue expired; re-registering");
-                        queue = None;
-                    }
-                    Err(ZulipClientError::RateLimited { retry_after }) => {
-                        warn!(?retry_after, "drift-zulip: rate limited polling events");
-                        queue = Some((queue_id, last_event_id));
-                        tokio::time::sleep(retry_after).await;
-                    }
-                    Err(e) => {
-                        warn!("drift-zulip: zulip poll error: {e}");
-                        queue = Some((queue_id, last_event_id));
-                        tokio::time::sleep(Duration::from_secs(2)).await;
-                    }
-                }
-            }
-        });
-
-        let mut bridge = ZulipBridge::new(config);
         let mut flush_tick = tokio::time::interval(Duration::from_millis(500));
 
         loop {
@@ -218,16 +230,20 @@ pub fn spawn_zulip_bridge(config: ZulipConfig, state: ServerState) -> tokio::tas
                     let Some(msg) = maybe_msg else {
                         break;
                     };
-                    let sessions = list_sessions(&state).await;
-                    let action = bridge.handle_message(&msg, &sessions).await;
+                    let sessions = list_sessions(&state, &epoch).await;
+                    let action = bridge.handle_routed(msg, &sessions).await;
                     match action {
                         BridgeAction::None => {}
                         BridgeAction::ListSessionsInDir { dir } => {
-                            let rows = list_persisted_sessions_in_dir(&dir, &bridge);
+                            let rows = list_persisted_sessions_in_dir(&dir, &bridge, &state, &epoch);
                             let body = format!("Sessions in `{dir}`:\n\n{}", format_session_list(&rows));
                             bridge.reply_control(&body).await;
                         }
                         BridgeAction::OpenSession { session_id } => {
+                            if !state.connections.permits(&session_id, &epoch) {
+                                bridge.reply_control("Session not found or not accessible.").await;
+                                continue;
+                            }
                             let cwd = find_session_cwd(&state, &session_id)
                                 .await
                                 .unwrap_or_else(|| {
@@ -240,6 +256,8 @@ pub fn spawn_zulip_bridge(config: ZulipConfig, state: ServerState) -> tokio::tas
                             pending.insert(
                                 rpc_id,
                                 PendingRequest::LoadSession {
+                                    cwd: cwd.clone(),
+                                    title: sessions.iter().find(|s| s.id == session_id).map(|s| s.title.clone()).unwrap_or_else(|| "Untitled".into()),
                                     session_id: session_id.clone(),
                                 },
                             );
@@ -252,6 +270,7 @@ pub fn spawn_zulip_bridge(config: ZulipConfig, state: ServerState) -> tokio::tas
                                     "method": "session/load",
                                     "params": {
                                         "sessionId": session_id,
+                                        "_meta":{"cc.leafai/replayBeforeResponse":true},
                                         "cwd": cwd,
                                         "mcpServers": []
                                     }
@@ -286,6 +305,9 @@ pub fn spawn_zulip_bridge(config: ZulipConfig, state: ServerState) -> tokio::tas
                             .await;
                         }
                         BridgeAction::SessionInput { session_id, content } => {
+                            if !state.connections.permits(&session_id, &epoch) {
+                                continue;
+                            }
                             if let Some(perm) = pending_permissions.remove(&session_id) {
                                 let trimmed = content.trim();
                                 let chosen = trimmed
@@ -299,14 +321,10 @@ pub fn spawn_zulip_bridge(config: ZulipConfig, state: ServerState) -> tokio::tas
                                             .iter()
                                             .find(|(_, label)| label.to_lowercase() == lower)
                                     });
-                                let (option_id, chosen_label) = if let Some((id, label)) = chosen {
-                                    (id.clone(), label.clone())
-                                } else {
-                                    // Fallback to first option if unrecognized
-                                    perm.options
-                                        .first()
-                                        .cloned()
-                                        .unwrap_or_else(|| ("allow_once".to_string(), "allow_once".to_string()))
+                                let Some((option_id, chosen_label)) = chosen.cloned() else {
+                                    pending_permissions.insert(session_id, perm);
+                                    bridge.reply_control("Please select a listed approval option.").await;
+                                    continue;
                                 };
                                 info!(
                                     session_id = %session_id,
@@ -360,11 +378,17 @@ pub fn spawn_zulip_bridge(config: ZulipConfig, state: ServerState) -> tokio::tas
                             .await;
                         }
                         BridgeAction::CloseSession { session_id } => {
-                            let sid = SessionId(session_id.clone());
-                            match state.session_manager.delete_session(&sid).await {
-                                Ok(()) => info!(session_id = %session_id, "drift-zulip: closed session"),
-                                Err(e) => warn!(session_id = %session_id, "drift-zulip: close session failed: {e}"),
-                            }
+                            let id = next_rpc_id;
+                            next_rpc_id += 1;
+                            pending.insert(id, PendingRequest::CloseSession {
+                                session_id: session_id.clone(),
+                            });
+                            let _ = send_rpc(&mut client_write, json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "method": "session/close",
+                                "params": {"sessionId": session_id}
+                            })).await;
                         }
                         BridgeAction::CancelSession { session_id } => {
                             info!(session_id = %session_id, "drift-zulip: sending ACP session/cancel");
@@ -386,10 +410,10 @@ pub fn spawn_zulip_bridge(config: ZulipConfig, state: ServerState) -> tokio::tas
             }
         }
 
-        poll_task.abort();
+        AcpServer::remove_connections_for_epoch(&state, &epoch).await;
         acp_reader_task.abort();
         agent_task.abort();
-    })
+    });
 }
 
 async fn send_rpc(
@@ -417,7 +441,7 @@ async fn handle_acp_message(
             if method == "session/update" {
                 let sid = val.pointer("/params/sessionId").and_then(Value::as_str);
                 let is_loading = sid.is_some_and(|s| {
-                    pending.values().any(|p| matches!(p, PendingRequest::LoadSession { session_id } if session_id == s))
+                    pending.values().any(|p| matches!(p, PendingRequest::LoadSession { session_id, .. } if session_id == s))
                 });
                 if !is_loading {
                     handle_session_update(&val, agent_turn_started, bridge);
@@ -461,21 +485,10 @@ async fn handle_acp_message(
                 pending_permissions
                     .insert(session_id, PendingPermission { rpc_id: req_id, options });
             } else {
-                let option_id = options
-                    .first()
-                    .map(|(id, _)| id.clone())
-                    .unwrap_or_else(|| "allow_once".to_string());
                 let _ = send_rpc(
                     client_write,
                     json!({
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "result": {
-                            "outcome": {
-                                "outcome": "selected",
-                                "optionId": option_id
-                            }
-                        }
+                        "jsonrpc":"2.0", "id": req_id, "result":{"outcome":{"outcome":"cancelled"}}
                     }),
                 )
                 .await;
@@ -514,7 +527,10 @@ async fn handle_acp_message(
                 bridge.end_session_turn(&session_id);
                 agent_turn_started.remove(&session_id);
             }
-            PendingRequest::LoadSession { session_id } => {
+            PendingRequest::CloseSession { session_id } => {
+                bridge.reply_control(&format!("Failed to close `{session_id}`: {msg}")).await;
+            }
+            PendingRequest::LoadSession { session_id, .. } => {
                 bridge.reply_control(&format!("Failed to load `{session_id}`: {msg}")).await;
             }
             PendingRequest::NewSession { cwd } => {
@@ -529,7 +545,15 @@ async fn handle_acp_message(
         PendingRequest::Initialize => {
             info!("drift-zulip: ACP initialize handshake complete");
         }
-        PendingRequest::LoadSession { session_id } => {
+        PendingRequest::CloseSession { session_id } => {
+            pending_permissions.remove(&session_id);
+            agent_turn_started.remove(&session_id);
+            bridge.mark_closed(&session_id);
+            bridge.reply_control(&format!("Closed `{session_id}`.")).await;
+        }
+        PendingRequest::LoadSession { session_id, title, cwd } => {
+            bridge.mark_opened(&session_id, &title, Some(&cwd)).await;
+            bridge.reply_control(&format!("Opened `{session_id}` → topic `{session_id}`.")).await;
             info!(session_id = %session_id, "drift-zulip: ACP session/load complete");
         }
         PendingRequest::NewSession { cwd } => {
@@ -632,11 +656,14 @@ async fn find_session_cwd(state: &ServerState, session_id: &str) -> Option<Strin
     None
 }
 
-async fn list_sessions(state: &ServerState) -> Vec<SessionSummary> {
+async fn list_sessions(state: &ServerState, epoch: &ConnectionEpoch) -> Vec<SessionSummary> {
     let sessions = state.session_manager.list_sessions().await;
     let mut rows: Vec<(std::time::SystemTime, SessionSummary)> = Vec::with_capacity(sessions.len());
     let home = dirs::home_dir();
     for s in sessions {
+        if !state.connections.permits(&s.id.0, epoch) {
+            continue;
+        }
         let message_count = state.session_manager.message_count(&s.id).await.unwrap_or(0);
         let updated_time = home
             .as_ref()
@@ -684,7 +711,12 @@ async fn list_sessions(state: &ServerState) -> Vec<SessionSummary> {
     rows.into_iter().map(|(_, s)| s).collect()
 }
 
-fn list_persisted_sessions_in_dir(dir: &str, bridge: &ZulipBridge) -> Vec<SessionSummary> {
+fn list_persisted_sessions_in_dir(
+    dir: &str,
+    bridge: &ZulipBridge,
+    state: &ServerState,
+    epoch: &ConnectionEpoch,
+) -> Vec<SessionSummary> {
     let normalized = dir.trim_end_matches('/');
     let path = PathBuf::from(if normalized.is_empty() { "/" } else { normalized });
     let project_name = project_name_for_cwd(&path);
@@ -705,7 +737,7 @@ fn list_persisted_sessions_in_dir(dir: &str, bridge: &ZulipBridge) -> Vec<Sessio
         let Some(id) = entry_path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if id == "delegations" {
+        if id == "delegations" || !state.connections.permits(id, epoch) {
             continue;
         }
 

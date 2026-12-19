@@ -1788,7 +1788,7 @@ impl SessionManager {
         let Some(config) = self.persistence.as_ref() else {
             return Ok(Vec::new());
         };
-        Self::list_project_session_entries(&config.base_dir, &config.project_name)
+        Self::list_project_session_entries(&config.base_dir, &config.project_name, true)
     }
 
     /// Like [`list_persisted_session_entries`](Self::list_persisted_session_entries),
@@ -1804,12 +1804,33 @@ impl SessionManager {
     pub async fn list_all_persisted_session_entries(
         &self,
     ) -> Result<Vec<SessionListEntry>, CoreError> {
+        self.scan_session_entries(true)
+    }
+
+    /// List titles, working directories and timestamps for the web sidebar.
+    /// Message counts and last-user timestamps are omitted from the wire
+    /// response so each poll can skip deserializing all saved transcripts.
+    pub async fn list_session_summaries(&self) -> Result<Vec<SessionListEntry>, CoreError> {
+        let manager = self.clone();
+        tokio::task::spawn_blocking(move || manager.scan_session_entries(false))
+            .await
+            .map_err(|e| CoreError::MemoryError(format!("session list scan: {e}")))?
+    }
+
+    fn scan_session_entries(
+        &self,
+        include_history: bool,
+    ) -> Result<Vec<SessionListEntry>, CoreError> {
         let Some(config) = self.persistence.as_ref() else {
             return Ok(Vec::new());
         };
         let mut entries = Vec::new();
         for project_name in SessionStore::list_projects(&config.base_dir)? {
-            entries.extend(Self::list_project_session_entries(&config.base_dir, &project_name)?);
+            entries.extend(Self::list_project_session_entries(
+                &config.base_dir,
+                &project_name,
+                include_history,
+            )?);
         }
         Ok(entries)
     }
@@ -1822,6 +1843,7 @@ impl SessionManager {
     fn list_project_session_entries(
         base_dir: &std::path::Path,
         project_name: &str,
+        include_history: bool,
     ) -> Result<Vec<SessionListEntry>, CoreError> {
         let ids = SessionStore::list_sessions(base_dir, project_name)?;
         let mut entries = Vec::with_capacity(ids.len());
@@ -1835,6 +1857,15 @@ impl SessionManager {
                 continue;
             };
             let last_activity_at = store.last_activity_at();
+            if !include_history {
+                entries.push(SessionListEntry {
+                    metadata,
+                    last_activity_at,
+                    message_count: 0,
+                    last_user_message_at: None,
+                });
+                continue;
+            }
             let (messages, _compactable, times) =
                 store.load_messages().unwrap_or_else(|_| (Vec::new(), Vec::new(), Vec::new()));
             let message_count = messages.len();

@@ -130,6 +130,17 @@ export class Controller {
   /** What we answered, by approval id, so a different winner can be reported. */
   private answered = new Map<string, { optionId: string; label: string; names: ReadonlyMap<string, string> }>();
   private noticeSeq = 0;
+  private pollTimer: unknown = null;
+  private static readonly SESSION_POLL_MS = 10_000;
+  private listRequest: Promise<void> | null = null;
+  private reconnectTabs = new Set<string>();
+  private loadingSessions = new Map<string, symbol>();
+  private closingSessions = new Set<string>();
+  private readonly pollIfVisible = (): void => {
+    if (this.disposed || this.store.get().status.kind !== "connected") return;
+    if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
+    void this.refreshSessions().catch(() => {}); // retry on the next tick
+  };
 
   constructor(private readonly opts: ControllerOptions) {
     this.clock = opts.clock ?? realClock;
@@ -142,6 +153,12 @@ export class Controller {
   // ---- lifecycle -----------------------------------------------------------------
 
   start(): void {
+    if (typeof window !== "undefined") {
+      window.addEventListener("focus", this.pollIfVisible);
+    }
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", this.pollIfVisible);
+    }
     this.connect();
   }
 
@@ -154,12 +171,21 @@ export class Controller {
   dispose(): void {
     this.disposed = true;
     this.generation++;
+    if (typeof window !== "undefined") {
+      window.removeEventListener("focus", this.pollIfVisible);
+    }
+    if (typeof document !== "undefined") {
+      document.removeEventListener("visibilitychange", this.pollIfVisible);
+    }
+    this.stopSessionPoll();
     if (this.reconnectTimer !== null) this.clock.clearTimeout(this.reconnectTimer);
     for (const t of this.replayTimers.values()) this.clock.clearTimeout(t);
     this.replayTimers.clear();
     this.client?.closed(new Error("disposed"));
     this.client = null;
     this.promptCounts.clear();
+    this.loadingSessions.clear();
+    this.closingSessions.clear();
   }
 
   private connect(): void {
@@ -207,25 +233,49 @@ export class Controller {
   private async afterOpen(client: AcpClient, gen: number): Promise<void> {
     try {
       await client.initialize();
-      if (gen !== this.generation) return;
+      if (gen !== this.generation || client !== this.client) return;
       this.attempt = 0;
       this.set({ status: { kind: "connected" }, error: null, attachmentCapabilities: client.attachmentCapabilities });
       void this.learnWhetherLoginIsEnabled();
-      await this.refreshSessions();
-      void this.refreshProviders();
-      // After a reconnect, bring back whatever was open: its history is replayed
-      // and any approval that was waiting is re-sent by the server.
-      const active = this.store.get().app.activeId;
-      if (active) await this.load(active);
+      this.startSessionPoll();
+      // Like later background polls, a failed initial scan retries next tick.
+      await this.refreshSessions().catch(() => {});
     } catch (e) {
-      if (gen === this.generation) this.set({ error: message(e) });
+      if (this.client === client && gen === this.generation) this.set({ error: message(e) });
+    } finally {
+      if (this.client === client && this.store.get().status.kind === "connected") {
+        void this.refreshProviders();
+      }
+    }
+  }
+
+  private startSessionPoll(): void {
+    if (this.pollTimer !== null) return;
+    if (this.disposed) return;
+    this.pollTimer = this.clock.setTimeout(() => {
+      this.pollTimer = null;
+      if (this.disposed || this.store.get().status.kind !== "connected") return;
+      this.pollIfVisible();
+      this.startSessionPoll();
+    }, Controller.SESSION_POLL_MS);
+  }
+
+  private stopSessionPoll(): void {
+    this.listRequest = null;
+    if (this.pollTimer !== null) {
+      this.clock.clearTimeout(this.pollTimer);
+      this.pollTimer = null;
     }
   }
 
   private onClosed(wasOpen: boolean, code: number): void {
+    this.stopSessionPoll();
+    this.reconnectTabs = new Set(this.store.get().app.openOrder);
     this.client = null;
     this.set({ attachmentCapabilities: noAttachments });
     this.promptCounts.clear();
+    this.loadingSessions.clear();
+    this.closingSessions.clear();
     this.setApp(app => ({...app, open: Object.fromEntries(Object.entries(app.open).map(([id, s]) => [id, {...s, queued: [], busy: false, pending: 0}]))}));
     // Nothing waiting on the user can be answered over a dead socket.
     this.failPendingApprovals();
@@ -288,8 +338,12 @@ export class Controller {
     this.failPendingApprovals();
     for (const t of this.replayTimers.values()) this.clock.clearTimeout(t);
     this.replayTimers.clear();
+    this.stopSessionPoll();
+    this.reconnectTabs.clear();
     this.answered.clear();
-    this.set({ app: emptyApp, error: null, notices: [], status: { kind: "login_required", reason } });
+    this.loadingSessions.clear();
+    this.closingSessions.clear();
+    this.set({ app: emptyApp, providers: null, sessionProviders: {}, error: null, notices: [], status: { kind: "login_required", reason } });
   }
 
   /** Learns once per connection whether to offer "Sign out". Never throws. */
@@ -369,7 +423,7 @@ export class Controller {
       return;
     }
     // Any update on a session still replaying pushes its "finished" deadline out.
-    if (this.store.get().app.open[sessionId]?.replaying) this.armReplayTimer(sessionId);
+    if (!this.loadingSessions.has(sessionId) && this.store.get().app.open[sessionId]?.replaying) this.armReplayTimer(sessionId);
   }
 
   private armReplayTimer(sessionId: string): void {
@@ -489,16 +543,44 @@ export class Controller {
   // ---- actions -------------------------------------------------------------------------
 
   async refreshSessions(): Promise<void> {
+    // Focus, visibilitychange and timer ticks often arrive together. Share a
+    // single scan. A local create/close/delete invalidates any older snapshot.
+    if (this.listRequest) return this.listRequest;
     const client = this.requireClient();
-    const sessions = await client.listSessions();
-    this.setApp((app) => setSessionList(app, sessions));
+    const request = client.listSessions().then((sessions) => {
+      if (this.client !== client || this.listRequest !== request) return;
+      const before = this.store.get().app;
+      this.setApp((app) => setSessionList(app, sessions));
+      const app = this.store.get().app;
+      const previouslyActive = new Set(before.sessions.filter(s => s.active).map(s => s.id));
+      for (const s of app.sessions) {
+        if (this.closingSessions.has(s.id)) continue;
+        const reconnect = this.reconnectTabs.has(s.id);
+        if (s.active === false && previouslyActive.has(s.id) && app.open[s.id]) {
+          // A different client closed this session. Ignore late load replies.
+          this.loadingSessions.delete(s.id);
+          this.setApp(a => closeTab(a, s.id));
+        } else if ((s.active && !app.open[s.id]) || reconnect) {
+          void this.load(s.id, { activate: false, activeOnly: s.active === true });
+        }
+      }
+      this.reconnectTabs.clear();
+    });
+    this.listRequest = request;
+    try {
+      await request;
+    } finally {
+      if (this.listRequest === request) this.listRequest = null;
+    }
   }
 
   async refreshProviders(sessionId?: string): Promise<void> {
     try {
       const client = this.requireClient();
       const providers = await client.listProviders(sessionId);
-      let updates: Partial<UiState> = { providers };
+      if (this.client !== client || (sessionId && !this.store.get().app.open[sessionId])) return;
+      const current = this.store.get().app.activeId;
+      let updates: Partial<UiState> = current === sessionId || !current || (!sessionId && !this.store.get().providers) ? { providers } : {};
       if (sessionId) {
         this.setApp(app => setThinkingLevel(app, sessionId, providers.active.thinkingLevel ?? null));
         const label = providers.active.providerName || providers.active.providerType || providers.defaultProvider || "default";
@@ -516,9 +598,11 @@ export class Controller {
   async newSession(provider?: NewProviderInput): Promise<string | null> {
     return this.guarded(async (client) => {
       const created = await client.newSession(this.opts.cwd ?? "");
+      if (this.client !== client) return null;
       this.setApp((app) => setThinkingLevel(setModes(openSession(app, created.id, "Untitled"), created.id, created.modes), created.id, created.thinkingLevel ?? null));
       if (provider) {
         const res = await client.setProvider({ sessionId: created.id, ...provider } as ProviderSetInput);
+        if (this.client !== client) return null;
         const label = "providerName" in provider ? provider.providerName : (res.providerType || provider.providerType);
         this.set({
           sessionProviders: {
@@ -528,8 +612,8 @@ export class Controller {
         });
       }
       void this.refreshProviders(created.id);
+      this.listRequest = null;
       await this.refreshSessions();
-      this.setApp((app) => ({ ...app, activeId: created.id }));
       return created.id;
     });
   }
@@ -557,14 +641,29 @@ export class Controller {
     });
   }
 
-  async load(id: string): Promise<void> {
-    await this.guarded(async (client) => {
-      this.setApp((app) => beginReplay(app, id));
+  async load(id: string, options?: { activate?: boolean; activeOnly?: boolean }): Promise<void> {
+    const activate = options?.activate ?? true;
+    const client = this.client;
+    if (!client || this.loadingSessions.has(id) || this.closingSessions.has(id)) return;
+    const token = Symbol(id);
+    this.loadingSessions.set(id, token);
+    const current = () => this.client === client && this.loadingSessions.get(id) === token;
+    this.setApp(app => beginReplay(app, id, activate));
+    try {
+      const loaded = await client.loadSession(id, this.cwdFor(id), options?.activeOnly);
+      if (!current()) return;
+      this.setApp(app => setThinkingLevel(setModes(app, id, loaded.modes), id, loaded.thinkingLevel ?? null));
       this.armReplayTimer(id);
-      const loaded = await client.loadSession(id, this.cwdFor(id));
-      this.setApp((app) => setThinkingLevel(setModes(app, id, loaded.modes), id, loaded.thinkingLevel ?? null));
+      if (activate) this.set({ error: null });
       void this.refreshProviders(id);
-    });
+    } catch (e) {
+      if (!current()) return;
+      // A tab opened optimistically must not block later discovery or retry.
+      this.setApp(app => closeTab(app, id));
+      if (activate) this.set({ error: message(e) });
+    } finally {
+      if (current()) this.loadingSessions.delete(id);
+    }
   }
 
   private cwdFor(id: string): string {
@@ -643,6 +742,10 @@ export class Controller {
   async remove(id: string): Promise<void> {
     await this.guarded(async (client) => {
       await client.deleteSession(id);
+      if (this.client !== client) return;
+      this.listRequest = null;
+      this.loadingSessions.delete(id);
+      this.reconnectTabs.delete(id);
       this.setApp((app) => removeSession(app, id));
     });
   }
@@ -652,6 +755,7 @@ export class Controller {
     if (app.activeId === id && app.open[id]) return;
     if (app.open[id]) {
       this.setApp((a) => activateSession(a, id));
+      void this.refreshProviders(id);
       return;
     }
     void this.load(id);
@@ -659,8 +763,19 @@ export class Controller {
 
   closeTab(id: string): void {
     this.setApp((app) => closeTab(app, id));
+    this.loadingSessions.delete(id);
+    this.reconnectTabs.delete(id);
+    if (!this.client || this.closingSessions.has(id)) return;
+    this.closingSessions.add(id);
     void this.guarded(async (client) => {
-      await client.closeSession(id);
+      try {
+        await client.closeSession(id);
+      } finally {
+        if (this.client === client) {
+          this.closingSessions.delete(id);
+          this.listRequest = null;
+        }
+      }
     });
   }
 

@@ -517,10 +517,12 @@ where
                 last_activity_ms
                     .store(connection_start.elapsed().as_millis() as u64, Ordering::Relaxed);
             }
-            // Only a data frame is the *user* doing something. A pong answering
-            // our own ping proves the tab is open, not that anyone is there,
-            // so it must not keep a login session alive.
-            if let (Ok(Message::Text(_) | Message::Binary(_)), Some(session)) = (&item, &session) {
+            // Automatic sidebar refreshes prove liveness but must not extend
+            // the user's authenticated idle timeout.
+            if let (Ok(frame @ (Message::Text(_) | Message::Binary(_))), Some(session)) =
+                (&item, &session)
+                && !frame.to_text().is_ok_and(|text| is_session_poll(text.as_bytes()))
+            {
                 session.record_activity();
             }
             future::ready(match item {
@@ -662,6 +664,16 @@ where
 
     info!("WebSocket connection from {peer} closed");
     result
+}
+
+fn is_session_poll(data: &[u8]) -> bool {
+    // Avoid decoding arbitrary prompts and large attachments a second time.
+    if data.len() > 512 || !data.windows(b"sessionPoll".len()).any(|w| w == b"sessionPoll") {
+        return false;
+    }
+    serde_json::from_slice::<serde_json::Value>(data).is_ok_and(|v| {
+        v["method"] == "session/list" && v["params"]["_meta"]["cc.leafai/sessionPoll"] == true
+    })
 }
 
 /// Converts a tungstenite error into `std::io::Error` as required by the

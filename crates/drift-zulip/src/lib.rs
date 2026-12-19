@@ -6,7 +6,7 @@ pub mod format;
 pub mod router;
 
 pub use batcher::{OutgoingOp, SessionBatcher, TokenBucket};
-pub use bridge::{BridgeAction, ZulipBridge};
+pub use bridge::{BridgeAccount, BridgeAction, ZulipBridge};
 pub use client::{ZulipClient, ZulipClientError, ZulipEvent, ZulipMessage};
 pub use config::{ConfigError, ZulipConfig};
 pub use format::{
