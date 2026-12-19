@@ -124,8 +124,15 @@ export function useLiveInventory(page: NavPage, sessionId: string | null, getInv
       try {
         const inventory = await getter.current(sessionId);
         if (active) { setData(inventory); setError(null); }
-      } catch {
-        if (active) setError("Unable to load integration data from this server.");
+      } catch (err) {
+        if (active) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (!sessionId && /sessionId is required/i.test(msg)) {
+            setError(null);
+          } else {
+            setError("Unable to load integration data from this server.");
+          }
+        }
       } finally {
         if (active) setLoading(false);
         busy = false;
@@ -265,7 +272,7 @@ export function WorkspacePage(props: Props) {
     <WorkspaceShell title={pageTitle(page)} action={page === "sessions" ?
       <Button variant="primary" onClick={() => onNewSession()}>+ New session</Button> : undefined}>
     {!inventorySessionId && !inventory && !inventoryLoading && ["skills", "agents", "mcp"].includes(page) &&
-      <Notice>{inventoryError ?? "Showing host-level integrations when no session is open."}</Notice>}
+      <Notice>{inventoryError ?? "This server is running in authenticated mode. Open a session to view its project-scoped skills, MCP servers, and peers (host-global ~/.drift/mcp.yaml and ~/.claude/skills are isolated from authenticated connections)."}</Notice>}
     {inventory && inventory.warnings.length > 0 && <div className="workspace-warning" role="status">Partial integration data: {inventory.warnings.join("; ")}</div>}
     {page === "overview" && <OverviewPanel
       refreshSummary={async () => {
