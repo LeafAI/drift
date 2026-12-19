@@ -595,14 +595,14 @@ export class Controller {
     }
   }
 
-  async newSession(provider?: NewProviderInput, projectFolder?: string): Promise<string | null> {
+  async newSession(provider?: NewProviderInput, projectFolder?: string, projectId?: string): Promise<string | null> {
     const cwd = (projectFolder ?? this.opts.cwd ?? "").trim();
     if (!cwd) {
       this.set({ error: "Select a project folder before creating a session." });
       return null;
     }
     return this.guarded(async (client) => {
-      const created = await client.newSession(cwd);
+      const created = await client.newSession(cwd, projectId);
       if (this.client !== client) return null;
       this.setApp((app) => setThinkingLevel(setModes(openSession(app, created.id, "Untitled"), created.id, created.modes), created.id, created.thinkingLevel ?? null));
       if (provider) {

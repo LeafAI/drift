@@ -307,8 +307,11 @@ export class AcpClient {
     return parseSessionList(await this.rpc.request("session/list", { _meta: { "cc.leafai/sessionPoll": true } }));
   }
 
-  async newSession(cwd: string): Promise<{ id: string; modes: ModeState | null; thinkingLevel?: ThinkingLevel | null }> {
-    const r = await this.rpc.request("session/new", { cwd, mcpServers: [] });
+  async newSession(cwd: string, projectId?: string): Promise<{ id: string; modes: ModeState | null; thinkingLevel?: ThinkingLevel | null }> {
+    const params = projectId
+      ? { cwd, mcpServers: [], _meta: { projectId } }
+      : { cwd, mcpServers: [] };
+    const r = await this.rpc.request("session/new", params);
     if (!isRecord(r) || typeof r.sessionId !== "string") throw new Error("the server did not return a session id");
     return { id: r.sessionId, modes: parseModes(r.modes), ...(responseThinkingLevel(r) ? {thinkingLevel: responseThinkingLevel(r)} : {}) };
   }

@@ -83,21 +83,4 @@ ACP extension methods (scoped to the authenticated connection owner):
   `ProjectStore::create_backup()` to write a private `registry.json.bak-<ts>`
   snapshot). If a file is reported corrupt, inspect and preserve it before
   restoring from a known-good backup.
-
-### Project editing
-
-Authorized owners can edit a registered project's display name and description
-from the **Projects** page (**Edit** button). Project IDs and canonical
-directories are immutable in this phase, so existing session associations stay
-intact. Updates pass `expectedRevision` for optimistic concurrency; stale
-revisions return a conflict error instead of silently overwriting newer edits.
-
-### Project details
-
-Selecting a registered project (**View details**) opens a dedicated detail
-view displaying its canonical directory, description, active/archived state,
-timestamps, project ID, and owner-scoped sessions partitioned into **Active**
-and **Historical** groups. Zero-session projects render cleanly with a prompt
-to start a session. The selected project ID is stored in `sessionStorage` so
-browser refreshes and mobile navigation preserve it (and cleared on sign-out),
-while open chat drafts stay intact in memory during navigation.
+- Launching a session from a registered project passes `_meta.projectId` on `session/new`, validating owner and archive state server-side while preserving legacy `cwd`-only ACP clients.
