@@ -5,6 +5,7 @@ import { groupDelegationsBySession } from "../diff/session-tables";
 import type { ThemePreference } from "../lib/theme";
 import type { AppState } from "../store/model";
 import { DelegationsPanel } from "./DelegationsPanel";
+import { ProjectDetailView } from "./ProjectDetailView";
 import { pageTitle, type NavPage } from "./navigation";
 
 interface Props {
@@ -21,6 +22,11 @@ interface Props {
   onNewSession(folder?: string): void;
   registeredProjects?: readonly ProjectRecord[];
   onOpenCreateProject?(initialDirectory?: string): void;
+  selectedProjectId?: string | null;
+  onSelectProject?(id: string | null): void;
+  projectDetailLoading?: boolean;
+  projectDetailError?: string | null;
+  onRetryProjectDetail?(): void;
   onDeleteSession(id: string): void;
   onOpenProviderDialog(): void;
   onSetMode(id: string, mode: string): void;
@@ -234,7 +240,19 @@ export function WorkspacePage(props: Props) {
       <p className="workspace-description">Delegated tool calls from loaded sessions, grouped by their parent sessions. Open a session to load additional history.</p>
       <div className="workspace-delegations"><DelegationsPanel groups={delegations} /></div>
     </>}
-    {page === "projects" && <Section title="Registered projects" note={`${(props.registeredProjects?.length ?? 0) || projects.length} projects`}>
+    {page === "projects" && props.selectedProjectId ? (
+      <ProjectDetailView
+        project={(props.registeredProjects ?? []).find((p) => p.id === props.selectedProjectId) ?? null}
+        sessions={app.sessions}
+        openIds={new Set(Object.keys(app.open))}
+        loading={props.projectDetailLoading}
+        error={props.projectDetailError}
+        onBack={() => props.onSelectProject?.(null)}
+        onRetry={props.onRetryProjectDetail}
+        onNewSession={onNewSession}
+        onOpenSession={onOpenSession}
+      />
+    ) : page === "projects" && <Section title="Registered projects" note={`${(props.registeredProjects?.length ?? 0) || projects.length} projects`}>
       {props.onOpenCreateProject && (
         <div className="workspace-toolbar">
           <button type="button" className="workspace-primary" onClick={() => props.onOpenCreateProject?.()}>+ New project</button>
@@ -247,6 +265,9 @@ export function WorkspacePage(props: Props) {
               <div className="workspace-project-heading">
                 <strong title={reg.canonicalDir}>{reg.name}</strong>
                 <span>{reg.canonicalDir}</span>
+                {props.onSelectProject && (
+                  <button type="button" className="workspace-soft-action" onClick={() => props.onSelectProject?.(reg.id)}>View details</button>
+                )}
                 <button type="button" className="workspace-soft-action" onClick={() => onNewSession(reg.canonicalDir)}>+ New session</button>
               </div>
               {reg.description && <p className="workspace-description">{reg.description}</p>}

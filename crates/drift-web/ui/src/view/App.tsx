@@ -110,6 +110,32 @@ export function App({ controller }: { controller: Controller }) {
   const [pendingNewFolder, setPendingNewFolder] = useState<string | null>(null);
   const [createProjectDialog, setCreateProjectDialog] = useState<{ initialDirectory?: string } | null>(null);
   const [registeredProjects, setRegisteredProjects] = useState<ProjectRecord[]>([]);
+  const [selectedProjectId, setSelectedProjectId] = useState<string | null>(() => {
+    try { return window.sessionStorage.getItem("drift.selectedProjectId"); } catch { return null; }
+  });
+  const [projectsLoading, setProjectsLoading] = useState(false);
+  const [projectsError, setProjectsError] = useState<string | null>(null);
+  const selectProject = (id: string | null) => {
+    setSelectedProjectId(id);
+    try {
+      if (id) window.sessionStorage.setItem("drift.selectedProjectId", id);
+      else window.sessionStorage.removeItem("drift.selectedProjectId");
+    } catch { /* ignore storage restrictions */ }
+  };
+  const refreshProjects = async () => {
+    setProjectsLoading(true);
+    setProjectsError(null);
+    try {
+      setRegisteredProjects(await controller.listProjects(true));
+    } catch (err) {
+      setProjectsError(err instanceof Error ? err.message : "Could not load projects.");
+    } finally {
+      setProjectsLoading(false);
+    }
+  };
+  useEffect(() => {
+    if (status.kind === "connected") void refreshProjects();
+  }, [status.kind]);
   const beginNewSession = (initialPath?: string, withProvider = false) => {
     setPendingNewFolder(null);
     setNewFolderDialog({ withProvider, ...(initialPath ? { initialPath } : {}) });
@@ -122,6 +148,8 @@ export function App({ controller }: { controller: Controller }) {
       setPendingNewFolder(null);
       setCreateProjectDialog(null);
       setRegisteredProjects([]);
+      selectProject(null);
+      setProjectsError(null);
       setProviderModal(null);
     }
   }, [status.kind]);
@@ -278,6 +306,13 @@ export function App({ controller }: { controller: Controller }) {
             onSpeechChange={(next) => { setSpeechEnabled(next); saveSpeechEnabled(next); controller.setSpeechEnabled(next); }}
             onOpenSession={(id) => { setPage("chat"); void controller.select(id); }}
             onNewSession={(folder) => beginNewSession(folder)}
+            registeredProjects={registeredProjects}
+            onOpenCreateProject={(initialDirectory) => setCreateProjectDialog({ ...(initialDirectory ? { initialDirectory } : {}) })}
+            selectedProjectId={selectedProjectId}
+            onSelectProject={selectProject}
+            projectDetailLoading={projectsLoading}
+            projectDetailError={projectsError}
+            onRetryProjectDetail={() => void refreshProjects()}
             onDeleteSession={(id) => { delete draftsRef.current[id]; void controller.remove(id); }}
             onOpenProviderDialog={() => { if (app.activeId) setProviderModal("switch"); else beginNewSession(undefined, true); }}
             onSetMode={(id, mode) => void controller.setMode(id, mode)}

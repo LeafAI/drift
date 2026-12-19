@@ -83,3 +83,13 @@ ACP extension methods (scoped to the authenticated connection owner):
   `ProjectStore::create_backup()` to write a private `registry.json.bak-<ts>`
   snapshot). If a file is reported corrupt, inspect and preserve it before
   restoring from a known-good backup.
+
+### Project details
+
+Selecting a registered project (**View details**) opens a dedicated detail
+view displaying its canonical directory, description, active/archived state,
+timestamps, project ID, and owner-scoped sessions partitioned into **Active**
+and **Historical** groups. Zero-session projects render cleanly with a prompt
+to start a session. The selected project ID is stored in `sessionStorage` so
+browser refreshes and mobile navigation preserve it (and cleared on sign-out),
+while open chat drafts stay intact in memory during navigation.
