@@ -463,6 +463,7 @@ export function App({ controller }: { controller: Controller }) {
           onListDir={(path) => controller.listDir(session.id, path)}
           onReadFile={(path) => controller.readFile(session.id, path)}
           onGetPlan={(id) => controller.getPlan(id)}
+          onGetScheduler={(id) => controller.getScheduler(id)}
           resizer={
             <ResizeHandle
               side="right"

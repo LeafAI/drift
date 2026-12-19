@@ -18,6 +18,7 @@ use crate::acp_server::ServerState;
 pub(crate) const WORKSPACE_LIST_DIR_METHOD: &str = "workspace/list_dir";
 pub(crate) const WORKSPACE_READ_FILE_METHOD: &str = "workspace/read_file";
 pub(crate) const SESSION_PLAN_METHOD: &str = "session/plan";
+pub(crate) const SESSION_SCHEDULER_METHOD: &str = "session/scheduler";
 
 const MAX_DIR_ENTRIES: usize = 1000;
 const MAX_READ_BYTES: usize = 512 * 1024;
@@ -85,7 +86,11 @@ struct SessionPlanResult {
     items: Vec<drift_core::plan::PlanItem>,
 }
 
-pub(crate) async fn handle_dispatch(state: &ServerState, message: Dispatch) -> bool {
+pub(crate) async fn handle_dispatch(
+    state: &ServerState,
+    message: Dispatch,
+    owner: Option<&str>,
+) -> bool {
     let Dispatch::Request(request, responder) = message else {
         return false;
     };
@@ -94,6 +99,7 @@ pub(crate) async fn handle_dispatch(state: &ServerState, message: Dispatch) -> b
         WORKSPACE_LIST_DIR_METHOD => handle_list_dir(state, request).await,
         WORKSPACE_READ_FILE_METHOD => handle_read_file(state, request).await,
         SESSION_PLAN_METHOD => handle_session_plan(state, request).await,
+        SESSION_SCHEDULER_METHOD => handle_session_scheduler(state, request, owner).await,
         _ => return false,
     };
     if let Err(e) = responder.respond_with_result(result) {
@@ -116,6 +122,75 @@ async fn handle_session_plan(
         .map_err(|e| AcpError::internal_error().data(e.to_string()))?;
     serde_json::to_value(SessionPlanResult { items })
         .map_err(|e| AcpError::internal_error().data(e.to_string()))
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SchedulerTimer {
+    id: String,
+    reason: String,
+    recurring: bool,
+    status: &'static str,
+    next_run_at: Option<String>,
+    interval_seconds: Option<f64>,
+}
+
+/// Only live schedule_wakeup registrations are timers. Completed and cancelled
+/// tasks are not upcoming work; unrelated background jobs are excluded.
+fn scheduler_timer_from_task(
+    task: drift_core::background_task::BackgroundTaskInfo,
+) -> SchedulerTimer {
+    let progress = task.progress.read().unwrap_or_else(|p| p.into_inner()).clone();
+    let metadata = progress.as_ref();
+    let reason = metadata
+        .and_then(|p| p.get("reason"))
+        .and_then(|v| v.as_str())
+        .map(str::to_owned)
+        .unwrap_or_else(|| task.description.clone());
+    let recurring =
+        metadata.and_then(|p| p.get("recurring")).and_then(|v| v.as_bool()).unwrap_or(false);
+    let next_run_at =
+        metadata.and_then(|p| p.get("next_run_at")).and_then(|v| v.as_str()).map(str::to_owned);
+    let interval_seconds =
+        metadata.and_then(|p| p.get("interval_seconds")).and_then(|v| v.as_f64());
+    SchedulerTimer {
+        id: task.id,
+        reason,
+        recurring,
+        status: "running",
+        next_run_at,
+        interval_seconds,
+    }
+}
+
+async fn handle_session_scheduler(
+    state: &ServerState,
+    request: UntypedMessage,
+    owner: Option<&str>,
+) -> Result<serde_json::Value, AcpError> {
+    let params: SessionPlanParams = serde_json::from_value(request.params().clone())
+        .map_err(|e| AcpError::invalid_params().data(e.to_string()))?;
+    let sid = drift_core::SessionId(params.session_id);
+    // Match session/list ownership, even if another user knows a session ID.
+    if !state.connections.may_share(&sid.0, owner) {
+        return Err(AcpError::invalid_params().data("unknown session"));
+    }
+    state
+        .session_manager
+        .get_session(&sid)
+        .await
+        .map_err(|_| AcpError::invalid_params().data("unknown session"))?;
+    let timers: Vec<SchedulerTimer> = state
+        .session_manager
+        .list_background_tasks(&sid)
+        .await
+        .into_iter()
+        .filter(|t| {
+            t.kind == "schedule_wakeup" && t.status == drift_core::BackgroundTaskStatus::Running
+        })
+        .map(scheduler_timer_from_task)
+        .collect();
+    Ok(serde_json::json!({ "timers": timers }))
 }
 
 async fn resolve_session_root(
@@ -439,6 +514,47 @@ async fn handle_read_file(
         }
     };
     serde_json::to_value(res).map_err(|e| AcpError::internal_error().data(e.to_string()))
+}
+
+#[cfg(test)]
+mod scheduler_tests {
+    use super::*;
+
+    #[test]
+    fn scheduler_uses_live_next_fire_time_and_recurring_metadata() {
+        let (task, _, cell) = drift_core::background_task::BackgroundTaskInfo::new(
+            "task-3".into(),
+            "schedule_wakeup".into(),
+            "fallback".into(),
+        );
+        *cell.write().unwrap() = Some(serde_json::json!({
+            "reason": "Review pull request", "next_run_at": "2026-12-19T20:00:00Z",
+            "recurring": true, "interval_seconds": 300.0,
+        }));
+        let json = serde_json::to_value(scheduler_timer_from_task(task)).unwrap();
+        assert_eq!(json["id"], "task-3");
+        assert_eq!(json["reason"], "Review pull request");
+        assert_eq!(json["recurring"], true);
+        assert_eq!(json["nextRunAt"], "2026-12-19T20:00:00Z");
+        assert_eq!(json["intervalSeconds"], 300.0);
+    }
+
+    #[test]
+    fn scheduler_represents_firing_timer_without_fake_next_run() {
+        let (task, _, cell) = drift_core::background_task::BackgroundTaskInfo::new(
+            "task-5".into(),
+            "schedule_wakeup".into(),
+            "fallback".into(),
+        );
+        *cell.write().unwrap() = Some(serde_json::json!({
+            "reason": "Run check", "next_run_at": null, "recurring": false,
+            "interval_seconds": null,
+        }));
+        let json = serde_json::to_value(scheduler_timer_from_task(task)).unwrap();
+        assert!(json["nextRunAt"].is_null());
+        assert_eq!(json["recurring"], false);
+        assert_eq!(json["reason"], "Run check");
+    }
 }
 
 #[cfg(test)]

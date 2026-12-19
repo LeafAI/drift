@@ -120,6 +120,15 @@ export interface ReadFileResult {
   readonly encoding?: "utf8" | "base64";
 }
 
+export interface ScheduledTimer {
+  readonly id: string;
+  readonly reason: string;
+  readonly recurring: boolean;
+  readonly status: string;
+  readonly nextRunAt: string | null;
+  readonly intervalSeconds: number | null;
+}
+
 export interface PlanItem {
   readonly id: string;
   readonly order: number;
@@ -343,6 +352,22 @@ export class AcpClient {
       ...(mimeType ? { mimeType } : {}),
       ...(encoding ? { encoding } : {}),
     };
+  }
+
+  async getScheduler(sessionId: string): Promise<ScheduledTimer[]> {
+    const result = await this.rpc.request("session/scheduler", { sessionId });
+    if (!isRecord(result) || !Array.isArray(result.timers)) throw new Error("malformed session/scheduler response");
+    return result.timers.flatMap((item): ScheduledTimer[] => {
+      if (!isRecord(item) || typeof item.id !== "string" || typeof item.reason !== "string") return [];
+      return [{
+        id: item.id,
+        reason: item.reason,
+        recurring: item.recurring === true,
+        status: typeof item.status === "string" ? item.status : "unknown",
+        nextRunAt: typeof item.nextRunAt === "string" ? item.nextRunAt : null,
+        intervalSeconds: typeof item.intervalSeconds === "number" ? item.intervalSeconds : null,
+      }];
+    });
   }
 
   async getPlan(sessionId: string): Promise<PlanItem[]> {

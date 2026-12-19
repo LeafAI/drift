@@ -984,6 +984,69 @@ async fn oauth_gitlab_exchange_refresh_logout_and_replay() {
     mock.verify().await;
 }
 
+#[tokio::test]
+async fn scheduler_rpc_lists_timers_for_a_session_and_rejects_unknown_sessions() {
+    use serde_json::json;
+    let f = start_with_alice("").await;
+    let cookie = login_cookie(&f.addr).await;
+    let mut ws = open_ws(&f.addr, &cookie).await;
+    let initialized = poll_rpc(
+        &mut ws,
+        50,
+        "initialize",
+        json!({
+            "protocolVersion": 1, "clientCapabilities": {}
+        }),
+    )
+    .await;
+    assert!(initialized.get("result").is_some(), "{initialized}");
+    let created = poll_rpc(
+        &mut ws,
+        51,
+        "session/new",
+        json!({
+            "cwd": f.home_path.to_string_lossy(), "mcpServers": []
+        }),
+    )
+    .await;
+    let sid = created["result"]["sessionId"].as_str().expect("session/new must succeed");
+    let timers = poll_rpc(&mut ws, 52, "session/scheduler", json!({"sessionId": sid})).await;
+    assert_eq!(timers["result"]["timers"], json!([]));
+    let unknown = poll_rpc(&mut ws, 53, "session/scheduler", json!({"sessionId": "absent"})).await;
+    assert_eq!(unknown["error"]["code"], -32602);
+}
+
+#[tokio::test]
+async fn scheduler_rpc_does_not_show_another_users_timers() {
+    use serde_json::json;
+    let a = hash_with_cli("alice-pw").await;
+    let b = hash_with_cli("bob-pw").await;
+    let f = start(&[("alice", &a), ("bob", &b)], "").await;
+    let mut alice = open_ws(&f.addr, &login_cookie(&f.addr).await).await;
+    let bob_login = post(&f.addr, "/auth/login", &login_body("bob", "bob-pw"), "").await;
+    assert_eq!(bob_login.status, 200);
+    let mut bob = open_ws(&f.addr, &session_cookie_pair(&bob_login)).await;
+    let init = json!({"protocolVersion": 1, "clientCapabilities": {}});
+    assert!(poll_rpc(&mut alice, 60, "initialize", init.clone()).await.get("result").is_some());
+    assert!(poll_rpc(&mut bob, 61, "initialize", init).await.get("result").is_some());
+    let created = poll_rpc(
+        &mut alice,
+        62,
+        "session/new",
+        json!({
+            "cwd": f.home_path.to_string_lossy(), "mcpServers": []
+        }),
+    )
+    .await;
+    let sid = created["result"]["sessionId"].as_str().unwrap();
+    assert_eq!(
+        poll_rpc(&mut alice, 63, "session/scheduler", json!({"sessionId": sid})).await["result"]["timers"],
+        json!([])
+    );
+    let denied = poll_rpc(&mut bob, 64, "session/scheduler", json!({"sessionId": sid})).await;
+    assert_eq!(denied["error"]["code"], -32602, "{denied}");
+}
+
 async fn poll_rpc(
     ws: &mut Ws,
     id: u64,
