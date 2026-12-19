@@ -220,6 +220,8 @@ launchctl bootstrap "gui/$(id -u)" /Library/LaunchAgents/com.leafai.drift.plist
 
 ## Dependency isolation rules
 
+(Agents: the same rules, plus the pre-merge checklist, are in [`AGENTS.md`](AGENTS.md).)
+
 A plain `cargo build -p drift` is the lean CLI/ACP agent. These rules keep it that way
 (enforced by `scripts/check-lean-default.sh` and the `binary-size` job in CI):
 
