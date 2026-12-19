@@ -68,6 +68,20 @@ Example request (`workspace/settings_save`):
 
 Revision conflicts return ACP invalid params with `{ "code": "conflict", "expectedRevision": ..., "currentRevision": ... }`.
 
+
+### Runtime Integration Methods (Batch 04)
+
+- `workspace/schedule_list` — lists owner-scoped schedules sorted by `next_run_at`.
+- `workspace/schedule_create` — creates a persistent schedule (`once`, `interval`, or `calendar`).
+- `workspace/schedule_update` — edits schedule fields or transitions status (`running`, `paused`, `cancelled`) with optimistic `expectedRevision` checking; cancelled schedules cannot be resumed.
+- `workspace/schedule_trigger` — commits an idempotent run intent keyed by `(owner, scheduleId, occurrenceKey)` and returns `{ run, inserted }`.
+- `workspace/schedule_runs_list` — returns bounded run history for a schedule or owner.
+- `workspace/schedule_recover` — transitions stale `pending`/`running` runs from a prior crash to `unknown` rather than blindly replaying uncertain dispatches.
+- `workspace/delegation_list` — lists owner-scoped delegation intents filtered by optional `parentSessionId` and `status`.
+- `workspace/delegation_create` — commits an idempotent delegation intent keyed by `(owner, requestId)`.
+- `workspace/delegation_update_status` — transitions delegation status; direct cancellation is restricted to `queued` work and terminal states cannot be overwritten.
+- `workspace/delegation_retry` — creates a linked retry attempt (`attempt + 1`) for a failed, cancelled, or unknown delegation, deduplicated by `requestId`.
+
 ## Migrations, Backup, Restore & Rollback
 
 - **Forward compatibility**: Opening a database whose `schema_migrations` max version is greater than `WEB_SCHEMA_VERSION` fails closed with `WebStoreError::IncompatibleVersion` and leaves the file untouched.

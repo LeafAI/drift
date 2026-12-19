@@ -280,6 +280,28 @@ pub struct CreateScheduleInput {
 }
 
 /// Persisted schedule run attempt (deduplicated by `occurrence_key`).
+/// Partial update for an existing schedule definition.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateScheduleInput {
+    #[serde(default)]
+    pub expected_revision: Option<u64>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub expression: Option<String>,
+    #[serde(default)]
+    pub timezone: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub next_run_at: Option<Option<String>>,
+    #[serde(default)]
+    pub last_run_at: Option<Option<String>>,
+    #[serde(default)]
+    pub misfire_policy: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ScheduleRunRecord {
@@ -1382,6 +1404,637 @@ impl WebStore {
         }
     }
 
+    pub async fn get_schedule(
+        &self,
+        owner: &OwnerScope,
+        schedule_id: &str,
+    ) -> Result<Option<ScheduleRecord>, WebStoreError> {
+        let guard = self.conn.lock().await;
+        Self::get_schedule_locked(&guard, owner, schedule_id).await
+    }
+
+    async fn get_schedule_locked(
+        guard: &Connection,
+        owner: &OwnerScope,
+        schedule_id: &str,
+    ) -> Result<Option<ScheduleRecord>, WebStoreError> {
+        let mut rows = guard
+            .query(
+                "SELECT id, owner_key, name, target_mode, target_session_id, project_id,
+                        kind, expression, timezone, status, next_run_at, last_run_at,
+                        misfire_policy, revision, created_at, updated_at
+                 FROM schedules
+                 WHERE id = ?1 AND owner_key = ?2",
+                vec![Value::Text(schedule_id.to_string()), Value::Text(owner.key().to_string())],
+            )
+            .await?;
+        let Some(row) = rows.next().await? else {
+            return Ok(None);
+        };
+        Ok(Some(row_to_schedule(&row)?))
+    }
+
+    /// Updates a schedule with optimistic concurrency checking and validated status transitions.
+    pub async fn update_schedule(
+        &self,
+        owner: &OwnerScope,
+        schedule_id: &str,
+        patch: UpdateScheduleInput,
+    ) -> Result<ScheduleRecord, WebStoreError> {
+        let guard = self.conn.lock().await;
+        guard.execute("BEGIN IMMEDIATE", ()).await?;
+        let res = async {
+            let current = Self::get_schedule_locked(&guard, owner, schedule_id)
+                .await?
+                .ok_or_else(|| WebStoreError::NotFound(format!("schedule {schedule_id}")))?;
+
+            if let Some(expected) = patch.expected_revision
+                && current.revision != expected
+            {
+                return Err(WebStoreError::Conflict {
+                    expected_revision: expected,
+                    current_revision: current.revision,
+                });
+            }
+
+            let name = match patch.name {
+                Some(n) => {
+                    let trimmed = n.trim().to_string();
+                    if trimmed.is_empty() {
+                        return Err(WebStoreError::InvalidInput(
+                            "schedule name cannot be empty".to_string(),
+                        ));
+                    }
+                    trimmed
+                }
+                None => current.name,
+            };
+            let expression = match patch.expression {
+                Some(e) => {
+                    let trimmed = e.trim().to_string();
+                    if trimmed.is_empty() {
+                        return Err(WebStoreError::InvalidInput(
+                            "schedule expression cannot be empty".to_string(),
+                        ));
+                    }
+                    trimmed
+                }
+                None => current.expression,
+            };
+            let timezone = match patch.timezone {
+                Some(tz) => {
+                    let trimmed = tz.trim().to_string();
+                    if trimmed.is_empty() {
+                        return Err(WebStoreError::InvalidInput(
+                            "schedule timezone cannot be empty".to_string(),
+                        ));
+                    }
+                    trimmed
+                }
+                None => current.timezone,
+            };
+            let status = match patch.status {
+                Some(s) => {
+                    let normalized = s.trim().to_ascii_lowercase();
+                    if !matches!(normalized.as_str(), "running" | "paused" | "cancelled") {
+                        return Err(WebStoreError::InvalidInput(format!(
+                            "unsupported schedule status: {normalized}"
+                        )));
+                    }
+                    if current.status == "cancelled" && normalized != "cancelled" {
+                        return Err(WebStoreError::InvalidInput(
+                            "cancelled schedules cannot be resumed".to_string(),
+                        ));
+                    }
+                    normalized
+                }
+                None => current.status,
+            };
+            let misfire_policy = match patch.misfire_policy {
+                Some(p) => {
+                    let normalized = p.trim().to_ascii_lowercase();
+                    if !matches!(normalized.as_str(), "fire_once" | "skip" | "catch_up") {
+                        return Err(WebStoreError::InvalidInput(format!(
+                            "unsupported misfire policy: {normalized}"
+                        )));
+                    }
+                    normalized
+                }
+                None => current.misfire_policy,
+            };
+            let next_run_at = match patch.next_run_at {
+                Some(v) => v,
+                None => current.next_run_at,
+            };
+            let last_run_at = match patch.last_run_at {
+                Some(v) => v,
+                None => current.last_run_at,
+            };
+
+            let revision = current.revision + 1;
+            let now = Utc::now();
+            let now_str = now.to_rfc3339();
+            guard
+                .execute(
+                    "UPDATE schedules
+                     SET name = ?1, expression = ?2, timezone = ?3, status = ?4,
+                         next_run_at = ?5, last_run_at = ?6, misfire_policy = ?7,
+                         revision = ?8, updated_at = ?9
+                     WHERE id = ?10 AND owner_key = ?11",
+                    vec![
+                        Value::Text(name.clone()),
+                        Value::Text(expression.clone()),
+                        Value::Text(timezone.clone()),
+                        Value::Text(status.clone()),
+                        opt_text_param(next_run_at.as_deref()),
+                        opt_text_param(last_run_at.as_deref()),
+                        Value::Text(misfire_policy.clone()),
+                        Value::Integer(revision as i64),
+                        Value::Text(now_str),
+                        Value::Text(schedule_id.to_string()),
+                        Value::Text(owner.key().to_string()),
+                    ],
+                )
+                .await?;
+
+            Ok(ScheduleRecord {
+                id: current.id,
+                owner_key: current.owner_key,
+                name,
+                target_mode: current.target_mode,
+                target_session_id: current.target_session_id,
+                project_id: current.project_id,
+                kind: current.kind,
+                expression,
+                timezone,
+                status,
+                next_run_at,
+                last_run_at,
+                misfire_policy,
+                revision,
+                created_at: current.created_at,
+                updated_at: now,
+            })
+        }
+        .await;
+
+        match res {
+            Ok(val) => {
+                guard.execute("COMMIT", ()).await?;
+                Ok(val)
+            }
+            Err(err) => {
+                let _ = guard.execute("ROLLBACK", ()).await;
+                Err(err)
+            }
+        }
+    }
+
+    pub async fn list_schedule_runs(
+        &self,
+        owner: &OwnerScope,
+        schedule_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ScheduleRunRecord>, WebStoreError> {
+        let limit = limit.clamp(1, 500) as i64;
+        let guard = self.conn.lock().await;
+        let mut rows = if let Some(sid) = schedule_id {
+            guard
+                .query(
+                    "SELECT id, owner_key, schedule_id, occurrence_key, status, attempt,
+                            started_at, finished_at, detail
+                     FROM schedule_runs
+                     WHERE owner_key = ?1 AND schedule_id = ?2
+                     ORDER BY started_at DESC
+                     LIMIT ?3",
+                    vec![
+                        Value::Text(owner.key().to_string()),
+                        Value::Text(sid.to_string()),
+                        Value::Integer(limit),
+                    ],
+                )
+                .await?
+        } else {
+            guard
+                .query(
+                    "SELECT id, owner_key, schedule_id, occurrence_key, status, attempt,
+                            started_at, finished_at, detail
+                     FROM schedule_runs
+                     WHERE owner_key = ?1
+                     ORDER BY started_at DESC
+                     LIMIT ?2",
+                    vec![Value::Text(owner.key().to_string()), Value::Integer(limit)],
+                )
+                .await?
+        };
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().await? {
+            out.push(row_to_schedule_run(&row)?);
+        }
+        Ok(out)
+    }
+
+    /// Updates the status of a schedule run record, setting `finished_at` on terminal states.
+    pub async fn update_schedule_run_status(
+        &self,
+        owner: &OwnerScope,
+        run_id: &str,
+        status: &str,
+        detail: Option<&str>,
+    ) -> Result<ScheduleRunRecord, WebStoreError> {
+        let status = status.trim().to_ascii_lowercase();
+        if !matches!(
+            status.as_str(),
+            "pending" | "running" | "completed" | "failed" | "cancelled" | "unknown"
+        ) {
+            return Err(WebStoreError::InvalidInput(format!(
+                "unsupported schedule run status: {status}"
+            )));
+        }
+        let redacted_detail = detail.map(redact_audit_text);
+        let is_terminal =
+            matches!(status.as_str(), "completed" | "failed" | "cancelled" | "unknown");
+        let now = Utc::now();
+        let now_str = now.to_rfc3339();
+        let finished_param = if is_terminal { Value::Text(now_str.clone()) } else { Value::Null };
+
+        let guard = self.conn.lock().await;
+        guard.execute("BEGIN IMMEDIATE", ()).await?;
+        let res = async {
+            let mut rows = guard
+                .query(
+                    "SELECT id, owner_key, schedule_id, occurrence_key, status, attempt,
+                            started_at, finished_at, detail
+                     FROM schedule_runs
+                     WHERE id = ?1 AND owner_key = ?2",
+                    vec![Value::Text(run_id.to_string()), Value::Text(owner.key().to_string())],
+                )
+                .await?;
+            let Some(row) = rows.next().await? else {
+                return Err(WebStoreError::NotFound(format!("schedule run {run_id}")));
+            };
+            let mut rec = row_to_schedule_run(&row)?;
+            drop(rows);
+
+            guard
+                .execute(
+                    "UPDATE schedule_runs
+                     SET status = ?1, finished_at = ?2, detail = ?3
+                     WHERE id = ?4 AND owner_key = ?5",
+                    vec![
+                        Value::Text(status.clone()),
+                        finished_param,
+                        opt_text_param(redacted_detail.as_deref()),
+                        Value::Text(run_id.to_string()),
+                        Value::Text(owner.key().to_string()),
+                    ],
+                )
+                .await?;
+
+            if status == "completed" {
+                let _ = guard
+                    .execute(
+                        "UPDATE schedules SET last_run_at = ?1, updated_at = ?1
+                         WHERE id = ?2 AND owner_key = ?3",
+                        vec![
+                            Value::Text(now_str),
+                            Value::Text(rec.schedule_id.clone()),
+                            Value::Text(owner.key().to_string()),
+                        ],
+                    )
+                    .await;
+            }
+
+            rec.status = status;
+            rec.finished_at = if is_terminal { Some(now) } else { None };
+            rec.detail = redacted_detail;
+            Ok(rec)
+        }
+        .await;
+
+        match res {
+            Ok(val) => {
+                guard.execute("COMMIT", ()).await?;
+                Ok(val)
+            }
+            Err(err) => {
+                let _ = guard.execute("ROLLBACK", ()).await;
+                Err(err)
+            }
+        }
+    }
+
+    /// Marks in-flight (`pending`/`running`) schedule runs as `unknown` after restart
+    /// rather than blindly replaying uncertain dispatches.
+    pub async fn recover_interrupted_schedule_runs(
+        &self,
+        owner: &OwnerScope,
+    ) -> Result<u64, WebStoreError> {
+        let now_str = Utc::now().to_rfc3339();
+        let detail = "interrupted before completion; manual review required";
+        let guard = self.conn.lock().await;
+        let changed = guard
+            .execute(
+                "UPDATE schedule_runs
+                 SET status = 'unknown', finished_at = ?1, detail = ?2
+                 WHERE owner_key = ?3 AND status IN ('pending', 'running')",
+                vec![
+                    Value::Text(now_str),
+                    Value::Text(detail.to_string()),
+                    Value::Text(owner.key().to_string()),
+                ],
+            )
+            .await?;
+        Ok(changed)
+    }
+
+    pub async fn get_delegation_intent(
+        &self,
+        owner: &OwnerScope,
+        intent_id: &str,
+    ) -> Result<Option<DelegationIntentRecord>, WebStoreError> {
+        let guard = self.conn.lock().await;
+        Self::get_delegation_intent_locked(&guard, owner, intent_id).await
+    }
+
+    async fn get_delegation_intent_locked(
+        guard: &Connection,
+        owner: &OwnerScope,
+        intent_id: &str,
+    ) -> Result<Option<DelegationIntentRecord>, WebStoreError> {
+        let mut rows = guard
+            .query(
+                "SELECT id, owner_key, request_id, parent_session_id, target_session_id,
+                        project_id, status, attempt, summary, created_at, updated_at
+                 FROM delegation_intents
+                 WHERE id = ?1 AND owner_key = ?2",
+                vec![Value::Text(intent_id.to_string()), Value::Text(owner.key().to_string())],
+            )
+            .await?;
+        let Some(row) = rows.next().await? else {
+            return Ok(None);
+        };
+        Ok(Some(row_to_delegation_intent(&row)?))
+    }
+
+    pub async fn list_delegation_intents(
+        &self,
+        owner: &OwnerScope,
+        parent_session_id: Option<&str>,
+        status: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<DelegationIntentRecord>, WebStoreError> {
+        let limit = limit.clamp(1, 500) as i64;
+        let guard = self.conn.lock().await;
+        let mut rows =
+            match (parent_session_id, status) {
+                (Some(pid), Some(st)) => guard
+                    .query(
+                        "SELECT id, owner_key, request_id, parent_session_id, target_session_id,
+                                project_id, status, attempt, summary, created_at, updated_at
+                         FROM delegation_intents
+                         WHERE owner_key = ?1 AND parent_session_id = ?2 AND status = ?3
+                         ORDER BY updated_at DESC
+                         LIMIT ?4",
+                        vec![
+                            Value::Text(owner.key().to_string()),
+                            Value::Text(pid.to_string()),
+                            Value::Text(st.to_string()),
+                            Value::Integer(limit),
+                        ],
+                    )
+                    .await?,
+                (Some(pid), None) => guard
+                    .query(
+                        "SELECT id, owner_key, request_id, parent_session_id, target_session_id,
+                                project_id, status, attempt, summary, created_at, updated_at
+                         FROM delegation_intents
+                         WHERE owner_key = ?1 AND parent_session_id = ?2
+                         ORDER BY updated_at DESC
+                         LIMIT ?3",
+                        vec![
+                            Value::Text(owner.key().to_string()),
+                            Value::Text(pid.to_string()),
+                            Value::Integer(limit),
+                        ],
+                    )
+                    .await?,
+                (None, Some(st)) => guard
+                    .query(
+                        "SELECT id, owner_key, request_id, parent_session_id, target_session_id,
+                                project_id, status, attempt, summary, created_at, updated_at
+                         FROM delegation_intents
+                         WHERE owner_key = ?1 AND status = ?2
+                         ORDER BY updated_at DESC
+                         LIMIT ?3",
+                        vec![
+                            Value::Text(owner.key().to_string()),
+                            Value::Text(st.to_string()),
+                            Value::Integer(limit),
+                        ],
+                    )
+                    .await?,
+                (None, None) => guard
+                    .query(
+                        "SELECT id, owner_key, request_id, parent_session_id, target_session_id,
+                                project_id, status, attempt, summary, created_at, updated_at
+                         FROM delegation_intents
+                         WHERE owner_key = ?1
+                         ORDER BY updated_at DESC
+                         LIMIT ?2",
+                        vec![Value::Text(owner.key().to_string()), Value::Integer(limit)],
+                    )
+                    .await?,
+            };
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().await? {
+            out.push(row_to_delegation_intent(&row)?);
+        }
+        Ok(out)
+    }
+
+    /// Transitions a delegation intent status. Cancellation only succeeds for `queued` work;
+    /// terminal states (`completed`, `failed`, `cancelled`) cannot be overwritten.
+    pub async fn update_delegation_intent_status(
+        &self,
+        owner: &OwnerScope,
+        intent_id: &str,
+        status: &str,
+        target_session_id: Option<&str>,
+        summary: Option<&str>,
+    ) -> Result<DelegationIntentRecord, WebStoreError> {
+        let next = status.trim().to_ascii_lowercase();
+        if !matches!(
+            next.as_str(),
+            "queued" | "running" | "completed" | "failed" | "cancelled" | "unknown"
+        ) {
+            return Err(WebStoreError::InvalidInput(format!(
+                "unsupported delegation status: {next}"
+            )));
+        }
+        let redacted_summary = summary.map(redact_audit_text);
+        let guard = self.conn.lock().await;
+        guard.execute("BEGIN IMMEDIATE", ()).await?;
+        let res = async {
+            let mut rec = Self::get_delegation_intent_locked(&guard, owner, intent_id)
+                .await?
+                .ok_or_else(|| WebStoreError::NotFound(format!("delegation {intent_id}")))?;
+
+            if matches!(rec.status.as_str(), "completed" | "failed" | "cancelled") {
+                return Err(WebStoreError::InvalidInput(format!(
+                    "delegation {intent_id} is already in terminal state '{}'",
+                    rec.status
+                )));
+            }
+            if next == "cancelled" && rec.status != "queued" {
+                return Err(WebStoreError::InvalidInput(format!(
+                    "only queued delegations can be cancelled directly (current state '{}')",
+                    rec.status
+                )));
+            }
+
+            let now = Utc::now();
+            let now_str = now.to_rfc3339();
+            let new_target =
+                target_session_id.map(str::to_string).or(rec.target_session_id.clone());
+            let new_summary = redacted_summary.or(rec.summary.clone());
+
+            guard
+                .execute(
+                    "UPDATE delegation_intents
+                     SET status = ?1, target_session_id = ?2, summary = ?3, updated_at = ?4
+                     WHERE id = ?5 AND owner_key = ?6",
+                    vec![
+                        Value::Text(next.clone()),
+                        opt_text_param(new_target.as_deref()),
+                        opt_text_param(new_summary.as_deref()),
+                        Value::Text(now_str),
+                        Value::Text(intent_id.to_string()),
+                        Value::Text(owner.key().to_string()),
+                    ],
+                )
+                .await?;
+
+            rec.status = next;
+            rec.target_session_id = new_target;
+            rec.summary = new_summary;
+            rec.updated_at = now;
+            Ok(rec)
+        }
+        .await;
+
+        match res {
+            Ok(val) => {
+                guard.execute("COMMIT", ()).await?;
+                Ok(val)
+            }
+            Err(err) => {
+                let _ = guard.execute("ROLLBACK", ()).await;
+                Err(err)
+            }
+        }
+    }
+
+    /// Creates a linked retry attempt for a failed, cancelled, or unknown delegation intent,
+    /// deduplicated by `(owner, new_request_id)`.
+    pub async fn retry_delegation_intent(
+        &self,
+        owner: &OwnerScope,
+        intent_id: &str,
+        new_request_id: &str,
+    ) -> Result<(DelegationIntentRecord, bool), WebStoreError> {
+        let req_id = new_request_id.trim();
+        if req_id.is_empty() {
+            return Err(WebStoreError::InvalidInput("requestId is required".to_string()));
+        }
+        let guard = self.conn.lock().await;
+        guard.execute("BEGIN IMMEDIATE", ()).await?;
+        let res = async {
+            let prior = Self::get_delegation_intent_locked(&guard, owner, intent_id)
+                .await?
+                .ok_or_else(|| WebStoreError::NotFound(format!("delegation {intent_id}")))?;
+            if matches!(prior.status.as_str(), "queued" | "running") {
+                return Err(WebStoreError::InvalidInput(format!(
+                    "cannot retry delegation in active state '{}'",
+                    prior.status
+                )));
+            }
+
+            let mut existing = guard
+                .query(
+                    "SELECT id, owner_key, request_id, parent_session_id, target_session_id,
+                            project_id, status, attempt, summary, created_at, updated_at
+                     FROM delegation_intents
+                     WHERE owner_key = ?1 AND request_id = ?2",
+                    vec![Value::Text(owner.key().to_string()), Value::Text(req_id.to_string())],
+                )
+                .await?;
+            if let Some(row) = existing.next().await? {
+                return Ok((row_to_delegation_intent(&row)?, false));
+            }
+            drop(existing);
+
+            let id = format!("del-{}", Uuid::new_v4().simple());
+            let attempt = prior.attempt + 1;
+            let now = Utc::now();
+            let now_str = now.to_rfc3339();
+            let summary = prior
+                .summary
+                .as_deref()
+                .map(|s| redact_audit_text(&format!("retry of {}: {s}", prior.id)))
+                .or_else(|| Some(format!("retry of {}", prior.id)));
+
+            guard
+                .execute(
+                    "INSERT INTO delegation_intents (
+                        id, owner_key, request_id, parent_session_id, target_session_id,
+                        project_id, status, attempt, summary, created_at, updated_at
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'queued', ?7, ?8, ?9, ?9)",
+                    vec![
+                        Value::Text(id.clone()),
+                        Value::Text(owner.key().to_string()),
+                        Value::Text(req_id.to_string()),
+                        Value::Text(prior.parent_session_id.clone()),
+                        opt_text_param(prior.target_session_id.as_deref()),
+                        opt_text_param(prior.project_id.as_deref()),
+                        Value::Integer(attempt as i64),
+                        opt_text_param(summary.as_deref()),
+                        Value::Text(now_str),
+                    ],
+                )
+                .await?;
+
+            Ok((
+                DelegationIntentRecord {
+                    id,
+                    owner_key: owner.key().to_string(),
+                    request_id: req_id.to_string(),
+                    parent_session_id: prior.parent_session_id,
+                    target_session_id: prior.target_session_id,
+                    project_id: prior.project_id,
+                    status: "queued".to_string(),
+                    attempt,
+                    summary,
+                    created_at: now,
+                    updated_at: now,
+                },
+                true,
+            ))
+        }
+        .await;
+
+        match res {
+            Ok(val) => {
+                guard.execute("COMMIT", ()).await?;
+                Ok(val)
+            }
+            Err(err) => {
+                let _ = guard.execute("ROLLBACK", ()).await;
+                Err(err)
+            }
+        }
+    }
+
     // -----------------------------------------------------------------------
     // Activity & Usage Events (Batch 05 boundary)
     // -----------------------------------------------------------------------
@@ -1549,6 +2202,27 @@ fn row_to_session_meta(row: &turso::Row) -> Result<SessionMetaRecord, WebStoreEr
         tags,
         revision: val_i64(row.get_value(8)?).max(0) as u64,
         updated_at: parse_ts(&val_text(row.get_value(9)?)),
+    })
+}
+
+fn row_to_schedule(row: &turso::Row) -> Result<ScheduleRecord, WebStoreError> {
+    Ok(ScheduleRecord {
+        id: val_text(row.get_value(0)?),
+        owner_key: val_text(row.get_value(1)?),
+        name: val_text(row.get_value(2)?),
+        target_mode: val_text(row.get_value(3)?),
+        target_session_id: val_opt_text(row.get_value(4)?),
+        project_id: val_opt_text(row.get_value(5)?),
+        kind: val_text(row.get_value(6)?),
+        expression: val_text(row.get_value(7)?),
+        timezone: val_text(row.get_value(8)?),
+        status: val_text(row.get_value(9)?),
+        next_run_at: val_opt_text(row.get_value(10)?),
+        last_run_at: val_opt_text(row.get_value(11)?),
+        misfire_policy: val_text(row.get_value(12)?),
+        revision: val_i64(row.get_value(13)?).max(0) as u64,
+        created_at: parse_ts(&val_text(row.get_value(14)?)),
+        updated_at: parse_ts(&val_text(row.get_value(15)?)),
     })
 }
 
@@ -1836,5 +2510,146 @@ mod tests {
         assert!(outcomes[0].ok);
         assert!(!outcomes[1].ok);
         assert!(outcomes[2].ok);
+    }
+    #[tokio::test]
+    async fn schedule_lifecycle_conflict_and_restart_recovery() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = WebStore::open_at_data_root(tmp.path()).await.unwrap();
+        let alice = OwnerScope::from_authenticated(Some("alice")).unwrap();
+        let bob = OwnerScope::from_authenticated(Some("bob")).unwrap();
+
+        let sched = store
+            .create_schedule(
+                &alice,
+                CreateScheduleInput {
+                    name: "Nightly audit".to_string(),
+                    target_mode: "existing_session".to_string(),
+                    target_session_id: Some("sess-1".to_string()),
+                    project_id: None,
+                    kind: "interval".to_string(),
+                    expression: "3600s".to_string(),
+                    timezone: "UTC".to_string(),
+                    next_run_at: Some("2026-12-20T00:00:00Z".to_string()),
+                    misfire_policy: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(sched.revision, 1);
+
+        // Bob cannot modify Alice's schedule.
+        let bob_err = store
+            .update_schedule(
+                &bob,
+                &sched.id,
+                UpdateScheduleInput { status: Some("paused".to_string()), ..Default::default() },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(bob_err, WebStoreError::NotFound(_)));
+
+        // Pause -> conflict on stale revision -> resume -> cancel.
+        let paused = store
+            .update_schedule(
+                &alice,
+                &sched.id,
+                UpdateScheduleInput {
+                    expected_revision: Some(1),
+                    status: Some("paused".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(paused.status, "paused");
+        assert_eq!(paused.revision, 2);
+
+        let conflict = store
+            .update_schedule(
+                &alice,
+                &sched.id,
+                UpdateScheduleInput {
+                    expected_revision: Some(1),
+                    status: Some("running".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            conflict,
+            WebStoreError::Conflict { expected_revision: 1, current_revision: 2 }
+        ));
+
+        // Record an in-flight run and recover it as `unknown` after restart.
+        let (run, inserted) = store
+            .record_schedule_run_intent(&alice, &sched.id, "2026-12-20T00:00:00Z")
+            .await
+            .unwrap();
+        assert!(inserted);
+        assert_eq!(run.status, "pending");
+
+        let recovered = store.recover_interrupted_schedule_runs(&alice).await.unwrap();
+        assert_eq!(recovered, 1);
+
+        let runs = store.list_schedule_runs(&alice, Some(&sched.id), 10).await.unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].status, "unknown");
+        assert!(runs[0].finished_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn delegation_cancel_and_retry_enforces_lifecycle_rules() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = WebStore::open_at_data_root(tmp.path()).await.unwrap();
+        let alice = OwnerScope::from_authenticated(Some("alice")).unwrap();
+
+        let (del, inserted) = store
+            .record_delegation_intent(
+                &alice,
+                "req-del-1",
+                "sess-parent",
+                Some("sess-child"),
+                None,
+                Some("run tests"),
+            )
+            .await
+            .unwrap();
+        assert!(inserted);
+        assert_eq!(del.status, "queued");
+
+        // Cannot retry while still queued.
+        let active_err =
+            store.retry_delegation_intent(&alice, &del.id, "req-del-2").await.unwrap_err();
+        assert!(matches!(active_err, WebStoreError::InvalidInput(_)));
+
+        // Cancel queued work -> succeeds.
+        let cancelled = store
+            .update_delegation_intent_status(
+                &alice,
+                &del.id,
+                "cancelled",
+                None,
+                Some("user cancelled"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cancelled.status, "cancelled");
+
+        // Retry creates linked attempt 2 with idempotency protection.
+        let (retry1, inserted1) =
+            store.retry_delegation_intent(&alice, &del.id, "req-del-2").await.unwrap();
+        assert!(inserted1);
+        assert_eq!(retry1.attempt, 2);
+        assert_eq!(retry1.status, "queued");
+
+        let (retry2, inserted2) =
+            store.retry_delegation_intent(&alice, &del.id, "req-del-2").await.unwrap();
+        assert!(!inserted2);
+        assert_eq!(retry2.id, retry1.id);
+
+        let all =
+            store.list_delegation_intents(&alice, Some("sess-parent"), None, 10).await.unwrap();
+        assert_eq!(all.len(), 2);
     }
 }

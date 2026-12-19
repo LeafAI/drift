@@ -19,8 +19,8 @@ use std::sync::{Arc, OnceLock};
 
 use agent_client_protocol::{Dispatch, Error as AcpError, UntypedMessage};
 use drift_web::store::{
-    OwnerScope, SaveOwnerSettingsInput, UpsertSessionMetaInput, WEB_SCHEMA_VERSION, WebStore,
-    WebStoreError,
+    CreateScheduleInput, OwnerScope, SaveOwnerSettingsInput, UpdateScheduleInput,
+    UpsertSessionMetaInput, WEB_SCHEMA_VERSION, WebStore, WebStoreError,
 };
 use serde::Deserialize;
 use tokio::sync::Mutex;
@@ -36,6 +36,17 @@ pub(crate) const WORKSPACE_SESSION_META_UPDATE_METHOD: &str = "workspace/session
 pub(crate) const WORKSPACE_SESSION_META_BULK_ARCHIVE_METHOD: &str =
     "workspace/session_meta_bulk_archive";
 pub(crate) const WORKSPACE_ACTIVITY_LIST_METHOD: &str = "workspace/activity_list";
+pub(crate) const WORKSPACE_SCHEDULE_LIST_METHOD: &str = "workspace/schedule_list";
+pub(crate) const WORKSPACE_SCHEDULE_CREATE_METHOD: &str = "workspace/schedule_create";
+pub(crate) const WORKSPACE_SCHEDULE_UPDATE_METHOD: &str = "workspace/schedule_update";
+pub(crate) const WORKSPACE_SCHEDULE_TRIGGER_METHOD: &str = "workspace/schedule_trigger";
+pub(crate) const WORKSPACE_SCHEDULE_RUNS_LIST_METHOD: &str = "workspace/schedule_runs_list";
+pub(crate) const WORKSPACE_SCHEDULE_RECOVER_METHOD: &str = "workspace/schedule_recover";
+pub(crate) const WORKSPACE_DELEGATION_LIST_METHOD: &str = "workspace/delegation_list";
+pub(crate) const WORKSPACE_DELEGATION_CREATE_METHOD: &str = "workspace/delegation_create";
+pub(crate) const WORKSPACE_DELEGATION_UPDATE_STATUS_METHOD: &str =
+    "workspace/delegation_update_status";
+pub(crate) const WORKSPACE_DELEGATION_RETRY_METHOD: &str = "workspace/delegation_retry";
 
 const DEFAULT_SESSION_META_LIMIT: usize = 100;
 const DEFAULT_ACTIVITY_LIMIT: usize = 100;
@@ -106,6 +117,111 @@ struct ActivityListParams {
     include_usage_summary: bool,
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ScheduleListParams {
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ScheduleCreateParams {
+    name: String,
+    target_mode: String,
+    #[serde(default)]
+    target_session_id: Option<String>,
+    #[serde(default)]
+    project_id: Option<String>,
+    kind: String,
+    expression: String,
+    timezone: String,
+    #[serde(default)]
+    next_run_at: Option<String>,
+    #[serde(default)]
+    misfire_policy: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ScheduleUpdateParams {
+    id: String,
+    #[serde(default)]
+    expected_revision: Option<u64>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    expression: Option<String>,
+    #[serde(default)]
+    timezone: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    next_run_at: Option<Option<String>>,
+    #[serde(default)]
+    last_run_at: Option<Option<String>>,
+    #[serde(default)]
+    misfire_policy: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ScheduleTriggerParams {
+    schedule_id: String,
+    occurrence_key: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ScheduleRunsListParams {
+    #[serde(default)]
+    schedule_id: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DelegationListParams {
+    #[serde(default)]
+    parent_session_id: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DelegationCreateParams {
+    request_id: String,
+    parent_session_id: String,
+    #[serde(default)]
+    target_session_id: Option<String>,
+    #[serde(default)]
+    project_id: Option<String>,
+    #[serde(default)]
+    summary: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DelegationUpdateStatusParams {
+    id: String,
+    status: String,
+    #[serde(default)]
+    target_session_id: Option<String>,
+    #[serde(default)]
+    summary: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DelegationRetryParams {
+    id: String,
+    request_id: String,
+}
+
 pub(crate) fn is_workspace_store_method(method: &str) -> bool {
     matches!(
         method,
@@ -116,6 +232,16 @@ pub(crate) fn is_workspace_store_method(method: &str) -> bool {
             | WORKSPACE_SESSION_META_UPDATE_METHOD
             | WORKSPACE_SESSION_META_BULK_ARCHIVE_METHOD
             | WORKSPACE_ACTIVITY_LIST_METHOD
+            | WORKSPACE_SCHEDULE_LIST_METHOD
+            | WORKSPACE_SCHEDULE_CREATE_METHOD
+            | WORKSPACE_SCHEDULE_UPDATE_METHOD
+            | WORKSPACE_SCHEDULE_TRIGGER_METHOD
+            | WORKSPACE_SCHEDULE_RUNS_LIST_METHOD
+            | WORKSPACE_SCHEDULE_RECOVER_METHOD
+            | WORKSPACE_DELEGATION_LIST_METHOD
+            | WORKSPACE_DELEGATION_CREATE_METHOD
+            | WORKSPACE_DELEGATION_UPDATE_STATUS_METHOD
+            | WORKSPACE_DELEGATION_RETRY_METHOD
     )
 }
 
@@ -150,6 +276,22 @@ pub(crate) async fn handle_dispatch(
             handle_session_meta_bulk_archive(state, request, &owner).await
         }
         WORKSPACE_ACTIVITY_LIST_METHOD => handle_activity_list(state, request, &owner).await,
+        WORKSPACE_SCHEDULE_LIST_METHOD => handle_schedule_list(state, request, &owner).await,
+        WORKSPACE_SCHEDULE_CREATE_METHOD => handle_schedule_create(state, request, &owner).await,
+        WORKSPACE_SCHEDULE_UPDATE_METHOD => handle_schedule_update(state, request, &owner).await,
+        WORKSPACE_SCHEDULE_TRIGGER_METHOD => handle_schedule_trigger(state, request, &owner).await,
+        WORKSPACE_SCHEDULE_RUNS_LIST_METHOD => {
+            handle_schedule_runs_list(state, request, &owner).await
+        }
+        WORKSPACE_SCHEDULE_RECOVER_METHOD => handle_schedule_recover(state, &owner).await,
+        WORKSPACE_DELEGATION_LIST_METHOD => handle_delegation_list(state, request, &owner).await,
+        WORKSPACE_DELEGATION_CREATE_METHOD => {
+            handle_delegation_create(state, request, &owner).await
+        }
+        WORKSPACE_DELEGATION_UPDATE_STATUS_METHOD => {
+            handle_delegation_update_status(state, request, &owner).await
+        }
+        WORKSPACE_DELEGATION_RETRY_METHOD => handle_delegation_retry(state, request, &owner).await,
         _ => return false,
     };
 
@@ -233,6 +375,16 @@ async fn handle_capabilities(owner: &OwnerScope) -> Result<serde_json::Value, Ac
             WORKSPACE_SESSION_META_UPDATE_METHOD,
             WORKSPACE_SESSION_META_BULK_ARCHIVE_METHOD,
             WORKSPACE_ACTIVITY_LIST_METHOD,
+            WORKSPACE_SCHEDULE_LIST_METHOD,
+            WORKSPACE_SCHEDULE_CREATE_METHOD,
+            WORKSPACE_SCHEDULE_UPDATE_METHOD,
+            WORKSPACE_SCHEDULE_TRIGGER_METHOD,
+            WORKSPACE_SCHEDULE_RUNS_LIST_METHOD,
+            WORKSPACE_SCHEDULE_RECOVER_METHOD,
+            WORKSPACE_DELEGATION_LIST_METHOD,
+            WORKSPACE_DELEGATION_CREATE_METHOD,
+            WORKSPACE_DELEGATION_UPDATE_STATUS_METHOD,
+            WORKSPACE_DELEGATION_RETRY_METHOD,
         ],
     }))
 }
@@ -426,5 +578,318 @@ async fn handle_activity_list(
     Ok(serde_json::json!({
         "items": items,
         "usage": usage,
+    }))
+}
+
+async fn handle_schedule_list(
+    state: &ServerState,
+    request: UntypedMessage,
+    owner: &OwnerScope,
+) -> Result<serde_json::Value, AcpError> {
+    let params: ScheduleListParams = if request.params().is_null() {
+        ScheduleListParams::default()
+    } else {
+        serde_json::from_value(request.params().clone())
+            .map_err(|e| AcpError::invalid_params().data(format!("invalid params: {e}")))?
+    };
+    let store = web_store(state).await?;
+    let items =
+        store.list_schedules(owner, params.limit.unwrap_or(100)).await.map_err(map_store_error)?;
+    Ok(serde_json::json!({ "items": items }))
+}
+
+async fn handle_schedule_create(
+    state: &ServerState,
+    request: UntypedMessage,
+    owner: &OwnerScope,
+) -> Result<serde_json::Value, AcpError> {
+    let params: ScheduleCreateParams = serde_json::from_value(request.params().clone())
+        .map_err(|e| AcpError::invalid_params().data(format!("invalid params: {e}")))?;
+    let store = web_store(state).await?;
+    let created = store
+        .create_schedule(
+            owner,
+            CreateScheduleInput {
+                name: params.name,
+                target_mode: params.target_mode,
+                target_session_id: params.target_session_id,
+                project_id: params.project_id,
+                kind: params.kind,
+                expression: params.expression,
+                timezone: params.timezone,
+                next_run_at: params.next_run_at,
+                misfire_policy: params.misfire_policy,
+            },
+        )
+        .await
+        .map_err(map_store_error)?;
+    let _ = store
+        .record_activity_event(
+            owner,
+            "schedule.created",
+            Some(&created.id),
+            &format!("Created schedule {}", created.name),
+            None,
+            None,
+            None,
+        )
+        .await;
+    info!(owner = owner.key(), schedule_id = created.id, "workspace/schedule_create succeeded");
+    serde_json::to_value(created).map_err(|e| AcpError::internal_error().data(e.to_string()))
+}
+
+async fn handle_schedule_update(
+    state: &ServerState,
+    request: UntypedMessage,
+    owner: &OwnerScope,
+) -> Result<serde_json::Value, AcpError> {
+    let params: ScheduleUpdateParams = serde_json::from_value(request.params().clone())
+        .map_err(|e| AcpError::invalid_params().data(format!("invalid params: {e}")))?;
+    let store = web_store(state).await?;
+    let updated = store
+        .update_schedule(
+            owner,
+            &params.id,
+            UpdateScheduleInput {
+                expected_revision: params.expected_revision,
+                name: params.name,
+                expression: params.expression,
+                timezone: params.timezone,
+                status: params.status,
+                next_run_at: params.next_run_at,
+                last_run_at: params.last_run_at,
+                misfire_policy: params.misfire_policy,
+            },
+        )
+        .await
+        .map_err(map_store_error)?;
+    let _ = store
+        .record_activity_event(
+            owner,
+            "schedule.updated",
+            Some(&updated.id),
+            &format!(
+                "Updated schedule {} (status {}, revision {})",
+                updated.name, updated.status, updated.revision
+            ),
+            None,
+            None,
+            None,
+        )
+        .await;
+    info!(
+        owner = owner.key(),
+        schedule_id = updated.id,
+        status = updated.status,
+        revision = updated.revision,
+        "workspace/schedule_update succeeded"
+    );
+    serde_json::to_value(updated).map_err(|e| AcpError::internal_error().data(e.to_string()))
+}
+
+async fn handle_schedule_trigger(
+    state: &ServerState,
+    request: UntypedMessage,
+    owner: &OwnerScope,
+) -> Result<serde_json::Value, AcpError> {
+    let params: ScheduleTriggerParams = serde_json::from_value(request.params().clone())
+        .map_err(|e| AcpError::invalid_params().data(format!("invalid params: {e}")))?;
+    let store = web_store(state).await?;
+    let (run, inserted) = store
+        .record_schedule_run_intent(owner, &params.schedule_id, &params.occurrence_key)
+        .await
+        .map_err(map_store_error)?;
+    if inserted {
+        let _ = store
+            .record_activity_event(
+                owner,
+                "schedule.triggered",
+                Some(&run.schedule_id),
+                &format!(
+                    "Recorded schedule run intent {} for occurrence {}",
+                    run.id, run.occurrence_key
+                ),
+                None,
+                None,
+                None,
+            )
+            .await;
+    }
+    Ok(serde_json::json!({
+        "run": run,
+        "inserted": inserted,
+    }))
+}
+
+async fn handle_schedule_runs_list(
+    state: &ServerState,
+    request: UntypedMessage,
+    owner: &OwnerScope,
+) -> Result<serde_json::Value, AcpError> {
+    let params: ScheduleRunsListParams = if request.params().is_null() {
+        ScheduleRunsListParams::default()
+    } else {
+        serde_json::from_value(request.params().clone())
+            .map_err(|e| AcpError::invalid_params().data(format!("invalid params: {e}")))?
+    };
+    let store = web_store(state).await?;
+    let items = store
+        .list_schedule_runs(owner, params.schedule_id.as_deref(), params.limit.unwrap_or(100))
+        .await
+        .map_err(map_store_error)?;
+    Ok(serde_json::json!({ "items": items }))
+}
+
+async fn handle_schedule_recover(
+    state: &ServerState,
+    owner: &OwnerScope,
+) -> Result<serde_json::Value, AcpError> {
+    let store = web_store(state).await?;
+    let recovered =
+        store.recover_interrupted_schedule_runs(owner).await.map_err(map_store_error)?;
+    if recovered > 0 {
+        let _ = store
+            .record_activity_event(
+                owner,
+                "schedule.recovered",
+                None,
+                &format!("Marked {recovered} interrupted schedule runs as unknown"),
+                None,
+                None,
+                None,
+            )
+            .await;
+    }
+    Ok(serde_json::json!({ "recoveredUnknown": recovered }))
+}
+
+async fn handle_delegation_list(
+    state: &ServerState,
+    request: UntypedMessage,
+    owner: &OwnerScope,
+) -> Result<serde_json::Value, AcpError> {
+    let params: DelegationListParams = if request.params().is_null() {
+        DelegationListParams::default()
+    } else {
+        serde_json::from_value(request.params().clone())
+            .map_err(|e| AcpError::invalid_params().data(format!("invalid params: {e}")))?
+    };
+    let store = web_store(state).await?;
+    let items = store
+        .list_delegation_intents(
+            owner,
+            params.parent_session_id.as_deref(),
+            params.status.as_deref(),
+            params.limit.unwrap_or(100),
+        )
+        .await
+        .map_err(map_store_error)?;
+    Ok(serde_json::json!({ "items": items }))
+}
+
+async fn handle_delegation_create(
+    state: &ServerState,
+    request: UntypedMessage,
+    owner: &OwnerScope,
+) -> Result<serde_json::Value, AcpError> {
+    let params: DelegationCreateParams = serde_json::from_value(request.params().clone())
+        .map_err(|e| AcpError::invalid_params().data(format!("invalid params: {e}")))?;
+    let store = web_store(state).await?;
+    let (intent, inserted) = store
+        .record_delegation_intent(
+            owner,
+            &params.request_id,
+            &params.parent_session_id,
+            params.target_session_id.as_deref(),
+            params.project_id.as_deref(),
+            params.summary.as_deref(),
+        )
+        .await
+        .map_err(map_store_error)?;
+    if inserted {
+        let _ = store
+            .record_activity_event(
+                owner,
+                "delegation.created",
+                Some(&intent.id),
+                &format!(
+                    "Queued delegation intent {} for parent {}",
+                    intent.id, intent.parent_session_id
+                ),
+                None,
+                None,
+                None,
+            )
+            .await;
+    }
+    Ok(serde_json::json!({
+        "intent": intent,
+        "inserted": inserted,
+    }))
+}
+
+async fn handle_delegation_update_status(
+    state: &ServerState,
+    request: UntypedMessage,
+    owner: &OwnerScope,
+) -> Result<serde_json::Value, AcpError> {
+    let params: DelegationUpdateStatusParams = serde_json::from_value(request.params().clone())
+        .map_err(|e| AcpError::invalid_params().data(format!("invalid params: {e}")))?;
+    let store = web_store(state).await?;
+    let updated = store
+        .update_delegation_intent_status(
+            owner,
+            &params.id,
+            &params.status,
+            params.target_session_id.as_deref(),
+            params.summary.as_deref(),
+        )
+        .await
+        .map_err(map_store_error)?;
+    let _ = store
+        .record_activity_event(
+            owner,
+            "delegation.updated",
+            Some(&updated.id),
+            &format!("Delegation {} transitioned to {}", updated.id, updated.status),
+            None,
+            None,
+            None,
+        )
+        .await;
+    serde_json::to_value(updated).map_err(|e| AcpError::internal_error().data(e.to_string()))
+}
+
+async fn handle_delegation_retry(
+    state: &ServerState,
+    request: UntypedMessage,
+    owner: &OwnerScope,
+) -> Result<serde_json::Value, AcpError> {
+    let params: DelegationRetryParams = serde_json::from_value(request.params().clone())
+        .map_err(|e| AcpError::invalid_params().data(format!("invalid params: {e}")))?;
+    let store = web_store(state).await?;
+    let (intent, inserted) = store
+        .retry_delegation_intent(owner, &params.id, &params.request_id)
+        .await
+        .map_err(map_store_error)?;
+    if inserted {
+        let _ = store
+            .record_activity_event(
+                owner,
+                "delegation.retried",
+                Some(&intent.id),
+                &format!(
+                    "Queued retry attempt {} for delegation {} (from {})",
+                    intent.attempt, intent.id, params.id
+                ),
+                None,
+                None,
+                None,
+            )
+            .await;
+    }
+    Ok(serde_json::json!({
+        "intent": intent,
+        "inserted": inserted,
     }))
 }

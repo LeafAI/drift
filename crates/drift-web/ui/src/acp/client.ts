@@ -680,6 +680,93 @@ export class AcpClient {
     });
   }
 
+  async listWorkspaceSchedules(limit = 100): Promise<unknown[]> {
+    const r = await this.rpc.request("workspace/schedule_list", { limit });
+    if (!isRecord(r) || !Array.isArray(r.items)) throw new Error("malformed workspace/schedule_list response");
+    return r.items;
+  }
+
+  async createWorkspaceSchedule(input: {
+    name: string;
+    targetMode: string;
+    targetSessionId?: string | null;
+    projectId?: string | null;
+    kind: string;
+    expression: string;
+    timezone: string;
+    nextRunAt?: string | null;
+    misfirePolicy?: string;
+  }): Promise<unknown> {
+    return this.rpc.request("workspace/schedule_create", input);
+  }
+
+  async updateWorkspaceSchedule(input: {
+    id: string;
+    expectedRevision?: number;
+    name?: string;
+    expression?: string;
+    timezone?: string;
+    status?: "running" | "paused" | "cancelled";
+    nextRunAt?: string | null;
+    lastRunAt?: string | null;
+    misfirePolicy?: "fire_once" | "skip" | "catch_up";
+  }): Promise<unknown> {
+    return this.rpc.request("workspace/schedule_update", input);
+  }
+
+  async triggerWorkspaceSchedule(scheduleId: string, occurrenceKey: string): Promise<unknown> {
+    return this.rpc.request("workspace/schedule_trigger", { scheduleId, occurrenceKey });
+  }
+
+  async listWorkspaceScheduleRuns(scheduleId?: string, limit = 100): Promise<unknown[]> {
+    const params: Record<string, unknown> = { limit };
+    if (scheduleId) params.scheduleId = scheduleId;
+    const r = await this.rpc.request("workspace/schedule_runs_list", params);
+    if (!isRecord(r) || !Array.isArray(r.items)) throw new Error("malformed workspace/schedule_runs_list response");
+    return r.items;
+  }
+
+  async recoverWorkspaceScheduleRuns(): Promise<{ recoveredUnknown: number }> {
+    const r = await this.rpc.request("workspace/schedule_recover", {});
+    if (!isRecord(r) || typeof r.recoveredUnknown !== "number") {
+      throw new Error("malformed workspace/schedule_recover response");
+    }
+    return { recoveredUnknown: r.recoveredUnknown };
+  }
+
+  async listWorkspaceDelegations(filter?: {
+    parentSessionId?: string;
+    status?: string;
+    limit?: number;
+  }): Promise<unknown[]> {
+    const r = await this.rpc.request("workspace/delegation_list", filter ?? {});
+    if (!isRecord(r) || !Array.isArray(r.items)) throw new Error("malformed workspace/delegation_list response");
+    return r.items;
+  }
+
+  async createWorkspaceDelegation(input: {
+    requestId: string;
+    parentSessionId: string;
+    targetSessionId?: string | null;
+    projectId?: string | null;
+    summary?: string | null;
+  }): Promise<unknown> {
+    return this.rpc.request("workspace/delegation_create", input);
+  }
+
+  async updateWorkspaceDelegationStatus(input: {
+    id: string;
+    status: "queued" | "running" | "completed" | "failed" | "cancelled" | "unknown";
+    targetSessionId?: string | null;
+    summary?: string | null;
+  }): Promise<unknown> {
+    return this.rpc.request("workspace/delegation_update_status", input);
+  }
+
+  async retryWorkspaceDelegation(id: string, requestId: string): Promise<unknown> {
+    return this.rpc.request("workspace/delegation_retry", { id, requestId });
+  }
+
   async getPlan(sessionId: string): Promise<PlanItem[]> {
     const r = await this.rpc.request("session/plan", { sessionId });
     if (!isRecord(r)) throw new Error("malformed session/plan response");
