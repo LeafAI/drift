@@ -6,6 +6,8 @@ import type { SessionDelegationGroup } from "../diff/session-tables";
 
 export interface OverviewMetrics {
   readonly projectsCount: number;
+  readonly archivedProjectsCount: number;
+  readonly discoveredFoldersCount: number;
   readonly activeSessionsCount: number;
   readonly pendingApprovalsCount: number;
   readonly scheduledTimersCount: number;
@@ -32,7 +34,10 @@ export function computeOverviewMetrics(input: {
   staleThresholdMs?: number;
 }): OverviewMetrics {
   const activeRegistered = input.registeredProjects.filter((p) => !p.archived).length;
-  const projectsCount = activeRegistered > 0 ? activeRegistered : input.sessionGroupsCount;
+  const archivedProjectsCount = input.registeredProjects.filter((p) => p.archived).length;
+  const discoveredFoldersCount = input.sessionGroupsCount;
+  // Never substitute discovered folder counts for an empty project registry.
+  const projectsCount = activeRegistered;
   const activeSessionsCount = input.sessions.filter((s) => s.active).length;
   const delegationsCount = input.delegations.reduce((n, g) => n + g.delegations.length, 0);
 
@@ -45,6 +50,8 @@ export function computeOverviewMetrics(input: {
 
   return {
     projectsCount,
+    archivedProjectsCount,
+    discoveredFoldersCount,
     activeSessionsCount,
     pendingApprovalsCount: input.pendingApprovalsCount,
     scheduledTimersCount: input.scheduledTimersCount,
@@ -157,6 +164,9 @@ export function OverviewPanel({
         <div className="workspace-card">
           <h3>Projects</h3>
           <strong>{metrics.projectsCount}</strong>
+          <span className="workspace-description">
+            {metrics.archivedProjectsCount} archived · {metrics.discoveredFoldersCount} discovered
+          </span>
           <div className="ws-card-actions">
             <button type="button" className="workspace-soft-action" onClick={() => onNavigate("projects")}>
               View projects

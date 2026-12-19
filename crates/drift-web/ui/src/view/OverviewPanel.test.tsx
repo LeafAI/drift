@@ -58,7 +58,9 @@ describe("OverviewPanel authoritative metrics and partial failure handling", () 
       lastRefreshMs: null,
       nowMs: 500_000,
     });
-    expect(m.projectsCount).toBe(2);
+    expect(m.projectsCount).toBe(0);
+    expect(m.archivedProjectsCount).toBe(0);
+    expect(m.discoveredFoldersCount).toBe(2);
     expect(m.partialFailure).toBe(true);
     expect(m.stale).toBe(true);
   });
