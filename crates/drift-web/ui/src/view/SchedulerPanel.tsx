@@ -41,6 +41,9 @@ interface Props {
   failures: number;
   onOpenSession(id: string): void;
   onRefresh(): void;
+  onCreateSchedule?(schedule: ManagedSchedule): Promise<void>;
+  onUpdateSchedule?(schedule: ManagedSchedule, status?: ScheduleStatus): Promise<void>;
+  onTriggerSchedule?(schedule: ManagedSchedule, occurrenceKey: string): Promise<void>;
 }
 
 export function validateScheduleInput(input: {
@@ -96,6 +99,9 @@ export function SchedulerPanel({
   failures,
   onOpenSession,
   onRefresh,
+  onCreateSchedule,
+  onUpdateSchedule,
+  onTriggerSchedule,
 }: Props) {
   const initialSchedules = useMemo<ManagedSchedule[]>(() => {
     const list: ManagedSchedule[] = [];
@@ -227,6 +233,11 @@ export function SchedulerPanel({
       retryCount: 0,
       misfirePolicy,
     };
+    if (editingId && onUpdateSchedule) {
+      void onUpdateSchedule(record).catch((e) => setFormError(e instanceof Error ? e.message : String(e)));
+    } else if (!editingId && onCreateSchedule) {
+      void onCreateSchedule(record).catch((e) => setFormError(e instanceof Error ? e.message : String(e)));
+    }
     setCustomSchedules((prev) => [...prev.filter((x) => x.id !== id), record]);
     setOverrides((prev) => prev.filter((x) => x.id !== id));
     setEditorOpen(false);
@@ -235,6 +246,9 @@ export function SchedulerPanel({
 
   const setStatus = (s: ManagedSchedule, status: ScheduleStatus) => {
     const updated: ManagedSchedule = { ...s, status, nextRunAt: status === "cancelled" ? null : s.nextRunAt };
+    if (onUpdateSchedule) {
+      void onUpdateSchedule(updated, status).catch((e) => setFormError(e instanceof Error ? e.message : String(e)));
+    }
     setOverrides((prev) => [...prev.filter((x) => x.id !== s.id), updated]);
     appendHistory(s.id, "skipped", `Status changed to ${status}`);
   };
@@ -242,8 +256,11 @@ export function SchedulerPanel({
   const triggerNow = (s: ManagedSchedule) => {
     const nowIso = new Date().toISOString();
     const updated: ManagedSchedule = { ...s, lastRunAt: nowIso };
+    if (onTriggerSchedule) {
+      void onTriggerSchedule(s, nowIso).catch((e) => setFormError(e instanceof Error ? e.message : String(e)));
+    }
     setOverrides((prev) => [...prev.filter((x) => x.id !== s.id), updated]);
-    appendHistory(s.id, "triggered", "Manual trigger preview");
+    appendHistory(s.id, "triggered", onTriggerSchedule ? "Manual trigger requested" : "Manual trigger preview");
     setConfirmTriggerId(null);
   };
 

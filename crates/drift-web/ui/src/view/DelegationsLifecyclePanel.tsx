@@ -61,9 +61,18 @@ export function buildRetryAttempt(prev: DelegationRecord): DelegationRecord {
 interface Props {
   groups: readonly SessionDelegationGroup[];
   onOpenSession(id: string): void;
+  onCreateDelegation?(record: DelegationRecord): Promise<void>;
+  onTransitionDelegation?(id: string, nextStatus: DelegationStatus, note: string): Promise<void>;
+  onRetryDelegation?(prev: DelegationRecord, attempt: DelegationRecord): Promise<void>;
 }
 
-export function DelegationsLifecyclePanel({ groups, onOpenSession }: Props) {
+export function DelegationsLifecyclePanel({
+  groups,
+  onOpenSession,
+  onCreateDelegation,
+  onTransitionDelegation,
+  onRetryDelegation,
+}: Props) {
   const initialRecords = useMemo<DelegationRecord[]>(() => {
     const out: DelegationRecord[] = [];
     for (const g of groups) {
@@ -114,6 +123,11 @@ export function DelegationsLifecyclePanel({ groups, onOpenSession }: Props) {
   };
 
   const transitionStatus = (id: string, nextStatus: DelegationStatus, note: string) => {
+    if (onTransitionDelegation) {
+      void onTransitionDelegation(id, nextStatus, note).catch((e) =>
+        recordAudit(`delegation.error id=${id} err=${e instanceof Error ? e.message : String(e)}`),
+      );
+    }
     const current = ensureInit();
     setRecords(current.map((r) => (r.id === id ? { ...r, status: nextStatus, resultSummary: note } : r)));
     recordAudit(`delegation.${nextStatus} id=${id}`);
@@ -122,6 +136,11 @@ export function DelegationsLifecyclePanel({ groups, onOpenSession }: Props) {
   const retryDelegation = (rec: DelegationRecord) => {
     const current = ensureInit();
     const attempt = buildRetryAttempt(rec);
+    if (onRetryDelegation) {
+      void onRetryDelegation(rec, attempt).catch((e) =>
+        recordAudit(`delegation.retry_error id=${rec.id} err=${e instanceof Error ? e.message : String(e)}`),
+      );
+    }
     setRecords([attempt, ...current]);
     setConfirmRetryId(null);
     recordAudit(`delegation.retry parent=${rec.id} attempt=${attempt.attempt}`);
@@ -144,6 +163,11 @@ export function DelegationsLifecyclePanel({ groups, onOpenSession }: Props) {
       status: "queued",
       timestamp: new Date().toISOString(),
     };
+    if (onCreateDelegation) {
+      void onCreateDelegation(rec).catch((e) =>
+        recordAudit(`delegation.create_error id=${id} err=${e instanceof Error ? e.message : String(e)}`),
+      );
+    }
     setRecords([rec, ...current]);
     setNewPrompt("");
     setCreateOpen(false);
