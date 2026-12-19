@@ -21,7 +21,13 @@ interface Props {
   onOpenSession(id: string): void;
   onNewSession(folder?: string): void;
   registeredProjects?: readonly ProjectRecord[];
+  selectedProjectId?: string | null;
+  projectDetailLoading?: boolean;
+  projectDetailError?: string | null;
+  onSelectProject?(projectId: string | null): void;
+  onRetryProjectDetail?(): void;
   onOpenCreateProject?(initialDirectory?: string): void;
+  onOpenEditProject?(project: ProjectRecord): void;
   onNewSessionWithProject?(folder: string, projectId: string): void;
   onDeleteSession(id: string): void;
   onOpenProviderDialog(): void;
