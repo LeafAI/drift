@@ -1132,7 +1132,53 @@ impl WebStore {
         if name.is_empty() {
             return Err(WebStoreError::InvalidInput("schedule name is required".to_string()));
         }
-        let misfire = input.misfire_policy.unwrap_or_else(|| "fire_once".to_string());
+        let kind = input.kind.trim().to_ascii_lowercase();
+        if !matches!(kind.as_str(), "once" | "one_time" | "interval" | "calendar" | "cron") {
+            return Err(WebStoreError::InvalidInput(format!("unsupported schedule kind: {kind}")));
+        }
+        let target_mode = input.target_mode.trim().to_ascii_lowercase();
+        if !matches!(target_mode.as_str(), "existing_session" | "session" | "project_new_session") {
+            return Err(WebStoreError::InvalidInput(format!(
+                "unsupported schedule target_mode: {target_mode}"
+            )));
+        }
+        let expr = input.expression.trim();
+        if expr.is_empty() {
+            return Err(WebStoreError::InvalidInput("schedule expression is required".to_string()));
+        }
+        let tz = input.timezone.trim();
+        if tz.is_empty() {
+            return Err(WebStoreError::InvalidInput("schedule timezone is required".to_string()));
+        }
+        let misfire = input
+            .misfire_policy
+            .unwrap_or_else(|| "fire_once".to_string())
+            .trim()
+            .to_ascii_lowercase();
+        if !matches!(misfire.as_str(), "fire_once" | "skip" | "catch_up") {
+            return Err(WebStoreError::InvalidInput(format!(
+                "unsupported misfire policy: {misfire}"
+            )));
+        }
+        if kind == "interval" {
+            let numeric = expr.strip_suffix('s').unwrap_or(expr);
+            let secs = numeric.parse::<u64>().map_err(|_| {
+                WebStoreError::InvalidInput(format!("invalid interval expression: {expr}"))
+            })?;
+            if !(60..=86_400 * 30).contains(&secs) {
+                return Err(WebStoreError::InvalidInput(
+                    "interval must be between 60 and 2592000 seconds".to_string(),
+                ));
+            }
+        }
+        if matches!(kind.as_str(), "calendar" | "cron") {
+            let fields = expr.split_whitespace().count();
+            if !(5..=6).contains(&fields) {
+                return Err(WebStoreError::InvalidInput(
+                    "cron expression must have 5 or 6 fields".to_string(),
+                ));
+            }
+        }
         let id = format!("sched-{}", Uuid::new_v4().simple());
         let now = Utc::now();
         let now_str = now.to_rfc3339();
@@ -2651,5 +2697,68 @@ mod tests {
         let all =
             store.list_delegation_intents(&alice, Some("sess-parent"), None, 10).await.unwrap();
         assert_eq!(all.len(), 2);
+    }
+    #[tokio::test]
+    async fn create_schedule_validates_kind_target_misfire_and_interval() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = WebStore::open_at_data_root(tmp.path()).await.unwrap();
+        let alice = OwnerScope::from_authenticated(Some("alice")).unwrap();
+
+        let bad_kind = store
+            .create_schedule(
+                &alice,
+                CreateScheduleInput {
+                    name: "bad kind".to_string(),
+                    target_mode: "existing_session".to_string(),
+                    target_session_id: Some("sess-1".to_string()),
+                    project_id: None,
+                    kind: "hourly".to_string(),
+                    expression: "3600".to_string(),
+                    timezone: "UTC".to_string(),
+                    next_run_at: None,
+                    misfire_policy: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(bad_kind, WebStoreError::InvalidInput(_)));
+
+        let bad_interval = store
+            .create_schedule(
+                &alice,
+                CreateScheduleInput {
+                    name: "too fast".to_string(),
+                    target_mode: "existing_session".to_string(),
+                    target_session_id: Some("sess-1".to_string()),
+                    project_id: None,
+                    kind: "interval".to_string(),
+                    expression: "5s".to_string(),
+                    timezone: "UTC".to_string(),
+                    next_run_at: None,
+                    misfire_policy: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(bad_interval, WebStoreError::InvalidInput(_)));
+
+        let bad_cron = store
+            .create_schedule(
+                &alice,
+                CreateScheduleInput {
+                    name: "bad cron".to_string(),
+                    target_mode: "project_new_session".to_string(),
+                    target_session_id: None,
+                    project_id: Some("proj-1".to_string()),
+                    kind: "cron".to_string(),
+                    expression: "* *".to_string(),
+                    timezone: "UTC".to_string(),
+                    next_run_at: None,
+                    misfire_policy: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(bad_cron, WebStoreError::InvalidInput(_)));
     }
 }
