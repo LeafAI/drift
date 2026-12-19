@@ -1307,3 +1307,65 @@ async fn automatic_session_polls_do_not_extend_a_login() {
     }
     panic!("background session polls kept an idle login alive");
 }
+
+#[tokio::test]
+async fn project_registry_isolates_owners_and_rejects_duplicates() {
+    use serde_json::json;
+
+    let hash = hash_with_cli("project-pw").await;
+    let f = start(&[("alice", &hash), ("bob", &hash)], "").await;
+    let shared_dir = tempfile::tempdir().unwrap();
+    let canonical =
+        std::fs::canonicalize(shared_dir.path()).unwrap().to_string_lossy().into_owned();
+
+    let alice_login = post(&f.addr, "/auth/login", &login_body("alice", "project-pw"), "").await;
+    let mut alice_ws = open_ws(&f.addr, &session_cookie_pair(&alice_login)).await;
+    poll_rpc(&mut alice_ws, 1, "initialize", json!({"protocolVersion":1,"clientCapabilities":{}}))
+        .await;
+
+    let bob_login = post(&f.addr, "/auth/login", &login_body("bob", "project-pw"), "").await;
+    let mut bob_ws = open_ws(&f.addr, &session_cookie_pair(&bob_login)).await;
+    poll_rpc(&mut bob_ws, 1, "initialize", json!({"protocolVersion":1,"clientCapabilities":{}}))
+        .await;
+
+    // Alice creates a project with zero sessions.
+    let created = poll_rpc(
+        &mut alice_ws,
+        2,
+        "project/create",
+        json!({"directory": canonical, "name": "Alice Alpha", "description": "Zero sessions"}),
+    )
+    .await;
+    let alice_id = created["result"]["project"]["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("created project id missing: {created}"))
+        .to_string();
+    assert_eq!(created["result"]["project"]["owner"], "alice");
+    assert_eq!(created["result"]["project"]["canonicalDir"], canonical);
+
+    // Duplicate create for Alice is rejected.
+    let dup = poll_rpc(
+        &mut alice_ws,
+        3,
+        "project/create",
+        json!({"directory": canonical, "name": "Duplicate"}),
+    )
+    .await;
+    assert!(dup.get("error").is_some(), "expected duplicate error: {dup}");
+
+    // Bob cannot enumerate, read, or mutate Alice's project.
+    let bob_list = poll_rpc(&mut bob_ws, 2, "project/list", json!({})).await;
+    assert_eq!(bob_list["result"]["projects"].as_array().unwrap().len(), 0);
+    let bob_get = poll_rpc(&mut bob_ws, 3, "project/get", json!({"id": alice_id})).await;
+    assert!(bob_get.get("error").is_some(), "bob must not read alice project: {bob_get}");
+    let bob_upd =
+        poll_rpc(&mut bob_ws, 4, "project/update", json!({"id": alice_id, "name": "Hijacked"}))
+            .await;
+    assert!(bob_upd.get("error").is_some(), "bob must not update alice project: {bob_upd}");
+
+    // Alice's project is persisted on disk independently of sessions.
+    let alice_list = poll_rpc(&mut alice_ws, 4, "project/list", json!({})).await;
+    let rows = alice_list["result"]["projects"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["name"], "Alice Alpha");
+}

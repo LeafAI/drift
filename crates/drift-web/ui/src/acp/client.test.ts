@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { AcpClient, parsePermissionRequest, parseWorkspaceInventory, parseProjectDirResult, type ClientEvents, type PermissionOutcome } from "./client";
+import { AcpClient, parsePermissionRequest, parseWorkspaceInventory, parseProjectDirResult, parseProjectRecord, type ClientEvents, type PermissionOutcome } from "./client";
 import type { SessionUpdate } from "./types";
 
 function rig(overrides: Partial<ClientEvents> = {}) {
@@ -231,5 +231,38 @@ describe("scoped project directory response", () => {
   test("malformed directory responses are rejected", () => {
     expect(() => parseProjectDirResult({root:"/tmp",entries:[]})).toThrow("malformed workspace/project_dirs");
     expect(() => parseProjectDirResult({root:"/tmp",path:"",entries:"x"})).toThrow();
+  });
+});
+
+
+describe("project registry response parsing", () => {
+  test("strictly parses project records and strips unexpected fields", () => {
+    const parsed = parseProjectRecord({
+      id: "proj-1",
+      owner: "alice",
+      canonicalDir: "/srv/alpha",
+      name: "Alpha",
+      description: "Core repo",
+      createdAt: "2026-12-19T00:00:00Z",
+      updatedAt: "2026-12-19T01:00:00Z",
+      archived: false,
+      secret: "SHOULD_NOT_LEAK",
+    });
+    expect(parsed).toEqual({
+      id: "proj-1",
+      owner: "alice",
+      canonicalDir: "/srv/alpha",
+      name: "Alpha",
+      description: "Core repo",
+      createdAt: "2026-12-19T00:00:00Z",
+      updatedAt: "2026-12-19T01:00:00Z",
+      archived: false,
+    });
+    expect(JSON.stringify(parsed)).not.toContain("SECRET");
+  });
+
+  test("rejects malformed project records", () => {
+    expect(() => parseProjectRecord({ id: "proj-1" })).toThrow("malformed project record");
+    expect(() => parseProjectRecord(null)).toThrow("malformed project record");
   });
 });

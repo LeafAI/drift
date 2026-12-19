@@ -1001,7 +1001,7 @@ impl SessionStore {
 /// file, flushing it, then renaming over the target. `rename` is atomic on the
 /// same filesystem, so a crash mid-write leaves the original file intact rather
 /// than a truncated one.
-fn atomic_write(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+pub(crate) fn atomic_write(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     let tmp_path = match path.extension() {
         Some(ext) => path.with_extension(format!("{}.tmp", ext.to_string_lossy())),
         None => path.with_extension("tmp"),

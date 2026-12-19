@@ -385,6 +385,11 @@ impl SessionManager {
         }
     }
 
+    /// Returns the root persistence directory (e.g. `~/.drift`), if configured.
+    pub fn persistence_base_dir(&self) -> Option<&std::path::Path> {
+        self.persistence.as_ref().map(|c| c.base_dir.as_path())
+    }
+
     pub fn with_persistence(base_dir: PathBuf, project_name: String) -> Self {
         Self {
             sessions: Arc::new(RwLock::new(HashMap::new())),

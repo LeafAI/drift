@@ -110,6 +110,42 @@ export interface ListDirResult {
   readonly truncated: boolean;
 }
 
+export interface ProjectRecord {
+  readonly id: string;
+  readonly owner?: string;
+  readonly canonicalDir: string;
+  readonly name: string;
+  readonly description: string;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+  readonly archived: boolean;
+  readonly archivedAt?: string;
+}
+
+export function parseProjectRecord(value: unknown): ProjectRecord {
+  if (
+    !isRecord(value) ||
+    typeof value.id !== "string" ||
+    typeof value.canonicalDir !== "string" ||
+    typeof value.name !== "string" ||
+    typeof value.createdAt !== "string" ||
+    typeof value.updatedAt !== "string"
+  ) {
+    throw new Error("malformed project record");
+  }
+  return {
+    id: value.id,
+    ...(typeof value.owner === "string" ? { owner: value.owner } : {}),
+    canonicalDir: value.canonicalDir,
+    name: value.name,
+    description: typeof value.description === "string" ? value.description : "",
+    createdAt: value.createdAt,
+    updatedAt: value.updatedAt,
+    archived: value.archived === true,
+    ...(typeof value.archivedAt === "string" ? { archivedAt: value.archivedAt } : {}),
+  };
+}
+
 export interface ProjectDirResult {
   readonly root: string;
   readonly path: string;
@@ -363,6 +399,39 @@ export class AcpClient {
 
   async closeSession(sessionId: string): Promise<void> {
     await this.rpc.request("session/close", { sessionId });
+  }
+
+  async listProjects(includeArchived = false): Promise<ProjectRecord[]> {
+    const response = await this.rpc.request("project/list", { includeArchived });
+    if (!isRecord(response) || !Array.isArray(response.projects)) {
+      throw new Error("malformed project/list response");
+    }
+    return response.projects.map(parseProjectRecord);
+  }
+
+  async getProject(id: string): Promise<ProjectRecord> {
+    const response = await this.rpc.request("project/get", { id });
+    if (!isRecord(response)) throw new Error("malformed project/get response");
+    return parseProjectRecord(response.project);
+  }
+
+  async createProject(input: {
+    directory: string;
+    name?: string;
+    description?: string;
+  }): Promise<ProjectRecord> {
+    const response = await this.rpc.request("project/create", input);
+    if (!isRecord(response)) throw new Error("malformed project/create response");
+    return parseProjectRecord(response.project);
+  }
+
+  async updateProject(
+    id: string,
+    patch: { name?: string; description?: string; archived?: boolean },
+  ): Promise<ProjectRecord> {
+    const response = await this.rpc.request("project/update", { id, ...patch });
+    if (!isRecord(response)) throw new Error("malformed project/update response");
+    return parseProjectRecord(response.project);
   }
 
   async createProjectDir(sessionId: string | null, path: string, name: string): Promise<{root:string;path:string}> {

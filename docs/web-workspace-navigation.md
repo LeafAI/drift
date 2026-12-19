@@ -38,3 +38,17 @@ The backend now canonicalizes and verifies the directory exists before any ACP s
 The **New session → Browse server folders…** control uses the read-only `workspace/project_dirs` ACP extension. It lists only ordinary (non-hidden, non-symlink) directories, up to 150 per level, and navigates within the root. The initial **Server workspace** root is only accessible to an unauthenticated host-mode client; signed-in clients must select an existing active, session-owned project root. Host-mode clients can also browse the recorded roots of old persisted sessions. This prevents arbitrary server filesystem discovery by other accounts. A user can always type an absolute path for an existing project instead, and `session/new` checks it before creation.
 
 Within a browsed directory, **+ New folder** invokes `workspace/project_mkdir` using a single safe child directory name and requires a direct user action. The backend validates session ownership and confines creation to the same root. Only directory creation is supported; it cannot rename, delete, or modify other files. After creation the browser navigates into the new folder, where **Use this folder** selects it for the new session. The browser never exposes file contents or stored provider credentials.
+
+## Persistent project registry
+
+Drift persists first-class, session-independent project records in
+`<drift_home>/projects/registry.json` (`schemaVersion: 1`) using an exclusive
+OS file lock plus atomic temp-file rename so concurrent creates remain
+consistent and zero-session projects survive restarts.
+
+ACP extension methods (scoped to the authenticated connection owner):
+
+- `project/list` (`{ includeArchived?: boolean }`) — lists the caller's projects.
+- `project/get` (`{ id: string }`) — returns a single owned project (not-found for foreign IDs).
+- `project/create` (`{ directory: string, name?: string, description?: string }`) — canonicalizes the directory and enforces uniqueness within the owner scope.
+- `project/update` (`{ id: string, name?: string, description?: string, archived?: boolean }`) — updates mutable fields and archive state atomically.

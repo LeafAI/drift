@@ -2501,6 +2501,15 @@ impl AcpServer {
                                         }
                                         return Ok(());
                                     }
+                                    if crate::projects::is_project_method(m) {
+                                        crate::projects::handle_dispatch(
+                                            &state,
+                                            other,
+                                            epoch.owner(),
+                                        )
+                                        .await;
+                                        return Ok(());
+                                    }
                                     if m == crate::workspace_files::WORKSPACE_LIST_DIR_METHOD
                                         || m == crate::workspace_files::WORKSPACE_READ_FILE_METHOD
                                         || m == crate::workspace_files::SESSION_PLAN_METHOD
