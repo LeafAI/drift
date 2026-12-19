@@ -1975,6 +1975,7 @@ impl ScheduledWakeup {
 #[derive(Debug, Clone)]
 struct WakeupTaskRegistration {
     task_id: String,
+    progress: drift_core::background_task::ProgressHandle,
     cancel_token: tokio_util::sync::CancellationToken,
 }
 
@@ -2503,9 +2504,14 @@ impl AcpServer {
                                     if m == crate::workspace_files::WORKSPACE_LIST_DIR_METHOD
                                         || m == crate::workspace_files::WORKSPACE_READ_FILE_METHOD
                                         || m == crate::workspace_files::SESSION_PLAN_METHOD
+                                        || m == crate::workspace_files::SESSION_SCHEDULER_METHOD
                                     {
-                                        crate::workspace_files::handle_dispatch(&state, other)
-                                            .await;
+                                        crate::workspace_files::handle_dispatch(
+                                            &state,
+                                            other,
+                                            epoch.owner(),
+                                        )
+                                        .await;
                                         return Ok(());
                                     }
                                 }
@@ -6432,7 +6438,7 @@ impl AcpServer {
                             if req.recurring { "recurring" } else { "once" },
                             req.reason,
                         );
-                        let (task_id, cancel_token, _progress) = state
+                        let (task_id, cancel_token, progress) = state
                             .session_manager
                             .register_background_task(session_id, "schedule_wakeup", description)
                             .await;
@@ -6457,7 +6463,11 @@ impl AcpServer {
                             state.clone(),
                             session_id.clone(),
                             req.clone(),
-                            Some(WakeupTaskRegistration { task_id: task_id.clone(), cancel_token }),
+                            Some(WakeupTaskRegistration {
+                                task_id: task_id.clone(),
+                                cancel_token,
+                                progress,
+                            }),
                         );
                         ToolResult {
                             name: tc.name.clone(),
@@ -7386,6 +7396,20 @@ impl AcpServer {
         registration: Option<WakeupTaskRegistration>,
     ) {
         tokio::spawn(async move {
+            // Update the real next-fire target for the Web scheduler. Recurring
+            // chains reuse this progress cell on each new sleep cycle.
+            if let Some(reg) = &registration {
+                let next_run_at = chrono::Utc::now()
+                    + chrono::Duration::milliseconds((req.delay_seconds * 1000.0) as i64);
+                *reg.progress.write().unwrap_or_else(|p| p.into_inner()) = Some(
+                    serde_json::json!({
+                        "next_run_at": next_run_at.to_rfc3339(),
+                        "reason": req.reason,
+                        "recurring": req.recurring,
+                        "interval_seconds": if req.recurring { Some(req.delay_seconds) } else { None },
+                    }),
+                );
+            }
             tracing::info!(
                 "schedule_wakeup: sleeping {}s for session {} (reason: {})",
                 req.delay_seconds,
@@ -7409,6 +7433,15 @@ impl AcpServer {
                     }
                 }
                 None => sleep.await,
+            }
+
+            // The timer has fired; do not show its old target while the turn
+            // executes. The next recurring sleep will set a new target.
+            if let Some(reg) = &registration {
+                let mut progress = reg.progress.write().unwrap_or_else(|p| p.into_inner());
+                if let Some(value) = progress.as_mut() {
+                    value["next_run_at"] = serde_json::Value::Null;
+                }
             }
 
             // Enter the same session queue as foreground turns. Inject the
@@ -24470,7 +24503,7 @@ steps:
             config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
 
-        let (task_id, cancel_token, _progress) = session_manager
+        let (task_id, cancel_token, progress) = session_manager
             .register_background_task(&session_id, "schedule_wakeup", "test wakeup".to_string())
             .await;
         let wakeup = ScheduledWakeup {
@@ -24488,6 +24521,7 @@ steps:
             Some(WakeupTaskRegistration {
                 task_id: task_id.clone(),
                 cancel_token: cancel_token.clone(),
+                progress: progress.clone(),
             }),
         );
 
@@ -24553,7 +24587,7 @@ steps:
             config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
 
-        let (task_id, cancel_token, _progress) = session_manager
+        let (task_id, cancel_token, progress) = session_manager
             .register_background_task(&session_id, "schedule_wakeup", "test wakeup".to_string())
             .await;
         let wakeup = ScheduledWakeup {
@@ -24568,7 +24602,7 @@ steps:
             state.clone(),
             session_id.clone(),
             wakeup,
-            Some(WakeupTaskRegistration { task_id: task_id.clone(), cancel_token }),
+            Some(WakeupTaskRegistration { task_id: task_id.clone(), cancel_token, progress }),
         );
 
         let deadline = std::time::Instant::now() + Duration::from_secs(5);

@@ -5,6 +5,7 @@ export type ActivePanelTab =
   | { readonly kind: "files" }
   | { readonly kind: "plan" }
   | { readonly kind: "delegations" }
+  | { readonly kind: "scheduler" }
   | { readonly kind: "file"; readonly path: string };
 
 export interface ChangedIndex {
