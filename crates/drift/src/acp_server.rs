@@ -3257,100 +3257,104 @@ impl AcpServer {
             .filter(|id| !id.is_empty())
             .map(str::to_string);
 
-        let (cwd, validated_project_id) = if let Some(ref project_id) = requested_project_id {
-            let store = match crate::projects::project_store(&state) {
-                Ok(s) => s,
-                Err(e) => {
-                    let _ = responder.respond_with_error(e);
-                    return;
-                }
-            };
-            let owner = epoch.owner().map(str::to_string);
-            let pid = project_id.clone();
-            let record = match tokio::task::spawn_blocking(move || {
-                store.get(owner.as_deref(), &pid)
-            })
-            .await
-            {
-                Ok(Ok(rec)) => rec,
-                Ok(Err(e)) => {
-                    let _ = responder.respond_with_error(AcpError::new(-32602, e.to_string()));
-                    return;
-                }
-                Err(e) => {
-                    let _ = responder
-                        .respond_with_error(AcpError::internal_error().data(e.to_string()));
-                    return;
-                }
-            };
-            if record.archived {
-                let _ = responder.respond_with_error(AcpError::new(
-                    -32602,
-                    "cannot create session for archived project",
-                ));
-                return;
-            }
-            let project_cwd = match tokio::fs::canonicalize(&record.canonical_dir).await {
-                Ok(path) if path.is_dir() => path,
-                _ => {
-                    let _ = responder.respond_with_error(AcpError::new(
-                        -32602,
-                        "project folder must be an existing, accessible directory",
-                    ));
-                    return;
-                }
-            };
-            let trimmed_req_cwd = req.cwd.to_string_lossy().trim().to_string();
-            if !trimmed_req_cwd.is_empty() {
-                let req_canon = match tokio::fs::canonicalize(&req.cwd).await {
-                    Ok(path) => path,
-                    Err(_) => {
-                        let _ = responder.respond_with_error(AcpError::new(
-                            -32602,
-                            "projectId does not match requested cwd",
-                        ));
+        let (cwd, validated_project_id, project_config) =
+            if let Some(ref project_id) = requested_project_id {
+                let store = match crate::projects::project_store(&state) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        let _ = responder.respond_with_error(e);
                         return;
                     }
                 };
-                if req_canon != project_cwd {
-                    let _ = responder.respond_with_error(AcpError::new(
-                        -32602,
-                        "projectId does not match requested cwd",
-                    ));
-                    return;
-                }
-            }
-            (project_cwd, Some(record.id))
-        } else {
-            let requested_cwd = Self::resolve_new_session_cwd(&req.cwd);
-            let resolved = match tokio::fs::canonicalize(&requested_cwd).await {
-                Ok(path) if path.is_dir() => path,
-                _ => {
-                    let _ = responder.respond_with_error(AcpError::new(
-                        -32602,
-                        "project folder must be an existing, accessible directory",
-                    ));
-                    return;
-                }
-            };
-            if let Ok(store) = crate::projects::project_store(&state) {
                 let owner = epoch.owner().map(str::to_string);
-                let resolved_str = resolved.to_string_lossy().into_owned();
-                if let Ok(Ok(Some(record))) = tokio::task::spawn_blocking(move || {
-                    store.find_by_canonical_dir(owner.as_deref(), &resolved_str)
-                })
-                .await
-                    && record.archived
-                {
+                let pid = project_id.clone();
+                let record =
+                    match tokio::task::spawn_blocking(move || store.get(owner.as_deref(), &pid))
+                        .await
+                    {
+                        Ok(Ok(rec)) => rec,
+                        Ok(Err(e)) => {
+                            let _ =
+                                responder.respond_with_error(AcpError::new(-32602, e.to_string()));
+                            return;
+                        }
+                        Err(e) => {
+                            let _ = responder
+                                .respond_with_error(AcpError::internal_error().data(e.to_string()));
+                            return;
+                        }
+                    };
+                if record.archived {
                     let _ = responder.respond_with_error(AcpError::new(
                         -32602,
                         "cannot create session for archived project",
                     ));
                     return;
                 }
-            }
-            (resolved, None)
-        };
+                let project_cwd = match tokio::fs::canonicalize(&record.canonical_dir).await {
+                    Ok(path) if path.is_dir() => path,
+                    _ => {
+                        let _ = responder.respond_with_error(AcpError::new(
+                            -32602,
+                            "project folder must be an existing, accessible directory",
+                        ));
+                        return;
+                    }
+                };
+                let trimmed_req_cwd = req.cwd.to_string_lossy().trim().to_string();
+                if !trimmed_req_cwd.is_empty() {
+                    let req_canon = match tokio::fs::canonicalize(&req.cwd).await {
+                        Ok(path) => path,
+                        Err(_) => {
+                            let _ = responder.respond_with_error(AcpError::new(
+                                -32602,
+                                "projectId does not match requested cwd",
+                            ));
+                            return;
+                        }
+                    };
+                    if req_canon != project_cwd {
+                        let _ = responder.respond_with_error(AcpError::new(
+                            -32602,
+                            "projectId does not match requested cwd",
+                        ));
+                        return;
+                    }
+                }
+                (project_cwd, Some(record.id), record.config)
+            } else {
+                let requested_cwd = Self::resolve_new_session_cwd(&req.cwd);
+                let resolved = match tokio::fs::canonicalize(&requested_cwd).await {
+                    Ok(path) if path.is_dir() => path,
+                    _ => {
+                        let _ = responder.respond_with_error(AcpError::new(
+                            -32602,
+                            "project folder must be an existing, accessible directory",
+                        ));
+                        return;
+                    }
+                };
+                let mut matched_config = None;
+                if let Ok(store) = crate::projects::project_store(&state) {
+                    let owner = epoch.owner().map(str::to_string);
+                    let resolved_str = resolved.to_string_lossy().into_owned();
+                    if let Ok(Ok(Some(record))) = tokio::task::spawn_blocking(move || {
+                        store.find_by_canonical_dir(owner.as_deref(), &resolved_str)
+                    })
+                    .await
+                    {
+                        if record.archived {
+                            let _ = responder.respond_with_error(AcpError::new(
+                                -32602,
+                                "cannot create session for archived project",
+                            ));
+                            return;
+                        }
+                        matched_config = record.config;
+                    }
+                }
+                (resolved, None, matched_config)
+            };
         Self::connect_acp_mcp_servers(&state, &req.mcp_servers).await;
 
         // This session's OWN working directory, from the standard ACP
@@ -3395,7 +3399,14 @@ impl AcpServer {
         // override, so locking it here would contend with another
         // session's already-running turn for no reason: this handler
         // doesn't generate anything itself.
-        let full_system_prompt = Self::build_default_system_prompt(&state).await;
+        let mut full_system_prompt = Self::build_default_system_prompt(&state).await;
+        if let Some(ref cfg) = project_config
+            && let Some(ref instructions) = cfg.instructions
+            && !instructions.trim().is_empty()
+        {
+            full_system_prompt.push_str("\n\n## Project instructions\n");
+            full_system_prompt.push_str(instructions.trim());
+        }
         state
             .session_manager
             .add_message(

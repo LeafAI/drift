@@ -17,7 +17,8 @@ use std::collections::{BTreeMap, HashSet};
 use agent_client_protocol::{Dispatch, Error as AcpError, UntypedMessage};
 use drift_core::SessionId as DriftSessionId;
 use drift_core::project::{
-    CreateProjectInput, ProjectError, ProjectStore, UpdateProjectInput, validate_project_directory,
+    CreateProjectInput, ProjectConfig, ProjectError, ProjectStore, UpdateProjectInput,
+    validate_project_directory,
 };
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
@@ -66,6 +67,8 @@ struct UpdateProjectParams {
     archived: Option<bool>,
     #[serde(default)]
     expected_revision: Option<u64>,
+    #[serde(default)]
+    config: Option<ProjectConfig>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -278,11 +281,24 @@ async fn handle_update(
     let owner_label = owner.unwrap_or("host").to_string();
     let owner = owner.map(str::to_string);
     let archived_intent = params.archived;
+    if let Some(ref cfg) = params.config
+        && let Some(ref provider) = cfg.default_provider
+    {
+        let trimmed = provider.trim();
+        if !trimmed.is_empty()
+            && !state.config.providers.is_empty()
+            && !state.config.providers.contains_key(trimmed)
+        {
+            return Err(AcpError::invalid_params()
+                .data(format!("unknown defaultProvider '{trimmed}': not configured on server")));
+        }
+    }
     let patch = UpdateProjectInput {
         name: params.name,
         description: params.description,
         archived: params.archived,
         expected_revision: params.expected_revision,
+        config: params.config,
     };
     let project =
         tokio::task::spawn_blocking(move || store.update(owner.as_deref(), &params.id, patch))

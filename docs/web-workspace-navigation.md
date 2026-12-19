@@ -102,3 +102,14 @@ Directories are canonicalized and deduplicated by owner and path, while missing
 or invalid paths are skipped with explicit reasons. Explicit import
 (`project/import`) is idempotent (repeated runs create no duplicates) and links
 unassociated historical sessions within the caller's owner scope.
+
+### Project configuration
+
+Open **Configure** from a project's detail view to set optional non-secret
+defaults for **instructions**, **skills**, **MCP servers**, **default
+provider**, and **default model**. Unset fields inherit global defaults using
+strict precedence: **explicit session selection > project defaults > global
+defaults**. Values are validated against path traversal and secret-like
+patterns (credentials remain in existing credential stores). Project
+instructions apply to **new sessions only**, leaving existing sessions
+unchanged.

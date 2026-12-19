@@ -64,6 +64,7 @@ export interface ProjectDetailViewProps {
   onOpenSession(sessionId: string): void;
   onEdit?(project: ProjectRecord): void;
   onToggleArchive?(project: ProjectRecord): void;
+  onConfigure?(project: ProjectRecord): void;
 }
 
 export function ProjectDetailView({
@@ -78,6 +79,7 @@ export function ProjectDetailView({
   onOpenSession,
   onEdit,
   onToggleArchive,
+  onConfigure,
 }: ProjectDetailViewProps) {
   if (loading) {
     return (
@@ -122,6 +124,11 @@ export function ProjectDetailView({
         {onEdit && (
           <button type="button" className="workspace-soft-action" onClick={() => onEdit(project)}>
             Edit
+          </button>
+        )}
+        {onConfigure && (
+          <button type="button" className="workspace-soft-action" onClick={() => onConfigure(project)}>
+            Configure
           </button>
         )}
         {onToggleArchive && (
