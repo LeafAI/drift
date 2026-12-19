@@ -970,6 +970,51 @@ describe("session polling", () => {
     expect(server.last.sent.some(m => m.method === "session/close")).toBe(false);
   });
 
+  test("remote close falls back to neighbor tab and ignores late session/load replies", async () => {
+    const { c, server, clock, state } = rig();
+    const s1 = { ...active, sessionId: "s1", title: "One", updatedAt: "2026-10-03T00:00:00Z" };
+    const s2 = { ...active, sessionId: "s2", title: "Two", updatedAt: "2026-10-02T00:00:00Z" };
+    const s3 = { ...active, sessionId: "s3", title: "Three", updatedAt: "2026-10-01T00:00:00Z" };
+    c.start();
+    await server.connect([s1, s2, s3]);
+    const loads = server.last.sent.filter(m => m.method === "session/load");
+    expect(loads.map(m => m.params.sessionId)).toEqual(["s1", "s2", "s3"]);
+    const s2Load = loads.find(m => m.params.sessionId === "s2")!;
+
+    // Answer s1 and s3, leaving s2's load in flight.
+    for (const m of loads.filter(m => m.params.sessionId !== "s2")) {
+      server.last.handlers.onMessage(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: {} }));
+    }
+    await tick();
+
+    c.select("s2");
+    expect(state().app.activeId).toBe("s2");
+    expect(state().app.openOrder).toEqual(["s1", "s2", "s3"]);
+
+    // Remote poll marks s2 inactive while its session/load is still pending.
+    clock.advance(10_000);
+    await tick();
+    server.answer(server.last, "session/list", {
+      sessions: [
+        s1,
+        { ...s2, _meta: { active: false } },
+        s3,
+      ],
+    });
+    await tick();
+
+    expect(state().app.openOrder).toEqual(["s1", "s3"]);
+    expect(state().app.activeId).toBe("s3");
+
+    // Late session/load reply for s2 must not reopen s2 or steal activeId.
+    server.last.handlers.onMessage(JSON.stringify({ jsonrpc: "2.0", id: s2Load.id, result: {} }));
+    await tick();
+
+    expect(state().app.openOrder).toEqual(["s1", "s3"]);
+    expect(state().app.activeId).toBe("s3");
+    expect(state().app.open.s2).toBeUndefined();
+  });
+
   test("reconnect restores each live tab once and preserves the selected tab", async () => {
     const { c, server, clock, state } = rig();
     const rows = [active, { ...active, sessionId: "s2" }];
