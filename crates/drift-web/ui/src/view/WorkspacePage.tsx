@@ -6,6 +6,7 @@ import type { ThemePreference } from "../lib/theme";
 import type { AppState } from "../store/model";
 import { DelegationsPanel } from "./DelegationsPanel";
 import { ProjectDetailView } from "./ProjectDetailView";
+import { SchedulerPanel } from "./SchedulerPanel";
 import { pageTitle, type NavPage } from "./navigation";
 
 interface Props {
@@ -234,9 +235,16 @@ export function WorkspacePage(props: Props) {
       </div>
       <SessionRows sessions={filtered} onOpenSession={onOpenSession} onDeleteSession={onDeleteSession} showDelete />
     </Section>}
-    {page === "scheduler" && <Section title="Scheduled wakeups" note={`${timerCount} running`}>
-      <p className="workspace-description">Live scheduled timers across active sessions. Refreshes while this page is visible. Use <code>schedule_wakeup</code> in a session to create one; cancellation is available with <code>/task cancel</code>.</p>
-      <Timers groups={timerGroups} loading={loading} failures={failures} onOpenSession={onOpenSession}/>
+    {page === "scheduler" && <Section title="Scheduler management" note={`${timerCount} running`}>
+      <SchedulerPanel
+        sessions={app.sessions}
+        projects={props.registeredProjects}
+        timersBySession={new Map(timerGroups.map((g) => [g.session.id, g.timers]))}
+        loading={loading}
+        failures={failures}
+        onOpenSession={onOpenSession}
+        onRefresh={() => setTick((t) => t + 1)}
+      />
     </Section>}
     {page === "delegations" && <>
       <p className="workspace-description">Delegated tool calls from loaded sessions, grouped by their parent sessions. Open a session to load additional history.</p>
