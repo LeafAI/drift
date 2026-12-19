@@ -214,3 +214,27 @@ launchctl bootstrap "gui/$(id -u)" /Library/LaunchAgents/com.leafai.drift.plist
   # Supervisor E2E
   cargo test -p drift --features multiuser,web-auth --test supervisor_e2e
   ```
+
+---
+
+## Dependency isolation rules
+
+A plain `cargo build -p drift` is the lean CLI/ACP agent. These rules keep it that way
+(enforced by `scripts/check-lean-default.sh` and the `binary-size` job in CI):
+
+- **`drift-core` is feature-free.** No web, UI, database or auth code, and no optional
+  dependencies. It may hold *seams*: small, dependency-free traits such as
+  `web_app::WebApp` and `web_gate::ConnectionGate`, which the generic transport
+  (`acp_ws.rs`) consumes as `Option<Arc<dyn ...>>`. The implementations live elsewhere.
+  Do not move a seam into the crate that implements it: that would make `drift` depend
+  on that crate unconditionally.
+- **The web UI and its persistence belong to `drift-web`** (static site, plus `store`, the
+  owner-scoped SQLite workspace store built on `turso`). **Login belongs to
+  `drift-web-auth`.** `drift` reaches them only through the optional `web` and `web-auth`
+  features.
+- **Code that needs `ServerState` stays in the `drift` crate but is feature-gated**
+  (for example `web_workspace.rs` under `web`).
+- **New heavy dependencies go behind an opt-in feature**, never into `default`.
+  Release packaging lists its features explicitly (`Makefile`, `nightly.yml`).
+- Agent tools such as `web_fetch`, `web_download` and `web_crawl` are not the web UI and
+  are independent of the `web` feature.

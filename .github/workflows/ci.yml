@@ -64,6 +64,33 @@ jobs:
       - name: Check web-auth and multiuser features
         run: cargo check -p drift --features web-auth,multiuser
 
+  # Guards the lean default: a plain `drift` release build must stay small. The cap sits
+  # well above today (~21 MiB on macOS arm64) and well below the full feature set
+  # (~38 MiB), so it trips when an opt-in stack (turso, headless Chrome, ...) leaks back
+  # into the default build. Recalibrate deliberately, in the PR that needs more room.
+  binary-size:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build default release binary
+        run: cargo build --locked --release -p drift
+
+      - name: Enforce size ceiling
+        run: |
+          size=$(stat -c %s target/release/drift)
+          mib=$((size / 1048576))
+          echo "default release binary: ${mib} MiB (${size} bytes)" | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ "$mib" -gt 30 ]; then
+            echo "::error::default release binary is ${mib} MiB, over the 30 MiB ceiling"
+            exit 1
+          fi
+
   web-ui-check:
     runs-on: ubuntu-latest
     steps:
