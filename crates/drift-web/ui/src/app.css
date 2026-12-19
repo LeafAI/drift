@@ -866,3 +866,13 @@ body.resizing { cursor: col-resize; user-select: none; }
    to a workspace page; display:contents preserves the original flex layout. */
 .workspace-chat-view:not([hidden]) { display: contents; }
 .workspace-chat-view[hidden] { display: none; }
+
+.workspace-integration-row { display:flex; justify-content:space-between; align-items:center; gap:14px; padding:13px 4px; border-bottom:1px solid var(--line); }
+.workspace-integration-row:last-of-type { border-bottom:0; }
+.workspace-integration-main { min-width:0; flex:1; overflow-wrap:anywhere; }
+.workspace-integration-main strong { display:block; font-size:13px; font-weight:650; }
+.workspace-integration-main small { display:block; color:var(--muted); font-size:11px; padding-top:3px; }
+.workspace-tool-tags { display:flex; flex-wrap:wrap; gap:5px; margin-top:7px; }
+.workspace-tool-tags code { background:var(--panel); border:1px solid var(--line); border-radius:5px; padding:2px 5px; font-size:10px; }
+.workspace-connected { color:var(--ok); border-color:var(--ok); }
+.workspace-subheading { font-size:13px; margin:18px 0 8px; }

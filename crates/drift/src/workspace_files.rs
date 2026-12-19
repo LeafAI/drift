@@ -19,6 +19,7 @@ pub(crate) const WORKSPACE_LIST_DIR_METHOD: &str = "workspace/list_dir";
 pub(crate) const WORKSPACE_READ_FILE_METHOD: &str = "workspace/read_file";
 pub(crate) const SESSION_PLAN_METHOD: &str = "session/plan";
 pub(crate) const SESSION_SCHEDULER_METHOD: &str = "session/scheduler";
+pub(crate) const WORKSPACE_INVENTORY_METHOD: &str = "workspace/inventory";
 
 const MAX_DIR_ENTRIES: usize = 1000;
 const MAX_READ_BYTES: usize = 512 * 1024;
@@ -100,6 +101,7 @@ pub(crate) async fn handle_dispatch(
         WORKSPACE_READ_FILE_METHOD => handle_read_file(state, request).await,
         SESSION_PLAN_METHOD => handle_session_plan(state, request).await,
         SESSION_SCHEDULER_METHOD => handle_session_scheduler(state, request, owner).await,
+        WORKSPACE_INVENTORY_METHOD => handle_workspace_inventory(state, request, owner).await,
         _ => return false,
     };
     if let Err(e) = responder.respond_with_result(result) {
@@ -191,6 +193,171 @@ async fn handle_session_scheduler(
         .map(scheduler_timer_from_task)
         .collect();
     Ok(serde_json::json!({ "timers": timers }))
+}
+
+/// Never forward the raw peer connection record: `agent_conn` includes
+/// capabilities today and could add private protocol state in the future.
+/// This endpoint permits only the fields needed by the Web inventory.
+fn public_peer_metadata(
+    peer: &serde_json::Value,
+    session_filter: Option<&str>,
+) -> Option<serde_json::Value> {
+    let key = peer.get("agent_key")?.as_str()?;
+    let address = peer.get("address")?.as_str()?;
+    let attached: Vec<&str> = peer
+        .get("attached_sessions")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    if let Some(sid) = session_filter {
+        if !attached.contains(&sid) {
+            return None;
+        }
+    }
+    Some(serde_json::json!({
+        "agent_key": key,
+        "description": peer.get("description").and_then(serde_json::Value::as_str).unwrap_or(key),
+        "address": address,
+        "port": peer.get("port").and_then(serde_json::Value::as_u64).unwrap_or(0),
+        "tls": peer.get("tls").and_then(serde_json::Value::as_bool).unwrap_or(false),
+        "auth": peer.get("auth").and_then(serde_json::Value::as_str).unwrap_or("unknown"),
+        "connected": peer.get("connected").and_then(serde_json::Value::as_bool).unwrap_or(false),
+        "last_used": peer.get("last_used").and_then(serde_json::Value::as_str).unwrap_or(""),
+        "attached_sessions": attached,
+    }))
+}
+
+/// Read-only integration discovery for the caller's session. Never returns MCP
+/// config credentials, environment variables, process commands, or skill bodies.
+/// Multi-user deployments receive only their session's project-local skills and
+/// MCP config: global daemon resources/peers belong to the host, not the user.
+async fn handle_workspace_inventory(
+    state: &ServerState,
+    request: UntypedMessage,
+    owner: Option<&str>,
+) -> Result<serde_json::Value, AcpError> {
+    let params: SessionPlanParams = serde_json::from_value(request.params().clone())
+        .map_err(|_| AcpError::invalid_params().data("sessionId is required"))?;
+    let sid = drift_core::SessionId(params.session_id);
+    if !state.connections.may_share(&sid.0, owner) {
+        return Err(AcpError::invalid_params().data("unknown session"));
+    }
+    let session = state
+        .session_manager
+        .get_session(&sid)
+        .await
+        .map_err(|_| AcpError::invalid_params().data("unknown session"))?;
+    let cwd = session.cwd.unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+    let home = if owner.is_none() { dirs::home_dir() } else { None };
+    let mut skills = drift_tools::plugin_content::list_local_skills(&cwd, home.as_deref())
+        .into_iter()
+        .map(|name| serde_json::json!({"name":name,"source":"local"}))
+        .collect::<Vec<_>>();
+    let mut warnings: Vec<&str> = Vec::new();
+    // Installed plugin registry is shared with the entire daemon and is not
+    // exposed across authenticated accounts.
+    if owner.is_none() {
+        let plugins = match drift_tools::plugins_config::PluginsConfig::load() {
+            Ok(cfg) => cfg,
+            Err(_) => {
+                warnings.push("Cannot load installed plugin registry");
+                drift_tools::plugins_config::PluginsConfig::default()
+            }
+        };
+        for (plugin_name, plugin) in plugins.plugins {
+            if let Some(root) = plugin.skills_dir {
+                for name in drift_tools::plugin_content::skill_names(&root) {
+                    skills.push(serde_json::json!({"name":name,"source":plugin_name}));
+                }
+            }
+        }
+    }
+    skills.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+
+    let project_config = match drift_tools::mcp_config::McpServersConfig::load_from(&cwd) {
+        Ok(cfg) => cfg,
+        Err(_) => {
+            warnings.push("Cannot read project MCP configuration");
+            drift_tools::mcp_config::McpServersConfig::default()
+        }
+    };
+    let mut configured = project_config
+        .servers
+        .into_iter()
+        .map(|c| (c.name.clone(), (c, "project")))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    if owner.is_none() {
+        let global = match drift_tools::mcp_config::McpServersConfig::load_from_path(
+            &drift_tools::mcp_config::McpServersConfig::global_config_path(),
+        ) {
+            Ok(cfg) => cfg,
+            Err(_) => {
+                warnings.push("Cannot read global MCP configuration");
+                drift_tools::mcp_config::McpServersConfig::default()
+            }
+        };
+        for cfg in global.servers {
+            configured.entry(cfg.name.clone()).or_insert((cfg, "global"));
+        }
+    }
+    let live_tools = if owner.is_none() {
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            state.mcp_client_manager.list_tools_with_schema(),
+        )
+        .await
+        {
+            Ok(Ok(tools)) => tools,
+            _ => {
+                warnings.push("Cannot query connected MCP tools");
+                Vec::new()
+            }
+        }
+    } else {
+        Vec::new()
+    };
+    let mut tools_by_server = std::collections::BTreeMap::<String, Vec<String>>::new();
+    for tool in live_tools {
+        if let Some((server, tool_name)) = tool.name.split_once("__") {
+            tools_by_server.entry(server.to_string()).or_default().push(tool_name.to_string());
+        }
+    }
+    let mut mcp = Vec::new();
+    for (name, (cfg, scope)) in configured {
+        let tools = tools_by_server.remove(&name).unwrap_or_default();
+        let transport = match cfg.transport {
+            drift_tools::mcp_config::McpTransport::Http => "http",
+            drift_tools::mcp_config::McpTransport::Stdio => "stdio",
+        };
+        mcp.push(serde_json::json!({"name":name,"scope":scope,"transport":transport,
+            "enabled":cfg.enabled,"toolNames":tools,"description":cfg.description}));
+    }
+    for (name, tools) in tools_by_server {
+        mcp.push(serde_json::json!({"name":name,"scope":"runtime","enabled":true,"transport":"unknown","toolNames":tools}));
+    }
+    // Authenticated users see only peer connections currently attached to
+    // this authorized session, not the host's saved peers or other sessions.
+    let peer_filter = owner.map(|_| sid.0.as_str());
+    let peers = match crate::agent_conn::list_peers().await {
+        Ok(value) => serde_json::Value::Array(
+            value
+                .get("peers")
+                .and_then(serde_json::Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|peer| public_peer_metadata(peer, peer_filter))
+                .collect(),
+        ),
+        Err(_) => {
+            warnings.push("Cannot read saved ACP peers");
+            serde_json::json!([])
+        }
+    };
+    Ok(serde_json::json!({"skills":skills,"mcpServers":mcp,"peers":peers,
+        "warnings":warnings,
+        "scope": if owner.is_some() { "project" } else { "host" }}))
 }
 
 async fn resolve_session_root(
@@ -561,6 +728,24 @@ mod scheduler_tests {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn peer_inventory_strips_unexpected_capabilities_and_credentials() {
+        let record = serde_json::json!({
+            "agent_key": "a1", "address": "127.0.0.1", "port": 8765,
+            "description": "test", "auth": "token", "connected": true,
+            "tls": true, "last_used": "2026-12-19", "attached_sessions": ["s1"],
+            "capabilities": {"private_key": "SECRET_CAPABILITY"},
+            "access_token": "SECRET_TOKEN"
+        });
+        let sanitized = public_peer_metadata(&record, None).unwrap();
+        assert!(public_peer_metadata(&record, Some("other-session")).is_none());
+        assert!(public_peer_metadata(&record, Some("s1")).is_some());
+        assert_eq!(sanitized["connected"], true);
+        assert_eq!(sanitized["attached_sessions"], serde_json::json!(["s1"]));
+        assert!(!sanitized.to_string().contains("SECRET"));
+        assert!(public_peer_metadata(&serde_json::json!({"agent_key": "bad"}), None).is_none());
+    }
 
     #[tokio::test]
     async fn list_dir_sorts_dirs_first_and_skips_git() {

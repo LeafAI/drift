@@ -1022,6 +1022,15 @@ async fn scheduler_rpc_does_not_show_another_users_timers() {
     let a = hash_with_cli("alice-pw").await;
     let b = hash_with_cli("bob-pw").await;
     let f = start(&[("alice", &a), ("bob", &b)], "").await;
+    // Project-local discovery is visible to its owner, but secret-bearing MCP
+    // fields must never be included in the inventory response.
+    let mcp_dir = f.home_path.join(".drift");
+    std::fs::create_dir_all(&mcp_dir).unwrap();
+    std::fs::write(mcp_dir.join("mcp.yaml"),
+        "servers:\n  - name: visible-mcp\n    enabled: false\n    command: /bin/false\n    auth_header: INVENTORY_SECRET_DO_NOT_LEAK\n").unwrap();
+    let skill_dir = f.home_path.join(".agents/skills/visible-skill");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(skill_dir.join("SKILL.md"), "# Skill body that must not be returned").unwrap();
     let mut alice = open_ws(&f.addr, &login_cookie(&f.addr).await).await;
     let bob_login = post(&f.addr, "/auth/login", &login_body("bob", "bob-pw"), "").await;
     assert_eq!(bob_login.status, 200);
@@ -1045,6 +1054,21 @@ async fn scheduler_rpc_does_not_show_another_users_timers() {
     );
     let denied = poll_rpc(&mut bob, 64, "session/scheduler", json!({"sessionId": sid})).await;
     assert_eq!(denied["error"]["code"], -32602, "{denied}");
+    // Inventory uses the same session-ownership boundary and never exposes
+    // shared host-level peer/configuration data to authenticated accounts.
+    let allowed = poll_rpc(&mut alice, 65, "workspace/inventory", json!({"sessionId": sid})).await;
+    assert_eq!(allowed["result"]["scope"], "project", "{allowed}");
+    assert!(allowed["result"]["skills"].is_array());
+    assert_eq!(allowed["result"]["mcpServers"][0]["name"], "visible-mcp");
+    assert_eq!(allowed["result"]["skills"][0]["name"], "visible-skill");
+    assert_eq!(allowed["result"]["peers"], json!([]));
+    let body = allowed.to_string();
+    assert!(!body.contains("INVENTORY_SECRET_DO_NOT_LEAK"), "{body}");
+    assert!(!body.contains("Skill body that must not be returned"));
+    let denied = poll_rpc(&mut bob, 66, "workspace/inventory", json!({"sessionId": sid})).await;
+    assert_eq!(denied["error"]["code"], -32602, "{denied}");
+    let missing = poll_rpc(&mut alice, 67, "workspace/inventory", json!({})).await;
+    assert_eq!(missing["error"]["code"], -32602, "{missing}");
 }
 
 async fn poll_rpc(

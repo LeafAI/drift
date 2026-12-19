@@ -57,10 +57,11 @@ describe("global workspace pages", () => {
     expect(html).toContain("/src/drift");
     expect(html).toContain("/srv/api");
   });
-  test("unavailable inventories do not fabricate peer, skills or MCP data", () => {
-    expect(page("skills")).toContain("not exposed to Drift Web yet");
-    expect(page("mcp")).toContain("not yet exposed through the Web API");
-    expect(page("agents")).toContain("does not expose a global peer inventory");
+  test("integration pages show only data from the server and no fabricated status", () => {
+    expect(page("skills")).toContain("No integrations found");
+    expect(page("mcp")).toContain("No integrations found");
+    expect(page("agents")).toContain("No integrations found");
+    expect(page("mcp")).not.toContain("Tools loaded");
   });
   test("settings preserve theme controls without hardcoded credential data", () => {
     const html = page("settings");

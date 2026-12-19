@@ -261,6 +261,7 @@ export function App({ controller }: { controller: Controller }) {
             onOpenProviderDialog={() => setProviderModal(app.activeId ? "switch" : "create")}
             onSetMode={(id, mode) => void controller.setMode(id, mode)}
             getScheduler={(id) => controller.getScheduler(id)}
+            getInventory={(id) => controller.getWorkspaceInventory(id)}
           />
         )}
         {page === "chat" && !session && (

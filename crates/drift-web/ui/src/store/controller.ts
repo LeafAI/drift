@@ -787,6 +787,10 @@ export class Controller {
     return this.requireClient().readFile(sessionId, path);
   }
 
+  async getWorkspaceInventory(sessionId: string): Promise<import("../acp/client").WorkspaceInventory> {
+    return this.requireClient().getWorkspaceInventory(sessionId);
+  }
+
   async getScheduler(sessionId: string): Promise<import("../acp/client").ScheduledTimer[]> {
     return this.requireClient().getScheduler(sessionId);
   }

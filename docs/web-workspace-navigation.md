@@ -8,10 +8,10 @@ The left sidebar now provides global navigation alongside the quick-access recen
 - **Sessions**: Search by title, session ID or working directory; filter active sessions; open or delete sessions.
 - **Scheduler**: Live `schedule_wakeup` timers grouped by active session. The Web page refreshes every 15 seconds while visible. The existing `/task` commands remain responsible for cancellations, and prompts can schedule new timers.
 - **Delegations**: Existing session-grouped, bordered delegation panel aggregated across currently loaded sessions. Open older sessions to load their delegation history.
-- **Agents & Peers**: Observed delegation activity and guidance for the `agent_peers` tool. Live remote-peer inventory awaits a dedicated server API.
+- **Agents & Peers**: Live saved peer inventory and connection statuses from the host's ACP peer store, alongside observed session delegations. Authenticated multi-user sessions see only peers currently attached to their authorized session; unrelated host-level connections are hidden.
 - **Projects**: Group known sessions by their actual working directories. Project grouping is derived from session metadata, not a separate project database.
-- **Skills**: Configuration guidance. Installed-skill discovery requires a future server API; no inventory is invented.
-- **MCP Servers**: Configuration guidance. Connection inventory and management require a future server API; no connection state is invented.
+- **Skills**: Live installed skill names from Drift's local search paths and installed plugin registry. Only names and source labels are returned; not skill contents.
+- **MCP Servers**: Project/global MCP configurations merged with live connected tool names from Drift's MCP manager. Sensitive config fields are never exposed. A server with no live tools is marked `Configured`, not falsely marked connected.
 - **Providers & Models**: Shows actual configured providers and the existing provider chooser. It does not expose stored keys.
 - **Settings**: Current theme, browser voice toggle and the selected session's ACP permission mode (when available). Permission changes are per session.
 
@@ -20,3 +20,9 @@ The existing inline session list and session-tab interactions are retained. The 
 ## Verification
 
 From `crates/drift-web/ui` run `bun run typecheck && bun test`; from the repository root run `cargo build -p drift --features web,web-auth`. Browser smoke tests should cover all left navigation entries, mobile drawer navigation, session creation, and draft retention when switching between a session and Overview.
+
+## Integration inventory API
+
+`workspace/inventory` is a read-only ACP extension. It requires `{ "sessionId": "..." }` and checks the same session-ownership boundary as `session/scheduler` before loading any metadata. Responses include `scope`, `skills`, `mcpServers`, and `peers`. Only names, source labels, transport types, enabled state, live tool names, saved peer address/port/auth *type*, and connection flags are returned; neither skill bodies nor MCP credentials, commands, environment variables, or peer tokens are returned.
+
+**Privacy:** For authenticated multi-user servers, the API returns the session's project-local skills and MCP configuration only, and reports only peers attached to that session, not the host-wide peer list or installed plugin/global configuration. In an unauthenticated single-host configuration it additionally reports host-global installed skills, MCP configurations and saved peers. The UI polls while the relevant inventory page is visible. These pages remain read-only; changes still occur through Drift's existing CLI/configuration methods.

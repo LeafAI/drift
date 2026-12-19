@@ -120,6 +120,40 @@ export interface ReadFileResult {
   readonly encoding?: "utf8" | "base64";
 }
 
+export interface WorkspaceInventory {
+  readonly scope: "project" | "host";
+  readonly warnings: readonly string[];
+  readonly skills: readonly { name: string; source: string }[];
+  readonly mcpServers: readonly { name: string; scope: string; transport: string; enabled: boolean; toolNames: readonly string[]; description?: string }[];
+  readonly peers: readonly { agentKey: string; description: string; address: string; port: number; tls: boolean; auth: string; connected: boolean; lastUsed: string; attachedSessions: readonly string[] }[];
+}
+
+/** Strictly accept display-safe metadata; never expose arbitrary RPC properties. */
+export function parseWorkspaceInventory(value: unknown): WorkspaceInventory {
+  if (!isRecord(value) || !Array.isArray(value.skills) || !Array.isArray(value.mcpServers) || !Array.isArray(value.peers))
+    throw new Error("malformed workspace/inventory response");
+  const skills = value.skills.flatMap((v): WorkspaceInventory["skills"][number][] =>
+    isRecord(v) && typeof v.name === "string" && typeof v.source === "string" ? [{ name: v.name, source: v.source }] : []);
+  const mcpServers = value.mcpServers.flatMap((v): WorkspaceInventory["mcpServers"][number][] =>
+    isRecord(v) && typeof v.name === "string" && Array.isArray(v.toolNames) ? [{
+      name: v.name, scope: typeof v.scope === "string" ? v.scope : "unknown",
+      transport: typeof v.transport === "string" ? v.transport : "unknown", enabled: v.enabled === true,
+      toolNames: v.toolNames.filter((n): n is string => typeof n === "string"),
+      ...(typeof v.description === "string" ? { description: v.description } : {}),
+    }] : []);
+  const peers = value.peers.flatMap((v): WorkspaceInventory["peers"][number][] =>
+    isRecord(v) && typeof v.agent_key === "string" && typeof v.address === "string" ? [{
+      agentKey: v.agent_key,
+      description: typeof v.description === "string" ? v.description : v.agent_key,
+      address: v.address, port: typeof v.port === "number" ? v.port : 0,
+      tls: v.tls === true, auth: typeof v.auth === "string" ? v.auth : "unknown",
+      connected: v.connected === true, lastUsed: typeof v.last_used === "string" ? v.last_used : "",
+      attachedSessions: Array.isArray(v.attached_sessions) ? v.attached_sessions.filter((id): id is string => typeof id === "string") : [],
+    }] : []);
+  const warnings = Array.isArray(value.warnings) ? value.warnings.filter((w): w is string => typeof w === "string") : [];
+  return { scope: value.scope === "host" ? "host" : "project", warnings, skills, mcpServers, peers };
+}
+
 export interface ScheduledTimer {
   readonly id: string;
   readonly reason: string;
@@ -352,6 +386,10 @@ export class AcpClient {
       ...(mimeType ? { mimeType } : {}),
       ...(encoding ? { encoding } : {}),
     };
+  }
+
+  async getWorkspaceInventory(sessionId: string): Promise<WorkspaceInventory> {
+    return parseWorkspaceInventory(await this.rpc.request("workspace/inventory", { sessionId }));
   }
 
   async getScheduler(sessionId: string): Promise<ScheduledTimer[]> {

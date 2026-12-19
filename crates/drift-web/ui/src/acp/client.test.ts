@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { AcpClient, parsePermissionRequest, type ClientEvents, type PermissionOutcome } from "./client";
+import { AcpClient, parsePermissionRequest, parseWorkspaceInventory, type ClientEvents, type PermissionOutcome } from "./client";
 import type { SessionUpdate } from "./types";
 
 function rig(overrides: Partial<ClientEvents> = {}) {
@@ -188,5 +188,32 @@ describe("permission requests", () => {
     await settle();
     expect(sent[0]).toMatchObject({ id: 1, error: { message: "ui crashed" } });
     expect("result" in sent[0]).toBe(false);
+  });
+});
+
+
+describe("workspace integration inventory parsing", () => {
+  test("whitelists display fields and excludes secrets from the wire", () => {
+    const data = parseWorkspaceInventory({
+      scope: "host", secret: "ROOT_SECRET",
+      skills: [{ name: "review", source: "plugin", body: "SKILL_SECRET" }],
+      mcpServers: [{ name: "github", scope: "global", transport: "stdio", enabled: true,
+        toolNames: ["get_pr", null, 123, "list_prs"], auth_header: "HEADER_SECRET", env: { FOO: "ENV_SECRET" } }],
+      peers: [{ agent_key: "a1", description: "Saved peer", address: "127.0.0.1", port: 8765,
+        tls: false, auth: "github", connected: true, last_used: "2026-12-19", attached_sessions: ["s1", null],
+        token: "PEER_SECRET" }],
+    });
+    expect(data.skills).toEqual([{ name: "review", source: "plugin" }]);
+    expect(data.mcpServers[0]?.toolNames).toEqual(["get_pr", "list_prs"]);
+    expect(data.peers[0]?.attachedSessions).toEqual(["s1"]);
+    expect(data.peers[0]?.connected).toBe(true);
+    expect(JSON.stringify(data)).not.toMatch(/SECRET|auth_header|token|env|body/);
+  });
+  test("rejects malformed inventories and skips invalid array entries", () => {
+    expect(() => parseWorkspaceInventory({ scope: "host" })).toThrow("malformed workspace/inventory");
+    expect(parseWorkspaceInventory({ scope: "project", skills: [42, { name: "x", source: "local" }],
+      mcpServers: [{ name: "broken" }], peers: [{ address: "without key" }] })).toEqual({
+      scope: "project", warnings: [], skills: [{ name: "x", source: "local" }], mcpServers: [], peers: [],
+    });
   });
 });

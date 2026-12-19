@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import type { ProviderListResult, ScheduledTimer } from "../acp/client";
+import type { ProviderListResult, ScheduledTimer, WorkspaceInventory } from "../acp/client";
 import type { SessionSummary } from "../acp/types";
 import { groupDelegationsBySession } from "../diff/session-tables";
 import type { ThemePreference } from "../lib/theme";
@@ -23,6 +23,7 @@ interface Props {
   onOpenProviderDialog(): void;
   onSetMode(id: string, mode: string): void;
   getScheduler(sessionId: string): Promise<ScheduledTimer[]>;
+  getInventory?(sessionId: string): Promise<WorkspaceInventory>;
 }
 
 type TimerGroup = { session: SessionSummary; timers: ScheduledTimer[] };
@@ -66,6 +67,43 @@ export function useWorkspaceTimers(page: NavPage, sessions: readonly SessionSumm
     return () => { alive = false; clearInterval(timer); document.removeEventListener("visibilitychange", onVisible); };
   }, [page, ids]);
   return { groups, loading, failures };
+}
+
+/** Read-only inventory requests are scoped to a visible session and refreshed
+ * on page entry, then periodically while the browser is visible. */
+export function useLiveInventory(page: NavPage, sessionId: string | null, getInventory: Props["getInventory"]) {
+  const [data, setData] = useState<WorkspaceInventory | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const getter = useRef(getInventory);
+  getter.current = getInventory;
+  useEffect(() => {
+    if (!["agents", "skills", "mcp"].includes(page)) return;
+    setData(null);
+    if (!sessionId || !getter.current) return;
+    let active = true;
+    let busy = false;
+    const load = async () => {
+      if (busy || document.visibilityState === "hidden" || !getter.current) return;
+      busy = true;
+      setLoading(true);
+      try {
+        const inventory = await getter.current(sessionId);
+        if (active) { setData(inventory); setError(null); }
+      } catch {
+        if (active) setError("Unable to load integration data from this server.");
+      } finally {
+        if (active) setLoading(false);
+        busy = false;
+      }
+    };
+    void load();
+    const interval = setInterval(() => void load(), 20000);
+    const visible = () => { if (document.visibilityState === "visible") void load(); };
+    document.addEventListener("visibilitychange", visible);
+    return () => { active = false; clearInterval(interval); document.removeEventListener("visibilitychange", visible); };
+  }, [page, sessionId]);
+  return { data, loading, error };
 }
 
 function formatDate(value: string): string {
@@ -147,8 +185,12 @@ export function WorkspacePage(props: Props) {
   const projects = projectGroups(app.sessions);
   const timerCount = timerGroups.reduce((n, group) => n + group.timers.length, 0);
   const current = app.activeId ? app.open[app.activeId] : null;
+  const inventorySessionId = app.activeId ?? app.sessions.find((s) => s.active)?.id ?? null;
+  const { data: inventory, loading: inventoryLoading, error: inventoryError } = useLiveInventory(page, inventorySessionId, props.getInventory);
+  const inventoryHint = inventoryError ?? (!inventorySessionId ? "Open a session to view its integrations." : inventoryLoading ? "Loading live integrations…" : "No integrations found.");
 
   return <div className="workspace-page" data-page={page}>
+    {inventory && inventory.warnings.length > 0 && <div className="workspace-warning" role="status">Partial integration data: {inventory.warnings.join("; ")}</div>}
     <header className="workspace-page-heading">
       <div><span className="workspace-overline">DRIFT WORKSPACE</span><h1>{pageTitle(page)}</h1></div>
       <button type="button" className="workspace-primary" onClick={onNewSession}>+ New session</button>
@@ -214,15 +256,34 @@ export function WorkspacePage(props: Props) {
           : <p className="workspace-empty">Open a session with available permission modes to change its setting.</p>}
       </Section>
     </div>}
-    {page === "agents" && <Section title="Agents & remote peers" note="ACP"><p className="workspace-description">Drift supports local delegations and outbound ACP peers. The current Web API does not expose a global peer inventory, so this page shows the loaded delegation activity without claiming to list connections.</p>
+    {page === "agents" && <Section title="Saved remote peers" note={inventory ? `${inventory.peers.length} peers` : "ACP"}>
+      <p className="workspace-description">Saved ACP peer connections and live status from the Drift runtime. {inventory?.scope === "project" ? "Only peers attached to this session are visible in multi-user mode." : "No credentials are displayed."}</p>
       <div className="workspace-inline-metrics"><span>{delegationCount} observed delegations</span><span>{runningCount} running agent sessions</span></div>
-      {delegations.length ? <DelegationsPanel groups={delegations}/> : <p className="workspace-empty">No delegations in loaded sessions. Use the <code>agent_peers</code> tool in a chat to inspect outbound connections.</p>}
+      {inventory?.peers.map((peer) => <div className="workspace-integration-row" key={peer.agentKey}>
+        <div className="workspace-integration-main"><strong>{peer.description}</strong><small>{peer.address}:{peer.port} · {peer.auth} · {peer.tls ? "TLS" : "Plaintext"}</small>
+          {peer.attachedSessions.length > 0 && <small>{peer.attachedSessions.length} attached sessions</small>}</div>
+        <span className={`workspace-label${peer.connected ? " workspace-connected" : ""}`}>{peer.connected ? "Connected" : "Disconnected"}</span>
+      </div>)}
+      {!inventory?.peers.length && <p className="workspace-empty">{inventoryHint}</p>}
+      {delegations.length > 0 && <><h3 className="workspace-subheading">Loaded delegations</h3><DelegationsPanel groups={delegations}/></>}
     </Section>}
-    {page === "skills" && <Section title="Agent skills" note="Local configuration"><p className="workspace-description">Drift supports shared, symlink-friendly skills under <code>~/.agents/skills/</code>. An installed-skill inventory API is not exposed to Drift Web yet.</p>
-      <p className="workspace-empty">Skill management remains in the local filesystem. This page will show installed skills when server discovery support is added.</p>
+    {page === "skills" && <Section title="Discovered skills" note={inventory ? `${inventory.skills.length} available` : "Local / plugins"}>
+      <p className="workspace-description">Installed skills discovered from Drift's real local and plugin search paths. Skill content is not returned over this API.</p>
+      {inventory?.skills.map((skill, i) => <div className="workspace-integration-row" key={`${skill.source}/${skill.name}/${i}`}>
+        <div className="workspace-integration-main"><strong>{skill.name}</strong><small>{skill.source === "local" ? "Workspace or home" : `Plugin: ${skill.source}`}</small></div>
+        <span className="workspace-label">Available</span>
+      </div>)}
+      {!inventory?.skills.length && <p className="workspace-empty">{inventoryHint}</p>}
     </Section>}
-    {page === "mcp" && <Section title="MCP integrations" note="External tools"><p className="workspace-description">External MCP servers provide tools to Drift agent sessions. Server inventories and connection controls are not yet exposed through the Web API.</p>
-      <p className="workspace-empty">MCP connections are configured for the agent runtime. This page will show connection status and available tools when the server exposes that data.</p>
+    {page === "mcp" && <Section title="MCP servers and tools" note={inventory ? `${inventory.mcpServers.length} servers` : "MCP"}>
+      <p className="workspace-description">Server configurations and connected tool names from the Drift runtime. Keys, environment variables, commands and authorization headers are never returned.</p>
+      {inventory?.mcpServers.map((server) => <div className="workspace-integration-row" key={server.name}>
+        <div className="workspace-integration-main"><strong>{server.name}</strong>
+          <small>{server.transport} · {server.scope} · {server.toolNames.length} live tools{server.description ? ` · ${server.description}` : ""}</small>
+          {server.toolNames.length > 0 && <div className="workspace-tool-tags">{server.toolNames.map((name) => <code key={name}>{name}</code>)}</div>}</div>
+        <span className={`workspace-label${server.toolNames.length > 0 ? " workspace-connected" : ""}`}>{!server.enabled ? "Disabled" : server.toolNames.length > 0 ? "Tools loaded" : "Configured"}</span>
+      </div>)}
+      {!inventory?.mcpServers.length && <p className="workspace-empty">{inventoryHint}</p>}
     </Section>}
   </div>;
 }
