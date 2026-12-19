@@ -5,6 +5,7 @@ import { groupDelegationsBySession } from "../diff/session-tables";
 import type { ThemePreference } from "../lib/theme";
 import type { AppState } from "../store/model";
 import { DelegationsPanel } from "./DelegationsPanel";
+import { DelegationsLifecyclePanel } from "./DelegationsLifecyclePanel";
 import { PeersPanel } from "./PeersPanel";
 import { McpServersPanel } from "./McpServersPanel";
 import { SkillsPanel } from "./SkillsPanel";
@@ -259,6 +260,9 @@ export function WorkspacePage(props: Props) {
     {page === "delegations" && <>
       <p className="workspace-description">Delegated tool calls from loaded sessions, grouped by their parent sessions. Open a session to load additional history.</p>
       <div className="workspace-delegations"><DelegationsPanel groups={delegations} /></div>
+      <Section title="Delegation lifecycle" note={`${delegationCount} records`}>
+        <DelegationsLifecyclePanel groups={delegations} onOpenSession={onOpenSession} />
+      </Section>
     </>}
     {page === "projects" && props.selectedProjectId ? (
       <ProjectDetailView
