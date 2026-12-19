@@ -88,7 +88,7 @@ pub(crate) async fn handle_dispatch(
     true
 }
 
-fn project_store(state: &ServerState) -> Result<ProjectStore, AcpError> {
+pub(crate) fn project_store(state: &ServerState) -> Result<ProjectStore, AcpError> {
     let base_dir = state
         .session_manager
         .persistence_base_dir()

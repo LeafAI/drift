@@ -21,6 +21,7 @@ interface Props {
   onNewSession(folder?: string): void;
   registeredProjects?: readonly ProjectRecord[];
   onOpenCreateProject?(initialDirectory?: string): void;
+  onNewSessionWithProject?(folder: string, projectId: string): void;
   onDeleteSession(id: string): void;
   onOpenProviderDialog(): void;
   onSetMode(id: string, mode: string): void;
@@ -247,7 +248,7 @@ export function WorkspacePage(props: Props) {
               <div className="workspace-project-heading">
                 <strong title={reg.canonicalDir}>{reg.name}</strong>
                 <span>{reg.canonicalDir}</span>
-                <button type="button" className="workspace-soft-action" onClick={() => onNewSession(reg.canonicalDir)}>+ New session</button>
+                <button type="button" className="workspace-soft-action" onClick={() => props.onNewSessionWithProject ? props.onNewSessionWithProject(reg.canonicalDir, reg.id) : onNewSession(reg.canonicalDir)}>+ New session</button>
               </div>
               {reg.description && <p className="workspace-description">{reg.description}</p>}
             </div>

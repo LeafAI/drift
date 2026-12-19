@@ -96,6 +96,7 @@ fn meta(project: &str, id: &str, name: &str) -> SessionMetadata {
         mode: Some("ask".to_string()),
         config: [("k".to_string(), "v".to_string())].into_iter().collect(),
         cwd: Some("/work/x".to_string()),
+        project_id: None,
     }
 }
 

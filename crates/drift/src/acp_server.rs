@@ -3248,16 +3248,92 @@ impl AcpServer {
         // MCP connection, memory, or on-disk storage is created. The empty cwd
         // fallback remains for legacy ACP clients that legitimately omit it;
         // Drift Web now always sends an explicit selected folder.
-        let requested_cwd = Self::resolve_new_session_cwd(&req.cwd);
-        let cwd = match tokio::fs::canonicalize(&requested_cwd).await {
-            Ok(path) if path.is_dir() => path,
-            _ => {
+        let requested_project_id = req
+            .meta
+            .as_ref()
+            .and_then(|m| m.get("projectId").or_else(|| m.get("project_id")))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string);
+
+        let (cwd, validated_project_id) = if let Some(ref project_id) = requested_project_id {
+            let store = match crate::projects::project_store(&state) {
+                Ok(s) => s,
+                Err(e) => {
+                    let _ = responder.respond_with_error(e);
+                    return;
+                }
+            };
+            let owner = epoch.owner().map(str::to_string);
+            let pid = project_id.clone();
+            let record = match tokio::task::spawn_blocking(move || {
+                store.get(owner.as_deref(), &pid)
+            })
+            .await
+            {
+                Ok(Ok(rec)) => rec,
+                Ok(Err(e)) => {
+                    let _ = responder.respond_with_error(AcpError::new(-32602, e.to_string()));
+                    return;
+                }
+                Err(e) => {
+                    let _ = responder
+                        .respond_with_error(AcpError::internal_error().data(e.to_string()));
+                    return;
+                }
+            };
+            if record.archived {
                 let _ = responder.respond_with_error(AcpError::new(
                     -32602,
-                    "project folder must be an existing, accessible directory",
+                    "cannot create session for archived project",
                 ));
                 return;
             }
+            let project_cwd = match tokio::fs::canonicalize(&record.canonical_dir).await {
+                Ok(path) if path.is_dir() => path,
+                _ => {
+                    let _ = responder.respond_with_error(AcpError::new(
+                        -32602,
+                        "project folder must be an existing, accessible directory",
+                    ));
+                    return;
+                }
+            };
+            let trimmed_req_cwd = req.cwd.to_string_lossy().trim().to_string();
+            if !trimmed_req_cwd.is_empty() {
+                let req_canon = match tokio::fs::canonicalize(&req.cwd).await {
+                    Ok(path) => path,
+                    Err(_) => {
+                        let _ = responder.respond_with_error(AcpError::new(
+                            -32602,
+                            "projectId does not match requested cwd",
+                        ));
+                        return;
+                    }
+                };
+                if req_canon != project_cwd {
+                    let _ = responder.respond_with_error(AcpError::new(
+                        -32602,
+                        "projectId does not match requested cwd",
+                    ));
+                    return;
+                }
+            }
+            (project_cwd, Some(record.id))
+        } else {
+            let requested_cwd = Self::resolve_new_session_cwd(&req.cwd);
+            let resolved = match tokio::fs::canonicalize(&requested_cwd).await {
+                Ok(path) if path.is_dir() => path,
+                _ => {
+                    let _ = responder.respond_with_error(AcpError::new(
+                        -32602,
+                        "project folder must be an existing, accessible directory",
+                    ));
+                    return;
+                }
+            };
+            (resolved, None)
         };
         Self::connect_acp_mcp_servers(&state, &req.mcp_servers).await;
 
@@ -3324,6 +3400,14 @@ impl AcpServer {
         }
         state.connections.insert(session.id.0.clone(), epoch, connection.clone()).await;
 
+        if let Some(ref pid) = validated_project_id {
+            if let Some(store) = session.store.as_ref() {
+                if let Ok(Some(mut meta)) = store.read_metadata() {
+                    meta.project_id = Some(pid.clone());
+                    let _ = store.write_metadata(&meta);
+                }
+            }
+        }
         run_session_start_hook(&state.hooks, &DriftSessionId(session.id.0.clone()), "new").await;
 
         let mode_state = Self::build_session_mode_state(&state, &session.id.0).await;

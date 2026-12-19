@@ -39,6 +39,8 @@ pub struct SessionMetadata {
     /// existed.
     #[serde(default)]
     pub cwd: Option<String>,
+    #[serde(default)]
+    pub project_id: Option<String>,
 }
 
 /// A persisted session's metadata plus derived, non-persisted fields
@@ -1105,6 +1107,7 @@ mod tests {
             mode: None,
             config: HashMap::new(),
             cwd: None,
+            project_id: None,
         }
     }
 
@@ -1383,6 +1386,7 @@ mod tests {
             mode: None,
             config: HashMap::new(),
             cwd: None,
+            project_id: None,
         };
 
         store.write_metadata(&metadata).unwrap();

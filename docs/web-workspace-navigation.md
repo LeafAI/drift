@@ -83,3 +83,4 @@ ACP extension methods (scoped to the authenticated connection owner):
   `ProjectStore::create_backup()` to write a private `registry.json.bak-<ts>`
   snapshot). If a file is reported corrupt, inspect and preserve it before
   restoring from a known-good backup.
+- Launching a session from a registered project passes `_meta.projectId` on `session/new`, validating owner and archive state server-side while preserving legacy `cwd`-only ACP clients.
