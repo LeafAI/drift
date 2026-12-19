@@ -677,8 +677,9 @@ body.resizing { cursor: col-resize; user-select: none; }
 
 /* Approval and ask_user: keep decisions visible even for lengthy tool inputs. */
 .dialog.approval {
-  width: min(640px, 100%);
-  max-height: min(760px, calc(100dvh - 32px));
+  width: min(640px, 75vw);
+  max-height: 75vh;
+  max-height: 75dvh;
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -718,7 +719,7 @@ body.resizing { cursor: col-resize; user-select: none; }
 .approval .approval-scope-hint { margin: 10px 0 0; font-size: 11px; color: var(--muted); text-align: center; line-height: 1.45; }
 @media (max-width: 560px) {
   .scrim { padding: 10px; }
-  .dialog.approval { max-height: calc(100dvh - 20px); }
+  .dialog.approval { width: 75vw; max-height: 75vh; max-height: 75dvh; }
   .approval .approval-head { padding: 14px 16px 12px; }
   .approval .approval-body { padding: 14px 16px; }
   .approval .approval-footer { padding: 12px 16px max(14px, env(safe-area-inset-bottom)); }
