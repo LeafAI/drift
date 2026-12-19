@@ -6,6 +6,7 @@ import type { ThemePreference } from "../lib/theme";
 import type { AppState } from "../store/model";
 import { DelegationsPanel } from "./DelegationsPanel";
 import { PeersPanel } from "./PeersPanel";
+import { McpServersPanel } from "./McpServersPanel";
 import { ProjectDetailView } from "./ProjectDetailView";
 import { SchedulerPanel } from "./SchedulerPanel";
 import { pageTitle, type NavPage } from "./navigation";
@@ -363,14 +364,12 @@ export function WorkspacePage(props: Props) {
       {!inventory?.skills.length && <p className="workspace-empty">{inventoryHint}</p>}
     </Section>}
     {page === "mcp" && <Section title="MCP servers and tools" note={inventory ? `${inventory.mcpServers.length} servers` : "MCP"}>
-      <p className="workspace-description">Server configurations and connected tool names from the Drift runtime. Keys, environment variables, commands and authorization headers are never returned.</p>
-      {inventory?.mcpServers.map((server) => <div className="workspace-integration-row" key={server.name}>
-        <div className="workspace-integration-main"><strong>{server.name}</strong>
-          <small>{server.transport} · {server.scope} · {server.toolNames.length} live tools{server.description ? ` · ${server.description}` : ""}</small>
-          {server.toolNames.length > 0 && <div className="workspace-tool-tags">{server.toolNames.map((name) => <code key={name}>{name}</code>)}</div>}</div>
-        <span className={`workspace-label${server.toolNames.length > 0 ? " workspace-connected" : ""}`}>{!server.enabled ? "Disabled" : server.toolNames.length > 0 ? "Tools loaded" : "Configured"}</span>
-      </div>)}
-      {!inventory?.mcpServers.length && <p className="workspace-empty">{inventoryHint}</p>}
+      <McpServersPanel
+        inventory={inventory}
+        loading={inventoryLoading}
+        error={inventoryError}
+        onRefresh={() => onOpenSession(app.activeId ?? app.sessions[0]?.id ?? "")}
+      />
     </Section>}
   </div>;
 }
