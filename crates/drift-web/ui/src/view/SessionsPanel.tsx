@@ -115,6 +115,16 @@ export function SessionsPanel({
     return Array.from(set).sort();
   }, [sessions]);
 
+  const labels = useMemo(() => {
+    const counts = new Map<string, number>();
+    return new Map(projectOptions.map(path => {
+      const leaf = path.split(/[\\/]/).filter(Boolean).pop() || "Root";
+      const n = (counts.get(leaf) ?? 0) + 1;
+      counts.set(leaf, n);
+      return [path, n === 1 ? leaf : leaf + " (" + n + ")"] as const;
+    }));
+  }, [projectOptions]);
+
   const authorizedIds = useMemo(() => new Set(sessions.map((s) => s.id)), [sessions]);
 
   const filtered = useMemo(
@@ -166,8 +176,9 @@ export function SessionsPanel({
 
   return (
     <div className="workspace-sessions">
+      <p className="workspace-warning">Rename and archive changes last only while this panel is open.</p>
       <div className="workspace-toolbar">
-        <input
+        <input name="sessions-panel-search-sessions"
           type="search"
           aria-label="Search sessions"
           placeholder="Search title, ID, or project path"
@@ -186,17 +197,17 @@ export function SessionsPanel({
             </button>
           ))}
         </div>
-        <select
+        <select name="sessions-panel-filter-by-project"
           aria-label="Filter by project"
           value={projectFilter}
           onChange={(e) => { setProjectFilter(e.target.value); setPage(1); }}
         >
           <option value="all">All projects</option>
           {projectOptions.map((cwd) => (
-            <option key={cwd} value={cwd}>{cwd}</option>
+            <option key={cwd} value={cwd}>{labels.get(cwd)}</option>
           ))}
         </select>
-        <select
+        <select name="sessions-panel-sort-sessions"
           aria-label="Sort sessions"
           value={sortKey}
           onChange={(e) => setSortKey(e.target.value as SessionSortKey)}
@@ -205,9 +216,7 @@ export function SessionsPanel({
           <option value="title">Title</option>
           <option value="status">Runtime status</option>
         </select>
-        <button type="button" className="workspace-primary" onClick={() => onNewSession()}>
-          + New session
-        </button>
+
       </div>
 
       {selectedIds.size > 0 && (
@@ -250,7 +259,7 @@ export function SessionsPanel({
             return (
               <div className="workspace-session-row" key={s.id}>
                 <label className="workspace-session-check">
-                  <input
+                  <input name="sessions-panel-selected-ids-has"
                     type="checkbox"
                     checked={selectedIds.has(s.id)}
                     onChange={() => toggleSelect(s.id)}
@@ -260,7 +269,7 @@ export function SessionsPanel({
                 <div className="workspace-session-meta">
                   {renamingId === s.id ? (
                     <span className="workspace-toolbar">
-                      <input
+                      <input name="sessions-panel-rename-session"
                         aria-label="Rename session"
                         value={renameDraft}
                         onChange={(e) => setRenameDraft(e.target.value)}

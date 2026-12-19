@@ -46,7 +46,7 @@ import { ResizeHandle } from "./ResizeHandle";
 import { Sidebar } from "./Sidebar";
 import { WorkspacePage } from "./WorkspacePage";
 import type { ProjectRecord } from "../acp/client";
-import type { NavPage } from "./navigation";
+import { pageFromSearch, type NavPage } from "./navigation";
 
 function Banner({ controller }: { controller: Controller }) {
   const { status } = useStore(controller.store);
@@ -83,7 +83,22 @@ export function App({ controller }: { controller: Controller }) {
   // Keep the changes panel closed on page load, regardless of changed files.
   // Users can open it explicitly with either Changes control.
   const [desktopPanelOpen, setDesktopPanelOpen] = useState(false);
-  const [page, setPage] = useState<NavPage>("chat");
+  const [page, showPage] = useState<NavPage>(() =>
+    typeof window === "undefined" ? "chat" : pageFromSearch(window.location.search));
+  const setPage = (next: NavPage) => {
+    const url = new URL(window.location.href);
+    if (pageFromSearch(url.search) !== next) {
+      if (next === "chat") url.searchParams.delete("page");
+      else url.searchParams.set("page", next);
+      window.history.pushState(null, "", url);
+    }
+    showPage(next);
+  };
+  useEffect(() => {
+    const restore = () => { showPage(pageFromSearch(window.location.search)); setDrawer(null); };
+    window.addEventListener("popstate", restore);
+    return () => window.removeEventListener("popstate", restore);
+  }, []);
   const [drawer, setDrawer] = useState<"sessions" | "changes" | null>(null);
   const panelOpen = compact ? drawer === "changes" : desktopPanelOpen;
   const setPanelOpen = (open: boolean) => {
@@ -345,6 +360,7 @@ export function App({ controller }: { controller: Controller }) {
             onOpenProviderDialog={() => { if (app.activeId) setProviderModal("switch"); else beginNewSession(undefined, true); }}
             onSetMode={(id, mode) => void controller.setMode(id, mode)}
             getScheduler={(id) => controller.getScheduler(id)}
+            getHistory={ids => controller.delegationHistory(ids)}
             getInventory={(id) => controller.getWorkspaceInventory(id)}
           />
         )}
@@ -411,7 +427,7 @@ export function App({ controller }: { controller: Controller }) {
               {session.modes && (
                 <label className="mode">
                   <span>{t.mode}</span>
-                  <select
+                  <select name="app-session-modes-current"
                     aria-label={t.mode}
                     value={session.modes.current}
                     onChange={(e) => void controller.setMode(session.id, e.target.value)}
@@ -510,7 +526,7 @@ export function App({ controller }: { controller: Controller }) {
                   busy={session.busy}
                   thinkingControl={session.thinkingLevel && (
                     <label className="composer-thinking">
-                      <select aria-label="Thinking level" value={session.thinkingLevel.currentValue}
+                      <select name="app-thinking-level" aria-label="Thinking level" value={session.thinkingLevel.currentValue}
                         disabled={!connected || session.busy} onChange={e => void controller.setThinkingLevel(session.id, e.target.value)}>
                         {session.thinkingLevel.options.map(value => <option key={value} value={value}>{value === "default" ? "Default" : value === "none" ? "Off" : value === "on" ? "On" : value === "xhigh" ? "Extra high" : value[0]!.toUpperCase() + value.slice(1)}</option>)}
                       </select>
@@ -790,7 +806,7 @@ function SessionPane({
         busy={session.busy}
         thinkingControl={session.thinkingLevel && (
           <label className="composer-thinking">
-            <select
+            <select name="app-thinking-level-2"
               aria-label="Thinking level"
               value={session.thinkingLevel.currentValue}
               disabled={!connected || session.busy}

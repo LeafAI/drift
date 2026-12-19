@@ -432,6 +432,27 @@ export class AcpClient {
     this.attachmentCapabilities = { image: prompt.image === true, embeddedContext: prompt.embeddedContext === true };
   }
 
+  async delegationHistory(ids: string[]) {
+    const result = await this.rpc.request("session/list", {
+      _meta: { "cc.leafai/sessionPoll": true, "cc.leafai/delegationHistory": ids },
+    });
+    if (!isRecord(result) || !Array.isArray(result.sessions)) throw new Error("History unavailable");
+    const groups: import("../diff/session-tables").SessionDelegationGroup[] = [];
+    let scanned = 0;
+    for (const item of result.sessions) {
+      if (!isRecord(item) || typeof item.sessionId !== "string" || !ids.includes(item.sessionId)
+        || !isRecord(item._meta) || !Array.isArray(item._meta.delegations)) continue;
+      scanned++;
+      const delegations = item._meta.delegations.flatMap(row =>
+        isRecord(row) && typeof row.id === "string" && typeof row.title === "string" && typeof row.status === "string"
+          ? [{ id: row.id, title: row.title, status: row.status,
+            targetSessionId: typeof row.targetSessionId === "string" ? row.targetSessionId : undefined }] : []);
+      if (delegations.length) groups.push({ sessionId: item.sessionId,
+        sessionTitle: typeof item.title === "string" ? item.title : item.sessionId, delegations });
+    }
+    return { groups, scanned };
+  }
+
   async listSessions(): Promise<SessionSummary[]> {
     return parseSessionList(await this.rpc.request("session/list", { _meta: { "cc.leafai/sessionPoll": true } }));
   }

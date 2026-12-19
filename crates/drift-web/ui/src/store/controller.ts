@@ -837,6 +837,10 @@ export class Controller {
     return this.requireClient().getWorkspaceInventory(sessionId);
   }
 
+  delegationHistory(ids: string[]) {
+    return this.requireClient().delegationHistory(ids);
+  }
+
   async getScheduler(sessionId: string): Promise<import("../acp/client").ScheduledTimer[]> {
     return this.requireClient().getScheduler(sessionId);
   }

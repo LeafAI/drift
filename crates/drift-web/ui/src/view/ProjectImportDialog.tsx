@@ -132,7 +132,7 @@ export function ProjectImportDialog({
               </strong>
               {data.candidates.map((c) => (
                 <label key={c.canonicalDir} style={rowStyle}>
-                  <input
+                  <input name="project-import-dialog-c-already-registered"
                     type="checkbox"
                     disabled={c.alreadyRegistered || importing}
                     checked={c.alreadyRegistered || selected.has(c.canonicalDir)}

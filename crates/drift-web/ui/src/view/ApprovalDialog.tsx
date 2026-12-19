@@ -117,7 +117,7 @@ export function ApprovalDialog({ request, waiting, onAnswer }: Props) {
           {view.allowsNote && (view.kind === "question" || reasonExpanded) && (
             <label className="note-field">
               <span>{view.kind === "question" ? t.commentLabel : t.reasonLabel}</span>
-              <textarea value={note} rows={2} onChange={(e) => setNote(e.target.value)} />
+              <textarea name="approval-dialog-note" value={note} rows={2} onChange={(e) => setNote(e.target.value)} />
             </label>
           )}
         </div>

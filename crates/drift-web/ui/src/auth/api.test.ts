@@ -110,10 +110,17 @@ describe("probing for login", () => {
     const f: Fetch = async () => { throw new TypeError("net"); };
     expect(await probeLogin(f)).toBe("unreachable");
   });
+  test("a host without a gate advertises disabled login without a failed POST", async () => {
+    const { f, calls } = fake(() => res(200, { enabled: false, password: false, oauth: [] }));
+    expect(await probeLogin(f)).toBe("disabled");
+    expect(calls).toHaveLength(1);
+  });
   test("the probe sends no credentials at all", async () => {
-    const { f, calls } = fake(() => res(400));
-    await probeLogin(f);
-    expect(calls[0]!.init.body).toBe("{}");
+    const { f, calls } = fake(() => res(200, {password: false, oauth: ["github"]}));
+    expect(await probeLogin(f)).toBe("enabled");
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.url).toBe("/auth/methods");
+    expect(calls[0]!.init.body).toBeUndefined();
   });
 });
 
@@ -137,7 +144,7 @@ describe("browserAuthApi", () => {
     await api.probe();
     await api.login("u", "p");
     await api.logout();
-    expect(calls.map((c) => c.url)).toEqual(["/auth/login", "/auth/login", "/auth/logout"]);
+    expect(calls.map((c) => c.url)).toEqual(["/auth/methods", "/auth/login", "/auth/logout"]);
   });
 });
 

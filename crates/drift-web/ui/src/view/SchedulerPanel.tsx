@@ -242,7 +242,7 @@ export function SchedulerPanel({
     const nowIso = new Date().toISOString();
     const updated: ManagedSchedule = { ...s, lastRunAt: nowIso };
     setOverrides((prev) => [...prev.filter((x) => x.id !== s.id), updated]);
-    appendHistory(s.id, "triggered", "Manual immediate execution");
+    appendHistory(s.id, "triggered", "Manual trigger preview");
     setConfirmTriggerId(null);
   };
 
@@ -250,6 +250,7 @@ export function SchedulerPanel({
 
   return (
     <div className="workspace-scheduler">
+      <p className="workspace-warning">Schedule edits and triggers are local previews. They do not dispatch work.</p>
       {failures > 0 && (
         <div className="workspace-warning" role="status">
           Unable to load timers for {failures} {failures === 1 ? "session" : "sessions"}. Results may be incomplete.
@@ -257,7 +258,7 @@ export function SchedulerPanel({
       )}
 
       <div className="workspace-toolbar">
-        <input
+        <input name="scheduler-panel-search-schedules"
           type="search"
           aria-label="Search schedules"
           placeholder="Search schedules, sessions, or timezones"
@@ -290,11 +291,11 @@ export function SchedulerPanel({
           {formError && <div className="banner error" role="alert">{formError}</div>}
           <label>
             Name
-            <input value={name} onChange={(e) => setName(e.target.value)} placeholder="Hourly health check" />
+            <input name="scheduler-panel-name" value={name} onChange={(e) => setName(e.target.value)} placeholder="Hourly health check" />
           </label>
           <label>
             Target mode
-            <select value={targetMode} onChange={(e) => setTargetMode(e.target.value as "session" | "project_new_session")}>
+            <select name="scheduler-panel-target-mode" value={targetMode} onChange={(e) => setTargetMode(e.target.value as "session" | "project_new_session")}>
               <option value="session">Existing session</option>
               <option value="project_new_session">Project-scoped new session (preview)</option>
             </select>
@@ -302,7 +303,7 @@ export function SchedulerPanel({
           {targetMode === "session" ? (
             <label>
               Session
-              <select value={sessionId} onChange={(e) => setSessionId(e.target.value)}>
+              <select name="scheduler-panel-session-id" value={sessionId} onChange={(e) => setSessionId(e.target.value)}>
                 {sessions.map((s) => (
                   <option key={s.id} value={s.id}>{s.title || s.id}</option>
                 ))}
@@ -311,7 +312,7 @@ export function SchedulerPanel({
           ) : (
             <label>
               Project
-              <select value={projectId} onChange={(e) => setProjectId(e.target.value)}>
+              <select name="scheduler-panel-project-id" value={projectId} onChange={(e) => setProjectId(e.target.value)}>
                 {projects.map((p) => (
                   <option key={p.id} value={p.id}>{p.name}</option>
                 ))}
@@ -320,7 +321,7 @@ export function SchedulerPanel({
           )}
           <label>
             Schedule type
-            <select value={kind} onChange={(e) => setKind(e.target.value as ScheduleKind)}>
+            <select name="scheduler-panel-kind" value={kind} onChange={(e) => setKind(e.target.value as ScheduleKind)}>
               <option value="one_time">One-time (ISO timestamp)</option>
               <option value="interval">Interval (seconds)</option>
               <option value="cron">Recurring calendar (cron)</option>
@@ -328,15 +329,15 @@ export function SchedulerPanel({
           </label>
           <label>
             Expression
-            <input value={expression} onChange={(e) => setExpression(e.target.value)} />
+            <input name="scheduler-panel-expression" value={expression} onChange={(e) => setExpression(e.target.value)} />
           </label>
           <label>
             Timezone
-            <input value={timezone} onChange={(e) => setTimezone(e.target.value)} />
+            <input name="scheduler-panel-timezone" value={timezone} onChange={(e) => setTimezone(e.target.value)} />
           </label>
           <label>
             Misfire policy
-            <select value={misfirePolicy} onChange={(e) => setMisfirePolicy(e.target.value as "skip" | "fire_once" | "catch_up")}>
+            <select name="scheduler-panel-misfire-policy" value={misfirePolicy} onChange={(e) => setMisfirePolicy(e.target.value as "skip" | "fire_once" | "catch_up")}>
               <option value="fire_once">Fire once</option>
               <option value="skip">Skip missed</option>
               <option value="catch_up">Catch up</option>
@@ -413,7 +414,7 @@ export function SchedulerPanel({
       )}
 
       <div className="workspace-section-sub">
-        <h4>Execution history ({history.length})</h4>
+        <h4>Execution history ({history.length}) · Local preview</h4>
         {history.length === 0 ? (
           <p className="workspace-empty">No recent executions recorded in this session.</p>
         ) : (

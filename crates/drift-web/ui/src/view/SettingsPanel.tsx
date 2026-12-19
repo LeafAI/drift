@@ -78,6 +78,7 @@ export function applySettingsSave(
 }
 
 interface Props {
+  defaults?: React.ReactNode;
   theme: ThemePreference;
   onThemeChange(value: ThemePreference): void;
   speechSupported: boolean;
@@ -94,6 +95,7 @@ export function SettingsPanel({
   speechSupported,
   speechEnabled,
   onSpeechChange,
+  defaults,
   currentSession,
   onSetMode,
   isAdmin = false,
@@ -156,8 +158,7 @@ export function SettingsPanel({
   return (
     <div className="workspace-settings">
       <p className="workspace-description">
-        Precedence: Browser-local preferences &lt; Owner-scoped server settings &lt; Administrator host settings.
-        Browser preferences remain available during server outages; service restarts are never automatic.
+        Browser preferences apply locally. Owner and host fields are previews. Use Configure project to save project defaults.
       </p>
 
       {statusNote && <div className="workspace-description" role="status">{statusNote}</div>}
@@ -194,7 +195,7 @@ export function SettingsPanel({
         </div>
         <label className="workspace-setting-row">
           <span>Speak assistant responses</span>
-          <input
+          <input name="settings-panel-draft-speech-enabled"
             type="checkbox"
             disabled={!speechSupported}
             checked={draft.speechEnabled}
@@ -203,7 +204,7 @@ export function SettingsPanel({
         </label>
         <label className="workspace-setting-row">
           <span>Enter to send composer drafts</span>
-          <input
+          <input name="settings-panel-draft-enter-to-send"
             type="checkbox"
             checked={draft.enterToSend}
             onChange={(e) => setDraft((d) => ({ ...d, enterToSend: e.target.checked }))}
@@ -211,7 +212,7 @@ export function SettingsPanel({
         </label>
         <label className="workspace-setting-row">
           <span>Compact transcript density</span>
-          <input
+          <input name="settings-panel-draft-compact-transcript"
             type="checkbox"
             checked={draft.compactTranscript}
             onChange={(e) => setDraft((d) => ({ ...d, compactTranscript: e.target.checked }))}
@@ -220,10 +221,10 @@ export function SettingsPanel({
       </section>
 
       <section className="workspace-section" aria-label="Session and project defaults (owner-scoped)">
-        <h3>Session &amp; project defaults (owner-scoped)</h3>
+        <h3>Session and project defaults</h3>
         <label className="workspace-setting-row">
           <span>Default thinking effort</span>
-          <select
+          <select name="settings-panel-draft-default-thinking-effort"
             value={draft.defaultThinkingEffort}
             onChange={(e) => setDraft((d) => ({ ...d, defaultThinkingEffort: e.target.value as SettingsDraft["defaultThinkingEffort"] }))}
           >
@@ -235,7 +236,7 @@ export function SettingsPanel({
         </label>
         <label className="workspace-setting-row">
           <span>Session idle timeout (seconds)</span>
-          <input
+          <input name="settings-panel-draft-session-idle-timeout-sec"
             type="number"
             value={draft.sessionIdleTimeoutSec}
             onChange={(e) => setDraft((d) => ({ ...d, sessionIdleTimeoutSec: Number(e.target.value) }))}
@@ -244,20 +245,7 @@ export function SettingsPanel({
         {fieldErrors.sessionIdleTimeoutSec && (
           <div className="banner error" role="alert">{fieldErrors.sessionIdleTimeoutSec}</div>
         )}
-        <label className="workspace-setting-row">
-          <span>Project default provider</span>
-          <input
-            value={draft.projectDefaultProvider}
-            onChange={(e) => setDraft((d) => ({ ...d, projectDefaultProvider: e.target.value }))}
-          />
-        </label>
-        <label className="workspace-setting-row">
-          <span>Project default model</span>
-          <input
-            value={draft.projectDefaultModel}
-            onChange={(e) => setDraft((d) => ({ ...d, projectDefaultModel: e.target.value }))}
-          />
-        </label>
+        {defaults}
       </section>
 
       <section className="workspace-section" aria-label="Permissions">
@@ -267,7 +255,7 @@ export function SettingsPanel({
         </p>
         <label className="workspace-setting-row">
           <span>Require explicit approval for privileged actions</span>
-          <input
+          <input name="settings-panel-draft-explicit-approval-required"
             type="checkbox"
             checked={draft.explicitApprovalRequired}
             onChange={(e) => setDraft((d) => ({ ...d, explicitApprovalRequired: e.target.checked }))}
@@ -279,7 +267,7 @@ export function SettingsPanel({
         {currentSession?.modes ? (
           <label className="workspace-setting-row">
             <span>{currentSession.title}</span>
-            <select
+            <select name="settings-panel-selected-session-permission-mode"
               aria-label="Selected session permission mode"
               value={currentSession.modes.current}
               disabled={currentSession.busy}
@@ -299,9 +287,9 @@ export function SettingsPanel({
         <h3>Administrator server settings (host-wide)</h3>
         <label className="workspace-setting-row">
           <span>Server bind host (restart required)</span>
-          <input
+          <input name="settings-panel-server-bind-host"
             disabled={!isAdmin}
-            value={draft.serverBindHost}
+            aria-label="Server bind host" value={draft.serverBindHost}
             onChange={(e) => setDraft((d) => ({ ...d, serverBindHost: e.target.value }))}
           />
         </label>

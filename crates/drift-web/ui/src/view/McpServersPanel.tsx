@@ -89,7 +89,7 @@ export function McpServersPanel({
   canModifyHostConfig = true,
   onRefresh,
 }: Props) {
-  const initialGlobal = useMemo<McpServerRecord[]>(() => {
+  const inventoryServers = useMemo<McpServerRecord[]>(() => {
     if (!inventory) return [];
     return inventory.mcpServers.map((s) => ({
       name: s.name,
@@ -97,19 +97,22 @@ export function McpServersPanel({
       precedence: s.scope === "project" ? "project-only" : "inherited",
       transport: s.transport === "http" || s.transport === "sse" ? s.transport : "stdio",
       enabled: s.enabled,
-      connected: s.enabled,
+      connected: s.enabled && s.toolNames.length > 0,
       restartRequired: false,
-      endpointOrCommand: s.scope === "project" ? "project-mcp" : "global-mcp",
-      authFlow: "env_ref",
+      endpointOrCommand: "Not reported",
       toolNames: s.toolNames,
       description: s.description,
       lastError: null,
     }));
   }, [inventory]);
 
+  const inventoryRows = useMemo(() => resolveEffectiveMcpServers(
+    inventoryServers.filter(row => row.scope === "global"),
+    inventoryServers.filter(row => row.scope === "project"),
+  ), [inventoryServers]);
   const [servers, setServers] = useState<McpServerRecord[]>([]);
   const [initialized, setInitialized] = useState(false);
-  const effectiveList = initialized ? servers : resolveEffectiveMcpServers(initialGlobal, []);
+  const effectiveList = initialized ? servers : inventoryRows;
 
   const [search, setSearch] = useState("");
   const [scopeFilter, setScopeFilter] = useState<"all" | McpScope>("all");
@@ -129,7 +132,7 @@ export function McpServersPanel({
 
   const ensureInitialized = (): McpServerRecord[] => {
     if (initialized) return servers;
-    const base = resolveEffectiveMcpServers(initialGlobal, []);
+    const base = inventoryRows;
     setServers(base);
     setInitialized(true);
     return base;
@@ -210,7 +213,7 @@ export function McpServersPanel({
     setServers(
       current.map((s) =>
         s.name === srv.name && s.scope === srv.scope
-          ? { ...s, connected: s.enabled, restartRequired: false, lastError: null }
+          ? { ...s, connected: s.enabled && s.toolNames.length > 0, restartRequired: false, lastError: null }
           : s,
       ),
     );
@@ -261,6 +264,7 @@ export function McpServersPanel({
 
   return (
     <div className="workspace-mcp">
+      <p className="workspace-warning">Server changes and reconnects are local previews. They do not update the MCP runtime.</p>
       {error && <div className="banner error" role="alert">{error}</div>}
       <p className="workspace-description">
         Global and project-scoped MCP servers. Project overrides take precedence over global entries.
@@ -268,7 +272,7 @@ export function McpServersPanel({
       </p>
 
       <div className="workspace-toolbar">
-        <input
+        <input name="mcp-servers-panel-search-mcp-servers"
           type="search"
           aria-label="Search MCP servers"
           placeholder="Filter servers by name or transport"
@@ -297,18 +301,18 @@ export function McpServersPanel({
           {formError && <div className="banner error" role="alert">{formError}</div>}
           <label>
             Server name
-            <input value={name} onChange={(e) => setName(e.target.value)} />
+            <input name="mcp-servers-panel-name" value={name} onChange={(e) => setName(e.target.value)} />
           </label>
           <label>
             Scope
-            <select value={scope} onChange={(e) => setScope(e.target.value as McpScope)}>
+            <select name="mcp-servers-panel-scope" value={scope} onChange={(e) => setScope(e.target.value as McpScope)}>
               <option value="project">Project</option>
               <option value="global" disabled={!canModifyHostConfig}>Global (host)</option>
             </select>
           </label>
           <label>
             Transport
-            <select value={transport} onChange={(e) => setTransport(e.target.value as McpTransport)}>
+            <select name="mcp-servers-panel-transport" value={transport} onChange={(e) => setTransport(e.target.value as McpTransport)}>
               <option value="http">http</option>
               <option value="sse">sse</option>
               <option value="stdio">stdio</option>
@@ -316,11 +320,11 @@ export function McpServersPanel({
           </label>
           <label>
             Command or endpoint URL
-            <input value={endpointOrCommand} onChange={(e) => setEndpointOrCommand(e.target.value)} />
+            <input name="mcp-servers-panel-endpoint-or-command" value={endpointOrCommand} onChange={(e) => setEndpointOrCommand(e.target.value)} />
           </label>
           <label>
             Auth flow
-            <select value={authFlow} onChange={(e) => setAuthFlow(e.target.value as "none" | "env_ref" | "oauth")}>
+            <select name="mcp-servers-panel-auth-flow" value={authFlow} onChange={(e) => setAuthFlow(e.target.value as "none" | "env_ref" | "oauth")}>
               <option value="env_ref">Environment / secret reference</option>
               <option value="oauth">Existing OAuth flow</option>
               <option value="none">None</option>
@@ -328,11 +332,11 @@ export function McpServersPanel({
           </label>
           <label>
             Secret reference (redacted)
-            <input value={secretRef} onChange={(e) => setSecretRef(e.target.value)} placeholder="env:MCP_TOKEN" />
+            <input name="mcp-servers-panel-secret-ref" value={secretRef} onChange={(e) => setSecretRef(e.target.value)} placeholder="env:MCP_TOKEN" />
           </label>
           <label>
             Description
-            <input value={description} onChange={(e) => setDescription(e.target.value)} />
+            <input name="mcp-servers-panel-description" value={description} onChange={(e) => setDescription(e.target.value)} />
           </label>
           <div className="workspace-toolbar">
             <button type="button" className="workspace-primary" onClick={saveServer}>Save server</button>
@@ -353,7 +357,7 @@ export function McpServersPanel({
                 <strong>{srv.name}</strong>
                 <small>
                   {srv.scope} · {srv.precedence} · {srv.transport} ·{" "}
-                  {srv.enabled ? (srv.connected ? "connected" : "pending") : "disabled"}
+                  {srv.enabled ? (srv.connected ? "tools available" : "enabled") : "disabled"}
                   {srv.restartRequired ? " · restart/reconnect required" : ""}
                 </small>
                 {srv.description && <small>{srv.description}</small>}
@@ -382,7 +386,7 @@ export function McpServersPanel({
         <div className="workspace-card" aria-label="MCP server schema inspection">
           <h3>Inspect: {inspected.name}</h3>
           <p className="workspace-description">
-            Precedence: {inspected.precedence} · Auth: {inspected.authFlow ?? "none"} · Endpoint:{" "}
+            Precedence: {inspected.precedence} · Auth: {inspected.authFlow ?? "Not reported"} · Endpoint:{" "}
             <code>{redactSensitiveText(inspected.endpointOrCommand)}</code>
           </p>
           <p className="workspace-description">
@@ -394,7 +398,7 @@ export function McpServersPanel({
 
       <div className="workspace-section-sub">
         <h4>Tool inventory search (untrusted descriptions)</h4>
-        <input
+        <input name="mcp-servers-panel-search-mcp-tools"
           type="search"
           aria-label="Search MCP tools"
           placeholder="Search tool names"

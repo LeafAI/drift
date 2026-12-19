@@ -43,7 +43,7 @@ export function buildProjectRows(
     }
     byPath.set(group.path, {
       id: `folder:${group.path}`,
-      name: group.path,
+      name: group.path.split(/[\\/]/).filter(Boolean).pop() || "Folder",
       path: group.path,
       archived: false,
       registered: false,
@@ -122,7 +122,7 @@ export function ProjectsPanel({
       </p>
 
       <div className="workspace-toolbar">
-        <input
+        <input name="projects-panel-search-projects"
           type="search"
           aria-label="Search projects"
           placeholder="Filter by project name or path"
@@ -130,7 +130,7 @@ export function ProjectsPanel({
           onChange={(e) => setQuery(e.target.value)}
         />
         <label className="workspace-checkbox">
-          <input
+          <input name="projects-panel-include-archived"
             type="checkbox"
             checked={includeArchived}
             onChange={(e) => setIncludeArchived(e.target.checked)}
@@ -138,7 +138,7 @@ export function ProjectsPanel({
           Show archived
         </label>
         <label className="workspace-checkbox">
-          <input
+          <input name="projects-panel-only-registered"
             type="checkbox"
             checked={onlyRegistered}
             onChange={(e) => setOnlyRegistered(e.target.checked)}
@@ -166,7 +166,7 @@ export function ProjectsPanel({
                   <div>
                     <strong title={row.path}>{row.name}</strong>
                     <small>
-                      {row.path} · {row.registered ? "registered" : "unregistered folder"} ·{" "}
+                      {row.name !== row.path && <>{row.path} · </>} {row.registered ? "registered" : "unregistered folder"} ·{" "}
                       {row.archived ? "archived" : "active"} · {row.sessionCount} sessions (
                       {row.activeSessions} active)
                     </small>

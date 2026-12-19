@@ -82,9 +82,8 @@ export function PeersPanel({ inventory, loading, error, onRefresh }: Props) {
   const [customPeers, setCustomPeers] = useState<PeerDefinition[]>([]);
   const [overrides, setOverrides] = useState<Map<string, Partial<PeerDefinition>>>(new Map());
   const [policies, setPolicies] = useState<Map<string, AttachmentPolicy>>(new Map());
-  const [remoteSessions, setRemoteSessions] = useState<PeerSessionRecord[]>([
-    { peerKey: "local-acp", sessionId: "remote-demo-1", owner: "workspace", attached: false, pendingPrompts: 0 },
-  ]);
+  const remoteSessions = initialPeers.flatMap(peer =>
+    peer.attachedSessions.map(sessionId => ({ peerKey: peer.agentKey, sessionId })));
   const [search, setSearch] = useState("");
   const [stateFilter, setStateFilter] = useState<"all" | "connected" | "disconnected">("all");
   const [editorOpen, setEditorOpen] = useState(false);
@@ -214,21 +213,6 @@ export function PeersPanel({ inventory, loading, error, onRefresh }: Props) {
     recordAudit(nextConnected ? `agent_open key=${p.agentKey}` : `agent_close key=${p.agentKey}`);
   };
 
-  const toggleAttach = (rec: PeerSessionRecord) => {
-    if (!rec.attached && !isAttachmentAllowed(policies, rec.peerKey, rec.sessionId)) {
-      recordAudit(`attach.denied peer=${rec.peerKey} session=${rec.sessionId}`);
-      return;
-    }
-    setRemoteSessions((prev) =>
-      prev.map((r) =>
-        r.peerKey === rec.peerKey && r.sessionId === rec.sessionId
-          ? { ...r, attached: !r.attached }
-          : r,
-      ),
-    );
-    recordAudit(`${rec.attached ? "detach" : "attach"} peer=${rec.peerKey} session=${rec.sessionId}`);
-  };
-
   const togglePolicy = (peerKey: string) => {
     const current = policies.get(peerKey) ?? "allow";
     const nextPolicy: AttachmentPolicy = current === "allow" ? "deny" : "allow";
@@ -242,6 +226,7 @@ export function PeersPanel({ inventory, loading, error, onRefresh }: Props) {
 
   return (
     <div className="workspace-peers">
+      <p className="workspace-warning">Peer and policy changes are local previews. They do not affect remote connections.</p>
       {error && <div className="banner error" role="alert">{error}</div>}
       <p className="workspace-description">
         Saved ACP peer connections and live status from the Drift runtime.{" "}
@@ -251,7 +236,7 @@ export function PeersPanel({ inventory, loading, error, onRefresh }: Props) {
       </p>
 
       <div className="workspace-toolbar">
-        <input
+        <input name="peers-panel-search-peers"
           type="search"
           aria-label="Search peers"
           placeholder="Search peer key, description, or address"
@@ -280,27 +265,27 @@ export function PeersPanel({ inventory, loading, error, onRefresh }: Props) {
           {formError && <div className="banner error" role="alert">{formError}</div>}
           <label>
             Peer key
-            <input value={agentKey} disabled={Boolean(editingKey)} onChange={(e) => setAgentKey(e.target.value)} />
+            <input name="peers-panel-agent-key" value={agentKey} disabled={Boolean(editingKey)} onChange={(e) => setAgentKey(e.target.value)} />
           </label>
           <label>
             Description
-            <input value={description} onChange={(e) => setDescription(e.target.value)} />
+            <input name="peers-panel-description" value={description} onChange={(e) => setDescription(e.target.value)} />
           </label>
           <label>
             Host / address
-            <input value={address} onChange={(e) => setAddress(e.target.value)} />
+            <input name="peers-panel-address" value={address} onChange={(e) => setAddress(e.target.value)} />
           </label>
           <label>
             Port
-            <input value={port} onChange={(e) => setPort(e.target.value)} />
+            <input name="peers-panel-port" value={port} onChange={(e) => setPort(e.target.value)} />
           </label>
           <label>
-            <input type="checkbox" checked={tls} onChange={(e) => setTls(e.target.checked)} />
+            <input name="peers-panel-tls" type="checkbox" checked={tls} onChange={(e) => setTls(e.target.checked)} />
             Require TLS (acp+tls)
           </label>
           <label>
             Auth mode
-            <select value={auth} onChange={(e) => setAuth(e.target.value as PeerAuthMode)}>
+            <select name="peers-panel-auth" value={auth} onChange={(e) => setAuth(e.target.value as PeerAuthMode)}>
               <option value="token_ref">Token reference</option>
               <option value="mtls_ref">mTLS reference</option>
               <option value="none">None (loopback only)</option>
@@ -308,7 +293,7 @@ export function PeersPanel({ inventory, loading, error, onRefresh }: Props) {
           </label>
           <label>
             Credential reference (redacted)
-            <input value={credentialRef} onChange={(e) => setCredentialRef(e.target.value)} placeholder="env:PEER_TOKEN" />
+            <input name="peers-panel-credential-ref" value={credentialRef} onChange={(e) => setCredentialRef(e.target.value)} placeholder="env:PEER_TOKEN" />
           </label>
           <div className="workspace-toolbar">
             <button type="button" className="workspace-primary" onClick={savePeer}>Save peer</button>
@@ -358,15 +343,13 @@ export function PeersPanel({ inventory, loading, error, onRefresh }: Props) {
 
       <div className="workspace-section-sub">
         <h4>Remote session attachments</h4>
+        {!remoteSessions.length && <p className="workspace-empty">No remote sessions attached.</p>}
         {remoteSessions.map((rec) => (
           <div className="workspace-integration-row" key={`${rec.peerKey}:${rec.sessionId}`}>
             <div>
               <strong>{rec.sessionId}</strong>
-              <small>Peer: {rec.peerKey} · Owner: {rec.owner} · {rec.attached ? "attached" : "detached"}</small>
+              <small>Peer: {rec.peerKey} · Attached</small>
             </div>
-            <button type="button" className="workspace-soft-action" onClick={() => toggleAttach(rec)}>
-              {rec.attached ? "Detach" : "Attach"}
-            </button>
           </div>
         ))}
       </div>

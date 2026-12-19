@@ -37,7 +37,8 @@ describe("OverviewPanel authoritative metrics and partial failure handling", () 
     expect(m.pendingApprovalsCount).toBe(1);
     expect(m.scheduledTimersCount).toBe(2);
     expect(m.delegationsCount).toBe(1);
-    expect(m.healthyIntegrations).toBe(2);
+    expect(m.providerCount).toBe(1);
+    expect(m.mcpCount).toBe(1);
     expect(m.recordedCostUsd).toBeNull();
     expect(m.stale).toBe(false);
     expect(m.partialFailure).toBe(false);

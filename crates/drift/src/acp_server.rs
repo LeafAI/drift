@@ -4131,6 +4131,19 @@ impl AcpServer {
             .and_then(|m| m.get("cc.leafai/sessionPoll"))
             .and_then(serde_json::Value::as_bool)
             == Some(true);
+        // Opt-in only. Never read transcripts for normal sidebar polling.
+        let history_ids = req
+            .meta
+            .as_ref()
+            .and_then(|m| m.get("cc.leafai/delegationHistory"))
+            .and_then(|v| v.as_array())
+            .filter(|_| summary)
+            .map(|ids| {
+                ids.iter()
+                    .take(64)
+                    .filter_map(|v| v.as_str())
+                    .collect::<std::collections::HashSet<_>>()
+            });
         let persisted = if summary {
             state.session_manager.list_session_summaries().await
         } else {
@@ -4183,6 +4196,24 @@ impl AcpServer {
                 if summary {
                     let mut meta = serde_json::Map::new();
                     meta.insert("active".into(), serde_json::json!(active));
+                    if let Some(ids) = &history_ids {
+                        if !ids.contains(entry.metadata.id.as_str()) {
+                            continue;
+                        }
+                        let base = state
+                            .session_manager
+                            .persistence_base_dir()
+                            .map(std::path::PathBuf::from);
+                        let project = entry.metadata.project_name.clone();
+                        let id = entry.metadata.id.clone();
+                        let rows = tokio::task::spawn_blocking(move || {
+                            Self::historical_delegations(&base?, &project, &id)
+                        })
+                        .await
+                        .ok()
+                        .flatten();
+                        meta.insert("delegations".into(), serde_json::json!(rows));
+                    }
                     infos.push(
                         SessionInfo::new(SessionId::from(entry.metadata.id), session_cwd)
                             .title(entry.metadata.name)
@@ -4245,6 +4276,72 @@ impl AcpServer {
             infos
         };
         let _ = responder.respond(ListSessionsResponse::new(sessions));
+    }
+
+    // Look up only an authorized list entry. Never resume a runtime, replay
+    // session notifications or return raw tool results to the browser.
+    fn historical_delegations(
+        base: &std::path::Path,
+        project: &str,
+        id: &str,
+    ) -> Option<Vec<serde_json::Value>> {
+        for component in [project, id] {
+            if std::path::Path::new(component).file_name()?.to_str()? != component {
+                return None;
+            }
+        }
+        let store = drift_core::SessionStore::open(base, project, id);
+        let metadata = store.load_metadata().ok()?;
+        if metadata.id != id || metadata.project_name != project {
+            return None;
+        }
+        let path = store.session_dir().join("messages.json");
+        if !path.try_exists().ok()? {
+            return Some(vec![]);
+        }
+        if path.metadata().ok()?.len() > 8 * 1024 * 1024 {
+            return None;
+        }
+        let (messages, _, _) = store.load_messages().ok()?;
+        let mut calls = std::collections::BTreeMap::new();
+        for message in &messages {
+            let mut add = |name: String, key: String| {
+                let lower = name.to_lowercase();
+                if ["delegat", "spawn", "subagent"].iter().any(|s| lower.contains(s))
+                    && calls.len() < 100
+                {
+                    calls.insert(
+                        key.clone(),
+                        serde_json::json!({"id": key, "title": name, "status": "unknown"}),
+                    );
+                }
+            };
+            match StoredMessage::from(message) {
+                StoredMessage::ToolCall { tool_name, tool_call_id, .. } => {
+                    add(tool_name, tool_call_id)
+                }
+                StoredMessage::ReasonedToolCall { tool_calls, .. } => {
+                    for call in tool_calls {
+                        add(call.tool_name, call.tool_call_id);
+                    }
+                }
+                StoredMessage::Tool { tool_call_id, output, error, .. } => {
+                    if let Some(row) = calls.get_mut(&tool_call_id) {
+                        row["status"] =
+                            serde_json::json!(if error.is_some() { "failed" } else { "completed" });
+                        if let Some(target) =
+                            ["sub_session_id", "subSessionId", "sessionId", "session_id"]
+                                .iter()
+                                .find_map(|key| output.get(*key).and_then(|v| v.as_str()))
+                        {
+                            row["targetSessionId"] = serde_json::json!(target);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Some(calls.into_values().collect())
     }
 
     /// Handles `session/delete` -- permanently deletes a session known via
@@ -11052,6 +11149,37 @@ mod tests {
     use std::pin::Pin;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+    #[test]
+    fn historical_delegations_exclude_unrelated_content_and_invalid_paths() {
+        let root = tempfile::tempdir().unwrap();
+        let store = drift_core::SessionStore::new(root.path(), "fixture", "s1").unwrap();
+        let write = |file: &str, value: Value| {
+            std::fs::write(store.session_dir().join(file), value.to_string()).unwrap();
+        };
+        write(
+            "metadata.json",
+            json!({"id":"s1","name":"Example","created_at":"2026-12-01",
+            "status":"Active","project_name":"fixture","config":{}}),
+        );
+        write(
+            "messages.json",
+            json!([
+                {"role":"tool_call","tool_name":"delegate","tool_call_id":"c1","input":{"prompt":"private"}},
+                {"role":"tool","tool_name":"delegate","tool_call_id":"c1","output":{"sub_session_id":"child","text":"private"}},
+                {"role":"tool_call","tool_name":"read","tool_call_id":"c2","input":{}}
+            ]),
+        );
+        let rows = AcpServer::historical_delegations(root.path(), "fixture", "s1").unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                json!({"id":"c1","title":"delegate","status":"completed","targetSessionId":"child"})
+            ]
+        );
+        assert!(AcpServer::historical_delegations(root.path(), "../fixture", "s1").is_none());
+        assert!(AcpServer::historical_delegations(root.path(), "fixture", "missing").is_none());
+    }
 
     struct MockTool;
 

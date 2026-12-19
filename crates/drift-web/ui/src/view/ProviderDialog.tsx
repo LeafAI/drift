@@ -119,7 +119,7 @@ export function ProviderDialog({ mode, providers, busy, onSubmit, onClose }: Pro
               <>
                 <label className="field">
                   <span>{t.providerNameLabel}</span>
-                  <select value={selectedName} onChange={(e) => setSelectedName(e.target.value)}>
+                  <select name="provider-dialog-selected-name" value={selectedName} onChange={(e) => setSelectedName(e.target.value)}>
                     {configured.map((p) => (
                       <option key={p.name} value={p.name}>
                         {p.name} ({p.providerType} · {p.model}){p.isDefault ? " [default]" : ""}
@@ -129,7 +129,7 @@ export function ProviderDialog({ mode, providers, busy, onSubmit, onClose }: Pro
                 </label>
                 <label className="field">
                   <span>{t.modelLabel}</span>
-                  <input
+                  <input name="provider-dialog-model-override"
                     type="text"
                     value={modelOverride}
                     onChange={(e) => setModelOverride(e.target.value)}
@@ -142,7 +142,7 @@ export function ProviderDialog({ mode, providers, busy, onSubmit, onClose }: Pro
             <>
               <label className="field">
                 <span>{t.providerTypeLabel}</span>
-                <select value={providerType} onChange={(e) => setProviderType(e.target.value)}>
+                <select name="provider-dialog-provider-type" value={providerType} onChange={(e) => setProviderType(e.target.value)}>
                   {PROVIDER_TYPES.map((pt) => (
                     <option key={pt} value={pt}>{pt}</option>
                   ))}
@@ -150,7 +150,7 @@ export function ProviderDialog({ mode, providers, busy, onSubmit, onClose }: Pro
               </label>
               <label className="field">
                 <span>{t.modelLabel}</span>
-                <input
+                <input name="provider-dialog-custom-model"
                   type="text"
                   value={customModel}
                   onChange={(e) => setCustomModel(e.target.value)}
@@ -160,7 +160,7 @@ export function ProviderDialog({ mode, providers, busy, onSubmit, onClose }: Pro
               </label>
               <label className="field">
                 <span>{t.apiKeyLabel}</span>
-                <input
+                <input name="provider-dialog-api-key"
                   type="password"
                   value={apiKey}
                   onChange={(e) => setApiKey(e.target.value)}
@@ -170,7 +170,7 @@ export function ProviderDialog({ mode, providers, busy, onSubmit, onClose }: Pro
               </label>
               <label className="field">
                 <span>{t.baseUrlLabel}</span>
-                <input
+                <input name="provider-dialog-base-url"
                   type="url"
                   value={baseUrl}
                   onChange={(e) => setBaseUrl(e.target.value)}
@@ -179,7 +179,7 @@ export function ProviderDialog({ mode, providers, busy, onSubmit, onClose }: Pro
               </label>
               <label className="field">
                 <span>{t.authTypeLabel}</span>
-                <select value={authType} onChange={(e) => setAuthType(e.target.value as "" | "api-key" | "bearer")}>
+                <select name="provider-dialog-auth-type" value={authType} onChange={(e) => setAuthType(e.target.value as "" | "api-key" | "bearer")}>
                   <option value="">Auto</option>
                   <option value="api-key">api-key (x-api-key)</option>
                   <option value="bearer">bearer (Authorization)</option>

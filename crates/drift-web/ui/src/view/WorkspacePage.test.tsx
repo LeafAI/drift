@@ -3,7 +3,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import type { SessionSummary } from "../acp/types";
 import { newSession, type AppState } from "../store/model";
 import { emptyApp } from "../store/model";
-import { primaryNavigation, workspaceNavigation, pageTitle } from "./navigation";
+import { primaryNavigation, workspaceNavigation, pageFromSearch, pageTitle } from "./navigation";
 import { projectGroups, WorkspacePage } from "./WorkspacePage";
 
 const sessions: SessionSummary[] = [
@@ -70,4 +70,25 @@ describe("global workspace pages", () => {
     expect(html).toContain('aria-pressed="true"');
     expect(html).not.toContain("api_key");
   });
+});
+
+test("workspace routes accept menu keys and reject unknown pages", () => {
+  for (const {id} of [...primaryNavigation, ...workspaceNavigation, {id: "settings" as const}]) {
+    expect(pageFromSearch("?tab=a&page=" + id)).toBe(id);
+  }
+  expect(pageFromSearch("?page=other")).toBe("chat");
+});
+
+test("workspace menus expose named controls and only real inventory", () => {
+  for (const { id } of [...primaryNavigation, ...workspaceNavigation, { id: "settings" as const }]) {
+    for (const [tag] of page(id).matchAll(/<(?:input|select|textarea)\b[^>]*>/g)) {
+      expect(tag).toMatch(/\s(?:name|id)="/);
+    }
+  }
+  expect(page("sessions").match(/\+ New session/g)).toHaveLength(1);
+  expect(page("agents")).not.toContain("remote-demo-1");
+  expect(page("providers")).not.toContain("auth=api_key");
+  expect(page("projects")).not.toContain("<strong title=\"/srv/api\">/srv/api");
+  expect(page("settings")).toContain('aria-label="Server bind host"');
+  expect(page("skills")).toContain("<strong>Source</strong>");
 });

@@ -14,7 +14,7 @@ export type Fetch = (url: string, init: RequestInit) => Promise<Response>;
 
 /** What the server said about login being enabled. */
 export type Probe =
-  /** Login is on: a request with no credentials is refused as malformed. */
+  /** The server advertises cookie authentication. */
   | "enabled"
   /** No login here (the endpoint does not exist): any refusal is about a token or origin. */
   | "disabled"
@@ -46,9 +46,7 @@ const PROVIDERS: readonly OAuthProvider[] = ["google", "github", "gitlab"];
 
 /** Discover only enabled mechanisms. Never expose account mappings or secrets. */
 export async function signInMethods(fetchImpl: Fetch = (u, i) => fetch(u, i)): Promise<SignInMethods> {
-  const res = await fetchImpl(METHODS_PATH, {
-    method: "GET", credentials: "same-origin", cache: "no-store", redirect: "error",
-  });
+  const res = await fetchMethods(fetchImpl);
   // Older password-only servers don't expose discovery.
   if (res.status === 404) return { password: true, oauth: [] };
   if (!res.ok) throw new Error("Could not discover sign-in methods");
@@ -104,18 +102,25 @@ async function jsonOf(res: Response): Promise<unknown> {
   }
 }
 
-/**
- * Asks whether login is enabled, without trying to log in.
- *
- * Sends an empty credentials object. A server with login refuses it as malformed
- * (400) *before* any password work or throttle accounting, so this cannot lock
- * anyone out and costs the server nothing; a server without login has no such
- * endpoint (404).
- */
+function fetchMethods(fetchImpl: Fetch) {
+  return fetchImpl(METHODS_PATH, {
+    method: "GET", credentials: "same-origin", cache: "no-store", redirect: "error",
+  });
+}
+
 export async function probeLogin(fetchImpl: Fetch): Promise<Probe> {
   let res: Response;
   try {
-    res = await post(fetchImpl, LOGIN_PATH, "{}");
+    res = await fetchMethods(fetchImpl);
+    if (res.status === 200) {
+      const methods = await jsonOf(res);
+      if (!methods || typeof methods !== "object" || !("password" in methods)
+        || !("oauth" in methods) || typeof methods.password !== "boolean"
+        || !Array.isArray(methods.oauth)) return "disabled";
+      return "enabled" in methods && methods.enabled === false ? "disabled" : "enabled";
+    }
+    // Only legacy password-only servers need the empty-body probe.
+    if (res.status === 404) res = await post(fetchImpl, LOGIN_PATH, "{}");
   } catch {
     return "unreachable";
   }

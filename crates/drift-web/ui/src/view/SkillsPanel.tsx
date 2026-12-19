@@ -98,10 +98,14 @@ export function SkillsPanel({
     }));
   }, [inventory]);
 
+  const inventoryRows = useMemo(() => resolveEffectiveSkills(
+    discoveredSkills.filter(row => row.scope === "global"),
+    discoveredSkills.filter(row => row.scope === "project"),
+  ), [discoveredSkills]);
   const [skills, setSkills] = useState<SkillRecord[]>([]);
   const [initialized, setInitialized] = useState(false);
   const [rollbackSnapshot, setRollbackSnapshot] = useState<SkillRecord[] | null>(null);
-  const effectiveSkills = initialized ? skills : resolveEffectiveSkills(discoveredSkills, []);
+  const effectiveSkills = initialized ? skills : inventoryRows;
 
   const [search, setSearch] = useState("");
   const [scopeFilter, setScopeFilter] = useState<"all" | SkillScope>("all");
@@ -121,7 +125,7 @@ export function SkillsPanel({
 
   const ensureInitialized = (): SkillRecord[] => {
     if (initialized) return skills;
-    const base = resolveEffectiveSkills(discoveredSkills, []);
+    const base = inventoryRows;
     setSkills(base);
     setInitialized(true);
     return base;
@@ -234,6 +238,7 @@ Validated fixture skill manifest (${parsedSize} bytes).`),
 
   return (
     <div className="workspace-skills">
+      <p className="workspace-warning">Installation and changes are local previews. They do not change files.</p>
       {error && <div className="banner error" role="alert">{error}</div>}
       {formError && <div className="banner error" role="alert">{formError}</div>}
       <p className="workspace-description">
@@ -242,7 +247,7 @@ Validated fixture skill manifest (${parsedSize} bytes).`),
       </p>
 
       <div className="workspace-toolbar">
-        <input
+        <input name="skills-panel-search-skills"
           type="search"
           aria-label="Search skills"
           placeholder="Search skills by name, source, or description"
@@ -250,6 +255,7 @@ Validated fixture skill manifest (${parsedSize} bytes).`),
           onChange={(e) => setSearch(e.target.value)}
         />
         <div className="workspace-segments" role="group" aria-label="Skill scope filter">
+          <strong>Scope</strong>
           {(["all", "global", "project"] as const).map((sc) => (
             <button
               key={sc}
@@ -262,6 +268,7 @@ Validated fixture skill manifest (${parsedSize} bytes).`),
           ))}
         </div>
         <div className="workspace-segments" role="group" aria-label="Skill origin filter">
+          <strong>Source</strong>
           {(["all", "managed", "external"] as const).map((orig) => (
             <button
               key={orig}
@@ -289,33 +296,33 @@ Validated fixture skill manifest (${parsedSize} bytes).`),
           <h3>Install skill</h3>
           <label>
             Skill slug
-            <input value={skillName} onChange={(e) => setSkillName(e.target.value)} placeholder="fixture-skill" />
+            <input name="skills-panel-skill-name" value={skillName} onChange={(e) => setSkillName(e.target.value)} placeholder="fixture-skill" />
           </label>
           <label>
             Source path / archive
-            <input value={sourcePath} onChange={(e) => setSourcePath(e.target.value)} />
+            <input name="skills-panel-source-path" value={sourcePath} onChange={(e) => setSourcePath(e.target.value)} />
           </label>
           <label>
             Scope
-            <select value={scope} onChange={(e) => setScope(e.target.value as SkillScope)}>
+            <select name="skills-panel-scope" value={scope} onChange={(e) => setScope(e.target.value as SkillScope)}>
               <option value="project">Project</option>
               <option value="global" disabled={!canModifyHostConfig}>Global (host)</option>
             </select>
           </label>
           <label>
             Version
-            <input value={version} onChange={(e) => setVersion(e.target.value)} />
+            <input name="skills-panel-version" value={version} onChange={(e) => setVersion(e.target.value)} />
           </label>
           <label>
             Manifest size (bytes)
-            <input value={sizeBytes} onChange={(e) => setSizeBytes(e.target.value)} />
+            <input name="skills-panel-size-bytes" value={sizeBytes} onChange={(e) => setSizeBytes(e.target.value)} />
           </label>
           <label>
             Description
-            <input value={description} onChange={(e) => setDescription(e.target.value)} />
+            <input name="skills-panel-description" value={description} onChange={(e) => setDescription(e.target.value)} />
           </label>
           <label>
-            <input
+            <input name="skills-panel-confirmed-provenance"
               type="checkbox"
               checked={confirmedProvenance}
               onChange={(e) => setConfirmedProvenance(e.target.checked)}

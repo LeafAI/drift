@@ -168,19 +168,18 @@ export function DelegationsLifecyclePanel({ groups, onOpenSession }: Props) {
   return (
     <div className="workspace-delegations">
       <p className="workspace-description">
-        Delegation lifecycle records correlated with parent and target sessions. Payloads are redacted
-        according to session visibility; unrelated tasks are never terminated on cancel or abort.
+        Queue, cancel and retry are previews only. They do not change running tasks.
       </p>
 
       <div className="workspace-toolbar">
-        <input
+        <input name="delegations-lifecycle-panel-search-delegations"
           type="search"
           aria-label="Search delegations"
           placeholder="Search ID, prompt, or session"
           value={query}
           onChange={(e) => setQuery(e.target.value)}
         />
-        <select
+        <select name="delegations-lifecycle-panel-filter-delegation-status"
           aria-label="Filter delegation status"
           value={statusFilter}
           onChange={(e) => setStatusFilter(e.target.value as "all" | DelegationStatus)}
@@ -203,7 +202,7 @@ export function DelegationsLifecyclePanel({ groups, onOpenSession }: Props) {
           <h3>Create delegation</h3>
           <label>
             Parent session
-            <select value={newParentId} onChange={(e) => setNewParentId(e.target.value)}>
+            <select name="delegations-lifecycle-panel-new-parent-id" value={newParentId} onChange={(e) => setNewParentId(e.target.value)}>
               {groups.map((g) => (
                 <option key={g.sessionId} value={g.sessionId}>{g.sessionTitle}</option>
               ))}
@@ -211,11 +210,11 @@ export function DelegationsLifecyclePanel({ groups, onOpenSession }: Props) {
           </label>
           <label>
             Target sub-session ID (optional)
-            <input value={newTargetId} onChange={(e) => setNewTargetId(e.target.value)} />
+            <input name="delegations-lifecycle-panel-new-target-id" value={newTargetId} onChange={(e) => setNewTargetId(e.target.value)} />
           </label>
           <label>
             Prompt
-            <input value={newPrompt} onChange={(e) => setNewPrompt(e.target.value)} />
+            <input name="delegations-lifecycle-panel-new-prompt" value={newPrompt} onChange={(e) => setNewPrompt(e.target.value)} />
           </label>
           <div className="workspace-toolbar">
             <button type="button" className="workspace-primary" onClick={createDelegation}>Queue delegation</button>
@@ -225,7 +224,7 @@ export function DelegationsLifecyclePanel({ groups, onOpenSession }: Props) {
       )}
 
       {filtered.length === 0 ? (
-        <p className="workspace-empty">No delegations in loaded sessions match the current filter.</p>
+        <p className="workspace-empty">No delegations match the current filter.</p>
       ) : (
         <div className="workspace-list">
           {filtered.map((rec) => (

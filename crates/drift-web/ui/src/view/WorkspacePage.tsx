@@ -48,6 +48,7 @@ interface Props {
   onOpenProviderDialog(): void;
   onSetMode(id: string, mode: string): void;
   getScheduler(sessionId: string): Promise<ScheduledTimer[]>;
+  getHistory?(ids: string[]): Promise<{ groups: ReturnType<typeof groupDelegationsBySession>; scanned: number }>;
   getInventory?(sessionId: string): Promise<WorkspaceInventory>;
 }
 
@@ -59,6 +60,7 @@ function upcoming(when: string | null): number {
 
 /** A live read-only view; never treats historical tool calls as scheduled timers. */
 export function useWorkspaceTimers(page: NavPage, sessions: readonly SessionSummary[], getScheduler: Props["getScheduler"]) {
+  const [revision, refresh] = useState(0);
   const [groups, setGroups] = useState<TimerGroup[]>([]);
   const [loading, setLoading] = useState(false);
   const [failures, setFailures] = useState(0);
@@ -90,21 +92,22 @@ export function useWorkspaceTimers(page: NavPage, sessions: readonly SessionSumm
     const onVisible = () => { if (document.visibilityState === "visible") void refresh(); };
     document.addEventListener("visibilitychange", onVisible);
     return () => { alive = false; clearInterval(timer); document.removeEventListener("visibilitychange", onVisible); };
-  }, [page, ids]);
-  return { groups, loading, failures };
+  }, [page, ids, revision]);
+  return { groups, loading, failures, refresh: () => refresh(n => n + 1) };
 }
 
 /** Read-only inventory requests are scoped to a visible session and refreshed
  * on page entry, then periodically while the browser is visible. */
 export function useLiveInventory(page: NavPage, sessionId: string | null, getInventory: Props["getInventory"]) {
+  const [revision, refresh] = useState(0);
   const [data, setData] = useState<WorkspaceInventory | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const getter = useRef(getInventory);
   getter.current = getInventory;
   useEffect(() => {
-    if (!["agents", "skills", "mcp"].includes(page)) return;
-    setData(null);
+    if (!["overview", "agents", "skills", "mcp"].includes(page)) return;
+    setData(null); setLoading(false); setError(null);
     if (!sessionId || !getter.current) return;
     let active = true;
     let busy = false;
@@ -127,8 +130,8 @@ export function useLiveInventory(page: NavPage, sessionId: string | null, getInv
     const visible = () => { if (document.visibilityState === "visible") void load(); };
     document.addEventListener("visibilitychange", visible);
     return () => { active = false; clearInterval(interval); document.removeEventListener("visibilitychange", visible); };
-  }, [page, sessionId]);
-  return { data, loading, error };
+  }, [page, sessionId, revision]);
+  return { data, loading, error, refresh: () => refresh(n => n + 1) };
 }
 
 function formatDate(value: string): string {
@@ -202,8 +205,36 @@ export function WorkspacePage(props: Props) {
   const [search, setSearch] = useState("");
   const [sessionFilter, setSessionFilter] = useState<"all" | "active">("all");
   const [showArchived, setShowArchived] = useState(false);
-  const { groups: timerGroups, loading, failures } = useWorkspaceTimers(page, app.sessions, getScheduler);
-  const delegations = useMemo(() => groupDelegationsBySession(Object.values(app.open)), [app.open]);
+  const { groups: timerGroups, loading, failures, refresh: refreshTimers } = useWorkspaceTimers(page, app.sessions, getScheduler);
+  const [history, setHistory] = useState<ReturnType<typeof groupDelegationsBySession>>([]);
+  const [historyStatus, setHistoryStatus] = useState("");
+  const [scanning, setScanning] = useState(false);
+  const scan = useRef(0);
+  useEffect(() => () => { scan.current++; }, []);
+  const scanHistory = async () => {
+    if (!props.getHistory) return;
+    const token = ++scan.current;
+    const ids = app.sessions.filter(s => !app.open[s.id]).map(s => s.id);
+    setScanning(true);
+    setHistory([]);
+    let count = 0;
+    try {
+      for (let i = 0; i < ids.length; i += 64) {
+        setHistoryStatus("Checking saved sessions · " + i + " / " + ids.length);
+        const batch = await props.getHistory(ids.slice(i, i + 64));
+        if (token !== scan.current) return;
+        count += batch.scanned;
+        setHistory(prev => [...prev, ...batch.groups]);
+      }
+      setHistoryStatus("Checked " + count + " saved sessions · " + (ids.length - count) + " unavailable");
+    } catch { setHistoryStatus("History incomplete. Retry the scan."); }
+    finally { if (token === scan.current) setScanning(false); }
+  };
+  const delegations = useMemo(() => {
+    const visible = new Set(app.sessions.map(s => s.id));
+    return [...groupDelegationsBySession(Object.values(app.open)),
+      ...history.filter(g => visible.has(g.sessionId) && !app.open[g.sessionId])];
+  }, [app.open, app.sessions, history]);
   const delegationCount = delegations.reduce((n, group) => n + group.delegations.length, 0);
   const runningCount = Object.values(app.open).filter((s) => s.busy).length;
   const filtered = app.sessions.filter((s) => (sessionFilter === "all" || s.active) &&
@@ -211,11 +242,26 @@ export function WorkspacePage(props: Props) {
   const projects = projectGroups(app.sessions);
   const timerCount = timerGroups.reduce((n, group) => n + group.timers.length, 0);
   const current = app.activeId ? app.open[app.activeId] : null;
+  const cwd = app.sessions.find(s => s.id === app.activeId)?.cwd;
+  const project = props.registeredProjects?.find(p => p.canonicalDir === cwd);
+  const defaults = <section className="workspace-card" aria-label="Provider defaults">
+    <h3>Provider defaults</h3>
+    <p>Workspace · {providers ? [providers.defaultProvider, providers.defaultModel].filter(Boolean).join(" / ") || "Unset" : "Unavailable"}</p>
+    {project ? <>
+      <p>{project.name} · {project.config?.defaultProvider || "Inherited provider"} / {project.config?.defaultModel || "Inherited model"}</p>
+      {props.onConfigureProject && <button type="button" className="workspace-soft-action"
+        onClick={() => props.onConfigureProject?.(project)}>Configure project</button>}
+    </> : <button type="button" className="workspace-soft-action" onClick={() => props.onNavigate("projects")}>
+      Manage defaults in Projects
+    </button>}
+  </section>;
   const inventorySessionId = app.activeId ?? app.sessions.find((s) => s.active)?.id ?? null;
-  const { data: inventory, loading: inventoryLoading, error: inventoryError } = useLiveInventory(page, inventorySessionId, props.getInventory);
+  const { data: inventory, loading: inventoryLoading, error: inventoryError, refresh: refreshInventory } = useLiveInventory(page, inventorySessionId, props.getInventory);
   const inventoryHint = inventoryError ?? (!inventorySessionId ? "Open a session to view its integrations." : inventoryLoading ? "Loading live integrations…" : "No integrations found.");
 
   return <div className="workspace-page" data-page={page}>
+    {!inventorySessionId && ["skills", "agents", "mcp"].includes(page) &&
+      <p className="workspace-warning">Open a session to load its integration inventory.</p>}
     {inventory && inventory.warnings.length > 0 && <div className="workspace-warning" role="status">Partial integration data: {inventory.warnings.join("; ")}</div>}
     <header className="workspace-page-heading">
       <div><span className="workspace-overline">DRIFT WORKSPACE</span><h1>{pageTitle(page)}</h1></div>
@@ -252,11 +298,14 @@ export function WorkspacePage(props: Props) {
         loading={loading}
         failures={failures}
         onOpenSession={onOpenSession}
-        onRefresh={() => onOpenSession(app.activeId ?? app.sessions[0]?.id ?? "")}
+        onRefresh={refreshTimers}
       />
     </Section>}
     {page === "delegations" && <>
-      <p className="workspace-description">Delegated tool calls from loaded sessions, grouped by their parent sessions. Open a session to load additional history.</p>
+      <p className="workspace-description">Loaded sessions update live. Scan saved sessions for up to 100 calls per session without opening them. Histories over 8 MiB are skipped.</p>
+      {props.getHistory && <button type="button" className="workspace-secondary" disabled={scanning}
+        onClick={scanHistory}>Scan saved sessions</button>}
+      <p role="status">{historyStatus}</p>
       <div className="workspace-delegations"><DelegationsPanel groups={delegations} /></div>
       <Section title="Delegation lifecycle" note={`${delegationCount} records`}>
         <DelegationsLifecyclePanel groups={delegations} onOpenSession={onOpenSession} />
@@ -295,13 +344,14 @@ export function WorkspacePage(props: Props) {
       </Section>;
     })()}
     {page === "providers" && <Section title="Providers & models" note={providers ? `${providers.providers.length} configured` : "Unavailable"}>
+      {defaults}
       <ProvidersModelsPanel
         providers={providers}
         hasActiveSession={Boolean(current)}
         onOpenProviderDialog={props.onOpenProviderDialog}
       />
     </Section>}
-    {page === "settings" && <SettingsPanel
+    {page === "settings" && <SettingsPanel defaults={defaults}
       theme={theme}
       onThemeChange={onThemeChange}
       speechSupported={props.speechSupported}
@@ -315,7 +365,7 @@ export function WorkspacePage(props: Props) {
         inventory={inventory}
         loading={inventoryLoading}
         error={inventoryError}
-        onRefresh={() => onOpenSession(app.activeId ?? app.sessions[0]?.id ?? "")}
+        onRefresh={refreshInventory}
       />
     </Section>}
     {page === "skills" && <Section title="Discovered skills" note={inventory ? `${inventory.skills.length} available` : "Local / plugins"}>
@@ -323,15 +373,15 @@ export function WorkspacePage(props: Props) {
         inventory={inventory}
         loading={inventoryLoading}
         error={inventoryError}
-        onRefresh={() => onOpenSession(app.activeId ?? app.sessions[0]?.id ?? "")}
+        onRefresh={refreshInventory}
       />
     </Section>}
-    {page === "mcp" && <Section title="MCP servers and tools" note={inventory ? `${inventory.mcpServers.length} servers` : "MCP"}>
+    {page === "mcp" && <Section title="MCP servers and tools" note={inventory ? `${inventory.mcpServers.length} servers` : "Inventory unavailable"}>
       <McpServersPanel
         inventory={inventory}
         loading={inventoryLoading}
         error={inventoryError}
-        onRefresh={() => onOpenSession(app.activeId ?? app.sessions[0]?.id ?? "")}
+        onRefresh={refreshInventory}
       />
     </Section>}
   </div>;

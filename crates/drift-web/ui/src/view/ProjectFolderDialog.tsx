@@ -141,7 +141,7 @@ export function ProjectFolderDialog({ sessions, listProjectDirs, createProjectDi
             </button>
             {browseOpen && <div className="project-browser-content">
               <label className="field"><span>Browse within</span>
-                <select aria-label="Browse project root" value={browseSessionId ?? ""} disabled={submitting}
+                <select name="project-folder-dialog-browse-project-root" aria-label="Browse project root" value={browseSessionId ?? ""} disabled={submitting}
                   onChange={(event) => { setBrowseSessionId(event.target.value || null); setBrowsePath(""); }}>
                   {allowServerWorkspace && <option value="">Server workspace</option>}
                   {browseSources.map((s) => <option key={s.id} value={s.id}>{s.cwd}</option>)}
@@ -169,7 +169,7 @@ export function ProjectFolderDialog({ sessions, listProjectDirs, createProjectDi
                     {createOpen ? "Cancel new folder" : "+ New folder"}
                   </button>
                   {createOpen && <div className="project-browser-create-fields">
-                    <input type="text" aria-label="New folder name" placeholder="New project folder"
+                    <input name="new-folder" type="text" aria-label="New folder name" placeholder="New project folder"
                       value={folderName} disabled={creating} onChange={(event) => setFolderName(event.target.value)}
                       onKeyDown={(event) => { if (event.key === "Enter") { event.preventDefault(); void createSubfolder(); } }} />
                     <button type="button" onClick={() => void createSubfolder()}
@@ -189,7 +189,7 @@ export function ProjectFolderDialog({ sessions, listProjectDirs, createProjectDi
           </div>}
           <label className="field">
             <span>Project folder <span aria-hidden="true">*</span></span>
-            <input type="text" aria-label="Project folder" autoFocus required spellCheck={false}
+            <input name="project-folder-dialog-project-folder" type="text" aria-label="Project folder" autoFocus required spellCheck={false}
               placeholder="/Users/you/src/project" value={path} disabled={submitting}
               aria-invalid={path.trim().length > 0 && !valid}
               onChange={(event) => { setPath(event.target.value); setLocalError(null); }} />

@@ -92,7 +92,7 @@ button { cursor: pointer; }
 .sidebar .new { display: flex; align-items: center; gap: 6px; text-align: left; padding: 7px 11px; border: 1px solid var(--line); border-radius: 8px; background: var(--elevated); font-size: 13px; font-weight: 500; box-shadow: var(--shadow-sm); transition: background-color 0.15s, border-color 0.15s; }
 .sidebar .new:hover { background: var(--user); border-color: var(--line-strong); }
 .section { color: var(--muted); font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; padding: 8px 6px 2px; }
-.sessions { list-style: none; margin: 0; padding: 0; overflow: auto; flex: 1; display: flex; flex-direction: column; gap: 2px; }
+.sessions { min-height: 0; overflow-anchor: none; list-style: none; margin: 0; padding: 0; overflow: auto; flex: 1; display: flex; flex-direction: column; gap: 2px; }
 .sessions li { display: flex; align-items: center; border-radius: 8px; transition: background-color 0.12s; }
 .sessions li:hover { background: var(--hover); }
 .sessions li.active { background: var(--elevated); box-shadow: var(--shadow-sm); }
@@ -843,7 +843,7 @@ body.resizing { cursor: col-resize; user-select: none; }
 .workspace-delegations { min-height: 270px; height: min(65vh, 690px); border: 1px solid var(--line); border-radius: 12px; overflow: hidden; }
 .workspace-project { border: 1px solid var(--line); border-radius: 9px; margin-bottom: 13px; padding: 10px 14px; }
 .workspace-project-heading { display: flex; justify-content: space-between; gap: 12px; align-items: center; border-bottom: 1px solid var(--line); padding-bottom: 9px; }
-.workspace-project-heading strong { font-size: 12px; min-width: 0; overflow-wrap: anywhere; }
+.workspace-project-heading strong { display: block; font-size: 12px; min-width: 0; overflow-wrap: anywhere; }
 .workspace-project-heading span { font-size: 11px; color: var(--muted); flex-shrink: 0; }
 .workspace-provider-list { display: grid; gap: 7px; margin-bottom: 15px; }
 .workspace-provider-row { display: flex; align-items: center; gap: 11px; padding: 11px 13px; border: 1px solid var(--line); border-radius: 9px; }

@@ -21,3 +21,9 @@ export function pageTitle(page: NavPage): string {
   return [...primaryNavigation, ...workspaceNavigation, { id: "settings", name: "Settings" }]
     .find((item) => item.id === page)?.name ?? "Workspace";
 }
+
+export function pageFromSearch(search: string): NavPage {
+  const value = new URLSearchParams(search).get("page");
+  if (value === "settings") return value;
+  return [...primaryNavigation, ...workspaceNavigation].find(item => item.id === value)?.id ?? "chat";
+}

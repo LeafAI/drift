@@ -9,8 +9,8 @@ export interface OverviewMetrics {
   readonly pendingApprovalsCount: number;
   readonly scheduledTimersCount: number;
   readonly delegationsCount: number;
-  readonly healthyIntegrations: number;
-  readonly totalIntegrations: number;
+  readonly providerCount: number | null;
+  readonly mcpCount: number | null;
   readonly recordedCostUsd: number | null;
   readonly stale: boolean;
   readonly partialFailure: boolean;
@@ -37,9 +37,6 @@ export function computeOverviewMetrics(input: {
 
   const providers = input.providers?.providers ?? [];
   const mcpCount = input.inventory?.mcpServers.length ?? 0;
-  const totalIntegrations = providers.length + mcpCount;
-  const healthyProviders = providers.filter((p) => Boolean(p.model)).length;
-  const healthyIntegrations = healthyProviders + mcpCount;
 
   const threshold = input.staleThresholdMs ?? 120_000;
   const stale = input.lastRefreshMs === null ? true : input.nowMs - input.lastRefreshMs > threshold;
@@ -51,8 +48,8 @@ export function computeOverviewMetrics(input: {
     pendingApprovalsCount: input.pendingApprovalsCount,
     scheduledTimersCount: input.scheduledTimersCount,
     delegationsCount,
-    healthyIntegrations,
-    totalIntegrations,
+    providerCount: input.providers ? providers.length : null,
+    mcpCount: input.inventory ? mcpCount : null,
     recordedCostUsd: null,
     stale,
     partialFailure,
@@ -186,9 +183,11 @@ export function OverviewPanel({
         </div>
         <div className="workspace-card">
           <h3>Integrations</h3>
-          <strong>{metrics.healthyIntegrations}/{metrics.totalIntegrations}</strong>
+          <button type="button" className="workspace-soft-action" onClick={() => onNavigate("providers")}>
+            Providers · {metrics.providerCount ?? "Unavailable"}
+          </button>
           <button type="button" className="workspace-soft-action" onClick={() => onNavigate("mcp")}>
-            View MCP &amp; providers
+            MCP servers · {metrics.mcpCount ?? "Unavailable"}
           </button>
         </div>
       </div>

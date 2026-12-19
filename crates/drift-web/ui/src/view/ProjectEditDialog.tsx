@@ -130,7 +130,7 @@ export function ProjectEditDialog({ project, onClose, onSubmit, onReload }: Proj
           </div>
           <label className="field">
             <span className="project-folder-label">Display name</span>
-            <input
+            <input name="project-edit-dialog-name"
               type="text"
               value={name}
               onChange={(event) => setName(event.target.value)}
@@ -142,7 +142,7 @@ export function ProjectEditDialog({ project, onClose, onSubmit, onReload }: Proj
           </label>
           <label className="field">
             <span className="project-folder-label">Description</span>
-            <textarea
+            <textarea name="project-edit-dialog-description"
               value={description}
               onChange={(event) => setDescription(event.target.value)}
               maxLength={MAX_DESCRIPTION_LEN}
