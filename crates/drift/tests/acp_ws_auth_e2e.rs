@@ -1368,4 +1368,49 @@ async fn project_registry_isolates_owners_and_rejects_duplicates() {
     let rows = alice_list["result"]["projects"].as_array().unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["name"], "Alice Alpha");
+    assert_eq!(rows[0]["revision"], 1);
+
+    // Client-supplied owner spoofing must be ignored in favor of server auth.
+    let spoof_dir = tempfile::tempdir().unwrap();
+    let spoof_canon =
+        std::fs::canonicalize(spoof_dir.path()).unwrap().to_string_lossy().into_owned();
+    let spoofed = poll_rpc(
+        &mut alice_ws,
+        5,
+        "project/create",
+        json!({"directory": spoof_canon, "name": "Spoof Attempt", "owner": "bob"}),
+    )
+    .await;
+    assert_eq!(spoofed["result"]["project"]["owner"], "alice");
+
+    // Traversal and relative paths are rejected.
+    for bad in ["relative/dir", "/tmp/../etc"] {
+        let res =
+            poll_rpc(&mut alice_ws, 6, "project/create", json!({"directory": bad, "name": "Bad"}))
+                .await;
+        assert!(res.get("error").is_some(), "expected error for {bad}: {res}");
+    }
+
+    // Cross-owner archive attempt is denied.
+    let bob_archive =
+        poll_rpc(&mut bob_ws, 5, "project/update", json!({"id": alice_id, "archived": true})).await;
+    assert!(bob_archive.get("error").is_some(), "bob must not archive alice project");
+
+    // Stale revision update fails safely with conflict code.
+    let updated = poll_rpc(
+        &mut alice_ws,
+        7,
+        "project/update",
+        json!({"id": alice_id, "name": "Alice v2", "expectedRevision": 1}),
+    )
+    .await;
+    assert_eq!(updated["result"]["project"]["revision"], 2);
+    let stale = poll_rpc(
+        &mut alice_ws,
+        8,
+        "project/update",
+        json!({"id": alice_id, "name": "Stale", "expectedRevision": 1}),
+    )
+    .await;
+    assert_eq!(stale["error"]["data"]["code"], "conflict");
 }

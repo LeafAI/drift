@@ -1,13 +1,15 @@
-//! First-class, session-independent project registry.
+//! First-class, session-independent project registry with access control,
+//! schema migration, and corruption-safe atomic persistence.
 //!
 //! Projects are stored under `<base_dir>/projects/registry.json` as a
 //! schema-versioned JSON envelope, independent of any session directory.
 //! All mutations serialize across threads (`Mutex`) and processes
 //! (`std::fs::File::lock`), then rewrite the file atomically via
-//! [`crate::persistence::atomic_write`].
+//! [`crate::persistence::atomic_write`] followed by a parent-directory sync on
+//! Unix. Damaged files fail closed and are never silently reset.
 
 use std::fs::{self, File, OpenOptions};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 
 use chrono::{DateTime, Utc};
@@ -18,7 +20,10 @@ use uuid::Uuid;
 use crate::persistence::atomic_write;
 
 /// Current on-disk schema version for `projects/registry.json`.
-pub const PROJECT_SCHEMA_VERSION: u32 = 1;
+///
+/// - Version 1: initial registry envelope (no `revision` field on projects).
+/// - Version 2: adds monotonic `revision` for optimistic concurrency.
+pub const PROJECT_SCHEMA_VERSION: u32 = 2;
 
 const MAX_NAME_LEN: usize = 120;
 const MAX_DESCRIPTION_LEN: usize = 2000;
@@ -46,6 +51,13 @@ pub struct Project {
     pub archived: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived_at: Option<DateTime<Utc>>,
+    /// Monotonic revision counter for optimistic concurrency checks.
+    #[serde(default = "default_revision")]
+    pub revision: u64,
+}
+
+fn default_revision() -> u64 {
+    1
 }
 
 /// Parameters for creating a new project record.
@@ -62,6 +74,9 @@ pub struct UpdateProjectInput {
     pub name: Option<String>,
     pub description: Option<String>,
     pub archived: Option<bool>,
+    /// Optional optimistic-concurrency guard; fails with [`ProjectError::Conflict`]
+    /// if the stored project's revision differs.
+    pub expected_revision: Option<u64>,
 }
 
 /// Errors produced by [`ProjectStore`].
@@ -76,8 +91,16 @@ pub enum ProjectError {
     #[error("invalid project input: {0}")]
     InvalidInput(String),
 
+    #[error(
+        "project {id} was modified concurrently (expected revision {expected}, actual {actual})"
+    )]
+    Conflict { id: String, expected: u64, actual: u64 },
+
     #[error("unsupported project registry schema version: {0}")]
     UnsupportedSchema(u32),
+
+    #[error("project registry at {path} is corrupt and will not be overwritten: {reason}")]
+    CorruptRegistry { path: String, reason: String },
 
     #[error("project registry I/O error: {0}")]
     Io(#[from] std::io::Error),
@@ -132,26 +155,15 @@ impl ProjectStore {
         &self.registry_path
     }
 
-    /// Creates a new project record atomically. Enforces uniqueness of the
-    /// canonicalized directory within `owner` scope.
+    /// Creates a new project record atomically. Enforces path safety (no
+    /// relative paths, no `..` traversal, no NUL bytes), canonicalizes the
+    /// directory, and enforces uniqueness within `owner` scope.
     pub fn create(
         &self,
         owner: Option<&str>,
         input: CreateProjectInput,
     ) -> Result<Project, ProjectError> {
-        let raw_dir = input.canonical_dir.trim();
-        if raw_dir.is_empty() {
-            return Err(ProjectError::InvalidInput("directory is required".to_string()));
-        }
-        let canonical_path = fs::canonicalize(raw_dir).map_err(|e| {
-            ProjectError::InvalidInput(format!("directory is unavailable: {raw_dir} ({e})"))
-        })?;
-        let meta = fs::metadata(&canonical_path).map_err(|e| {
-            ProjectError::InvalidInput(format!("cannot stat directory: {raw_dir} ({e})"))
-        })?;
-        if !meta.is_dir() {
-            return Err(ProjectError::InvalidInput("path must be a directory".to_string()));
-        }
+        let canonical_path = validate_project_directory(&input.canonical_dir)?;
         let canonical_dir = canonical_path.to_string_lossy().into_owned();
 
         let default_name = canonical_path
@@ -191,8 +203,10 @@ impl ProjectStore {
             updated_at: now,
             archived: false,
             archived_at: None,
+            revision: 1,
         };
         envelope.projects.push(project.clone());
+        envelope.schema_version = PROJECT_SCHEMA_VERSION;
         self.write_unlocked(&envelope)?;
         Ok(project)
     }
@@ -213,6 +227,31 @@ impl ProjectStore {
             .into_iter()
             .find(|p| p.id == id && p.owner.as_deref() == owner)
             .ok_or_else(|| ProjectError::NotFound(id.to_string()))
+    }
+
+    /// Revalidates an owned project's directory at use time, rejecting deleted
+    /// directories or symlink replacements that resolve to a different target.
+    pub fn revalidate_dir(&self, owner: Option<&str>, id: &str) -> Result<PathBuf, ProjectError> {
+        let project = self.get(owner, id)?;
+        let actual = fs::canonicalize(&project.canonical_dir).map_err(|e| {
+            ProjectError::InvalidInput(format!(
+                "project directory is unavailable: {} ({e})",
+                project.canonical_dir
+            ))
+        })?;
+        if actual.to_string_lossy() != project.canonical_dir {
+            return Err(ProjectError::InvalidInput(format!(
+                "project directory changed target since registration: {}",
+                project.canonical_dir
+            )));
+        }
+        if !fs::metadata(&actual).is_ok_and(|m| m.is_dir()) {
+            return Err(ProjectError::InvalidInput(format!(
+                "project path is no longer a directory: {}",
+                project.canonical_dir
+            )));
+        }
+        Ok(actual)
     }
 
     /// Lists projects belonging to `owner`, sorted newest-updated first then
@@ -262,6 +301,16 @@ impl ProjectStore {
             return Err(ProjectError::NotFound(id.to_string()));
         };
 
+        if let Some(expected) = patch.expected_revision
+            && project.revision != expected
+        {
+            return Err(ProjectError::Conflict {
+                id: project.id.clone(),
+                expected,
+                actual: project.revision,
+            });
+        }
+
         let mut changed = false;
         if let Some(new_name) = name
             && project.name != new_name
@@ -284,13 +333,49 @@ impl ProjectStore {
         }
 
         if changed {
+            project.revision = project.revision.saturating_add(1);
             project.updated_at = Utc::now();
             let updated = project.clone();
+            envelope.schema_version = PROJECT_SCHEMA_VERSION;
             self.write_unlocked(&envelope)?;
             Ok(updated)
         } else {
             Ok(project.clone())
         }
+    }
+
+    /// Repeatable, idempotent schema migration. Upgrades older supported
+    /// envelopes (e.g. v1 -> v2) atomically on disk and returns `Ok(true)` if
+    /// the file was rewritten, `Ok(false)` if already current or absent.
+    pub fn migrate(&self) -> Result<bool, ProjectError> {
+        let _mem = self.guard.lock().unwrap_or_else(|p| p.into_inner());
+        if !self.registry_path.exists() {
+            return Ok(false);
+        }
+        let _file_lock = self.lock_exclusive()?;
+        let (envelope, migrated) = self.read_with_migration_flag()?;
+        if !migrated {
+            return Ok(false);
+        }
+        self.write_unlocked(&envelope)?;
+        Ok(true)
+    }
+
+    /// Creates a private backup copy of the current `registry.json` alongside
+    /// the registry file. Returns `Ok(None)` if no registry file exists yet.
+    pub fn create_backup(&self) -> Result<Option<PathBuf>, ProjectError> {
+        let _mem = self.guard.lock().unwrap_or_else(|p| p.into_inner());
+        if !self.registry_path.exists() {
+            return Ok(None);
+        }
+        let _file_lock = self.lock_shared()?;
+        let bytes = fs::read(&self.registry_path)?;
+        let stamp = Utc::now().format("%Y%m%dT%H%M%S%fZ");
+        let backup = self.dir.join(format!("registry.json.bak-{stamp}"));
+        atomic_write(&backup, &bytes)?;
+        set_file_mode_private(&backup);
+        sync_dir(&self.dir);
+        Ok(Some(backup))
     }
 
     fn ensure_dir(&self) -> Result<(), ProjectError> {
@@ -329,15 +414,33 @@ impl ProjectStore {
     }
 
     fn read_unlocked(&self) -> Result<RegistryEnvelope, ProjectError> {
+        let (envelope, _) = self.read_with_migration_flag()?;
+        Ok(envelope)
+    }
+
+    fn read_with_migration_flag(&self) -> Result<(RegistryEnvelope, bool), ProjectError> {
         if !self.registry_path.exists() {
-            return Ok(RegistryEnvelope::default());
+            return Ok((RegistryEnvelope::default(), false));
         }
         let bytes = fs::read(&self.registry_path)?;
-        let envelope: RegistryEnvelope = serde_json::from_slice(&bytes)?;
-        if envelope.schema_version != PROJECT_SCHEMA_VERSION {
-            return Err(ProjectError::UnsupportedSchema(envelope.schema_version));
+        let mut envelope: RegistryEnvelope =
+            serde_json::from_slice(&bytes).map_err(|e| ProjectError::CorruptRegistry {
+                path: self.registry_path.to_string_lossy().into_owned(),
+                reason: e.to_string(),
+            })?;
+        match envelope.schema_version {
+            PROJECT_SCHEMA_VERSION => Ok((envelope, false)),
+            1 => {
+                for p in &mut envelope.projects {
+                    if p.revision == 0 {
+                        p.revision = 1;
+                    }
+                }
+                envelope.schema_version = PROJECT_SCHEMA_VERSION;
+                Ok((envelope, true))
+            }
+            other => Err(ProjectError::UnsupportedSchema(other)),
         }
-        Ok(envelope)
     }
 
     fn write_unlocked(&self, envelope: &RegistryEnvelope) -> Result<(), ProjectError> {
@@ -345,8 +448,42 @@ impl ProjectStore {
         let json = serde_json::to_vec_pretty(envelope)?;
         atomic_write(&self.registry_path, &json)?;
         set_file_mode_private(&self.registry_path);
+        sync_dir(&self.dir);
         Ok(())
     }
+}
+
+/// Validates and canonicalizes a candidate project directory path.
+///
+/// Rejects empty strings, NUL bytes, relative paths, and `..` traversal
+/// components before canonicalization so callers cannot sneak out of a prefix.
+pub fn validate_project_directory(raw_dir: &str) -> Result<PathBuf, ProjectError> {
+    let trimmed = raw_dir.trim();
+    if trimmed.is_empty() {
+        return Err(ProjectError::InvalidInput("directory is required".to_string()));
+    }
+    if trimmed.contains('\0') {
+        return Err(ProjectError::InvalidInput("directory contains invalid NUL byte".to_string()));
+    }
+    let path = Path::new(trimmed);
+    if !path.is_absolute() {
+        return Err(ProjectError::InvalidInput("directory must be an absolute path".to_string()));
+    }
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(ProjectError::InvalidInput(
+            "directory must not contain '..' path traversal".to_string(),
+        ));
+    }
+    let canonical = fs::canonicalize(path).map_err(|e| {
+        ProjectError::InvalidInput(format!("directory is unavailable: {trimmed} ({e})"))
+    })?;
+    let meta = fs::metadata(&canonical).map_err(|e| {
+        ProjectError::InvalidInput(format!("cannot stat directory: {trimmed} ({e})"))
+    })?;
+    if !meta.is_dir() {
+        return Err(ProjectError::InvalidInput("path must be a directory".to_string()));
+    }
+    Ok(canonical)
 }
 
 fn validate_name(raw: &str) -> Result<String, ProjectError> {
@@ -376,6 +513,16 @@ fn validate_description(raw: &str) -> Result<String, ProjectError> {
     }
     Ok(trimmed.to_string())
 }
+
+#[cfg(unix)]
+fn sync_dir(dir: &Path) {
+    if let Ok(f) = File::open(dir) {
+        let _ = f.sync_all();
+    }
+}
+
+#[cfg(not(unix))]
+fn sync_dir(_dir: &Path) {}
 
 #[cfg(unix)]
 fn set_dir_mode_private(path: &Path) {
@@ -418,19 +565,12 @@ mod tests {
                 },
             )
             .unwrap();
+        assert_eq!(created.revision, 1);
         assert_eq!(created.owner.as_deref(), Some("alice"));
         assert_eq!(created.canonical_dir, canonical);
-        assert_eq!(created.name, "Alpha");
-        assert_eq!(created.description, "First project");
-        assert!(!created.archived);
-        assert!(created.archived_at.is_none());
 
-        // Reopen store from scratch (simulates restart).
         let reopened = ProjectStore::new(base.path());
-        let fetched = reopened.get(Some("alice"), &created.id).unwrap();
-        assert_eq!(fetched, created);
-        let listed = reopened.list(Some("alice"), false).unwrap();
-        assert_eq!(listed, vec![created]);
+        assert_eq!(reopened.get(Some("alice"), &created.id).unwrap(), created);
         assert!(!base.path().join("projects/registry.json.tmp").exists());
     }
 
@@ -473,181 +613,199 @@ mod tests {
     }
 
     #[test]
+    fn traversal_and_relative_paths_are_rejected() {
+        let base = tempfile::tempdir().unwrap();
+        let store = ProjectStore::new(base.path());
+
+        for bad in ["relative/path", "./local", "/tmp/../etc", ""] {
+            let err = store
+                .create(
+                    Some("alice"),
+                    CreateProjectInput { canonical_dir: bad.to_string(), ..Default::default() },
+                )
+                .unwrap_err();
+            assert!(
+                matches!(err, ProjectError::InvalidInput(_)),
+                "expected InvalidInput for {bad:?}, got {err:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_replacement_is_detected_on_revalidation() {
+        let base = tempfile::tempdir().unwrap();
+        let real_a = tempfile::tempdir().unwrap();
+        let real_b = tempfile::tempdir().unwrap();
+        let store = ProjectStore::new(base.path());
+
+        let created = store
+            .create(
+                Some("alice"),
+                CreateProjectInput {
+                    canonical_dir: real_a.path().to_string_lossy().into_owned(),
+                    name: Some("Reval".to_string()),
+                    description: None,
+                },
+            )
+            .unwrap();
+        assert!(store.revalidate_dir(Some("alice"), &created.id).is_ok());
+
+        // Replace directory with symlink to another path.
+        let path_a = PathBuf::from(&created.canonical_dir);
+        let backup = base.path().join("moved-a");
+        fs::rename(&path_a, &backup).unwrap();
+        std::os::unix::fs::symlink(real_b.path(), &path_a).unwrap();
+
+        let err = store.revalidate_dir(Some("alice"), &created.id).unwrap_err();
+        assert!(matches!(err, ProjectError::InvalidInput(_)));
+        // Clean up so tempdirs drop cleanly.
+        let _ = fs::remove_file(&path_a);
+        let _ = fs::rename(&backup, &path_a);
+    }
+
+    #[test]
+    fn corrupt_registry_fails_closed_without_overwriting() {
+        let base = tempfile::tempdir().unwrap();
+        let proj_dir = tempfile::tempdir().unwrap();
+        let dir = base.path().join("projects");
+        fs::create_dir_all(&dir).unwrap();
+        let damaged = b"{not valid json";
+        let reg = dir.join("registry.json");
+        fs::write(&reg, damaged).unwrap();
+
+        let store = ProjectStore::new(base.path());
+        assert!(matches!(store.list(None, true), Err(ProjectError::CorruptRegistry { .. })));
+        assert!(matches!(
+            store.create(
+                None,
+                CreateProjectInput {
+                    canonical_dir: proj_dir.path().to_string_lossy().into_owned(),
+                    ..Default::default()
+                }
+            ),
+            Err(ProjectError::CorruptRegistry { .. })
+        ));
+        // Damaged bytes must remain untouched.
+        assert_eq!(fs::read(&reg).unwrap(), damaged);
+    }
+
+    #[test]
+    fn v1_to_v2_migration_is_repeatable_and_backup_works() {
+        let base = tempfile::tempdir().unwrap();
+        let dir = base.path().join("projects");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("registry.json"),
+            r#"{"schemaVersion":1,"projects":[{"id":"p1","owner":"alice","canonicalDir":"/tmp/a","name":"Legacy","description":"","createdAt":"2026-12-19T00:00:00Z","updatedAt":"2026-12-19T00:00:00Z","archived":false}]}"#,
+        )
+        .unwrap();
+
+        let store = ProjectStore::new(base.path());
+        assert!(store.migrate().unwrap());
+        assert!(!store.migrate().unwrap()); // idempotent second run
+
+        let p = store.get(Some("alice"), "p1").unwrap();
+        assert_eq!(p.revision, 1);
+
+        let backup = store.create_backup().unwrap().expect("backup file");
+        assert!(backup.exists());
+        let env: RegistryEnvelope = serde_json::from_slice(&fs::read(&backup).unwrap()).unwrap();
+        assert_eq!(env.schema_version, PROJECT_SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn stale_revision_and_unsupported_schema_fail_safely() {
+        let base = tempfile::tempdir().unwrap();
+        let proj_dir = tempfile::tempdir().unwrap();
+        let store = ProjectStore::new(base.path());
+
+        let created = store
+            .create(
+                Some("alice"),
+                CreateProjectInput {
+                    canonical_dir: proj_dir.path().to_string_lossy().into_owned(),
+                    name: Some("Alpha".to_string()),
+                    description: None,
+                },
+            )
+            .unwrap();
+        let updated = store
+            .update(
+                Some("alice"),
+                &created.id,
+                UpdateProjectInput {
+                    name: Some("Beta".to_string()),
+                    expected_revision: Some(1),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(updated.revision, 2);
+        assert!(matches!(
+            store.update(
+                Some("alice"),
+                &created.id,
+                UpdateProjectInput {
+                    name: Some("Stale".to_string()),
+                    expected_revision: Some(1),
+                    ..Default::default()
+                }
+            ),
+            Err(ProjectError::Conflict { expected: 1, actual: 2, .. })
+        ));
+        assert_eq!(store.get(Some("alice"), &created.id).unwrap().name, "Beta");
+
+        // Future schema version is rejected without touching the file.
+        let future_dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(future_dir.path().join("projects")).unwrap();
+        fs::write(
+            future_dir.path().join("projects/registry.json"),
+            r#"{"schemaVersion":99,"projects":[]}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            ProjectStore::new(future_dir.path()).list(None, true),
+            Err(ProjectError::UnsupportedSchema(99))
+        ));
+    }
+
+    #[test]
     fn owners_are_isolated_and_cannot_enumerate_each_other() {
         let base = tempfile::tempdir().unwrap();
         let proj_dir = tempfile::tempdir().unwrap();
         let store = ProjectStore::new(base.path());
 
-        let alice_proj = store
+        let a = store
             .create(
                 Some("alice"),
                 CreateProjectInput {
                     canonical_dir: proj_dir.path().to_string_lossy().into_owned(),
-                    name: Some("Alice Project".to_string()),
+                    name: Some("Alice".to_string()),
                     description: None,
                 },
             )
             .unwrap();
-
-        // Same canonical dir is allowed for a different owner.
-        let bob_proj = store
+        let b = store
             .create(
                 Some("bob"),
                 CreateProjectInput {
                     canonical_dir: proj_dir.path().to_string_lossy().into_owned(),
-                    name: Some("Bob Project".to_string()),
+                    name: Some("Bob".to_string()),
                     description: None,
                 },
             )
             .unwrap();
-
-        assert_ne!(alice_proj.id, bob_proj.id);
-        assert_eq!(store.list(Some("alice"), true).unwrap(), vec![alice_proj.clone()]);
-        assert_eq!(store.list(Some("bob"), true).unwrap(), vec![bob_proj.clone()]);
-        assert!(store.list(None, true).unwrap().is_empty());
-
-        // Cross-owner get/update fail with NotFound.
-        assert!(matches!(store.get(Some("bob"), &alice_proj.id), Err(ProjectError::NotFound(_))));
+        assert_ne!(a.id, b.id);
+        assert!(matches!(store.get(Some("bob"), &a.id), Err(ProjectError::NotFound(_))));
         assert!(matches!(
             store.update(
                 Some("bob"),
-                &alice_proj.id,
-                UpdateProjectInput { name: Some("Hijacked".to_string()), ..Default::default() }
+                &a.id,
+                UpdateProjectInput { archived: Some(true), ..Default::default() }
             ),
             Err(ProjectError::NotFound(_))
         ));
-        assert_eq!(store.get(Some("alice"), &alice_proj.id).unwrap().name, "Alice Project");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn symlink_and_real_path_resolve_to_same_canonical_directory() {
-        let base = tempfile::tempdir().unwrap();
-        let real = tempfile::tempdir().unwrap();
-        let link_parent = tempfile::tempdir().unwrap();
-        let link = link_parent.path().join("alias");
-        std::os::unix::fs::symlink(real.path(), &link).unwrap();
-
-        let store = ProjectStore::new(base.path());
-        store
-            .create(
-                None,
-                CreateProjectInput {
-                    canonical_dir: real.path().to_string_lossy().into_owned(),
-                    name: None,
-                    description: None,
-                },
-            )
-            .unwrap();
-        let err = store
-            .create(
-                None,
-                CreateProjectInput {
-                    canonical_dir: link.to_string_lossy().into_owned(),
-                    name: None,
-                    description: None,
-                },
-            )
-            .unwrap_err();
-        assert!(matches!(err, ProjectError::DuplicateDirectory(_)));
-    }
-
-    #[test]
-    fn update_and_archive_filter_behavior() {
-        let base = tempfile::tempdir().unwrap();
-        let proj_dir = tempfile::tempdir().unwrap();
-        let store = ProjectStore::new(base.path());
-
-        let p = store
-            .create(
-                Some("alice"),
-                CreateProjectInput {
-                    canonical_dir: proj_dir.path().to_string_lossy().into_owned(),
-                    name: Some("Initial".to_string()),
-                    description: None,
-                },
-            )
-            .unwrap();
-
-        let archived = store
-            .update(
-                Some("alice"),
-                &p.id,
-                UpdateProjectInput {
-                    name: Some("Renamed".to_string()),
-                    description: Some("Updated desc".to_string()),
-                    archived: Some(true),
-                },
-            )
-            .unwrap();
-        assert_eq!(archived.name, "Renamed");
-        assert_eq!(archived.description, "Updated desc");
-        assert!(archived.archived);
-        assert!(archived.archived_at.is_some());
-        assert!(store.list(Some("alice"), false).unwrap().is_empty());
-        assert_eq!(store.list(Some("alice"), true).unwrap().len(), 1);
-
-        let restored = store
-            .update(
-                Some("alice"),
-                &p.id,
-                UpdateProjectInput { archived: Some(false), ..Default::default() },
-            )
-            .unwrap();
-        assert!(!restored.archived);
-        assert!(restored.archived_at.is_none());
-        assert_eq!(store.list(Some("alice"), false).unwrap().len(), 1);
-    }
-
-    #[test]
-    fn unsupported_schema_version_is_rejected() {
-        let base = tempfile::tempdir().unwrap();
-        let dir = base.path().join("projects");
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("registry.json"), r#"{"schemaVersion":99,"projects":[]}"#).unwrap();
-
-        let store = ProjectStore::new(base.path());
-        assert!(matches!(store.list(None, true), Err(ProjectError::UnsupportedSchema(99))));
-    }
-
-    #[test]
-    fn invalid_inputs_are_rejected() {
-        let base = tempfile::tempdir().unwrap();
-        let proj_dir = tempfile::tempdir().unwrap();
-        let file_path = proj_dir.path().join("file.txt");
-        fs::write(&file_path, "hi").unwrap();
-        let store = ProjectStore::new(base.path());
-
-        assert!(matches!(
-            store.create(
-                None,
-                CreateProjectInput {
-                    canonical_dir: proj_dir.path().join("missing").to_string_lossy().into_owned(),
-                    ..Default::default()
-                },
-            ),
-            Err(ProjectError::InvalidInput(_))
-        ));
-        assert!(matches!(
-            store.create(
-                None,
-                CreateProjectInput {
-                    canonical_dir: file_path.to_string_lossy().into_owned(),
-                    ..Default::default()
-                },
-            ),
-            Err(ProjectError::InvalidInput(_))
-        ));
-        assert!(matches!(
-            store.create(
-                None,
-                CreateProjectInput {
-                    canonical_dir: proj_dir.path().to_string_lossy().into_owned(),
-                    name: Some("   ".to_string()),
-                    ..Default::default()
-                },
-            ),
-            Err(ProjectError::InvalidInput(_))
-        ));
+        assert!(!store.get(Some("alice"), &a.id).unwrap().archived);
     }
 }

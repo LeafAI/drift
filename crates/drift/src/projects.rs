@@ -4,14 +4,16 @@
 //! - `project/create`
 //! - `project/update`
 //!
-//! Every request is scoped to the authenticated connection owner (`None` for
-//! the local host stdio/unauthenticated socket, `Some(username)` for web-auth
-//! accounts). Records owned by another user are invisible and return not-found.
+//! Every request derives its owner strictly from the authenticated connection
+//! context (`epoch.owner()` — `None` for local host stdio/unauthenticated
+//! sockets, `Some(username)` for web-auth accounts), never from client input.
+//! Records owned by another user are invisible and return not-found.
+//! Mutations emit structured audit logs without sensitive data.
 
 use agent_client_protocol::{Dispatch, Error as AcpError, UntypedMessage};
 use drift_core::project::{CreateProjectInput, ProjectError, ProjectStore, UpdateProjectInput};
 use serde::Deserialize;
-use tracing::warn;
+use tracing::{info, warn};
 
 use crate::acp_server::ServerState;
 
@@ -53,6 +55,8 @@ struct UpdateProjectParams {
     description: Option<String>,
     #[serde(default)]
     archived: Option<bool>,
+    #[serde(default)]
+    expected_revision: Option<u64>,
 }
 
 pub(crate) fn is_project_method(method: &str) -> bool {
@@ -96,13 +100,21 @@ fn project_store(state: &ServerState) -> Result<ProjectStore, AcpError> {
 
 fn map_project_error(err: ProjectError) -> AcpError {
     match err {
-        ProjectError::NotFound(_) | ProjectError::InvalidInput(_) => {
-            AcpError::invalid_params().data(err.to_string())
+        ProjectError::NotFound(_)
+        | ProjectError::InvalidInput(_)
+        | ProjectError::DuplicateDirectory(_) => AcpError::invalid_params().data(err.to_string()),
+        ProjectError::Conflict { expected, actual, .. } => {
+            AcpError::invalid_params().data(serde_json::json!({
+                "code": "conflict",
+                "message": err.to_string(),
+                "expectedRevision": expected,
+                "actualRevision": actual,
+            }))
         }
-        ProjectError::DuplicateDirectory(_) => AcpError::invalid_params().data(err.to_string()),
-        ProjectError::UnsupportedSchema(_) | ProjectError::Io(_) | ProjectError::Json(_) => {
-            AcpError::internal_error().data(err.to_string())
-        }
+        ProjectError::UnsupportedSchema(_)
+        | ProjectError::CorruptRegistry { .. }
+        | ProjectError::Io(_)
+        | ProjectError::Json(_) => AcpError::internal_error().data(err.to_string()),
     }
 }
 
@@ -151,6 +163,7 @@ async fn handle_create(
     let params: CreateProjectParams = serde_json::from_value(request.params().clone())
         .map_err(|_| AcpError::invalid_params().data("invalid project/create request"))?;
     let store = project_store(state)?;
+    let owner_label = owner.unwrap_or("host").to_string();
     let owner = owner.map(str::to_string);
     let input = CreateProjectInput {
         canonical_dir: params.directory,
@@ -161,6 +174,14 @@ async fn handle_create(
         .await
         .map_err(|e| AcpError::internal_error().data(format!("project task panicked: {e}")))?
         .map_err(map_project_error)?;
+    info!(
+        target: "drift::audit::project",
+        action = "create",
+        owner = %owner_label,
+        project_id = %project.id,
+        revision = project.revision,
+        "project created"
+    );
     Ok(serde_json::json!({ "project": project }))
 }
 
@@ -172,16 +193,32 @@ async fn handle_update(
     let params: UpdateProjectParams = serde_json::from_value(request.params().clone())
         .map_err(|_| AcpError::invalid_params().data("invalid project/update request"))?;
     let store = project_store(state)?;
+    let owner_label = owner.unwrap_or("host").to_string();
     let owner = owner.map(str::to_string);
+    let archived_intent = params.archived;
     let patch = UpdateProjectInput {
         name: params.name,
         description: params.description,
         archived: params.archived,
+        expected_revision: params.expected_revision,
     };
     let project =
         tokio::task::spawn_blocking(move || store.update(owner.as_deref(), &params.id, patch))
             .await
             .map_err(|e| AcpError::internal_error().data(format!("project task panicked: {e}")))?
             .map_err(map_project_error)?;
+    let action = match archived_intent {
+        Some(true) => "archive",
+        Some(false) => "unarchive",
+        None => "update",
+    };
+    info!(
+        target: "drift::audit::project",
+        action,
+        owner = %owner_label,
+        project_id = %project.id,
+        revision = project.revision,
+        "project updated"
+    );
     Ok(serde_json::json!({ "project": project }))
 }

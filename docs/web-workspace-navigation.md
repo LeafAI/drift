@@ -54,3 +54,32 @@ ACP extension methods (scoped to the authenticated connection owner):
 - `project/update` (`{ id: string, name?: string, description?: string, archived?: boolean }`) — updates mutable fields and archive state atomically.
 
 - Projects page supports registering existing or newly created server directories via `ProjectCreateDialog` (`project/create`) with a required name and optional description, without creating a session.
+
+### Access control
+
+- Every `project/*` RPC derives the owner strictly from the authenticated server
+  connection context (`epoch.owner()`); any client-supplied `owner` field is
+  ignored.
+- Directory inputs must be absolute paths without `..` traversal components or
+  NUL bytes and are canonicalized before persistence.
+- `ProjectStore::revalidate_dir` checks at use time that a project directory
+  still exists, is a directory, and resolves to the same canonical target.
+- Mutations (`create`, `update`, `archive`, `unarchive`) emit structured
+  `drift::audit::project` log entries containing only `action`, `owner`,
+  `project_id`, and `revision` (no secrets or file contents).
+
+### Schema migration, corruption handling, and recovery
+
+- `projects/registry.json` uses `schemaVersion: 2` (adding monotonic
+  `revision` for optimistic concurrency on updates).
+- Legacy `schemaVersion: 1` files migrate deterministically to `v2` (defaulting
+  missing `revision` to `1`). `ProjectStore::migrate()` performs an atomic,
+  idempotent on-disk rewrite.
+- Unsupported schema versions and corrupted JSON **fail closed** without
+  overwriting or resetting `registry.json`.
+- Writes use an exclusive OS file lock, atomic temp-file rename, `0700`/`0600`
+  permissions on Unix, and parent-directory `sync_all`.
+- **Backup & recovery**: Copy `<drift_home>/projects/registry.json` (or call
+  `ProjectStore::create_backup()` to write a private `registry.json.bak-<ts>`
+  snapshot). If a file is reported corrupt, inspect and preserve it before
+  restoring from a known-good backup.
