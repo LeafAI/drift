@@ -7,6 +7,7 @@ import type { AppState } from "../store/model";
 import { DelegationsPanel } from "./DelegationsPanel";
 import { DelegationsLifecyclePanel } from "./DelegationsLifecyclePanel";
 import { SettingsPanel } from "./SettingsPanel";
+import { OverviewPanel } from "./OverviewPanel";
 import { PeersPanel } from "./PeersPanel";
 import { McpServersPanel } from "./McpServersPanel";
 import { SkillsPanel } from "./SkillsPanel";
@@ -218,26 +219,20 @@ export function WorkspacePage(props: Props) {
       <div><span className="workspace-overline">DRIFT WORKSPACE</span><h1>{pageTitle(page)}</h1></div>
       <button type="button" className="workspace-primary" onClick={() => onNewSession()}>+ New session</button>
     </header>
-    {page === "overview" && <>
-      <div className="workspace-stats">
-        {[
-          { label: "Sessions", value: app.sessions.length, hint: "Available" },
-          { label: "Running agents", value: runningCount, hint: "Loaded sessions" },
-          { label: "Pending approvals", value: props.approvalsCount, hint: "Action needed" },
-          { label: "Scheduled timers", value: timerCount, hint: "Active sessions" },
-        ].map((stat) => <div className="workspace-stat" key={stat.label}><span>{stat.label}</span><strong>{stat.value}</strong><small>{stat.hint}</small></div>)}
-      </div>
-      <div className="workspace-dashboard-grid">
-        <Section title="Recent sessions" note={`${app.sessions.length} total`}><SessionRows sessions={app.sessions.slice(0, 6)} onOpenSession={onOpenSession} /></Section>
-        <Section title="Upcoming timers" note={loading ? "Refreshing…" : `${timerCount} scheduled`}>
-          <Timers groups={timerGroups} loading={loading} failures={failures} onOpenSession={onOpenSession}/>
-        </Section>
-        <Section title="Delegations" note={`${delegationCount} calls in loaded sessions`}>
-          <p className="workspace-description">Delegations are associated with the session that created them.</p>
-          {delegations.length ? delegations.map((g) => <div className="workspace-compact-row" key={g.sessionId}><button onClick={() => onOpenSession(g.sessionId)}>{g.sessionTitle}</button><span>{g.delegations.length}</span></div>) : <p className="workspace-empty">No delegations in loaded sessions.</p>}
-        </Section>
-      </div>
-    </>}
+    {page === "overview" && <OverviewPanel
+      sessions={app.sessions}
+      registeredProjects={props.registeredProjects ?? []}
+      sessionGroups={projects}
+      delegations={delegations}
+      providers={providers}
+      inventory={inventory}
+      pendingApprovalsCount={Object.values(app.open).reduce((n, s) => n + s.pendingApprovals.length, 0)}
+      scheduledTimersCount={timers.groups.reduce((n, g) => n + g.timers.length, 0)}
+      timerFailures={timers.failures}
+      onNavigate={onNavigate}
+      onOpenSession={onOpenSession}
+      onNewSession={onNewSession}
+    />}
     {page === "sessions" && <Section title="All sessions" note={`${app.sessions.length} total`}>
       <SessionsPanel
         sessions={app.sessions}
