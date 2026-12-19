@@ -6,6 +6,7 @@ import type { ThemePreference } from "../lib/theme";
 import type { AppState } from "../store/model";
 import { DelegationsPanel } from "./DelegationsPanel";
 import { DelegationsLifecyclePanel } from "./DelegationsLifecyclePanel";
+import { SettingsPanel } from "./SettingsPanel";
 import { PeersPanel } from "./PeersPanel";
 import { McpServersPanel } from "./McpServersPanel";
 import { SkillsPanel } from "./SkillsPanel";
@@ -303,16 +304,15 @@ export function WorkspacePage(props: Props) {
         onOpenProviderDialog={props.onOpenProviderDialog}
       />
     </Section>}
-    {page === "settings" && <div className="workspace-settings">
-      <Section title="Appearance" note="Saved in this browser"><p className="workspace-description">Theme</p>
-        <div className="workspace-segments" role="group" aria-label="Theme preference">{(["system", "light", "dark"] as const).map((v) => <button key={v} type="button" aria-pressed={theme === v} onClick={() => onThemeChange(v)}>{v.charAt(0).toUpperCase() + v.slice(1)}</button>)}</div>
-      </Section>
-      <Section title="Voice" note={props.speechSupported ? "Browser" : "Unavailable"}><label className="workspace-setting-row"><span>Speak assistant responses</span><input type="checkbox" disabled={!props.speechSupported} checked={props.speechEnabled} onChange={(e) => props.onSpeechChange(e.target.checked)}/></label></Section>
-      <Section title="Session permissions"><p className="workspace-description">Permission mode is set per session. Approval requests remain explicit.</p>
-        {current?.modes ? <label className="workspace-setting-row"><span>{current.title}</span><select aria-label="Selected session permission mode" value={current.modes.current} disabled={current.busy} onChange={(e) => props.onSetMode(current.id, e.target.value)}>{current.modes.available.map((m) => <option key={m.id} value={m.id}>{m.name}</option>)}</select></label>
-          : <p className="workspace-empty">Open a session with available permission modes to change its setting.</p>}
-      </Section>
-    </div>}
+    {page === "settings" && <SettingsPanel
+      theme={theme}
+      onThemeChange={onThemeChange}
+      speechSupported={props.speechSupported}
+      speechEnabled={props.speechEnabled}
+      onSpeechChange={props.onSpeechChange}
+      currentSession={current}
+      onSetMode={props.onSetMode}
+    />}
     {page === "agents" && <Section title="Agents & peers" note={inventory ? `${inventory.peers.length} peers` : "ACP"}>
       <PeersPanel
         inventory={inventory}
