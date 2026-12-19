@@ -9,6 +9,7 @@ import { PeersPanel } from "./PeersPanel";
 import { McpServersPanel } from "./McpServersPanel";
 import { SkillsPanel } from "./SkillsPanel";
 import { ProvidersModelsPanel } from "./ProvidersModelsPanel";
+import { SessionsPanel } from "./SessionsPanel";
 import { ProjectDetailView } from "./ProjectDetailView";
 import { SchedulerPanel } from "./SchedulerPanel";
 import { pageTitle, type NavPage } from "./navigation";
@@ -234,14 +235,14 @@ export function WorkspacePage(props: Props) {
         </Section>
       </div>
     </>}
-    {page === "sessions" && <Section title="All sessions" note={`${filtered.length} of ${app.sessions.length}`}>
-      <div className="workspace-toolbar"><input type="search" aria-label="Search all sessions" placeholder="Search sessions or working directories" value={search} onChange={(e) => setSearch(e.target.value)}/>
-        <div className="workspace-segments" role="group" aria-label="Session filter">
-          <button type="button" aria-pressed={sessionFilter === "all"} onClick={() => setSessionFilter("all")}>All</button>
-          <button type="button" aria-pressed={sessionFilter === "active"} onClick={() => setSessionFilter("active")}>Active</button>
-        </div>
-      </div>
-      <SessionRows sessions={filtered} onOpenSession={onOpenSession} onDeleteSession={onDeleteSession} showDelete />
+    {page === "sessions" && <Section title="All sessions" note={`${app.sessions.length} total`}>
+      <SessionsPanel
+        sessions={app.sessions}
+        activeId={app.activeId}
+        onOpenSession={onOpenSession}
+        onNewSession={onNewSession}
+        onDeleteSession={onDeleteSession}
+      />
     </Section>}
     {page === "scheduler" && <Section title="Scheduler management" note={`${timerCount} running`}>
       <SchedulerPanel
