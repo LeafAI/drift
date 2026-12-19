@@ -42,11 +42,12 @@ export function DelegationsPanel({ groups }: { groups: readonly SessionDelegatio
             >
               <header className="delegation-group-header">
                 <div className="delegation-session-identity">
+                  <span className="delegation-session-eyebrow">Parent session</span>
                   <h3 title={group.sessionTitle}>{group.sessionTitle}</h3>
                   <span className="delegation-session-id" title={group.sessionId}>{group.sessionId}</span>
                 </div>
                 <span className="delegation-group-count" aria-label={`${group.delegations.length} delegations`}>
-                  {group.delegations.length}
+                  {group.delegations.length} {group.delegations.length === 1 ? "delegation" : "delegations"}
                 </span>
               </header>
               <div className="delegation-table-wrap">
@@ -55,14 +56,19 @@ export function DelegationsPanel({ groups }: { groups: readonly SessionDelegatio
                     <tr>
                       <th scope="col">Delegation</th>
                       <th scope="col">Target session</th>
-                      <th scope="col">Status</th>
+                      <th scope="col">Call status</th>
                     </tr>
                   </thead>
                   <tbody>
                     {group.delegations.map((delegation) => (
                       <tr key={delegation.id}>
-                        <td title={delegation.title}>
-                          <span className="delegation-title">{delegation.title}</span>
+                        <td>
+                          <span className="delegation-title" title={delegation.prompt ?? delegation.title}>
+                            {delegation.prompt ? delegation.prompt.split("\n")[0] : delegation.title}
+                          </span>
+                          <span className="delegation-call-id" title={delegation.id}>
+                            {delegation.title} · {delegation.id}
+                          </span>
                         </td>
                         <td>
                           <span className="delegation-target" title={delegation.targetSessionId ?? "No target session"}>

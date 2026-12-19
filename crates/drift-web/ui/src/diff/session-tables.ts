@@ -30,6 +30,7 @@ export interface DelegationRow {
   readonly title: string;
   readonly status: string;
   readonly targetSessionId?: string;
+  readonly prompt?: string;
 }
 
 export interface SessionDelegationGroup {
@@ -159,15 +160,16 @@ export function groupDelegationsBySession(
       const name = `${tool.title} ${tool.toolKind ?? ""}`.toLowerCase();
       const input = asRecord(tool.input);
       const output = asRecord(tool.output);
+      // `delegate` returns `sub_session_id` (not `sessionId`). Support both
+      // legacy/camelCase responses and the canonical snake_case wire format.
       const targetSessionId =
-        (output && typeof output.sessionId === "string"
-          ? output.sessionId
-          : undefined) ??
-        (input && typeof input.sessionId === "string"
-          ? input.sessionId
-          : undefined);
+        [output?.sub_session_id, output?.subSessionId, output?.session_id, output?.sessionId,
+          input?.sub_session_id, input?.subSessionId, input?.session_id, input?.sessionId]
+          .find((value): value is string => typeof value === "string" && value.length > 0);
+      const prompt = typeof input?.prompt === "string" && input.prompt.trim()
+        ? input.prompt.trim()
+        : undefined;
       const isDelegation =
-        Boolean(tool.parentId) ||
         name.includes("delegat") ||
         name.includes("subagent") ||
         name.includes("spawn");
@@ -177,6 +179,7 @@ export function groupDelegationsBySession(
         title: tool.title || tool.id,
         status: tool.status,
         targetSessionId,
+        prompt,
       });
     }
     if (delegations.length > 0) {

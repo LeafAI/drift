@@ -766,3 +766,9 @@ body.resizing { cursor: col-resize; user-select: none; }
   .delegation-table { min-width: 360px; }
   .delegation-table th, .delegation-table td { padding: 8px; }
 }
+
+/* Clear task descriptions and parent-session labels in delegation cards. */
+.delegation-session-eyebrow { display: block; margin-bottom: 4px; font-size: 10px; font-weight: 700; letter-spacing: .07em; text-transform: uppercase; color: var(--muted); }
+.delegation-group-count { min-width: 0; height: auto; min-height: 24px; white-space: nowrap; font-size: 11px; }
+.delegation-title { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; font-weight: 600; }
+.delegation-call-id { display: block; margin-top: 5px; font: 10px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace; color: var(--muted); overflow-wrap: anywhere; }
