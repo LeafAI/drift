@@ -595,14 +595,14 @@ export class Controller {
     }
   }
 
-  async newSession(provider?: NewProviderInput, projectFolder?: string): Promise<string | null> {
+  async newSession(provider?: NewProviderInput, projectFolder?: string, projectId?: string): Promise<string | null> {
     const cwd = (projectFolder ?? this.opts.cwd ?? "").trim();
     if (!cwd) {
       this.set({ error: "Select a project folder before creating a session." });
       return null;
     }
     return this.guarded(async (client) => {
-      const created = await client.newSession(cwd);
+      const created = await client.newSession(cwd, projectId);
       if (this.client !== client) return null;
       this.setApp((app) => setThinkingLevel(setModes(openSession(app, created.id, "Untitled"), created.id, created.modes), created.id, created.thinkingLevel ?? null));
       if (provider) {
@@ -784,6 +784,47 @@ export class Controller {
     });
   }
 
+  async listProjects(includeArchived = false): Promise<import("../acp/client").ProjectRecord[]> {
+    return this.requireClient().listProjects(includeArchived);
+  }
+
+  async createProject(input: {
+    directory: string;
+    name: string;
+    description?: string;
+  }): Promise<import("../acp/client").ProjectRecord> {
+    return this.requireClient().createProject(input);
+  }
+
+  async updateProject(
+    id: string,
+    patch: {
+      name?: string;
+      description?: string;
+      archived?: boolean;
+      expectedRevision?: number;
+      config?: import("../acp/client").ProjectConfig;
+    },
+  ): Promise<import("../acp/client").ProjectRecord> {
+    return this.requireClient().updateProject(id, patch);
+  }
+
+  async discoverProjects(): Promise<import("../acp/client").DiscoverProjectsResult> {
+    return this.requireClient().discoverProjects();
+  }
+
+  async importProjects(directories: string[]): Promise<import("../acp/client").ImportProjectsResult> {
+    return this.requireClient().importProjects(directories);
+  }
+
+  async createProjectDir(sessionId: string | null, path: string, name: string): Promise<{root:string;path:string}> {
+    return this.requireClient().createProjectDir(sessionId, path, name);
+  }
+
+  async listProjectDirs(sessionId: string | null, path = ""): Promise<import("../acp/client").ProjectDirResult> {
+    return this.requireClient().listProjectDirs(sessionId, path);
+  }
+
   async listDir(sessionId: string, path = ""): Promise<ListDirResult> {
     return this.requireClient().listDir(sessionId, path);
   }
@@ -794,6 +835,10 @@ export class Controller {
 
   async getWorkspaceInventory(sessionId: string): Promise<import("../acp/client").WorkspaceInventory> {
     return this.requireClient().getWorkspaceInventory(sessionId);
+  }
+
+  delegationHistory(ids: string[]) {
+    return this.requireClient().delegationHistory(ids);
   }
 
   async getScheduler(sessionId: string): Promise<import("../acp/client").ScheduledTimer[]> {

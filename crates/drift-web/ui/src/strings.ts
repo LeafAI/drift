@@ -114,7 +114,7 @@ export const t = {
   toolOutput: "Output",
   placeholder: "drift web UI",
   themeLabel: "Theme",
-  themeSystem: "Auto",
+  themeSystem: "System",
   themeLight: "Light",
   themeDark: "Dark",
   resizeSidebar: "Resize sessions sidebar",

@@ -39,6 +39,8 @@ pub struct SessionMetadata {
     /// existed.
     #[serde(default)]
     pub cwd: Option<String>,
+    #[serde(default)]
+    pub project_id: Option<String>,
 }
 
 /// A persisted session's metadata plus derived, non-persisted fields
@@ -1001,7 +1003,7 @@ impl SessionStore {
 /// file, flushing it, then renaming over the target. `rename` is atomic on the
 /// same filesystem, so a crash mid-write leaves the original file intact rather
 /// than a truncated one.
-fn atomic_write(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+pub(crate) fn atomic_write(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     let tmp_path = match path.extension() {
         Some(ext) => path.with_extension(format!("{}.tmp", ext.to_string_lossy())),
         None => path.with_extension("tmp"),
@@ -1105,6 +1107,7 @@ mod tests {
             mode: None,
             config: HashMap::new(),
             cwd: None,
+            project_id: None,
         }
     }
 
@@ -1383,6 +1386,7 @@ mod tests {
             mode: None,
             config: HashMap::new(),
             cwd: None,
+            project_id: None,
         };
 
         store.write_metadata(&metadata).unwrap();

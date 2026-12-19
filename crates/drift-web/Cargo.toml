@@ -10,7 +10,6 @@ build = "build.rs"
 
 [dependencies]
 drift-core = { path = "../drift-core" }
-sha2 = "0.10"
 
 [build-dependencies]
 flate2 = "1"

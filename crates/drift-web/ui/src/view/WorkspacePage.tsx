@@ -1,10 +1,21 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import type { ProviderListResult, ScheduledTimer, WorkspaceInventory } from "../acp/client";
+import type { ProjectRecord, ProviderListResult, ScheduledTimer, WorkspaceInventory } from "../acp/client";
 import type { SessionSummary } from "../acp/types";
 import { groupDelegationsBySession } from "../diff/session-tables";
 import type { ThemePreference } from "../lib/theme";
 import type { AppState } from "../store/model";
 import { DelegationsPanel } from "./DelegationsPanel";
+import { DelegationsLifecyclePanel } from "./DelegationsLifecyclePanel";
+import { SettingsPanel } from "./SettingsPanel";
+import { OverviewPanel } from "./OverviewPanel";
+import { PeersPanel } from "./PeersPanel";
+import { McpServersPanel } from "./McpServersPanel";
+import { SkillsPanel } from "./SkillsPanel";
+import { ProvidersModelsPanel } from "./ProvidersModelsPanel";
+import { SessionsPanel } from "./SessionsPanel";
+import { ProjectsPanel } from "./ProjectsPanel";
+import { ProjectDetailView } from "./ProjectDetailView";
+import { SchedulerPanel } from "./SchedulerPanel";
 import { pageTitle, type NavPage } from "./navigation";
 
 interface Props {
@@ -17,12 +28,27 @@ interface Props {
   speechEnabled: boolean;
   speechSupported: boolean;
   onSpeechChange(enabled: boolean): void;
+  onNavigate(page: NavPage): void;
+  onNavigate(page: NavPage): void;
   onOpenSession(id: string): void;
   onNewSession(folder?: string): void;
+  registeredProjects?: readonly ProjectRecord[];
+  selectedProjectId?: string | null;
+  projectDetailLoading?: boolean;
+  projectDetailError?: string | null;
+  onSelectProject?(projectId: string | null): void;
+  onRetryProjectDetail?(): void;
+  onOpenCreateProject?(initialDirectory?: string): void;
+  onOpenEditProject?(project: ProjectRecord): void;
+  onToggleArchiveProject?(project: ProjectRecord): void;
+  onOpenDiscoverProjects?(): void;
+  onConfigureProject?(project: ProjectRecord): void;
+  onNewSessionWithProject?(folder: string, projectId: string): void;
   onDeleteSession(id: string): void;
   onOpenProviderDialog(): void;
   onSetMode(id: string, mode: string): void;
   getScheduler(sessionId: string): Promise<ScheduledTimer[]>;
+  getHistory?(ids: string[]): Promise<{ groups: ReturnType<typeof groupDelegationsBySession>; scanned: number }>;
   getInventory?(sessionId: string): Promise<WorkspaceInventory>;
 }
 
@@ -34,6 +60,7 @@ function upcoming(when: string | null): number {
 
 /** A live read-only view; never treats historical tool calls as scheduled timers. */
 export function useWorkspaceTimers(page: NavPage, sessions: readonly SessionSummary[], getScheduler: Props["getScheduler"]) {
+  const [revision, refresh] = useState(0);
   const [groups, setGroups] = useState<TimerGroup[]>([]);
   const [loading, setLoading] = useState(false);
   const [failures, setFailures] = useState(0);
@@ -65,21 +92,22 @@ export function useWorkspaceTimers(page: NavPage, sessions: readonly SessionSumm
     const onVisible = () => { if (document.visibilityState === "visible") void refresh(); };
     document.addEventListener("visibilitychange", onVisible);
     return () => { alive = false; clearInterval(timer); document.removeEventListener("visibilitychange", onVisible); };
-  }, [page, ids]);
-  return { groups, loading, failures };
+  }, [page, ids, revision]);
+  return { groups, loading, failures, refresh: () => refresh(n => n + 1) };
 }
 
 /** Read-only inventory requests are scoped to a visible session and refreshed
  * on page entry, then periodically while the browser is visible. */
 export function useLiveInventory(page: NavPage, sessionId: string | null, getInventory: Props["getInventory"]) {
+  const [revision, refresh] = useState(0);
   const [data, setData] = useState<WorkspaceInventory | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const getter = useRef(getInventory);
   getter.current = getInventory;
   useEffect(() => {
-    if (!["agents", "skills", "mcp"].includes(page)) return;
-    setData(null);
+    if (!["overview", "agents", "skills", "mcp"].includes(page)) return;
+    setData(null); setLoading(false); setError(null);
     if (!sessionId || !getter.current) return;
     let active = true;
     let busy = false;
@@ -102,8 +130,8 @@ export function useLiveInventory(page: NavPage, sessionId: string | null, getInv
     const visible = () => { if (document.visibilityState === "visible") void load(); };
     document.addEventListener("visibilitychange", visible);
     return () => { active = false; clearInterval(interval); document.removeEventListener("visibilitychange", visible); };
-  }, [page, sessionId]);
-  return { data, loading, error };
+  }, [page, sessionId, revision]);
+  return { data, loading, error, refresh: () => refresh(n => n + 1) };
 }
 
 function formatDate(value: string): string {
@@ -176,8 +204,37 @@ export function WorkspacePage(props: Props) {
   const { page, app, providers, theme, onThemeChange, onOpenSession, onNewSession, onDeleteSession, getScheduler } = props;
   const [search, setSearch] = useState("");
   const [sessionFilter, setSessionFilter] = useState<"all" | "active">("all");
-  const { groups: timerGroups, loading, failures } = useWorkspaceTimers(page, app.sessions, getScheduler);
-  const delegations = useMemo(() => groupDelegationsBySession(Object.values(app.open)), [app.open]);
+  const [showArchived, setShowArchived] = useState(false);
+  const { groups: timerGroups, loading, failures, refresh: refreshTimers } = useWorkspaceTimers(page, app.sessions, getScheduler);
+  const [history, setHistory] = useState<ReturnType<typeof groupDelegationsBySession>>([]);
+  const [historyStatus, setHistoryStatus] = useState("");
+  const [scanning, setScanning] = useState(false);
+  const scan = useRef(0);
+  useEffect(() => () => { scan.current++; }, []);
+  const scanHistory = async () => {
+    if (!props.getHistory) return;
+    const token = ++scan.current;
+    const ids = app.sessions.filter(s => !app.open[s.id]).map(s => s.id);
+    setScanning(true);
+    setHistory([]);
+    let count = 0;
+    try {
+      for (let i = 0; i < ids.length; i += 64) {
+        setHistoryStatus("Checking saved sessions · " + i + " / " + ids.length);
+        const batch = await props.getHistory(ids.slice(i, i + 64));
+        if (token !== scan.current) return;
+        count += batch.scanned;
+        setHistory(prev => [...prev, ...batch.groups]);
+      }
+      setHistoryStatus("Checked " + count + " saved sessions · " + (ids.length - count) + " unavailable");
+    } catch { setHistoryStatus("History incomplete. Retry the scan."); }
+    finally { if (token === scan.current) setScanning(false); }
+  };
+  const delegations = useMemo(() => {
+    const visible = new Set(app.sessions.map(s => s.id));
+    return [...groupDelegationsBySession(Object.values(app.open)),
+      ...history.filter(g => visible.has(g.sessionId) && !app.open[g.sessionId])];
+  }, [app.open, app.sessions, history]);
   const delegationCount = delegations.reduce((n, group) => n + group.delegations.length, 0);
   const runningCount = Object.values(app.open).filter((s) => s.busy).length;
   const filtered = app.sessions.filter((s) => (sessionFilter === "all" || s.active) &&
@@ -185,106 +242,147 @@ export function WorkspacePage(props: Props) {
   const projects = projectGroups(app.sessions);
   const timerCount = timerGroups.reduce((n, group) => n + group.timers.length, 0);
   const current = app.activeId ? app.open[app.activeId] : null;
+  const cwd = app.sessions.find(s => s.id === app.activeId)?.cwd;
+  const project = props.registeredProjects?.find(p => p.canonicalDir === cwd);
+  const defaults = <section className="workspace-card" aria-label="Provider defaults">
+    <h3>Provider defaults</h3>
+    <p>Workspace · {providers ? [providers.defaultProvider, providers.defaultModel].filter(Boolean).join(" / ") || "Unset" : "Unavailable"}</p>
+    {project ? <>
+      <p>{project.name} · {project.config?.defaultProvider || "Inherited provider"} / {project.config?.defaultModel || "Inherited model"}</p>
+      {props.onConfigureProject && <button type="button" className="workspace-soft-action"
+        onClick={() => props.onConfigureProject?.(project)}>Configure project</button>}
+    </> : <button type="button" className="workspace-soft-action" onClick={() => props.onNavigate("projects")}>
+      Manage defaults in Projects
+    </button>}
+  </section>;
   const inventorySessionId = app.activeId ?? app.sessions.find((s) => s.active)?.id ?? null;
-  const { data: inventory, loading: inventoryLoading, error: inventoryError } = useLiveInventory(page, inventorySessionId, props.getInventory);
+  const { data: inventory, loading: inventoryLoading, error: inventoryError, refresh: refreshInventory } = useLiveInventory(page, inventorySessionId, props.getInventory);
   const inventoryHint = inventoryError ?? (!inventorySessionId ? "Open a session to view its integrations." : inventoryLoading ? "Loading live integrations…" : "No integrations found.");
 
   return <div className="workspace-page" data-page={page}>
+    {!inventorySessionId && ["skills", "agents", "mcp"].includes(page) &&
+      <p className="workspace-warning">Open a session to load its integration inventory.</p>}
     {inventory && inventory.warnings.length > 0 && <div className="workspace-warning" role="status">Partial integration data: {inventory.warnings.join("; ")}</div>}
     <header className="workspace-page-heading">
       <div><span className="workspace-overline">DRIFT WORKSPACE</span><h1>{pageTitle(page)}</h1></div>
       <button type="button" className="workspace-primary" onClick={() => onNewSession()}>+ New session</button>
     </header>
-    {page === "overview" && <>
-      <div className="workspace-stats">
-        {[
-          { label: "Sessions", value: app.sessions.length, hint: "Available" },
-          { label: "Running agents", value: runningCount, hint: "Loaded sessions" },
-          { label: "Pending approvals", value: props.approvalsCount, hint: "Action needed" },
-          { label: "Scheduled timers", value: timerCount, hint: "Active sessions" },
-        ].map((stat) => <div className="workspace-stat" key={stat.label}><span>{stat.label}</span><strong>{stat.value}</strong><small>{stat.hint}</small></div>)}
-      </div>
-      <div className="workspace-dashboard-grid">
-        <Section title="Recent sessions" note={`${app.sessions.length} total`}><SessionRows sessions={app.sessions.slice(0, 6)} onOpenSession={onOpenSession} /></Section>
-        <Section title="Upcoming timers" note={loading ? "Refreshing…" : `${timerCount} scheduled`}>
-          <Timers groups={timerGroups} loading={loading} failures={failures} onOpenSession={onOpenSession}/>
-        </Section>
-        <Section title="Delegations" note={`${delegationCount} calls in loaded sessions`}>
-          <p className="workspace-description">Delegations are associated with the session that created them.</p>
-          {delegations.length ? delegations.map((g) => <div className="workspace-compact-row" key={g.sessionId}><button onClick={() => onOpenSession(g.sessionId)}>{g.sessionTitle}</button><span>{g.delegations.length}</span></div>) : <p className="workspace-empty">No delegations in loaded sessions.</p>}
-        </Section>
-      </div>
-    </>}
-    {page === "sessions" && <Section title="All sessions" note={`${filtered.length} of ${app.sessions.length}`}>
-      <div className="workspace-toolbar"><input type="search" aria-label="Search all sessions" placeholder="Search sessions or working directories" value={search} onChange={(e) => setSearch(e.target.value)}/>
-        <div className="workspace-segments" role="group" aria-label="Session filter">
-          <button type="button" aria-pressed={sessionFilter === "all"} onClick={() => setSessionFilter("all")}>All</button>
-          <button type="button" aria-pressed={sessionFilter === "active"} onClick={() => setSessionFilter("active")}>Active</button>
-        </div>
-      </div>
-      <SessionRows sessions={filtered} onOpenSession={onOpenSession} onDeleteSession={onDeleteSession} showDelete />
+    {page === "overview" && <OverviewPanel
+      sessions={app.sessions}
+      registeredProjects={props.registeredProjects ?? []}
+      sessionGroups={projects}
+      delegations={delegations}
+      providers={providers}
+      inventory={inventory}
+      pendingApprovalsCount={props.approvalsCount}
+      scheduledTimersCount={timerCount}
+      timerFailures={failures}
+      onNavigate={props.onNavigate}
+      onOpenSession={onOpenSession}
+      onNewSession={onNewSession}
+    />}
+    {page === "sessions" && <Section title="All sessions" note={`${app.sessions.length} total`}>
+      <SessionsPanel
+        sessions={app.sessions}
+        activeId={app.activeId}
+        onOpenSession={onOpenSession}
+        onNewSession={onNewSession}
+        onDeleteSession={onDeleteSession}
+      />
     </Section>}
-    {page === "scheduler" && <Section title="Scheduled wakeups" note={`${timerCount} running`}>
-      <p className="workspace-description">Live scheduled timers across active sessions. Refreshes while this page is visible. Use <code>schedule_wakeup</code> in a session to create one; cancellation is available with <code>/task cancel</code>.</p>
-      <Timers groups={timerGroups} loading={loading} failures={failures} onOpenSession={onOpenSession}/>
+    {page === "scheduler" && <Section title="Scheduler management" note={`${timerCount} running`}>
+      <SchedulerPanel
+        sessions={app.sessions}
+        projects={props.registeredProjects}
+        timersBySession={new Map(timerGroups.map((g) => [g.session.id, g.timers]))}
+        loading={loading}
+        failures={failures}
+        onOpenSession={onOpenSession}
+        onRefresh={refreshTimers}
+      />
     </Section>}
     {page === "delegations" && <>
-      <p className="workspace-description">Delegated tool calls from loaded sessions, grouped by their parent sessions. Open a session to load additional history.</p>
+      <p className="workspace-description">Loaded sessions update live. Scan saved sessions for up to 100 calls per session without opening them. Histories over 8 MiB are skipped.</p>
+      {props.getHistory && <button type="button" className="workspace-secondary" disabled={scanning}
+        onClick={scanHistory}>Scan saved sessions</button>}
+      <p role="status">{historyStatus}</p>
       <div className="workspace-delegations"><DelegationsPanel groups={delegations} /></div>
+      <Section title="Delegation lifecycle" note={`${delegationCount} records`}>
+        <DelegationsLifecyclePanel groups={delegations} onOpenSession={onOpenSession} />
+      </Section>
     </>}
-    {page === "projects" && <Section title="Working directories" note={`${projects.length} projects`}>
-      {projects.length ? projects.map((project) => <div key={project.path} className="workspace-project">
-        <div className="workspace-project-heading"><strong title={project.path}>{project.path}</strong><span>{project.items.length} sessions</span>
-          <button type="button" className="workspace-soft-action" onClick={() => onNewSession(project.path)}>+ New session</button></div>
-        <SessionRows sessions={project.items} onOpenSession={onOpenSession}/>
-      </div>) : <p className="workspace-empty">Projects appear here when sessions are created within working directories.</p>}
+    {page === "projects" && props.selectedProjectId ? (
+      <ProjectDetailView
+        project={(props.registeredProjects ?? []).find((p) => p.id === props.selectedProjectId) ?? null}
+        sessions={app.sessions}
+        openIds={new Set(Object.keys(app.open))}
+        loading={props.projectDetailLoading}
+        error={props.projectDetailError}
+        onBack={() => props.onSelectProject?.(null)}
+        onRetry={props.onRetryProjectDetail}
+        onNewSession={onNewSession}
+        onOpenSession={onOpenSession}
+        onEdit={props.onOpenEditProject}
+        onToggleArchive={props.onToggleArchiveProject}
+        onConfigure={props.onConfigureProject}
+      />
+    ) : page === "projects" && (() => {
+      const visibleCount = (props.registeredProjects ?? []).filter((p) => !p.archived).length || projects.length;
+      return <Section title="Registered projects" note={`${visibleCount} projects`}>
+        <ProjectsPanel
+          registeredProjects={props.registeredProjects ?? []}
+          sessionGroups={projects}
+          onSelectProject={props.onSelectProject}
+          onOpenCreateProject={props.onOpenCreateProject}
+          onOpenEditProject={props.onOpenEditProject}
+          onToggleArchiveProject={props.onToggleArchiveProject}
+          onConfigureProject={props.onConfigureProject}
+          onNewSession={onNewSession}
+          onNewSessionWithProject={props.onNewSessionWithProject}
+          onOpenSession={onOpenSession}
+        />
+      </Section>;
+    })()}
+    {page === "providers" && <Section title="Providers & models" note={providers ? `${providers.providers.length} configured` : "Unavailable"}>
+      {defaults}
+      <ProvidersModelsPanel
+        providers={providers}
+        hasActiveSession={Boolean(current)}
+        onOpenProviderDialog={props.onOpenProviderDialog}
+      />
     </Section>}
-    {page === "providers" && <Section title="Configured providers" note={providers ? `${providers.providers.length} configured` : "Unavailable"}>
-      <p className="workspace-description">Providers are read from Drift's server configuration. Use the existing provider dialog to change the model for a selected session or create a session with a different provider.</p>
-      <div className="workspace-provider-list">
-        {(providers?.providers ?? []).map((p) => <div className="workspace-provider-row" key={p.name}><span className="workspace-provider-symbol">◈</span><div><strong>{p.name}</strong><small>{p.providerType} · {p.model}</small></div>{p.isDefault && <span className="workspace-label">Default</span>}</div>)}
-      </div>
-      {!providers && <p className="workspace-empty">Provider information is not available from the connected server.</p>}
-      <button type="button" className="workspace-secondary" onClick={props.onOpenProviderDialog}>{current ? "Switch session provider" : "Create session with provider"}</button>
-    </Section>}
-    {page === "settings" && <div className="workspace-settings">
-      <Section title="Appearance" note="Saved in this browser"><p className="workspace-description">Theme</p>
-        <div className="workspace-segments" role="group" aria-label="Theme preference">{(["system", "light", "dark"] as const).map((v) => <button key={v} type="button" aria-pressed={theme === v} onClick={() => onThemeChange(v)}>{v.charAt(0).toUpperCase() + v.slice(1)}</button>)}</div>
-      </Section>
-      <Section title="Voice" note={props.speechSupported ? "Browser" : "Unavailable"}><label className="workspace-setting-row"><span>Speak assistant responses</span><input type="checkbox" disabled={!props.speechSupported} checked={props.speechEnabled} onChange={(e) => props.onSpeechChange(e.target.checked)}/></label></Section>
-      <Section title="Session permissions"><p className="workspace-description">Permission mode is set per session. Approval requests remain explicit.</p>
-        {current?.modes ? <label className="workspace-setting-row"><span>{current.title}</span><select aria-label="Selected session permission mode" value={current.modes.current} disabled={current.busy} onChange={(e) => props.onSetMode(current.id, e.target.value)}>{current.modes.available.map((m) => <option key={m.id} value={m.id}>{m.name}</option>)}</select></label>
-          : <p className="workspace-empty">Open a session with available permission modes to change its setting.</p>}
-      </Section>
-    </div>}
-    {page === "agents" && <Section title="Saved remote peers" note={inventory ? `${inventory.peers.length} peers` : "ACP"}>
-      <p className="workspace-description">Saved ACP peer connections and live status from the Drift runtime. {inventory?.scope === "project" ? "Only peers attached to this session are visible in multi-user mode." : "No credentials are displayed."}</p>
-      <div className="workspace-inline-metrics"><span>{delegationCount} observed delegations</span><span>{runningCount} running agent sessions</span></div>
-      {inventory?.peers.map((peer) => <div className="workspace-integration-row" key={peer.agentKey}>
-        <div className="workspace-integration-main"><strong>{peer.description}</strong><small>{peer.address}:{peer.port} · {peer.auth} · {peer.tls ? "TLS" : "Plaintext"}</small>
-          {peer.attachedSessions.length > 0 && <small>{peer.attachedSessions.length} attached sessions</small>}</div>
-        <span className={`workspace-label${peer.connected ? " workspace-connected" : ""}`}>{peer.connected ? "Connected" : "Disconnected"}</span>
-      </div>)}
-      {!inventory?.peers.length && <p className="workspace-empty">{inventoryHint}</p>}
-      {delegations.length > 0 && <><h3 className="workspace-subheading">Loaded delegations</h3><DelegationsPanel groups={delegations}/></>}
+    {page === "settings" && <SettingsPanel defaults={defaults}
+      theme={theme}
+      onThemeChange={onThemeChange}
+      speechSupported={props.speechSupported}
+      speechEnabled={props.speechEnabled}
+      onSpeechChange={props.onSpeechChange}
+      currentSession={current}
+      onSetMode={props.onSetMode}
+    />}
+    {page === "agents" && <Section title="Agents & peers" note={inventory ? `${inventory.peers.length} peers` : "ACP"}>
+      <PeersPanel
+        inventory={inventory}
+        loading={inventoryLoading}
+        error={inventoryError}
+        onRefresh={refreshInventory}
+      />
     </Section>}
     {page === "skills" && <Section title="Discovered skills" note={inventory ? `${inventory.skills.length} available` : "Local / plugins"}>
-      <p className="workspace-description">Installed skills discovered from Drift's real local and plugin search paths. Skill content is not returned over this API.</p>
-      {inventory?.skills.map((skill, i) => <div className="workspace-integration-row" key={`${skill.source}/${skill.name}/${i}`}>
-        <div className="workspace-integration-main"><strong>{skill.name}</strong><small>{skill.source === "local" ? "Workspace or home" : `Plugin: ${skill.source}`}</small></div>
-        <span className="workspace-label">Available</span>
-      </div>)}
-      {!inventory?.skills.length && <p className="workspace-empty">{inventoryHint}</p>}
+      <SkillsPanel
+        inventory={inventory}
+        loading={inventoryLoading}
+        error={inventoryError}
+        onRefresh={refreshInventory}
+      />
     </Section>}
-    {page === "mcp" && <Section title="MCP servers and tools" note={inventory ? `${inventory.mcpServers.length} servers` : "MCP"}>
-      <p className="workspace-description">Server configurations and connected tool names from the Drift runtime. Keys, environment variables, commands and authorization headers are never returned.</p>
-      {inventory?.mcpServers.map((server) => <div className="workspace-integration-row" key={server.name}>
-        <div className="workspace-integration-main"><strong>{server.name}</strong>
-          <small>{server.transport} · {server.scope} · {server.toolNames.length} live tools{server.description ? ` · ${server.description}` : ""}</small>
-          {server.toolNames.length > 0 && <div className="workspace-tool-tags">{server.toolNames.map((name) => <code key={name}>{name}</code>)}</div>}</div>
-        <span className={`workspace-label${server.toolNames.length > 0 ? " workspace-connected" : ""}`}>{!server.enabled ? "Disabled" : server.toolNames.length > 0 ? "Tools loaded" : "Configured"}</span>
-      </div>)}
-      {!inventory?.mcpServers.length && <p className="workspace-empty">{inventoryHint}</p>}
+    {page === "mcp" && <Section title="MCP servers and tools" note={inventory ? `${inventory.mcpServers.length} servers` : "Inventory unavailable"}>
+      <McpServersPanel
+        inventory={inventory}
+        loading={inventoryLoading}
+        error={inventoryError}
+        onRefresh={refreshInventory}
+      />
     </Section>}
   </div>;
 }

@@ -3,7 +3,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import type { SessionSummary } from "../acp/types";
 import { newSession, type AppState } from "../store/model";
 import { emptyApp } from "../store/model";
-import { primaryNavigation, workspaceNavigation, pageTitle } from "./navigation";
+import { primaryNavigation, workspaceNavigation, pageFromSearch, pageTitle } from "./navigation";
 import { projectGroups, WorkspacePage } from "./WorkspacePage";
 
 const sessions: SessionSummary[] = [
@@ -15,7 +15,7 @@ const app: AppState = { ...emptyApp, sessions, activeId: "s1", open: { s1: newSe
 function page(id: Parameters<typeof WorkspacePage>[0]["page"]) {
   return renderToStaticMarkup(<WorkspacePage page={id} app={app} approvalsCount={2} providers={null}
     theme="dark" onThemeChange={() => {}} speechEnabled={false} speechSupported={true}
-    onSpeechChange={() => {}} onOpenSession={() => {}} onNewSession={() => {}}
+    onSpeechChange={() => {}} onNavigate={() => {}} onOpenSession={() => {}} onNewSession={() => {}}
     onDeleteSession={() => {}} onOpenProviderDialog={() => {}}
     onSetMode={() => {}} getScheduler={async () => []} />);
 }
@@ -35,15 +35,14 @@ describe("global workspace pages", () => {
   test("overview displays real available sessions and pending approvals", () => {
     const html = page("overview");
     expect(html).toContain("Pending approvals");
-    expect(html).toContain("Action needed");
     expect(html).toContain("Release");
     expect(html).toContain("Docs");
-    expect(html).toContain("Upcoming timers");
-    expect(html).toContain("No delegations in loaded sessions");
+    expect(html).toContain("Delegations");
+    expect(html).toContain("View delegations");
   });
   test("sessions include actionable rows and filters", () => {
     const html = page("sessions");
-    expect(html).toContain('aria-label="Search all sessions"');
+    expect(html).toContain('aria-label="Search sessions"');
     expect(html).toContain('aria-pressed="true"');
     expect(html).toContain("/srv/api");
     expect(html).toContain('aria-label="Delete Release"');
@@ -58,9 +57,9 @@ describe("global workspace pages", () => {
     expect(html).toContain("/srv/api");
   });
   test("integration pages show only data from the server and no fabricated status", () => {
-    expect(page("skills")).toContain("No integrations found");
-    expect(page("mcp")).toContain("No integrations found");
-    expect(page("agents")).toContain("No integrations found");
+    expect(page("skills")).toContain("No skills match the current filter.");
+    expect(page("mcp")).toContain("No MCP servers match the current filter.");
+    expect(page("agents")).toContain("No ACP peers match the current filter.");
     expect(page("mcp")).not.toContain("Tools loaded");
   });
   test("settings preserve theme controls without hardcoded credential data", () => {
@@ -71,4 +70,25 @@ describe("global workspace pages", () => {
     expect(html).toContain('aria-pressed="true"');
     expect(html).not.toContain("api_key");
   });
+});
+
+test("workspace routes accept menu keys and reject unknown pages", () => {
+  for (const {id} of [...primaryNavigation, ...workspaceNavigation, {id: "settings" as const}]) {
+    expect(pageFromSearch("?tab=a&page=" + id)).toBe(id);
+  }
+  expect(pageFromSearch("?page=other")).toBe("chat");
+});
+
+test("workspace menus expose named controls and only real inventory", () => {
+  for (const { id } of [...primaryNavigation, ...workspaceNavigation, { id: "settings" as const }]) {
+    for (const [tag] of page(id).matchAll(/<(?:input|select|textarea)\b[^>]*>/g)) {
+      expect(tag).toMatch(/\s(?:name|id)="/);
+    }
+  }
+  expect(page("sessions").match(/\+ New session/g)).toHaveLength(1);
+  expect(page("agents")).not.toContain("remote-demo-1");
+  expect(page("providers")).not.toContain("auth=api_key");
+  expect(page("projects")).not.toContain("<strong title=\"/srv/api\">/srv/api");
+  expect(page("settings")).toContain('aria-label="Server bind host"');
+  expect(page("skills")).toContain("<strong>Source</strong>");
 });

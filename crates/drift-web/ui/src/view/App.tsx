@@ -37,11 +37,16 @@ import { DiffPanel, useLedger } from "./DiffPanel";
 import { LoginView } from "./LoginView";
 import { Notices } from "./Notices";
 import { ProviderDialog } from "./ProviderDialog";
+import { ProjectCreateDialog } from "./ProjectCreateDialog";
+import { ProjectEditDialog } from "./ProjectEditDialog";
+import { ProjectConfigDialog } from "./ProjectConfigDialog";
+import { ProjectImportDialog } from "./ProjectImportDialog";
 import { ProjectFolderDialog } from "./ProjectFolderDialog";
 import { ResizeHandle } from "./ResizeHandle";
 import { Sidebar } from "./Sidebar";
 import { WorkspacePage } from "./WorkspacePage";
-import type { NavPage } from "./navigation";
+import type { ProjectRecord } from "../acp/client";
+import { pageFromSearch, type NavPage } from "./navigation";
 
 function Banner({ controller }: { controller: Controller }) {
   const { status } = useStore(controller.store);
@@ -78,7 +83,22 @@ export function App({ controller }: { controller: Controller }) {
   // Keep the changes panel closed on page load, regardless of changed files.
   // Users can open it explicitly with either Changes control.
   const [desktopPanelOpen, setDesktopPanelOpen] = useState(false);
-  const [page, setPage] = useState<NavPage>("chat");
+  const [page, showPage] = useState<NavPage>(() =>
+    typeof window === "undefined" ? "chat" : pageFromSearch(window.location.search));
+  const setPage = (next: NavPage) => {
+    const url = new URL(window.location.href);
+    if (pageFromSearch(url.search) !== next) {
+      if (next === "chat") url.searchParams.delete("page");
+      else url.searchParams.set("page", next);
+      window.history.pushState(null, "", url);
+    }
+    showPage(next);
+  };
+  useEffect(() => {
+    const restore = () => { showPage(pageFromSearch(window.location.search)); setDrawer(null); };
+    window.addEventListener("popstate", restore);
+    return () => window.removeEventListener("popstate", restore);
+  }, []);
   const [drawer, setDrawer] = useState<"sessions" | "changes" | null>(null);
   const panelOpen = compact ? drawer === "changes" : desktopPanelOpen;
   const setPanelOpen = (open: boolean) => {
@@ -106,6 +126,37 @@ export function App({ controller }: { controller: Controller }) {
   const [providerModal, setProviderModal] = useState<"switch" | "create" | null>(null);
   const [newFolderDialog, setNewFolderDialog] = useState<{ withProvider: boolean; initialPath?: string } | null>(null);
   const [pendingNewFolder, setPendingNewFolder] = useState<string | null>(null);
+  const [createProjectDialog, setCreateProjectDialog] = useState<{ initialDirectory?: string } | null>(null);
+  const [editingProject, setEditingProject] = useState<ProjectRecord | null>(null);
+  const [importProjectsOpen, setImportProjectsOpen] = useState(false);
+  const [configuringProject, setConfiguringProject] = useState<ProjectRecord | null>(null);
+  const [registeredProjects, setRegisteredProjects] = useState<ProjectRecord[]>([]);
+  const [selectedProjectId, setSelectedProjectId] = useState<string | null>(() => {
+    try { return window.sessionStorage.getItem("drift.selectedProjectId"); } catch { return null; }
+  });
+  const [projectsLoading, setProjectsLoading] = useState(false);
+  const [projectsError, setProjectsError] = useState<string | null>(null);
+  const selectProject = (id: string | null) => {
+    setSelectedProjectId(id);
+    try {
+      if (id) window.sessionStorage.setItem("drift.selectedProjectId", id);
+      else window.sessionStorage.removeItem("drift.selectedProjectId");
+    } catch { /* ignore storage restrictions */ }
+  };
+  const refreshProjects = async () => {
+    setProjectsLoading(true);
+    setProjectsError(null);
+    try {
+      setRegisteredProjects(await controller.listProjects(true));
+    } catch (err) {
+      setProjectsError(err instanceof Error ? err.message : "Could not load projects.");
+    } finally {
+      setProjectsLoading(false);
+    }
+  };
+  useEffect(() => {
+    if (status.kind === "connected") void refreshProjects();
+  }, [status.kind]);
   const beginNewSession = (initialPath?: string, withProvider = false) => {
     setPendingNewFolder(null);
     setNewFolderDialog({ withProvider, ...(initialPath ? { initialPath } : {}) });
@@ -116,6 +167,11 @@ export function App({ controller }: { controller: Controller }) {
     if (status.kind === "login_required") {
       setNewFolderDialog(null);
       setPendingNewFolder(null);
+      setCreateProjectDialog(null);
+      setEditingProject(null);
+      setRegisteredProjects([]);
+      selectProject(null);
+      setProjectsError(null);
       setProviderModal(null);
     }
   }, [status.kind]);
@@ -270,12 +326,41 @@ export function App({ controller }: { controller: Controller }) {
             speechEnabled={speechEnabled}
             speechSupported={speechSupported}
             onSpeechChange={(next) => { setSpeechEnabled(next); saveSpeechEnabled(next); controller.setSpeechEnabled(next); }}
+            onNavigate={(next) => setPage(next)}
             onOpenSession={(id) => { setPage("chat"); void controller.select(id); }}
             onNewSession={(folder) => beginNewSession(folder)}
+            registeredProjects={registeredProjects}
+            onOpenCreateProject={(initialDirectory) => setCreateProjectDialog({ ...(initialDirectory ? { initialDirectory } : {}) })}
+            onOpenEditProject={(project) => setEditingProject(project)}
+            onOpenDiscoverProjects={() => setImportProjectsOpen(true)}
+            onConfigureProject={(project) => setConfiguringProject(project)}
+            onToggleArchiveProject={(project) => {
+              void controller
+                .updateProject(project.id, {
+                  archived: !project.archived,
+                  expectedRevision: project.revision,
+                })
+                .then((updated) => {
+                  setRegisteredProjects((prev) =>
+                    prev.map((p) => (p.id === updated.id ? updated : p)),
+                  );
+                })
+                .catch((err) => {
+                  setProjectsError(
+                    err instanceof Error ? err.message : "Could not update project archive state.",
+                  );
+                });
+            }}
+            selectedProjectId={selectedProjectId}
+            onSelectProject={selectProject}
+            projectDetailLoading={projectsLoading}
+            projectDetailError={projectsError}
+            onRetryProjectDetail={() => void refreshProjects()}
             onDeleteSession={(id) => { delete draftsRef.current[id]; void controller.remove(id); }}
             onOpenProviderDialog={() => { if (app.activeId) setProviderModal("switch"); else beginNewSession(undefined, true); }}
             onSetMode={(id, mode) => void controller.setMode(id, mode)}
             getScheduler={(id) => controller.getScheduler(id)}
+            getHistory={ids => controller.delegationHistory(ids)}
             getInventory={(id) => controller.getWorkspaceInventory(id)}
           />
         )}
@@ -342,7 +427,7 @@ export function App({ controller }: { controller: Controller }) {
               {session.modes && (
                 <label className="mode">
                   <span>{t.mode}</span>
-                  <select
+                  <select name="app-session-modes-current"
                     aria-label={t.mode}
                     value={session.modes.current}
                     onChange={(e) => void controller.setMode(session.id, e.target.value)}
@@ -441,7 +526,7 @@ export function App({ controller }: { controller: Controller }) {
                   busy={session.busy}
                   thinkingControl={session.thinkingLevel && (
                     <label className="composer-thinking">
-                      <select aria-label="Thinking level" value={session.thinkingLevel.currentValue}
+                      <select name="app-thinking-level" aria-label="Thinking level" value={session.thinkingLevel.currentValue}
                         disabled={!connected || session.busy} onChange={e => void controller.setThinkingLevel(session.id, e.target.value)}>
                         {session.thinkingLevel.options.map(value => <option key={value} value={value}>{value === "default" ? "Default" : value === "none" ? "Off" : value === "on" ? "On" : value === "xhigh" ? "Extra high" : value[0]!.toUpperCase() + value.slice(1)}</option>)}
                       </select>
@@ -538,9 +623,58 @@ export function App({ controller }: { controller: Controller }) {
           onAnswer={(req, outcome) => controller.answerApproval(req, outcome)}
         />
       )}
+      {configuringProject && (
+        <ProjectConfigDialog
+          project={configuringProject}
+          availableProviders={providers?.providers.map((p) => p.name)}
+          onClose={() => setConfiguringProject(null)}
+          onSubmit={async (id, patch) => {
+            const updated = await controller.updateProject(id, patch);
+            setRegisteredProjects((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
+            return updated;
+          }}
+        />
+      )}
+      {importProjectsOpen && (
+        <ProjectImportDialog
+          onDiscover={() => controller.discoverProjects()}
+          onImport={(dirs) => controller.importProjects(dirs)}
+          onClose={() => setImportProjectsOpen(false)}
+          onImported={() => void refreshProjects()}
+        />
+      )}
+      {editingProject && (
+        <ProjectEditDialog
+          project={editingProject}
+          onClose={() => setEditingProject(null)}
+          onSubmit={async (id, patch) => {
+            const updated = await controller.updateProject(id, patch);
+            setRegisteredProjects((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
+            return updated;
+          }}
+        />
+      )}
+      {createProjectDialog && (
+        <ProjectCreateDialog
+          sessions={app.sessions}
+          allowServerWorkspace={loginEnabled === false}
+          listProjectDirs={(sessionId, path) => controller.listProjectDirs(sessionId, path)}
+          createProjectDir={(sessionId, path, name) => controller.createProjectDir(sessionId, path, name)}
+          initialDirectory={createProjectDialog.initialDirectory}
+          onClose={() => setCreateProjectDialog(null)}
+          onSubmitProject={async (input) => {
+            const created = await controller.createProject(input);
+            setRegisteredProjects((prev) => [created, ...prev.filter((p) => p.id !== created.id)]);
+            return created;
+          }}
+        />
+      )}
       {newFolderDialog && (
         <ProjectFolderDialog
           sessions={app.sessions}
+          allowServerWorkspace={loginEnabled === false}
+          listProjectDirs={(sessionId, path) => controller.listProjectDirs(sessionId, path)}
+          createProjectDir={(sessionId, path, name) => controller.createProjectDir(sessionId, path, name)}
           initialPath={newFolderDialog.initialPath}
           withProvider={newFolderDialog.withProvider}
           error={error}
@@ -672,7 +806,7 @@ function SessionPane({
         busy={session.busy}
         thinkingControl={session.thinkingLevel && (
           <label className="composer-thinking">
-            <select
+            <select name="app-thinking-level-2"
               aria-label="Thinking level"
               value={session.thinkingLevel.currentValue}
               disabled={!connected || session.busy}

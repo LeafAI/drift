@@ -39,6 +39,33 @@ describe("new session requires a project folder", () => {
     expect(html).toContain("Continue to provider");
     expect(html).toContain('aria-pressed="true"');
   });
+  test("a signed-in user without owned sessions cannot browse the daemon workspace", () => {
+    const html = renderToStaticMarkup(<ProjectFolderDialog sessions={[]} withProvider={false}
+      allowServerWorkspace={false}
+      listProjectDirs={async () => ({root:"/private",path:"",entries:[],truncated:false})}
+      onClose={() => {}} onCreate={async () => true} />);
+    expect(html).not.toContain("Browse server folders");
+    expect(html).toContain("Project folder");
+  });
+
+  test("create-folder action is exposed only when supported by the server", () => {
+    const html = renderToStaticMarkup(<ProjectFolderDialog sessions={sessions} withProvider={false} allowServerWorkspace={true}
+      listProjectDirs={async () => ({root:"/projects",path:"",entries:[],truncated:false})}
+      createProjectDir={async () => ({root:"/projects",path:"created"})}
+      onClose={() => {}} onCreate={async () => true} />);
+    expect(html).toContain("Browse server folders");
+    expect(html).not.toContain("Create folder"); // only after expanding the browser
+  });
+
+  test("folder browser requires an explicit selection", () => {
+    const html = renderToStaticMarkup(<ProjectFolderDialog sessions={sessions}
+      withProvider={false} allowServerWorkspace={true} listProjectDirs={async () => ({root:"/projects",path:"",entries:[],truncated:false})}
+      onClose={() => {}} onCreate={async () => true} />);
+    expect(html).toContain("Browse server folders");
+    expect(html).toContain('aria-expanded="false"');
+    expect(html).toContain('disabled=""');
+  });
+
   test("relative folders cannot be submitted", () => {
     const html = render("./relative");
     expect(html).toContain('aria-invalid="true"');

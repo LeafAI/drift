@@ -39,6 +39,7 @@ pub mod memory_tools;
 mod peer_slash;
 pub mod plugin_invoke;
 pub mod plugin_manager;
+pub mod projects;
 mod prompt_queue;
 pub mod provider_set;
 #[cfg(test)]
@@ -3138,6 +3139,7 @@ mod tests {
                 created_at: "2026-01-01T00:00:00+00:00".to_string(),
                 model: None,
                 status: drift_core::SessionStatus::Active,
+                project_id: None,
                 project_name: "proj-a".to_string(),
                 mode: None,
                 config: Default::default(),
