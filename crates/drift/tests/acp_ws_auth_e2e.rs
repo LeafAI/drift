@@ -577,9 +577,10 @@ async fn logout_closes_a_websocket_that_is_already_open() {
 
 #[tokio::test]
 async fn a_silent_websocket_is_closed_when_its_session_goes_idle_even_though_pings_flow() {
+    // Allow CI scheduling headroom between login and the WebSocket handshake.
     // Server pings every 100ms and the client answers each one, so the socket
     // is never quiet at the transport level. Only the *user* is silent.
-    let f = start_custom(&["session_idle_seconds: 1"], &[("DRIFT_WS_FAST_KEEPALIVE", "1")]).await;
+    let f = start_custom(&["session_idle_seconds: 3"], &[("DRIFT_WS_FAST_KEEPALIVE", "1")]).await;
     let cookie = login_cookie(&f.addr).await;
     let mut ws = open_ws(&f.addr, &cookie).await;
 
@@ -591,14 +592,14 @@ async fn a_silent_websocket_is_closed_when_its_session_goes_idle_even_though_pin
 
 #[tokio::test]
 async fn user_traffic_keeps_a_websocket_open_past_the_idle_period() {
-    let f = start_custom(&["session_idle_seconds: 1"], &[("DRIFT_WS_FAST_KEEPALIVE", "1")]).await;
+    let f = start_custom(&["session_idle_seconds: 3"], &[("DRIFT_WS_FAST_KEEPALIVE", "1")]).await;
     let cookie = login_cookie(&f.addr).await;
     let mut ws = open_ws(&f.addr, &cookie).await;
 
-    // 3s of requests every 300ms on a 1s idle limit.
+    // 5s of requests every 300ms on a 3s idle limit.
     let started = std::time::Instant::now();
     let mut id = 100;
-    while started.elapsed() < Duration::from_secs(3) {
+    while started.elapsed() < Duration::from_secs(5) {
         id += 1;
         ws.send(Message::text(
             serde_json::json!({"jsonrpc":"2.0","id":id,"method":"no/such/method"}).to_string(),
@@ -1101,10 +1102,10 @@ async fn a_zulip_session_is_discovered_and_loaded_only_by_its_mapped_web_user() 
 #[tokio::test]
 async fn automatic_session_polls_do_not_extend_a_login() {
     use serde_json::json;
-    let f = start_custom(&["session_idle_seconds: 1"], &[("DRIFT_WS_FAST_KEEPALIVE", "1")]).await;
+    let f = start_custom(&["session_idle_seconds: 3"], &[("DRIFT_WS_FAST_KEEPALIVE", "1")]).await;
     let mut ws = open_ws(&f.addr, &login_cookie(&f.addr).await).await;
     poll_rpc(&mut ws, 1, "initialize", json!({"protocolVersion":1,"clientCapabilities":{}})).await;
-    for id in 2..34 {
+    for id in 2..50 {
         let req = json!({"jsonrpc":"2.0","id":id,"method":"session/list","params":{"_meta":{"cc.leafai/sessionPoll":true}}});
         if ws.send(Message::text(req.to_string())).await.is_err() {
             return;
