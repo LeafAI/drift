@@ -197,6 +197,7 @@ launchctl bootstrap "gui/$(id -u)" /Library/LaunchAgents/com.leafai.drift.plist
   cargo test -p drift-provider --lib
   cargo test -p drift --bin drift config::tests
   ```
+- **macOS note:** `$TMPDIR` is a symlink (`/var` -> `/private/var`), which makes `acp_e2e` and `default_wire_golden` compare non-canonical cwds and fail. Run them with `TMPDIR="$(cd "$TMPDIR" && pwd -P)" cargo test -p drift`.
 - **Feature-gated end-to-end tests** (in `crates/drift`):
   ```sh
   # Web Auth E2E
