@@ -5,6 +5,7 @@ import { groupDelegationsBySession } from "../diff/session-tables";
 import type { ThemePreference } from "../lib/theme";
 import type { AppState } from "../store/model";
 import { DelegationsPanel } from "./DelegationsPanel";
+import { PeersPanel } from "./PeersPanel";
 import { ProjectDetailView } from "./ProjectDetailView";
 import { SchedulerPanel } from "./SchedulerPanel";
 import { pageTitle, type NavPage } from "./navigation";
@@ -345,16 +346,13 @@ export function WorkspacePage(props: Props) {
           : <p className="workspace-empty">Open a session with available permission modes to change its setting.</p>}
       </Section>
     </div>}
-    {page === "agents" && <Section title="Saved remote peers" note={inventory ? `${inventory.peers.length} peers` : "ACP"}>
-      <p className="workspace-description">Saved ACP peer connections and live status from the Drift runtime. {inventory?.scope === "project" ? "Only peers attached to this session are visible in multi-user mode." : "No credentials are displayed."}</p>
-      <div className="workspace-inline-metrics"><span>{delegationCount} observed delegations</span><span>{runningCount} running agent sessions</span></div>
-      {inventory?.peers.map((peer) => <div className="workspace-integration-row" key={peer.agentKey}>
-        <div className="workspace-integration-main"><strong>{peer.description}</strong><small>{peer.address}:{peer.port} · {peer.auth} · {peer.tls ? "TLS" : "Plaintext"}</small>
-          {peer.attachedSessions.length > 0 && <small>{peer.attachedSessions.length} attached sessions</small>}</div>
-        <span className={`workspace-label${peer.connected ? " workspace-connected" : ""}`}>{peer.connected ? "Connected" : "Disconnected"}</span>
-      </div>)}
-      {!inventory?.peers.length && <p className="workspace-empty">{inventoryHint}</p>}
-      {delegations.length > 0 && <><h3 className="workspace-subheading">Loaded delegations</h3><DelegationsPanel groups={delegations}/></>}
+    {page === "agents" && <Section title="Agents & peers" note={inventory ? `${inventory.peers.length} peers` : "ACP"}>
+      <PeersPanel
+        inventory={inventory}
+        loading={inventoryLoading}
+        error={inventoryError}
+        onRefresh={() => onOpenSession(app.activeId ?? app.sessions[0]?.id ?? "")}
+      />
     </Section>}
     {page === "skills" && <Section title="Discovered skills" note={inventory ? `${inventory.skills.length} available` : "Local / plugins"}>
       <p className="workspace-description">Installed skills discovered from Drift's real local and plugin search paths. Skill content is not returned over this API.</p>
