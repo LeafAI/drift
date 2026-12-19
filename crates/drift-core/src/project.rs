@@ -211,6 +211,22 @@ impl ProjectStore {
         Ok(project)
     }
 
+    /// Finds a project owned by `owner` matching `canonical_dir` (including
+    /// archived records). Returns `Ok(None)` if absent or owned by someone else.
+    pub fn find_by_canonical_dir(
+        &self,
+        owner: Option<&str>,
+        canonical_dir: &str,
+    ) -> Result<Option<Project>, ProjectError> {
+        let _mem = self.guard.lock().unwrap_or_else(|p| p.into_inner());
+        let _file_lock = self.lock_shared()?;
+        let envelope = self.read_unlocked()?;
+        Ok(envelope
+            .projects
+            .into_iter()
+            .find(|p| p.owner.as_deref() == owner && p.canonical_dir == canonical_dir))
+    }
+
     /// Reads a single project belonging to `owner`. Returns
     /// [`ProjectError::NotFound`] both for unknown IDs and for records owned
     /// by another user so callers cannot probe foreign IDs.
@@ -807,5 +823,75 @@ mod tests {
             Err(ProjectError::NotFound(_))
         ));
         assert!(!store.get(Some("alice"), &a.id).unwrap().archived);
+    }
+
+    #[test]
+    fn find_by_canonical_dir_respects_owner_and_archive_state() {
+        let base = tempfile::tempdir().unwrap();
+        let proj_dir = tempfile::tempdir().unwrap();
+        let store = ProjectStore::new(base.path());
+        let created = store
+            .create(
+                Some("alice"),
+                CreateProjectInput {
+                    canonical_dir: proj_dir.path().to_string_lossy().into_owned(),
+                    name: Some("Alpha".to_string()),
+                    description: None,
+                },
+            )
+            .unwrap();
+        let archived = store
+            .update(
+                Some("alice"),
+                &created.id,
+                UpdateProjectInput {
+                    archived: Some(true),
+                    expected_revision: Some(created.revision),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(archived.archived);
+        assert!(archived.archived_at.is_some());
+        assert_eq!(archived.revision, created.revision + 1);
+
+        // Idempotent archive does not bump revision.
+        let same = store
+            .update(
+                Some("alice"),
+                &created.id,
+                UpdateProjectInput { archived: Some(true), ..Default::default() },
+            )
+            .unwrap();
+        assert_eq!(same.revision, archived.revision);
+
+        // Reload from disk preserves archive state and owner scoping.
+        let reloaded = ProjectStore::new(base.path());
+        let found =
+            reloaded.find_by_canonical_dir(Some("alice"), &created.canonical_dir).unwrap().unwrap();
+        assert!(found.archived);
+        assert!(
+            reloaded.find_by_canonical_dir(Some("bob"), &created.canonical_dir).unwrap().is_none()
+        );
+
+        // Hidden from default list, visible with include_archived = true.
+        assert!(reloaded.list(Some("alice"), false).unwrap().is_empty());
+        assert_eq!(reloaded.list(Some("alice"), true).unwrap().len(), 1);
+
+        // Restore clears archived_at and persists.
+        let restored = reloaded
+            .update(
+                Some("alice"),
+                &created.id,
+                UpdateProjectInput {
+                    archived: Some(false),
+                    expected_revision: Some(found.revision),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(!restored.archived);
+        assert!(restored.archived_at.is_none());
+        assert_eq!(reloaded.list(Some("alice"), false).unwrap().len(), 1);
     }
 }

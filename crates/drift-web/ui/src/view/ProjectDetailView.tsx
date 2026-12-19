@@ -63,6 +63,7 @@ export interface ProjectDetailViewProps {
   onNewSession(directory: string): void;
   onOpenSession(sessionId: string): void;
   onEdit?(project: ProjectRecord): void;
+  onToggleArchive?(project: ProjectRecord): void;
 }
 
 export function ProjectDetailView({
@@ -76,6 +77,7 @@ export function ProjectDetailView({
   onNewSession,
   onOpenSession,
   onEdit,
+  onToggleArchive,
 }: ProjectDetailViewProps) {
   if (loading) {
     return (
@@ -109,7 +111,12 @@ export function ProjectDetailView({
     <div style={cardStyle} aria-label={`Project details for ${project.name}`}>
       <div className="workspace-toolbar">
         <button type="button" className="workspace-soft-action" onClick={onBack}>← Back to projects</button>
-        <button type="button" className="workspace-primary" onClick={() => onNewSession(project.canonicalDir)}>
+        <button
+          type="button"
+          className="workspace-primary"
+          disabled={project.archived}
+          onClick={() => onNewSession(project.canonicalDir)}
+        >
           + New session
         </button>
         {onEdit && (
@@ -117,7 +124,17 @@ export function ProjectDetailView({
             Edit
           </button>
         )}
+        {onToggleArchive && (
+          <button type="button" className="workspace-soft-action" onClick={() => onToggleArchive(project)}>
+            {project.archived ? "Restore" : "Archive"}
+          </button>
+        )}
       </div>
+      {project.archived && (
+        <p className="workspace-description" role="note">
+          This project is archived. Existing sessions remain accessible, and new sessions are disabled until you restore it.
+        </p>
+      )}
 
       <div className="workspace-project-heading">
         <strong>{project.name}</strong>

@@ -84,3 +84,21 @@ ACP extension methods (scoped to the authenticated connection owner):
   snapshot). If a file is reported corrupt, inspect and preserve it before
   restoring from a known-good backup.
 - Launching a session from a registered project passes `_meta.projectId` on `session/new`, validating owner and archive state server-side while preserving legacy `cwd`-only ACP clients.
+
+### Project archiving
+
+Authorized owners can **Archive** or **Restore** a project from the **Projects**
+list or detail view without deleting project files or session history. Archived
+projects are hidden by default behind the **Show archived** toggle, existing
+sessions remain accessible (running agents are not terminated), and creating a
+new session in an archived project is rejected server-side both by `projectId`
+and by matching canonical directory until restored.
+
+### Historical project discovery
+
+Use **Discover historical** on the **Projects** page (`project/discover`) to
+scan owner-scoped historical sessions for accessible working directories.
+Directories are canonicalized and deduplicated by owner and path, while missing
+or invalid paths are skipped with explicit reasons. Explicit import
+(`project/import`) is idempotent (repeated runs create no duplicates) and links
+unassociated historical sessions within the caller's owner scope.

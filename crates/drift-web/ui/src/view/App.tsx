@@ -39,6 +39,7 @@ import { Notices } from "./Notices";
 import { ProviderDialog } from "./ProviderDialog";
 import { ProjectCreateDialog } from "./ProjectCreateDialog";
 import { ProjectEditDialog } from "./ProjectEditDialog";
+import { ProjectImportDialog } from "./ProjectImportDialog";
 import { ProjectFolderDialog } from "./ProjectFolderDialog";
 import { ResizeHandle } from "./ResizeHandle";
 import { Sidebar } from "./Sidebar";
@@ -111,6 +112,7 @@ export function App({ controller }: { controller: Controller }) {
   const [pendingNewFolder, setPendingNewFolder] = useState<string | null>(null);
   const [createProjectDialog, setCreateProjectDialog] = useState<{ initialDirectory?: string } | null>(null);
   const [editingProject, setEditingProject] = useState<ProjectRecord | null>(null);
+  const [importProjectsOpen, setImportProjectsOpen] = useState(false);
   const [registeredProjects, setRegisteredProjects] = useState<ProjectRecord[]>([]);
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(() => {
     try { return window.sessionStorage.getItem("drift.selectedProjectId"); } catch { return null; }
@@ -312,6 +314,24 @@ export function App({ controller }: { controller: Controller }) {
             registeredProjects={registeredProjects}
             onOpenCreateProject={(initialDirectory) => setCreateProjectDialog({ ...(initialDirectory ? { initialDirectory } : {}) })}
             onOpenEditProject={(project) => setEditingProject(project)}
+            onOpenDiscoverProjects={() => setImportProjectsOpen(true)}
+            onToggleArchiveProject={(project) => {
+              void controller
+                .updateProject(project.id, {
+                  archived: !project.archived,
+                  expectedRevision: project.revision,
+                })
+                .then((updated) => {
+                  setRegisteredProjects((prev) =>
+                    prev.map((p) => (p.id === updated.id ? updated : p)),
+                  );
+                })
+                .catch((err) => {
+                  setProjectsError(
+                    err instanceof Error ? err.message : "Could not update project archive state.",
+                  );
+                });
+            }}
             selectedProjectId={selectedProjectId}
             onSelectProject={selectProject}
             projectDetailLoading={projectsLoading}
@@ -581,6 +601,14 @@ export function App({ controller }: { controller: Controller }) {
           request={approvals[0].request}
           waiting={approvals.length - 1}
           onAnswer={(req, outcome) => controller.answerApproval(req, outcome)}
+        />
+      )}
+      {importProjectsOpen && (
+        <ProjectImportDialog
+          onDiscover={() => controller.discoverProjects()}
+          onImport={(dirs) => controller.importProjects(dirs)}
+          onClose={() => setImportProjectsOpen(false)}
+          onImported={() => void refreshProjects()}
         />
       )}
       {editingProject && (

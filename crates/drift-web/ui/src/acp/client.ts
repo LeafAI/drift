@@ -151,6 +151,104 @@ export function parseProjectRecord(value: unknown): ProjectRecord {
   };
 }
 
+export interface DiscoveredProjectCandidate {
+  readonly canonicalDir: string;
+  readonly suggestedName: string;
+  readonly sessionCount: number;
+  readonly alreadyRegistered: boolean;
+  readonly projectId?: string;
+}
+
+export interface SkippedProjectCandidate {
+  readonly directory: string;
+  readonly reason: string;
+  readonly sessionCount: number;
+}
+
+export interface DiscoverProjectsResult {
+  readonly candidates: readonly DiscoveredProjectCandidate[];
+  readonly skipped: readonly SkippedProjectCandidate[];
+}
+
+export interface ImportedProjectItem {
+  readonly project: ProjectRecord;
+  readonly created: boolean;
+  readonly associatedSessions: number;
+}
+
+export interface ImportProjectsResult {
+  readonly imported: readonly ImportedProjectItem[];
+  readonly skipped: readonly SkippedProjectCandidate[];
+}
+
+function parseSkippedCandidate(value: unknown): SkippedProjectCandidate {
+  if (
+    !isRecord(value) ||
+    typeof value.directory !== "string" ||
+    typeof value.reason !== "string" ||
+    typeof value.sessionCount !== "number"
+  ) {
+    throw new Error("malformed skipped project entry");
+  }
+  return {
+    directory: value.directory,
+    reason: value.reason,
+    sessionCount: value.sessionCount,
+  };
+}
+
+export function parseDiscoverProjectsResult(value: unknown): DiscoverProjectsResult {
+  if (!isRecord(value) || !Array.isArray(value.candidates) || !Array.isArray(value.skipped)) {
+    throw new Error("malformed project/discover response");
+  }
+  const candidates = value.candidates.map((item): DiscoveredProjectCandidate => {
+    if (
+      !isRecord(item) ||
+      typeof item.canonicalDir !== "string" ||
+      typeof item.suggestedName !== "string" ||
+      typeof item.sessionCount !== "number" ||
+      typeof item.alreadyRegistered !== "boolean"
+    ) {
+      throw new Error("malformed project/discover candidate");
+    }
+    return {
+      canonicalDir: item.canonicalDir,
+      suggestedName: item.suggestedName,
+      sessionCount: item.sessionCount,
+      alreadyRegistered: item.alreadyRegistered,
+      ...(typeof item.projectId === "string" ? { projectId: item.projectId } : {}),
+    };
+  });
+  return {
+    candidates,
+    skipped: value.skipped.map(parseSkippedCandidate),
+  };
+}
+
+export function parseImportProjectsResult(value: unknown): ImportProjectsResult {
+  if (!isRecord(value) || !Array.isArray(value.imported) || !Array.isArray(value.skipped)) {
+    throw new Error("malformed project/import response");
+  }
+  const imported = value.imported.map((item): ImportedProjectItem => {
+    if (
+      !isRecord(item) ||
+      typeof item.created !== "boolean" ||
+      typeof item.associatedSessions !== "number"
+    ) {
+      throw new Error("malformed project/import entry");
+    }
+    return {
+      project: parseProjectRecord(item.project),
+      created: item.created,
+      associatedSessions: item.associatedSessions,
+    };
+  });
+  return {
+    imported,
+    skipped: value.skipped.map(parseSkippedCandidate),
+  };
+}
+
 export interface ProjectDirResult {
   readonly root: string;
   readonly path: string;
@@ -440,6 +538,16 @@ export class AcpClient {
     const response = await this.rpc.request("project/update", { id, ...patch });
     if (!isRecord(response)) throw new Error("malformed project/update response");
     return parseProjectRecord(response.project);
+  }
+
+  async discoverProjects(): Promise<DiscoverProjectsResult> {
+    const response = await this.rpc.request("project/discover", {});
+    return parseDiscoverProjectsResult(response);
+  }
+
+  async importProjects(directories: string[]): Promise<ImportProjectsResult> {
+    const response = await this.rpc.request("project/import", { directories });
+    return parseImportProjectsResult(response);
   }
 
   async createProjectDir(sessionId: string | null, path: string, name: string): Promise<{root:string;path:string}> {

@@ -803,6 +803,14 @@ export class Controller {
     return this.requireClient().updateProject(id, patch);
   }
 
+  async discoverProjects(): Promise<import("../acp/client").DiscoverProjectsResult> {
+    return this.requireClient().discoverProjects();
+  }
+
+  async importProjects(directories: string[]): Promise<import("../acp/client").ImportProjectsResult> {
+    return this.requireClient().importProjects(directories);
+  }
+
   async createProjectDir(sessionId: string | null, path: string, name: string): Promise<{root:string;path:string}> {
     return this.requireClient().createProjectDir(sessionId, path, name);
   }

@@ -2505,7 +2505,7 @@ impl AcpServer {
                                         crate::projects::handle_dispatch(
                                             &state,
                                             other,
-                                            epoch.owner(),
+                                            &epoch,
                                         )
                                         .await;
                                         return Ok(());
@@ -3333,6 +3333,22 @@ impl AcpServer {
                     return;
                 }
             };
+            if let Ok(store) = crate::projects::project_store(&state) {
+                let owner = epoch.owner().map(str::to_string);
+                let resolved_str = resolved.to_string_lossy().into_owned();
+                if let Ok(Ok(Some(record))) = tokio::task::spawn_blocking(move || {
+                    store.find_by_canonical_dir(owner.as_deref(), &resolved_str)
+                })
+                .await
+                    && record.archived
+                {
+                    let _ = responder.respond_with_error(AcpError::new(
+                        -32602,
+                        "cannot create session for archived project",
+                    ));
+                    return;
+                }
+            }
             (resolved, None)
         };
         Self::connect_acp_mcp_servers(&state, &req.mcp_servers).await;

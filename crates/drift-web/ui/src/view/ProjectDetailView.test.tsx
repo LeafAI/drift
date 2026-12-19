@@ -85,4 +85,23 @@ describe("ProjectDetailView", () => {
     expect(html).toContain("Past debug");
     expect(html).not.toContain("Other repo");
   });
+
+  test("disables new session and offers restore when project is archived", () => {
+    const noop = () => {};
+    const archivedProject = { ...sampleProject, archived: true };
+    const html = renderToStaticMarkup(
+      <ProjectDetailView
+        project={archivedProject}
+        sessions={sampleSessions}
+        onBack={noop}
+        onNewSession={noop}
+        onOpenSession={noop}
+        onToggleArchive={noop}
+      />,
+    );
+    expect(html).toContain("This project is archived.");
+    expect(html).toContain("Restore");
+    expect(html).toContain("disabled");
+    expect(html).toContain("Live work");
+  });
 });
