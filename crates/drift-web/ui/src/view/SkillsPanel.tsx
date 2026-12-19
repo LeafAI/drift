@@ -32,7 +32,7 @@ export function validateSkillInstallSource(
   }
   const src = sourcePath.trim();
   if (!src) return "Skill source path or archive URI is required.";
-  if (src.includes("..") || src.includes("\") || src.startsWith("/etc") || src.startsWith("/System")) {
+  if (src.includes("..") || src.includes("\\") || src.startsWith("/etc") || src.startsWith("/System")) {
     return "Unsafe skill source path rejected (path traversal or restricted system path).";
   }
   if (!Number.isFinite(sizeBytes) || sizeBytes <= 0 || sizeBytes > MAX_SKILL_MANIFEST_BYTES) {
