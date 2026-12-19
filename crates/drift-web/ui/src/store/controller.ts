@@ -784,6 +784,14 @@ export class Controller {
     });
   }
 
+  async createProjectDir(sessionId: string | null, path: string, name: string): Promise<{root:string;path:string}> {
+    return this.requireClient().createProjectDir(sessionId, path, name);
+  }
+
+  async listProjectDirs(sessionId: string | null, path = ""): Promise<import("../acp/client").ProjectDirResult> {
+    return this.requireClient().listProjectDirs(sessionId, path);
+  }
+
   async listDir(sessionId: string, path = ""): Promise<ListDirResult> {
     return this.requireClient().listDir(sessionId, path);
   }

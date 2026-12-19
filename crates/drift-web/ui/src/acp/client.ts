@@ -110,6 +110,21 @@ export interface ListDirResult {
   readonly truncated: boolean;
 }
 
+export interface ProjectDirResult {
+  readonly root: string;
+  readonly path: string;
+  readonly entries: readonly { name: string; path: string }[];
+  readonly truncated: boolean;
+}
+
+export function parseProjectDirResult(value: unknown): ProjectDirResult {
+  if (!isRecord(value) || typeof value.root !== "string" || typeof value.path !== "string" || !Array.isArray(value.entries))
+    throw new Error("malformed workspace/project_dirs response");
+  const entries = value.entries.flatMap((e): ProjectDirResult["entries"][number][] =>
+    isRecord(e) && typeof e.name === "string" && typeof e.path === "string" ? [{name:e.name,path:e.path}] : []);
+  return { root: value.root, path: value.path, entries, truncated: value.truncated === true };
+}
+
 export interface ReadFileResult {
   readonly path: string;
   readonly binary: boolean;
@@ -348,6 +363,20 @@ export class AcpClient {
 
   async closeSession(sessionId: string): Promise<void> {
     await this.rpc.request("session/close", { sessionId });
+  }
+
+  async createProjectDir(sessionId: string | null, path: string, name: string): Promise<{root:string;path:string}> {
+    const response = await this.rpc.request("workspace/project_mkdir", {
+      ...(sessionId ? { sessionId } : {}), path, name,
+    });
+    if (!isRecord(response) || typeof response.root !== "string" || typeof response.path !== "string")
+      throw new Error("malformed workspace/project_mkdir response");
+    return { root: response.root, path: response.path };
+  }
+
+  async listProjectDirs(sessionId: string | null, path = ""): Promise<ProjectDirResult> {
+    const params = { ...(sessionId ? { sessionId } : {}), path };
+    return parseProjectDirResult(await this.rpc.request("workspace/project_dirs", params));
   }
 
   async listDir(sessionId: string, path = ""): Promise<ListDirResult> {

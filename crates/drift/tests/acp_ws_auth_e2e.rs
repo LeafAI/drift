@@ -1081,6 +1081,85 @@ async fn scheduler_rpc_does_not_show_another_users_timers() {
     assert_eq!(denied["error"]["code"], -32602, "{denied}");
     // Inventory uses the same session-ownership boundary and never exposes
     // shared host-level peer/configuration data to authenticated accounts.
+    // The folder browser is scoped to an owned project. A signed-in user
+    // cannot browse the host root or another account's working directory.
+    let project_dir = f.home_path.join("safe-project");
+    std::fs::create_dir(&project_dir).unwrap();
+    std::fs::write(f.home_path.join("visible-file.txt"), "not a directory").unwrap();
+    let browsed = poll_rpc(
+        &mut alice,
+        80,
+        "workspace/project_dirs",
+        json!({
+            "sessionId": sid, "path": ""
+        }),
+    )
+    .await;
+    assert_eq!(
+        browsed["result"]["root"],
+        f.home_path.canonicalize().unwrap().to_string_lossy().as_ref(),
+        "{browsed}"
+    );
+    assert!(
+        browsed["result"]["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["name"] == "safe-project")
+    );
+    assert!(
+        !browsed["result"]["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["name"] == "visible-file.txt")
+    );
+    let denied_root = poll_rpc(&mut alice, 81, "workspace/project_dirs", json!({"path":""})).await;
+    assert_eq!(denied_root["error"]["code"], -32602, "{denied_root}");
+    let denied_bob =
+        poll_rpc(&mut bob, 82, "workspace/project_dirs", json!({"sessionId": sid, "path":""}))
+            .await;
+    assert_eq!(denied_bob["error"]["code"], -32602, "{denied_bob}");
+    let denied_escape =
+        poll_rpc(&mut alice, 83, "workspace/project_dirs", json!({"sessionId":sid, "path":"../"}))
+            .await;
+    assert_eq!(denied_escape["error"]["code"], -32602, "{denied_escape}");
+    let denied_hidden = poll_rpc(
+        &mut alice,
+        84,
+        "workspace/project_dirs",
+        json!({"sessionId":sid, "path":".drift"}),
+    )
+    .await;
+    assert_eq!(denied_hidden["error"]["code"], -32602, "{denied_hidden}");
+    let denied_creation = poll_rpc(
+        &mut bob,
+        85,
+        "workspace/project_mkdir",
+        json!({"sessionId":sid,"path":"","name":"bad"}),
+    )
+    .await;
+    assert_eq!(denied_creation["error"]["code"], -32602, "{denied_creation}");
+    let denied_host_create =
+        poll_rpc(&mut alice, 86, "workspace/project_mkdir", json!({"path":"","name":"bad"})).await;
+    assert_eq!(denied_host_create["error"]["code"], -32602, "{denied_host_create}");
+    let invalid_creation = poll_rpc(
+        &mut alice,
+        87,
+        "workspace/project_mkdir",
+        json!({"sessionId":sid,"path":"","name":"../escape"}),
+    )
+    .await;
+    assert_eq!(invalid_creation["error"]["code"], -32602, "{invalid_creation}");
+    let created_folder = poll_rpc(
+        &mut alice,
+        88,
+        "workspace/project_mkdir",
+        json!({"sessionId":sid,"path":"safe-project","name":"nested"}),
+    )
+    .await;
+    assert_eq!(created_folder["result"]["path"], "safe-project/nested", "{created_folder}");
+    assert!(project_dir.join("nested").is_dir());
     let allowed = poll_rpc(&mut alice, 65, "workspace/inventory", json!({"sessionId": sid})).await;
     assert_eq!(allowed["result"]["scope"], "project", "{allowed}");
     assert!(allowed["result"]["skills"].is_array());

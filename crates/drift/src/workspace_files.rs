@@ -20,8 +20,11 @@ pub(crate) const WORKSPACE_READ_FILE_METHOD: &str = "workspace/read_file";
 pub(crate) const SESSION_PLAN_METHOD: &str = "session/plan";
 pub(crate) const SESSION_SCHEDULER_METHOD: &str = "session/scheduler";
 pub(crate) const WORKSPACE_INVENTORY_METHOD: &str = "workspace/inventory";
+pub(crate) const WORKSPACE_PROJECT_DIRS_METHOD: &str = "workspace/project_dirs";
+pub(crate) const WORKSPACE_PROJECT_MKDIR_METHOD: &str = "workspace/project_mkdir";
 
 const MAX_DIR_ENTRIES: usize = 1000;
+const MAX_PROJECT_DIR_ENTRIES: usize = 150;
 const MAX_READ_BYTES: usize = 512 * 1024;
 const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
 
@@ -58,6 +61,32 @@ struct ListDirResult {
     root: String,
     path: String,
     entries: Vec<DirEntry>,
+    truncated: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProjectMkdirParams {
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    path: Option<String>,
+    name: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ProjectDirEntry {
+    name: String,
+    path: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ProjectDirsResult {
+    root: String,
+    path: String,
+    entries: Vec<ProjectDirEntry>,
     truncated: bool,
 }
 
@@ -102,6 +131,8 @@ pub(crate) async fn handle_dispatch(
         SESSION_PLAN_METHOD => handle_session_plan(state, request).await,
         SESSION_SCHEDULER_METHOD => handle_session_scheduler(state, request, owner).await,
         WORKSPACE_INVENTORY_METHOD => handle_workspace_inventory(state, request, owner).await,
+        WORKSPACE_PROJECT_DIRS_METHOD => handle_project_dirs(state, request, owner).await,
+        WORKSPACE_PROJECT_MKDIR_METHOD => handle_project_mkdir(state, request, owner).await,
         _ => return false,
     };
     if let Err(e) = responder.respond_with_result(result) {
@@ -454,6 +485,174 @@ fn image_mime_for_path(path: &Path) -> Option<&'static str> {
     }
 }
 
+/// Browse only directories within a canonical, authorized project root.
+/// Hidden folders and symlinks are omitted to prevent exposing sensitive
+/// directory names or traversing outside the selected project root.
+async fn list_project_dirs_inner(root: &Path, path: &str) -> Result<ProjectDirsResult, AcpError> {
+    // The folder picker intentionally cannot enumerate hidden folders, even
+    // through a manually supplied relative path.
+    if Path::new(path).components().any(|c| match c {
+        Component::Normal(seg) => seg.to_string_lossy().starts_with('.'),
+        _ => false,
+    }) {
+        return Err(AcpError::invalid_params().data("hidden directories are not browsable"));
+    }
+    let (target, norm) = resolve_within_root(root, path).await?;
+    if !tokio::fs::metadata(&target).await.map(|m| m.is_dir()).unwrap_or(false) {
+        return Err(AcpError::invalid_params().data("target is not a directory"));
+    }
+    let mut rd = tokio::fs::read_dir(&target)
+        .await
+        .map_err(|_| AcpError::invalid_params().data("cannot browse project directory"))?;
+    let mut entries = Vec::new();
+    while let Some(entry) = rd
+        .next_entry()
+        .await
+        .map_err(|_| AcpError::internal_error().data("cannot read directory entries"))?
+    {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') || name == ".git" {
+            continue;
+        }
+        // Do not allow symlinked directories even if they happen to resolve
+        // inside the browsing root: avoids switching roots via filesystem races.
+        if !entry.file_type().await.is_ok_and(|ty| ty.is_dir()) {
+            continue;
+        }
+        let rel = if norm.is_empty() { name.clone() } else { format!("{norm}/{name}") };
+        entries.push(ProjectDirEntry { name, path: rel });
+    }
+    entries.sort_by(|a, b| {
+        a.name.to_lowercase().cmp(&b.name.to_lowercase()).then_with(|| a.name.cmp(&b.name))
+    });
+    let truncated = entries.len() > MAX_PROJECT_DIR_ENTRIES;
+    entries.truncate(MAX_PROJECT_DIR_ENTRIES);
+    Ok(ProjectDirsResult {
+        root: root.to_string_lossy().into_owned(),
+        path: norm,
+        entries,
+        truncated,
+    })
+}
+
+/// The public browsing surface is deliberately narrower than workspace/list_dir.
+/// Host-only clients may browse beneath the serving process's workspace; signed-in
+/// users need an already-owned session and may browse *within its project root*.
+/// A typed absolute path is still accepted for newly created projects, but the
+/// browse API never enumerates arbitrary directories in the server filesystem.
+async fn handle_project_dirs(
+    state: &ServerState,
+    request: UntypedMessage,
+    owner: Option<&str>,
+) -> Result<serde_json::Value, AcpError> {
+    let params: ListDirParams = serde_json::from_value(request.params().clone())
+        .map_err(|_| AcpError::invalid_params().data("invalid project folder request"))?;
+    let canonical = authorized_project_root(state, params.session_id, owner).await?;
+    let res = list_project_dirs_inner(&canonical, params.path.as_deref().unwrap_or("")).await?;
+    serde_json::to_value(res)
+        .map_err(|_| AcpError::internal_error().data("cannot serialize project folders"))
+}
+
+async fn authorized_project_root(
+    state: &ServerState,
+    session_id: Option<String>,
+    owner: Option<&str>,
+) -> Result<PathBuf, AcpError> {
+    let root = if let Some(sid) = session_id.filter(|s| !s.trim().is_empty()) {
+        if !state.connections.may_share(&sid, owner) {
+            return Err(AcpError::invalid_params().data("unknown session"));
+        }
+        // Active sessions are in memory; old closed sessions may exist only
+        // on disk. The unauthenticated host may reopen their *metadata* to
+        // find the recorded directory without restoring/mutating the session.
+        // For authenticated accounts we require a live owned session: scanning
+        // persisted records without an owner field would expose other users.
+        let live = state
+            .session_manager
+            .get_session(&drift_core::SessionId(sid.clone()))
+            .await
+            .ok()
+            .and_then(|s| s.cwd);
+        let persisted = if live.is_none() && owner.is_none() {
+            state
+                .session_manager
+                .list_session_summaries()
+                .await
+                .ok()
+                .and_then(|items| items.into_iter().find(|entry| entry.metadata.id == sid))
+                .and_then(|entry| {
+                    entry.metadata.cwd.map(PathBuf::from).or_else(|| std::env::current_dir().ok())
+                })
+        } else {
+            None
+        };
+        live.or(persisted).ok_or_else(|| {
+            AcpError::invalid_params()
+                .data("session project is unavailable; open the session first")
+        })?
+    } else if owner.is_none() {
+        std::env::current_dir()
+            .map_err(|_| AcpError::internal_error().data("no server workspace"))?
+    } else {
+        return Err(
+            AcpError::invalid_params().data("select an owned project session to browse folders")
+        );
+    };
+    let canonical = tokio::fs::canonicalize(root)
+        .await
+        .map_err(|_| AcpError::invalid_params().data("project directory unavailable"))?;
+    Ok(canonical)
+}
+
+/// A new directory is allowed only below the serving workspace (host-only)
+/// or below an owned session's project root. The name is a single visible path
+/// component: no traversal, absolute path, hidden folder or slash escapes.
+fn valid_project_folder_name(name: &str) -> bool {
+    !name.is_empty()
+        && name == name.trim()
+        && name.len() <= 120
+        && name != "."
+        && name != ".."
+        && !name.starts_with('.')
+        && !name.chars().any(|c| c == '/' || c == '\\' || c == '\0' || c.is_control())
+}
+
+async fn create_project_dir_inner(root: &Path, rel: &str, name: &str) -> Result<String, AcpError> {
+    if !valid_project_folder_name(name) {
+        return Err(AcpError::invalid_params().data("invalid project folder name"));
+    }
+    if Path::new(rel).components().any(|c| match c {
+        Component::Normal(seg) => seg.to_string_lossy().starts_with('.'),
+        _ => false,
+    }) {
+        return Err(AcpError::invalid_params().data("hidden directories are not browsable"));
+    }
+    let (parent, norm) = resolve_within_root(root, rel).await?;
+    if !tokio::fs::metadata(&parent).await.is_ok_and(|m| m.is_dir()) {
+        return Err(AcpError::invalid_params().data("parent must be a directory"));
+    }
+    let path = parent.join(name);
+    tokio::fs::create_dir(&path).await.map_err(|_| {
+        AcpError::invalid_params()
+            .data("cannot create project folder (exists or permission denied)")
+    })?;
+    Ok(if norm.is_empty() { name.to_string() } else { format!("{norm}/{name}") })
+}
+
+async fn handle_project_mkdir(
+    state: &ServerState,
+    request: UntypedMessage,
+    owner: Option<&str>,
+) -> Result<serde_json::Value, AcpError> {
+    let params: ProjectMkdirParams = serde_json::from_value(request.params().clone())
+        .map_err(|_| AcpError::invalid_params().data("invalid create-folder request"))?;
+    let canonical = authorized_project_root(state, params.session_id, owner).await?;
+    let path =
+        create_project_dir_inner(&canonical, params.path.as_deref().unwrap_or(""), &params.name)
+            .await?;
+    Ok(serde_json::json!({"root": canonical.to_string_lossy(), "path": path}))
+}
+
 async fn list_dir_inner(root: &Path, rel: &str) -> Result<ListDirResult, AcpError> {
     let (target, norm) = resolve_within_root(root, rel).await?;
     let meta = tokio::fs::metadata(&target)
@@ -745,6 +944,48 @@ mod tests {
         assert_eq!(sanitized["attached_sessions"], serde_json::json!(["s1"]));
         assert!(!sanitized.to_string().contains("SECRET"));
         assert!(public_peer_metadata(&serde_json::json!({"agent_key": "bad"}), None).is_none());
+    }
+
+    #[tokio::test]
+    async fn project_folder_creation_only_allows_one_safe_component() {
+        let temp = tempdir().unwrap();
+        let root = tokio::fs::canonicalize(temp.path()).await.unwrap();
+        tokio::fs::create_dir(root.join("projects")).await.unwrap();
+        for bad in ["", "..", ".private", "nested/folder", "other\\folder", " bad", "a\0b"] {
+            assert!(!valid_project_folder_name(bad), "accepted {bad:?}");
+            assert!(create_project_dir_inner(&root, "projects", bad).await.is_err());
+        }
+        assert!(create_project_dir_inner(&root, "../", "escape").await.is_err());
+        assert!(create_project_dir_inner(&root, ".private", "escape").await.is_err());
+        let created = create_project_dir_inner(&root, "projects", "my-repo").await.unwrap();
+        assert_eq!(created, "projects/my-repo");
+        assert!(root.join(&created).is_dir());
+        assert!(create_project_dir_inner(&root, "projects", "my-repo").await.is_err());
+        assert!(list_project_dirs_inner(&root, "projects/my-repo").await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn project_browser_lists_directories_only_and_stays_within_root() {
+        let temp = tempdir().unwrap();
+        let root = tokio::fs::canonicalize(temp.path()).await.unwrap();
+        let dir = root.join("project");
+        tokio::fs::create_dir(&dir).await.unwrap();
+        tokio::fs::create_dir(root.join(".private")).await.unwrap();
+        tokio::fs::write(root.join("notes.txt"), b"not a project").await.unwrap();
+        tokio::fs::create_dir(dir.join("src")).await.unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("project", root.join("linked-project")).unwrap();
+        let listed = list_project_dirs_inner(&root, "").await.unwrap();
+        assert_eq!(listed.root, root.to_string_lossy());
+        assert_eq!(listed.path, "");
+        assert_eq!(listed.entries.len(), 1);
+        assert_eq!(listed.entries[0].name, "project");
+        assert_eq!(listed.entries[0].path, "project");
+        let nested = list_project_dirs_inner(&root, "project").await.unwrap();
+        assert_eq!(nested.entries[0].path, "project/src");
+        assert!(list_project_dirs_inner(&root, "../").await.is_err());
+        assert!(list_project_dirs_inner(&root, ".private").await.is_err());
+        assert!(list_project_dirs_inner(&root, "notes.txt").await.is_err());
     }
 
     #[tokio::test]

@@ -888,3 +888,26 @@ body.resizing { cursor: col-resize; user-select: none; }
 .project-folder-options button:hover, .project-folder-options button[aria-pressed="true"] { background: var(--accent-soft); border-color: var(--accent); }
 .project-folder-error { font-size: 12px; color: var(--bad); margin: 0; }
 .workspace-project-heading .workspace-soft-action { margin-left: auto; }
+
+/* Directory-only project browser, scoped to server workspace or authorized session roots. */
+.project-browse-toggle { border:1px solid var(--line); border-radius:8px; padding:8px 11px; background:var(--panel); color:var(--text); font-size:12px; width:100%; text-align:left; }
+.project-browse-toggle:hover { background:var(--hover); }
+.project-browser-content { border:1px solid var(--line); border-radius:9px; background:var(--panel); padding:11px; margin-top:9px; display:grid; gap:10px; }
+.project-browser-content select { width:100%; max-width:100%; min-width:0; background:var(--bg); border:1px solid var(--line); border-radius:6px; padding:7px; color:var(--text); font-size:12px; }
+.project-browser-location { display:flex; align-items:center; justify-content:space-between; gap:9px; font-size:11px; color:var(--muted); }
+.project-browser-location span { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.project-browser-location button { flex-shrink:0; border:1px solid var(--line); border-radius:6px; padding:4px 9px; font-size:11px; }
+.project-browser-directories { max-height:180px; overflow-y:auto; display:grid; gap:3px; }
+.project-browser-directories button { display:block; text-align:left; min-width:0; overflow-wrap:anywhere; font-size:12px; color:var(--text); background:var(--bg); padding:7px 9px; border:1px solid var(--line); border-radius:6px; }
+.project-browser-directories button:hover { background:var(--hover); }
+.project-browser-directories button span { color:var(--accent); }
+.project-browser-select { background:var(--accent); color:white; border-radius:7px; padding:8px 12px; font-size:12px; }
+.project-browser-select:hover { background:var(--accent-hover); }
+
+.project-browser-create { display:grid; gap:8px; }
+.project-browser-create > button { font-size:12px; border:1px solid var(--line); border-radius:7px; padding:8px; text-align:left; background:var(--bg); }
+.project-browser-create-fields { display:flex; gap:7px; }
+.project-browser-create-fields input { min-width:0; flex:1; background:var(--bg); color:var(--text); padding:8px; border:1px solid var(--line); border-radius:7px; font-size:12px; }
+.project-browser-create-fields button { flex-shrink:0; border:1px solid var(--accent); border-radius:7px; color:var(--accent); padding:7px 10px; font-size:12px; }
+
+.project-browser-directories button { width:100%; }

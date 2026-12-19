@@ -541,6 +541,9 @@ export function App({ controller }: { controller: Controller }) {
       {newFolderDialog && (
         <ProjectFolderDialog
           sessions={app.sessions}
+          allowServerWorkspace={loginEnabled === false}
+          listProjectDirs={(sessionId, path) => controller.listProjectDirs(sessionId, path)}
+          createProjectDir={(sessionId, path, name) => controller.createProjectDir(sessionId, path, name)}
           initialPath={newFolderDialog.initialPath}
           withProvider={newFolderDialog.withProvider}
           error={error}

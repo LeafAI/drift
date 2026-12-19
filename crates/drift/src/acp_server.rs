@@ -2506,6 +2506,10 @@ impl AcpServer {
                                         || m == crate::workspace_files::SESSION_PLAN_METHOD
                                         || m == crate::workspace_files::SESSION_SCHEDULER_METHOD
                                         || m == crate::workspace_files::WORKSPACE_INVENTORY_METHOD
+                                        || m
+                                            == crate::workspace_files::WORKSPACE_PROJECT_DIRS_METHOD
+                                        || m
+                                            == crate::workspace_files::WORKSPACE_PROJECT_MKDIR_METHOD
                                     {
                                         crate::workspace_files::handle_dispatch(
                                             &state,

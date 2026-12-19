@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { AcpClient, parsePermissionRequest, parseWorkspaceInventory, type ClientEvents, type PermissionOutcome } from "./client";
+import { AcpClient, parsePermissionRequest, parseWorkspaceInventory, parseProjectDirResult, type ClientEvents, type PermissionOutcome } from "./client";
 import type { SessionUpdate } from "./types";
 
 function rig(overrides: Partial<ClientEvents> = {}) {
@@ -215,5 +215,21 @@ describe("workspace integration inventory parsing", () => {
       mcpServers: [{ name: "broken" }], peers: [{ address: "without key" }] })).toEqual({
       scope: "project", warnings: [], skills: [{ name: "x", source: "local" }], mcpServers: [], peers: [],
     });
+  });
+});
+
+
+describe("scoped project directory response", () => {
+  test("strictly parses directories and strips unexpected server properties", () => {
+    const parsed = parseProjectDirResult({root:"/srv/projects",path:"team",entries:[
+      {name:"repo",path:"team/repo",token:"SHOULD_NOT_LEAK"},
+      {name:"ignored"}, null,
+    ],truncated:false,token:"ROOT_SECRET"});
+    expect(parsed).toEqual({root:"/srv/projects",path:"team",entries:[{name:"repo",path:"team/repo"}],truncated:false});
+    expect(JSON.stringify(parsed)).not.toContain("SECRET");
+  });
+  test("malformed directory responses are rejected", () => {
+    expect(() => parseProjectDirResult({root:"/tmp",entries:[]})).toThrow("malformed workspace/project_dirs");
+    expect(() => parseProjectDirResult({root:"/tmp",path:"",entries:"x"})).toThrow();
   });
 });
