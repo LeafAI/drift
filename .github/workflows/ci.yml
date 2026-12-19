@@ -27,6 +27,14 @@ jobs:
       - name: Test
         run: cargo test --workspace --verbose
 
+      # `default` is lean, so the optional stacks the release binaries ship are
+      # built and tested explicitly (the feature-gated e2e tests only exist here).
+      - name: Test release feature set
+        run: cargo test -p drift --features chat,headless-browser,web,web-auth,zulip
+
+      - name: Clippy release feature set
+        run: cargo clippy -p drift --features chat,headless-browser,web,web-auth,zulip -- -D warnings
+
       - name: Clippy
         run: cargo clippy --workspace -- -D warnings
 
@@ -44,8 +52,14 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      - name: Dependency isolation (default build and drift-core stay lean)
+        run: ./scripts/check-lean-default.sh
+
       - name: Check minimal build (--no-default-features)
         run: cargo check -p drift --no-default-features
+
+      - name: Check default build
+        run: cargo check --locked -p drift
 
       - name: Check web-auth and multiuser features
         run: cargo check -p drift --features web-auth,multiuser

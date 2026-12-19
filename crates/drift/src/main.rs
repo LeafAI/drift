@@ -40,8 +40,6 @@ mod peer_slash;
 pub mod plugin_invoke;
 pub mod plugin_manager;
 pub mod projects;
-#[cfg(feature = "web")]
-pub mod web_workspace;
 mod prompt_queue;
 pub mod provider_set;
 #[cfg(test)]
@@ -54,6 +52,8 @@ pub(crate) mod supervisor;
 pub mod tool_diff;
 mod usage;
 mod usage_diagnostics;
+#[cfg(feature = "web")]
+pub mod web_workspace;
 #[cfg(feature = "multiuser")]
 pub(crate) mod worker;
 pub mod workspace_files;

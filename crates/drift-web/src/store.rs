@@ -81,12 +81,11 @@ pub enum WebStoreError {
     InvalidInput(String),
 
     #[error("revision conflict: expected r{expected_revision}, current is r{current_revision}")]
-    Conflict {
-        expected_revision: u64,
-        current_revision: u64,
-    },
+    Conflict { expected_revision: u64, current_revision: u64 },
 
-    #[error("database schema version {found} is newer than supported version {supported}; file preserved")]
+    #[error(
+        "database schema version {found} is newer than supported version {supported}; file preserved"
+    )]
     IncompatibleVersion { found: u32, supported: u32 },
 
     #[error("database is corrupt or unreadable: {0}")]
@@ -356,9 +355,9 @@ pub fn redact_audit_text(input: &str) -> String {
     if let Ok(re) = regex::Regex::new(r"sk-[a-zA-Z0-9_\-]{8,}") {
         out = re.replace_all(&out, "[REDACTED_KEY]").into_owned();
     }
-    if let Ok(re) =
-        regex::Regex::new(r"(?i)(api[_-]?key|token|secret|password|authorization)\s*[:=]\s*[^\s,;]+")
-    {
+    if let Ok(re) = regex::Regex::new(
+        r"(?i)(api[_-]?key|token|secret|password|authorization)\s*[:=]\s*[^\s,;]+",
+    ) {
         out = re.replace_all(&out, "${1}=[REDACTED]").into_owned();
     }
     if out.len() > 1000 {
@@ -573,11 +572,7 @@ impl WebStore {
         // Best-effort foreign key enforcement on the pure-Rust engine.
         let _ = conn.execute("PRAGMA foreign_keys = ON", ()).await;
 
-        let store = Self {
-            path,
-            _db: db,
-            conn: Mutex::new(conn),
-        };
+        let store = Self { path, _db: db, conn: Mutex::new(conn) };
         store.migrate().await?;
         Ok(store)
     }
@@ -748,25 +743,21 @@ impl WebStore {
                 });
             }
 
-            let effort = patch
-                .default_thinking_effort
-                .unwrap_or(current.default_thinking_effort);
+            let effort = patch.default_thinking_effort.unwrap_or(current.default_thinking_effort);
             if !matches!(effort.as_str(), "low" | "medium" | "high" | "max") {
                 return Err(WebStoreError::InvalidInput(format!(
                     "unsupported defaultThinkingEffort: {effort:?}"
                 )));
             }
-            let timeout = patch
-                .session_idle_timeout_sec
-                .unwrap_or(current.session_idle_timeout_sec);
+            let timeout =
+                patch.session_idle_timeout_sec.unwrap_or(current.session_idle_timeout_sec);
             if !(30..=86_400).contains(&timeout) {
                 return Err(WebStoreError::InvalidInput(
                     "sessionIdleTimeoutSec must be between 30 and 86400".to_string(),
                 ));
             }
-            let explicit_approval = patch
-                .explicit_approval_required
-                .unwrap_or(current.explicit_approval_required);
+            let explicit_approval =
+                patch.explicit_approval_required.unwrap_or(current.explicit_approval_required);
             if !explicit_approval {
                 return Err(WebStoreError::InvalidInput(
                     "explicitApprovalRequired cannot be disabled".to_string(),
@@ -873,10 +864,7 @@ impl WebStore {
                         model_override, provider_override, tags_json, revision, updated_at
                  FROM session_meta
                  WHERE owner_key = ?1 AND session_id = ?2",
-                vec![
-                    Value::Text(owner.key().to_string()),
-                    Value::Text(session_id.to_string()),
-                ],
+                vec![Value::Text(owner.key().to_string()), Value::Text(session_id.to_string())],
             )
             .await?;
         let Some(row) = rows.next().await? else {
@@ -995,9 +983,8 @@ impl WebStore {
             ));
         }
 
-        let archived = patch
-            .archived
-            .unwrap_or_else(|| existing.as_ref().is_some_and(|r| r.archived));
+        let archived =
+            patch.archived.unwrap_or_else(|| existing.as_ref().is_some_and(|r| r.archived));
         let now = Utc::now();
         let archived_at = if archived {
             existing.as_ref().and_then(|r| r.archived_at).or(Some(now))
@@ -1088,10 +1075,7 @@ impl WebStore {
                 &guard,
                 owner,
                 trimmed,
-                UpsertSessionMetaInput {
-                    archived: Some(archived),
-                    ..Default::default()
-                },
+                UpsertSessionMetaInput { archived: Some(archived), ..Default::default() },
             )
             .await
             {
@@ -1337,10 +1321,7 @@ impl WebStore {
                             project_id, status, attempt, summary, created_at, updated_at
                      FROM delegation_intents
                      WHERE owner_key = ?1 AND request_id = ?2",
-                    vec![
-                        Value::Text(owner.key().to_string()),
-                        Value::Text(req_id.to_string()),
-                    ],
+                    vec![Value::Text(owner.key().to_string()), Value::Text(req_id.to_string())],
                 )
                 .await?;
             if let Some(row) = existing.next().await? {
@@ -1407,6 +1388,8 @@ impl WebStore {
 
     /// Appends a redacted activity event and prunes old rows beyond `DEFAULT_ACTIVITY_RETENTION`.
     /// Unknown usage/cost values stay `NULL`.
+    // Flat scalar columns mirror the `activity` table 1:1; a params struct would only rename them.
+    #[allow(clippy::too_many_arguments)]
     pub async fn record_activity_event(
         &self,
         owner: &OwnerScope,
@@ -1638,10 +1621,7 @@ mod tests {
         let err = WebStore::open_path(&path).await.unwrap_err();
         assert!(matches!(
             err,
-            WebStoreError::IncompatibleVersion {
-                found: 99,
-                supported: WEB_SCHEMA_VERSION
-            }
+            WebStoreError::IncompatibleVersion { found: 99, supported: WEB_SCHEMA_VERSION }
         ));
         assert!(path.exists());
     }
@@ -1753,10 +1733,7 @@ mod tests {
                 .unwrap_err();
             assert!(matches!(
                 err,
-                WebStoreError::Conflict {
-                    expected_revision: 0,
-                    current_revision: 1
-                }
+                WebStoreError::Conflict { expected_revision: 0, current_revision: 1 }
             ));
         }
 
@@ -1791,14 +1768,10 @@ mod tests {
             .await
             .unwrap();
 
-        let (r1, ins1) = store
-            .record_schedule_run_intent(&host, &sched.id, "2026-12-19T12:00Z")
-            .await
-            .unwrap();
-        let (r2, ins2) = store
-            .record_schedule_run_intent(&host, &sched.id, "2026-12-19T12:00Z")
-            .await
-            .unwrap();
+        let (r1, ins1) =
+            store.record_schedule_run_intent(&host, &sched.id, "2026-12-19T12:00Z").await.unwrap();
+        let (r2, ins2) =
+            store.record_schedule_run_intent(&host, &sched.id, "2026-12-19T12:00Z").await.unwrap();
         assert!(ins1);
         assert!(!ins2);
         assert_eq!(r1.id, r2.id);
@@ -1845,11 +1818,7 @@ mod tests {
         }
         let restored = WebStore::open_path(&backup_path).await.unwrap();
         assert_eq!(
-            restored
-                .get_owner_settings(&alice)
-                .await
-                .unwrap()
-                .default_thinking_effort,
+            restored.get_owner_settings(&alice).await.unwrap().default_thinking_effort,
             "max"
         );
     }

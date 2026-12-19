@@ -182,27 +182,22 @@ async fn web_store(state: &ServerState) -> Result<Arc<WebStore>, AcpError> {
 
 fn map_store_error(err: WebStoreError) -> AcpError {
     match err {
-        WebStoreError::InvalidInput(_) | WebStoreError::NotFound(_) => {
-            AcpError::invalid_params().data(serde_json::json!({
+        WebStoreError::InvalidInput(_) | WebStoreError::NotFound(_) => AcpError::invalid_params()
+            .data(serde_json::json!({
                 "code": "invalid_input",
                 "message": err.to_string(),
+            })),
+        WebStoreError::Conflict { expected_revision, current_revision } => {
+            AcpError::invalid_params().data(serde_json::json!({
+                "code": "conflict",
+                "message": format!(
+                    "revision conflict: expected {expected_revision}, current {current_revision}"
+                ),
+                "expectedRevision": expected_revision,
+                "currentRevision": current_revision,
             }))
         }
-        WebStoreError::Conflict {
-            expected_revision,
-            current_revision,
-        } => AcpError::invalid_params().data(serde_json::json!({
-            "code": "conflict",
-            "message": format!(
-                "revision conflict: expected {expected_revision}, current {current_revision}"
-            ),
-            "expectedRevision": expected_revision,
-            "currentRevision": current_revision,
-        })),
-        WebStoreError::Unauthorized(_) => AcpError::new(
-            -32001,
-            err.to_string(),
-        ),
+        WebStoreError::Unauthorized(_) => AcpError::new(-32001, err.to_string()),
         WebStoreError::IncompatibleVersion { found, supported } => {
             AcpError::internal_error().data(serde_json::json!({
                 "code": "incompatible_schema_version",
@@ -247,10 +242,7 @@ async fn handle_settings_get(
     owner: &OwnerScope,
 ) -> Result<serde_json::Value, AcpError> {
     let store = web_store(state).await?;
-    let settings = store
-        .get_owner_settings(owner)
-        .await
-        .map_err(map_store_error)?;
+    let settings = store.get_owner_settings(owner).await.map_err(map_store_error)?;
     serde_json::to_value(settings).map_err(|e| AcpError::internal_error().data(e.to_string()))
 }
 
@@ -289,11 +281,7 @@ async fn handle_settings_save(
             None,
         )
         .await;
-    info!(
-        owner = owner.key(),
-        revision = updated.revision,
-        "workspace/settings_save succeeded"
-    );
+    info!(owner = owner.key(), revision = updated.revision, "workspace/settings_save succeeded");
     serde_json::to_value(updated).map_err(|e| AcpError::internal_error().data(e.to_string()))
 }
 
@@ -394,11 +382,7 @@ async fn handle_session_meta_bulk_archive(
             None,
             &format!(
                 "{} {ok_count}/{} sessions",
-                if params.archived {
-                    "Archived"
-                } else {
-                    "Unarchived"
-                },
+                if params.archived { "Archived" } else { "Unarchived" },
                 outcomes.len()
             ),
             None,
@@ -435,12 +419,7 @@ async fn handle_activity_list(
         .await
         .map_err(map_store_error)?;
     let usage = if params.include_usage_summary {
-        Some(
-            store
-                .summarize_usage(owner)
-                .await
-                .map_err(map_store_error)?,
-        )
+        Some(store.summarize_usage(owner).await.map_err(map_store_error)?)
     } else {
         None
     };
