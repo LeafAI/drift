@@ -72,7 +72,9 @@ export function App({ controller }: { controller: Controller }) {
   }, [session?.items]);
   const compact = useCompactLayout();
   useVisibleViewport();
-  const [desktopPanelOpen, setDesktopPanelOpen] = useState(true);
+  // Keep the changes panel closed on page load, regardless of changed files.
+  // Users can open it explicitly with either Changes control.
+  const [desktopPanelOpen, setDesktopPanelOpen] = useState(false);
   const [drawer, setDrawer] = useState<"sessions" | "changes" | null>(null);
   const panelOpen = compact ? drawer === "changes" : desktopPanelOpen;
   const setPanelOpen = (open: boolean) => {
