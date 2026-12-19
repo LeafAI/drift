@@ -11,6 +11,7 @@ import { isRasterImageKind, previewKindFor } from "../diff/preview";
 import type { SessionState } from "../store/model";
 import { t } from "../strings";
 import { FilePreview } from "./FilePreview";
+import { DelegationsPanel } from "./DelegationsPanel";
 
 export function formatSchedulerRemaining(timestamp: string, now: number): string {
   const seconds = Math.max(0, Math.ceil((Date.parse(timestamp) - now) / 1000));
@@ -839,42 +840,7 @@ export function DiffPanel({
         </div>
       )}
 
-      {activeTab.kind === "delegations" && (
-        <div className="cbody">
-          <div className="files">
-          {delegationGroups.length === 0 ? (
-            <div className="hint">{t.noDelegations}</div>
-          ) : (
-            delegationGroups.map((group) => (
-              <section key={group.sessionId} className="file" data-session={group.sessionId}>
-                <header>
-                  <span className="fname">{group.sessionTitle}</span>
-                  <span className="fdir">{group.sessionId}</span>
-                </header>
-                <table className="diff" aria-label={`Delegation sessions for ${group.sessionTitle}`}>
-                  <thead>
-                    <tr>
-                      <th>Delegation</th>
-                      <th>Target</th>
-                      <th>Status</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {group.delegations.map((del) => (
-                      <tr key={del.id}>
-                        <td>{del.title}</td>
-                        <td>{del.targetSessionId ?? "—"}</td>
-                        <td>{del.status}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </section>
-            ))
-          )}
-          </div>
-        </div>
-      )}
+      {activeTab.kind === "delegations" && <DelegationsPanel groups={delegationGroups} />}
 
       {activeTab.kind === "files" && (
         <div className="cbody">
