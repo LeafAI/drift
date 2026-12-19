@@ -183,6 +183,8 @@ impl ConnectionMeta {
         }
     }
 
+    // Only the Zulip bridge mints a trusted-local connection.
+    #[cfg(feature = "zulip")]
     pub(crate) fn new_trusted_local() -> Self {
         Self { trusted_local: true, ..Self::new(None) }
     }
@@ -3439,11 +3441,11 @@ impl AcpServer {
 
         if let Some(ref pid) = validated_project_id {
             let sid = DriftSessionId(session.id.0.clone());
-            if let Some(store) = state.session_manager.session_store(&sid).await {
-                if let Ok(mut meta) = store.load_metadata() {
-                    meta.project_id = Some(pid.clone());
-                    let _ = store.write_metadata(&meta);
-                }
+            if let Some(store) = state.session_manager.session_store(&sid).await
+                && let Ok(mut meta) = store.load_metadata()
+            {
+                meta.project_id = Some(pid.clone());
+                let _ = store.write_metadata(&meta);
             }
         }
         run_session_start_hook(&state.hooks, &DriftSessionId(session.id.0.clone()), "new").await;

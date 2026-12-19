@@ -242,10 +242,10 @@ fn public_peer_metadata(
         .flatten()
         .filter_map(serde_json::Value::as_str)
         .collect();
-    if let Some(sid) = session_filter {
-        if !attached.contains(&sid) {
-            return None;
-        }
+    if let Some(sid) = session_filter
+        && !attached.contains(&sid)
+    {
+        return None;
     }
     Some(serde_json::json!({
         "agent_key": key,
