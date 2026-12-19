@@ -3231,6 +3231,21 @@ impl AcpServer {
         connection: ConnectionTo<Client>,
         epoch: ConnectionEpoch,
     ) {
+        // Validate an explicitly requested project directory before any session,
+        // MCP connection, memory, or on-disk storage is created. The empty cwd
+        // fallback remains for legacy ACP clients that legitimately omit it;
+        // Drift Web now always sends an explicit selected folder.
+        let requested_cwd = Self::resolve_new_session_cwd(&req.cwd);
+        let cwd = match tokio::fs::canonicalize(&requested_cwd).await {
+            Ok(path) if path.is_dir() => path,
+            _ => {
+                let _ = responder.respond_with_error(AcpError::new(
+                    -32602,
+                    "project folder must be an existing, accessible directory",
+                ));
+                return;
+            }
+        };
         Self::connect_acp_mcp_servers(&state, &req.mcp_servers).await;
 
         // This session's OWN working directory, from the standard ACP
@@ -3249,8 +3264,6 @@ impl AcpServer {
         // on-disk storage path is fixed at creation, so moving `cwd` later
         // would desync it from the directory its history actually belongs
         // to.
-        let cwd = Self::resolve_new_session_cwd(&req.cwd);
-
         let session = if let Some(workflow) = state.workflow_definition.clone() {
             state
                 .session_manager

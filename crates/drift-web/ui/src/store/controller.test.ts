@@ -79,13 +79,22 @@ const chunk = (sid: string, text: string) => ({ sessionId: sid, update: { sessio
 const SESSION = { sessionId: "s1", cwd: "/p", title: "First", updatedAt: "2026-10-08T00:00:00Z" };
 
 describe("connecting", () => {
-  test("new sessions default to an empty cwd, leaving the choice to the server", async () => {
+  test("browser sessions cannot start without an explicit project directory", async () => {
     const server = new FakeServer();
     const c = new Controller({ location: { protocol: "http:", host: "h:1", hash: "" }, token: null, openSocket: server.open, clock: new FakeClock() });
     c.start();
     await server.connect([]);
-    void c.newSession(); await tick();
-    expect(server.last.sent.find((m) => m.method === "session/new").params.cwd).toBe("");
+    expect(await c.newSession()).toBeNull();
+    expect(await c.newSession(undefined, "   ")).toBeNull();
+    expect(server.last.sent.filter((m) => m.method === "session/new")).toHaveLength(0);
+    expect(c.store.get().error).toContain("Select a project folder");
+    const pending = c.newSession(undefined, "/project/with spaces");
+    await tick();
+    expect(server.last.sent.find((m) => m.method === "session/new")?.params.cwd).toBe("/project/with spaces");
+    server.answer(server.last, "session/new", { sessionId: "n2" });
+    await tick();
+    server.answer(server.last, "session/list", { sessions: [{ sessionId: "n2", cwd: "/project/with spaces", title: "ACP Session" }] });
+    expect(await pending).toBe("n2");
   });
 
   test("opens the socket at /acp on the page's host, carrying the token if there is one", () => {

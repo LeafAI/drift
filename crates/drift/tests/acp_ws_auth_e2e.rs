@@ -1000,6 +1000,31 @@ async fn scheduler_rpc_lists_timers_for_a_session_and_rejects_unknown_sessions()
     )
     .await;
     assert!(initialized.get("result").is_some(), "{initialized}");
+    let missing_path = f.home_path.join("no-such-project");
+    let missing = poll_rpc(
+        &mut ws,
+        54,
+        "session/new",
+        json!({
+            "cwd": missing_path.to_string_lossy(), "mcpServers": []
+        }),
+    )
+    .await;
+    assert_eq!(missing["error"]["code"], -32602, "{missing}");
+    assert!(missing["error"]["message"].as_str().unwrap().contains("project folder"));
+    let file_path = f.home_path.join(".drift/config.yaml");
+    let not_dir = poll_rpc(
+        &mut ws,
+        55,
+        "session/new",
+        json!({
+            "cwd": file_path.to_string_lossy(), "mcpServers": []
+        }),
+    )
+    .await;
+    assert_eq!(not_dir["error"]["code"], -32602, "{not_dir}");
+    let before = poll_rpc(&mut ws, 56, "session/list", json!({})).await;
+    assert_eq!(before["result"]["sessions"].as_array().map(Vec::len), Some(0), "{before}");
     let created = poll_rpc(
         &mut ws,
         51,

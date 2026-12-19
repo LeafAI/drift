@@ -18,7 +18,7 @@ interface Props {
   speechSupported: boolean;
   onSpeechChange(enabled: boolean): void;
   onOpenSession(id: string): void;
-  onNewSession(): void;
+  onNewSession(folder?: string): void;
   onDeleteSession(id: string): void;
   onOpenProviderDialog(): void;
   onSetMode(id: string, mode: string): void;
@@ -193,7 +193,7 @@ export function WorkspacePage(props: Props) {
     {inventory && inventory.warnings.length > 0 && <div className="workspace-warning" role="status">Partial integration data: {inventory.warnings.join("; ")}</div>}
     <header className="workspace-page-heading">
       <div><span className="workspace-overline">DRIFT WORKSPACE</span><h1>{pageTitle(page)}</h1></div>
-      <button type="button" className="workspace-primary" onClick={onNewSession}>+ New session</button>
+      <button type="button" className="workspace-primary" onClick={() => onNewSession()}>+ New session</button>
     </header>
     {page === "overview" && <>
       <div className="workspace-stats">
@@ -234,7 +234,8 @@ export function WorkspacePage(props: Props) {
     </>}
     {page === "projects" && <Section title="Working directories" note={`${projects.length} projects`}>
       {projects.length ? projects.map((project) => <div key={project.path} className="workspace-project">
-        <div className="workspace-project-heading"><strong title={project.path}>{project.path}</strong><span>{project.items.length} sessions</span></div>
+        <div className="workspace-project-heading"><strong title={project.path}>{project.path}</strong><span>{project.items.length} sessions</span>
+          <button type="button" className="workspace-soft-action" onClick={() => onNewSession(project.path)}>+ New session</button></div>
         <SessionRows sessions={project.items} onOpenSession={onOpenSession}/>
       </div>) : <p className="workspace-empty">Projects appear here when sessions are created within working directories.</p>}
     </Section>}

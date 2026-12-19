@@ -7,7 +7,7 @@ interface Props {
   mode: "switch" | "create";
   providers: ProviderListResult | null;
   busy?: boolean;
-  onSubmit(input: NewProviderInput): Promise<void> | void;
+  onSubmit(input: NewProviderInput): Promise<boolean | void> | boolean | void;
   onClose(): void;
 }
 
@@ -33,6 +33,7 @@ export function ProviderDialog({ mode, providers, busy, onSubmit, onClose }: Pro
   const [baseUrl, setBaseUrl] = useState("");
   const [authType, setAuthType] = useState<"" | "api-key" | "bearer">("");
   const [submitting, setSubmitting] = useState(false);
+  const [submitFailed, setSubmitFailed] = useState(false);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -53,16 +54,18 @@ export function ProviderDialog({ mode, providers, busy, onSubmit, onClose }: Pro
     e.preventDefault();
     if (!canSubmit) return;
     setSubmitting(true);
+    setSubmitFailed(false);
     try {
+      let success: boolean | void;
       if (tab === "configured") {
         const trimmedModel = modelOverride.trim();
-        await onSubmit({
+        success = await onSubmit({
           providerName: selectedName,
           ...(trimmedModel ? { model: trimmedModel } : {}),
         });
       } else {
         const trimmedUrl = baseUrl.trim();
-        await onSubmit({
+        success = await onSubmit({
           providerType,
           model: customModel.trim(),
           apiKey: apiKey.trim(),
@@ -70,7 +73,10 @@ export function ProviderDialog({ mode, providers, busy, onSubmit, onClose }: Pro
           ...(trimmedUrl ? { baseUrl: trimmedUrl } : {}),
         });
       }
-      onClose();
+      if (success === false) setSubmitFailed(true);
+      else onClose();
+    } catch {
+      setSubmitFailed(true);
     } finally {
       setSubmitting(false);
     }
@@ -182,6 +188,7 @@ export function ProviderDialog({ mode, providers, busy, onSubmit, onClose }: Pro
             </>
           )}
 
+          {submitFailed && <p className="project-folder-error" role="alert">Could not apply the provider. The session was not completed; check the server error and try again.</p>}
           <div className="actions">
             <button type="button" onClick={onClose} disabled={submitting}>{t.cancel}</button>
             <button type="submit" className="primary" disabled={!canSubmit}>

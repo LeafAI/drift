@@ -37,6 +37,7 @@ import { DiffPanel, useLedger } from "./DiffPanel";
 import { LoginView } from "./LoginView";
 import { Notices } from "./Notices";
 import { ProviderDialog } from "./ProviderDialog";
+import { ProjectFolderDialog } from "./ProjectFolderDialog";
 import { ResizeHandle } from "./ResizeHandle";
 import { Sidebar } from "./Sidebar";
 import { WorkspacePage } from "./WorkspacePage";
@@ -103,7 +104,21 @@ export function App({ controller }: { controller: Controller }) {
     };
   }, [speechSupported, speechEnabled]);
   const [providerModal, setProviderModal] = useState<"switch" | "create" | null>(null);
+  const [newFolderDialog, setNewFolderDialog] = useState<{ withProvider: boolean; initialPath?: string } | null>(null);
+  const [pendingNewFolder, setPendingNewFolder] = useState<string | null>(null);
+  const beginNewSession = (initialPath?: string, withProvider = false) => {
+    setPendingNewFolder(null);
+    setNewFolderDialog({ withProvider, ...(initialPath ? { initialPath } : {}) });
+    if (compact) setDrawer(null);
+  };
   const [desktopSidebarOpen, setDesktopSidebarOpen] = useState(() => !loadSidebarCollapsed());
+  useEffect(() => {
+    if (status.kind === "login_required") {
+      setNewFolderDialog(null);
+      setPendingNewFolder(null);
+      setProviderModal(null);
+    }
+  }, [status.kind]);
   const sidebarOpen = compact ? drawer === "sessions" : desktopSidebarOpen;
   const setSidebarOpen = (open: boolean) => {
     if (compact) {
@@ -196,8 +211,8 @@ export function App({ controller }: { controller: Controller }) {
         theme={theme}
         onThemeChange={setTheme}
         onSelect={(id) => { setPage("chat"); if (compact) setDrawer(null); void controller.select(id); }}
-        onNew={() => { setPage("chat"); if (compact) setDrawer(null); void controller.newSession(); }}
-        onNewWithProvider={() => { setPage("chat"); if (compact) setDrawer(null); setProviderModal("create"); }}
+        onNew={() => beginNewSession()}
+        onNewWithProvider={() => beginNewSession(undefined, true)}
         onDelete={(id) => { delete draftsRef.current[id]; void controller.remove(id); }}
         onSignOut={loginEnabled ? () => void controller.signOut() : undefined}
         onCollapse={() => setSidebarOpen(false)}
@@ -256,9 +271,9 @@ export function App({ controller }: { controller: Controller }) {
             speechSupported={speechSupported}
             onSpeechChange={(next) => { setSpeechEnabled(next); saveSpeechEnabled(next); controller.setSpeechEnabled(next); }}
             onOpenSession={(id) => { setPage("chat"); void controller.select(id); }}
-            onNewSession={() => { setPage("chat"); void controller.newSession(); }}
+            onNewSession={(folder) => beginNewSession(folder)}
             onDeleteSession={(id) => { delete draftsRef.current[id]; void controller.remove(id); }}
-            onOpenProviderDialog={() => setProviderModal(app.activeId ? "switch" : "create")}
+            onOpenProviderDialog={() => { if (app.activeId) setProviderModal("switch"); else beginNewSession(undefined, true); }}
             onSetMode={(id, mode) => void controller.setMode(id, mode)}
             getScheduler={(id) => controller.getScheduler(id)}
             getInventory={(id) => controller.getWorkspaceInventory(id)}
@@ -472,7 +487,7 @@ export function App({ controller }: { controller: Controller }) {
                 {Array.from({ length: Math.max(0, gridCap - paneIds.length) }).map((_, i) => (
                   <div key={`empty-${i}`} className="session-pane empty">
                     <span>{t.emptyPaneHint}</span>
-                    <button type="button" onClick={() => void controller.newSession()}>+ {t.newSession}</button>
+                    <button type="button" onClick={() => beginNewSession()}>+ {t.newSession}</button>
                   </div>
                 ))}
               </div>
@@ -523,19 +538,47 @@ export function App({ controller }: { controller: Controller }) {
           onAnswer={(req, outcome) => controller.answerApproval(req, outcome)}
         />
       )}
+      {newFolderDialog && (
+        <ProjectFolderDialog
+          sessions={app.sessions}
+          initialPath={newFolderDialog.initialPath}
+          withProvider={newFolderDialog.withProvider}
+          error={error}
+          onClose={() => setNewFolderDialog(null)}
+          onCreate={async (folder) => {
+            if (newFolderDialog.withProvider) {
+              setPendingNewFolder(folder);
+              setNewFolderDialog(null);
+              setProviderModal("create");
+              return true;
+            }
+            const created = await controller.newSession(undefined, folder);
+            if (created) {
+              setNewFolderDialog(null);
+              setPage("chat");
+              return true;
+            }
+            return false;
+          }}
+        />
+      )}
       {providerModal && (
         <ProviderDialog
           mode={providerModal}
           providers={providers}
           busy={providerModal === "switch" ? session?.busy : false}
-          onClose={() => setProviderModal(null)}
+          onClose={() => { setProviderModal(null); setPendingNewFolder(null); }}
           onSubmit={async (input) => {
             if (providerModal === "create") {
-              await controller.newSession(input);
+              if (!pendingNewFolder) return false;
+              const id = await controller.newSession(input, pendingNewFolder);
+              if (!id) return false;
+              setPendingNewFolder(null);
               setPage("chat");
-            } else if (session) {
-              await controller.setProvider(session.id, input);
+              return true;
             }
+            if (session) return controller.setProvider(session.id, input);
+            return false;
           }}
         />
       )}

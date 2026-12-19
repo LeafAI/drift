@@ -95,7 +95,7 @@ export interface ControllerOptions {
    * connection is treated as a token problem.
    */
   readonly auth?: AuthApi;
-  /** Working directory for new sessions; empty lets the server choose its own. */
+  /** Default project directory for non-browser clients and tests. The Web UI selects explicitly. */
   readonly cwd?: string;
 }
 
@@ -595,9 +595,14 @@ export class Controller {
     }
   }
 
-  async newSession(provider?: NewProviderInput): Promise<string | null> {
+  async newSession(provider?: NewProviderInput, projectFolder?: string): Promise<string | null> {
+    const cwd = (projectFolder ?? this.opts.cwd ?? "").trim();
+    if (!cwd) {
+      this.set({ error: "Select a project folder before creating a session." });
+      return null;
+    }
     return this.guarded(async (client) => {
-      const created = await client.newSession(this.opts.cwd ?? "");
+      const created = await client.newSession(cwd);
       if (this.client !== client) return null;
       this.setApp((app) => setThinkingLevel(setModes(openSession(app, created.id, "Untitled"), created.id, created.modes), created.id, created.thinkingLevel ?? null));
       if (provider) {

@@ -876,3 +876,15 @@ body.resizing { cursor: col-resize; user-select: none; }
 .workspace-tool-tags code { background:var(--panel); border:1px solid var(--line); border-radius:5px; padding:2px 5px; font-size:10px; }
 .workspace-connected { color:var(--ok); border-color:var(--ok); }
 .workspace-subheading { font-size:13px; margin:18px 0 8px; }
+
+/* Explicit project selection before a new ACP session is created. */
+.project-folder-dialog { width: min(520px, calc(100vw - 30px)); max-height: min(80vh, 700px); overflow: auto; }
+.project-folder-form { display: flex; flex-direction: column; gap: 13px; padding: 17px 20px 20px; }
+.project-folder-form .field input { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; width: 100%; }
+.project-folder-hint { font-size: 12px; color: var(--muted); margin: 0; line-height: 1.55; }
+.project-folder-label { display: block; font-size: 12px; font-weight: 650; margin-bottom: 7px; }
+.project-folder-options { display: flex; flex-direction: column; gap: 4px; overflow: auto; max-height: 184px; }
+.project-folder-options button { display: block; width: 100%; text-align: left; font-size: 12px; border: 1px solid var(--line); border-radius: 7px; padding: 8px 10px; background: var(--bg); color: var(--text); overflow-wrap: anywhere; }
+.project-folder-options button:hover, .project-folder-options button[aria-pressed="true"] { background: var(--accent-soft); border-color: var(--accent); }
+.project-folder-error { font-size: 12px; color: var(--bad); margin: 0; }
+.workspace-project-heading .workspace-soft-action { margin-left: auto; }
