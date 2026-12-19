@@ -10,6 +10,7 @@ import { McpServersPanel } from "./McpServersPanel";
 import { SkillsPanel } from "./SkillsPanel";
 import { ProvidersModelsPanel } from "./ProvidersModelsPanel";
 import { SessionsPanel } from "./SessionsPanel";
+import { ProjectsPanel } from "./ProjectsPanel";
 import { ProjectDetailView } from "./ProjectDetailView";
 import { SchedulerPanel } from "./SchedulerPanel";
 import { pageTitle, type NavPage } from "./navigation";
@@ -275,64 +276,21 @@ export function WorkspacePage(props: Props) {
         onConfigure={props.onConfigureProject}
       />
     ) : page === "projects" && (() => {
-      const allRegistered = props.registeredProjects ?? [];
-      const archivedCount = allRegistered.filter((p) => p.archived).length;
-      const visibleRegistered = showArchived ? allRegistered : allRegistered.filter((p) => !p.archived);
-      return <Section title="Registered projects" note={`${visibleRegistered.length || projects.length} projects`}>
-      {(props.onOpenCreateProject || props.onOpenDiscoverProjects || archivedCount > 0) && (
-        <div className="workspace-toolbar">
-          {props.onOpenCreateProject && (
-            <button type="button" className="workspace-primary" onClick={() => props.onOpenCreateProject?.()}>+ New project</button>
-          )}
-          {props.onOpenDiscoverProjects && (
-            <button type="button" className="workspace-soft-action" onClick={() => props.onOpenDiscoverProjects?.()}>Discover historical</button>
-          )}
-          {archivedCount > 0 && (
-            <button type="button" className="workspace-soft-action" aria-pressed={showArchived} onClick={() => setShowArchived((v) => !v)}>
-              {showArchived ? "Hide archived" : `Show archived (${archivedCount})`}
-            </button>
-          )}
-        </div>
-      )}
-      {visibleRegistered.length > 0 && (
-        <div className="workspace-project-list">
-          {visibleRegistered.map((reg) => (
-            <div key={reg.id} className="workspace-project">
-              <div className="workspace-project-heading">
-                <strong title={reg.canonicalDir}>{reg.name}</strong>
-                <span>{reg.canonicalDir}</span>
-                {reg.archived && <span className="workspace-label">Archived</span>}
-                {props.onSelectProject && (
-                  <button type="button" className="workspace-soft-action" onClick={() => props.onSelectProject?.(reg.id)}>View details</button>
-                )}
-                {props.onOpenEditProject && (
-                  <button type="button" className="workspace-soft-action" onClick={() => props.onOpenEditProject?.(reg)}>Edit</button>
-                )}
-                {props.onToggleArchiveProject && (
-                  <button type="button" className="workspace-soft-action" onClick={() => props.onToggleArchiveProject?.(reg)}>
-                    {reg.archived ? "Restore" : "Archive"}
-                  </button>
-                )}
-                <button
-                  type="button"
-                  className="workspace-soft-action"
-                  disabled={reg.archived}
-                  onClick={() => props.onNewSessionWithProject ? props.onNewSessionWithProject(reg.canonicalDir, reg.id) : onNewSession(reg.canonicalDir)}
-                >
-                  + New session
-                </button>
-              </div>
-              {reg.description && <p className="workspace-description">{reg.description}</p>}
-            </div>
-          ))}
-        </div>
-      )}
-      {projects.length ? projects.map((project) => <div key={project.path} className="workspace-project">
-        <div className="workspace-project-heading"><strong title={project.path}>{project.path}</strong><span>{project.items.length} sessions</span>
-          <button type="button" className="workspace-soft-action" onClick={() => onNewSession(project.path)}>+ New session</button></div>
-        <SessionRows sessions={project.items} onOpenSession={onOpenSession}/>
-      </div>) : <p className="workspace-empty">Projects appear here when registered or when sessions are created within working directories.</p>}
-    </Section>;
+      const visibleCount = (props.registeredProjects ?? []).filter((p) => !p.archived).length || projects.length;
+      return <Section title="Registered projects" note={`${visibleCount} projects`}>
+        <ProjectsPanel
+          registeredProjects={props.registeredProjects ?? []}
+          sessionGroups={projects}
+          onSelectProject={props.onSelectProject}
+          onOpenCreateProject={props.onOpenCreateProject}
+          onOpenEditProject={props.onOpenEditProject}
+          onToggleArchiveProject={props.onToggleArchiveProject}
+          onConfigureProject={props.onConfigureProject}
+          onNewSession={onNewSession}
+          onNewSessionWithProject={props.onNewSessionWithProject}
+          onOpenSession={onOpenSession}
+        />
+      </Section>;
     })()}
     {page === "providers" && <Section title="Providers & models" note={providers ? `${providers.providers.length} configured` : "Unavailable"}>
       <ProvidersModelsPanel
