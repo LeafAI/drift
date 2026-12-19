@@ -52,3 +52,5 @@ ACP extension methods (scoped to the authenticated connection owner):
 - `project/get` (`{ id: string }`) — returns a single owned project (not-found for foreign IDs).
 - `project/create` (`{ directory: string, name?: string, description?: string }`) — canonicalizes the directory and enforces uniqueness within the owner scope.
 - `project/update` (`{ id: string, name?: string, description?: string, archived?: boolean }`) — updates mutable fields and archive state atomically.
+
+- Projects page supports registering existing or newly created server directories via `ProjectCreateDialog` (`project/create`) with a required name and optional description, without creating a session.

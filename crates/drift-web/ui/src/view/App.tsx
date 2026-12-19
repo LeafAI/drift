@@ -37,10 +37,12 @@ import { DiffPanel, useLedger } from "./DiffPanel";
 import { LoginView } from "./LoginView";
 import { Notices } from "./Notices";
 import { ProviderDialog } from "./ProviderDialog";
+import { ProjectCreateDialog } from "./ProjectCreateDialog";
 import { ProjectFolderDialog } from "./ProjectFolderDialog";
 import { ResizeHandle } from "./ResizeHandle";
 import { Sidebar } from "./Sidebar";
 import { WorkspacePage } from "./WorkspacePage";
+import type { ProjectRecord } from "../acp/client";
 import type { NavPage } from "./navigation";
 
 function Banner({ controller }: { controller: Controller }) {
@@ -106,6 +108,8 @@ export function App({ controller }: { controller: Controller }) {
   const [providerModal, setProviderModal] = useState<"switch" | "create" | null>(null);
   const [newFolderDialog, setNewFolderDialog] = useState<{ withProvider: boolean; initialPath?: string } | null>(null);
   const [pendingNewFolder, setPendingNewFolder] = useState<string | null>(null);
+  const [createProjectDialog, setCreateProjectDialog] = useState<{ initialDirectory?: string } | null>(null);
+  const [registeredProjects, setRegisteredProjects] = useState<ProjectRecord[]>([]);
   const beginNewSession = (initialPath?: string, withProvider = false) => {
     setPendingNewFolder(null);
     setNewFolderDialog({ withProvider, ...(initialPath ? { initialPath } : {}) });
@@ -116,6 +120,8 @@ export function App({ controller }: { controller: Controller }) {
     if (status.kind === "login_required") {
       setNewFolderDialog(null);
       setPendingNewFolder(null);
+      setCreateProjectDialog(null);
+      setRegisteredProjects([]);
       setProviderModal(null);
     }
   }, [status.kind]);
@@ -536,6 +542,21 @@ export function App({ controller }: { controller: Controller }) {
           request={approvals[0].request}
           waiting={approvals.length - 1}
           onAnswer={(req, outcome) => controller.answerApproval(req, outcome)}
+        />
+      )}
+      {createProjectDialog && (
+        <ProjectCreateDialog
+          sessions={app.sessions}
+          allowServerWorkspace={loginEnabled === false}
+          listProjectDirs={(sessionId, path) => controller.listProjectDirs(sessionId, path)}
+          createProjectDir={(sessionId, path, name) => controller.createProjectDir(sessionId, path, name)}
+          initialDirectory={createProjectDialog.initialDirectory}
+          onClose={() => setCreateProjectDialog(null)}
+          onSubmitProject={async (input) => {
+            const created = await controller.createProject(input);
+            setRegisteredProjects((prev) => [created, ...prev.filter((p) => p.id !== created.id)]);
+            return created;
+          }}
         />
       )}
       {newFolderDialog && (

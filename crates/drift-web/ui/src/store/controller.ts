@@ -784,6 +784,18 @@ export class Controller {
     });
   }
 
+  async listProjects(includeArchived = false): Promise<import("../acp/client").ProjectRecord[]> {
+    return this.requireClient().listProjects(includeArchived);
+  }
+
+  async createProject(input: {
+    directory: string;
+    name: string;
+    description?: string;
+  }): Promise<import("../acp/client").ProjectRecord> {
+    return this.requireClient().createProject(input);
+  }
+
   async createProjectDir(sessionId: string | null, path: string, name: string): Promise<{root:string;path:string}> {
     return this.requireClient().createProjectDir(sessionId, path, name);
   }

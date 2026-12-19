@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import type { ProviderListResult, ScheduledTimer, WorkspaceInventory } from "../acp/client";
+import type { ProjectRecord, ProviderListResult, ScheduledTimer, WorkspaceInventory } from "../acp/client";
 import type { SessionSummary } from "../acp/types";
 import { groupDelegationsBySession } from "../diff/session-tables";
 import type { ThemePreference } from "../lib/theme";
@@ -19,6 +19,8 @@ interface Props {
   onSpeechChange(enabled: boolean): void;
   onOpenSession(id: string): void;
   onNewSession(folder?: string): void;
+  registeredProjects?: readonly ProjectRecord[];
+  onOpenCreateProject?(initialDirectory?: string): void;
   onDeleteSession(id: string): void;
   onOpenProviderDialog(): void;
   onSetMode(id: string, mode: string): void;
@@ -232,12 +234,31 @@ export function WorkspacePage(props: Props) {
       <p className="workspace-description">Delegated tool calls from loaded sessions, grouped by their parent sessions. Open a session to load additional history.</p>
       <div className="workspace-delegations"><DelegationsPanel groups={delegations} /></div>
     </>}
-    {page === "projects" && <Section title="Working directories" note={`${projects.length} projects`}>
+    {page === "projects" && <Section title="Registered projects" note={`${(props.registeredProjects?.length ?? 0) || projects.length} projects`}>
+      {props.onOpenCreateProject && (
+        <div className="workspace-toolbar">
+          <button type="button" className="workspace-primary" onClick={() => props.onOpenCreateProject?.()}>+ New project</button>
+        </div>
+      )}
+      {props.registeredProjects && props.registeredProjects.length > 0 && (
+        <div className="workspace-project-list">
+          {props.registeredProjects.map((reg) => (
+            <div key={reg.id} className="workspace-project">
+              <div className="workspace-project-heading">
+                <strong title={reg.canonicalDir}>{reg.name}</strong>
+                <span>{reg.canonicalDir}</span>
+                <button type="button" className="workspace-soft-action" onClick={() => onNewSession(reg.canonicalDir)}>+ New session</button>
+              </div>
+              {reg.description && <p className="workspace-description">{reg.description}</p>}
+            </div>
+          ))}
+        </div>
+      )}
       {projects.length ? projects.map((project) => <div key={project.path} className="workspace-project">
         <div className="workspace-project-heading"><strong title={project.path}>{project.path}</strong><span>{project.items.length} sessions</span>
           <button type="button" className="workspace-soft-action" onClick={() => onNewSession(project.path)}>+ New session</button></div>
         <SessionRows sessions={project.items} onOpenSession={onOpenSession}/>
-      </div>) : <p className="workspace-empty">Projects appear here when sessions are created within working directories.</p>}
+      </div>) : <p className="workspace-empty">Projects appear here when registered or when sessions are created within working directories.</p>}
     </Section>}
     {page === "providers" && <Section title="Configured providers" note={providers ? `${providers.providers.length} configured` : "Unavailable"}>
       <p className="workspace-description">Providers are read from Drift's server configuration. Use the existing provider dialog to change the model for a selected session or create a session with a different provider.</p>
