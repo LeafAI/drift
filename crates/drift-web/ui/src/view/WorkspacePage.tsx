@@ -272,7 +272,7 @@ export function WorkspacePage(props: Props) {
     <WorkspaceShell title={pageTitle(page)} action={page === "sessions" ?
       <Button variant="primary" onClick={() => onNewSession()}>+ New session</Button> : undefined}>
     {!inventorySessionId && !inventory && !inventoryLoading && ["skills", "agents", "mcp"].includes(page) &&
-      <Notice>{inventoryError ?? "This server is running in authenticated mode. Open a session to view its project-scoped skills, MCP servers, and peers (host-global ~/.drift/mcp.yaml and ~/.claude/skills are isolated from authenticated connections)."}</Notice>}
+      <Notice>{inventoryError ?? "This server is running in authenticated mode. Open a session to view its project-scoped skills, MCP servers, and peers (add your username to web.auth.host_owners in ~/.drift/config.yaml to view host-global ~/.drift/mcp.yaml, ~/.claude/skills/, and ~/.agents/skills/)."}</Notice>}
     {inventory && inventory.warnings.length > 0 && <div className="workspace-warning" role="status">Partial integration data: {inventory.warnings.join("; ")}</div>}
     {page === "overview" && <OverviewPanel
       refreshSummary={async () => {

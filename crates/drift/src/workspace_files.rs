@@ -276,6 +276,9 @@ async fn handle_workspace_inventory(
     request: UntypedMessage,
     owner: Option<&str>,
 ) -> Result<serde_json::Value, AcpError> {
+    let is_host = crate::config::DriftConfig::load()
+        .map(|cfg| cfg.web.is_host_owner(owner))
+        .unwrap_or(owner.is_none());
     let params: WorkspaceInventoryParams =
         serde_json::from_value(request.params().clone()).unwrap_or_default();
     let session_id = params.session_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
@@ -293,12 +296,12 @@ async fn handle_workspace_inventory(
             let cwd = session.cwd.unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
             (Some(sid), cwd)
         }
-        None if owner.is_some() => {
+        None if !is_host => {
             return Err(AcpError::invalid_params().data("sessionId is required"));
         }
         None => (None, std::env::current_dir().unwrap_or_default()),
     };
-    let home = if owner.is_none() { dirs::home_dir() } else { None };
+    let home = if is_host { dirs::home_dir() } else { None };
     let mut skills = drift_tools::plugin_content::list_local_skills(&cwd, home.as_deref())
         .into_iter()
         .map(|name| serde_json::json!({"name":name,"source":"local"}))
@@ -306,7 +309,7 @@ async fn handle_workspace_inventory(
     let mut warnings: Vec<&str> = Vec::new();
     // Installed plugin registry is shared with the entire daemon and is not
     // exposed across authenticated accounts.
-    if owner.is_none() {
+    if is_host {
         let plugins = match drift_tools::plugins_config::PluginsConfig::load() {
             Ok(cfg) => cfg,
             Err(_) => {
@@ -336,7 +339,7 @@ async fn handle_workspace_inventory(
         .into_iter()
         .map(|c| (c.name.clone(), (c, "project")))
         .collect::<std::collections::BTreeMap<_, _>>();
-    if owner.is_none() {
+    if is_host {
         let global = match drift_tools::mcp_config::McpServersConfig::load_from_path(
             &drift_tools::mcp_config::McpServersConfig::global_config_path(),
         ) {
@@ -350,7 +353,7 @@ async fn handle_workspace_inventory(
             configured.entry(cfg.name.clone()).or_insert((cfg, "global"));
         }
     }
-    let live_tools = if owner.is_none() {
+    let live_tools = if is_host {
         match tokio::time::timeout(
             std::time::Duration::from_secs(5),
             state.mcp_client_manager.list_tools_with_schema(),
@@ -387,7 +390,7 @@ async fn handle_workspace_inventory(
     }
     // Authenticated users see only peer connections currently attached to
     // this authorized session, not the host's saved peers or other sessions.
-    let peer_filter = owner.and_then(|_| sid.as_ref().map(|s| s.0.as_str()));
+    let peer_filter = if is_host { None } else { sid.as_ref().map(|s| s.0.as_str()) };
     let peers = match crate::agent_conn::list_peers().await {
         Ok(value) => serde_json::Value::Array(
             value
@@ -405,7 +408,7 @@ async fn handle_workspace_inventory(
     };
     Ok(serde_json::json!({"skills":skills,"mcpServers":mcp,"peers":peers,
         "warnings":warnings,
-        "scope": if owner.is_some() { "project" } else { "host" }}))
+        "scope": if is_host { "host" } else { "project" }}))
 }
 
 async fn resolve_session_root(
