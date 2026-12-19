@@ -76,15 +76,18 @@ export function ProvidersModelsPanel({ providers, hasActiveSession, onOpenProvid
         {hasActiveSession ? "Switch session provider" : "Create session with provider"}
       </PageAction>
     </div>
-    <p className="workspace-description">Configured providers are listed here. The server does not report authentication or connection health.</p>
-    {!filtered ? <p role="status">Provider inventory unavailable.</p> :
-      !filtered.length ? <p role="status">No matching providers.</p> :
-      <div className="workspace-list">
-        {filtered.map(rec => <div className="workspace-provider-row" key={rec.name}>
-          <span className="workspace-provider-symbol" aria-hidden>◈</span>
-          <div><strong>{rec.name}</strong><small>{rec.providerType} · {rec.model}</small></div>
-          {rec.isDefault && <span className="workspace-label">Default</span>}
-        </div>)}
-      </div>}
+    <p className="workspace-description">Configured providers are listed below. Connection and authentication health are unverified because the server does not report them.</p>
+    {!filtered ? <p className="workspace-empty" role="status">Provider inventory unavailable.</p> :
+      !filtered.length ? <p className="workspace-empty" role="status">No matching providers.</p> :
+      <section className="workspace-section" aria-label="Configured providers">
+        <h3>Configured providers ({filtered.length})</h3>
+        <div className="workspace-provider-list">
+          {filtered.map(rec => <div className="workspace-provider-row" key={rec.name}>
+            <span className="workspace-provider-symbol" aria-hidden>◈</span>
+            <div><strong>{rec.name}</strong><small>{rec.providerType} · {rec.model} · Status: unverified</small></div>
+            {rec.isDefault && <span className="workspace-label">Default</span>}
+          </div>)}
+        </div>
+      </section>}
   </div>;
 }

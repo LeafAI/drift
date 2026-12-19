@@ -284,7 +284,7 @@ export function SessionsPanel({
                   ) : (
                     <button type="button" className="workspace-session-open" onClick={() => onOpenSession(s ? s.id : "")}>
                       <strong>{title}</strong>
-                      <small>
+                      <small title={s.cwd ?? undefined}>
                         {s.active ? "runtime active" : "historical"} ·{" "}
                         {isArchived ? "archived" : "visible"} ·{" "}
                         {s.cwd ?? "missing project dir (read-only history)"}
@@ -332,6 +332,7 @@ export function SessionsPanel({
                     >
                       {overrideModel ? "Clear override" : "Model override"}
                     </button>
+                    <div className="ws-actions-divider" role="separator" />
                     <button
                       type="button"
                       className="workspace-soft-action danger"

@@ -1,4 +1,4 @@
-import { WorkspaceDialog } from "./WorkspaceUI";
+import { RowActions, WorkspaceDialog } from "./WorkspaceUI";
 import { useMemo, useState } from "react";
 import type { SessionDelegationGroup } from "../diff/session-tables";
 
@@ -167,7 +167,7 @@ export function DelegationsLifecyclePanel({ groups, onOpenSession }: Props) {
   const selected = useMemo(() => effective.find((r) => r.id === selectedId) ?? null, [effective, selectedId]);
 
   return (
-    <div className="workspace-delegations">
+    <div className="workspace-delegations-view">
       <p className="workspace-description">
         Queue, cancel and retry are previews only. They do not change running tasks.
       </p>
@@ -193,9 +193,7 @@ export function DelegationsLifecyclePanel({ groups, onOpenSession }: Props) {
           <option value="cancelled">Cancelled</option>
           <option value="unknown">Unknown</option>
         </select>
-        <button type="button" className="workspace-primary" onClick={() => setCreateOpen(true)}>
-          + New delegation
-        </button>
+        <span className="workspace-description">Dispatch is preview-only; use Scan saved sessions to inspect recorded delegations.</span>
       </div>
 
       {createOpen && (
@@ -242,49 +240,51 @@ export function DelegationsLifecyclePanel({ groups, onOpenSession }: Props) {
                 <button type="button" className="workspace-soft-action" onClick={() => setSelectedId(rec.id)}>
                   Inspect
                 </button>
-                <button type="button" className="workspace-soft-action" onClick={() => onOpenSession(rec.parentSessionId)}>
-                  Parent
-                </button>
-                <button type="button" className="workspace-soft-action" onClick={() => onOpenSession(rec.targetSessionId)}>
-                  Target
-                </button>
-                {rec.status === "queued" && (
-                  <button
-                    type="button"
-                    className="workspace-soft-action"
-                    onClick={() => transitionStatus(rec.id, "cancelled", "Cancelled while queued")}
-                  >
-                    Cancel queued
+                <RowActions label={`Actions for delegation ${rec.id}`}>
+                  <button type="button" className="workspace-soft-action" onClick={() => onOpenSession(rec.parentSessionId)}>
+                    Open parent session
                   </button>
-                )}
-                {rec.status === "running" && (
-                  <button
-                    type="button"
-                    className="workspace-soft-action danger"
-                    onClick={() => transitionStatus(rec.id, "cancelled", "Abort requested for running task")}
-                  >
-                    Request abort
+                  <button type="button" className="workspace-soft-action" onClick={() => onOpenSession(rec.targetSessionId)}>
+                    Open target session
                   </button>
-                )}
-                {rec.status === "failed" && (
-                  confirmRetryId === rec.id ? (
-                    <button
-                      type="button"
-                      className="workspace-primary"
-                      onClick={() => retryDelegation(rec)}
-                    >
-                      Confirm retry
-                    </button>
-                  ) : (
+                  {rec.status === "queued" && (
                     <button
                       type="button"
                       className="workspace-soft-action"
-                      onClick={() => setConfirmRetryId(rec.id)}
+                      onClick={() => transitionStatus(rec.id, "cancelled", "Cancelled while queued")}
                     >
-                      Retry
+                      Cancel queued
                     </button>
-                  )
-                )}
+                  )}
+                  {rec.status === "running" && (
+                    <button
+                      type="button"
+                      className="workspace-soft-action danger"
+                      onClick={() => transitionStatus(rec.id, "cancelled", "Abort requested for running task")}
+                    >
+                      Request abort
+                    </button>
+                  )}
+                  {rec.status === "failed" && (
+                    confirmRetryId === rec.id ? (
+                      <button
+                        type="button"
+                        className="workspace-primary"
+                        onClick={() => retryDelegation(rec)}
+                      >
+                        Confirm retry
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        className="workspace-soft-action"
+                        onClick={() => setConfirmRetryId(rec.id)}
+                      >
+                        Retry
+                      </button>
+                    )
+                  )}
+                </RowActions>
               </div>
             </div>
           ))}

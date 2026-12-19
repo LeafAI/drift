@@ -1,4 +1,4 @@
-import { WorkspaceDialog, PageAction } from "./WorkspaceUI";
+import { RowActions, WorkspaceDialog, PageAction } from "./WorkspaceUI";
 import { useMemo, useState } from "react";
 import type { WorkspaceInventory } from "../acp/client";
 
@@ -57,12 +57,13 @@ export function isAttachmentAllowed(
 
 interface Props {
   inventory: WorkspaceInventory | null;
+  hasSession?: boolean;
   loading: boolean;
   error: string | null;
   onRefresh(): void;
 }
 
-export function PeersPanel({ inventory, loading, error, onRefresh }: Props) {
+export function PeersPanel({ inventory, hasSession = true, loading, error, onRefresh }: Props) {
   const initialPeers = useMemo<PeerDefinition[]>(() => {
     if (!inventory) return [];
     return inventory.peers.map((p) => ({
@@ -227,10 +228,9 @@ export function PeersPanel({ inventory, loading, error, onRefresh }: Props) {
 
   return (
     <div className="workspace-peers">
-      <p className="workspace-warning">Peer and policy changes are local previews. They do not affect remote connections.</p>
       {error && <div className="banner error" role="alert">{error}</div>}
       <p className="workspace-description">
-        Saved ACP peer connections and live status from the Drift runtime.{" "}
+        Peer and policy changes are local previews and do not affect remote connections.{" "}
         {inventory?.scope === "project"
           ? "Only peers attached to this session are visible in multi-user mode."
           : "Credential references are redacted; tokens are never returned."}
@@ -304,8 +304,16 @@ export function PeersPanel({ inventory, loading, error, onRefresh }: Props) {
       )}
 
       {filtered.length === 0 ? (
-        <p className="workspace-empty">
-          {loading ? "Loading remote peers…" : "No ACP peers match the current filter."}
+        <p className="workspace-empty" role="status">
+          {loading
+            ? "Loading remote peers…"
+            : !inventory && !hasSession
+              ? "Open a session to inspect ACP peer inventory."
+              : !inventory
+                ? "ACP peer inventory is unavailable from this server."
+                : peers.length === 0
+                  ? "No ACP peers are configured or reported."
+                  : "No ACP peers match the current filter."}
         </p>
       ) : (
         <div className="workspace-list">
@@ -326,15 +334,18 @@ export function PeersPanel({ inventory, loading, error, onRefresh }: Props) {
                   <button type="button" className="workspace-soft-action" onClick={() => toggleConnection(peer)}>
                     {peer.connected ? "Disconnect" : "Connect"}
                   </button>
-                  <button type="button" className="workspace-soft-action" onClick={() => openEdit(peer)}>
-                    Edit
-                  </button>
-                  <button type="button" className="workspace-soft-action" onClick={() => togglePolicy(peer.agentKey)}>
-                    {policy === "allow" ? "Deny attach" : "Allow attach"}
-                  </button>
-                  <button type="button" className="workspace-soft-action" onClick={() => removePeer(peer.agentKey)}>
-                    Remove
-                  </button>
+                  <RowActions label={`Actions for ${peer.agentKey}`}>
+                    <button type="button" className="workspace-soft-action" onClick={() => openEdit(peer)}>
+                      Edit
+                    </button>
+                    <button type="button" className="workspace-soft-action" onClick={() => togglePolicy(peer.agentKey)}>
+                      {policy === "allow" ? "Deny attach" : "Allow attach"}
+                    </button>
+                    <div className="ws-actions-divider" role="separator" />
+                    <button type="button" className="workspace-soft-action danger" onClick={() => removePeer(peer.agentKey)}>
+                      Remove
+                    </button>
+                  </RowActions>
                 </div>
               </div>
             );

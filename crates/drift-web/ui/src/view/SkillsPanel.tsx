@@ -71,6 +71,7 @@ export function sanitizeSkillMarkdownPreview(raw: string): string {
 
 interface Props {
   inventory: WorkspaceInventory | null;
+  hasSession?: boolean;
   loading: boolean;
   error: string | null;
   canModifyHostConfig?: boolean;
@@ -79,6 +80,7 @@ interface Props {
 
 export function SkillsPanel({
   inventory,
+  hasSession = true,
   loading,
   error,
   canModifyHostConfig = true,
@@ -254,7 +256,7 @@ Validated fixture skill manifest (${parsedSize} bytes).`),
           value={search}
           onChange={(e) => setSearch(e.target.value)}
         />
-        <div className="workspace-segments" role="group" aria-label="Skill scope filter">
+        <div className="ws-filter-unit"><div className="workspace-segments" role="group" aria-label="Skill scope filter">
           <strong>Scope</strong>
           {(["all", "global", "project"] as const).map((sc) => (
             <button
@@ -266,8 +268,8 @@ Validated fixture skill manifest (${parsedSize} bytes).`),
               {(sc[0] ?? "").toUpperCase() + sc.slice(1)}
             </button>
           ))}
-        </div>
-        <div className="workspace-segments" role="group" aria-label="Skill origin filter">
+        </div></div>
+        <div className="ws-filter-unit"><div className="workspace-segments" role="group" aria-label="Skill origin filter">
           <strong>Source</strong>
           {(["all", "managed", "external"] as const).map((orig) => (
             <button
@@ -279,7 +281,7 @@ Validated fixture skill manifest (${parsedSize} bytes).`),
               {(orig[0] ?? "").toUpperCase() + orig.slice(1)}
             </button>
           ))}
-        </div>
+        </div></div>
         <PageAction preview onClick={() => { setFormError(null); setInstallOpen(true); }}>
           + Install skill
         </PageAction>
@@ -338,8 +340,16 @@ Validated fixture skill manifest (${parsedSize} bytes).`),
       )}
 
       {filtered.length === 0 ? (
-        <p className="workspace-empty">
-          {loading ? "Loading discovered skills…" : "No skills match the current filter."}
+        <p className="workspace-empty" role="status">
+          {loading
+            ? "Loading discovered skills…"
+            : !inventory && !hasSession
+              ? "Open a session to discover available skills."
+              : !inventory
+                ? "Skill inventory is unavailable from this server."
+                : effectiveSkills.length === 0
+                  ? "No skills are installed or discovered."
+                  : "No skills match the current filter."}
         </p>
       ) : (
         <div className="workspace-list">

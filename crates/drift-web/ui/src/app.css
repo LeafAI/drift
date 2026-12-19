@@ -832,7 +832,7 @@ body.resizing { cursor: col-resize; user-select: none; }
 .workspace-compact-row { display: flex; justify-content: space-between; align-items: center; gap: 12px; border-bottom: 1px solid var(--line); padding: 9px 0; }
 .workspace-compact-row button { background: none; border: 0; color: var(--text); text-align: left; font-size: 12px; }
 .workspace-compact-row > span { color: var(--muted); font-size: 12px; }
-.workspace-delegations { min-height: 270px; height: min(65vh, 690px); border: 1px solid var(--line); border-radius: 12px; overflow: hidden; }
+.workspace-delegations { min-width: 0; display: flex; flex-direction: column; gap: 12px; }
 .workspace-project { border: 1px solid var(--line); border-radius: 9px; margin-bottom: 13px; padding: 10px 14px; }
 .workspace-project-heading { display: flex; justify-content: space-between; gap: 12px; align-items: center; border-bottom: 1px solid var(--line); padding-bottom: 9px; }
 .workspace-project-heading strong { display: block; font-size: 12px; min-width: 0; overflow-wrap: anywhere; }

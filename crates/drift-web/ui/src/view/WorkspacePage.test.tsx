@@ -59,10 +59,11 @@ describe("global workspace pages", () => {
     expect(html).toContain("/src/drift");
     expect(html).toContain("/srv/api");
   });
-  test("integration pages show only data from the server and no fabricated status", () => {
-    expect(page("skills")).toContain("No skills match the current filter.");
-    expect(page("mcp")).toContain("No MCP servers match the current filter.");
-    expect(page("agents")).toContain("No ACP peers match the current filter.");
+  test("integration pages distinguish unavailable inventory and avoid fabricated status", () => {
+    expect(page("skills")).toContain("Skill inventory is unavailable from this server.");
+    expect(page("mcp")).toContain("MCP server inventory is unavailable from this server.");
+    expect(page("mcp")).not.toContain('aria-label="Search MCP tools"');
+    expect(page("agents")).toContain("ACP peer inventory is unavailable from this server.");
     expect(page("mcp")).not.toContain("Tools loaded");
   });
   test("settings preserve theme controls without hardcoded credential data", () => {
@@ -101,7 +102,7 @@ test("panels expose one contextual command and label preview-only creation", () 
     overview: "Refresh summary", sessions: "+ New session", projects: "+ New project",
     scheduler: "+ New schedule", agents: "+ Add peer", skills: "+ Install skill",
     mcp: "+ Add MCP server", delegations: "Scan saved sessions",
-    providers: "Switch session provider", settings: "Save settings",
+    providers: "Switch session provider", settings: "Save changes",
   } as const;
   for (const key of Object.keys(expected) as Array<keyof typeof expected>) {
     const html = page(key);
@@ -111,7 +112,59 @@ test("panels expose one contextual command and label preview-only creation", () 
       expect(html).toContain('class="ws-preview"');
     }
   }
-  expect(page("settings")).toMatch(/<button[^>]*disabled=""[^>]*>Save settings/);
+  expect(page("settings")).toMatch(/<button[^>]*disabled=""[^>]*>Save changes/);
   expect(page("projects")).toContain("+ New session");
   expect(page("sessions")).toContain('popover="auto"');
+});
+
+test("projects expose Import folders and separate registered, archived and unregistered counts for 58 folder groups", () => {
+  const manySessions: SessionSummary[] = Array.from({ length: 58 }, (_, i) => ({
+    id: `s-${i}`,
+    title: `Session ${i}`,
+    cwd: `/workspace/group-${i}`,
+    updatedAt: "2026-12-19T12:00:00Z",
+    active: i % 2 === 0,
+  }));
+  const manyApp: AppState = { ...emptyApp, sessions: manySessions, activeId: "s-0", open: {}, openOrder: [] };
+  const html = renderToStaticMarkup(<WorkspacePage page="projects" app={manyApp} approvalsCount={0} providers={null}
+    theme="dark" onThemeChange={() => {}} speechEnabled={false} speechSupported={true}
+    onSpeechChange={() => {}} onNavigate={() => {}} onOpenSession={() => {}} onNewSession={() => {}}
+    onDeleteSession={() => {}} onOpenProviderDialog={() => {}}
+    onSetMode={() => {}} getScheduler={async () => []}
+    onOpenCreateProject={() => {}} onOpenDiscoverProjects={() => {}} />);
+  expect(html).toContain("Import folders");
+  expect(html).toContain("0 registered · 0 archived · 58 unregistered");
+  expect(html).toContain("Unregistered folders: <strong>58</strong>");
+});
+
+test("sessions disambiguate duplicate directory basenames and preserve full long paths", () => {
+  const longPath = "/Users/dev/" + "very-long-segment-".repeat(8) + "app";
+  const dupSessions: SessionSummary[] = [
+    { id: "d1", title: "Alpha", cwd: "/org/a/app", updatedAt: "2026-12-19T12:00:00Z", active: true },
+    { id: "d2", title: "Beta", cwd: "/org/b/app", updatedAt: "2026-12-18T12:00:00Z", active: false },
+    { id: "d3", title: "Long", cwd: longPath, updatedAt: "2026-12-17T12:00:00Z", active: false },
+  ];
+  const dupApp: AppState = { ...emptyApp, sessions: dupSessions, activeId: "d1", open: {}, openOrder: [] };
+  const html = renderToStaticMarkup(<WorkspacePage page="sessions" app={dupApp} approvalsCount={0} providers={null}
+    theme="dark" onThemeChange={() => {}} speechEnabled={false} speechSupported={true}
+    onSpeechChange={() => {}} onNavigate={() => {}} onOpenSession={() => {}} onNewSession={() => {}}
+    onDeleteSession={() => {}} onOpenProviderDialog={() => {}}
+    onSetMode={() => {}} getScheduler={async () => []} />);
+  expect(html).toContain("<option value=\"/org/a/app\">app</option>");
+  expect(html).toContain("<option value=\"/org/b/app\">app (2)</option>");
+  expect(html).toContain(`title="${longPath}"`);
+});
+
+test("delegations use a single growing view and omit misleading inline create action", () => {
+  const html = page("delegations");
+  expect(html).not.toContain("+ New delegation");
+  expect(html).not.toContain('class="workspace-delegations"');
+  expect(html).toContain('class="workspace-delegations-view"');
+  expect(html).toContain("Scan saved sessions");
+});
+
+test("scheduler collapses empty execution history with guidance", () => {
+  const html = page("scheduler");
+  expect(html).toContain('<details class="workspace-disclosure">');
+  expect(html).toContain("Execution history (0)");
 });

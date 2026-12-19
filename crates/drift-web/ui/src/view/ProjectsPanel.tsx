@@ -1,4 +1,4 @@
-import { PageAction, EmptyState } from "./WorkspaceUI";
+import { EmptyState, PageAction, RowActions } from "./WorkspaceUI";
 import { useMemo, useState } from "react";
 import type { ProjectRecord } from "../acp/client";
 import type { SessionSummary } from "../acp/types";
@@ -69,6 +69,7 @@ interface Props {
   sessionGroups: readonly { path: string; items: readonly SessionSummary[] }[];
   onSelectProject?(projectId: string | null): void;
   onOpenCreateProject?(): void;
+  onOpenDiscoverProjects?(): void;
   onOpenEditProject?(project: ProjectRecord): void;
   onToggleArchiveProject?(project: ProjectRecord): void;
   onConfigureProject?(project: ProjectRecord): void;
@@ -82,6 +83,7 @@ export function ProjectsPanel({
   sessionGroups,
   onSelectProject,
   onOpenCreateProject,
+  onOpenDiscoverProjects,
   onOpenEditProject,
   onToggleArchiveProject,
   onConfigureProject,
@@ -146,12 +148,30 @@ export function ProjectsPanel({
           />
           Registered only
         </label>
+        {onOpenDiscoverProjects && (
+          <button type="button" className="workspace-secondary" onClick={() => onOpenDiscoverProjects()}>
+            Import folders
+          </button>
+        )}
         {onOpenCreateProject && (
           <PageAction onClick={() => onOpenCreateProject()}>
             + New project
           </PageAction>
         )}
       </div>
+      {(() => {
+        const regActive = registeredProjects.filter((p) => !p.archived).length;
+        const regArchived = registeredProjects.filter((p) => p.archived).length;
+        const regPaths = new Set(registeredProjects.map((p) => p.canonicalDir));
+        const unregistered = sessionGroups.filter((g) => !regPaths.has(g.path)).length;
+        return (
+          <div className="workspace-project-summary" role="status">
+            <span>Registered: <strong>{regActive}</strong></span>
+            <span>Archived: <strong>{regArchived}</strong></span>
+            <span>Unregistered folders: <strong>{unregistered}</strong></span>
+          </div>
+        );
+      })()}
 
       {filtered.length === 0 ? (
         <EmptyState>No projects match the current filter.</EmptyState>
@@ -173,42 +193,6 @@ export function ProjectsPanel({
                     </small>
                   </div>
                   <div className="workspace-toolbar">
-                    {reg && onSelectProject && (
-                      <button
-                        type="button"
-                        className="workspace-soft-action"
-                        onClick={() => onSelectProject(reg.id)}
-                      >
-                        Details
-                      </button>
-                    )}
-                    {reg && onConfigureProject && (
-                      <button
-                        type="button"
-                        className="workspace-soft-action"
-                        onClick={() => onConfigureProject(reg)}
-                      >
-                        Configure
-                      </button>
-                    )}
-                    {reg && onOpenEditProject && (
-                      <button
-                        type="button"
-                        className="workspace-soft-action"
-                        onClick={() => onOpenEditProject(reg)}
-                      >
-                        Edit
-                      </button>
-                    )}
-                    {reg && onToggleArchiveProject && (
-                      <button
-                        type="button"
-                        className="workspace-soft-action"
-                        onClick={() => onToggleArchiveProject(reg)}
-                      >
-                        {reg.archived ? "Restore" : "Archive"}
-                      </button>
-                    )}
                     <button
                       type="button"
                       className="workspace-soft-action"
@@ -229,13 +213,54 @@ export function ProjectsPanel({
                     >
                       + New session
                     </button>
-                    <button
-                      type="button"
-                      className="workspace-soft-action"
-                      onClick={() => setExpandedPath(isExpanded ? null : row.path)}
-                    >
-                      {isExpanded ? "Hide sessions" : "Sessions"}
-                    </button>
+                    <RowActions label={`Actions for ${row.name}`}>
+                      {reg && onSelectProject && (
+                        <button
+                          type="button"
+                          className="workspace-soft-action"
+                          onClick={() => onSelectProject(reg.id)}
+                        >
+                          Details
+                        </button>
+                      )}
+                      {reg && onConfigureProject && (
+                        <button
+                          type="button"
+                          className="workspace-soft-action"
+                          onClick={() => onConfigureProject(reg)}
+                        >
+                          Configure
+                        </button>
+                      )}
+                      {reg && onOpenEditProject && (
+                        <button
+                          type="button"
+                          className="workspace-soft-action"
+                          onClick={() => onOpenEditProject(reg)}
+                        >
+                          Edit
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="workspace-soft-action"
+                        onClick={() => setExpandedPath(isExpanded ? null : row.path)}
+                      >
+                        {isExpanded ? "Hide sessions" : "Sessions"}
+                      </button>
+                      {reg && onToggleArchiveProject && (
+                        <>
+                          <div className="ws-actions-divider" role="separator" />
+                          <button
+                            type="button"
+                            className="workspace-soft-action"
+                            onClick={() => onToggleArchiveProject(reg)}
+                          >
+                            {reg.archived ? "Restore" : "Archive"}
+                          </button>
+                        </>
+                      )}
+                    </RowActions>
                   </div>
                 </div>
                 {isExpanded && group && group.items.length > 0 && (

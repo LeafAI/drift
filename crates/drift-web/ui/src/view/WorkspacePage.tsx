@@ -5,7 +5,6 @@ import type { SessionSummary } from "../acp/types";
 import { groupDelegationsBySession } from "../diff/session-tables";
 import type { ThemePreference } from "../lib/theme";
 import type { AppState } from "../store/model";
-import { DelegationsPanel } from "./DelegationsPanel";
 import { DelegationsLifecyclePanel } from "./DelegationsLifecyclePanel";
 import { SettingsPanel } from "./SettingsPanel";
 import { OverviewPanel } from "./OverviewPanel";
@@ -29,7 +28,6 @@ interface Props {
   speechEnabled: boolean;
   speechSupported: boolean;
   onSpeechChange(enabled: boolean): void;
-  onNavigate(page: NavPage): void;
   onNavigate(page: NavPage): void;
   onOpenSession(id: string): void;
   onNewSession(folder?: string): void;
@@ -242,7 +240,7 @@ export function WorkspacePage(props: Props) {
   const current = app.activeId ? app.open[app.activeId] : null;
   const cwd = app.sessions.find(s => s.id === app.activeId)?.cwd;
   const project = props.registeredProjects?.find(p => p.canonicalDir === cwd);
-  const defaults = <section className="workspace-card" aria-label="Provider defaults">
+  const defaults = <section className="workspace-card workspace-defaults-card" aria-label="Provider defaults">
     <h3>Provider defaults</h3>
     <p>Workspace · {providers ? [providers.defaultProvider, providers.defaultModel].filter(Boolean).join(" / ") || "Unset" : "Unavailable"}</p>
     {project ? <>
@@ -305,9 +303,8 @@ export function WorkspacePage(props: Props) {
     {page === "delegations" && <>
       <p className="workspace-description">Loaded sessions update live. Scan saved sessions for up to 100 calls per session without opening them. Histories over 8 MiB are skipped.</p>
       {props.getHistory && <PageAction busy={scanning} onClick={scanHistory}>Scan saved sessions</PageAction>}
-      <p role="status">{historyStatus}</p>
-      <div className="workspace-delegations"><DelegationsPanel groups={delegations} /></div>
-      <Section title="Delegation lifecycle" note={`${delegationCount} records`}>
+      {historyStatus && <p className="workspace-description" role="status">{historyStatus}</p>}
+      <Section title="Delegations" note={`${delegationCount} ${delegationCount === 1 ? "record" : "records"} · ${delegations.length} ${delegations.length === 1 ? "parent session" : "parent sessions"}`}>
         <DelegationsLifecyclePanel groups={delegations} onOpenSession={onOpenSession} />
       </Section>
     </>}
@@ -327,13 +324,18 @@ export function WorkspacePage(props: Props) {
         onConfigure={props.onConfigureProject}
       />
     ) : page === "projects" && (() => {
-      const visibleCount = (props.registeredProjects ?? []).filter((p) => !p.archived).length || projects.length;
-      return <Section title="Registered projects" note={`${visibleCount} projects`}>
+      const regActive = (props.registeredProjects ?? []).filter((p) => !p.archived).length;
+      const regArchived = (props.registeredProjects ?? []).filter((p) => p.archived).length;
+      const regPaths = new Set((props.registeredProjects ?? []).map((p) => p.canonicalDir));
+      const unregistered = projects.filter((g) => !regPaths.has(g.path)).length;
+      const note = `${regActive} registered · ${regArchived} archived · ${unregistered} unregistered`;
+      return <Section title="Projects & folders" note={note}>
         <ProjectsPanel
           registeredProjects={props.registeredProjects ?? []}
           sessionGroups={projects}
           onSelectProject={props.onSelectProject}
           onOpenCreateProject={props.onOpenCreateProject}
+          onOpenDiscoverProjects={props.onOpenDiscoverProjects}
           onOpenEditProject={props.onOpenEditProject}
           onToggleArchiveProject={props.onToggleArchiveProject}
           onConfigureProject={props.onConfigureProject}
@@ -363,6 +365,7 @@ export function WorkspacePage(props: Props) {
     {page === "agents" && <Section title="Agents & peers" note={inventory ? `${inventory.peers.length} peers` : "ACP"}>
       <PeersPanel
         inventory={inventory}
+        hasSession={Boolean(inventorySessionId)}
         loading={inventoryLoading}
         error={inventoryError}
         onRefresh={refreshInventory}
@@ -371,6 +374,7 @@ export function WorkspacePage(props: Props) {
     {page === "skills" && <Section title="Discovered skills" note={inventory ? `${inventory.skills.length} available` : "Local / plugins"}>
       <SkillsPanel
         inventory={inventory}
+        hasSession={Boolean(inventorySessionId)}
         loading={inventoryLoading}
         error={inventoryError}
         onRefresh={refreshInventory}
@@ -379,6 +383,7 @@ export function WorkspacePage(props: Props) {
     {page === "mcp" && <Section title="MCP servers and tools" note={inventory ? `${inventory.mcpServers.length} servers` : "Inventory unavailable"}>
       <McpServersPanel
         inventory={inventory}
+        hasSession={Boolean(inventorySessionId)}
         loading={inventoryLoading}
         error={inventoryError}
         onRefresh={refreshInventory}

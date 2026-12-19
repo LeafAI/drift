@@ -119,6 +119,9 @@ export function SettingsPanel({
     () => JSON.stringify({ ...draft, revision: 0 }) !== JSON.stringify({ ...serverState, revision: 0 }),
     [draft, serverState],
   );
+  const liveErrors = useMemo(() => validateSettingsDraft(draft, isAdmin), [draft, isAdmin]);
+  const isValid = Object.keys(liveErrors).length === 0;
+  const isWritable = !liveErrors.admin;
 
   const save = () => {
     const res = applySettingsSave(serverState, draft, draft.revision, isAdmin);
@@ -147,7 +150,7 @@ export function SettingsPanel({
     };
     setDraft(reset);
     setFieldErrors({});
-    setStatusNote("Reset draft to defaults; click Save settings to persist.");
+    setStatusNote("Reset draft to defaults; click Save changes to persist.");
   };
 
   const reloadLatest = () => {
@@ -175,13 +178,13 @@ export function SettingsPanel({
       <div className="workspace-toolbar">
         <span>Revision: r{serverState.revision}</span>
         {isDirty && <span className="workspace-label">Unsaved changes</span>}
-        <PageAction disabled={!isDirty} onClick={save}>Save settings</PageAction>
+        <PageAction disabled={!isDirty || !isValid || !isWritable} onClick={save}>Save changes</PageAction>
         <button type="button" className="workspace-soft-action" onClick={reloadLatest}>Reload</button>
         <button type="button" className="workspace-soft-action" onClick={resetDefaults}>Reset defaults</button>
       </div>
 
       <section className="workspace-section" aria-label="Appearance (browser-local)">
-        <h3>Appearance &amp; interaction (browser-local)</h3>
+        <h3>Appearance &amp; interaction <span className="workspace-scope-badge">Browser-local</span></h3>
         <div className="workspace-segments" role="group" aria-label="Theme preference">
           {(["system", "light", "dark"] as const).map((v) => (
             <button
@@ -222,7 +225,7 @@ export function SettingsPanel({
       </section>
 
       <section className="workspace-section" aria-label="Session and project defaults (owner-scoped)">
-        <h3>Session and project defaults</h3>
+        <h3>Session and project defaults <span className="workspace-scope-badge">Owner-scoped · preview</span></h3>
         <label className="workspace-setting-row">
           <span>Default thinking effort</span>
           <select name="settings-panel-draft-default-thinking-effort"
@@ -285,7 +288,7 @@ export function SettingsPanel({
       </section>
 
       <section className="workspace-section" aria-label="Administrator server settings">
-        <h3>Administrator server settings (host-wide)</h3>
+        <h3>Administrator server settings <span className="workspace-scope-badge">Host-wide · restart required</span></h3>
         <label className="workspace-setting-row">
           <span>Server bind host (restart required)</span>
           <input name="settings-panel-server-bind-host"

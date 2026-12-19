@@ -77,6 +77,7 @@ export function resolveEffectiveMcpServers(
 
 interface Props {
   inventory: WorkspaceInventory | null;
+  hasSession?: boolean;
   loading: boolean;
   error: string | null;
   canModifyHostConfig?: boolean;
@@ -85,6 +86,7 @@ interface Props {
 
 export function McpServersPanel({
   inventory,
+  hasSession = true,
   loading,
   error,
   canModifyHostConfig = true,
@@ -347,8 +349,16 @@ export function McpServersPanel({
       )}
 
       {filteredServers.length === 0 ? (
-        <p className="workspace-empty">
-          {loading ? "Loading MCP servers…" : "No MCP servers match the current filter."}
+        <p className="workspace-empty" role="status">
+          {loading
+            ? "Loading MCP servers…"
+            : !inventory && !hasSession
+              ? "Open a session to inspect MCP servers and tools."
+              : !inventory
+                ? "MCP server inventory is unavailable from this server."
+                : effectiveList.length === 0
+                  ? "No MCP servers are configured or reported."
+                  : "No MCP servers match the current filter."}
         </p>
       ) : (
         <div className="workspace-list">
@@ -397,27 +407,31 @@ export function McpServersPanel({
         </div>
       )}
 
-      <div className="workspace-section-sub">
-        <h4>Tool inventory search (untrusted descriptions)</h4>
-        <input name="mcp-servers-panel-search-mcp-tools"
-          type="search"
-          aria-label="Search MCP tools"
-          placeholder="Search tool names"
-          value={toolQuery}
-          onChange={(e) => setToolQuery(e.target.value)}
-        />
-        {matchingTools.length === 0 ? (
-          <p className="workspace-empty">No MCP tools match the query.</p>
-        ) : (
-          <ul className="workspace-history">
-            {matchingTools.map((m) => (
-              <li key={`${m.server}:${m.tool}`}>
-                <code>{m.tool}</code> ({m.server}, {m.scope}) — untrusted metadata
-              </li>
-            ))}
-          </ul>
-        )}
-      </div>
+      {inventory && effectiveList.some((s) => s.toolNames.length > 0) && (
+        <div className="workspace-section-sub">
+          <h4>Tool inventory search (untrusted descriptions)</h4>
+          <div className="workspace-toolbar">
+            <input name="mcp-servers-panel-search-mcp-tools"
+              type="search"
+              aria-label="Search MCP tools"
+              placeholder="Filter tools by name or server"
+              value={toolQuery}
+              onChange={(e) => setToolQuery(e.target.value)}
+            />
+          </div>
+          {matchingTools.length === 0 ? (
+            <p className="workspace-empty">No MCP tools match the query.</p>
+          ) : (
+            <ul className="workspace-history">
+              {matchingTools.map((m) => (
+                <li key={`${m.server}:${m.tool}`}>
+                  <code>{m.tool}</code> ({m.server}, {m.scope}) — untrusted metadata
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
 
       {auditLog.length > 0 && (
         <div className="workspace-section-sub">

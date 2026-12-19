@@ -157,46 +157,59 @@ export function OverviewPanel({
         <div className="workspace-card">
           <h3>Projects</h3>
           <strong>{metrics.projectsCount}</strong>
-          <button type="button" className="workspace-soft-action" onClick={() => onNavigate("projects")}>
-            View projects
-          </button>
+          <div className="ws-card-actions">
+            <button type="button" className="workspace-soft-action" onClick={() => onNavigate("projects")}>
+              View projects
+            </button>
+          </div>
         </div>
         <div className="workspace-card">
           <h3>Active sessions</h3>
           <strong>{metrics.activeSessionsCount}</strong>
-          <button type="button" className="workspace-soft-action" onClick={() => onNavigate("sessions")}>
-            View sessions
-          </button>
+          <div className="ws-card-actions">
+            <button type="button" className="workspace-soft-action" onClick={() => onNavigate("sessions")}>
+              View sessions
+            </button>
+          </div>
         </div>
         <div className="workspace-card">
           <h3>Pending approvals</h3>
           <strong>{metrics.pendingApprovalsCount}</strong>
-          <button type="button" className="workspace-soft-action" onClick={() => onNavigate("sessions")}>
-            Inspect approvals
-          </button>
+          <div className="ws-card-actions">
+            <button type="button" className="workspace-soft-action" onClick={() => onNavigate("sessions")}>
+              Inspect approvals
+            </button>
+          </div>
         </div>
         <div className="workspace-card">
           <h3>Scheduled work</h3>
           <strong>{metrics.scheduledTimersCount}</strong>
-          <button type="button" className="workspace-soft-action" onClick={() => onNavigate("scheduler")}>
-            View scheduler
-          </button>
+          <div className="ws-card-actions">
+            <button type="button" className="workspace-soft-action" onClick={() => onNavigate("scheduler")}>
+              View scheduler
+            </button>
+          </div>
         </div>
         <div className="workspace-card">
           <h3>Delegations</h3>
           <strong>{metrics.delegationsCount}</strong>
-          <button type="button" className="workspace-soft-action" onClick={() => onNavigate("delegations")}>
-            View delegations
-          </button>
+          <div className="ws-card-actions">
+            <button type="button" className="workspace-soft-action" onClick={() => onNavigate("delegations")}>
+              View delegations
+            </button>
+          </div>
         </div>
         <div className="workspace-card">
           <h3>Integrations</h3>
-          <button type="button" className="workspace-soft-action" onClick={() => onNavigate("providers")}>
-            Providers · {metrics.providerCount ?? "Unavailable"}
-          </button>
-          <button type="button" className="workspace-soft-action" onClick={() => onNavigate("mcp")}>
-            MCP servers · {metrics.mcpCount ?? "Unavailable"}
-          </button>
+          <strong>{metrics.providerCount !== null && metrics.mcpCount !== null ? metrics.providerCount + metrics.mcpCount : "—"}</strong>
+          <div className="ws-card-actions">
+            <button type="button" className="workspace-soft-action" onClick={() => onNavigate("providers")}>
+              Providers · {metrics.providerCount ?? "Unavailable"}
+            </button>
+            <button type="button" className="workspace-soft-action" onClick={() => onNavigate("mcp")}>
+              MCP servers · {metrics.mcpCount ?? "Unavailable"}
+            </button>
+          </div>
         </div>
       </div>
 

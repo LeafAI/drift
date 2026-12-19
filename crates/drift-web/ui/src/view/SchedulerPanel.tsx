@@ -364,12 +364,16 @@ export function SchedulerPanel({
             <div key={s.id} className="workspace-row">
               <div>
                 <strong>{s.name}</strong>
-                <div>
-                  <span>Status: {s.status}</span> · <span>Kind: {s.kind}</span> · <span>Expr: {s.expression}</span> · <span>TZ: {s.timezone}</span>
-                </div>
-                <div>
-                  <span>Next: {s.nextRunAt ?? "—"}</span> · <span>Last: {s.lastRunAt ?? "—"}</span> · <span>Retries: {s.retryCount ?? 0}</span>
-                </div>
+                <small>
+                  <span className="workspace-label">{s.status}</span> · Target:{" "}
+                  {s.targetMode === "project_new_session"
+                    ? (projects.find((p) => p.id === s.projectId)?.name ?? s.projectId ?? "Project")
+                    : (sessions.find((x) => x.id === s.sessionId)?.title || s.sessionId)} ·{" "}
+                  {s.kind} ({s.expression})
+                </small>
+                <small>
+                  Next run: {s.nextRunAt ?? "—"} ({s.timezone}) · Last run: {s.lastRunAt ?? "—"} · Retries: {s.retryCount ?? 0}
+                </small>
               </div>
               <div className="workspace-toolbar">
                 {s.targetMode === "session" && (
@@ -415,18 +419,25 @@ export function SchedulerPanel({
       )}
 
       <div className="workspace-section-sub">
-        <h4>Execution history ({history.length}) · Local preview</h4>
         {history.length === 0 ? (
-          <p className="workspace-empty">No recent executions recorded in this session.</p>
+          <details className="workspace-disclosure">
+            <summary>Execution history (0) · Local preview</summary>
+            <p className="workspace-empty">
+              No executions recorded yet. Create a schedule preview above or use Trigger now on a running timer to see execution events here.
+            </p>
+          </details>
         ) : (
-          <ul className="workspace-history">
-            {history.map((h) => (
-              <li key={h.id}>
-                <span>{h.timestamp}</span> — <strong>{h.outcome}</strong> (attempt {h.attempt})
-                {h.detail ? `: ${h.detail}` : ""}
-              </li>
-            ))}
-          </ul>
+          <>
+            <h4>Execution history ({history.length}) · Local preview</h4>
+            <ul className="workspace-history">
+              {history.map((h) => (
+                <li key={h.id}>
+                  <span>{h.timestamp}</span> — <strong>{h.outcome}</strong> (attempt {h.attempt})
+                  {h.detail ? `: ${h.detail}` : ""}
+                </li>
+              ))}
+            </ul>
+          </>
         )}
       </div>
     </div>
