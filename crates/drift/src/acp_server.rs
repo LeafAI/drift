@@ -2510,6 +2510,16 @@ impl AcpServer {
                                         .await;
                                         return Ok(());
                                     }
+                                    #[cfg(feature = "web")]
+                                    if crate::web_workspace::is_workspace_store_method(m) {
+                                        crate::web_workspace::handle_dispatch(
+                                            &state,
+                                            other,
+                                            &epoch,
+                                        )
+                                        .await;
+                                        return Ok(());
+                                    }
                                     if m == crate::workspace_files::WORKSPACE_LIST_DIR_METHOD
                                         || m == crate::workspace_files::WORKSPACE_READ_FILE_METHOD
                                         || m == crate::workspace_files::SESSION_PLAN_METHOD

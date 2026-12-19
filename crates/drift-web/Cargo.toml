@@ -10,6 +10,16 @@ build = "build.rs"
 
 [dependencies]
 drift-core = { path = "../drift-core" }
+# Owner-scoped workspace persistence (`store`). Only reaches a build through the
+# `web` feature of the `drift` binary; drift-core and a default CLI build carry none of it.
+turso = { version = "0.8.4", default-features = false }
+serde = { workspace = true }
+serde_json = { workspace = true }
+regex = "1"
+thiserror = { workspace = true }
+tokio = { workspace = true }
+uuid = { version = "1", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
 
 [build-dependencies]
 flate2 = "1"
@@ -21,3 +31,7 @@ default = []
 # it. Off by default so `cargo build --workspace` never needs bun; the `web`
 # feature of the `drift` binary turns it on.
 embed = []
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { workspace = true, features = ["test-util", "macros", "rt-multi-thread"] }

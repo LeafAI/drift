@@ -40,6 +40,8 @@ mod peer_slash;
 pub mod plugin_invoke;
 pub mod plugin_manager;
 pub mod projects;
+#[cfg(feature = "web")]
+pub mod web_workspace;
 mod prompt_queue;
 pub mod provider_set;
 #[cfg(test)]
