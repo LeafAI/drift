@@ -1,5 +1,5 @@
 import { Notice, PageAction } from "./WorkspaceUI";
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import type { ProjectRecord, ProviderListResult, WorkspaceInventory } from "../acp/client";
 import type { SessionSummary } from "../acp/types";
 import type { SessionDelegationGroup } from "../diff/session-tables";
@@ -46,7 +46,7 @@ export function computeOverviewMetrics(input: {
 
   const threshold = input.staleThresholdMs ?? 120_000;
   const stale = input.lastRefreshMs === null ? true : input.nowMs - input.lastRefreshMs > threshold;
-  const partialFailure = input.timerFailures > 0 || input.providers === null;
+  const partialFailure = input.timerFailures > 0 || input.providers === null || (input.sessions.length > 0 && input.inventory === null);
 
   return {
     projectsCount,
@@ -128,17 +128,25 @@ export function OverviewPanel({
   );
 
   const [failed, setFailed] = useState(false);
+  const refreshSeqRef = useRef(0);
   const triggerRefresh = async () => {
     if (!refreshSummary || refreshing) return;
+    const seq = ++refreshSeqRef.current;
     setRefreshing(true);
     setFailed(false);
     try {
       await refreshSummary();
-      setLastRefreshMs(Date.now());
+      if (refreshSeqRef.current === seq) {
+        setLastRefreshMs(Date.now());
+      }
     } catch {
-      setFailed(true);
+      if (refreshSeqRef.current === seq) {
+        setFailed(true);
+      }
     } finally {
-      setRefreshing(false);
+      if (refreshSeqRef.current === seq) {
+        setRefreshing(false);
+      }
     }
   };
 

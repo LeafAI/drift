@@ -124,9 +124,11 @@ export function DelegationsLifecyclePanel({
 
   const transitionStatus = (id: string, nextStatus: DelegationStatus, note: string) => {
     if (onTransitionDelegation) {
-      void onTransitionDelegation(id, nextStatus, note).catch((e) =>
-        recordAudit(`delegation.error id=${id} err=${e instanceof Error ? e.message : String(e)}`),
-      );
+      void onTransitionDelegation(id, nextStatus, note)
+        .then(() => recordAudit(`delegation.synced id=${id} status=${nextStatus}`))
+        .catch((e) =>
+          recordAudit(`delegation.error id=${id} err=${e instanceof Error ? e.message : String(e)}`),
+        );
     }
     const current = ensureInit();
     setRecords(current.map((r) => (r.id === id ? { ...r, status: nextStatus, resultSummary: note } : r)));
@@ -137,9 +139,11 @@ export function DelegationsLifecyclePanel({
     const current = ensureInit();
     const attempt = buildRetryAttempt(rec);
     if (onRetryDelegation) {
-      void onRetryDelegation(rec, attempt).catch((e) =>
-        recordAudit(`delegation.retry_error id=${rec.id} err=${e instanceof Error ? e.message : String(e)}`),
-      );
+      void onRetryDelegation(rec, attempt)
+        .then(() => recordAudit(`delegation.retry_synced parent=${rec.id} attempt=${attempt.attempt}`))
+        .catch((e) =>
+          recordAudit(`delegation.retry_error id=${rec.id} err=${e instanceof Error ? e.message : String(e)}`),
+        );
     }
     setRecords([attempt, ...current]);
     setConfirmRetryId(null);
@@ -164,9 +168,11 @@ export function DelegationsLifecyclePanel({
       timestamp: new Date().toISOString(),
     };
     if (onCreateDelegation) {
-      void onCreateDelegation(rec).catch((e) =>
-        recordAudit(`delegation.create_error id=${id} err=${e instanceof Error ? e.message : String(e)}`),
-      );
+      void onCreateDelegation(rec)
+        .then(() => recordAudit(`delegation.create_synced id=${id}`))
+        .catch((e) =>
+          recordAudit(`delegation.create_error id=${id} err=${e instanceof Error ? e.message : String(e)}`),
+        );
     }
     setRecords([rec, ...current]);
     setNewPrompt("");
