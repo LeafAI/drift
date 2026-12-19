@@ -3401,7 +3401,8 @@ impl AcpServer {
         state.connections.insert(session.id.0.clone(), epoch, connection.clone()).await;
 
         if let Some(ref pid) = validated_project_id {
-            if let Some(store) = session.store.as_ref() {
+            let sid = DriftSessionId(session.id.0.clone());
+            if let Some(store) = state.session_manager.session_store(&sid).await {
                 if let Ok(Some(mut meta)) = store.read_metadata() {
                     meta.project_id = Some(pid.clone());
                     let _ = store.write_metadata(&meta);
