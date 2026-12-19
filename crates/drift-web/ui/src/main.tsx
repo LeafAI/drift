@@ -20,8 +20,7 @@ const controller = new Controller({
   token,
   openSocket: openBrowserSocket,
   auth: browserAuthApi(),
-  // Empty: the server resolves it to its own working directory, which is the
-  // project a session on this server belongs to. A browser has no cwd of its own.
+  // A browser has no server-side project directory. New sessions must select one.
   cwd: "",
 });
 initTheme();

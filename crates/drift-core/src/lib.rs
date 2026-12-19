@@ -17,6 +17,7 @@ pub mod permissions;
 pub mod persistence;
 pub mod plan;
 pub mod policy;
+pub mod project;
 pub mod replay;
 pub mod session;
 pub mod storage;
@@ -36,6 +37,10 @@ pub use persistence::{
 };
 pub use plan::{PlanItem, PlanItemStatus, PlanOp};
 pub use policy::{PolicyError, PolicyFileError, WorkerPolicy};
+pub use project::{
+    CreateProjectInput, PROJECT_SCHEMA_VERSION, Project, ProjectError, ProjectStore,
+    UpdateProjectInput,
+};
 pub use replay::ProviderReplay;
 pub use session::{
     NudgeCondition, NudgeConfig, RunningWork, SCHEDULE_WAKEUP_KIND, Session, SessionManager,

@@ -10,6 +10,7 @@
 //! The transport sees only [`drift_core::web_app::WebApp`].
 
 pub mod site;
+pub mod store;
 
 #[cfg(feature = "embed")]
 pub mod embedded;

@@ -37,8 +37,16 @@ import { DiffPanel, useLedger } from "./DiffPanel";
 import { LoginView } from "./LoginView";
 import { Notices } from "./Notices";
 import { ProviderDialog } from "./ProviderDialog";
+import { ProjectCreateDialog } from "./ProjectCreateDialog";
+import { ProjectEditDialog } from "./ProjectEditDialog";
+import { ProjectConfigDialog } from "./ProjectConfigDialog";
+import { ProjectImportDialog } from "./ProjectImportDialog";
+import { ProjectFolderDialog } from "./ProjectFolderDialog";
 import { ResizeHandle } from "./ResizeHandle";
 import { Sidebar } from "./Sidebar";
+import { WorkspacePage } from "./WorkspacePage";
+import type { ProjectRecord } from "../acp/client";
+import { pageFromSearch, type NavPage } from "./navigation";
 
 function Banner({ controller }: { controller: Controller }) {
   const { status } = useStore(controller.store);
@@ -75,6 +83,22 @@ export function App({ controller }: { controller: Controller }) {
   // Keep the changes panel closed on page load, regardless of changed files.
   // Users can open it explicitly with either Changes control.
   const [desktopPanelOpen, setDesktopPanelOpen] = useState(false);
+  const [page, showPage] = useState<NavPage>(() =>
+    typeof window === "undefined" ? "chat" : pageFromSearch(window.location.search));
+  const setPage = (next: NavPage) => {
+    const url = new URL(window.location.href);
+    if (pageFromSearch(url.search) !== next) {
+      if (next === "chat") url.searchParams.delete("page");
+      else url.searchParams.set("page", next);
+      window.history.pushState(null, "", url);
+    }
+    showPage(next);
+  };
+  useEffect(() => {
+    const restore = () => { showPage(pageFromSearch(window.location.search)); setDrawer(null); };
+    window.addEventListener("popstate", restore);
+    return () => window.removeEventListener("popstate", restore);
+  }, []);
   const [drawer, setDrawer] = useState<"sessions" | "changes" | null>(null);
   const panelOpen = compact ? drawer === "changes" : desktopPanelOpen;
   const setPanelOpen = (open: boolean) => {
@@ -100,7 +124,57 @@ export function App({ controller }: { controller: Controller }) {
     };
   }, [speechSupported, speechEnabled]);
   const [providerModal, setProviderModal] = useState<"switch" | "create" | null>(null);
+  const [newFolderDialog, setNewFolderDialog] = useState<{ withProvider: boolean; initialPath?: string } | null>(null);
+  const [pendingNewFolder, setPendingNewFolder] = useState<string | null>(null);
+  const [createProjectDialog, setCreateProjectDialog] = useState<{ initialDirectory?: string } | null>(null);
+  const [editingProject, setEditingProject] = useState<ProjectRecord | null>(null);
+  const [importProjectsOpen, setImportProjectsOpen] = useState(false);
+  const [configuringProject, setConfiguringProject] = useState<ProjectRecord | null>(null);
+  const [registeredProjects, setRegisteredProjects] = useState<ProjectRecord[]>([]);
+  const [selectedProjectId, setSelectedProjectId] = useState<string | null>(() => {
+    try { return window.sessionStorage.getItem("drift.selectedProjectId"); } catch { return null; }
+  });
+  const [projectsLoading, setProjectsLoading] = useState(false);
+  const [projectsError, setProjectsError] = useState<string | null>(null);
+  const selectProject = (id: string | null) => {
+    setSelectedProjectId(id);
+    try {
+      if (id) window.sessionStorage.setItem("drift.selectedProjectId", id);
+      else window.sessionStorage.removeItem("drift.selectedProjectId");
+    } catch { /* ignore storage restrictions */ }
+  };
+  const refreshProjects = async () => {
+    setProjectsLoading(true);
+    setProjectsError(null);
+    try {
+      setRegisteredProjects(await controller.listProjects(true));
+    } catch (err) {
+      setProjectsError(err instanceof Error ? err.message : "Could not load projects.");
+    } finally {
+      setProjectsLoading(false);
+    }
+  };
+  useEffect(() => {
+    if (status.kind === "connected") void refreshProjects();
+  }, [status.kind]);
+  const beginNewSession = (initialPath?: string, withProvider = false) => {
+    setPendingNewFolder(null);
+    setNewFolderDialog({ withProvider, ...(initialPath ? { initialPath } : {}) });
+    if (compact) setDrawer(null);
+  };
   const [desktopSidebarOpen, setDesktopSidebarOpen] = useState(() => !loadSidebarCollapsed());
+  useEffect(() => {
+    if (status.kind === "login_required") {
+      setNewFolderDialog(null);
+      setPendingNewFolder(null);
+      setCreateProjectDialog(null);
+      setEditingProject(null);
+      setRegisteredProjects([]);
+      selectProject(null);
+      setProjectsError(null);
+      setProviderModal(null);
+    }
+  }, [status.kind]);
   const sidebarOpen = compact ? drawer === "sessions" : desktopSidebarOpen;
   const setSidebarOpen = (open: boolean) => {
     if (compact) {
@@ -176,7 +250,7 @@ export function App({ controller }: { controller: Controller }) {
   }
 
   return (
-    <div className={`app${session && panelOpen ? " with-panel" : ""}${!sidebarOpen ? " sidebar-collapsed" : ""}`}>
+    <div className={`app${session && panelOpen && page === "chat" ? " with-panel" : ""}${!sidebarOpen ? " sidebar-collapsed" : ""}`}>
       {/* While a decision is pending, nothing behind it can be clicked or typed into. */}
       <div ref={layerRef} className="layer" inert={approvals.length > 0}>
       {drawerOpen && (
@@ -187,11 +261,14 @@ export function App({ controller }: { controller: Controller }) {
       <Sidebar
         sessions={app.sessions}
         activeId={app.activeId}
+        page={page}
+        pendingApprovals={approvals.length}
+        onNavigate={(next) => { setPage(next); if (compact) setDrawer(null); }}
         theme={theme}
         onThemeChange={setTheme}
-        onSelect={(id) => { if (compact) setDrawer(null); void controller.select(id); }}
-        onNew={() => { if (compact) setDrawer(null); void controller.newSession(); }}
-        onNewWithProvider={() => { if (compact) setDrawer(null); setProviderModal("create"); }}
+        onSelect={(id) => { setPage("chat"); if (compact) setDrawer(null); void controller.select(id); }}
+        onNew={() => beginNewSession()}
+        onNewWithProvider={() => beginNewSession(undefined, true)}
         onDelete={(id) => { delete draftsRef.current[id]; void controller.remove(id); }}
         onSignOut={loginEnabled ? () => void controller.signOut() : undefined}
         onCollapse={() => setSidebarOpen(false)}
@@ -219,7 +296,7 @@ export function App({ controller }: { controller: Controller }) {
       />
       )}
       <main className="main" inert={drawerOpen}>
-        {!session && !sidebarOpen && (
+        {(page !== "chat" || !session) && !sidebarOpen && (
           <button
             type="button"
             className="sidebar-toggle empty-sidebar-toggle"
@@ -237,7 +314,107 @@ export function App({ controller }: { controller: Controller }) {
         )}
         <Banner controller={controller} />
         {error && <div className="banner error" role="alert">{error}</div>}
-        {!session && (
+        {page !== "chat" && (
+          <WorkspacePage
+            key={page}
+            page={page}
+            app={app}
+            providers={providers}
+            approvalsCount={approvals.length}
+            theme={theme}
+            onThemeChange={setTheme}
+            speechEnabled={speechEnabled}
+            speechSupported={speechSupported}
+            onSpeechChange={(next) => { setSpeechEnabled(next); saveSpeechEnabled(next); controller.setSpeechEnabled(next); }}
+            onNavigate={(next) => setPage(next)}
+            onOpenSession={(id) => { setPage("chat"); void controller.select(id); }}
+            onNewSession={(folder) => beginNewSession(folder)}
+            registeredProjects={registeredProjects}
+            onOpenCreateProject={(initialDirectory) => setCreateProjectDialog({ ...(initialDirectory ? { initialDirectory } : {}) })}
+            onOpenEditProject={(project) => setEditingProject(project)}
+            onOpenDiscoverProjects={() => setImportProjectsOpen(true)}
+            onConfigureProject={(project) => setConfiguringProject(project)}
+            onToggleArchiveProject={(project) => {
+              void controller
+                .updateProject(project.id, {
+                  archived: !project.archived,
+                  expectedRevision: project.revision,
+                })
+                .then((updated) => {
+                  setRegisteredProjects((prev) =>
+                    prev.map((p) => (p.id === updated.id ? updated : p)),
+                  );
+                })
+                .catch((err) => {
+                  setProjectsError(
+                    err instanceof Error ? err.message : "Could not update project archive state.",
+                  );
+                });
+            }}
+            selectedProjectId={selectedProjectId}
+            onSelectProject={selectProject}
+            projectDetailLoading={projectsLoading}
+            projectDetailError={projectsError}
+            onRetryProjectDetail={() => void refreshProjects()}
+            onDeleteSession={(id) => { delete draftsRef.current[id]; void controller.remove(id); }}
+            onOpenProviderDialog={() => { if (app.activeId) setProviderModal("switch"); else beginNewSession(undefined, true); }}
+            onSetMode={(id, mode) => void controller.setMode(id, mode)}
+            getScheduler={(id) => controller.getScheduler(id)}
+            onCreateSchedule={async (schedule) => {
+              await controller.createWorkspaceSchedule({
+                name: schedule.name,
+                targetMode: schedule.targetMode,
+                targetSessionId: schedule.targetMode === "session" ? schedule.sessionId : null,
+                projectId: schedule.projectId ?? null,
+                kind: schedule.kind,
+                expression: schedule.expression,
+                timezone: schedule.timezone,
+                nextRunAt: schedule.nextRunAt,
+                misfirePolicy: schedule.misfirePolicy,
+              });
+            }}
+            onUpdateSchedule={async (schedule, status) => {
+              const allowedStatus = status === "running" || status === "paused" || status === "cancelled" ? status : undefined;
+              await controller.updateWorkspaceSchedule({
+                id: schedule.id,
+                name: schedule.name,
+                expression: schedule.expression,
+                timezone: schedule.timezone,
+                status: allowedStatus,
+                nextRunAt: schedule.nextRunAt,
+                lastRunAt: schedule.lastRunAt,
+                misfirePolicy: schedule.misfirePolicy,
+              });
+            }}
+            onTriggerSchedule={async (schedule, occurrenceKey) => {
+              await controller.triggerWorkspaceSchedule(schedule.id, occurrenceKey);
+            }}
+            onCreateDelegation={async (record) => {
+              await controller.createWorkspaceDelegation({
+                requestId: record.id,
+                parentSessionId: record.parentSessionId,
+                targetSessionId: record.targetSessionId || null,
+                summary: record.prompt,
+              });
+            }}
+            onTransitionDelegation={async (id, nextStatus, note) => {
+              await controller.updateWorkspaceDelegationStatus({
+                id,
+                status: nextStatus,
+                summary: note,
+              });
+            }}
+            onRetryDelegation={async (prev, attempt) => {
+              await controller.retryWorkspaceDelegation(prev.id, attempt.id);
+            }}
+            refreshSummary={async () => {
+              await Promise.all([controller.refreshSessions(), controller.refreshProviders(app.activeId ?? undefined), refreshProjects()]);
+            }}
+            getHistory={ids => controller.delegationHistory(ids)}
+            getInventory={(id) => controller.getWorkspaceInventory(id)}
+          />
+        )}
+        {page === "chat" && !session && (
           <div className="empty-state">
             <span className="empty-icon" aria-hidden="true">🌊</span>
             <div className="empty-title">{t.appName}</div>
@@ -246,7 +423,7 @@ export function App({ controller }: { controller: Controller }) {
           </div>
         )}
         {session && (
-          <>
+          <div className="workspace-chat-view" hidden={page !== "chat"}>
             <header className="top">
               {!sidebarOpen && (
                 <button
@@ -300,7 +477,7 @@ export function App({ controller }: { controller: Controller }) {
               {session.modes && (
                 <label className="mode">
                   <span>{t.mode}</span>
-                  <select
+                  <select name="app-session-modes-current"
                     aria-label={t.mode}
                     value={session.modes.current}
                     onChange={(e) => void controller.setMode(session.id, e.target.value)}
@@ -399,7 +576,7 @@ export function App({ controller }: { controller: Controller }) {
                   busy={session.busy}
                   thinkingControl={session.thinkingLevel && (
                     <label className="composer-thinking">
-                      <select aria-label="Thinking level" value={session.thinkingLevel.currentValue}
+                      <select name="app-thinking-level" aria-label="Thinking level" value={session.thinkingLevel.currentValue}
                         disabled={!connected || session.busy} onChange={e => void controller.setThinkingLevel(session.id, e.target.value)}>
                         {session.thinkingLevel.options.map(value => <option key={value} value={value}>{value === "default" ? "Default" : value === "none" ? "Off" : value === "on" ? "On" : value === "xhigh" ? "Extra high" : value[0]!.toUpperCase() + value.slice(1)}</option>)}
                       </select>
@@ -445,15 +622,15 @@ export function App({ controller }: { controller: Controller }) {
                 {Array.from({ length: Math.max(0, gridCap - paneIds.length) }).map((_, i) => (
                   <div key={`empty-${i}`} className="session-pane empty">
                     <span>{t.emptyPaneHint}</span>
-                    <button type="button" onClick={() => void controller.newSession()}>+ {t.newSession}</button>
+                    <button type="button" onClick={() => beginNewSession()}>+ {t.newSession}</button>
                   </div>
                 ))}
               </div>
             )}
-          </>
+          </div>
         )}
       </main>
-      {session && panelOpen && (
+      {page === "chat" && session && panelOpen && (
         <DiffPanel
           key={session.id}
           session={session}
@@ -496,18 +673,96 @@ export function App({ controller }: { controller: Controller }) {
           onAnswer={(req, outcome) => controller.answerApproval(req, outcome)}
         />
       )}
+      {configuringProject && (
+        <ProjectConfigDialog
+          project={configuringProject}
+          availableProviders={providers?.providers.map((p) => p.name)}
+          onClose={() => setConfiguringProject(null)}
+          onSubmit={async (id, patch) => {
+            const updated = await controller.updateProject(id, patch);
+            setRegisteredProjects((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
+            return updated;
+          }}
+        />
+      )}
+      {importProjectsOpen && (
+        <ProjectImportDialog
+          onDiscover={() => controller.discoverProjects()}
+          onImport={(dirs) => controller.importProjects(dirs)}
+          onClose={() => setImportProjectsOpen(false)}
+          onImported={() => void refreshProjects()}
+        />
+      )}
+      {editingProject && (
+        <ProjectEditDialog
+          project={editingProject}
+          onClose={() => setEditingProject(null)}
+          onSubmit={async (id, patch) => {
+            const updated = await controller.updateProject(id, patch);
+            setRegisteredProjects((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
+            return updated;
+          }}
+        />
+      )}
+      {createProjectDialog && (
+        <ProjectCreateDialog
+          sessions={app.sessions}
+          allowServerWorkspace={loginEnabled === false}
+          listProjectDirs={(sessionId, path) => controller.listProjectDirs(sessionId, path)}
+          createProjectDir={(sessionId, path, name) => controller.createProjectDir(sessionId, path, name)}
+          initialDirectory={createProjectDialog.initialDirectory}
+          onClose={() => setCreateProjectDialog(null)}
+          onSubmitProject={async (input) => {
+            const created = await controller.createProject(input);
+            setRegisteredProjects((prev) => [created, ...prev.filter((p) => p.id !== created.id)]);
+            return created;
+          }}
+        />
+      )}
+      {newFolderDialog && (
+        <ProjectFolderDialog
+          sessions={app.sessions}
+          allowServerWorkspace={loginEnabled === false}
+          listProjectDirs={(sessionId, path) => controller.listProjectDirs(sessionId, path)}
+          createProjectDir={(sessionId, path, name) => controller.createProjectDir(sessionId, path, name)}
+          initialPath={newFolderDialog.initialPath}
+          withProvider={newFolderDialog.withProvider}
+          error={error}
+          onClose={() => setNewFolderDialog(null)}
+          onCreate={async (folder) => {
+            if (newFolderDialog.withProvider) {
+              setPendingNewFolder(folder);
+              setNewFolderDialog(null);
+              setProviderModal("create");
+              return true;
+            }
+            const created = await controller.newSession(undefined, folder);
+            if (created) {
+              setNewFolderDialog(null);
+              setPage("chat");
+              return true;
+            }
+            return false;
+          }}
+        />
+      )}
       {providerModal && (
         <ProviderDialog
           mode={providerModal}
           providers={providers}
           busy={providerModal === "switch" ? session?.busy : false}
-          onClose={() => setProviderModal(null)}
+          onClose={() => { setProviderModal(null); setPendingNewFolder(null); }}
           onSubmit={async (input) => {
             if (providerModal === "create") {
-              await controller.newSession(input);
-            } else if (session) {
-              await controller.setProvider(session.id, input);
+              if (!pendingNewFolder) return false;
+              const id = await controller.newSession(input, pendingNewFolder);
+              if (!id) return false;
+              setPendingNewFolder(null);
+              setPage("chat");
+              return true;
             }
+            if (session) return controller.setProvider(session.id, input);
+            return false;
           }}
         />
       )}
@@ -601,7 +856,7 @@ function SessionPane({
         busy={session.busy}
         thinkingControl={session.thinkingLevel && (
           <label className="composer-thinking">
-            <select
+            <select name="app-thinking-level-2"
               aria-label="Thinking level"
               value={session.thinkingLevel.currentValue}
               disabled={!connected || session.busy}

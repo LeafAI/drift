@@ -457,6 +457,27 @@ impl WebConfig {
             .is_some_and(|m| !m.is_empty());
         users || oauth
     }
+
+    /// True when the caller is allowed to view host-global resources such as
+    /// `~/.drift/mcp.yaml`, `~/.claude/skills/`, `~/.agents/skills/`, and host
+    /// peers. Unauthenticated local callers (`None`) are always host owners;
+    /// authenticated callers must be explicitly listed in
+    /// `web.auth.host_owners`.
+    pub fn is_host_owner(&self, owner: Option<&str>) -> bool {
+        let Some(owner) = owner else {
+            return true;
+        };
+        let Some(auth) = &self.auth else {
+            return false;
+        };
+        let needle = owner.trim();
+        if needle.is_empty() {
+            return false;
+        }
+        auth.get("host_owners").and_then(serde_yaml::Value::as_sequence).is_some_and(|list| {
+            list.iter().filter_map(serde_yaml::Value::as_str).any(|entry| entry.trim() == needle)
+        })
+    }
 }
 
 /// Opt-in safety policy. Defaults preserve historical permissive behavior.
@@ -1478,6 +1499,21 @@ mod tests {
             serde_yaml::from_str("web:\n  auth:\n    users:\n      alice: \"$argon2id$x\"\n")
                 .unwrap();
         assert!(cfg.web.auth_users_configured());
+    }
+
+    #[test]
+    fn web_config_is_host_owner_defaults_closed_and_matches_exact_entries() {
+        let empty: WebConfig = serde_yaml::from_str("{}").unwrap();
+        assert!(empty.is_host_owner(None));
+        assert!(!empty.is_host_owner(Some("alice")));
+
+        let configured: WebConfig =
+            serde_yaml::from_str("auth:\n  host_owners:\n    - alice\n    - \" bob \"\n").unwrap();
+        assert!(configured.is_host_owner(None));
+        assert!(configured.is_host_owner(Some("alice")));
+        assert!(configured.is_host_owner(Some("bob")));
+        assert!(!configured.is_host_owner(Some("charlie")));
+        assert!(!configured.is_host_owner(Some("")));
     }
 
     #[test]

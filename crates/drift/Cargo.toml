@@ -139,10 +139,10 @@ rpassword = { version = "7", optional = true }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console"], optional = true }
 
 [features]
-default = ["chat", "headless-browser", "web", "web-auth", "zulip"]
+default = ["chat"]
 # Interactive terminal chat mode (`drift chat`, and the default dispatch
 # when stdin is a terminal): a REPL built on `rustyline` for line editing.
-# Meaningless without a real TTY, so it's a separate, default-on feature --
+# Meaningless without a real TTY, so it is a separate feature (the only default one) --
 # a build embedded in something other than a terminal (e.g. driven purely
 # over ACP, or on a platform with no interactive terminal concept) can drop
 # it and the `rustyline` dependency it pulls in.
@@ -150,6 +150,7 @@ chat = ["dep:rustyline", "dep:windows-sys"]
 # `web_fetch`'s `headless: true` mode (launches a real Chrome/Chromium via
 # `drift-tools`'s `headless_chrome` dependency). See that crate's own
 # `headless-browser` feature doc for the rationale; this just forwards it.
+# Off by default; release packages enable it.
 headless-browser = ["drift-tools/headless-browser"]
 # Cookie-session login for the WebSocket transport: `web.auth.users` in
 # config.yaml, `POST /auth/login|logout`, and `drift auth hash-password`.
@@ -167,7 +168,7 @@ web = ["dep:drift-web"]
 multiuser = ["dep:drift-link", "dep:drift-confine"]
 # macOS window sensing and control tools (`window_list`, `window_tree`, `window_action`, `window_ocr`).
 mac = ["dep:drift-mac"]
-# Zulip bot bridge integration (`zulip:` in config.yaml). Enabled by default alongside `web` and `web-auth`.
+# Zulip bot bridge integration (`zulip:` in config.yaml). Off by default; release packages enable it.
 zulip = ["dep:drift-zulip"]
 
 [dev-dependencies]

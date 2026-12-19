@@ -79,13 +79,22 @@ const chunk = (sid: string, text: string) => ({ sessionId: sid, update: { sessio
 const SESSION = { sessionId: "s1", cwd: "/p", title: "First", updatedAt: "2026-10-08T00:00:00Z" };
 
 describe("connecting", () => {
-  test("new sessions default to an empty cwd, leaving the choice to the server", async () => {
+  test("browser sessions cannot start without an explicit project directory", async () => {
     const server = new FakeServer();
     const c = new Controller({ location: { protocol: "http:", host: "h:1", hash: "" }, token: null, openSocket: server.open, clock: new FakeClock() });
     c.start();
     await server.connect([]);
-    void c.newSession(); await tick();
-    expect(server.last.sent.find((m) => m.method === "session/new").params.cwd).toBe("");
+    expect(await c.newSession()).toBeNull();
+    expect(await c.newSession(undefined, "   ")).toBeNull();
+    expect(server.last.sent.filter((m) => m.method === "session/new")).toHaveLength(0);
+    expect(c.store.get().error).toContain("Select a project folder");
+    const pending = c.newSession(undefined, "/project/with spaces");
+    await tick();
+    expect(server.last.sent.find((m) => m.method === "session/new")?.params.cwd).toBe("/project/with spaces");
+    server.answer(server.last, "session/new", { sessionId: "n2" });
+    await tick();
+    server.answer(server.last, "session/list", { sessions: [{ sessionId: "n2", cwd: "/project/with spaces", title: "ACP Session" }] });
+    expect(await pending).toBe("n2");
   });
 
   test("opens the socket at /acp on the page's host, carrying the token if there is one", () => {
@@ -959,6 +968,51 @@ describe("session polling", () => {
     expect(state().app.openOrder).toEqual([]);
     expect(state().app.sessions.map(s => s.id)).toEqual(["s1"]);
     expect(server.last.sent.some(m => m.method === "session/close")).toBe(false);
+  });
+
+  test("remote close falls back to neighbor tab and ignores late session/load replies", async () => {
+    const { c, server, clock, state } = rig();
+    const s1 = { ...active, sessionId: "s1", title: "One", updatedAt: "2026-10-03T00:00:00Z" };
+    const s2 = { ...active, sessionId: "s2", title: "Two", updatedAt: "2026-10-02T00:00:00Z" };
+    const s3 = { ...active, sessionId: "s3", title: "Three", updatedAt: "2026-10-01T00:00:00Z" };
+    c.start();
+    await server.connect([s1, s2, s3]);
+    const loads = server.last.sent.filter(m => m.method === "session/load");
+    expect(loads.map(m => m.params.sessionId)).toEqual(["s1", "s2", "s3"]);
+    const s2Load = loads.find(m => m.params.sessionId === "s2")!;
+
+    // Answer s1 and s3, leaving s2's load in flight.
+    for (const m of loads.filter(m => m.params.sessionId !== "s2")) {
+      server.last.handlers.onMessage(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: {} }));
+    }
+    await tick();
+
+    c.select("s2");
+    expect(state().app.activeId).toBe("s2");
+    expect(state().app.openOrder).toEqual(["s1", "s2", "s3"]);
+
+    // Remote poll marks s2 inactive while its session/load is still pending.
+    clock.advance(10_000);
+    await tick();
+    server.answer(server.last, "session/list", {
+      sessions: [
+        s1,
+        { ...s2, _meta: { active: false } },
+        s3,
+      ],
+    });
+    await tick();
+
+    expect(state().app.openOrder).toEqual(["s1", "s3"]);
+    expect(state().app.activeId).toBe("s3");
+
+    // Late session/load reply for s2 must not reopen s2 or steal activeId.
+    server.last.handlers.onMessage(JSON.stringify({ jsonrpc: "2.0", id: s2Load.id, result: {} }));
+    await tick();
+
+    expect(state().app.openOrder).toEqual(["s1", "s3"]);
+    expect(state().app.activeId).toBe("s3");
+    expect(state().app.open.s2).toBeUndefined();
   });
 
   test("reconnect restores each live tab once and preserves the selected tab", async () => {
