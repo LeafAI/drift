@@ -272,7 +272,7 @@ export function SchedulerPanel({
               aria-pressed={statusFilter === st}
               onClick={() => setStatusFilter(st)}
             >
-              {st[0].toUpperCase() + st.slice(1)}
+              {(st[0] ?? "").toUpperCase() + st.slice(1)}
             </button>
           ))}
         </div>

@@ -246,7 +246,7 @@ export function WorkspacePage(props: Props) {
         loading={loading}
         failures={failures}
         onOpenSession={onOpenSession}
-        onRefresh={() => setTick((t) => t + 1)}
+        onRefresh={() => onOpenSession(app.activeId ?? app.sessions[0]?.id ?? "")}
       />
     </Section>}
     {page === "delegations" && <>
