@@ -39,6 +39,8 @@ import { Notices } from "./Notices";
 import { ProviderDialog } from "./ProviderDialog";
 import { ResizeHandle } from "./ResizeHandle";
 import { Sidebar } from "./Sidebar";
+import { WorkspacePage } from "./WorkspacePage";
+import type { NavPage } from "./navigation";
 
 function Banner({ controller }: { controller: Controller }) {
   const { status } = useStore(controller.store);
@@ -75,6 +77,7 @@ export function App({ controller }: { controller: Controller }) {
   // Keep the changes panel closed on page load, regardless of changed files.
   // Users can open it explicitly with either Changes control.
   const [desktopPanelOpen, setDesktopPanelOpen] = useState(false);
+  const [page, setPage] = useState<NavPage>("chat");
   const [drawer, setDrawer] = useState<"sessions" | "changes" | null>(null);
   const panelOpen = compact ? drawer === "changes" : desktopPanelOpen;
   const setPanelOpen = (open: boolean) => {
@@ -176,7 +179,7 @@ export function App({ controller }: { controller: Controller }) {
   }
 
   return (
-    <div className={`app${session && panelOpen ? " with-panel" : ""}${!sidebarOpen ? " sidebar-collapsed" : ""}`}>
+    <div className={`app${session && panelOpen && page === "chat" ? " with-panel" : ""}${!sidebarOpen ? " sidebar-collapsed" : ""}`}>
       {/* While a decision is pending, nothing behind it can be clicked or typed into. */}
       <div ref={layerRef} className="layer" inert={approvals.length > 0}>
       {drawerOpen && (
@@ -187,11 +190,14 @@ export function App({ controller }: { controller: Controller }) {
       <Sidebar
         sessions={app.sessions}
         activeId={app.activeId}
+        page={page}
+        pendingApprovals={approvals.length}
+        onNavigate={(next) => { setPage(next); if (compact) setDrawer(null); }}
         theme={theme}
         onThemeChange={setTheme}
-        onSelect={(id) => { if (compact) setDrawer(null); void controller.select(id); }}
-        onNew={() => { if (compact) setDrawer(null); void controller.newSession(); }}
-        onNewWithProvider={() => { if (compact) setDrawer(null); setProviderModal("create"); }}
+        onSelect={(id) => { setPage("chat"); if (compact) setDrawer(null); void controller.select(id); }}
+        onNew={() => { setPage("chat"); if (compact) setDrawer(null); void controller.newSession(); }}
+        onNewWithProvider={() => { setPage("chat"); if (compact) setDrawer(null); setProviderModal("create"); }}
         onDelete={(id) => { delete draftsRef.current[id]; void controller.remove(id); }}
         onSignOut={loginEnabled ? () => void controller.signOut() : undefined}
         onCollapse={() => setSidebarOpen(false)}
@@ -219,7 +225,7 @@ export function App({ controller }: { controller: Controller }) {
       />
       )}
       <main className="main" inert={drawerOpen}>
-        {!session && !sidebarOpen && (
+        {(page !== "chat" || !session) && !sidebarOpen && (
           <button
             type="button"
             className="sidebar-toggle empty-sidebar-toggle"
@@ -237,7 +243,27 @@ export function App({ controller }: { controller: Controller }) {
         )}
         <Banner controller={controller} />
         {error && <div className="banner error" role="alert">{error}</div>}
-        {!session && (
+        {page !== "chat" && (
+          <WorkspacePage
+            key={page}
+            page={page}
+            app={app}
+            providers={providers}
+            approvalsCount={approvals.length}
+            theme={theme}
+            onThemeChange={setTheme}
+            speechEnabled={speechEnabled}
+            speechSupported={speechSupported}
+            onSpeechChange={(next) => { setSpeechEnabled(next); saveSpeechEnabled(next); controller.setSpeechEnabled(next); }}
+            onOpenSession={(id) => { setPage("chat"); void controller.select(id); }}
+            onNewSession={() => { setPage("chat"); void controller.newSession(); }}
+            onDeleteSession={(id) => { delete draftsRef.current[id]; void controller.remove(id); }}
+            onOpenProviderDialog={() => setProviderModal(app.activeId ? "switch" : "create")}
+            onSetMode={(id, mode) => void controller.setMode(id, mode)}
+            getScheduler={(id) => controller.getScheduler(id)}
+          />
+        )}
+        {page === "chat" && !session && (
           <div className="empty-state">
             <span className="empty-icon" aria-hidden="true">🌊</span>
             <div className="empty-title">{t.appName}</div>
@@ -246,7 +272,7 @@ export function App({ controller }: { controller: Controller }) {
           </div>
         )}
         {session && (
-          <>
+          <div className="workspace-chat-view" hidden={page !== "chat"}>
             <header className="top">
               {!sidebarOpen && (
                 <button
@@ -450,10 +476,10 @@ export function App({ controller }: { controller: Controller }) {
                 ))}
               </div>
             )}
-          </>
+          </div>
         )}
       </main>
-      {session && panelOpen && (
+      {page === "chat" && session && panelOpen && (
         <DiffPanel
           key={session.id}
           session={session}
@@ -505,6 +531,7 @@ export function App({ controller }: { controller: Controller }) {
           onSubmit={async (input) => {
             if (providerModal === "create") {
               await controller.newSession(input);
+              setPage("chat");
             } else if (session) {
               await controller.setProvider(session.id, input);
             }

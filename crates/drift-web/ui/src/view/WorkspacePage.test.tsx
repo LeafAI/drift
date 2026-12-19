@@ -1,0 +1,73 @@
+import { describe, expect, test } from "bun:test";
+import { renderToStaticMarkup } from "react-dom/server";
+import type { SessionSummary } from "../acp/types";
+import { newSession, type AppState } from "../store/model";
+import { emptyApp } from "../store/model";
+import { primaryNavigation, workspaceNavigation, pageTitle } from "./navigation";
+import { projectGroups, WorkspacePage } from "./WorkspacePage";
+
+const sessions: SessionSummary[] = [
+  { id: "s1", title: "Release", cwd: "/src/drift", updatedAt: "2026-12-19T12:00:00Z", active: true },
+  { id: "s2", title: "Docs", cwd: "/src/drift", updatedAt: "2026-12-18T11:00:00Z", active: false },
+  { id: "s3", title: "Service", cwd: "/srv/api", updatedAt: "2026-12-17T10:00:00Z", active: true },
+];
+const app: AppState = { ...emptyApp, sessions, activeId: "s1", open: { s1: newSession("s1", "Release") }, openOrder: ["s1"] };
+function page(id: Parameters<typeof WorkspacePage>[0]["page"]) {
+  return renderToStaticMarkup(<WorkspacePage page={id} app={app} approvalsCount={2} providers={null}
+    theme="dark" onThemeChange={() => {}} speechEnabled={false} speechSupported={true}
+    onSpeechChange={() => {}} onOpenSession={() => {}} onNewSession={() => {}}
+    onDeleteSession={() => {}} onOpenProviderDialog={() => {}}
+    onSetMode={() => {}} getScheduler={async () => []} />);
+}
+
+describe("global workspace pages", () => {
+  test("all menu IDs are distinct and have headings", () => {
+    const items = [...primaryNavigation, ...workspaceNavigation];
+    expect(new Set(items.map((item) => item.id)).size).toBe(items.length);
+    for (const item of items) {
+      const html = page(item.id);
+      expect(html).toContain(`data-page="${item.id}"`);
+      expect(html).toContain(pageTitle(item.id).replaceAll("&", "&amp;"));
+      expect(html).toContain("New session");
+    }
+    expect(page("settings")).toContain('aria-label="Theme preference"');
+  });
+  test("overview displays real available sessions and pending approvals", () => {
+    const html = page("overview");
+    expect(html).toContain("Pending approvals");
+    expect(html).toContain("Action needed");
+    expect(html).toContain("Release");
+    expect(html).toContain("Docs");
+    expect(html).toContain("Upcoming timers");
+    expect(html).toContain("No delegations in loaded sessions");
+  });
+  test("sessions include actionable rows and filters", () => {
+    const html = page("sessions");
+    expect(html).toContain('aria-label="Search all sessions"');
+    expect(html).toContain('aria-pressed="true"');
+    expect(html).toContain("/srv/api");
+    expect(html).toContain('aria-label="Delete Release"');
+  });
+  test("projects group by the exact working directory without duplicate sessions", () => {
+    const projects = projectGroups(sessions);
+    expect(projects).toHaveLength(2);
+    expect(projects[0]!.path).toBe("/src/drift");
+    expect(projects[0]!.items.map((s) => s.id)).toEqual(["s1", "s2"]);
+    const html = page("projects");
+    expect(html).toContain("/src/drift");
+    expect(html).toContain("/srv/api");
+  });
+  test("unavailable inventories do not fabricate peer, skills or MCP data", () => {
+    expect(page("skills")).toContain("not exposed to Drift Web yet");
+    expect(page("mcp")).toContain("not yet exposed through the Web API");
+    expect(page("agents")).toContain("does not expose a global peer inventory");
+  });
+  test("settings preserve theme controls without hardcoded credential data", () => {
+    const html = page("settings");
+    expect(html).toContain("Appearance");
+    expect(html).toContain("Speak assistant responses");
+    expect(html).toContain('aria-label="Theme preference"');
+    expect(html).toContain('aria-pressed="true"');
+    expect(html).not.toContain("api_key");
+  });
+});
