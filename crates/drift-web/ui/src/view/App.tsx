@@ -38,6 +38,7 @@ import { LoginView } from "./LoginView";
 import { Notices } from "./Notices";
 import { ProviderDialog } from "./ProviderDialog";
 import { ProjectCreateDialog } from "./ProjectCreateDialog";
+import { ProjectEditDialog } from "./ProjectEditDialog";
 import { ProjectFolderDialog } from "./ProjectFolderDialog";
 import { ResizeHandle } from "./ResizeHandle";
 import { Sidebar } from "./Sidebar";
@@ -109,6 +110,7 @@ export function App({ controller }: { controller: Controller }) {
   const [newFolderDialog, setNewFolderDialog] = useState<{ withProvider: boolean; initialPath?: string } | null>(null);
   const [pendingNewFolder, setPendingNewFolder] = useState<string | null>(null);
   const [createProjectDialog, setCreateProjectDialog] = useState<{ initialDirectory?: string } | null>(null);
+  const [editingProject, setEditingProject] = useState<ProjectRecord | null>(null);
   const [registeredProjects, setRegisteredProjects] = useState<ProjectRecord[]>([]);
   const beginNewSession = (initialPath?: string, withProvider = false) => {
     setPendingNewFolder(null);
@@ -121,6 +123,7 @@ export function App({ controller }: { controller: Controller }) {
       setNewFolderDialog(null);
       setPendingNewFolder(null);
       setCreateProjectDialog(null);
+      setEditingProject(null);
       setRegisteredProjects([]);
       setProviderModal(null);
     }
@@ -278,6 +281,9 @@ export function App({ controller }: { controller: Controller }) {
             onSpeechChange={(next) => { setSpeechEnabled(next); saveSpeechEnabled(next); controller.setSpeechEnabled(next); }}
             onOpenSession={(id) => { setPage("chat"); void controller.select(id); }}
             onNewSession={(folder) => beginNewSession(folder)}
+            registeredProjects={registeredProjects}
+            onOpenCreateProject={(initialDirectory) => setCreateProjectDialog({ ...(initialDirectory ? { initialDirectory } : {}) })}
+            onOpenEditProject={(project) => setEditingProject(project)}
             onDeleteSession={(id) => { delete draftsRef.current[id]; void controller.remove(id); }}
             onOpenProviderDialog={() => { if (app.activeId) setProviderModal("switch"); else beginNewSession(undefined, true); }}
             onSetMode={(id, mode) => void controller.setMode(id, mode)}
@@ -542,6 +548,17 @@ export function App({ controller }: { controller: Controller }) {
           request={approvals[0].request}
           waiting={approvals.length - 1}
           onAnswer={(req, outcome) => controller.answerApproval(req, outcome)}
+        />
+      )}
+      {editingProject && (
+        <ProjectEditDialog
+          project={editingProject}
+          onClose={() => setEditingProject(null)}
+          onSubmit={async (id, patch) => {
+            const updated = await controller.updateProject(id, patch);
+            setRegisteredProjects((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
+            return updated;
+          }}
         />
       )}
       {createProjectDialog && (

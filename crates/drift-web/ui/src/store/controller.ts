@@ -796,6 +796,13 @@ export class Controller {
     return this.requireClient().createProject(input);
   }
 
+  async updateProject(
+    id: string,
+    patch: { name?: string; description?: string; archived?: boolean; expectedRevision?: number },
+  ): Promise<import("../acp/client").ProjectRecord> {
+    return this.requireClient().updateProject(id, patch);
+  }
+
   async createProjectDir(sessionId: string | null, path: string, name: string): Promise<{root:string;path:string}> {
     return this.requireClient().createProjectDir(sessionId, path, name);
   }

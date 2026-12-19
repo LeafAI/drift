@@ -246,6 +246,7 @@ describe("project registry response parsing", () => {
       createdAt: "2026-12-19T00:00:00Z",
       updatedAt: "2026-12-19T01:00:00Z",
       archived: false,
+      revision: 3,
       secret: "SHOULD_NOT_LEAK",
     });
     expect(parsed).toEqual({
@@ -257,6 +258,7 @@ describe("project registry response parsing", () => {
       createdAt: "2026-12-19T00:00:00Z",
       updatedAt: "2026-12-19T01:00:00Z",
       archived: false,
+      revision: 3,
     });
     expect(JSON.stringify(parsed)).not.toContain("SECRET");
   });

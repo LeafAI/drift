@@ -18,7 +18,7 @@ describe("ProjectCreateDialog", () => {
           name: "Drift",
           canonicalDir: "/projects/drift",
           description: "",
-          archived: false,
+          archived: false, revision: 1,
           createdAt: "",
           updatedAt: "",
         })}
@@ -49,7 +49,7 @@ describe("ProjectCreateDialog", () => {
           name: "Drift",
           canonicalDir: "/private",
           description: "",
-          archived: false,
+          archived: false, revision: 1,
           createdAt: "",
           updatedAt: "",
         })}

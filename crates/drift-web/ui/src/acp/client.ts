@@ -120,6 +120,7 @@ export interface ProjectRecord {
   readonly updatedAt: string;
   readonly archived: boolean;
   readonly archivedAt?: string;
+  readonly revision: number;
 }
 
 export function parseProjectRecord(value: unknown): ProjectRecord {
@@ -143,6 +144,10 @@ export function parseProjectRecord(value: unknown): ProjectRecord {
     updatedAt: value.updatedAt,
     archived: value.archived === true,
     ...(typeof value.archivedAt === "string" ? { archivedAt: value.archivedAt } : {}),
+    revision:
+      typeof value.revision === "number" && Number.isInteger(value.revision) && value.revision >= 1
+        ? value.revision
+        : 1,
   };
 }
 
@@ -427,7 +432,7 @@ export class AcpClient {
 
   async updateProject(
     id: string,
-    patch: { name?: string; description?: string; archived?: boolean },
+    patch: { name?: string; description?: string; archived?: boolean; expectedRevision?: number },
   ): Promise<ProjectRecord> {
     const response = await this.rpc.request("project/update", { id, ...patch });
     if (!isRecord(response)) throw new Error("malformed project/update response");
