@@ -7,6 +7,7 @@ import type { AppState } from "../store/model";
 import { DelegationsPanel } from "./DelegationsPanel";
 import { PeersPanel } from "./PeersPanel";
 import { McpServersPanel } from "./McpServersPanel";
+import { SkillsPanel } from "./SkillsPanel";
 import { ProjectDetailView } from "./ProjectDetailView";
 import { SchedulerPanel } from "./SchedulerPanel";
 import { pageTitle, type NavPage } from "./navigation";
@@ -356,12 +357,12 @@ export function WorkspacePage(props: Props) {
       />
     </Section>}
     {page === "skills" && <Section title="Discovered skills" note={inventory ? `${inventory.skills.length} available` : "Local / plugins"}>
-      <p className="workspace-description">Installed skills discovered from Drift's real local and plugin search paths. Skill content is not returned over this API.</p>
-      {inventory?.skills.map((skill, i) => <div className="workspace-integration-row" key={`${skill.source}/${skill.name}/${i}`}>
-        <div className="workspace-integration-main"><strong>{skill.name}</strong><small>{skill.source === "local" ? "Workspace or home" : `Plugin: ${skill.source}`}</small></div>
-        <span className="workspace-label">Available</span>
-      </div>)}
-      {!inventory?.skills.length && <p className="workspace-empty">{inventoryHint}</p>}
+      <SkillsPanel
+        inventory={inventory}
+        loading={inventoryLoading}
+        error={inventoryError}
+        onRefresh={() => onOpenSession(app.activeId ?? app.sessions[0]?.id ?? "")}
+      />
     </Section>}
     {page === "mcp" && <Section title="MCP servers and tools" note={inventory ? `${inventory.mcpServers.length} servers` : "MCP"}>
       <McpServersPanel
