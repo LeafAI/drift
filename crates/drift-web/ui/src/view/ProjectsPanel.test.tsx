@@ -5,12 +5,12 @@ describe("ProjectsPanel merging, archive filtering, and path validation", () => 
   test("merges registered projects with session folders and filters archived entries", () => {
     const rows = buildProjectRows(
       [
-        { id: "p1", name: "Drift", path: "/src/drift", archived: false },
-        { id: "p2", name: "Old", path: "/src/old", archived: true },
+        { id: "p1", name: "Drift", canonicalDir: "/src/drift", description: "", archived: false, createdAt: "2026-12-01T00:00:00Z", updatedAt: "2026-12-01T00:00:00Z", revision: 1 },
+        { id: "p2", name: "Old", canonicalDir: "/src/old", description: "", archived: true, createdAt: "2026-12-01T00:00:00Z", updatedAt: "2026-12-01T00:00:00Z", revision: 1 },
       ],
       [
-        { path: "/src/drift", items: [{ id: "s1", title: "One", active: true, cwd: "/src/drift" }] },
-        { path: "/src/scratch", items: [{ id: "s2", title: "Two", active: false, cwd: "/src/scratch" }] },
+        { path: "/src/drift", items: [{ id: "s1", title: "One", active: true, cwd: "/src/drift", updatedAt: "2026-12-19T00:00:00Z" }] },
+        { path: "/src/scratch", items: [{ id: "s2", title: "Two", active: false, cwd: "/src/scratch", updatedAt: "2026-12-18T00:00:00Z" }] },
       ],
       false,
     );

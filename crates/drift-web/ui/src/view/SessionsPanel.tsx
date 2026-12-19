@@ -43,6 +43,7 @@ export function filterAndSortSessions(
   });
 
   const sorted = [...filtered];
+  void opts.archivedIds;
   if (opts.sortKey === "title") {
     sorted.sort((a, b) =>
       (opts.customTitles[a.id] ?? a.title).localeCompare(opts.customTitles[b.id] ?? b.title),
@@ -50,7 +51,7 @@ export function filterAndSortSessions(
   } else if (opts.sortKey === "status") {
     sorted.sort((a, b) => Number(b.active) - Number(a.active));
   } else {
-    sorted.sort((a, b) => (b.lastActivity ?? "").localeCompare(a.lastActivity ?? ""));
+    sorted.sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
   }
   return sorted;
 }
@@ -181,7 +182,7 @@ export function SessionsPanel({
               aria-pressed={statusFilter === st}
               onClick={() => { setStatusFilter(st); setPage(1); }}
             >
-              {st[0].toUpperCase() + st.slice(1)}
+              {(st[0] ?? "").toUpperCase() + st.slice(1)}
             </button>
           ))}
         </div>
@@ -242,6 +243,7 @@ export function SessionsPanel({
       ) : (
         <div className="workspace-list">
           {pageRows.map((s) => {
+            if (!s) return null;
             const isArchived = archivedIds.has(s.id);
             const title = customTitles[s.id] ?? s.title;
             const overrideModel = providerOverrides[s.id];
@@ -271,7 +273,7 @@ export function SessionsPanel({
                       </button>
                     </span>
                   ) : (
-                    <button type="button" className="workspace-session-open" onClick={() => onOpenSession(s.id)}>
+                    <button type="button" className="workspace-session-open" onClick={() => onOpenSession(s ? s.id : "")}>
                       <strong>{title}</strong>
                       <small>
                         {s.active ? "runtime active" : "historical"} ·{" "}
@@ -284,7 +286,7 @@ export function SessionsPanel({
                   {activeId === s.id && <span className="workspace-label">Selected</span>}
                 </div>
                 <div className="workspace-session-actions">
-                  <button type="button" className="workspace-soft-action" onClick={() => onOpenSession(s.id)}>
+                  <button type="button" className="workspace-soft-action" onClick={() => onOpenSession(s ? s.id : "")}>
                     Resume
                   </button>
                   <button

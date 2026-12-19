@@ -28,6 +28,8 @@ interface Props {
   speechEnabled: boolean;
   speechSupported: boolean;
   onSpeechChange(enabled: boolean): void;
+  onNavigate(page: NavPage): void;
+  onNavigate(page: NavPage): void;
   onOpenSession(id: string): void;
   onNewSession(folder?: string): void;
   registeredProjects?: readonly ProjectRecord[];
@@ -226,10 +228,10 @@ export function WorkspacePage(props: Props) {
       delegations={delegations}
       providers={providers}
       inventory={inventory}
-      pendingApprovalsCount={Object.values(app.open).reduce((n, s) => n + s.pendingApprovals.length, 0)}
-      scheduledTimersCount={timers.groups.reduce((n, g) => n + g.timers.length, 0)}
-      timerFailures={timers.failures}
-      onNavigate={onNavigate}
+      pendingApprovalsCount={props.approvalsCount}
+      scheduledTimersCount={timerCount}
+      timerFailures={failures}
+      onNavigate={props.onNavigate}
       onOpenSession={onOpenSession}
       onNewSession={onNewSession}
     />}

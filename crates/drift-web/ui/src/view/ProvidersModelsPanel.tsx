@@ -272,7 +272,7 @@ export function ProvidersModelsPanel({
               aria-pressed={sourceFilter === src}
               onClick={() => setSourceFilter(src)}
             >
-              {src[0].toUpperCase() + src.slice(1)}
+              {(src[0] ?? "").toUpperCase() + src.slice(1)}
             </button>
           ))}
         </div>

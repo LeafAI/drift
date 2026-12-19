@@ -38,7 +38,7 @@ export function computeOverviewMetrics(input: {
   const providers = input.providers?.providers ?? [];
   const mcpCount = input.inventory?.mcpServers.length ?? 0;
   const totalIntegrations = providers.length + mcpCount;
-  const healthyProviders = providers.filter((p) => p.configured).length;
+  const healthyProviders = providers.filter((p) => Boolean(p.model)).length;
   const healthyIntegrations = healthyProviders + mcpCount;
 
   const threshold = input.staleThresholdMs ?? 120_000;

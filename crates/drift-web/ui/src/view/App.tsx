@@ -311,6 +311,7 @@ export function App({ controller }: { controller: Controller }) {
             speechEnabled={speechEnabled}
             speechSupported={speechSupported}
             onSpeechChange={(next) => { setSpeechEnabled(next); saveSpeechEnabled(next); controller.setSpeechEnabled(next); }}
+            onNavigate={(next) => setPage(next)}
             onOpenSession={(id) => { setPage("chat"); void controller.select(id); }}
             onNewSession={(folder) => beginNewSession(folder)}
             registeredProjects={registeredProjects}

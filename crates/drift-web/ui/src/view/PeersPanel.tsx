@@ -266,7 +266,7 @@ export function PeersPanel({ inventory, loading, error, onRefresh }: Props) {
               aria-pressed={stateFilter === st}
               onClick={() => setStateFilter(st)}
             >
-              {st[0].toUpperCase() + st.slice(1)}
+              {(st[0] ?? "").toUpperCase() + st.slice(1)}
             </button>
           ))}
         </div>

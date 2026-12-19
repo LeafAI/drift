@@ -22,12 +22,12 @@ export function buildProjectRows(
 
   for (const reg of registeredProjects) {
     if (!includeArchived && reg.archived) continue;
-    const matched = sessionGroups.find((g) => g.path === reg.path);
+    const matched = sessionGroups.find((g) => g.path === reg.canonicalDir);
     const items = matched?.items ?? [];
-    byPath.set(reg.path, {
+    byPath.set(reg.canonicalDir, {
       id: reg.id,
-      name: reg.name || reg.path,
-      path: reg.path,
+      name: reg.name || reg.canonicalDir,
+      path: reg.canonicalDir,
       archived: Boolean(reg.archived),
       registered: true,
       sessionCount: items.length,

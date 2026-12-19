@@ -83,7 +83,7 @@ interface Props {
   speechSupported: boolean;
   speechEnabled: boolean;
   onSpeechChange(enabled: boolean): void;
-  currentSession: SessionSummary | null;
+  currentSession: { id: string; title: string; busy: boolean; modes: { current: string; available: readonly { id: string; name: string }[] } | null } | null | undefined;
   onSetMode(sessionId: string, modeId: string): void;
   isAdmin?: boolean;
 }

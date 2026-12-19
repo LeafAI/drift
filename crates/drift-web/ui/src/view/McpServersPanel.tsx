@@ -283,7 +283,7 @@ export function McpServersPanel({
               aria-pressed={scopeFilter === sc}
               onClick={() => setScopeFilter(sc)}
             >
-              {sc[0].toUpperCase() + sc.slice(1)}
+              {(sc[0] ?? "").toUpperCase() + sc.slice(1)}
             </button>
           ))}
         </div>

@@ -3,8 +3,8 @@ import type { SessionSummary } from "../acp/types";
 import { applyBulkArchive, filterAndSortSessions } from "./SessionsPanel";
 
 const sample: SessionSummary[] = [
-  { id: "s1", title: "Alpha", active: true, cwd: "/proj/a", lastActivity: "2026-12-19T10:00:00Z" },
-  { id: "s2", title: "Beta", active: false, cwd: "/proj/b", lastActivity: "2026-12-18T10:00:00Z" },
+  { id: "s1", title: "Alpha", active: true, cwd: "/proj/a", updatedAt: "2026-12-19T00:00:00Z" },
+  { id: "s2", title: "Beta", active: false, cwd: "/proj/b", updatedAt: "2026-12-18T00:00:00Z" },
 ];
 
 describe("SessionsPanel filtering, sorting, and cross-owner bulk archive", () => {
