@@ -1,3 +1,5 @@
+@import "./workspace.css";
+
 :root {
   color-scheme: light dark;
   --bg: #ffffff;
@@ -791,8 +793,6 @@ body.resizing { cursor: col-resize; user-select: none; }
 .workspace-page-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 24px; }
 .workspace-overline { font-size: 10px; font-weight: 750; letter-spacing: .12em; color: var(--muted); }
 .workspace-page-heading h1 { font-size: clamp(24px, 3.2vw, 32px); font-weight: 750; line-height: 1.15; margin: 6px 0 0; letter-spacing: -.03em; }
-.workspace-primary { border: 1px solid var(--accent); background: var(--accent); color: white; padding: 9px 14px; border-radius: 9px; font-size: 12px; font-weight: 650; }
-.workspace-primary:hover { background: var(--accent-hover); }
 .workspace-card { border: 1px solid var(--line); border-radius: 13px; background: var(--elevated); min-width: 0; overflow: hidden; margin-bottom: 17px; }
 .workspace-card > header { display: flex; justify-content: space-between; align-items: center; gap: 10px; border-bottom: 1px solid var(--line); background: var(--panel); padding: 13px 16px; }
 .workspace-card > header h2 { margin: 0; font-size: 14px; font-weight: 700; }
@@ -815,16 +815,8 @@ body.resizing { cursor: col-resize; user-select: none; }
 .workspace-session-open small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: 10px; }
 .workspace-session-open:hover strong, .workspace-compact-row button:hover { color: var(--accent); }
 .workspace-label { white-space: nowrap; border: 1px solid var(--line); border-radius: 999px; padding: 2px 7px; color: var(--muted); font-size: 10px; }
-.workspace-soft-action { flex-shrink: 0; background: transparent; color: var(--accent); border: 1px solid var(--line); border-radius: 7px; padding: 5px 7px; font-size: 11px; }
-.workspace-soft-action:hover { background: var(--hover); }
-.workspace-soft-action.danger { color: var(--bad); }
 .workspace-empty { color: var(--muted); font-size: 12px; line-height: 1.6; margin: 8px 0; }
 .workspace-description { font-size: 12px; color: var(--muted); line-height: 1.65; margin: 0 0 15px; }
-.workspace-toolbar { display: flex; gap: 12px; align-items: center; margin-bottom: 12px; }
-.workspace-toolbar input { flex: 1; min-width: 0; border: 1px solid var(--line-strong); border-radius: 8px; padding: 9px 11px; background: var(--bg); font-size: 12px; }
-.workspace-segments { display: inline-flex; border: 1px solid var(--line); border-radius: 8px; padding: 3px; background: var(--panel); gap: 2px; }
-.workspace-segments button { font-size: 12px; border: 0; border-radius: 6px; background: none; padding: 6px 12px; color: var(--muted); }
-.workspace-segments button[aria-pressed="true"] { background: var(--elevated); box-shadow: var(--shadow-sm); color: var(--text); font-weight: 600; }
 .workspace-timer-groups { display: grid; gap: 12px; }
 .workspace-timer-group { border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
 .workspace-timer-group > header { padding: 9px 12px; background: var(--panel); border-bottom: 1px solid var(--line); display: flex; justify-content: space-between; gap: 9px; }
@@ -851,7 +843,6 @@ body.resizing { cursor: col-resize; user-select: none; }
 .workspace-provider-row strong { display: block; font-size: 13px; }
 .workspace-provider-row small { color: var(--muted); font-size: 11px; }
 .workspace-provider-symbol { font-size: 20px; color: var(--accent); }
-.workspace-secondary { padding: 9px 12px; border: 1px solid var(--line-strong); border-radius: 8px; background: var(--panel); font-size: 12px; }
 .workspace-settings { max-width: 750px; }
 .workspace-setting-row { display: flex; justify-content: space-between; align-items: center; gap: 15px; font-size: 13px; }
 .workspace-setting-row select { min-width: 100px; max-width: 48%; padding: 8px; border: 1px solid var(--line); background: var(--bg); border-radius: 7px; }
@@ -859,7 +850,7 @@ body.resizing { cursor: col-resize; user-select: none; }
 .workspace-inline-metrics { display: flex; gap: 8px; flex-wrap: wrap; margin: 15px 0; }
 .workspace-inline-metrics span { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 8px 11px; font-size: 12px; }
 @media (max-width: 1150px) { .workspace-stats { grid-template-columns: repeat(2, minmax(0,1fr)); } .workspace-dashboard-grid { grid-template-columns: 1fr; } .workspace-dashboard-grid > .workspace-card:first-child { grid-row: auto; } }
-@media (max-width: 600px) { .workspace-page { padding: 15px; } .workspace-page-heading { margin-bottom: 17px; } .workspace-stats { gap: 8px; } .workspace-stat { padding: 12px; } .workspace-stat strong { font-size: 24px; } .workspace-toolbar { flex-wrap: wrap; } .workspace-toolbar input { flex-basis: 100%; } .workspace-session-row { gap: 7px; } .workspace-session-row > .workspace-label { display: none; } .workspace-soft-action { padding: 5px; } .workspace-page-heading .workspace-primary { padding: 8px; } }
+@media (max-width: 600px) { .workspace-page { padding: 15px; } .workspace-page-heading { margin-bottom: 17px; } .workspace-stats { gap: 8px; } .workspace-stat { padding: 12px; } .workspace-stat strong { font-size: 24px; } .workspace-session-row { gap: 7px; } .workspace-session-row > .workspace-label { display: none; } }
 @media (max-height: 650px) { .navigation-sections { overflow-y: auto; flex: 0 1 auto; } .sidebar .sessions { min-height: 40px; } }
 
 /* Keep the chat composer (including pending attachments) mounted when navigating
@@ -887,7 +878,6 @@ body.resizing { cursor: col-resize; user-select: none; }
 .project-folder-options button { display: block; width: 100%; text-align: left; font-size: 12px; border: 1px solid var(--line); border-radius: 7px; padding: 8px 10px; background: var(--bg); color: var(--text); overflow-wrap: anywhere; }
 .project-folder-options button:hover, .project-folder-options button[aria-pressed="true"] { background: var(--accent-soft); border-color: var(--accent); }
 .project-folder-error { font-size: 12px; color: var(--bad); margin: 0; }
-.workspace-project-heading .workspace-soft-action { margin-left: auto; }
 
 /* Directory-only project browser, scoped to server workspace or authorized session roots. */
 .project-browse-toggle { border:1px solid var(--line); border-radius:8px; padding:8px 11px; background:var(--panel); color:var(--text); font-size:12px; width:100%; text-align:left; }

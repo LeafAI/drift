@@ -1,3 +1,4 @@
+import { WorkspaceDialog } from "./WorkspaceUI";
 import { useMemo, useState } from "react";
 import type { SessionDelegationGroup } from "../diff/session-tables";
 
@@ -198,7 +199,7 @@ export function DelegationsLifecyclePanel({ groups, onOpenSession }: Props) {
       </div>
 
       {createOpen && (
-        <div className="workspace-card" role="dialog" aria-label="Create delegation">
+        <WorkspaceDialog onDismiss={() => setCreateOpen(false)} label="Create delegation">
           <h3>Create delegation</h3>
           <label>
             Parent session
@@ -220,7 +221,7 @@ export function DelegationsLifecyclePanel({ groups, onOpenSession }: Props) {
             <button type="button" className="workspace-primary" onClick={createDelegation}>Queue delegation</button>
             <button type="button" className="workspace-soft-action" onClick={() => setCreateOpen(false)}>Cancel</button>
           </div>
-        </div>
+        </WorkspaceDialog>
       )}
 
       {filtered.length === 0 ? (

@@ -1,3 +1,4 @@
+import { WorkspaceDialog, PageAction } from "./WorkspaceUI";
 import { useMemo, useState } from "react";
 import type { WorkspaceInventory } from "../acp/client";
 
@@ -255,12 +256,12 @@ export function PeersPanel({ inventory, loading, error, onRefresh }: Props) {
             </button>
           ))}
         </div>
-        <button type="button" className="workspace-primary" onClick={openCreate}>+ Add peer</button>
+        <PageAction preview onClick={openCreate}>+ Add peer</PageAction>
         <button type="button" className="workspace-soft-action" onClick={onRefresh}>Refresh</button>
       </div>
 
       {editorOpen && (
-        <div className="workspace-card" role="dialog" aria-label={editingKey ? "Edit peer" : "Add peer"}>
+        <WorkspaceDialog onDismiss={() => setEditorOpen(false)} label={editingKey ? "Edit peer" : "Add peer"}>
           <h3>{editingKey ? "Edit peer" : "Add peer"}</h3>
           {formError && <div className="banner error" role="alert">{formError}</div>}
           <label>
@@ -299,7 +300,7 @@ export function PeersPanel({ inventory, loading, error, onRefresh }: Props) {
             <button type="button" className="workspace-primary" onClick={savePeer}>Save peer</button>
             <button type="button" className="workspace-soft-action" onClick={() => setEditorOpen(false)}>Cancel</button>
           </div>
-        </div>
+        </WorkspaceDialog>
       )}
 
       {filtered.length === 0 ? (

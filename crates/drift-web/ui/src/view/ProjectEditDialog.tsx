@@ -1,4 +1,5 @@
-import { useEffect, useState, type CSSProperties, type FormEvent } from "react";
+import { WorkspaceDialog } from "./WorkspaceUI";
+import { useState, type CSSProperties, type FormEvent } from "react";
 import type { ProjectRecord } from "../acp/client";
 
 const MAX_NAME_LEN = 120;
@@ -51,14 +52,6 @@ export function ProjectEditDialog({ project, onClose, onSubmit, onReload }: Proj
   const [conflict, setConflict] = useState(false);
   const [saving, setSaving] = useState(false);
 
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && !saving) onClose();
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [onClose, saving]);
-
   const handleSubmit = async (event: FormEvent) => {
     event.preventDefault();
     const validationError = validateProjectEdit(name, description);
@@ -103,14 +96,7 @@ export function ProjectEditDialog({ project, onClose, onSubmit, onReload }: Proj
   };
 
   return (
-    <div className="backdrop" onClick={() => { if (!saving) onClose(); }}>
-      <div
-        className="dialog project-folder-dialog"
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="project-edit-title"
-        onClick={(event) => event.stopPropagation()}
-      >
+    <WorkspaceDialog className="project-folder-dialog" labelledBy="project-edit-title" busy={saving} onDismiss={onClose}>
         <div className="dialog-head">
           <h2 id="project-edit-title">Edit project</h2>
           <button type="button" className="icon-btn" onClick={onClose} disabled={saving} aria-label="Close">×</button>
@@ -136,7 +122,7 @@ export function ProjectEditDialog({ project, onClose, onSubmit, onReload }: Proj
               onChange={(event) => setName(event.target.value)}
               maxLength={MAX_NAME_LEN}
               disabled={saving}
-              autoFocus
+              data-initial-focus
               required
             />
           </label>
@@ -165,7 +151,6 @@ export function ProjectEditDialog({ project, onClose, onSubmit, onReload }: Proj
             </button>
           </div>
         </form>
-      </div>
-    </div>
+    </WorkspaceDialog>
   );
 }

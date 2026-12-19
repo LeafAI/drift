@@ -1,3 +1,4 @@
+import { Field, RowActions, Segments, Select, Toolbar } from "./WorkspaceUI";
 import { useMemo, useState } from "react";
 import type { SessionSummary } from "../acp/types";
 
@@ -176,16 +177,16 @@ export function SessionsPanel({
 
   return (
     <div className="workspace-sessions">
-      <p className="workspace-warning">Rename and archive changes last only while this panel is open.</p>
-      <div className="workspace-toolbar">
-        <input name="sessions-panel-search-sessions"
+      <p className="workspace-warning">Rename, archive and model override previews last only while this panel is open.</p>
+      <Toolbar>
+        <Field name="sessions-panel-search-sessions"
           type="search"
-          aria-label="Search sessions"
+          label="Search sessions"
           placeholder="Search title, ID, or project path"
           value={query}
           onChange={(e) => { setQuery(e.target.value); setPage(1); }}
         />
-        <div className="workspace-segments" role="group" aria-label="Session status filter">
+        <Segments label="Session status filter">
           {(["all", "active", "archived"] as const).map((st) => (
             <button
               key={st}
@@ -196,9 +197,9 @@ export function SessionsPanel({
               {(st[0] ?? "").toUpperCase() + st.slice(1)}
             </button>
           ))}
-        </div>
-        <select name="sessions-panel-filter-by-project"
-          aria-label="Filter by project"
+        </Segments>
+        <Select name="sessions-panel-filter-by-project"
+          label="Filter by project"
           value={projectFilter}
           onChange={(e) => { setProjectFilter(e.target.value); setPage(1); }}
         >
@@ -206,18 +207,17 @@ export function SessionsPanel({
           {projectOptions.map((cwd) => (
             <option key={cwd} value={cwd}>{labels.get(cwd)}</option>
           ))}
-        </select>
-        <select name="sessions-panel-sort-sessions"
-          aria-label="Sort sessions"
+        </Select>
+        <Select name="sessions-panel-sort-sessions"
+          label="Sort sessions"
           value={sortKey}
           onChange={(e) => setSortKey(e.target.value as SessionSortKey)}
         >
           <option value="recent">Recent activity</option>
           <option value="title">Title</option>
           <option value="status">Runtime status</option>
-        </select>
-
-      </div>
+        </Select>
+      </Toolbar>
 
       {selectedIds.size > 0 && (
         <div className="workspace-toolbar" role="region" aria-label="Bulk session actions">
@@ -269,7 +269,7 @@ export function SessionsPanel({
                 <div className="workspace-session-meta">
                   {renamingId === s.id ? (
                     <span className="workspace-toolbar">
-                      <input name="sessions-panel-rename-session"
+                      <input autoFocus name="sessions-panel-rename-session"
                         aria-label="Rename session"
                         value={renameDraft}
                         onChange={(e) => setRenameDraft(e.target.value)}
@@ -298,49 +298,51 @@ export function SessionsPanel({
                   <button type="button" className="workspace-soft-action" onClick={() => onOpenSession(s ? s.id : "")}>
                     Resume
                   </button>
-                  <button
-                    type="button"
-                    className="workspace-soft-action"
-                    onClick={() => { setRenamingId(s.id); setRenameDraft(title); }}
-                  >
-                    Rename
-                  </button>
-                  <button
-                    type="button"
-                    className="workspace-soft-action"
-                    onClick={() =>
-                      setArchivedIds((prev) => {
-                        const next = new Set(prev);
-                        if (next.has(s.id)) next.delete(s.id);
-                        else next.add(s.id);
-                        return next;
-                      })
-                    }
-                  >
-                    {isArchived ? "Restore" : "Archive"}
-                  </button>
-                  <button
-                    type="button"
-                    className="workspace-soft-action"
-                    onClick={() =>
-                      setProviderOverrides((prev) => ({
-                        ...prev,
-                        [s.id]: prev[s.id] ? "" : "override-next-turn",
-                      }))
-                    }
-                  >
-                    {overrideModel ? "Clear override" : "Model override"}
-                  </button>
-                  <button
-                    type="button"
-                    className="workspace-soft-action danger"
-                    aria-label={`Delete ${title}`}
-                    onClick={() => {
-                      if (confirm(`Delete ${title}? This cannot be undone.`)) onDeleteSession(s.id);
-                    }}
-                  >
-                    Delete
-                  </button>
+                  <RowActions label={`Actions for ${title}`}>
+                    <button
+                      type="button"
+                      className="workspace-soft-action"
+                      onClick={() => { setRenamingId(s.id); setRenameDraft(title); }}
+                    >
+                      Rename
+                    </button>
+                    <button
+                      type="button"
+                      className="workspace-soft-action"
+                      onClick={() =>
+                        setArchivedIds((prev) => {
+                          const next = new Set(prev);
+                          if (next.has(s.id)) next.delete(s.id);
+                          else next.add(s.id);
+                          return next;
+                        })
+                      }
+                    >
+                      {isArchived ? "Restore" : "Archive"}
+                    </button>
+                    <button
+                      type="button"
+                      className="workspace-soft-action"
+                      onClick={() =>
+                        setProviderOverrides((prev) => ({
+                          ...prev,
+                          [s.id]: prev[s.id] ? "" : "override-next-turn",
+                        }))
+                      }
+                    >
+                      {overrideModel ? "Clear override" : "Model override"}
+                    </button>
+                    <button
+                      type="button"
+                      className="workspace-soft-action danger"
+                      aria-label={`Delete ${title}`}
+                      onClick={() => {
+                        if (confirm(`Delete ${title}? This cannot be undone.`)) onDeleteSession(s.id);
+                      }}
+                    >
+                      Delete
+                    </button>
+                  </RowActions>
                 </div>
               </div>
             );

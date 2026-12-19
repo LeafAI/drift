@@ -1,3 +1,4 @@
+import { WorkspaceDialog, PageAction } from "./WorkspaceUI";
 import { useMemo, useState } from "react";
 import type { WorkspaceInventory } from "../acp/client";
 
@@ -291,12 +292,12 @@ export function McpServersPanel({
             </button>
           ))}
         </div>
-        <button type="button" className="workspace-primary" onClick={openAdd}>+ Add MCP server</button>
+        <PageAction preview onClick={openAdd}>+ Add MCP server</PageAction>
         <button type="button" className="workspace-soft-action" onClick={onRefresh}>Refresh</button>
       </div>
 
       {editorOpen && (
-        <div className="workspace-card" role="dialog" aria-label="Add MCP server">
+        <WorkspaceDialog onDismiss={() => setEditorOpen(false)} label="Add MCP server">
           <h3>Add MCP server</h3>
           {formError && <div className="banner error" role="alert">{formError}</div>}
           <label>
@@ -342,7 +343,7 @@ export function McpServersPanel({
             <button type="button" className="workspace-primary" onClick={saveServer}>Save server</button>
             <button type="button" className="workspace-soft-action" onClick={() => setEditorOpen(false)}>Cancel</button>
           </div>
-        </div>
+        </WorkspaceDialog>
       )}
 
       {filteredServers.length === 0 ? (

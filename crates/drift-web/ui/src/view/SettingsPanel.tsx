@@ -1,3 +1,4 @@
+import { PageAction } from "./WorkspaceUI";
 import { useMemo, useState } from "react";
 import type { SessionSummary } from "../acp/types";
 import type { ThemePreference } from "../lib/theme";
@@ -134,8 +135,8 @@ export function SettingsPanel({
     onSpeechChange(res.next.speechEnabled);
     setStatusNote(
       res.restartRequired
-        ? `Saved revision r${res.next.revision}. Host bind changes require a manual service restart.`
-        : `Saved revision r${res.next.revision} (hot-reloaded; no restart required).`,
+        ? `Applied local revision r${res.next.revision}. Host bind changes require a manual service restart.`
+        : `Applied local revision r${res.next.revision} (owner and host edits are previews).`,
     );
   };
 
@@ -174,7 +175,7 @@ export function SettingsPanel({
       <div className="workspace-toolbar">
         <span>Revision: r{serverState.revision}</span>
         {isDirty && <span className="workspace-label">Unsaved changes</span>}
-        <button type="button" className="workspace-primary" onClick={save}>Save settings</button>
+        <PageAction disabled={!isDirty} onClick={save}>Save settings</PageAction>
         <button type="button" className="workspace-soft-action" onClick={reloadLatest}>Reload</button>
         <button type="button" className="workspace-soft-action" onClick={resetDefaults}>Reset defaults</button>
       </div>

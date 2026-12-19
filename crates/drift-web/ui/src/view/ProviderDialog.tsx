@@ -1,4 +1,5 @@
-import { useEffect, useState } from "react";
+import { WorkspaceDialog } from "./WorkspaceUI";
+import { useState } from "react";
 import type { ProviderListResult } from "../acp/client";
 import type { NewProviderInput } from "../store/controller";
 import { t } from "../strings";
@@ -34,14 +35,6 @@ export function ProviderDialog({ mode, providers, busy, onSubmit, onClose }: Pro
   const [authType, setAuthType] = useState<"" | "api-key" | "bearer">("");
   const [submitting, setSubmitting] = useState(false);
   const [submitFailed, setSubmitFailed] = useState(false);
-
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !submitting) onClose();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose, submitting]);
 
   const canSubmit =
     !submitting &&
@@ -83,8 +76,7 @@ export function ProviderDialog({ mode, providers, busy, onSubmit, onClose }: Pro
   }
 
   return (
-    <div className="scrim" role="presentation" onClick={(e) => { if (e.target === e.currentTarget && !submitting) onClose(); }}>
-      <div className="dialog provider-dialog" role="dialog" aria-modal="true" aria-labelledby="provider-dialog-title">
+    <WorkspaceDialog className="provider-dialog" labelledBy="provider-dialog-title" busy={submitting} onDismiss={onClose}>
         <header>
           <h2 id="provider-dialog-title">{mode === "create" ? t.newWithProviderTitle : t.providerTitle}</h2>
         </header>
@@ -196,7 +188,6 @@ export function ProviderDialog({ mode, providers, busy, onSubmit, onClose }: Pro
             </button>
           </div>
         </form>
-      </div>
-    </div>
+    </WorkspaceDialog>
   );
 }

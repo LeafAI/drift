@@ -1,3 +1,4 @@
+import { Button, Notice, PageAction, Section, WorkspaceShell } from "./WorkspaceUI";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { ProjectRecord, ProviderListResult, ScheduledTimer, WorkspaceInventory } from "../acp/client";
 import type { SessionSummary } from "../acp/types";
@@ -48,6 +49,7 @@ interface Props {
   onOpenProviderDialog(): void;
   onSetMode(id: string, mode: string): void;
   getScheduler(sessionId: string): Promise<ScheduledTimer[]>;
+  refreshSummary?(): Promise<void>;
   getHistory?(ids: string[]): Promise<{ groups: ReturnType<typeof groupDelegationsBySession>; scanned: number }>;
   getInventory?(sessionId: string): Promise<WorkspaceInventory>;
 }
@@ -174,10 +176,6 @@ function SessionRows({ sessions, onOpenSession, onDeleteSession, showDelete = fa
   ) : <p className="workspace-empty">No matching sessions. Create a new session to get started.</p>;
 }
 
-function Section({ title, note, children }: { title: string; note?: string; children: React.ReactNode }) {
-  return <section className="workspace-card"><header><h2>{title}</h2>{note && <span>{note}</span>}</header><div className="workspace-card-body">{children}</div></section>;
-}
-
 function Timers({ groups, loading, failures, onOpenSession }: {
   groups: readonly TimerGroup[]; loading: boolean; failures: number; onOpenSession(id: string): void;
 }) {
@@ -260,14 +258,17 @@ export function WorkspacePage(props: Props) {
   const inventoryHint = inventoryError ?? (!inventorySessionId ? "Open a session to view its integrations." : inventoryLoading ? "Loading live integrations…" : "No integrations found.");
 
   return <div className="workspace-page" data-page={page}>
+    <WorkspaceShell title={pageTitle(page)} action={page === "sessions" ?
+      <Button variant="primary" onClick={() => onNewSession()}>+ New session</Button> : undefined}>
     {!inventorySessionId && ["skills", "agents", "mcp"].includes(page) &&
-      <p className="workspace-warning">Open a session to load its integration inventory.</p>}
+      <Notice>Open a session to load its integration inventory.</Notice>}
     {inventory && inventory.warnings.length > 0 && <div className="workspace-warning" role="status">Partial integration data: {inventory.warnings.join("; ")}</div>}
-    <header className="workspace-page-heading">
-      <div><span className="workspace-overline">DRIFT WORKSPACE</span><h1>{pageTitle(page)}</h1></div>
-      <button type="button" className="workspace-primary" onClick={() => onNewSession()}>+ New session</button>
-    </header>
     {page === "overview" && <OverviewPanel
+      refreshSummary={async () => {
+        refreshTimers();
+        refreshInventory();
+        await props.refreshSummary?.();
+      }}
       sessions={app.sessions}
       registeredProjects={props.registeredProjects ?? []}
       sessionGroups={projects}
@@ -303,8 +304,7 @@ export function WorkspacePage(props: Props) {
     </Section>}
     {page === "delegations" && <>
       <p className="workspace-description">Loaded sessions update live. Scan saved sessions for up to 100 calls per session without opening them. Histories over 8 MiB are skipped.</p>
-      {props.getHistory && <button type="button" className="workspace-secondary" disabled={scanning}
-        onClick={scanHistory}>Scan saved sessions</button>}
+      {props.getHistory && <PageAction busy={scanning} onClick={scanHistory}>Scan saved sessions</PageAction>}
       <p role="status">{historyStatus}</p>
       <div className="workspace-delegations"><DelegationsPanel groups={delegations} /></div>
       <Section title="Delegation lifecycle" note={`${delegationCount} records`}>
@@ -384,5 +384,6 @@ export function WorkspacePage(props: Props) {
         onRefresh={refreshInventory}
       />
     </Section>}
+    </WorkspaceShell>
   </div>;
 }

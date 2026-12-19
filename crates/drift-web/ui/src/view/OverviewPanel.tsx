@@ -1,3 +1,4 @@
+import { Notice, PageAction } from "./WorkspaceUI";
 import { useMemo, useState } from "react";
 import type { ProjectRecord, ProviderListResult, WorkspaceInventory } from "../acp/client";
 import type { SessionSummary } from "../acp/types";
@@ -68,6 +69,7 @@ interface Props {
   timerFailures: number;
   onNavigate(page: "overview" | "sessions" | "projects" | "providers" | "settings" | "agents" | "skills" | "mcp" | "scheduler" | "delegations"): void;
   onOpenSession(id: string): void;
+  refreshSummary?(): Promise<void>;
   onNewSession(folder?: string): void;
 }
 
@@ -84,6 +86,7 @@ export function OverviewPanel({
   onNavigate,
   onOpenSession,
   onNewSession,
+  refreshSummary,
 }: Props) {
   const [lastRefreshMs, setLastRefreshMs] = useState<number | null>(() => Date.now());
   const [refreshing, setRefreshing] = useState(false);
@@ -117,23 +120,28 @@ export function OverviewPanel({
     ],
   );
 
-  const triggerRefresh = () => {
+  const [failed, setFailed] = useState(false);
+  const triggerRefresh = async () => {
+    if (!refreshSummary || refreshing) return;
     setRefreshing(true);
-    setLastRefreshMs(Date.now());
-    setRefreshing(false);
+    setFailed(false);
+    try {
+      await refreshSummary();
+      setLastRefreshMs(Date.now());
+    } catch {
+      setFailed(true);
+    } finally {
+      setRefreshing(false);
+    }
   };
 
   return (
     <div className="workspace-overview">
+      <PageAction busy={refreshing} disabled={!refreshSummary} onClick={triggerRefresh}>
+        {refreshing ? "Refreshing…" : "Refresh summary"}
+      </PageAction>
+      {failed && <Notice>Unable to refresh sessions. Try again.</Notice>}
       <div className="workspace-toolbar">
-        <button
-          type="button"
-          className="workspace-soft-action"
-          disabled={refreshing}
-          onClick={triggerRefresh}
-        >
-          {refreshing ? "Refreshing…" : "Refresh summary"}
-        </button>
         <span className="workspace-description">
           Last refresh: {lastRefreshMs ? new Date(lastRefreshMs).toLocaleTimeString() : "never"}
         </span>

@@ -1,3 +1,4 @@
+import { WorkspaceDialog } from "./WorkspaceUI";
 import { useState, type FormEvent } from "react";
 import type { ProjectConfig, ProjectRecord } from "../acp/client";
 
@@ -125,11 +126,11 @@ export function ProjectConfigDialog({
   };
 
   return (
-    <div className="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="project-config-title">
-      <form className="modal-card approval-dialog" onSubmit={(e) => void handleSubmit(e)}>
+    <WorkspaceDialog className="project-folder-dialog" labelledBy="project-config-title" busy={submitting} onDismiss={onClose}>
+      <form className="ws-project-form" onSubmit={(e) => void handleSubmit(e)}>
         <div className="modal-head">
           <h2 id="project-config-title">Project configuration — {project.name}</h2>
-          <button type="button" className="icon-btn" onClick={onClose} aria-label="Close">×</button>
+          <button type="button" className="icon-btn" disabled={submitting} onClick={onClose} aria-label="Close">×</button>
         </div>
         <div className="modal-body">
           <p className="workspace-description">
@@ -195,6 +196,6 @@ export function ProjectConfigDialog({
           </button>
         </div>
       </form>
-    </div>
+    </WorkspaceDialog>
   );
 }

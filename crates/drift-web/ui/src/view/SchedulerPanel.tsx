@@ -1,3 +1,4 @@
+import { WorkspaceDialog, PageAction } from "./WorkspaceUI";
 import { useMemo, useState } from "react";
 import type { ProjectRecord, ScheduledTimer } from "../acp/client";
 import type { SessionSummary } from "../acp/types";
@@ -277,16 +278,16 @@ export function SchedulerPanel({
             </button>
           ))}
         </div>
-        <button type="button" className="workspace-primary" onClick={openCreate}>
+        <PageAction preview onClick={openCreate}>
           + New schedule
-        </button>
+        </PageAction>
         <button type="button" className="workspace-soft-action" onClick={onRefresh}>
           Refresh
         </button>
       </div>
 
       {editorOpen && (
-        <div className="workspace-card" role="dialog" aria-label={editingId ? "Edit schedule" : "Create schedule"}>
+        <WorkspaceDialog onDismiss={() => setEditorOpen(false)} label={editingId ? "Edit schedule" : "Create schedule"}>
           <h3>{editingId ? "Edit schedule" : "Create schedule"}</h3>
           {formError && <div className="banner error" role="alert">{formError}</div>}
           <label>
@@ -350,7 +351,7 @@ export function SchedulerPanel({
             <button type="button" className="workspace-primary" onClick={saveSchedule}>Save schedule</button>
             <button type="button" className="workspace-soft-action" onClick={() => setEditorOpen(false)}>Cancel</button>
           </div>
-        </div>
+        </WorkspaceDialog>
       )}
 
       {filtered.length === 0 ? (

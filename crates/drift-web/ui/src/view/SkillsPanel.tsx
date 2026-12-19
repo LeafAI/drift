@@ -1,3 +1,4 @@
+import { WorkspaceDialog, PageAction } from "./WorkspaceUI";
 import { useMemo, useState } from "react";
 import type { WorkspaceInventory } from "../acp/client";
 
@@ -240,7 +241,6 @@ Validated fixture skill manifest (${parsedSize} bytes).`),
     <div className="workspace-skills">
       <p className="workspace-warning">Installation and changes are local previews. They do not change files.</p>
       {error && <div className="banner error" role="alert">{error}</div>}
-      {formError && <div className="banner error" role="alert">{formError}</div>}
       <p className="workspace-description">
         Installed skills discovered from Drift&apos;s local and plugin search paths. Project overrides take
         precedence over global skills; active sessions may require reload after changes.
@@ -280,9 +280,9 @@ Validated fixture skill manifest (${parsedSize} bytes).`),
             </button>
           ))}
         </div>
-        <button type="button" className="workspace-primary" onClick={() => { setFormError(null); setInstallOpen(true); }}>
+        <PageAction preview onClick={() => { setFormError(null); setInstallOpen(true); }}>
           + Install skill
-        </button>
+        </PageAction>
         {rollbackSnapshot && (
           <button type="button" className="workspace-soft-action" onClick={rollbackLastChange}>
             Rollback
@@ -292,8 +292,9 @@ Validated fixture skill manifest (${parsedSize} bytes).`),
       </div>
 
       {installOpen && (
-        <div className="workspace-card" role="dialog" aria-label="Install skill">
+        <WorkspaceDialog onDismiss={() => setInstallOpen(false)} label="Install skill">
           <h3>Install skill</h3>
+          {formError && <div className="banner error" role="alert">{formError}</div>}
           <label>
             Skill slug
             <input name="skills-panel-skill-name" value={skillName} onChange={(e) => setSkillName(e.target.value)} placeholder="fixture-skill" />
@@ -333,7 +334,7 @@ Validated fixture skill manifest (${parsedSize} bytes).`),
             <button type="button" className="workspace-primary" onClick={installSkill}>Install</button>
             <button type="button" className="workspace-soft-action" onClick={() => setInstallOpen(false)}>Cancel</button>
           </div>
-        </div>
+        </WorkspaceDialog>
       )}
 
       {filtered.length === 0 ? (

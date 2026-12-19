@@ -1,3 +1,4 @@
+import { WorkspaceDialog } from "./WorkspaceUI";
 import { useEffect, useState, type CSSProperties } from "react";
 import type { DiscoverProjectsResult, ImportProjectsResult } from "../acp/client";
 
@@ -109,11 +110,11 @@ export function ProjectImportDialog({
   const unregisteredCount = data?.candidates.filter((c) => !c.alreadyRegistered).length ?? 0;
 
   return (
-    <div className="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="project-import-title">
-      <div className="modal-card approval-dialog">
+    <WorkspaceDialog className="project-folder-dialog" labelledBy="project-import-title" busy={importing} onDismiss={onClose}>
+      <div className="ws-project-form">
         <div className="modal-head">
           <h2 id="project-import-title">Discover historical projects</h2>
-          <button type="button" className="icon-btn" onClick={onClose} aria-label="Close">×</button>
+          <button type="button" className="icon-btn" disabled={importing} onClick={onClose} aria-label="Close">×</button>
         </div>
         <div className="modal-body">
           <p className="workspace-description">
@@ -185,6 +186,6 @@ export function ProjectImportDialog({
           </button>
         </div>
       </div>
-    </div>
+    </WorkspaceDialog>
   );
 }

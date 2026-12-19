@@ -360,6 +360,9 @@ export function App({ controller }: { controller: Controller }) {
             onOpenProviderDialog={() => { if (app.activeId) setProviderModal("switch"); else beginNewSession(undefined, true); }}
             onSetMode={(id, mode) => void controller.setMode(id, mode)}
             getScheduler={(id) => controller.getScheduler(id)}
+            refreshSummary={async () => {
+              await Promise.all([controller.refreshSessions(), controller.refreshProviders(app.activeId ?? undefined), refreshProjects()]);
+            }}
             getHistory={ids => controller.delegationHistory(ids)}
             getInventory={(id) => controller.getWorkspaceInventory(id)}
           />

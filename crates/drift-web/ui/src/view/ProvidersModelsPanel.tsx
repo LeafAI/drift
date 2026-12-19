@@ -1,3 +1,4 @@
+import { PageAction } from "./WorkspaceUI";
 import { useState } from "react";
 import type { ProviderListResult } from "../acp/client";
 
@@ -71,9 +72,9 @@ export function ProvidersModelsPanel({ providers, hasActiveSession, onOpenProvid
     <div className="workspace-toolbar">
       <input name="providers-models-panel-search-providers-and-models" type="search" aria-label="Search providers and models" placeholder="Search provider, type, or model"
         value={search} onChange={e => setSearch(e.target.value)} />
-      <button type="button" className="workspace-secondary" onClick={onOpenProviderDialog}>
+      <PageAction onClick={onOpenProviderDialog}>
         {hasActiveSession ? "Switch session provider" : "Create session with provider"}
-      </button>
+      </PageAction>
     </div>
     <p className="workspace-description">Configured providers are listed here. The server does not report authentication or connection health.</p>
     {!filtered ? <p role="status">Provider inventory unavailable.</p> :

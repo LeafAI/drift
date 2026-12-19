@@ -1,3 +1,4 @@
+import { WorkspaceDialog } from "./WorkspaceUI";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { SessionSummary } from "../acp/types";
 import type { ProjectDirResult } from "../acp/client";
@@ -97,14 +98,6 @@ export function ProjectFolderDialog({ sessions, listProjectDirs, createProjectDi
   const currentBrowseFolder = browseResult ?
     `${browseResult.root.replace(/[\\/]+$/, "")}${browseResult.path ? `/${browseResult.path}` : ""}`.replace(/^\/\//, "/") || "/" : null;
 
-  useEffect(() => {
-    const escape = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && !submitting) { event.preventDefault(); onClose(); }
-    };
-    window.addEventListener("keydown", escape);
-    return () => window.removeEventListener("keydown", escape);
-  }, [onClose, submitting]);
-
   async function submit(event: React.FormEvent) {
     event.preventDefault();
     if (!valid || submitting) return;
@@ -121,8 +114,7 @@ export function ProjectFolderDialog({ sessions, listProjectDirs, createProjectDi
   }
 
   return (
-    <div className="scrim" role="presentation" onClick={(event) => { if (event.target === event.currentTarget && !submitting) onClose(); }}>
-      <div className="dialog project-folder-dialog" role="dialog" aria-modal="true" aria-labelledby="project-folder-title">
+    <WorkspaceDialog className="project-folder-dialog" labelledBy="project-folder-title" busy={submitting} onDismiss={onClose}>
         <header><h2 id="project-folder-title">New session</h2></header>
         <form onSubmit={(event) => void submit(event)} className="project-folder-form">
           <p className="project-folder-hint">Select a project folder on the machine running Drift. Every session needs an existing project directory.</p>
@@ -189,7 +181,7 @@ export function ProjectFolderDialog({ sessions, listProjectDirs, createProjectDi
           </div>}
           <label className="field">
             <span>Project folder <span aria-hidden="true">*</span></span>
-            <input name="project-folder-dialog-project-folder" type="text" aria-label="Project folder" autoFocus required spellCheck={false}
+            <input name="project-folder-dialog-project-folder" type="text" aria-label="Project folder" data-initial-focus required spellCheck={false}
               placeholder="/Users/you/src/project" value={path} disabled={submitting}
               aria-invalid={path.trim().length > 0 && !valid}
               onChange={(event) => { setPath(event.target.value); setLocalError(null); }} />
@@ -204,7 +196,6 @@ export function ProjectFolderDialog({ sessions, listProjectDirs, createProjectDi
             </button>
           </div>
         </form>
-      </div>
-    </div>
+    </WorkspaceDialog>
   );
 }

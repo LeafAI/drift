@@ -17,18 +17,21 @@ function page(id: Parameters<typeof WorkspacePage>[0]["page"]) {
     theme="dark" onThemeChange={() => {}} speechEnabled={false} speechSupported={true}
     onSpeechChange={() => {}} onNavigate={() => {}} onOpenSession={() => {}} onNewSession={() => {}}
     onDeleteSession={() => {}} onOpenProviderDialog={() => {}}
-    onSetMode={() => {}} getScheduler={async () => []} />);
+    onSetMode={() => {}} getScheduler={async () => []}
+    getHistory={async () => ({ groups: [], scanned: 0 })} onOpenCreateProject={() => {}} />);
 }
 
 describe("global workspace pages", () => {
   test("all menu IDs are distinct and have headings", () => {
-    const items = [...primaryNavigation, ...workspaceNavigation];
+    const items = [...primaryNavigation, ...workspaceNavigation, { id: "settings" as const }];
     expect(new Set(items.map((item) => item.id)).size).toBe(items.length);
     for (const item of items) {
       const html = page(item.id);
       expect(html).toContain(`data-page="${item.id}"`);
       expect(html).toContain(pageTitle(item.id).replaceAll("&", "&amp;"));
-      expect(html).toContain("New session");
+      const heading = html.match(/<header class="workspace-page-heading">([\s\S]*?)<\/header>/)?.[1];
+      expect(heading).toBeDefined();
+      expect(heading?.includes("+ New session")).toBe(item.id === "sessions");
     }
     expect(page("settings")).toContain('aria-label="Theme preference"');
   });
@@ -91,4 +94,24 @@ test("workspace menus expose named controls and only real inventory", () => {
   expect(page("projects")).not.toContain("<strong title=\"/srv/api\">/srv/api");
   expect(page("settings")).toContain('aria-label="Server bind host"');
   expect(page("skills")).toContain("<strong>Source</strong>");
+});
+
+test("panels expose one contextual command and label preview-only creation", () => {
+  const expected = {
+    overview: "Refresh summary", sessions: "+ New session", projects: "+ New project",
+    scheduler: "+ New schedule", agents: "+ Add peer", skills: "+ Install skill",
+    mcp: "+ Add MCP server", delegations: "Scan saved sessions",
+    providers: "Switch session provider", settings: "Save settings",
+  } as const;
+  for (const key of Object.keys(expected) as Array<keyof typeof expected>) {
+    const html = page(key);
+    const commands = html.match(/<button[^>]*>[^<]*/g) ?? [];
+    expect(commands.filter(command => command.includes(expected[key]))).toHaveLength(1);
+    if (["scheduler", "agents", "skills", "mcp"].includes(key)) {
+      expect(html).toContain('class="ws-preview"');
+    }
+  }
+  expect(page("settings")).toMatch(/<button[^>]*disabled=""[^>]*>Save settings/);
+  expect(page("projects")).toContain("+ New session");
+  expect(page("sessions")).toContain('popover="auto"');
 });

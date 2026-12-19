@@ -1,3 +1,4 @@
+import { PageAction, EmptyState } from "./WorkspaceUI";
 import { useMemo, useState } from "react";
 import type { ProjectRecord } from "../acp/client";
 import type { SessionSummary } from "../acp/types";
@@ -146,14 +147,14 @@ export function ProjectsPanel({
           Registered only
         </label>
         {onOpenCreateProject && (
-          <button type="button" className="workspace-primary" onClick={onOpenCreateProject}>
+          <PageAction onClick={() => onOpenCreateProject()}>
             + New project
-          </button>
+          </PageAction>
         )}
       </div>
 
       {filtered.length === 0 ? (
-        <p className="workspace-empty">No projects match the current filter.</p>
+        <EmptyState>No projects match the current filter.</EmptyState>
       ) : (
         <div className="workspace-project-list">
           {filtered.map((row) => {
