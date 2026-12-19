@@ -30,6 +30,9 @@ export function ApprovalDialog({ request, waiting, onAnswer }: Props) {
   const titleId = useId();
   const detailId = useId();
   const [note, setNote] = useState("");
+  const [commandExpanded, setCommandExpanded] = useState(false);
+  const [reasonExpanded, setReasonExpanded] = useState(false);
+  const longCommand = view.detail.length > 450 || view.detail.split("\n").length > 8;
 
   // Take focus onto the dialog (not a button) and restore it afterwards.
   useEffect(() => {
@@ -39,22 +42,29 @@ export function ApprovalDialog({ request, waiting, onAnswer }: Props) {
   }, [request.approvalId, request.toolCallId]);
 
   // A different prompt must not inherit what was typed for the previous one.
-  useEffect(() => setNote(""), [request.approvalId, request.toolCallId]);
+  useEffect(() => {
+    setNote("");
+    setCommandExpanded(false);
+    setReasonExpanded(false);
+  }, [request.approvalId, request.toolCallId]);
 
   const choose = (optionId: string) => {
     const reason = note.trim();
-    onAnswer(request, reason ? { outcome: "selected", optionId, reason } : { outcome: "selected", optionId });
+    const selected = view.choices.find((choice) => choice.optionId === optionId);
+    // Only a question or a rejected permission should forward the note.
+    const includeReason = view.kind === "question" || selected?.tone === "deny";
+    onAnswer(request, includeReason && reason ? { outcome: "selected", optionId, reason } : { outcome: "selected", optionId });
   };
 
   return (
     <div className="scrim">
       <div
         ref={root}
-        className={`dialog ${view.kind}${view.risky ? " risky" : ""}`}
+        className={`dialog approval ${view.kind}${view.risky ? " risky" : ""}`}
         role="alertdialog"
         aria-modal="true"
         aria-labelledby={titleId}
-        aria-describedby={view.detail ? detailId : undefined}
+        aria-describedby={view.detail && !longCommand ? detailId : undefined}
         tabIndex={-1}
         data-approval={request.approvalId ?? ""}
         onKeyDown={(e) => {
@@ -71,36 +81,64 @@ export function ApprovalDialog({ request, waiting, onAnswer }: Props) {
           // Nothing else is handled: no Enter, Space or Escape shortcut answers.
         }}
       >
-        <header>
-          <h2 id={titleId}>{view.kind === "question" ? t.questionTitle : t.permissionTitle}</h2>
+        <header className="approval-head">
+          <div className="approval-heading">
+            <span className="approval-eyebrow">{view.kind === "question" ? t.questionTitle : t.permissionTitle}</span>
+            <h2 id={titleId}>{view.kind === "question" ? t.questionHeading : t.permissionHeading}</h2>
+          </div>
           {waiting > 0 && <span className="queued">{t.waitingMore(waiting)}</span>}
         </header>
 
-        {view.kind === "question" ? (
-          <p className="q">{view.title}</p>
-        ) : (
-          <>
-            <p className="what">{view.title}</p>
-            {view.detail && <pre id={detailId} className="cmd">{view.detail}</pre>}
-            {view.risky && <p className="risk">{t.riskyNote}</p>}
-          </>
-        )}
+        <div className="approval-body">
+          {view.kind === "question" ? (
+            <p className="q">{view.title}</p>
+          ) : (
+            <>
+              <p className="what">{view.title}</p>
+              {view.tool && <div className="approval-tool">{view.tool}</div>}
+              {view.risky && <p className="risk" role="note">{t.riskyNote}</p>}
+              {view.detail && (
+                <section className="approval-command" aria-label={t.requestDetails}>
+                  <div className="approval-command-head">
+                    <span>{t.requestDetails}</span>
+                    {longCommand && (
+                      <button type="button" className="approval-text-action" aria-expanded={commandExpanded}
+                        aria-controls={detailId} onClick={() => setCommandExpanded(!commandExpanded)}>
+                        {commandExpanded ? t.collapseDetails : t.expandDetails}
+                      </button>
+                    )}
+                  </div>
+                  <pre id={detailId} className={`cmd${longCommand && !commandExpanded ? " collapsed" : ""}`}>{view.detail}</pre>
+                </section>
+              )}
+            </>
+          )}
 
-        {view.allowsNote && (
-          <label className="note-field">
-            <span>{view.kind === "question" ? t.commentLabel : t.reasonLabel}</span>
-            <textarea value={note} rows={2} onChange={(e) => setNote(e.target.value)} />
-          </label>
-        )}
-
-        <div className="choices">
-          {view.choices.map((c) => (
-            <button key={c.optionId} type="button" className={`choice ${c.tone}`} data-option={c.optionId} onClick={() => choose(c.optionId)}>
-              {c.label}
-              {c.lasting && <small>{t.lastingNote}</small>}
-            </button>
-          ))}
+          {view.allowsNote && (view.kind === "question" || reasonExpanded) && (
+            <label className="note-field">
+              <span>{view.kind === "question" ? t.commentLabel : t.reasonLabel}</span>
+              <textarea value={note} rows={2} onChange={(e) => setNote(e.target.value)} />
+            </label>
+          )}
         </div>
+
+        <footer className="approval-footer">
+          {view.kind === "permission" && view.allowsNote && !reasonExpanded && (
+            <button type="button" className="approval-text-action approval-reason-toggle" onClick={() => setReasonExpanded(true)}>
+              {t.addRejectionReason}
+            </button>
+          )}
+          <div className={`choices${view.kind === "question" ? " question-choices" : " permission-choices"}`}>
+            {view.choices.map((c) => (
+              <button key={c.optionId} type="button" className={`choice ${c.tone}${c.lasting ? " lasting" : ""}`}
+                data-option={c.optionId} onClick={() => choose(c.optionId)}>
+                <span>{c.label}</span>
+                {c.lasting && <small>{t.lastingNote}</small>}
+              </button>
+            ))}
+          </div>
+          {view.kind === "permission" && <p className="approval-scope-hint">{t.permissionScopeHint}</p>}
+        </footer>
       </div>
     </div>
   );

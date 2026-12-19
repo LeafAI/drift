@@ -674,3 +674,53 @@ body.resizing { cursor: col-resize; user-select: none; }
 .pane-head { display: flex; align-items: center; gap: 6px; padding: 4px 8px 4px 12px; min-height: 30px; border-bottom: 1px solid var(--line); background: var(--panel); flex-shrink: 0; }
 .session-pane.active .pane-head { background: var(--elevated); }
 .pane-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; font-weight: 600; color: var(--text); }
+
+/* Approval and ask_user: keep decisions visible even for lengthy tool inputs. */
+.dialog.approval {
+  width: min(640px, 100%);
+  max-height: min(760px, calc(100dvh - 32px));
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  padding: 0;
+}
+.approval .approval-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  padding: 18px 22px 14px;
+  border-bottom: 1px solid var(--line);
+  gap: 12px;
+}
+.approval .approval-heading { min-width: 0; }
+.approval .approval-eyebrow { display: block; color: var(--muted); font-size: 11px; margin-bottom: 4px; }
+.approval .approval-head h2 { font-size: 17px; line-height: 1.3; }
+.approval .approval-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 18px 22px; }
+.approval .approval-body .what, .approval .approval-body .q { margin: 0 0 10px; font-size: 14px; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; }
+.approval .approval-body .q { font-size: 16px; }
+.approval .approval-tool { display: inline-block; margin: 0 0 12px; border: 1px solid var(--line); border-radius: 6px; padding: 3px 7px; background: var(--panel); font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; overflow-wrap: anywhere; }
+.approval .approval-body .risk { padding: 10px 12px; margin: 0 0 14px; border-left: 3px solid var(--warn); background: var(--panel); border-radius: 5px; line-height: 1.5; }
+.approval .approval-command { min-width: 0; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
+.approval .approval-command-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 9px 12px; background: var(--panel); font-size: 12px; color: var(--muted); }
+.approval .approval-text-action { color: var(--accent); font: inherit; padding: 3px; border: 0; background: none; cursor: pointer; }
+.approval .approval-text-action:hover { text-decoration: underline; }
+.approval .approval-text-action:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.approval .approval-command .cmd { margin: 0; border: 0; border-radius: 0; max-height: none; padding: 12px; overflow: visible; white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; user-select: text; }
+.approval .approval-command .cmd.collapsed { max-height: 164px; overflow: hidden; }
+.approval .note-field { margin: 14px 0 0; }
+.approval .note-field textarea { color: var(--text); }
+.approval .approval-footer { flex: none; padding: 14px 22px 18px; border-top: 1px solid var(--line); background: var(--elevated); }
+.approval .approval-reason-toggle { display: block; margin: 0 0 8px; font-size: 12px; }
+.approval .choices { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); margin: 0; gap: 8px; }
+.approval .choice { min-width: 0; min-height: 46px; padding: 10px 12px; font-weight: 550; line-height: 1.4; overflow-wrap: anywhere; }
+.approval .choice.lasting { background: var(--panel); }
+.approval .choice small { margin-top: 4px; }
+.approval .approval-scope-hint { margin: 10px 0 0; font-size: 11px; color: var(--muted); text-align: center; line-height: 1.45; }
+@media (max-width: 560px) {
+  .scrim { padding: 10px; }
+  .dialog.approval { max-height: calc(100dvh - 20px); }
+  .approval .approval-head { padding: 14px 16px 12px; }
+  .approval .approval-body { padding: 14px 16px; }
+  .approval .approval-footer { padding: 12px 16px max(14px, env(safe-area-inset-bottom)); }
+  .approval .choice { min-height: 44px; padding: 8px; font-size: 13px; }
+}
