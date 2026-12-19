@@ -8,6 +8,7 @@ import { DelegationsPanel } from "./DelegationsPanel";
 import { PeersPanel } from "./PeersPanel";
 import { McpServersPanel } from "./McpServersPanel";
 import { SkillsPanel } from "./SkillsPanel";
+import { ProvidersModelsPanel } from "./ProvidersModelsPanel";
 import { ProjectDetailView } from "./ProjectDetailView";
 import { SchedulerPanel } from "./SchedulerPanel";
 import { pageTitle, type NavPage } from "./navigation";
@@ -330,13 +331,12 @@ export function WorkspacePage(props: Props) {
       </div>) : <p className="workspace-empty">Projects appear here when registered or when sessions are created within working directories.</p>}
     </Section>;
     })()}
-    {page === "providers" && <Section title="Configured providers" note={providers ? `${providers.providers.length} configured` : "Unavailable"}>
-      <p className="workspace-description">Providers are read from Drift's server configuration. Use the existing provider dialog to change the model for a selected session or create a session with a different provider.</p>
-      <div className="workspace-provider-list">
-        {(providers?.providers ?? []).map((p) => <div className="workspace-provider-row" key={p.name}><span className="workspace-provider-symbol">◈</span><div><strong>{p.name}</strong><small>{p.providerType} · {p.model}</small></div>{p.isDefault && <span className="workspace-label">Default</span>}</div>)}
-      </div>
-      {!providers && <p className="workspace-empty">Provider information is not available from the connected server.</p>}
-      <button type="button" className="workspace-secondary" onClick={props.onOpenProviderDialog}>{current ? "Switch session provider" : "Create session with provider"}</button>
+    {page === "providers" && <Section title="Providers & models" note={providers ? `${providers.providers.length} configured` : "Unavailable"}>
+      <ProvidersModelsPanel
+        providers={providers}
+        hasActiveSession={Boolean(current)}
+        onOpenProviderDialog={props.onOpenProviderDialog}
+      />
     </Section>}
     {page === "settings" && <div className="workspace-settings">
       <Section title="Appearance" note="Saved in this browser"><p className="workspace-description">Theme</p>
