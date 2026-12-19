@@ -845,6 +845,38 @@ export class Controller {
     return this.requireClient().getScheduler(sessionId);
   }
 
+  async listWorkspaceSchedules(limit = 100) {
+    return this.requireClient().listWorkspaceSchedules(limit);
+  }
+
+  async createWorkspaceSchedule(input: Parameters<AcpClient["createWorkspaceSchedule"]>[0]) {
+    return this.requireClient().createWorkspaceSchedule(input);
+  }
+
+  async updateWorkspaceSchedule(input: Parameters<AcpClient["updateWorkspaceSchedule"]>[0]) {
+    return this.requireClient().updateWorkspaceSchedule(input);
+  }
+
+  async triggerWorkspaceSchedule(scheduleId: string, occurrenceKey: string) {
+    return this.requireClient().triggerWorkspaceSchedule(scheduleId, occurrenceKey);
+  }
+
+  async listWorkspaceDelegations(filter?: Parameters<AcpClient["listWorkspaceDelegations"]>[0]) {
+    return this.requireClient().listWorkspaceDelegations(filter);
+  }
+
+  async createWorkspaceDelegation(input: Parameters<AcpClient["createWorkspaceDelegation"]>[0]) {
+    return this.requireClient().createWorkspaceDelegation(input);
+  }
+
+  async updateWorkspaceDelegationStatus(input: Parameters<AcpClient["updateWorkspaceDelegationStatus"]>[0]) {
+    return this.requireClient().updateWorkspaceDelegationStatus(input);
+  }
+
+  async retryWorkspaceDelegation(id: string, requestId: string) {
+    return this.requireClient().retryWorkspaceDelegation(id, requestId);
+  }
+
   async getPlan(sessionId: string): Promise<PlanItem[]> {
     return this.requireClient().getPlan(sessionId);
   }

@@ -5,7 +5,7 @@ import type { SessionSummary } from "../acp/types";
 import { groupDelegationsBySession } from "../diff/session-tables";
 import type { ThemePreference } from "../lib/theme";
 import type { AppState } from "../store/model";
-import { DelegationsLifecyclePanel } from "./DelegationsLifecyclePanel";
+import { DelegationsLifecyclePanel, type DelegationRecord, type DelegationStatus } from "./DelegationsLifecyclePanel";
 import { SettingsPanel } from "./SettingsPanel";
 import { OverviewPanel } from "./OverviewPanel";
 import { PeersPanel } from "./PeersPanel";
@@ -15,7 +15,7 @@ import { ProvidersModelsPanel } from "./ProvidersModelsPanel";
 import { SessionsPanel } from "./SessionsPanel";
 import { ProjectsPanel } from "./ProjectsPanel";
 import { ProjectDetailView } from "./ProjectDetailView";
-import { SchedulerPanel } from "./SchedulerPanel";
+import { SchedulerPanel, type ManagedSchedule, type ScheduleStatus } from "./SchedulerPanel";
 import { pageTitle, type NavPage } from "./navigation";
 
 interface Props {
@@ -47,6 +47,12 @@ interface Props {
   onOpenProviderDialog(): void;
   onSetMode(id: string, mode: string): void;
   getScheduler(sessionId: string): Promise<ScheduledTimer[]>;
+  onCreateSchedule?(schedule: ManagedSchedule): Promise<void>;
+  onUpdateSchedule?(schedule: ManagedSchedule, status?: ScheduleStatus): Promise<void>;
+  onTriggerSchedule?(schedule: ManagedSchedule, occurrenceKey: string): Promise<void>;
+  onCreateDelegation?(record: DelegationRecord): Promise<void>;
+  onTransitionDelegation?(id: string, nextStatus: DelegationStatus, note: string): Promise<void>;
+  onRetryDelegation?(prev: DelegationRecord, attempt: DelegationRecord): Promise<void>;
   refreshSummary?(): Promise<void>;
   getHistory?(ids: string[]): Promise<{ groups: ReturnType<typeof groupDelegationsBySession>; scanned: number }>;
   getInventory?(sessionId: string): Promise<WorkspaceInventory>;
@@ -298,6 +304,9 @@ export function WorkspacePage(props: Props) {
         failures={failures}
         onOpenSession={onOpenSession}
         onRefresh={refreshTimers}
+        onCreateSchedule={props.onCreateSchedule}
+        onUpdateSchedule={props.onUpdateSchedule}
+        onTriggerSchedule={props.onTriggerSchedule}
       />
     </Section>}
     {page === "delegations" && <>
@@ -305,7 +314,13 @@ export function WorkspacePage(props: Props) {
       {props.getHistory && <PageAction busy={scanning} onClick={scanHistory}>Scan saved sessions</PageAction>}
       {historyStatus && <p className="workspace-description" role="status">{historyStatus}</p>}
       <Section title="Delegations" note={`${delegationCount} ${delegationCount === 1 ? "record" : "records"} · ${delegations.length} ${delegations.length === 1 ? "parent session" : "parent sessions"}`}>
-        <DelegationsLifecyclePanel groups={delegations} onOpenSession={onOpenSession} />
+        <DelegationsLifecyclePanel
+          groups={delegations}
+          onOpenSession={onOpenSession}
+          onCreateDelegation={props.onCreateDelegation}
+          onTransitionDelegation={props.onTransitionDelegation}
+          onRetryDelegation={props.onRetryDelegation}
+        />
       </Section>
     </>}
     {page === "projects" && props.selectedProjectId ? (

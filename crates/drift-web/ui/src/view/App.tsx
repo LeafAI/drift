@@ -360,6 +360,53 @@ export function App({ controller }: { controller: Controller }) {
             onOpenProviderDialog={() => { if (app.activeId) setProviderModal("switch"); else beginNewSession(undefined, true); }}
             onSetMode={(id, mode) => void controller.setMode(id, mode)}
             getScheduler={(id) => controller.getScheduler(id)}
+            onCreateSchedule={async (schedule) => {
+              await controller.createWorkspaceSchedule({
+                name: schedule.name,
+                targetMode: schedule.targetMode,
+                targetSessionId: schedule.targetMode === "session" ? schedule.sessionId : null,
+                projectId: schedule.projectId ?? null,
+                kind: schedule.kind,
+                expression: schedule.expression,
+                timezone: schedule.timezone,
+                nextRunAt: schedule.nextRunAt,
+                misfirePolicy: schedule.misfirePolicy,
+              });
+            }}
+            onUpdateSchedule={async (schedule, status) => {
+              const allowedStatus = status === "running" || status === "paused" || status === "cancelled" ? status : undefined;
+              await controller.updateWorkspaceSchedule({
+                id: schedule.id,
+                name: schedule.name,
+                expression: schedule.expression,
+                timezone: schedule.timezone,
+                status: allowedStatus,
+                nextRunAt: schedule.nextRunAt,
+                lastRunAt: schedule.lastRunAt,
+                misfirePolicy: schedule.misfirePolicy,
+              });
+            }}
+            onTriggerSchedule={async (schedule, occurrenceKey) => {
+              await controller.triggerWorkspaceSchedule(schedule.id, occurrenceKey);
+            }}
+            onCreateDelegation={async (record) => {
+              await controller.createWorkspaceDelegation({
+                requestId: record.id,
+                parentSessionId: record.parentSessionId,
+                targetSessionId: record.targetSessionId || null,
+                summary: record.prompt,
+              });
+            }}
+            onTransitionDelegation={async (id, nextStatus, note) => {
+              await controller.updateWorkspaceDelegationStatus({
+                id,
+                status: nextStatus,
+                summary: note,
+              });
+            }}
+            onRetryDelegation={async (prev, attempt) => {
+              await controller.retryWorkspaceDelegation(prev.id, attempt.id);
+            }}
             refreshSummary={async () => {
               await Promise.all([controller.refreshSessions(), controller.refreshProviders(app.activeId ?? undefined), refreshProjects()]);
             }}

@@ -445,6 +445,31 @@ fn val_opt_f64(v: Value) -> Option<f64> {
     }
 }
 
+fn compute_next_run_at(
+    kind: &str,
+    expr: &str,
+    now: DateTime<Utc>,
+) -> Result<Option<String>, WebStoreError> {
+    match kind {
+        "once" | "one_time" => {
+            if let Ok(dt) = DateTime::parse_from_rfc3339(expr) {
+                Ok(Some(dt.with_timezone(&Utc).to_rfc3339()))
+            } else {
+                Ok(None)
+            }
+        }
+        "interval" => {
+            let numeric = expr.strip_suffix('s').unwrap_or(expr);
+            let secs = numeric.parse::<u64>().map_err(|_| {
+                WebStoreError::InvalidInput(format!("invalid interval expression: {expr}"))
+            })?;
+            Ok(Some((now + chrono::Duration::seconds(secs as i64)).to_rfc3339()))
+        }
+        "calendar" | "cron" => Ok(None),
+        _ => Ok(None),
+    }
+}
+
 fn opt_text_param(v: Option<&str>) -> Value {
     match v {
         Some(s) => Value::Text(s.to_string()),
@@ -1182,6 +1207,10 @@ impl WebStore {
         let id = format!("sched-{}", Uuid::new_v4().simple());
         let now = Utc::now();
         let now_str = now.to_rfc3339();
+        let computed_next_run = match input.next_run_at.clone() {
+            Some(v) if !v.trim().is_empty() => Some(v),
+            _ => compute_next_run_at(kind.as_str(), expr, now)?,
+        };
         let guard = self.conn.lock().await;
         guard
             .execute(
@@ -1200,7 +1229,7 @@ impl WebStore {
                     Value::Text(input.kind.trim().to_string()),
                     Value::Text(input.expression.trim().to_string()),
                     Value::Text(input.timezone.trim().to_string()),
-                    opt_text_param(input.next_run_at.as_deref()),
+                    opt_text_param(computed_next_run.as_deref()),
                     Value::Text(misfire.clone()),
                     Value::Text(now_str),
                 ],
@@ -1218,7 +1247,7 @@ impl WebStore {
             expression: input.expression.trim().to_string(),
             timezone: input.timezone.trim().to_string(),
             status: "running".to_string(),
-            next_run_at: input.next_run_at,
+            next_run_at: computed_next_run,
             last_run_at: None,
             misfire_policy: misfire,
             revision: 1,
@@ -2698,6 +2727,57 @@ mod tests {
             store.list_delegation_intents(&alice, Some("sess-parent"), None, 10).await.unwrap();
         assert_eq!(all.len(), 2);
     }
+
+    #[tokio::test]
+    async fn create_schedule_computes_next_run_at_for_interval_and_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = WebStore::open_path(dir.path().join("web.sqlite3")).await.unwrap();
+        let owner = OwnerScope::from_authenticated(Some("alice")).unwrap();
+
+        let interval_sched = store
+            .create_schedule(
+                &owner,
+                CreateScheduleInput {
+                    name: "heartbeat".to_string(),
+                    target_mode: "existing_session".to_string(),
+                    target_session_id: Some("sess-1".to_string()),
+                    project_id: None,
+                    kind: "interval".to_string(),
+                    expression: "300s".to_string(),
+                    timezone: "UTC".to_string(),
+                    next_run_at: None,
+                    misfire_policy: Some("fire_once".to_string()),
+                },
+            )
+            .await
+            .unwrap();
+        let next_dt = DateTime::parse_from_rfc3339(interval_sched.next_run_at.as_deref().unwrap())
+            .unwrap()
+            .with_timezone(&Utc);
+        let diff = next_dt.signed_duration_since(interval_sched.created_at).num_seconds();
+        assert!((295..=305).contains(&diff), "expected ~300s diff, got {diff}");
+
+        let target_ts = "2030-01-01T12:00:00Z";
+        let once_sched = store
+            .create_schedule(
+                &owner,
+                CreateScheduleInput {
+                    name: "one-off".to_string(),
+                    target_mode: "existing_session".to_string(),
+                    target_session_id: Some("sess-1".to_string()),
+                    project_id: None,
+                    kind: "once".to_string(),
+                    expression: target_ts.to_string(),
+                    timezone: "UTC".to_string(),
+                    next_run_at: None,
+                    misfire_policy: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(once_sched.next_run_at.as_deref().unwrap().starts_with("2030-01-01T12:00:00"));
+    }
+
     #[tokio::test]
     async fn create_schedule_validates_kind_target_misfire_and_interval() {
         let tmp = tempfile::tempdir().unwrap();
