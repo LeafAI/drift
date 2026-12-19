@@ -110,6 +110,35 @@ export interface ListDirResult {
   readonly truncated: boolean;
 }
 
+export interface ProjectConfig {
+  readonly instructions?: string;
+  readonly skills?: readonly string[];
+  readonly mcpServers?: readonly string[];
+  readonly defaultProvider?: string;
+  readonly defaultModel?: string;
+}
+
+export function parseProjectConfig(value: unknown): ProjectConfig | undefined {
+  if (!isRecord(value)) return undefined;
+  const toStringList = (v: unknown): string[] | undefined =>
+    Array.isArray(v) ? v.filter((item): item is string => typeof item === "string") : undefined;
+  const cfg: {
+    instructions?: string;
+    skills?: string[];
+    mcpServers?: string[];
+    defaultProvider?: string;
+    defaultModel?: string;
+  } = {};
+  if (typeof value.instructions === "string") cfg.instructions = value.instructions;
+  const skills = toStringList(value.skills);
+  if (skills) cfg.skills = skills;
+  const mcpServers = toStringList(value.mcpServers);
+  if (mcpServers) cfg.mcpServers = mcpServers;
+  if (typeof value.defaultProvider === "string") cfg.defaultProvider = value.defaultProvider;
+  if (typeof value.defaultModel === "string") cfg.defaultModel = value.defaultModel;
+  return Object.keys(cfg).length > 0 ? cfg : undefined;
+}
+
 export interface ProjectRecord {
   readonly id: string;
   readonly owner?: string;
@@ -121,6 +150,7 @@ export interface ProjectRecord {
   readonly archived: boolean;
   readonly archivedAt?: string;
   readonly revision: number;
+  readonly config?: ProjectConfig;
 }
 
 export function parseProjectRecord(value: unknown): ProjectRecord {
@@ -148,6 +178,7 @@ export function parseProjectRecord(value: unknown): ProjectRecord {
       typeof value.revision === "number" && Number.isInteger(value.revision) && value.revision >= 1
         ? value.revision
         : 1,
+    ...(parseProjectConfig(value.config) ? { config: parseProjectConfig(value.config) } : {}),
   };
 }
 
@@ -533,7 +564,13 @@ export class AcpClient {
 
   async updateProject(
     id: string,
-    patch: { name?: string; description?: string; archived?: boolean; expectedRevision?: number },
+    patch: {
+      name?: string;
+      description?: string;
+      archived?: boolean;
+      expectedRevision?: number;
+      config?: ProjectConfig;
+    },
   ): Promise<ProjectRecord> {
     const response = await this.rpc.request("project/update", { id, ...patch });
     if (!isRecord(response)) throw new Error("malformed project/update response");

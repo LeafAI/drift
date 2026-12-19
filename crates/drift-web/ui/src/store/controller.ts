@@ -798,7 +798,13 @@ export class Controller {
 
   async updateProject(
     id: string,
-    patch: { name?: string; description?: string; archived?: boolean; expectedRevision?: number },
+    patch: {
+      name?: string;
+      description?: string;
+      archived?: boolean;
+      expectedRevision?: number;
+      config?: import("../acp/client").ProjectConfig;
+    },
   ): Promise<import("../acp/client").ProjectRecord> {
     return this.requireClient().updateProject(id, patch);
   }

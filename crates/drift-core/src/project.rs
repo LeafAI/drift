@@ -27,6 +27,9 @@ pub const PROJECT_SCHEMA_VERSION: u32 = 2;
 
 const MAX_NAME_LEN: usize = 120;
 const MAX_DESCRIPTION_LEN: usize = 2000;
+const MAX_INSTRUCTIONS_LEN: usize = 8000;
+const MAX_REF_LEN: usize = 120;
+const MAX_REF_LIST_LEN: usize = 64;
 const REGISTRY_DIR: &str = "projects";
 const REGISTRY_FILE: &str = "registry.json";
 const LOCK_FILE: &str = ".registry.lock";
@@ -54,6 +57,193 @@ pub struct Project {
     /// Monotonic revision counter for optimistic concurrency checks.
     #[serde(default = "default_revision")]
     pub revision: u64,
+    /// Optional project-level default configuration (non-secret overrides).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config: Option<ProjectConfig>,
+}
+
+/// Optional, non-secret project-level configuration overrides.
+///
+/// Inheritance order for new sessions is strictly:
+/// explicit session selection > project defaults > global defaults.
+/// Secrets and API keys must remain in existing credential stores and are
+/// rejected if supplied here.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skills: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_servers: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
+}
+
+impl ProjectConfig {
+    /// Returns `true` when no override fields are set.
+    pub fn is_empty(&self) -> bool {
+        self.instructions.is_none()
+            && self.skills.is_none()
+            && self.mcp_servers.is_none()
+            && self.default_provider.is_none()
+            && self.default_model.is_none()
+    }
+}
+
+/// Resolves effective configuration for a new session using strict precedence:
+/// `explicit` > `project` > `global`.
+pub fn resolve_project_config(
+    explicit: &ProjectConfig,
+    project: Option<&ProjectConfig>,
+    global: &ProjectConfig,
+) -> ProjectConfig {
+    let pick_str = |e: &Option<String>, p: Option<&Option<String>>, g: &Option<String>| {
+        e.clone().or_else(|| p.and_then(|v| v.clone())).or_else(|| g.clone())
+    };
+    let pick_vec =
+        |e: &Option<Vec<String>>, p: Option<&Option<Vec<String>>>, g: &Option<Vec<String>>| {
+            e.clone().or_else(|| p.and_then(|v| v.clone())).or_else(|| g.clone())
+        };
+    ProjectConfig {
+        instructions: pick_str(
+            &explicit.instructions,
+            project.map(|c| &c.instructions),
+            &global.instructions,
+        ),
+        skills: pick_vec(&explicit.skills, project.map(|c| &c.skills), &global.skills),
+        mcp_servers: pick_vec(
+            &explicit.mcp_servers,
+            project.map(|c| &c.mcp_servers),
+            &global.mcp_servers,
+        ),
+        default_provider: pick_str(
+            &explicit.default_provider,
+            project.map(|c| &c.default_provider),
+            &global.default_provider,
+        ),
+        default_model: pick_str(
+            &explicit.default_model,
+            project.map(|c| &c.default_model),
+            &global.default_model,
+        ),
+    }
+}
+
+fn looks_like_secret(value: &str) -> bool {
+    let lower = value.to_ascii_lowercase();
+    lower.starts_with("sk-")
+        || lower.starts_with("bearer ")
+        || lower.contains("api_key=")
+        || lower.contains("apikey=")
+        || lower.contains("password=")
+        || lower.contains("secret=")
+        || lower.contains("access_token=")
+}
+
+fn validate_ref_name(raw: &str, kind: &str) -> Result<String, ProjectError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ProjectError::InvalidInput(format!("{kind} name cannot be empty")));
+    }
+    if trimmed.len() > MAX_REF_LEN {
+        return Err(ProjectError::InvalidInput(format!(
+            "{kind} name exceeds {MAX_REF_LEN} characters"
+        )));
+    }
+    if trimmed.chars().any(char::is_control)
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+    {
+        return Err(ProjectError::InvalidInput(format!("invalid {kind} reference: {trimmed}")));
+    }
+    if looks_like_secret(trimmed) {
+        return Err(ProjectError::InvalidInput(format!(
+            "{kind} reference must not contain credentials or secrets"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Validates and normalizes a [`ProjectConfig`], rejecting oversized strings,
+/// control characters, path traversal in references, and inline secrets.
+pub fn validate_project_config(cfg: &ProjectConfig) -> Result<ProjectConfig, ProjectError> {
+    let instructions = match cfg.instructions.as_deref() {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                if trimmed.len() > MAX_INSTRUCTIONS_LEN {
+                    return Err(ProjectError::InvalidInput(format!(
+                        "project instructions exceed {MAX_INSTRUCTIONS_LEN} characters"
+                    )));
+                }
+                if trimmed.contains('\0') {
+                    return Err(ProjectError::InvalidInput(
+                        "project instructions must not contain NUL bytes".to_string(),
+                    ));
+                }
+                Some(trimmed.to_string())
+            }
+        }
+        None => None,
+    };
+
+    let validate_list =
+        |maybe: &Option<Vec<String>>, kind: &str| -> Result<Option<Vec<String>>, ProjectError> {
+            let Some(items) = maybe else {
+                return Ok(None);
+            };
+            if items.len() > MAX_REF_LIST_LEN {
+                return Err(ProjectError::InvalidInput(format!(
+                    "too many {kind} references (max {MAX_REF_LIST_LEN})"
+                )));
+            }
+            let mut out = Vec::with_capacity(items.len());
+            for raw in items {
+                let norm = validate_ref_name(raw, kind)?;
+                if !out.contains(&norm) {
+                    out.push(norm);
+                }
+            }
+            Ok(Some(out))
+        };
+
+    let skills = validate_list(&cfg.skills, "skill")?;
+    let mcp_servers = validate_list(&cfg.mcp_servers, "MCP server")?;
+
+    let validate_opt_id =
+        |maybe: &Option<String>, field: &str| -> Result<Option<String>, ProjectError> {
+            let Some(raw) = maybe else {
+                return Ok(None);
+            };
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            if trimmed.len() > MAX_REF_LEN || trimmed.chars().any(char::is_control) {
+                return Err(ProjectError::InvalidInput(format!("invalid {field} value")));
+            }
+            if looks_like_secret(trimmed) {
+                return Err(ProjectError::InvalidInput(format!(
+                    "{field} must reference a configured name, not a secret"
+                )));
+            }
+            Ok(Some(trimmed.to_string()))
+        };
+
+    Ok(ProjectConfig {
+        instructions,
+        skills,
+        mcp_servers,
+        default_provider: validate_opt_id(&cfg.default_provider, "defaultProvider")?,
+        default_model: validate_opt_id(&cfg.default_model, "defaultModel")?,
+    })
 }
 
 fn default_revision() -> u64 {
@@ -77,6 +267,8 @@ pub struct UpdateProjectInput {
     /// Optional optimistic-concurrency guard; fails with [`ProjectError::Conflict`]
     /// if the stored project's revision differs.
     pub expected_revision: Option<u64>,
+    /// Optional replacement for project-level default configuration.
+    pub config: Option<ProjectConfig>,
 }
 
 /// Errors produced by [`ProjectStore`].
@@ -204,6 +396,7 @@ impl ProjectStore {
             archived: false,
             archived_at: None,
             revision: 1,
+            config: None,
         };
         envelope.projects.push(project.clone());
         envelope.schema_version = PROJECT_SCHEMA_VERSION;
@@ -307,6 +500,7 @@ impl ProjectStore {
         }
         let name = patch.name.as_deref().map(validate_name).transpose()?;
         let description = patch.description.as_deref().map(validate_description).transpose()?;
+        let config = patch.config.as_ref().map(validate_project_config).transpose()?;
 
         let _mem = self.guard.lock().unwrap_or_else(|p| p.into_inner());
         let _file_lock = self.lock_exclusive()?;
@@ -346,6 +540,14 @@ impl ProjectStore {
             project.archived = archived;
             project.archived_at = if archived { Some(Utc::now()) } else { None };
             changed = true;
+        }
+
+        if let Some(new_cfg) = config {
+            let normalized = if new_cfg.is_empty() { None } else { Some(new_cfg) };
+            if project.config != normalized {
+                project.config = normalized;
+                changed = true;
+            }
         }
 
         if changed {
@@ -893,5 +1095,85 @@ mod tests {
         assert!(!restored.archived);
         assert!(restored.archived_at.is_none());
         assert_eq!(reloaded.list(Some("alice"), false).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn project_config_validates_inherits_and_persists() {
+        let base = tempfile::tempdir().unwrap();
+        let proj_dir = tempfile::tempdir().unwrap();
+        let store = ProjectStore::new(base.path());
+        let created = store
+            .create(
+                Some("alice"),
+                CreateProjectInput {
+                    canonical_dir: proj_dir.path().to_string_lossy().into_owned(),
+                    name: Some("Configured".to_string()),
+                    description: None,
+                },
+            )
+            .unwrap();
+
+        // Rejects secret-like values and path traversal references.
+        assert!(
+            validate_project_config(&ProjectConfig {
+                default_provider: Some("sk-secret-value".to_string()),
+                ..Default::default()
+            })
+            .is_err()
+        );
+        assert!(
+            validate_project_config(&ProjectConfig {
+                skills: Some(vec!["../escape".to_string()]),
+                ..Default::default()
+            })
+            .is_err()
+        );
+        assert!(
+            validate_project_config(&ProjectConfig {
+                mcp_servers: Some(vec!["bad/name".to_string()]),
+                ..Default::default()
+            })
+            .is_err()
+        );
+
+        // Valid config persists across reload and bumps revision.
+        let cfg = ProjectConfig {
+            instructions: Some("Prefer concise diffs.".to_string()),
+            skills: Some(vec!["lint".to_string(), "lint".to_string(), "test".to_string()]),
+            mcp_servers: Some(vec!["github".to_string()]),
+            default_provider: Some("anthropic".to_string()),
+            default_model: Some("claude-sonnet".to_string()),
+        };
+        let updated = store
+            .update(
+                Some("alice"),
+                &created.id,
+                UpdateProjectInput {
+                    config: Some(cfg),
+                    expected_revision: Some(created.revision),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(updated.revision, created.revision + 1);
+        let reloaded = ProjectStore::new(base.path()).get(Some("alice"), &created.id).unwrap();
+        let stored = reloaded.config.as_ref().unwrap();
+        assert_eq!(stored.skills.as_deref(), Some(&["lint".to_string(), "test".to_string()][..]));
+
+        // Inheritance precedence: explicit > project > global.
+        let global = ProjectConfig {
+            instructions: Some("Global rule".to_string()),
+            default_provider: Some("openai".to_string()),
+            default_model: Some("gpt-global".to_string()),
+            ..Default::default()
+        };
+        let explicit = ProjectConfig {
+            default_model: Some("explicit-model".to_string()),
+            ..Default::default()
+        };
+        let resolved = resolve_project_config(&explicit, Some(stored), &global);
+        assert_eq!(resolved.default_model.as_deref(), Some("explicit-model"));
+        assert_eq!(resolved.default_provider.as_deref(), Some("anthropic"));
+        assert_eq!(resolved.instructions.as_deref(), Some("Prefer concise diffs."));
     }
 }

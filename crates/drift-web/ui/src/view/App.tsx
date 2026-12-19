@@ -39,6 +39,7 @@ import { Notices } from "./Notices";
 import { ProviderDialog } from "./ProviderDialog";
 import { ProjectCreateDialog } from "./ProjectCreateDialog";
 import { ProjectEditDialog } from "./ProjectEditDialog";
+import { ProjectConfigDialog } from "./ProjectConfigDialog";
 import { ProjectImportDialog } from "./ProjectImportDialog";
 import { ProjectFolderDialog } from "./ProjectFolderDialog";
 import { ResizeHandle } from "./ResizeHandle";
@@ -113,6 +114,7 @@ export function App({ controller }: { controller: Controller }) {
   const [createProjectDialog, setCreateProjectDialog] = useState<{ initialDirectory?: string } | null>(null);
   const [editingProject, setEditingProject] = useState<ProjectRecord | null>(null);
   const [importProjectsOpen, setImportProjectsOpen] = useState(false);
+  const [configuringProject, setConfiguringProject] = useState<ProjectRecord | null>(null);
   const [registeredProjects, setRegisteredProjects] = useState<ProjectRecord[]>([]);
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(() => {
     try { return window.sessionStorage.getItem("drift.selectedProjectId"); } catch { return null; }
@@ -315,6 +317,7 @@ export function App({ controller }: { controller: Controller }) {
             onOpenCreateProject={(initialDirectory) => setCreateProjectDialog({ ...(initialDirectory ? { initialDirectory } : {}) })}
             onOpenEditProject={(project) => setEditingProject(project)}
             onOpenDiscoverProjects={() => setImportProjectsOpen(true)}
+            onConfigureProject={(project) => setConfiguringProject(project)}
             onToggleArchiveProject={(project) => {
               void controller
                 .updateProject(project.id, {
@@ -601,6 +604,18 @@ export function App({ controller }: { controller: Controller }) {
           request={approvals[0].request}
           waiting={approvals.length - 1}
           onAnswer={(req, outcome) => controller.answerApproval(req, outcome)}
+        />
+      )}
+      {configuringProject && (
+        <ProjectConfigDialog
+          project={configuringProject}
+          availableProviders={providers?.providers.map((p) => p.name)}
+          onClose={() => setConfiguringProject(null)}
+          onSubmit={async (id, patch) => {
+            const updated = await controller.updateProject(id, patch);
+            setRegisteredProjects((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
+            return updated;
+          }}
         />
       )}
       {importProjectsOpen && (

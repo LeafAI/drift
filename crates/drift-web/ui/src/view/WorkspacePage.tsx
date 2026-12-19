@@ -35,6 +35,7 @@ interface Props {
   onOpenEditProject?(project: ProjectRecord): void;
   onToggleArchiveProject?(project: ProjectRecord): void;
   onOpenDiscoverProjects?(): void;
+  onConfigureProject?(project: ProjectRecord): void;
   onNewSessionWithProject?(folder: string, projectId: string): void;
   onDeleteSession(id: string): void;
   onOpenProviderDialog(): void;
@@ -270,6 +271,7 @@ export function WorkspacePage(props: Props) {
         onOpenSession={onOpenSession}
         onEdit={props.onOpenEditProject}
         onToggleArchive={props.onToggleArchiveProject}
+        onConfigure={props.onConfigureProject}
       />
     ) : page === "projects" && (() => {
       const allRegistered = props.registeredProjects ?? [];
