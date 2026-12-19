@@ -55,7 +55,7 @@ interface Props {
   onRetryDelegation?(prev: DelegationRecord, attempt: DelegationRecord): Promise<void>;
   refreshSummary?(): Promise<void>;
   getHistory?(ids: string[]): Promise<{ groups: ReturnType<typeof groupDelegationsBySession>; scanned: number }>;
-  getInventory?(sessionId: string): Promise<WorkspaceInventory>;
+  getInventory?(sessionId?: string | null): Promise<WorkspaceInventory>;
 }
 
 type TimerGroup = { session: SessionSummary; timers: ScheduledTimer[] };
@@ -114,7 +114,7 @@ export function useLiveInventory(page: NavPage, sessionId: string | null, getInv
   useEffect(() => {
     if (!["overview", "agents", "skills", "mcp"].includes(page)) return;
     setData(null); setLoading(false); setError(null);
-    if (!sessionId || !getter.current) return;
+    if (!getter.current) return;
     let active = true;
     let busy = false;
     const load = async () => {
@@ -264,8 +264,8 @@ export function WorkspacePage(props: Props) {
   return <div className="workspace-page" data-page={page}>
     <WorkspaceShell title={pageTitle(page)} action={page === "sessions" ?
       <Button variant="primary" onClick={() => onNewSession()}>+ New session</Button> : undefined}>
-    {!inventorySessionId && ["skills", "agents", "mcp"].includes(page) &&
-      <Notice>Open a session to load its integration inventory.</Notice>}
+    {!inventorySessionId && !inventory && !inventoryLoading && ["skills", "agents", "mcp"].includes(page) &&
+      <Notice>{inventoryError ?? "Showing host-level integrations when no session is open."}</Notice>}
     {inventory && inventory.warnings.length > 0 && <div className="workspace-warning" role="status">Partial integration data: {inventory.warnings.join("; ")}</div>}
     {page === "overview" && <OverviewPanel
       refreshSummary={async () => {

@@ -833,7 +833,7 @@ export class Controller {
     return this.requireClient().readFile(sessionId, path);
   }
 
-  async getWorkspaceInventory(sessionId: string): Promise<import("../acp/client").WorkspaceInventory> {
+  async getWorkspaceInventory(sessionId?: string | null): Promise<import("../acp/client").WorkspaceInventory> {
     return this.requireClient().getWorkspaceInventory(sessionId);
   }
 

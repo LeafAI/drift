@@ -110,6 +110,13 @@ struct SessionPlanParams {
     session_id: String,
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WorkspaceInventoryParams {
+    #[serde(default)]
+    session_id: Option<String>,
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct SessionPlanResult {
@@ -269,18 +276,28 @@ async fn handle_workspace_inventory(
     request: UntypedMessage,
     owner: Option<&str>,
 ) -> Result<serde_json::Value, AcpError> {
-    let params: SessionPlanParams = serde_json::from_value(request.params().clone())
-        .map_err(|_| AcpError::invalid_params().data("sessionId is required"))?;
-    let sid = drift_core::SessionId(params.session_id);
-    if !state.connections.may_share(&sid.0, owner) {
-        return Err(AcpError::invalid_params().data("unknown session"));
-    }
-    let session = state
-        .session_manager
-        .get_session(&sid)
-        .await
-        .map_err(|_| AcpError::invalid_params().data("unknown session"))?;
-    let cwd = session.cwd.unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+    let params: WorkspaceInventoryParams =
+        serde_json::from_value(request.params().clone()).unwrap_or_default();
+    let session_id = params.session_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let (sid, cwd) = match session_id {
+        Some(raw_sid) => {
+            let sid = drift_core::SessionId(raw_sid);
+            if !state.connections.may_share(&sid.0, owner) {
+                return Err(AcpError::invalid_params().data("unknown session"));
+            }
+            let session = state
+                .session_manager
+                .get_session(&sid)
+                .await
+                .map_err(|_| AcpError::invalid_params().data("unknown session"))?;
+            let cwd = session.cwd.unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+            (Some(sid), cwd)
+        }
+        None if owner.is_some() => {
+            return Err(AcpError::invalid_params().data("sessionId is required"));
+        }
+        None => (None, std::env::current_dir().unwrap_or_default()),
+    };
     let home = if owner.is_none() { dirs::home_dir() } else { None };
     let mut skills = drift_tools::plugin_content::list_local_skills(&cwd, home.as_deref())
         .into_iter()
@@ -370,7 +387,7 @@ async fn handle_workspace_inventory(
     }
     // Authenticated users see only peer connections currently attached to
     // this authorized session, not the host's saved peers or other sessions.
-    let peer_filter = owner.map(|_| sid.0.as_str());
+    let peer_filter = owner.and_then(|_| sid.as_ref().map(|s| s.0.as_str()));
     let peers = match crate::agent_conn::list_peers().await {
         Ok(value) => serde_json::Value::Array(
             value

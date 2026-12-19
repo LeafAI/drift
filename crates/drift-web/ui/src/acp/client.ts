@@ -660,8 +660,9 @@ export class AcpClient {
     };
   }
 
-  async getWorkspaceInventory(sessionId: string): Promise<WorkspaceInventory> {
-    return parseWorkspaceInventory(await this.rpc.request("workspace/inventory", { sessionId }));
+  async getWorkspaceInventory(sessionId?: string | null): Promise<WorkspaceInventory> {
+    const params = sessionId ? { sessionId } : {};
+    return parseWorkspaceInventory(await this.rpc.request("workspace/inventory", params));
   }
 
   async getScheduler(sessionId: string): Promise<ScheduledTimer[]> {
