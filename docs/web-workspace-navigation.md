@@ -1,13 +1,14 @@
 # Drift Web workspace navigation
 
-The left sidebar now provides global navigation alongside the quick-access recent-session list. Navigating to a workspace page does not stop or detach an ACP session, and the chat composer remains mounted (including unsent drafts and attachments). Selecting a recent session returns to chat. The right inspector remains session-scoped, with Files, Changes, Plan, Delegations, and Scheduler tabs.
+The left sidebar now provides global navigation alongside the quick-access recent-session list. Navigating to a workspace page does not stop or detach an ACP session, and the chat composer remains mounted (including unsent drafts and attachments). Selecting a recent session returns to chat. The right inspector has Files and Changes tabs. Open Plan, Scheduler and Delegations from the left sidebar.
 
 ## Pages
 
 - **Overview**: Available session count, running loaded sessions, pending approvals, upcoming timers and delegation activity from loaded sessions.
 - **Sessions**: Search by title, session ID or working directory; filter active sessions; open or delete sessions.
-- **Scheduler**: Live `schedule_wakeup` timers grouped by active session. The Web page refreshes every 15 seconds while visible. The existing `/task` commands remain responsible for cancellations, and prompts can schedule new timers.
-- **Delegations**: Existing session-grouped, bordered delegation panel aggregated across currently loaded sessions. Open older sessions to load their delegation history.
+- **Plan** groups tasks by open session. Filter by status, refresh the list, or return to a session from its plan.
+- **Scheduler** shows live session timers, schedule management controls, and execution history.
+- **Delegations** shows calls from loaded sessions. Use **Scan saved sessions** to include older calls without opening those sessions.
 - **Agents & Peers**: Live saved peer inventory and connection statuses from the host's ACP peer store, alongside observed session delegations. Authenticated multi-user sessions see only peers currently attached to their authorized session; unrelated host-level connections are hidden.
 - **Projects**: Group known sessions by their actual working directories. Each project offers a **New session** action with that folder preselected. Project grouping is derived from session metadata, not a separate project database.
 - **Skills**: Live installed skill names from Drift's local search paths and installed plugin registry. Only names and source labels are returned; not skill contents.
