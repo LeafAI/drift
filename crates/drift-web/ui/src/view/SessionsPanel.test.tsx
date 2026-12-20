@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
+import { renderToStaticMarkup } from "react-dom/server";
 import type { SessionSummary } from "../acp/types";
-import { applyBulkArchive, filterAndSortSessions } from "./SessionsPanel";
+import { applyBulkArchive, filterAndSortSessions, SessionsPanel } from "./SessionsPanel";
 
 const sample: SessionSummary[] = [
   { id: "s1", title: "Alpha", active: true, cwd: "/proj/a", updatedAt: "2026-12-19T00:00:00Z" },
@@ -31,4 +32,13 @@ describe("SessionsPanel filtering, sorting, and cross-owner bulk archive", () =>
     expect(nextArchived.has("foreign-999")).toBe(false);
     expect(outcomes.find((o) => o.id === "foreign-999")?.ok).toBe(false);
   });
+});
+
+test("active and historical sessions each have a Copy session ID menu action", () => {
+  const html = renderToStaticMarkup(<SessionsPanel sessions={sample} activeId="s1"
+    onOpenSession={() => {}} onNewSession={() => {}} onDeleteSession={() => {}} />);
+  for (const { title } of sample) {
+    const menu = html.split('role="group" aria-label="Actions for ' + title + '"')[1]?.split("</div>")[0];
+    expect(menu).toContain(">Copy session ID</button>");
+  }
 });
