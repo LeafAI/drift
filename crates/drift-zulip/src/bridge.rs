@@ -16,6 +16,8 @@ pub enum BridgeAction {
     None,
     /// List persisted sessions on disk under `~/.drift/sessions/<project>/` (`~` already expanded).
     ListSessionsInDir { dir: String },
+    /// Combine saved and active sessions, optionally scoped to an expanded path.
+    ListRecent { dir: Option<String> },
     /// Send a user prompt into a session.
     SessionInput { session_id: String, content: String },
     /// Load/open an existing session within its working folder.
@@ -194,6 +196,9 @@ impl ZulipBridge {
     ) -> BridgeAction {
         let mut action = BridgeAction::None;
         let reply = match cmd {
+            ControlCommand::ListRecent { dir } => {
+                return BridgeAction::ListRecent { dir: dir.as_deref().map(expand_tilde) };
+            }
             ControlCommand::List { dir } => {
                 if let Some(raw_dir) = dir {
                     let expanded = expand_tilde(&raw_dir);
@@ -331,6 +336,21 @@ impl ZulipBridge {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn recent_list_routes_with_or_without_a_folder() {
+        let config = ZulipConfig::from_yaml_str(
+            "zulip:\n  server_url: https://zulip.example.com\n  bot_email: bot@example.com\n  api_key: test\n  allowed_user_ids: [10]\n",
+        ).unwrap();
+        let mut bridge = ZulipBridge::new(config);
+        for (command, dir) in [
+            ("list --recent", None),
+            ("list --recent ~/My Project", Some(expand_tilde("~/My Project"))),
+        ] {
+            let msg = RoutedMessage::Control(crate::parse_control_command(command));
+            assert_eq!(bridge.handle_routed(msg, &[]).await, BridgeAction::ListRecent { dir });
+        }
+    }
 
     #[test]
     fn mapping_restricts_the_allowlist_and_never_grants_trusted_access() {

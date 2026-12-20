@@ -57,7 +57,8 @@ pub fn format_approval_prompt(title: &str, options: &[String]) -> String {
 pub fn format_help() -> String {
     [
         "**drift-zulip commands:**",
-        "- `list [dir]` — list sessions (sorted by last updated and message count; supports `~`)",
+        "- `list [dir]` — list active sessions, or saved sessions in a directory (supports `~`)",
+        "- `list --recent [dir]` — show the 10 most recently updated sessions across folders or in one directory",
         "- `sessions` — list currently opened sessions",
         "- `open <session_id>` — load a session in its working folder and pipe to topic `<session_id>`",
         "- `new <cwd> [provider]` — create a new session in `<cwd>` (supports `~`), optionally using `[provider]`, and open it",

@@ -27,11 +27,16 @@ Parsed in the `control` topic (supports optional `@bot` mention prefix):
 |---|---|
 | `list` | Lists accessible active sessions |
 | `list <directory>` | Lists accessible saved sessions in that directory |
+| `list --recent [directory]` | Shows up to 10 accessible active and saved sessions, newest activity first. Omit the directory to search all projects. |
 | `new <directory> [provider]` | Creates a session and starts forwarding it |
 | `open <session_id>` / `pipe <session_id>` | Loads a session and forwards updates to its topic |
 | `sessions` / `piped` | Lists sessions opened through this account's bridge |
 | `close <session_id>` / `unpipe <session_id>` | Closes the active session in Drift and stops forwarding. Saved history remains on disk. |
 | `cancel <session_id>` | Cancels the active turn |
+
+For example, `list --recent ~/My Projects` and `list ~/My Projects --recent`
+both search that exact folder. The bridge preserves spaces and expands `~`.
+Listing recent sessions does not open them or start forwarding messages.
 
 ## Rate Limiting & Message Batching
 

@@ -230,10 +230,27 @@ fn spawn_account(
                     let Some(msg) = maybe_msg else {
                         break;
                     };
-                    let sessions = list_sessions(&state, &epoch).await;
+                    let sessions = match &msg {
+                        RoutedMessage::Control(drift_zulip::ControlCommand::ListRecent { .. }) => Vec::new(),
+                        _ => list_sessions(&state, &epoch).await,
+                    };
                     let action = bridge.handle_routed(msg, &sessions).await;
                     match action {
                         BridgeAction::None => {}
+                        BridgeAction::ListRecent { dir } => {
+                            let saved = match state.session_manager.list_session_summaries().await {
+                                Ok(entries) => entries,
+                                Err(err) => {
+                                    warn!("drift-zulip: failed to list saved sessions: {err}");
+                                    bridge.reply_control("Could not list recent sessions. Please retry.").await;
+                                    continue;
+                                }
+                            };
+                            let active = state.session_manager.list_active_session_entries().await;
+                            let body = recent_sessions(active.into_iter().chain(saved), dir.as_deref(),
+                                |id| state.connections.permits(id, &epoch));
+                            bridge.reply_control(&body).await;
+                        }
                         BridgeAction::ListSessionsInDir { dir } => {
                             let rows = list_persisted_sessions_in_dir(&dir, &bridge, &state, &epoch);
                             let body = format!("Sessions in `{dir}`:\n\n{}", format_session_list(&rows));
@@ -795,4 +812,142 @@ fn list_persisted_sessions_in_dir(
             .then_with(|| b.1.id.cmp(&a.1.id))
     });
     rows.into_iter().map(|(_, s)| s).collect()
+}
+
+/// Read only session summaries. Loading every transcript to compute message
+/// counts would stall the bridge on accounts with large histories.
+fn recent_sessions(
+    entries: impl IntoIterator<Item = drift_core::SessionListEntry>,
+    dir: Option<&str>,
+    permits: impl Fn(&str) -> bool,
+) -> String {
+    use std::fmt::Write;
+    use std::path::Path;
+
+    let mut rows = Vec::new();
+    for entry in entries {
+        let meta = entry.metadata;
+        if !permits(&meta.id) {
+            continue;
+        }
+        if let Some(dir) = dir {
+            let path = Path::new(dir);
+            let matches = match meta.cwd.as_deref() {
+                Some(cwd) => Path::new(cwd) == path,
+                None => meta.project_name == project_name_for_cwd(path),
+            };
+            if !matches {
+                continue;
+            }
+        }
+        let updated = entry.last_activity_at.or_else(|| meta.created_at.parse().ok());
+        rows.push((updated, meta));
+    }
+    // A loaded session can also have a saved copy. Keep the newest timestamp.
+    rows.sort_by(|(ta, a), (tb, b)| tb.cmp(ta).then_with(|| a.id.cmp(&b.id)));
+    let mut seen = HashSet::new();
+    let mut out = String::new();
+    for (time, meta) in rows.into_iter().filter(|(_, m)| seen.insert(m.id.clone())).take(10) {
+        if out.is_empty() {
+            out.push_str("| Session ID | Title | Folder | Updated (UTC) |\n|---|---|---|---|\n");
+        }
+        let time =
+            time.map(|t| t.format("%Y-%m-%d %H:%M").to_string()).unwrap_or_else(|| "-".into());
+        let title = if meta.name.trim().is_empty() { "Untitled" } else { meta.name.trim() };
+        let folder = meta.cwd.as_deref().or(dir).unwrap_or("-");
+        writeln!(
+            out,
+            "| `{}` | {} | `{}` | {} |",
+            meta.id,
+            recent_cell(title),
+            recent_cell(folder),
+            time
+        )
+        .unwrap();
+    }
+    if out.is_empty() { "No sessions found.".into() } else { out }
+}
+
+fn recent_cell(value: &str) -> String {
+    let mut text = value
+        .chars()
+        .take(100)
+        .collect::<String>()
+        .replace(['\r', '\n', '`'], " ")
+        .replace('|', "\\|");
+    if value.chars().nth(100).is_some() {
+        text.push('…');
+    }
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use drift_core::{SessionListEntry, SessionMetadata, SessionStatus};
+
+    fn entry(id: &str, cwd: &str, minute: u32) -> SessionListEntry {
+        SessionListEntry {
+            metadata: SessionMetadata {
+                id: id.into(),
+                name: "Test | session".into(),
+                created_at: format!("2026-12-12T12:{minute:02}:00Z"),
+                project_name: project_name_for_cwd(std::path::Path::new(cwd)),
+                cwd: Some(cwd.into()),
+                model: None,
+                status: SessionStatus::Active,
+                mode: None,
+                config: HashMap::new(),
+                project_id: None,
+            },
+            message_count: 0,
+            last_activity_at: None,
+            last_user_message_at: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn recent_combines_saved_and_active_sessions_without_restoring_them() {
+        let home = tempfile::tempdir().unwrap();
+        let manager =
+            drift_core::SessionManager::with_persistence(home.path().into(), "test".into());
+        let first = home.path().join("first project");
+        let second = home.path().join("second");
+        let saved = manager.create_session_for_cwd("Saved".into(), first.clone()).await;
+        manager.close_session(&saved.id).await.unwrap();
+        let live = manager.create_session_for_cwd("Live".into(), second).await;
+        let mut entries = manager.list_session_summaries().await.unwrap();
+        entries.extend(manager.list_active_session_entries().await);
+        let all = recent_sessions(entries.clone(), None, |_| true);
+        assert!(all.contains(&saved.id.0));
+        assert_eq!(all.matches(&live.id.0).count(), 1);
+        let scoped = recent_sessions(entries, first.to_str(), |_| true);
+        assert!(scoped.contains(&saved.id.0));
+        assert!(!scoped.contains(&live.id.0));
+        assert!(!manager.session_exists(&saved.id).await);
+    }
+
+    #[test]
+    fn recent_filters_and_deduplicates_before_limiting() {
+        let mut rows: Vec<_> = (0..12).map(|i| entry(&format!("s{i}"), "/my project", i)).collect();
+        rows.push(entry("foreign", "/my project", 20));
+        rows.push(entry("other", "/another", 19));
+        rows.push(entry("s10", "/my project", 18));
+        let mut updated = entry("s9", "/my project", 0);
+        updated.last_activity_at = Some("2026-12-12T12:17:00Z".parse().unwrap());
+        rows.push(updated);
+        let allowed = |id: &str| id != "foreign";
+        let all = recent_sessions(rows.clone(), None, allowed);
+        assert!(all.lines().nth(2).unwrap().contains("`other`"));
+        assert!(!all.contains("foreign"));
+        let scoped = recent_sessions(rows, Some("/my project/"), allowed);
+        let ids: Vec<_> =
+            scoped.lines().skip(2).map(|line| line.split('`').nth(1).unwrap()).collect();
+        assert_eq!(ids, ["s10", "s9", "s11", "s8", "s7", "s6", "s5", "s4", "s3", "s2"]);
+        assert!(scoped.contains("Test \\| session"));
+        assert_eq!(
+            recent_sessions([entry("x", "/my project/sub", 1)], Some("/my project"), allowed),
+            "No sessions found."
+        );
+    }
 }
