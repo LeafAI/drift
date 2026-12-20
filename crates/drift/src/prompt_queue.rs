@@ -108,6 +108,11 @@ impl PromptQueues {
     pub fn insert(&self, session: &str, source: &str) -> Result<Ticket, String> {
         self.enqueue_inner(session, source, true)
     }
+    pub fn has_work(&self, session: &str) -> bool {
+        let queues = self.0.queues.lock().unwrap_or_else(|p| p.into_inner());
+        queues.active.contains_key(session) || queues.pending.contains_key(session)
+    }
+
     pub fn abort(&self, session: &str) -> bool {
         let queues = self.0.queues.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(token) = queues.active.get(session) {

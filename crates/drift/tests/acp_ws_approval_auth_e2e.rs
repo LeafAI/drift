@@ -428,3 +428,50 @@ async fn explicit_attachment_checks_owner_and_does_not_join_pending_approvals() 
     read_until(&mut a, |v| (v.get("id") == Some(&json!(3))).then_some(())).await;
     assert_eq!(fetch_hits(&r.mock).await, 1);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn logout_revokes_web_work_even_after_the_initiating_socket_closed() {
+    let r = rig().await;
+    let cookie = login(&r.addr, "alice", "alice-pw").await;
+    let mut a = connect(&r.addr, &cookie).await;
+    initialize(&mut a).await;
+    let session = create_session(&mut a, &r.cwd).await;
+    send(
+        &mut a,
+        json!({"jsonrpc":"2.0","id":3,"method":"session/prompt",
+        "params":{"sessionId":session,"_meta":{"cc.leafai/keepRunning":true},
+        "prompt":[{"type":"text","text":"fetch it"}]}}),
+    )
+    .await;
+    read_until(&mut a, permission_request).await;
+    drop(a);
+    let mut b = connect(&r.addr, &cookie).await;
+    initialize(&mut b).await;
+    load(&mut b, &session, &r.cwd).await;
+    read_until(&mut b, permission_request).await;
+    drop(b);
+    let origin = format!("http://{}", r.addr);
+    let response = reqwest::Client::new()
+        .post(format!("{origin}/auth/logout"))
+        .header("Origin", &origin)
+        .header("X-Drift-Csrf", "1")
+        .header("Cookie", cookie)
+        .send()
+        .await
+        .unwrap();
+    assert!(response.status().is_success());
+    let fresh = login(&r.addr, "alice", "alice-pw").await;
+    let mut c = connect(&r.addr, &fresh).await;
+    initialize(&mut c).await;
+    send(
+        &mut c,
+        json!({"jsonrpc":"2.0","id":4,"method":"session/list",
+        "params":{"_meta":{"cc.leafai/sessionPoll":true}}}),
+    )
+    .await;
+    let list =
+        read_until(&mut c, |v| (v["id"] == 4).then(|| v["result"]["sessions"].clone())).await;
+    let row = list.as_array().unwrap().iter().find(|s| s["sessionId"] == session).unwrap();
+    assert_eq!(row["_meta"]["running"], false);
+    assert_eq!(fetch_hits(&r.mock).await, 0);
+}

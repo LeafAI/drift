@@ -467,14 +467,16 @@ export class AcpClient {
   }
 
   /**
-   * Loads a session. Its history is replayed as `session/update` notifications
-   * that arrive *after* this resolves -- there is no end marker -- so the
-   * caller must treat the transcript as still filling in.
+   * History normally arrives after the response. When reconnecting during
+   * a live stream, request an explicit replay boundary before live updates.
    */
-  async loadSession(id: string, cwd: string, activeOnly = false): Promise<LoadedSession> {
+  async loadSession(id: string, cwd: string, activeOnly = false, replayFirst = false): Promise<LoadedSession> {
     const r = await this.rpc.request("session/load", {
       sessionId: id, cwd, mcpServers: [],
-      ...(activeOnly && { _meta: { "cc.leafai/activeOnly": true } }),
+      ...((activeOnly || replayFirst) && { _meta: {
+        ...(activeOnly && { "cc.leafai/activeOnly": true }),
+        ...(replayFirst && { "cc.leafai/replayBeforeResponse": true }),
+      } }),
     });
     return { modes: isRecord(r) ? parseModes(r.modes) : null, ...(responseThinkingLevel(r) ? {thinkingLevel: responseThinkingLevel(r)} : {}) };
   }
@@ -483,7 +485,10 @@ export class AcpClient {
   async prompt(sessionId: string, text: string, immediate = false, clientId?: string, attachments: readonly AttachmentBlock[] = []): Promise<StopReason> {
     const r = await this.rpc.request("session/prompt", {
       sessionId, prompt: [{ type: "text", text }, ...attachments],
-      ...(clientId !== undefined ? { _meta: { "cc.leafai/queueRequest": clientId } } : immediate ? { _meta: { "cc.leafai/insert": true } } : {}),
+      _meta: {
+        "cc.leafai/keepRunning": true,
+        ...(clientId !== undefined ? { "cc.leafai/queueRequest": clientId } : immediate ? { "cc.leafai/insert": true } : {}),
+      },
     });
     return isRecord(r) && typeof r.stopReason === "string" ? r.stopReason : "end_turn";
   }

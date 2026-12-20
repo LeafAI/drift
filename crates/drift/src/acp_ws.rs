@@ -29,7 +29,7 @@ use drift_core::web_app::{WebApp, WebRequest, WebResponse};
 use drift_core::web_gate::{
     Admission, ClientInfo, ConnectionGate, GateRequest, LiveSession, RouteKind,
 };
-use futures::{SinkExt, StreamExt, future};
+use futures::{FutureExt, SinkExt, StreamExt, future};
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -624,12 +624,17 @@ where
     // Resolves when the session that admitted this connection ends (logout,
     // idle or absolute expiry, revocation). Admission is only checked once, at
     // the upgrade, so without this an open socket would outlive its login.
-    let session_ended = async {
+    // Hold the live session itself so its expiry watcher survives a socket
+    // drop for as long as authorized session work remains.
+    let session_ended = async move {
         match session.as_ref() {
             Some(s) => s.closed().cancelled_owned().await,
             None => std::future::pending::<()>().await,
         }
-    };
+    }
+    .boxed()
+    .shared();
+    agent.bind_lifetime(session_ended.clone());
 
     let result = tokio::select! {
         biased;

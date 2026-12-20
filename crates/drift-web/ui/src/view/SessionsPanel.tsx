@@ -1,5 +1,6 @@
 import { Field, RowActions, Segments, Select, Toolbar } from "./WorkspaceUI";
-import { useMemo, useState } from "react";
+import { copyTextToClipboard } from "../lib/copy";
+import { useEffect, useMemo, useState } from "react";
 import type { SessionSummary } from "../acp/types";
 
 export type SessionSortKey = "recent" | "title" | "status";
@@ -92,6 +93,13 @@ export function SessionsPanel({
   onNewSession,
   onDeleteSession,
 }: Props) {
+  const [copyResult, setCopyResult] = useState<{ id: string; ok: boolean } | null>(null);
+  useEffect(() => {
+    if (!copyResult?.ok) return;
+    const timer = setTimeout(() => setCopyResult(null), 2000);
+    return () => clearTimeout(timer);
+  }, [copyResult]);
+
   const [query, setQuery] = useState("");
   const [statusFilter, setStatusFilter] = useState<"all" | "active" | "archived">("all");
   const [projectFilter, setProjectFilter] = useState("all");
@@ -292,6 +300,14 @@ export function SessionsPanel({
                       </small>
                     </button>
                   )}
+                  {copyResult?.id === s.id && (copyResult.ok ? (
+                    <span className="workspace-label" role="status">Session ID copied</span>
+                  ) : (
+                    <div role="status">
+                      Copy unavailable. Select the session ID manually.
+                      <input readOnly aria-label="Session ID" name="session-id" value={s.id} onFocus={e => e.currentTarget.select()} />
+                    </div>
+                  ))}
                   {activeId === s.id && <span className="workspace-label">Selected</span>}
                 </div>
                 <div className="workspace-session-actions">
@@ -299,6 +315,16 @@ export function SessionsPanel({
                     Resume
                   </button>
                   <RowActions label={`Actions for ${title}`}>
+                    <button
+                      type="button"
+                      className="workspace-soft-action"
+                      onClick={async () => {
+                        const ok = await copyTextToClipboard(s.id);
+                        setCopyResult({ id: s.id, ok });
+                      }}
+                    >
+                      Copy session ID
+                    </button>
                     <button
                       type="button"
                       className="workspace-soft-action"
