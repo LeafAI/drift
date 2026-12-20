@@ -2,6 +2,10 @@
 
 The left sidebar now provides global navigation alongside the quick-access recent-session list. Navigating to a workspace page does not stop or detach an ACP session, and the chat composer remains mounted (including unsent drafts and attachments). Selecting a recent session returns to chat. The right inspector has Files and Changes tabs. Open Plan, Scheduler and Delegations from the left sidebar.
 
+## Fullscreen
+
+Select **Enter fullscreen** beside **Settings** in the sidebar to show the entire workspace in native browser fullscreen. On narrow screens, open the sidebar drawer first. Switch pages or collapse the sidebar without leaving fullscreen. Press **Esc** or select **Exit fullscreen** to return. The button appears only when the browser allows fullscreen. The expand control in the Changes panel still affects that panel alone.
+
 ## Refreshing or disconnecting
 
 The web client sends `cc.leafai/keepRunning` with prompts. Once the in-process

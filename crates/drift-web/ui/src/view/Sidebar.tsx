@@ -1,6 +1,7 @@
 import { useEffect, useRef, useMemo, useState, type ReactNode } from "react";
 import type { SessionSummary } from "../acp/types";
 import type { ThemePreference } from "../lib/theme";
+import { FullscreenButton } from "./FullscreenButton";
 import { t } from "../strings";
 import { primaryNavigation, workspaceNavigation, type NavPage } from "./navigation";
 
@@ -178,10 +179,13 @@ export function Sidebar({ sessions, activeId, page, onNavigate, pendingApprovals
         {end < shown.length && <li aria-hidden style={{ flex: "0 0 " + ((shown.length - end) * stride - 2) + "px" }} />}
       </ul>
       <div className="sidebar-footer">
-        <button type="button" className={`nav-link${page === "settings" ? " on" : ""}`}
-          aria-current={page === "settings" ? "page" : undefined} onClick={() => onNavigate("settings")}>
-          <span className="nav-glyph" aria-hidden="true">⚙</span><span>Settings</span>
-        </button>
+        <div className="sidebar-actions">
+          <button type="button" className={`nav-link${page === "settings" ? " on" : ""}`}
+            aria-current={page === "settings" ? "page" : undefined} onClick={() => onNavigate("settings")}>
+            <span className="nav-glyph" aria-hidden="true">⚙</span><span>Settings</span>
+          </button>
+          <FullscreenButton />
+        </div>
         <div className="theme-switch" role="group" aria-label={t.themeLabel}>
           <button
             type="button"
