@@ -1,10 +1,11 @@
 /** Workspace navigation is orthogonal to the active ACP session. */
-export type NavPage = "chat" | "overview" | "sessions" | "scheduler" | "delegations" |
+export type NavPage = "chat" | "overview" | "sessions" | "plan" | "scheduler" | "delegations" |
   "agents" | "projects" | "skills" | "mcp" | "providers" | "settings";
 
 export const primaryNavigation = [
   { id: "overview", name: "Overview", icon: "◫" },
   { id: "sessions", name: "Sessions", icon: "▤" },
+  { id: "plan", name: "Plan", icon: "☑" },
   { id: "scheduler", name: "Scheduler", icon: "◷" },
   { id: "delegations", name: "Delegations", icon: "⑂" },
   { id: "agents", name: "Agents & Peers", icon: "◇" },

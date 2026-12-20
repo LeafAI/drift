@@ -1,6 +1,6 @@
 import { Button, Notice, PageAction, Section, WorkspaceShell } from "./WorkspaceUI";
 import { useEffect, useMemo, useRef, useState } from "react";
-import type { ProjectRecord, ProviderListResult, ScheduledTimer, WorkspaceInventory } from "../acp/client";
+import type { PlanItem, ProjectRecord, ProviderListResult, ScheduledTimer, WorkspaceInventory } from "../acp/client";
 import type { SessionSummary } from "../acp/types";
 import { groupDelegationsBySession } from "../diff/session-tables";
 import type { ThemePreference } from "../lib/theme";
@@ -15,6 +15,7 @@ import { ProvidersModelsPanel } from "./ProvidersModelsPanel";
 import { SessionsPanel } from "./SessionsPanel";
 import { ProjectsPanel } from "./ProjectsPanel";
 import { ProjectDetailView } from "./ProjectDetailView";
+import { PlanPanel } from "./PlanPanel";
 import { SchedulerPanel, type ManagedSchedule, type ScheduleStatus } from "./SchedulerPanel";
 import { pageTitle, type NavPage } from "./navigation";
 
@@ -46,6 +47,7 @@ interface Props {
   onDeleteSession(id: string): void;
   onOpenProviderDialog(): void;
   onSetMode(id: string, mode: string): void;
+  getPlan(sessionId: string): Promise<PlanItem[]>;
   getScheduler(sessionId: string): Promise<ScheduledTimer[]>;
   onCreateSchedule?(schedule: ManagedSchedule): Promise<void>;
   onUpdateSchedule?(schedule: ManagedSchedule, status?: ScheduleStatus): Promise<void>;
@@ -302,6 +304,7 @@ export function WorkspacePage(props: Props) {
         onDeleteSession={onDeleteSession}
       />
     </Section>}
+    {page === "plan" && <PlanPanel sessions={Object.values(app.open)} getPlan={props.getPlan} onOpenSession={onOpenSession} />}
     {page === "scheduler" && <Section title="Scheduler management" note={`${timerCount} running`}>
       <SchedulerPanel
         sessions={app.sessions}

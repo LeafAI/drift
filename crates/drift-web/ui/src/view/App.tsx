@@ -359,6 +359,7 @@ export function App({ controller }: { controller: Controller }) {
             onDeleteSession={(id) => { delete draftsRef.current[id]; void controller.remove(id); }}
             onOpenProviderDialog={() => { if (app.activeId) setProviderModal("switch"); else beginNewSession(undefined, true); }}
             onSetMode={(id, mode) => void controller.setMode(id, mode)}
+            getPlan={(id) => controller.getPlan(id)}
             getScheduler={(id) => controller.getScheduler(id)}
             onCreateSchedule={async (schedule) => {
               await controller.createWorkspaceSchedule({
@@ -634,13 +635,10 @@ export function App({ controller }: { controller: Controller }) {
         <DiffPanel
           key={session.id}
           session={session}
-          sessions={Object.values(app.open)}
           base={baseOf(session.id, app.sessions)}
           onClose={() => setPanelOpen(false)}
           onListDir={(path) => controller.listDir(session.id, path)}
           onReadFile={(path) => controller.readFile(session.id, path)}
-          onGetPlan={(id) => controller.getPlan(id)}
-          onGetScheduler={(id) => controller.getScheduler(id)}
           resizer={
             <ResizeHandle
               side="right"

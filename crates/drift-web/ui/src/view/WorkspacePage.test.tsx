@@ -17,7 +17,7 @@ function page(id: Parameters<typeof WorkspacePage>[0]["page"]) {
     theme="dark" onThemeChange={() => {}} speechEnabled={false} speechSupported={true}
     onSpeechChange={() => {}} onNavigate={() => {}} onOpenSession={() => {}} onNewSession={() => {}}
     onDeleteSession={() => {}} onOpenProviderDialog={() => {}}
-    onSetMode={() => {}} getScheduler={async () => []}
+    onSetMode={() => {}} getPlan={async () => []} getScheduler={async () => []}
     getHistory={async () => ({ groups: [], scanned: 0 })} onOpenCreateProject={() => {}} />);
 }
 
@@ -100,7 +100,7 @@ test("workspace menus expose named controls and only real inventory", () => {
 test("panels expose one contextual command and label preview-only creation", () => {
   const expected = {
     overview: "Refresh summary", sessions: "+ New session", projects: "+ New project",
-    scheduler: "+ New schedule", agents: "+ Add peer", skills: "+ Install skill",
+    plan: "Refresh plan", scheduler: "+ New schedule", agents: "+ Add peer", skills: "+ Install skill",
     mcp: "+ Add MCP server", delegations: "Scan saved sessions",
     providers: "Switch session provider", settings: "Save changes",
   } as const;
@@ -130,7 +130,7 @@ test("projects expose Import folders and separate registered, archived and unreg
     theme="dark" onThemeChange={() => {}} speechEnabled={false} speechSupported={true}
     onSpeechChange={() => {}} onNavigate={() => {}} onOpenSession={() => {}} onNewSession={() => {}}
     onDeleteSession={() => {}} onOpenProviderDialog={() => {}}
-    onSetMode={() => {}} getScheduler={async () => []}
+    onSetMode={() => {}} getPlan={async () => []} getScheduler={async () => []}
     onOpenCreateProject={() => {}} onOpenDiscoverProjects={() => {}} />);
   expect(html).toContain("Import folders");
   expect(html).toContain("0 registered · 0 archived · 58 unregistered");
@@ -149,7 +149,7 @@ test("sessions disambiguate duplicate directory basenames and preserve full long
     theme="dark" onThemeChange={() => {}} speechEnabled={false} speechSupported={true}
     onSpeechChange={() => {}} onNavigate={() => {}} onOpenSession={() => {}} onNewSession={() => {}}
     onDeleteSession={() => {}} onOpenProviderDialog={() => {}}
-    onSetMode={() => {}} getScheduler={async () => []} />);
+    onSetMode={() => {}} getPlan={async () => []} getScheduler={async () => []} />);
   expect(html).toContain("<option value=\"/org/a/app\">app</option>");
   expect(html).toContain("<option value=\"/org/b/app\">app (2)</option>");
   expect(html).toContain(`title="${longPath}"`);
