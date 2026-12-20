@@ -124,6 +124,8 @@ export const t = {
   imageTooLarge: "Image is too large to preview (max 5 MB).",
   previewTruncatedRows: (n: number) => `Showing first ${n} rows.`,
   closeTab: (name: string) => `Close ${name}`,
+  enterAppFullscreen: "Enter fullscreen",
+  fullscreenFailed: "Could not switch fullscreen mode. Check your browser permissions.",
   enterFullscreen: "Fullscreen",
   exitFullscreen: "Exit fullscreen",
   openSessions: "Open sessions",

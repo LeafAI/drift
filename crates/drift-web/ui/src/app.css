@@ -106,6 +106,13 @@ button { cursor: pointer; }
 .sessions li:hover .del, .sessions li:focus-within .del { visibility: visible; }
 
 .sidebar-footer { display: flex; flex-direction: column; gap: 6px; padding-top: 8px; border-top: 1px solid var(--line); }
+.sidebar-actions { display: flex; align-items: stretch; gap: 6px; flex-wrap: wrap; }
+.sidebar-actions .nav-link { flex: 1; }
+.sidebar-actions .app-fullscreen { flex: none; width: 36px; justify-content: center; padding: 0; }
+.sidebar-actions [role="alert"] { flex-basis: 100%; font-size: 12px; color: var(--text); }
+@media (max-width: 900px), (pointer: coarse) {
+  .sidebar-actions .app-fullscreen { width: 44px; min-height: 44px; }
+}
 .theme-switch { display: grid; grid-template-columns: repeat(3, 1fr); gap: 3px; padding: 3px; background: var(--bg); border: 1px solid var(--line); border-radius: 9px; }
 .theme-switch button { display: inline-flex; align-items: center; justify-content: center; gap: 4px; padding: 5px 6px; border: 0; border-radius: 6px; background: transparent; color: var(--muted); font-size: 12px; font-weight: 500; transition: background-color 0.15s, color 0.15s, box-shadow 0.15s; }
 .theme-switch button:hover:not(.active) { color: var(--text); }

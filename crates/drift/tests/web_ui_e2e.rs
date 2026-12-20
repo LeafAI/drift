@@ -289,6 +289,39 @@ macro_rules! browser_test {
 
 // ---------------------------------------------------------------------------
 
+browser_test!(workspace_fullscreen_follows_browser_state, |chrome| {
+    let r = rig("Hello", &[]).await;
+    let url = format!("http://{}/app", r.addr);
+    tokio::task::spawn_blocking(move || {
+        let (browser, _profile) = launch(chrome);
+        let tab = open(&browser, &url);
+        // Headless Chrome can switch to an 800px screen on fullscreen entry.
+        // Keep desktop layout so the sidebar stays mounted across transitions.
+        use headless_chrome::protocol::cdp::Emulation::SetDeviceMetricsOverride;
+        let metrics: SetDeviceMetricsOverride = serde_json::from_value(json!({
+            "width": 1280, "height": 900, "deviceScaleFactor": 1.0, "mobile": false
+        }))
+        .unwrap();
+        tab.call_method(metrics).unwrap();
+        let toggle = || {
+            tab.wait_for_element(".app-fullscreen").unwrap().click().unwrap();
+        };
+        let entered = "document.fullscreenElement === document.documentElement && document.querySelector('.app-fullscreen')?.title === 'Exit fullscreen'";
+        let exited = "!document.fullscreenElement && document.querySelector('.app-fullscreen')?.title === 'Enter fullscreen'";
+        toggle();
+        wait_for(&tab, "native workspace fullscreen", entered);
+        // Simulate a browser-initiated exit without clicking the control.
+        js(&tab, "void document.exitFullscreen()");
+        wait_for(&tab, "browser exit reflected in the sidebar", exited);
+        toggle();
+        wait_for(&tab, "return to fullscreen", entered);
+        toggle();
+        wait_for(&tab, "exit via the sidebar", exited);
+    })
+    .await
+    .unwrap();
+});
+
 browser_test!(mobile_workspace_drawers_and_composer_fit_small_viewports, |chrome| {
     let reply = format!(
         "Mobile reply.\n\n| Column | Wide column |\n| --- | --- |\n| test | {} |\n\n\x60\x60\x60text\n{}\n\x60\x60\x60",
