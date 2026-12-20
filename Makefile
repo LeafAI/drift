@@ -8,6 +8,9 @@ PKG := $(CARGO_TARGET_DIR)/drift-$(VERSION)-macos-$(shell uname -m).pkg
 build:
 	$(CARGO) build $(RELEASE_FLAGS)
 
+# The web database dependency branches 0.4.6 fails on recent nightly Rust.
+# Scope stable to the installer build, including its recursive make invocation.
+pkg: export RUSTUP_TOOLCHAIN ?= stable
 pkg:
 	@test "$$(uname -s)" = Darwin || { echo 'make pkg requires macOS' >&2; exit 1; }
 	$(MAKE) build

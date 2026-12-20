@@ -141,8 +141,13 @@ and removal. Pull requests use a small test executable. Nightlies use Drift.
 
 ## macOS installer and background service
 
-With the Xcode command line tools, Rust and Bun installed, run `make pkg` on
-macOS. It builds a native release with the nightly features (`chat,headless-browser,web,web-auth,zulip,mac`) and writes an unsigned installer to
+With the Xcode command line tools, stable Rust and Bun installed, run `make pkg` on
+macOS. For rustup users, this target selects stable Rust even in a checkout with
+a nightly directory override. Install it with `rustup toolchain install stable`
+if needed. An explicit `RUSTUP_TOOLCHAIN` still takes precedence.
+
+The package uses the full release feature set (`chat,headless-browser,web,web-auth,zulip,mac`).
+The unsigned installer is written to
 `target/drift-<version>-macos-<arch>.pkg`. Run `make pkg-test` as the console
 user to build and test the package with Python 3, a temporary home, and a
 separate loopback port. The test leaves the installed service alone.
