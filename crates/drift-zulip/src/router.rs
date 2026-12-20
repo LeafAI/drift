@@ -5,6 +5,8 @@ use std::collections::HashSet;
 pub enum ControlCommand {
     /// List sessions belonging to `dir` (supports `~` expansion).
     List { dir: Option<String> },
+    /// Recently updated sessions across all projects or in one directory.
+    ListRecent { dir: Option<String> },
     /// List currently opened/piped sessions.
     Sessions,
     /// Load/open a session within its working folder and pipe it to its topic.
@@ -143,7 +145,22 @@ pub fn parse_control_command(input: &str) -> ControlCommand {
     let rest = parts.next().map(str::trim).filter(|s| !s.is_empty());
 
     match cmd.to_ascii_lowercase().as_str() {
-        "list" => ControlCommand::List { dir: rest.map(str::to_string) },
+        "list" => {
+            let args = rest.unwrap_or_default();
+            // Only recognize a complete flag at either edge. Keep spaces in the path.
+            let recent_dir = args
+                .strip_prefix("--recent")
+                .filter(|s| s.is_empty() || s.starts_with(char::is_whitespace))
+                .or_else(|| {
+                    args.strip_suffix("--recent").filter(|s| s.ends_with(char::is_whitespace))
+                });
+            match recent_dir {
+                Some(dir) => ControlCommand::ListRecent {
+                    dir: Some(dir.trim()).filter(|s| !s.is_empty()).map(str::to_string),
+                },
+                None => ControlCommand::List { dir: rest.map(str::to_string) },
+            }
+        }
         "sessions" | "piped" => ControlCommand::Sessions,
         "help" => ControlCommand::Help,
         "open" => match rest {
@@ -229,6 +246,26 @@ mod tests {
             r.route_with_sender_id(9999999, "other@ai-goofish.zulipchat.com", "cmd", "help"),
             RoutedMessage::Ignored
         );
+    }
+
+    #[test]
+    fn recent_list_keeps_the_optional_directory_intact() {
+        assert_eq!(
+            parse_control_command("@**drift-bot** list --recent"),
+            ControlCommand::ListRecent { dir: None }
+        );
+        for input in ["list --recent   ~/My Projects", "list ~/My Projects --recent"] {
+            assert_eq!(
+                parse_control_command(input),
+                ControlCommand::ListRecent { dir: Some("~/My Projects".into()) }
+            );
+        }
+        for dir in ["--recently", "my--recent", "/tmp/--recent"] {
+            assert_eq!(
+                parse_control_command(&format!("list {dir}")),
+                ControlCommand::List { dir: Some(dir.into()) }
+            );
+        }
     }
 
     #[test]
