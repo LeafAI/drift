@@ -25,6 +25,13 @@ pub struct WebAuthConfig {
     #[serde(default)]
     pub oauth: Option<crate::oauth::OAuthSettings>,
 
+    /// Authenticated usernames permitted to view host-global resources (such as
+    /// `~/.drift/mcp.yaml`, `~/.claude/skills/`, `~/.agents/skills/`, and host
+    /// peers) in `workspace/inventory`. Empty by default to preserve strict
+    /// multi-user isolation.
+    #[serde(default)]
+    pub host_owners: Vec<String>,
+
     /// Absolute session lifetime in seconds, regardless of activity.
     #[serde(default = "default_session_ttl_seconds")]
     pub session_ttl_seconds: u64,
@@ -91,6 +98,7 @@ impl Default for WebAuthConfig {
         Self {
             users: HashMap::new(),
             oauth: None,
+            host_owners: Vec::new(),
             session_ttl_seconds: default_session_ttl_seconds(),
             session_idle_seconds: default_session_idle_seconds(),
             max_login_failures: default_max_login_failures(),
@@ -188,6 +196,7 @@ mod tests {
         );
         assert_eq!(cfg.users.get("alice").map(String::as_str), Some("$argon2id$x"));
         assert_eq!(cfg.session_ttl_seconds, 60);
+        assert!(cfg.host_owners.is_empty());
         assert_eq!(cfg.max_login_failures, 3);
         assert_eq!(cfg.session_idle_seconds, 30 * 60);
     }
@@ -223,5 +232,12 @@ mod tests {
 
     fn serde_yaml_free(json: &str) -> WebAuthConfig {
         serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn parses_host_owners() {
+        let cfg: WebAuthConfig =
+            serde_json::from_str(r#"{"users":{},"host_owners":["alice","admin"]}"#).unwrap();
+        assert_eq!(cfg.host_owners, vec!["alice", "admin"]);
     }
 }

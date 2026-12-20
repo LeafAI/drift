@@ -1,0 +1,383 @@
+import { WorkspaceDialog } from "./WorkspaceUI";
+import { useEffect, useMemo, useRef, useState } from "react";
+import type { ProjectDirResult, ProjectRecord } from "../acp/client";
+import type { SessionSummary } from "../acp/types";
+import { isAbsoluteProjectFolder } from "./ProjectFolderDialog";
+
+interface Props {
+  sessions: readonly SessionSummary[];
+  listProjectDirs?(sessionId: string | null, path: string): Promise<ProjectDirResult>;
+  createProjectDir?(sessionId: string | null, path: string, name: string): Promise<{ root: string; path: string }>;
+  allowServerWorkspace?: boolean;
+  initialDirectory?: string;
+  onClose(): void;
+  onSubmitProject(input: {
+    directory: string;
+    name: string;
+    description?: string;
+  }): Promise<ProjectRecord>;
+}
+
+export function formatProjectCreationError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : typeof err === "string" ? err : "";
+  const lower = raw.toLowerCase();
+  if (lower.includes("duplicate") || lower.includes("already exists") || lower.includes("already registered")) {
+    return "A project with this directory is already registered.";
+  }
+  if (lower.includes("permission") || lower.includes("unauthorized") || lower.includes("forbidden") || lower.includes("denied")) {
+    return "Permission denied for this directory or project root.";
+  }
+  if (lower.includes("canonical") || lower.includes("not a directory") || lower.includes("invalid") || lower.includes("traversal")) {
+    return "Enter a valid, authorized directory path on the server.";
+  }
+  return raw.trim() || "Could not register the project. Verify the directory exists and is authorized.";
+}
+
+export function ProjectCreateDialog({
+  sessions,
+  listProjectDirs,
+  createProjectDir,
+  allowServerWorkspace = false,
+  initialDirectory = "",
+  onClose,
+  onSubmitProject,
+}: Props) {
+  const [directory, setDirectory] = useState(initialDirectory);
+  const [name, setName] = useState("");
+  const [description, setDescription] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+  const [submitError, setSubmitError] = useState<string | null>(null);
+
+  const browseSources = useMemo(() => {
+    const unique = new Set<string>();
+    return sessions.filter((s) => {
+      if (!allowServerWorkspace && !s.active) return false;
+      if (!isAbsoluteProjectFolder(s.cwd) || unique.has(s.cwd)) return false;
+      unique.add(s.cwd);
+      return true;
+    });
+  }, [sessions, allowServerWorkspace]);
+
+  const [browseOpen, setBrowseOpen] = useState(false);
+  const [browseSessionId, setBrowseSessionId] = useState<string | null>(
+    () =>
+      sessions.find((s) => initialDirectory && s.cwd === initialDirectory)?.id ??
+      (!allowServerWorkspace ? browseSources[0]?.id ?? null : null),
+  );
+  const [browsePath, setBrowsePath] = useState("");
+  const [browseResult, setBrowseResult] = useState<ProjectDirResult | null>(null);
+  const [browseError, setBrowseError] = useState<string | null>(null);
+  const [browseLoading, setBrowseLoading] = useState(false);
+  const [createOpen, setCreateOpen] = useState(false);
+  const [folderName, setFolderName] = useState("");
+  const [creatingFolder, setCreatingFolder] = useState(false);
+  const [folderError, setFolderError] = useState<string | null>(null);
+
+  const loaderRef = useRef(listProjectDirs);
+  loaderRef.current = listProjectDirs;
+
+  const dirValid = isAbsoluteProjectFolder(directory);
+  const nameValid = name.trim().length > 0;
+  const canSubmit = dirValid && nameValid && !submitting;
+
+  useEffect(() => {
+    if (!browseOpen || !loaderRef.current) return;
+    let alive = true;
+    setBrowseLoading(true);
+    setBrowseError(null);
+    setBrowseResult(null);
+    void loaderRef.current(browseSessionId, browsePath)
+      .then((result) => {
+        if (alive) setBrowseResult(result);
+      })
+      .catch((err) => {
+        if (alive) setBrowseError(formatProjectCreationError(err));
+      })
+      .finally(() => {
+        if (alive) setBrowseLoading(false);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [browseOpen, browseSessionId, browsePath]);
+
+  async function createSubfolder() {
+    if (
+      !createProjectDir ||
+      !browseResult ||
+      creatingFolder ||
+      !folderName.trim() ||
+      folderName !== folderName.trim() ||
+      folderName.startsWith(".") ||
+      /[\/\x00-\x1f]/.test(folderName) ||
+      folderName.length > 120
+    ) {
+      return;
+    }
+    setCreatingFolder(true);
+    setFolderError(null);
+    try {
+      const created = await createProjectDir(browseSessionId, browsePath, folderName);
+      setCreateOpen(false);
+      setFolderName("");
+      setBrowsePath(created.path);
+    } catch (err) {
+      setFolderError(formatProjectCreationError(err));
+    } finally {
+      setCreatingFolder(false);
+    }
+  }
+
+  const currentBrowseFolder = browseResult
+    ? `${browseResult.root.replace(/[\/]+$/, "")}${browseResult.path ? `/${browseResult.path}` : ""}`.replace(/^\/\//, "/") || "/"
+    : null;
+
+  async function handleSubmit(event: React.FormEvent) {
+    event.preventDefault();
+    if (!canSubmit) return;
+    setSubmitting(true);
+    setSubmitError(null);
+    try {
+      const trimmedDesc = description.trim();
+      await onSubmitProject({
+        directory: directory.trim(),
+        name: name.trim(),
+        ...(trimmedDesc ? { description: trimmedDesc } : {}),
+      });
+      onClose();
+    } catch (err) {
+      setSubmitError(formatProjectCreationError(err));
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  return (
+    <WorkspaceDialog className="project-folder-dialog" labelledBy="project-create-title" busy={submitting} onDismiss={onClose}>
+        <header>
+          <h2 id="project-create-title">New project</h2>
+        </header>
+        <form onSubmit={(event) => void handleSubmit(event)} className="project-folder-form">
+          <p className="project-folder-hint">
+            Register an existing server directory or create a child folder in the registry without starting a session.
+          </p>
+
+          <label className="field">
+            <span>
+              Project name <span aria-hidden="true">*</span>
+            </span>
+            <input name="project-create-dialog-project-name"
+              type="text"
+              aria-label="Project name"
+              data-initial-focus
+              required
+              value={name}
+              disabled={submitting}
+              placeholder="Drift Web"
+              onChange={(event) => {
+                setName(event.target.value);
+                setSubmitError(null);
+              }}
+            />
+          </label>
+
+          <label className="field">
+            <span>Description</span>
+            <textarea name="project-create-dialog-project-description"
+              rows={2}
+              aria-label="Project description"
+              value={description}
+              disabled={submitting}
+              placeholder="Optional summary or notes"
+              onChange={(event) => {
+                setDescription(event.target.value);
+                setSubmitError(null);
+              }}
+            />
+          </label>
+
+          {listProjectDirs && (allowServerWorkspace || browseSources.length > 0) && (
+            <div className="project-browser">
+              <button
+                type="button"
+                className="project-browse-toggle"
+                aria-expanded={browseOpen}
+                onClick={() => setBrowseOpen(!browseOpen)}
+                disabled={submitting}
+              >
+                {browseOpen ? "Hide folder browser" : "Browse server folders…"}
+              </button>
+              {browseOpen && (
+                <div className="project-browser-content">
+                  <label className="field">
+                    <span>Browse within</span>
+                    <select name="project-create-dialog-browse-project-root"
+                      aria-label="Browse project root"
+                      value={browseSessionId ?? ""}
+                      disabled={submitting}
+                      onChange={(event) => {
+                        setBrowseSessionId(event.target.value || null);
+                        setBrowsePath("");
+                      }}
+                    >
+                      {allowServerWorkspace && <option value="">Server workspace</option>}
+                      {browseSources.map((s) => (
+                        <option key={s.id} value={s.id}>
+                          {s.cwd}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <div className="project-browser-location">
+                    <span title={currentBrowseFolder ?? ""}>{currentBrowseFolder ?? "Loading folder…"}</span>
+                    <button
+                      type="button"
+                      disabled={!browsePath || browseLoading}
+                      onClick={() => setBrowsePath(browsePath.split("/").slice(0, -1).join("/"))}
+                    >
+                      Up
+                    </button>
+                  </div>
+                  {browseError && (
+                    <p className="project-folder-error" role="alert">
+                      {browseError}
+                    </p>
+                  )}
+                  {browseLoading && (
+                    <p className="project-folder-hint" role="status">
+                      Loading folders…
+                    </p>
+                  )}
+                  {browseResult && (
+                    <>
+                      <div className="project-browser-directories" role="list" aria-label="Server directories">
+                        {browseResult.entries.map((dir) => (
+                          <div role="listitem" key={dir.path}>
+                            <button
+                              type="button"
+                              disabled={submitting}
+                              onClick={() => setBrowsePath(dir.path)}
+                            >
+                              <span aria-hidden="true">▸</span> {dir.name}
+                            </button>
+                          </div>
+                        ))}
+                        {browseResult.entries.length === 0 && (
+                          <p className="project-folder-hint">No subdirectories here.</p>
+                        )}
+                      </div>
+                      {createProjectDir && (
+                        <div className="project-browser-create">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setCreateOpen(!createOpen);
+                              setFolderError(null);
+                            }}
+                            disabled={submitting || creatingFolder}
+                          >
+                            {createOpen ? "Cancel new folder" : "+ New folder"}
+                          </button>
+                          {createOpen && (
+                            <div className="project-browser-create-fields">
+                              <input name="project-create-folder"
+                                type="text"
+                                aria-label="New folder name"
+                                placeholder="New project folder"
+                                value={folderName}
+                                disabled={creatingFolder}
+                                onChange={(event) => setFolderName(event.target.value)}
+                                onKeyDown={(event) => {
+                                  if (event.key === "Enter") {
+                                    event.preventDefault();
+                                    void createSubfolder();
+                                  }
+                                }}
+                              />
+                              <button
+                                type="button"
+                                onClick={() => void createSubfolder()}
+                                disabled={
+                                  creatingFolder ||
+                                  !folderName.trim() ||
+                                  folderName !== folderName.trim() ||
+                                  folderName.startsWith(".") ||
+                                  /[\/\x00-\x1f]/.test(folderName) ||
+                                  folderName.length > 120
+                                }
+                              >
+                                {creatingFolder ? "Creating…" : "Create folder"}
+                              </button>
+                            </div>
+                          )}
+                          {folderError && (
+                            <p role="alert" className="project-folder-error">
+                              {folderError}
+                            </p>
+                          )}
+                        </div>
+                      )}
+                      <button
+                        type="button"
+                        className="project-browser-select"
+                        disabled={!currentBrowseFolder || submitting}
+                        onClick={() => {
+                          if (currentBrowseFolder) {
+                            setDirectory(currentBrowseFolder);
+                            setSubmitError(null);
+                            setBrowseOpen(false);
+                          }
+                        }}
+                      >
+                        Use this folder
+                      </button>
+                    </>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
+          <label className="field">
+            <span>
+              Directory path <span aria-hidden="true">*</span>
+            </span>
+            <input name="project-create-dialog-project-directory"
+              type="text"
+              aria-label="Project directory"
+              required
+              spellCheck={false}
+              placeholder="/Users/you/src/project"
+              value={directory}
+              disabled={submitting}
+              aria-invalid={directory.trim().length > 0 && !dirValid}
+              onChange={(event) => {
+                setDirectory(event.target.value);
+                setSubmitError(null);
+              }}
+            />
+          </label>
+
+          {directory.trim() && !dirValid && (
+            <p className="project-folder-error" role="alert">
+              Enter an absolute directory path.
+            </p>
+          )}
+          {submitError && (
+            <p className="project-folder-error" role="alert">
+              {submitError}
+            </p>
+          )}
+
+          <div className="actions">
+            <button type="button" onClick={onClose} disabled={submitting}>
+              Cancel
+            </button>
+            <button type="submit" className="primary" disabled={!canSubmit}>
+              {submitting ? "Registering…" : "Register project"}
+            </button>
+          </div>
+        </form>
+    </WorkspaceDialog>
+  );
+}

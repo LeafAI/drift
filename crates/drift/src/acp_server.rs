@@ -183,6 +183,8 @@ impl ConnectionMeta {
         }
     }
 
+    // Only the Zulip bridge mints a trusted-local connection.
+    #[cfg(feature = "zulip")]
     pub(crate) fn new_trusted_local() -> Self {
         Self { trusted_local: true, ..Self::new(None) }
     }
@@ -2501,10 +2503,34 @@ impl AcpServer {
                                         }
                                         return Ok(());
                                     }
+                                    if crate::projects::is_project_method(m) {
+                                        crate::projects::handle_dispatch(
+                                            &state,
+                                            other,
+                                            &epoch,
+                                        )
+                                        .await;
+                                        return Ok(());
+                                    }
+                                    #[cfg(feature = "web")]
+                                    if crate::web_workspace::is_workspace_store_method(m) {
+                                        crate::web_workspace::handle_dispatch(
+                                            &state,
+                                            other,
+                                            &epoch,
+                                        )
+                                        .await;
+                                        return Ok(());
+                                    }
                                     if m == crate::workspace_files::WORKSPACE_LIST_DIR_METHOD
                                         || m == crate::workspace_files::WORKSPACE_READ_FILE_METHOD
                                         || m == crate::workspace_files::SESSION_PLAN_METHOD
                                         || m == crate::workspace_files::SESSION_SCHEDULER_METHOD
+                                        || m == crate::workspace_files::WORKSPACE_INVENTORY_METHOD
+                                        || m
+                                            == crate::workspace_files::WORKSPACE_PROJECT_DIRS_METHOD
+                                        || m
+                                            == crate::workspace_files::WORKSPACE_PROJECT_MKDIR_METHOD
                                     {
                                         crate::workspace_files::handle_dispatch(
                                             &state,
@@ -3230,6 +3256,117 @@ impl AcpServer {
         connection: ConnectionTo<Client>,
         epoch: ConnectionEpoch,
     ) {
+        // Validate an explicitly requested project directory before any session,
+        // MCP connection, memory, or on-disk storage is created. The empty cwd
+        // fallback remains for legacy ACP clients that legitimately omit it;
+        // Drift Web now always sends an explicit selected folder.
+        let requested_project_id = req
+            .meta
+            .as_ref()
+            .and_then(|m| m.get("projectId").or_else(|| m.get("project_id")))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string);
+
+        let (cwd, validated_project_id, project_config) =
+            if let Some(ref project_id) = requested_project_id {
+                let store = match crate::projects::project_store(&state) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        let _ = responder.respond_with_error(e);
+                        return;
+                    }
+                };
+                let owner = epoch.owner().map(str::to_string);
+                let pid = project_id.clone();
+                let record =
+                    match tokio::task::spawn_blocking(move || store.get(owner.as_deref(), &pid))
+                        .await
+                    {
+                        Ok(Ok(rec)) => rec,
+                        Ok(Err(e)) => {
+                            let _ =
+                                responder.respond_with_error(AcpError::new(-32602, e.to_string()));
+                            return;
+                        }
+                        Err(e) => {
+                            let _ = responder
+                                .respond_with_error(AcpError::internal_error().data(e.to_string()));
+                            return;
+                        }
+                    };
+                if record.archived {
+                    let _ = responder.respond_with_error(AcpError::new(
+                        -32602,
+                        "cannot create session for archived project",
+                    ));
+                    return;
+                }
+                let project_cwd = match tokio::fs::canonicalize(&record.canonical_dir).await {
+                    Ok(path) if path.is_dir() => path,
+                    _ => {
+                        let _ = responder.respond_with_error(AcpError::new(
+                            -32602,
+                            "project folder must be an existing, accessible directory",
+                        ));
+                        return;
+                    }
+                };
+                let trimmed_req_cwd = req.cwd.to_string_lossy().trim().to_string();
+                if !trimmed_req_cwd.is_empty() {
+                    let req_canon = match tokio::fs::canonicalize(&req.cwd).await {
+                        Ok(path) => path,
+                        Err(_) => {
+                            let _ = responder.respond_with_error(AcpError::new(
+                                -32602,
+                                "projectId does not match requested cwd",
+                            ));
+                            return;
+                        }
+                    };
+                    if req_canon != project_cwd {
+                        let _ = responder.respond_with_error(AcpError::new(
+                            -32602,
+                            "projectId does not match requested cwd",
+                        ));
+                        return;
+                    }
+                }
+                (project_cwd, Some(record.id), record.config)
+            } else {
+                let requested_cwd = Self::resolve_new_session_cwd(&req.cwd);
+                let resolved = match tokio::fs::canonicalize(&requested_cwd).await {
+                    Ok(path) if path.is_dir() => path,
+                    _ => {
+                        let _ = responder.respond_with_error(AcpError::new(
+                            -32602,
+                            "project folder must be an existing, accessible directory",
+                        ));
+                        return;
+                    }
+                };
+                let mut matched_config = None;
+                if let Ok(store) = crate::projects::project_store(&state) {
+                    let owner = epoch.owner().map(str::to_string);
+                    let resolved_str = resolved.to_string_lossy().into_owned();
+                    if let Ok(Ok(Some(record))) = tokio::task::spawn_blocking(move || {
+                        store.find_by_canonical_dir(owner.as_deref(), &resolved_str)
+                    })
+                    .await
+                    {
+                        if record.archived {
+                            let _ = responder.respond_with_error(AcpError::new(
+                                -32602,
+                                "cannot create session for archived project",
+                            ));
+                            return;
+                        }
+                        matched_config = record.config;
+                    }
+                }
+                (resolved, None, matched_config)
+            };
         Self::connect_acp_mcp_servers(&state, &req.mcp_servers).await;
 
         // This session's OWN working directory, from the standard ACP
@@ -3248,8 +3385,6 @@ impl AcpServer {
         // on-disk storage path is fixed at creation, so moving `cwd` later
         // would desync it from the directory its history actually belongs
         // to.
-        let cwd = Self::resolve_new_session_cwd(&req.cwd);
-
         let session = if let Some(workflow) = state.workflow_definition.clone() {
             state
                 .session_manager
@@ -3276,7 +3411,14 @@ impl AcpServer {
         // override, so locking it here would contend with another
         // session's already-running turn for no reason: this handler
         // doesn't generate anything itself.
-        let full_system_prompt = Self::build_default_system_prompt(&state).await;
+        let mut full_system_prompt = Self::build_default_system_prompt(&state).await;
+        if let Some(ref cfg) = project_config
+            && let Some(ref instructions) = cfg.instructions
+            && !instructions.trim().is_empty()
+        {
+            full_system_prompt.push_str("\n\n## Project instructions\n");
+            full_system_prompt.push_str(instructions.trim());
+        }
         state
             .session_manager
             .add_message(
@@ -3297,6 +3439,15 @@ impl AcpServer {
         }
         state.connections.insert(session.id.0.clone(), epoch, connection.clone()).await;
 
+        if let Some(ref pid) = validated_project_id {
+            let sid = DriftSessionId(session.id.0.clone());
+            if let Some(store) = state.session_manager.session_store(&sid).await
+                && let Ok(mut meta) = store.load_metadata()
+            {
+                meta.project_id = Some(pid.clone());
+                let _ = store.write_metadata(&meta);
+            }
+        }
         run_session_start_hook(&state.hooks, &DriftSessionId(session.id.0.clone()), "new").await;
 
         let mode_state = Self::build_session_mode_state(&state, &session.id.0).await;
@@ -3992,6 +4143,19 @@ impl AcpServer {
             .and_then(|m| m.get("cc.leafai/sessionPoll"))
             .and_then(serde_json::Value::as_bool)
             == Some(true);
+        // Opt-in only. Never read transcripts for normal sidebar polling.
+        let history_ids = req
+            .meta
+            .as_ref()
+            .and_then(|m| m.get("cc.leafai/delegationHistory"))
+            .and_then(|v| v.as_array())
+            .filter(|_| summary)
+            .map(|ids| {
+                ids.iter()
+                    .take(64)
+                    .filter_map(|v| v.as_str())
+                    .collect::<std::collections::HashSet<_>>()
+            });
         let persisted = if summary {
             state.session_manager.list_session_summaries().await
         } else {
@@ -4044,6 +4208,24 @@ impl AcpServer {
                 if summary {
                     let mut meta = serde_json::Map::new();
                     meta.insert("active".into(), serde_json::json!(active));
+                    if let Some(ids) = &history_ids {
+                        if !ids.contains(entry.metadata.id.as_str()) {
+                            continue;
+                        }
+                        let base = state
+                            .session_manager
+                            .persistence_base_dir()
+                            .map(std::path::PathBuf::from);
+                        let project = entry.metadata.project_name.clone();
+                        let id = entry.metadata.id.clone();
+                        let rows = tokio::task::spawn_blocking(move || {
+                            Self::historical_delegations(&base?, &project, &id)
+                        })
+                        .await
+                        .ok()
+                        .flatten();
+                        meta.insert("delegations".into(), serde_json::json!(rows));
+                    }
                     infos.push(
                         SessionInfo::new(SessionId::from(entry.metadata.id), session_cwd)
                             .title(entry.metadata.name)
@@ -4106,6 +4288,72 @@ impl AcpServer {
             infos
         };
         let _ = responder.respond(ListSessionsResponse::new(sessions));
+    }
+
+    // Look up only an authorized list entry. Never resume a runtime, replay
+    // session notifications or return raw tool results to the browser.
+    fn historical_delegations(
+        base: &std::path::Path,
+        project: &str,
+        id: &str,
+    ) -> Option<Vec<serde_json::Value>> {
+        for component in [project, id] {
+            if std::path::Path::new(component).file_name()?.to_str()? != component {
+                return None;
+            }
+        }
+        let store = drift_core::SessionStore::open(base, project, id);
+        let metadata = store.load_metadata().ok()?;
+        if metadata.id != id || metadata.project_name != project {
+            return None;
+        }
+        let path = store.session_dir().join("messages.json");
+        if !path.try_exists().ok()? {
+            return Some(vec![]);
+        }
+        if path.metadata().ok()?.len() > 8 * 1024 * 1024 {
+            return None;
+        }
+        let (messages, _, _) = store.load_messages().ok()?;
+        let mut calls = std::collections::BTreeMap::new();
+        for message in &messages {
+            let mut add = |name: String, key: String| {
+                let lower = name.to_lowercase();
+                if ["delegat", "spawn", "subagent"].iter().any(|s| lower.contains(s))
+                    && calls.len() < 100
+                {
+                    calls.insert(
+                        key.clone(),
+                        serde_json::json!({"id": key, "title": name, "status": "unknown"}),
+                    );
+                }
+            };
+            match StoredMessage::from(message) {
+                StoredMessage::ToolCall { tool_name, tool_call_id, .. } => {
+                    add(tool_name, tool_call_id)
+                }
+                StoredMessage::ReasonedToolCall { tool_calls, .. } => {
+                    for call in tool_calls {
+                        add(call.tool_name, call.tool_call_id);
+                    }
+                }
+                StoredMessage::Tool { tool_call_id, output, error, .. } => {
+                    if let Some(row) = calls.get_mut(&tool_call_id) {
+                        row["status"] =
+                            serde_json::json!(if error.is_some() { "failed" } else { "completed" });
+                        if let Some(target) =
+                            ["sub_session_id", "subSessionId", "sessionId", "session_id"]
+                                .iter()
+                                .find_map(|key| output.get(*key).and_then(|v| v.as_str()))
+                        {
+                            row["targetSessionId"] = serde_json::json!(target);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Some(calls.into_values().collect())
     }
 
     /// Handles `session/delete` -- permanently deletes a session known via
@@ -10913,6 +11161,37 @@ mod tests {
     use std::pin::Pin;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+    #[test]
+    fn historical_delegations_exclude_unrelated_content_and_invalid_paths() {
+        let root = tempfile::tempdir().unwrap();
+        let store = drift_core::SessionStore::new(root.path(), "fixture", "s1").unwrap();
+        let write = |file: &str, value: Value| {
+            std::fs::write(store.session_dir().join(file), value.to_string()).unwrap();
+        };
+        write(
+            "metadata.json",
+            json!({"id":"s1","name":"Example","created_at":"2026-12-01",
+            "status":"Active","project_name":"fixture","config":{}}),
+        );
+        write(
+            "messages.json",
+            json!([
+                {"role":"tool_call","tool_name":"delegate","tool_call_id":"c1","input":{"prompt":"private"}},
+                {"role":"tool","tool_name":"delegate","tool_call_id":"c1","output":{"sub_session_id":"child","text":"private"}},
+                {"role":"tool_call","tool_name":"read","tool_call_id":"c2","input":{}}
+            ]),
+        );
+        let rows = AcpServer::historical_delegations(root.path(), "fixture", "s1").unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                json!({"id":"c1","title":"delegate","status":"completed","targetSessionId":"child"})
+            ]
+        );
+        assert!(AcpServer::historical_delegations(root.path(), "../fixture", "s1").is_none());
+        assert!(AcpServer::historical_delegations(root.path(), "fixture", "missing").is_none());
+    }
 
     struct MockTool;
 

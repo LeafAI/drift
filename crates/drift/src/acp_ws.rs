@@ -375,6 +375,16 @@ where
         )
         .await;
     }
+    if options.web.is_some() && options.gate.is_none() && path == "/auth/methods" && method == "GET"
+    {
+        return write_json_response(
+            &mut stream,
+            "200 OK",
+            &serde_json::json!({"enabled":false,"password":false,"oauth":[]}),
+            &[],
+        )
+        .await;
+    }
     if path.starts_with("/auth/") {
         return write_json_response(
             &mut stream,

@@ -20,8 +20,8 @@ pkg-test: pkg
 OUT_DIR ?= $(CARGO_TARGET_DIR)
 LINUX_TARGET ?= $(shell uname -m)-unknown-linux-musl
 WINDOWS_TARGET := x86_64-pc-windows-msvc
-RELEASE_FEATURES = web,web-auth,zulip
-MACOS_RELEASE_FEATURES = web,web-auth,zulip,mac
+RELEASE_FEATURES = chat,headless-browser,web,web-auth,zulip
+MACOS_RELEASE_FEATURES = chat,headless-browser,web,web-auth,zulip,mac
 RELEASE_FLAGS = --locked --release -p drift --features $(if $(filter Darwin,$(shell uname -s)),$(MACOS_RELEASE_FEATURES),$(RELEASE_FEATURES)) --target-dir "$(CARGO_TARGET_DIR)"
 CROSS_RELEASE_FLAGS = --locked --release -p drift --features $(RELEASE_FEATURES) --target-dir "$(CARGO_TARGET_DIR)"
 

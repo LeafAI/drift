@@ -1,4 +1,5 @@
-import { useEffect, useState } from "react";
+import { WorkspaceDialog } from "./WorkspaceUI";
+import { useState } from "react";
 import type { ProviderListResult } from "../acp/client";
 import type { NewProviderInput } from "../store/controller";
 import { t } from "../strings";
@@ -7,7 +8,7 @@ interface Props {
   mode: "switch" | "create";
   providers: ProviderListResult | null;
   busy?: boolean;
-  onSubmit(input: NewProviderInput): Promise<void> | void;
+  onSubmit(input: NewProviderInput): Promise<boolean | void> | boolean | void;
   onClose(): void;
 }
 
@@ -33,14 +34,7 @@ export function ProviderDialog({ mode, providers, busy, onSubmit, onClose }: Pro
   const [baseUrl, setBaseUrl] = useState("");
   const [authType, setAuthType] = useState<"" | "api-key" | "bearer">("");
   const [submitting, setSubmitting] = useState(false);
-
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !submitting) onClose();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose, submitting]);
+  const [submitFailed, setSubmitFailed] = useState(false);
 
   const canSubmit =
     !submitting &&
@@ -53,16 +47,18 @@ export function ProviderDialog({ mode, providers, busy, onSubmit, onClose }: Pro
     e.preventDefault();
     if (!canSubmit) return;
     setSubmitting(true);
+    setSubmitFailed(false);
     try {
+      let success: boolean | void;
       if (tab === "configured") {
         const trimmedModel = modelOverride.trim();
-        await onSubmit({
+        success = await onSubmit({
           providerName: selectedName,
           ...(trimmedModel ? { model: trimmedModel } : {}),
         });
       } else {
         const trimmedUrl = baseUrl.trim();
-        await onSubmit({
+        success = await onSubmit({
           providerType,
           model: customModel.trim(),
           apiKey: apiKey.trim(),
@@ -70,15 +66,17 @@ export function ProviderDialog({ mode, providers, busy, onSubmit, onClose }: Pro
           ...(trimmedUrl ? { baseUrl: trimmedUrl } : {}),
         });
       }
-      onClose();
+      if (success === false) setSubmitFailed(true);
+      else onClose();
+    } catch {
+      setSubmitFailed(true);
     } finally {
       setSubmitting(false);
     }
   }
 
   return (
-    <div className="scrim" role="presentation" onClick={(e) => { if (e.target === e.currentTarget && !submitting) onClose(); }}>
-      <div className="dialog provider-dialog" role="dialog" aria-modal="true" aria-labelledby="provider-dialog-title">
+    <WorkspaceDialog className="provider-dialog" labelledBy="provider-dialog-title" busy={submitting} onDismiss={onClose}>
         <header>
           <h2 id="provider-dialog-title">{mode === "create" ? t.newWithProviderTitle : t.providerTitle}</h2>
         </header>
@@ -113,7 +111,7 @@ export function ProviderDialog({ mode, providers, busy, onSubmit, onClose }: Pro
               <>
                 <label className="field">
                   <span>{t.providerNameLabel}</span>
-                  <select value={selectedName} onChange={(e) => setSelectedName(e.target.value)}>
+                  <select name="provider-dialog-selected-name" value={selectedName} onChange={(e) => setSelectedName(e.target.value)}>
                     {configured.map((p) => (
                       <option key={p.name} value={p.name}>
                         {p.name} ({p.providerType} · {p.model}){p.isDefault ? " [default]" : ""}
@@ -123,7 +121,7 @@ export function ProviderDialog({ mode, providers, busy, onSubmit, onClose }: Pro
                 </label>
                 <label className="field">
                   <span>{t.modelLabel}</span>
-                  <input
+                  <input name="provider-dialog-model-override"
                     type="text"
                     value={modelOverride}
                     onChange={(e) => setModelOverride(e.target.value)}
@@ -136,7 +134,7 @@ export function ProviderDialog({ mode, providers, busy, onSubmit, onClose }: Pro
             <>
               <label className="field">
                 <span>{t.providerTypeLabel}</span>
-                <select value={providerType} onChange={(e) => setProviderType(e.target.value)}>
+                <select name="provider-dialog-provider-type" value={providerType} onChange={(e) => setProviderType(e.target.value)}>
                   {PROVIDER_TYPES.map((pt) => (
                     <option key={pt} value={pt}>{pt}</option>
                   ))}
@@ -144,7 +142,7 @@ export function ProviderDialog({ mode, providers, busy, onSubmit, onClose }: Pro
               </label>
               <label className="field">
                 <span>{t.modelLabel}</span>
-                <input
+                <input name="provider-dialog-custom-model"
                   type="text"
                   value={customModel}
                   onChange={(e) => setCustomModel(e.target.value)}
@@ -154,7 +152,7 @@ export function ProviderDialog({ mode, providers, busy, onSubmit, onClose }: Pro
               </label>
               <label className="field">
                 <span>{t.apiKeyLabel}</span>
-                <input
+                <input name="provider-dialog-api-key"
                   type="password"
                   value={apiKey}
                   onChange={(e) => setApiKey(e.target.value)}
@@ -164,7 +162,7 @@ export function ProviderDialog({ mode, providers, busy, onSubmit, onClose }: Pro
               </label>
               <label className="field">
                 <span>{t.baseUrlLabel}</span>
-                <input
+                <input name="provider-dialog-base-url"
                   type="url"
                   value={baseUrl}
                   onChange={(e) => setBaseUrl(e.target.value)}
@@ -173,7 +171,7 @@ export function ProviderDialog({ mode, providers, busy, onSubmit, onClose }: Pro
               </label>
               <label className="field">
                 <span>{t.authTypeLabel}</span>
-                <select value={authType} onChange={(e) => setAuthType(e.target.value as "" | "api-key" | "bearer")}>
+                <select name="provider-dialog-auth-type" value={authType} onChange={(e) => setAuthType(e.target.value as "" | "api-key" | "bearer")}>
                   <option value="">Auto</option>
                   <option value="api-key">api-key (x-api-key)</option>
                   <option value="bearer">bearer (Authorization)</option>
@@ -182,6 +180,7 @@ export function ProviderDialog({ mode, providers, busy, onSubmit, onClose }: Pro
             </>
           )}
 
+          {submitFailed && <p className="project-folder-error" role="alert">Could not apply the provider. The session was not completed; check the server error and try again.</p>}
           <div className="actions">
             <button type="button" onClick={onClose} disabled={submitting}>{t.cancel}</button>
             <button type="submit" className="primary" disabled={!canSubmit}>
@@ -189,7 +188,6 @@ export function ProviderDialog({ mode, providers, busy, onSubmit, onClose }: Pro
             </button>
           </div>
         </form>
-      </div>
-    </div>
+    </WorkspaceDialog>
   );
 }

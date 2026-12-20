@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { AcpClient, parsePermissionRequest, type ClientEvents, type PermissionOutcome } from "./client";
+import { AcpClient, parsePermissionRequest, parseWorkspaceInventory, parseProjectDirResult, parseProjectRecord, type ClientEvents, type PermissionOutcome } from "./client";
 import type { SessionUpdate } from "./types";
 
 function rig(overrides: Partial<ClientEvents> = {}) {
@@ -188,5 +188,83 @@ describe("permission requests", () => {
     await settle();
     expect(sent[0]).toMatchObject({ id: 1, error: { message: "ui crashed" } });
     expect("result" in sent[0]).toBe(false);
+  });
+});
+
+
+describe("workspace integration inventory parsing", () => {
+  test("whitelists display fields and excludes secrets from the wire", () => {
+    const data = parseWorkspaceInventory({
+      scope: "host", secret: "ROOT_SECRET",
+      skills: [{ name: "review", source: "plugin", body: "SKILL_SECRET" }],
+      mcpServers: [{ name: "github", scope: "global", transport: "stdio", enabled: true,
+        toolNames: ["get_pr", null, 123, "list_prs"], auth_header: "HEADER_SECRET", env: { FOO: "ENV_SECRET" } }],
+      peers: [{ agent_key: "a1", description: "Saved peer", address: "127.0.0.1", port: 8765,
+        tls: false, auth: "github", connected: true, last_used: "2026-12-19", attached_sessions: ["s1", null],
+        token: "PEER_SECRET" }],
+    });
+    expect(data.skills).toEqual([{ name: "review", source: "plugin" }]);
+    expect(data.mcpServers[0]?.toolNames).toEqual(["get_pr", "list_prs"]);
+    expect(data.peers[0]?.attachedSessions).toEqual(["s1"]);
+    expect(data.peers[0]?.connected).toBe(true);
+    expect(JSON.stringify(data)).not.toMatch(/SECRET|auth_header|token|env|body/);
+  });
+  test("rejects malformed inventories and skips invalid array entries", () => {
+    expect(() => parseWorkspaceInventory({ scope: "host" })).toThrow("malformed workspace/inventory");
+    expect(parseWorkspaceInventory({ scope: "project", skills: [42, { name: "x", source: "local" }],
+      mcpServers: [{ name: "broken" }], peers: [{ address: "without key" }] })).toEqual({
+      scope: "project", warnings: [], skills: [{ name: "x", source: "local" }], mcpServers: [], peers: [],
+    });
+  });
+});
+
+
+describe("scoped project directory response", () => {
+  test("strictly parses directories and strips unexpected server properties", () => {
+    const parsed = parseProjectDirResult({root:"/srv/projects",path:"team",entries:[
+      {name:"repo",path:"team/repo",token:"SHOULD_NOT_LEAK"},
+      {name:"ignored"}, null,
+    ],truncated:false,token:"ROOT_SECRET"});
+    expect(parsed).toEqual({root:"/srv/projects",path:"team",entries:[{name:"repo",path:"team/repo"}],truncated:false});
+    expect(JSON.stringify(parsed)).not.toContain("SECRET");
+  });
+  test("malformed directory responses are rejected", () => {
+    expect(() => parseProjectDirResult({root:"/tmp",entries:[]})).toThrow("malformed workspace/project_dirs");
+    expect(() => parseProjectDirResult({root:"/tmp",path:"",entries:"x"})).toThrow();
+  });
+});
+
+
+describe("project registry response parsing", () => {
+  test("strictly parses project records and strips unexpected fields", () => {
+    const parsed = parseProjectRecord({
+      id: "proj-1",
+      owner: "alice",
+      canonicalDir: "/srv/alpha",
+      name: "Alpha",
+      description: "Core repo",
+      createdAt: "2026-12-19T00:00:00Z",
+      updatedAt: "2026-12-19T01:00:00Z",
+      archived: false,
+      revision: 3,
+      secret: "SHOULD_NOT_LEAK",
+    });
+    expect(parsed).toEqual({
+      id: "proj-1",
+      owner: "alice",
+      canonicalDir: "/srv/alpha",
+      name: "Alpha",
+      description: "Core repo",
+      createdAt: "2026-12-19T00:00:00Z",
+      updatedAt: "2026-12-19T01:00:00Z",
+      archived: false,
+      revision: 3,
+    });
+    expect(JSON.stringify(parsed)).not.toContain("SECRET");
+  });
+
+  test("rejects malformed project records", () => {
+    expect(() => parseProjectRecord({ id: "proj-1" })).toThrow("malformed project record");
+    expect(() => parseProjectRecord(null)).toThrow("malformed project record");
   });
 });

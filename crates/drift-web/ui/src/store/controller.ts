@@ -95,7 +95,7 @@ export interface ControllerOptions {
    * connection is treated as a token problem.
    */
   readonly auth?: AuthApi;
-  /** Working directory for new sessions; empty lets the server choose its own. */
+  /** Default project directory for non-browser clients and tests. The Web UI selects explicitly. */
   readonly cwd?: string;
 }
 
@@ -595,9 +595,14 @@ export class Controller {
     }
   }
 
-  async newSession(provider?: NewProviderInput): Promise<string | null> {
+  async newSession(provider?: NewProviderInput, projectFolder?: string, projectId?: string): Promise<string | null> {
+    const cwd = (projectFolder ?? this.opts.cwd ?? "").trim();
+    if (!cwd) {
+      this.set({ error: "Select a project folder before creating a session." });
+      return null;
+    }
     return this.guarded(async (client) => {
-      const created = await client.newSession(this.opts.cwd ?? "");
+      const created = await client.newSession(cwd, projectId);
       if (this.client !== client) return null;
       this.setApp((app) => setThinkingLevel(setModes(openSession(app, created.id, "Untitled"), created.id, created.modes), created.id, created.thinkingLevel ?? null));
       if (provider) {
@@ -779,6 +784,47 @@ export class Controller {
     });
   }
 
+  async listProjects(includeArchived = false): Promise<import("../acp/client").ProjectRecord[]> {
+    return this.requireClient().listProjects(includeArchived);
+  }
+
+  async createProject(input: {
+    directory: string;
+    name: string;
+    description?: string;
+  }): Promise<import("../acp/client").ProjectRecord> {
+    return this.requireClient().createProject(input);
+  }
+
+  async updateProject(
+    id: string,
+    patch: {
+      name?: string;
+      description?: string;
+      archived?: boolean;
+      expectedRevision?: number;
+      config?: import("../acp/client").ProjectConfig;
+    },
+  ): Promise<import("../acp/client").ProjectRecord> {
+    return this.requireClient().updateProject(id, patch);
+  }
+
+  async discoverProjects(): Promise<import("../acp/client").DiscoverProjectsResult> {
+    return this.requireClient().discoverProjects();
+  }
+
+  async importProjects(directories: string[]): Promise<import("../acp/client").ImportProjectsResult> {
+    return this.requireClient().importProjects(directories);
+  }
+
+  async createProjectDir(sessionId: string | null, path: string, name: string): Promise<{root:string;path:string}> {
+    return this.requireClient().createProjectDir(sessionId, path, name);
+  }
+
+  async listProjectDirs(sessionId: string | null, path = ""): Promise<import("../acp/client").ProjectDirResult> {
+    return this.requireClient().listProjectDirs(sessionId, path);
+  }
+
   async listDir(sessionId: string, path = ""): Promise<ListDirResult> {
     return this.requireClient().listDir(sessionId, path);
   }
@@ -787,8 +833,48 @@ export class Controller {
     return this.requireClient().readFile(sessionId, path);
   }
 
+  async getWorkspaceInventory(sessionId?: string | null): Promise<import("../acp/client").WorkspaceInventory> {
+    return this.requireClient().getWorkspaceInventory(sessionId);
+  }
+
+  delegationHistory(ids: string[]) {
+    return this.requireClient().delegationHistory(ids);
+  }
+
   async getScheduler(sessionId: string): Promise<import("../acp/client").ScheduledTimer[]> {
     return this.requireClient().getScheduler(sessionId);
+  }
+
+  async listWorkspaceSchedules(limit = 100) {
+    return this.requireClient().listWorkspaceSchedules(limit);
+  }
+
+  async createWorkspaceSchedule(input: Parameters<AcpClient["createWorkspaceSchedule"]>[0]) {
+    return this.requireClient().createWorkspaceSchedule(input);
+  }
+
+  async updateWorkspaceSchedule(input: Parameters<AcpClient["updateWorkspaceSchedule"]>[0]) {
+    return this.requireClient().updateWorkspaceSchedule(input);
+  }
+
+  async triggerWorkspaceSchedule(scheduleId: string, occurrenceKey: string) {
+    return this.requireClient().triggerWorkspaceSchedule(scheduleId, occurrenceKey);
+  }
+
+  async listWorkspaceDelegations(filter?: Parameters<AcpClient["listWorkspaceDelegations"]>[0]) {
+    return this.requireClient().listWorkspaceDelegations(filter);
+  }
+
+  async createWorkspaceDelegation(input: Parameters<AcpClient["createWorkspaceDelegation"]>[0]) {
+    return this.requireClient().createWorkspaceDelegation(input);
+  }
+
+  async updateWorkspaceDelegationStatus(input: Parameters<AcpClient["updateWorkspaceDelegationStatus"]>[0]) {
+    return this.requireClient().updateWorkspaceDelegationStatus(input);
+  }
+
+  async retryWorkspaceDelegation(id: string, requestId: string) {
+    return this.requireClient().retryWorkspaceDelegation(id, requestId);
   }
 
   async getPlan(sessionId: string): Promise<PlanItem[]> {

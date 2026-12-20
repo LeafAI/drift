@@ -385,6 +385,11 @@ impl SessionManager {
         }
     }
 
+    /// Returns the root persistence directory (e.g. `~/.drift`), if configured.
+    pub fn persistence_base_dir(&self) -> Option<&std::path::Path> {
+        self.persistence.as_ref().map(|c| c.base_dir.as_path())
+    }
+
     pub fn with_persistence(base_dir: PathBuf, project_name: String) -> Self {
         Self {
             sessions: Arc::new(RwLock::new(HashMap::new())),
@@ -464,6 +469,7 @@ impl SessionManager {
                 mode: None,
                 config: HashMap::new(),
                 cwd: session.cwd.as_ref().map(|p| p.to_string_lossy().into_owned()),
+                project_id: None,
             });
             session.store = Some(Arc::new(store));
         }
@@ -580,6 +586,7 @@ impl SessionManager {
                 mode: None,
                 config: HashMap::new(),
                 cwd: session.cwd.as_ref().map(|p| p.to_string_lossy().into_owned()),
+                project_id: None,
             });
             session.store = Some(Arc::new(store));
         }
@@ -667,6 +674,7 @@ impl SessionManager {
                         mode: None,
                         config: HashMap::new(),
                         cwd: session.cwd.as_ref().map(|p| p.to_string_lossy().into_owned()),
+                        project_id: None,
                     },
                     last_activity_at: session.message_times.last().copied(),
                     message_count: session.messages.len(),
@@ -752,6 +760,14 @@ impl SessionManager {
         }
         info!("Permanently deleted session: {} (in_memory={in_memory}, on_disk={on_disk})", id.0);
         Ok(())
+    }
+
+    pub async fn session_store(
+        &self,
+        id: &SessionId,
+    ) -> Option<std::sync::Arc<crate::persistence::SessionStore>> {
+        let sessions = self.sessions.read().await;
+        sessions.get(id).and_then(|s| s.store.clone())
     }
 
     pub async fn session_exists(&self, id: &SessionId) -> bool {
@@ -3725,6 +3741,7 @@ steps:
                     mode: None,
                     config: HashMap::new(),
                     cwd: None,
+                    project_id: None,
                 })
                 .unwrap();
             store
@@ -3776,6 +3793,7 @@ steps:
                     mode: None,
                     config: HashMap::new(),
                     cwd: None,
+                    project_id: None,
                 })
                 .unwrap();
             store.save_messages(&[], &[], &[]).unwrap();

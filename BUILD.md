@@ -16,22 +16,23 @@ This guide covers prerequisites, Cargo feature flags, build/install commands, bu
 
 ### Binary Crate (`drift` in `crates/drift/Cargo.toml`)
 
-`default = ["chat", "headless-browser"]`
+`default = ["chat"]` -- a plain build is the lean CLI/ACP agent: no embedded UI, no web database (`turso`), no login stack, no Zulip bridge, no headless Chrome. Everything else is opt-in.
 
 | Feature | Default | Description |
 | --- | --- | --- |
 | `chat` | **On** | Enables interactive terminal chat (`drift chat`, default when stdin is a TTY) via `rustyline`. Omit with `--no-default-features` for ACP-only or non-TTY deployments. |
-| `headless-browser` | **On** | Enables `web_fetch`'s `headless: true` mode via `headless_chrome` (launches Chrome/Chromium over CDP to render JS-heavy pages). Can be omitted in sandboxed environments where subprocess browser launching is disallowed. |
+| `headless-browser` | Off | Enables `web_fetch`'s `headless: true` mode via `headless_chrome` (launches Chrome/Chromium over CDP to render JS-heavy pages). Can be omitted in sandboxed environments where subprocess browser launching is disallowed. |
 | `web` | Off | Enables `drift-web/embed`, bundling and pre-gzipping the React UI (`crates/drift-web/ui`) into the binary and serving it at `GET /`. Requires `bun` (or `DRIFT_WEB_PREBUILT_DIST`) at build time. |
 | `web-auth` | Off | Enables cookie-session authentication (`web.auth.users` in `config.yaml`, `POST /auth/login`, `POST /auth/logout`, and `drift auth hash-password`). Builds without `web-auth` refuse to start if `web.auth.users` is configured. |
 | `multiuser` | Off | Enables the multi-user `drift worker` subcommand (`drift-link` and `drift-confine`). Linux self-confinement (`landlock`, `seccompiler`, `caps`) applies on `target_os = "linux"`. |
+| `zulip` | Off | Enables the Zulip bot bridge (`zulip:` in `config.yaml`) via `drift-zulip`. |
 
 ### Internal / Library Crate Features
 
 | Crate | Feature | Description |
 | --- | --- | --- |
 | `drift-web` | `embed` | Runs `bun` at build time, pre-gzips assets, and embeds them. Enabled automatically by `drift`'s `web` feature; off by default so `cargo build --workspace` does not require `bun`. |
-| `drift-tools` | `headless-browser` | Default-on feature enabling `headless_chrome` for `web_fetch`. |
+| `drift-tools` | `headless-browser` | Feature enabling `headless_chrome` for `web_fetch`. |
 | `drift-core` | `test-support` | Exposes the storage conformance suite and in-memory backend to other crates' tests. Not used by shipped binaries. |
 | `drift-confine` | `test-layers` | Allows tests to apply confinement layers individually. Weakens confinement by design — **never** enable in production worker builds. |
 
@@ -39,11 +40,11 @@ This guide covers prerequisites, Cargo feature flags, build/install commands, bu
 
 ## Common Build & Install Commands
 
-Nightly releases on Linux, macOS and Windows (including Debian packages) enable the default features plus `web,web-auth`. The embedded UI needs Bun only during compilation. The optional `multiuser` worker feature remains a separate build choice.
+Nightly releases on Linux, macOS and Windows (including Debian packages) enable `chat,headless-browser,web,web-auth,zulip` (spelled out in the Makefile and `nightly.yml`, not inherited from defaults). The embedded UI needs Bun only during compilation. The optional `multiuser` worker feature remains a separate build choice.
 
 Run all commands from the repository root. The workspace `[profile.release]` enables `strip = true`, `lto = true`, and `codegen-units = 1`.
 
-- **Default release build** (`chat` + `headless-browser`):
+- **Default release build** (`chat` only: the lean CLI):
   ```sh
   cargo build --release -p drift
   ```
@@ -51,11 +52,11 @@ Run all commands from the repository root. The workspace `[profile.release]` ena
   ```sh
   cargo build --release -p drift --features web,web-auth
   ```
-- **Minimal / ACP-only release build** (no `chat`, no `headless-browser`):
+- **Minimal / ACP-only release build** (no `chat`):
   ```sh
   cargo build --release -p drift --no-default-features
   ```
-- **All binary features** (`chat`, `headless-browser`, `web`, `web-auth`, `multiuser`):
+- **All binary features** (`chat`, `headless-browser`, `web`, `web-auth`, `zulip`, `multiuser`):
   ```sh
   cargo build --release -p drift --all-features
   ```
@@ -79,7 +80,7 @@ Run all commands from the repository root. The workspace `[profile.release]` ena
 ## Linux and Windows installers
 
 Build from the repository root on Linux. All targets use the release features
-`web,web-auth` plus Cargo defaults. Outputs go to `target/` or `OUT_DIR`.
+`chat,headless-browser,web,web-auth,zulip` (see `RELEASE_FEATURES` in the Makefile). Outputs go to `target/` or `OUT_DIR`.
 The installers start `drift acp --listen 127.0.0.1:8765 --stream` in the user's
 home directory and restart it after clean exits or crashes. Stop any previous
 listener before installing. Only one session at a time can own port 8765.
@@ -141,8 +142,7 @@ and removal. Pull requests use a small test executable. Nightlies use Drift.
 ## macOS installer and background service
 
 With the Xcode command line tools, Rust and Bun installed, run `make pkg` on
-macOS. It builds a native release with the nightly features (`web,web-auth`
-plus defaults) and writes an unsigned installer to
+macOS. It builds a native release with the nightly features (`chat,headless-browser,web,web-auth,zulip,mac`) and writes an unsigned installer to
 `target/drift-<version>-macos-<arch>.pkg`. Run `make pkg-test` as the console
 user to build and test the package with Python 3, a temporary home, and a
 separate loopback port. The test leaves the installed service alone.
@@ -197,6 +197,7 @@ launchctl bootstrap "gui/$(id -u)" /Library/LaunchAgents/com.leafai.drift.plist
   cargo test -p drift-provider --lib
   cargo test -p drift --bin drift config::tests
   ```
+- **macOS note:** `$TMPDIR` is a symlink (`/var` -> `/private/var`), which makes `acp_e2e` and `default_wire_golden` compare non-canonical cwds and fail. Run them with `TMPDIR="$(cd "$TMPDIR" && pwd -P)" cargo test -p drift`.
 - **Feature-gated end-to-end tests** (in `crates/drift`):
   ```sh
   # Web Auth E2E
@@ -214,3 +215,29 @@ launchctl bootstrap "gui/$(id -u)" /Library/LaunchAgents/com.leafai.drift.plist
   # Supervisor E2E
   cargo test -p drift --features multiuser,web-auth --test supervisor_e2e
   ```
+
+---
+
+## Dependency isolation rules
+
+(Agents: the same rules, plus the pre-merge checklist, are in [`AGENTS.md`](AGENTS.md).)
+
+A plain `cargo build -p drift` is the lean CLI/ACP agent. These rules keep it that way
+(enforced by `scripts/check-lean-default.sh` and the `binary-size` job in CI):
+
+- **`drift-core` is feature-free.** No web, UI, database or auth code, and no optional
+  dependencies. It may hold *seams*: small, dependency-free traits such as
+  `web_app::WebApp` and `web_gate::ConnectionGate`, which the generic transport
+  (`acp_ws.rs`) consumes as `Option<Arc<dyn ...>>`. The implementations live elsewhere.
+  Do not move a seam into the crate that implements it: that would make `drift` depend
+  on that crate unconditionally.
+- **The web UI and its persistence belong to `drift-web`** (static site, plus `store`, the
+  owner-scoped SQLite workspace store built on `turso`). **Login belongs to
+  `drift-web-auth`.** `drift` reaches them only through the optional `web` and `web-auth`
+  features.
+- **Code that needs `ServerState` stays in the `drift` crate but is feature-gated**
+  (for example `web_workspace.rs` under `web`).
+- **New heavy dependencies go behind an opt-in feature**, never into `default`.
+  Release packaging lists its features explicitly (`Makefile`, `nightly.yml`).
+- Agent tools such as `web_fetch`, `web_download` and `web_crawl` are not the web UI and
+  are independent of the `web` feature.

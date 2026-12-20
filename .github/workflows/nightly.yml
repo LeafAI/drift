@@ -9,7 +9,7 @@ on:
 env:
   CARGO_TERM_COLOR: always
   # Keep default chat/headless-browser plus the public website and sign-in.
-  DRIFT_RELEASE_FEATURES: web,web-auth
+  DRIFT_RELEASE_FEATURES: chat,headless-browser,web,web-auth,zulip
 
 jobs:
   build:

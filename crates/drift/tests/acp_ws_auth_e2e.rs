@@ -1000,6 +1000,31 @@ async fn scheduler_rpc_lists_timers_for_a_session_and_rejects_unknown_sessions()
     )
     .await;
     assert!(initialized.get("result").is_some(), "{initialized}");
+    let missing_path = f.home_path.join("no-such-project");
+    let missing = poll_rpc(
+        &mut ws,
+        54,
+        "session/new",
+        json!({
+            "cwd": missing_path.to_string_lossy(), "mcpServers": []
+        }),
+    )
+    .await;
+    assert_eq!(missing["error"]["code"], -32602, "{missing}");
+    assert!(missing["error"]["message"].as_str().unwrap().contains("project folder"));
+    let file_path = f.home_path.join(".drift/config.yaml");
+    let not_dir = poll_rpc(
+        &mut ws,
+        55,
+        "session/new",
+        json!({
+            "cwd": file_path.to_string_lossy(), "mcpServers": []
+        }),
+    )
+    .await;
+    assert_eq!(not_dir["error"]["code"], -32602, "{not_dir}");
+    let before = poll_rpc(&mut ws, 56, "session/list", json!({})).await;
+    assert_eq!(before["result"]["sessions"].as_array().map(Vec::len), Some(0), "{before}");
     let created = poll_rpc(
         &mut ws,
         51,
@@ -1022,6 +1047,15 @@ async fn scheduler_rpc_does_not_show_another_users_timers() {
     let a = hash_with_cli("alice-pw").await;
     let b = hash_with_cli("bob-pw").await;
     let f = start(&[("alice", &a), ("bob", &b)], "").await;
+    // Project-local discovery is visible to its owner, but secret-bearing MCP
+    // fields must never be included in the inventory response.
+    let mcp_dir = f.home_path.join(".drift");
+    std::fs::create_dir_all(&mcp_dir).unwrap();
+    std::fs::write(mcp_dir.join("mcp.yaml"),
+        "servers:\n  - name: visible-mcp\n    enabled: false\n    command: /bin/false\n    auth_header: INVENTORY_SECRET_DO_NOT_LEAK\n").unwrap();
+    let skill_dir = f.home_path.join(".agents/skills/visible-skill");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(skill_dir.join("SKILL.md"), "# Skill body that must not be returned").unwrap();
     let mut alice = open_ws(&f.addr, &login_cookie(&f.addr).await).await;
     let bob_login = post(&f.addr, "/auth/login", &login_body("bob", "bob-pw"), "").await;
     assert_eq!(bob_login.status, 200);
@@ -1045,6 +1079,100 @@ async fn scheduler_rpc_does_not_show_another_users_timers() {
     );
     let denied = poll_rpc(&mut bob, 64, "session/scheduler", json!({"sessionId": sid})).await;
     assert_eq!(denied["error"]["code"], -32602, "{denied}");
+    // Inventory uses the same session-ownership boundary and never exposes
+    // shared host-level peer/configuration data to authenticated accounts.
+    // The folder browser is scoped to an owned project. A signed-in user
+    // cannot browse the host root or another account's working directory.
+    let project_dir = f.home_path.join("safe-project");
+    std::fs::create_dir(&project_dir).unwrap();
+    std::fs::write(f.home_path.join("visible-file.txt"), "not a directory").unwrap();
+    let browsed = poll_rpc(
+        &mut alice,
+        80,
+        "workspace/project_dirs",
+        json!({
+            "sessionId": sid, "path": ""
+        }),
+    )
+    .await;
+    assert_eq!(
+        browsed["result"]["root"],
+        f.home_path.canonicalize().unwrap().to_string_lossy().as_ref(),
+        "{browsed}"
+    );
+    assert!(
+        browsed["result"]["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["name"] == "safe-project")
+    );
+    assert!(
+        !browsed["result"]["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["name"] == "visible-file.txt")
+    );
+    let denied_root = poll_rpc(&mut alice, 81, "workspace/project_dirs", json!({"path":""})).await;
+    assert_eq!(denied_root["error"]["code"], -32602, "{denied_root}");
+    let denied_bob =
+        poll_rpc(&mut bob, 82, "workspace/project_dirs", json!({"sessionId": sid, "path":""}))
+            .await;
+    assert_eq!(denied_bob["error"]["code"], -32602, "{denied_bob}");
+    let denied_escape =
+        poll_rpc(&mut alice, 83, "workspace/project_dirs", json!({"sessionId":sid, "path":"../"}))
+            .await;
+    assert_eq!(denied_escape["error"]["code"], -32602, "{denied_escape}");
+    let denied_hidden = poll_rpc(
+        &mut alice,
+        84,
+        "workspace/project_dirs",
+        json!({"sessionId":sid, "path":".drift"}),
+    )
+    .await;
+    assert_eq!(denied_hidden["error"]["code"], -32602, "{denied_hidden}");
+    let denied_creation = poll_rpc(
+        &mut bob,
+        85,
+        "workspace/project_mkdir",
+        json!({"sessionId":sid,"path":"","name":"bad"}),
+    )
+    .await;
+    assert_eq!(denied_creation["error"]["code"], -32602, "{denied_creation}");
+    let denied_host_create =
+        poll_rpc(&mut alice, 86, "workspace/project_mkdir", json!({"path":"","name":"bad"})).await;
+    assert_eq!(denied_host_create["error"]["code"], -32602, "{denied_host_create}");
+    let invalid_creation = poll_rpc(
+        &mut alice,
+        87,
+        "workspace/project_mkdir",
+        json!({"sessionId":sid,"path":"","name":"../escape"}),
+    )
+    .await;
+    assert_eq!(invalid_creation["error"]["code"], -32602, "{invalid_creation}");
+    let created_folder = poll_rpc(
+        &mut alice,
+        88,
+        "workspace/project_mkdir",
+        json!({"sessionId":sid,"path":"safe-project","name":"nested"}),
+    )
+    .await;
+    assert_eq!(created_folder["result"]["path"], "safe-project/nested", "{created_folder}");
+    assert!(project_dir.join("nested").is_dir());
+    let allowed = poll_rpc(&mut alice, 65, "workspace/inventory", json!({"sessionId": sid})).await;
+    assert_eq!(allowed["result"]["scope"], "project", "{allowed}");
+    assert!(allowed["result"]["skills"].is_array());
+    assert_eq!(allowed["result"]["mcpServers"][0]["name"], "visible-mcp");
+    assert_eq!(allowed["result"]["skills"][0]["name"], "visible-skill");
+    assert_eq!(allowed["result"]["peers"], json!([]));
+    let body = allowed.to_string();
+    assert!(!body.contains("INVENTORY_SECRET_DO_NOT_LEAK"), "{body}");
+    assert!(!body.contains("Skill body that must not be returned"));
+    let denied = poll_rpc(&mut bob, 66, "workspace/inventory", json!({"sessionId": sid})).await;
+    assert_eq!(denied["error"]["code"], -32602, "{denied}");
+    let missing = poll_rpc(&mut alice, 67, "workspace/inventory", json!({})).await;
+    assert_eq!(missing["error"]["code"], -32602, "{missing}");
 }
 
 async fn poll_rpc(
@@ -1178,4 +1306,111 @@ async fn automatic_session_polls_do_not_extend_a_login() {
         }
     }
     panic!("background session polls kept an idle login alive");
+}
+
+#[tokio::test]
+async fn project_registry_isolates_owners_and_rejects_duplicates() {
+    use serde_json::json;
+
+    let hash = hash_with_cli("project-pw").await;
+    let f = start(&[("alice", &hash), ("bob", &hash)], "").await;
+    let shared_dir = tempfile::tempdir().unwrap();
+    let canonical =
+        std::fs::canonicalize(shared_dir.path()).unwrap().to_string_lossy().into_owned();
+
+    let alice_login = post(&f.addr, "/auth/login", &login_body("alice", "project-pw"), "").await;
+    let mut alice_ws = open_ws(&f.addr, &session_cookie_pair(&alice_login)).await;
+    poll_rpc(&mut alice_ws, 1, "initialize", json!({"protocolVersion":1,"clientCapabilities":{}}))
+        .await;
+
+    let bob_login = post(&f.addr, "/auth/login", &login_body("bob", "project-pw"), "").await;
+    let mut bob_ws = open_ws(&f.addr, &session_cookie_pair(&bob_login)).await;
+    poll_rpc(&mut bob_ws, 1, "initialize", json!({"protocolVersion":1,"clientCapabilities":{}}))
+        .await;
+
+    // Alice creates a project with zero sessions.
+    let created = poll_rpc(
+        &mut alice_ws,
+        2,
+        "project/create",
+        json!({"directory": canonical, "name": "Alice Alpha", "description": "Zero sessions"}),
+    )
+    .await;
+    let alice_id = created["result"]["project"]["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("created project id missing: {created}"))
+        .to_string();
+    assert_eq!(created["result"]["project"]["owner"], "alice");
+    assert_eq!(created["result"]["project"]["canonicalDir"], canonical);
+
+    // Duplicate create for Alice is rejected.
+    let dup = poll_rpc(
+        &mut alice_ws,
+        3,
+        "project/create",
+        json!({"directory": canonical, "name": "Duplicate"}),
+    )
+    .await;
+    assert!(dup.get("error").is_some(), "expected duplicate error: {dup}");
+
+    // Bob cannot enumerate, read, or mutate Alice's project.
+    let bob_list = poll_rpc(&mut bob_ws, 2, "project/list", json!({})).await;
+    assert_eq!(bob_list["result"]["projects"].as_array().unwrap().len(), 0);
+    let bob_get = poll_rpc(&mut bob_ws, 3, "project/get", json!({"id": alice_id})).await;
+    assert!(bob_get.get("error").is_some(), "bob must not read alice project: {bob_get}");
+    let bob_upd =
+        poll_rpc(&mut bob_ws, 4, "project/update", json!({"id": alice_id, "name": "Hijacked"}))
+            .await;
+    assert!(bob_upd.get("error").is_some(), "bob must not update alice project: {bob_upd}");
+
+    // Alice's project is persisted on disk independently of sessions.
+    let alice_list = poll_rpc(&mut alice_ws, 4, "project/list", json!({})).await;
+    let rows = alice_list["result"]["projects"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["name"], "Alice Alpha");
+    assert_eq!(rows[0]["revision"], 1);
+
+    // Client-supplied owner spoofing must be ignored in favor of server auth.
+    let spoof_dir = tempfile::tempdir().unwrap();
+    let spoof_canon =
+        std::fs::canonicalize(spoof_dir.path()).unwrap().to_string_lossy().into_owned();
+    let spoofed = poll_rpc(
+        &mut alice_ws,
+        5,
+        "project/create",
+        json!({"directory": spoof_canon, "name": "Spoof Attempt", "owner": "bob"}),
+    )
+    .await;
+    assert_eq!(spoofed["result"]["project"]["owner"], "alice");
+
+    // Traversal and relative paths are rejected.
+    for bad in ["relative/dir", "/tmp/../etc"] {
+        let res =
+            poll_rpc(&mut alice_ws, 6, "project/create", json!({"directory": bad, "name": "Bad"}))
+                .await;
+        assert!(res.get("error").is_some(), "expected error for {bad}: {res}");
+    }
+
+    // Cross-owner archive attempt is denied.
+    let bob_archive =
+        poll_rpc(&mut bob_ws, 5, "project/update", json!({"id": alice_id, "archived": true})).await;
+    assert!(bob_archive.get("error").is_some(), "bob must not archive alice project");
+
+    // Stale revision update fails safely with conflict code.
+    let updated = poll_rpc(
+        &mut alice_ws,
+        7,
+        "project/update",
+        json!({"id": alice_id, "name": "Alice v2", "expectedRevision": 1}),
+    )
+    .await;
+    assert_eq!(updated["result"]["project"]["revision"], 2);
+    let stale = poll_rpc(
+        &mut alice_ws,
+        8,
+        "project/update",
+        json!({"id": alice_id, "name": "Stale", "expectedRevision": 1}),
+    )
+    .await;
+    assert_eq!(stale["error"]["data"]["code"], "conflict");
 }

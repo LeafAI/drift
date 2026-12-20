@@ -243,7 +243,7 @@ export function Composer({ disabled, commands, history = [], initialText = "", o
       <div ref={boxRef} className={`composer-box${expanded ? " expanded" : ""}`}>
         <div ref={leadingRef} className="composer-leading">{attachmentControl}
         {canAttach && <>
-          <input ref={fileInput} type="file" multiple hidden
+          <input name="composer-input" ref={fileInput} type="file" multiple hidden
             accept={[attachmentCapabilities.image ? "image/png,image/jpeg,image/webp,image/gif" : "", attachmentCapabilities.embeddedContext ? "text/*,.txt,.md,.csv,.tsv,.json,.jsonl,.yaml,.yml,.toml,.xml,.log,.py,.rs,.go,.js,.ts,.sql,.sh" : ""].filter(Boolean).join(",")}
             onChange={e => { const files = Array.from(e.currentTarget.files ?? []); e.currentTarget.value = ""; void addFiles(files); }} />
           <button type="button" className="attachment-add" title="Attach files" aria-label="Attach files"
@@ -253,7 +253,7 @@ export function Composer({ disabled, commands, history = [], initialText = "", o
         </>}
         </div>
         <div className="composer-measure" aria-hidden="true"><span ref={measureRef}>{text}</span></div>
-        <textarea
+        <textarea name="message"
           ref={inputRef}
           aria-label="Message"
           placeholder={t.composerPlaceholder}
@@ -326,7 +326,7 @@ export function Composer({ disabled, commands, history = [], initialText = "", o
           {thinkingControl}
           {speechCtor && (
             <>
-              <select
+              <select name="speech-language"
                 className="mic-lang"
                 aria-label={t.micLangLabel}
                 title={t.micLangLabel}

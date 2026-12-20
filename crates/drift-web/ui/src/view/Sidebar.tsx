@@ -1,11 +1,15 @@
-import { useMemo, useState, type ReactNode } from "react";
+import { useEffect, useRef, useMemo, useState, type ReactNode } from "react";
 import type { SessionSummary } from "../acp/types";
 import type { ThemePreference } from "../lib/theme";
 import { t } from "../strings";
+import { primaryNavigation, workspaceNavigation, type NavPage } from "./navigation";
 
 interface Props {
   sessions: readonly SessionSummary[];
   activeId: string | null;
+  page: NavPage;
+  onNavigate(page: NavPage): void;
+  pendingApprovals?: number;
   theme: ThemePreference;
   onThemeChange(theme: ThemePreference): void;
   onSelect(id: string): void;
@@ -18,12 +22,35 @@ interface Props {
   resizer?: ReactNode;
 }
 
-export function Sidebar({ sessions, activeId, theme, onThemeChange, onSelect, onNew, onNewWithProvider, onDelete, onSignOut, onCollapse, resizer }: Props) {
+export function Sidebar({ sessions, activeId, page, onNavigate, pendingApprovals = 0, theme, onThemeChange, onSelect, onNew, onNewWithProvider, onDelete, onSignOut, onCollapse, resizer }: Props) {
   const [query, setQuery] = useState("");
   const shown = useMemo(() => {
     const q = query.trim().toLowerCase();
     return q ? sessions.filter((s) => s.title.toLowerCase().includes(q) || s.cwd.toLowerCase().includes(q)) : sessions;
   }, [sessions, query]);
+  const list = useRef<HTMLUListElement>(null);
+  const [offset, setOffset] = useState(0);
+  const [height, setHeight] = useState(720);
+  const stride = 36;
+  const start = Math.max(0, Math.min(Math.floor(offset / stride) - 8, shown.length - 1));
+  const end = Math.min(shown.length, start + Math.ceil(height / stride) + 17);
+  useEffect(() => {
+    const el = list.current;
+    if (!el) return;
+    const observer = new ResizeObserver(() => setHeight(el.clientHeight));
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+  useEffect(() => {
+    const el = list.current;
+    if (!el) return;
+    const index = query ? -1 : sessions.findIndex(s => s.id === activeId);
+    const top = Math.max(0, index) * stride;
+    if (query || top < el.scrollTop || top + stride > el.scrollTop + el.clientHeight) {
+      el.scrollTop = top;
+      setOffset(el.scrollTop);
+    }
+  }, [query, activeId]);
 
   return (
     <nav className="sidebar" aria-label="Sessions">
@@ -84,7 +111,7 @@ export function Sidebar({ sessions, activeId, theme, onThemeChange, onSelect, on
           </button>
         )}
       </div>
-      <input
+      <input name="sidebar-query"
         className="search"
         type="search"
         placeholder={t.search}
@@ -109,11 +136,34 @@ export function Sidebar({ sessions, activeId, theme, onThemeChange, onSelect, on
           </button>
         )}
       </div>
+      <div className="navigation-sections" aria-label="Workspace navigation">
+        <div className="nav-links">
+          {primaryNavigation.map((item) => (
+            <button type="button" key={item.id} className={`nav-link${page === item.id ? " on" : ""}`}
+              aria-current={page === item.id ? "page" : undefined} onClick={() => onNavigate(item.id)}>
+              <span className="nav-glyph" aria-hidden="true">{item.icon}</span>
+              <span>{item.name}</span>
+              {item.id === "sessions" && sessions.length > 0 && <span className="nav-count">{sessions.length}</span>}
+              {item.id === "overview" && pendingApprovals > 0 && <span className="nav-count attention">{pendingApprovals}</span>}
+            </button>
+          ))}
+        </div>
+        <div className="section">Workspace</div>
+        <div className="nav-links">
+          {workspaceNavigation.map((item) => (
+            <button type="button" key={item.id} className={`nav-link${page === item.id ? " on" : ""}`}
+              aria-current={page === item.id ? "page" : undefined} onClick={() => onNavigate(item.id)}>
+              <span className="nav-glyph" aria-hidden="true">{item.icon}</span><span>{item.name}</span>
+            </button>
+          ))}
+        </div>
+      </div>
       <div className="section">{t.recents}</div>
-      <ul className="sessions">
+      <ul className="sessions" ref={list} onScroll={e => setOffset(e.currentTarget.scrollTop)}>
+        {start > 0 && <li aria-hidden style={{ flex: "0 0 " + (start * stride - 2) + "px" }} />}
         {shown.length === 0 && <li className="empty">{t.noSessions}</li>}
-        {shown.map((s) => (
-          <li key={s.id} className={s.id === activeId ? "active" : undefined}>
+        {shown.slice(start, end).map((s, i) => (
+          <li aria-posinset={start + i + 1} aria-setsize={shown.length} style={{ flex: "0 0 34px" }} key={s.id} className={s.id === activeId ? "active" : undefined}>
             <button type="button" className="session" onClick={() => onSelect(s.id)} title={s.cwd} data-session={s.id}>
               {s.title}
             </button>
@@ -125,8 +175,13 @@ export function Sidebar({ sessions, activeId, theme, onThemeChange, onSelect, on
             >×</button>
           </li>
         ))}
+        {end < shown.length && <li aria-hidden style={{ flex: "0 0 " + ((shown.length - end) * stride - 2) + "px" }} />}
       </ul>
       <div className="sidebar-footer">
+        <button type="button" className={`nav-link${page === "settings" ? " on" : ""}`}
+          aria-current={page === "settings" ? "page" : undefined} onClick={() => onNavigate("settings")}>
+          <span className="nav-glyph" aria-hidden="true">⚙</span><span>Settings</span>
+        </button>
         <div className="theme-switch" role="group" aria-label={t.themeLabel}>
           <button
             type="button"

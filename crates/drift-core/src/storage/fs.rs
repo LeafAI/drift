@@ -316,6 +316,7 @@ mod tests {
             mode: None,
             config: Default::default(),
             cwd: None,
+            project_id: None,
         }
     }
 
