@@ -1736,3 +1736,67 @@ async fn inline_attachments_reach_provider_and_survive_session_load() {
     assert_eq!(image_update["params"]["update"]["content"]["data"], image);
     let _ = child.kill().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn web_turn_finishes_once_offline_and_replays_after_reconnect() {
+    let llm = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_millis(800))
+                .set_body_json(chat_completion_body("OFFLINE_FINISHED")),
+        )
+        .mount(&llm)
+        .await;
+    let home = TempDir::new().unwrap();
+    write_config(home.path(), &llm.uri());
+    let addr = format!("127.0.0.1:{}", free_port().await);
+    let mut child = spawn_drift_ws(home.path(), &addr);
+    wait_for_ws_server(&addr).await;
+    let init = json!({"protocolVersion":1,"clientCapabilities":{}});
+    let mut a = connect_ws(&addr).await;
+    session_rpc(&mut a, 1, "initialize", init.clone()).await;
+    let session =
+        session_rpc(&mut a, 2, "session/new", json!({"cwd":home.path(),"mcpServers":[]})).await;
+    let id = session["result"]["sessionId"].as_str().unwrap();
+    for n in 3..=4 {
+        send_json(
+            &mut a,
+            &json!({"jsonrpc":"2.0","id":n,"method":"session/prompt",
+            "params":{"sessionId":id,"_meta":{"cc.leafai/keepRunning":true},
+            "prompt":[{"type":"text","text":format!("offline {n}")}]}}),
+        )
+        .await;
+    }
+    let poll = json!({"_meta":{"cc.leafai/sessionPoll":true}});
+    let list = session_rpc(&mut a, 5, "session/list", poll.clone()).await;
+    assert_eq!(session_entry(&list, id)["_meta"]["running"], true);
+    drop(a);
+    // Nobody is connected when the first turn finishes and the queued turn starts.
+    timeout(Duration::from_secs(8), async {
+        while llm.received_requests().await.unwrap().len() < 2 {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .expect("the queued prompt should also run offline");
+    let mut b = connect_ws(&addr).await;
+    session_rpc(&mut b, 1, "initialize", init).await;
+    timeout(Duration::from_secs(8), async {
+        loop {
+            let list = session_rpc(&mut b, 2, "session/list", poll.clone()).await;
+            if session_entry(&list, id)["_meta"]["running"] == false {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    send_json(&mut b,&json!({"jsonrpc":"2.0","id":3,"method":"session/load",
+        "params":{"sessionId":id,"cwd":home.path(),"mcpServers":[],"_meta":{"cc.leafai/activeOnly":true}}})).await;
+    read_until(&mut b, |v| extract_chunk_text(v).filter(|t| t.contains("OFFLINE_FINISHED"))).await;
+    assert_eq!(llm.received_requests().await.unwrap().len(), 2);
+    let _ = child.kill().await;
+}

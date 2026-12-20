@@ -212,7 +212,7 @@ export function setSessionList(app: AppState, sessions: readonly SessionSummary[
   if (sorted.length === app.sessions.length && sorted.every((s, i) => {
     const old = app.sessions[i]!;
     return s.id === old.id && s.title === old.title && s.cwd === old.cwd &&
-      s.updatedAt === old.updatedAt && s.active === old.active;
+      s.updatedAt === old.updatedAt && s.active === old.active && s.running === old.running;
   })) return app;
 
   // Keep tab captions in sync without replacing transcripts or draft state.

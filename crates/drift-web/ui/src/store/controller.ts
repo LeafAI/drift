@@ -560,8 +560,17 @@ export class Controller {
           // A different client closed this session. Ignore late load replies.
           this.loadingSessions.delete(s.id);
           this.setApp(a => closeTab(a, s.id));
-        } else if ((s.active && !app.open[s.id]) || reconnect) {
+          continue;
+        }
+        const local = this.promptCounts.has(s.id);
+        // A reconnect can miss the beginning of a streamed answer. Replay once
+        // at idle to recover the full transcript without submitting another prompt.
+        const finished = s.running === false && app.open[s.id]?.busy && !local;
+        if ((s.active && !app.open[s.id]) || reconnect || (finished && s.active)) {
           void this.load(s.id, { activate: false, activeOnly: s.active === true });
+        }
+        if (!local && s.running !== undefined && this.store.get().app.open[s.id]?.busy !== s.running) {
+          this.setApp(a => setBusy(a, s.id, s.running === true));
         }
       }
       this.reconnectTabs.clear();
@@ -655,10 +664,14 @@ export class Controller {
     const current = () => this.client === client && this.loadingSessions.get(id) === token;
     this.setApp(app => beginReplay(app, id, activate));
     try {
-      const loaded = await client.loadSession(id, this.cwdFor(id), options?.activeOnly);
+      // A continuous stream might never leave a quiet gap for the replay timer.
+      const replayFirst = options?.activeOnly === true &&
+        this.store.get().app.sessions.some(s => s.id === id && s.running);
+      const loaded = await client.loadSession(id, this.cwdFor(id), options?.activeOnly, replayFirst);
       if (!current()) return;
       this.setApp(app => setThinkingLevel(setModes(app, id, loaded.modes), id, loaded.thinkingLevel ?? null));
-      this.armReplayTimer(id);
+      if (replayFirst) this.setApp(app => endReplay(app, id));
+      else this.armReplayTimer(id);
       if (activate) this.set({ error: null });
       void this.refreshProviders(id);
     } catch (e) {

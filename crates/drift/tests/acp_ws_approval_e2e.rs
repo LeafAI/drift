@@ -595,3 +595,30 @@ async fn under_auto_approve_the_prompt_is_a_notice_that_is_not_replayed_to_latec
     let replayed = never_within(&mut late, Duration::from_secs(2), permission_request).await;
     assert!(replayed.is_none(), "a finished auto-approved call was re-presented as a question");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn web_turn_waits_for_the_reconnected_owner_to_approve() {
+    let r = rig("  approval_grace_seconds: 30\n").await;
+    let mut a = connect(&r.addr).await;
+    initialize(&mut a).await;
+    let session = new_session(&mut a, &r.cwd).await;
+    send(
+        &mut a,
+        json!({"jsonrpc":"2.0","id":3,"method":"session/prompt",
+        "params":{"sessionId":session,"_meta":{"cc.leafai/keepRunning":true},
+        "prompt":[{"type":"text","text":"fetch it"}]}}),
+    )
+    .await;
+    let (_, first) = read_until(&mut a, permission_request).await;
+    drop(a);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut b = connect(&r.addr).await;
+    initialize(&mut b).await;
+    load_session(&mut b, &session, &r.cwd).await;
+    let (request, second) = read_until(&mut b, permission_request).await;
+    assert_eq!(first["_meta"]["approvalId"], second["_meta"]["approvalId"]);
+    assert_eq!(fetch_hits(&r.mock).await, 0);
+    answer(&mut b, request, "allow-once").await;
+    read_until(&mut b, |v| v.to_string().contains(FINAL_REPLY).then_some(())).await;
+    assert_eq!(fetch_hits(&r.mock).await, 1);
+}

@@ -340,6 +340,28 @@ describe("prompting", () => {
     expect(state().app.open["s1"]!.items.map((i) => i.kind)).toEqual(["user", "assistant"]);
   });
 
+  test("a lost socket reattaches to the turn without sending it twice and Stop still works", async () => {
+    const { c, server, state, clock } = await ready(true);
+    const sending = c.send("s1", "continue once");
+    await tick();
+    const prompt = server.last.sent.find(m => m.method === "session/prompt");
+    expect(prompt.params._meta["cc.leafai/keepRunning"]).toBe(true);
+    expect(prompt.params._meta["cc.leafai/queueRequest"]).toBeDefined();
+    server.last.handlers.onClose(1006, "");
+    await sending;
+    clock.advance(500);
+    await server.connect([{ ...SESSION, _meta: { active: true, running: true } }]);
+    const load = server.last.sent.find(m => m.method === "session/load");
+    expect(load.params._meta["cc.leafai/replayBeforeResponse"]).toBe(true);
+    server.answer(server.last, "session/load", {});
+    await tick();
+    expect(state().app.open.s1).toMatchObject({ busy: true, replaying: false });
+    expect(server.last.sent.some(m => m.method === "session/prompt")).toBe(false);
+    c.stop("s1");
+    expect(server.last.sent.at(-1)).toMatchObject({ method: "session/cancel", params: { sessionId: "s1" } });
+    c.dispose();
+  });
+
   test("the session remains busy until all queued prompt responses settle", async () => {
     const { c, server, state } = await ready();
     const a = c.send("s1", "first");
@@ -896,6 +918,28 @@ describe("signing in and out", () => {
 
 describe("session polling", () => {
   const active = { ...SESSION, _meta: { active: true } };
+
+  test("refresh restores server-owned work and reconciles the final answer without resending", async () => {
+    const { c, server, clock, state } = rig();
+    c.start();
+    await server.connect([{ ...SESSION, _meta: { active: true, running: true } }]);
+    server.answer(server.last, "session/load", {});
+    await tick();
+    expect(state().app.open.s1?.busy).toBe(true);
+    server.push(server.last, "session/update", chunk("s1", "tail"));
+    clock.advance(10_000);
+    server.answer(server.last, "session/list", { sessions: [{ ...SESSION, _meta: { active: true, running: false } }] });
+    await tick();
+    expect(server.last.sent.filter(m => m.method === "session/load")).toHaveLength(2);
+    server.answer(server.last, "session/load", {});
+    server.push(server.last, "session/update", chunk("s1", "whole answer including tail"));
+    await tick();
+    expect(state().app.open.s1?.busy).toBe(false);
+    expect(state().app.open.s1?.items).toHaveLength(1);
+    expect(state().app.open.s1?.items[0]).toMatchObject({ text: "whole answer including tail" });
+    expect(server.last.sent.some(m => m.method === "session/prompt")).toBe(false);
+    c.dispose();
+  });
 
   test("hidden pages pause polling and visible pages refresh immediately", async () => {
     const previous = Object.getOwnPropertyDescriptor(globalThis, "document");

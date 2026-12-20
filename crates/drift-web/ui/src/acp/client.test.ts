@@ -59,7 +59,7 @@ describe("calls", () => {
   test("prompt sends one text block and resolves with the stop reason", async () => {
     const { client, sent, reply } = rig();
     const p = client.prompt("s", "hello");
-    expect(sent[0]).toMatchObject({ method: "session/prompt", params: { sessionId: "s", prompt: [{ type: "text", text: "hello" }] } });
+    expect(sent[0]).toMatchObject({ method: "session/prompt", params: { sessionId: "s", prompt: [{ type: "text", text: "hello" }], _meta: { "cc.leafai/keepRunning": true } } });
     reply(0, { stopReason: "cancelled" });
     expect(await p).toBe("cancelled");
   });

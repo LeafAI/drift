@@ -27,6 +27,8 @@ export interface SessionSummary {
   readonly updatedAt: string;
   /** Whether the session is currently opened/active in memory on the server (`_meta.active`). */
   readonly active?: boolean;
+  /** Server-owned work, including queued prompts from a previous socket. */
+  readonly running?: boolean;
 }
 
 export function parseSessionList(result: unknown): SessionSummary[] {
@@ -43,6 +45,7 @@ export function parseSessionList(result: unknown): SessionSummary[] {
       cwd: str(raw.cwd) ?? "",
       updatedAt: str(raw.updatedAt) ?? "",
       ...(active !== undefined && { active }),
+      ...(isRecord(raw._meta) && typeof raw._meta.running === "boolean" && { running: raw._meta.running }),
     });
   }
   return out;

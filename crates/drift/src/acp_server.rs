@@ -161,6 +161,8 @@ pub(crate) struct ConnectionMeta {
     peer: AtomicBool,
     closed: AtomicBool,
     trusted_local: bool,
+    /// Set only for transports that support session-owned turns.
+    pub(crate) revoked: Option<drift_core::agent_link::AuthorizationExpiry>,
     /// This connection's identity to the approval broker. One per connection,
     /// however many sessions it attaches to.
     channel: drift_approval::ChannelId,
@@ -179,6 +181,7 @@ impl ConnectionMeta {
             peer: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             trusted_local: false,
+            revoked: None,
             channel: drift_approval::ChannelId::fresh(),
         }
     }
@@ -2415,12 +2418,19 @@ impl AcpServer {
                         if let Some(ticket) = ticket.as_ref() {
                             Self::queue_progress(&connection, &prompt, "queued", Some(ticket.id()));
                         }
+                        // Web clients opt in per prompt. Peers, management commands and
+                        // ordinary ACP clients retain connection-scoped cancellation.
+                        let keep_running = ticket.is_some() && !epoch.is_peer()
+                            && epoch.revoked.is_some()
+                            && prompt.meta.as_ref().and_then(|m| m.get("cc.leafai/keepRunning"))
+                                .and_then(serde_json::Value::as_bool) == Some(true);
+                        let expiry = epoch.revoked.clone().filter(|_| keep_running && epoch.owner().is_some());
                         let spawn_conn = connection.clone();
                         let task = async move {
                             use futures::FutureExt;
                             let handled =
                                 std::panic::AssertUnwindSafe(Self::handle_prompt_request(
-                                    state, prompt, responder, spawn_conn, epoch, ticket,
+                                    state, prompt, responder, spawn_conn, epoch, ticket, expiry,
                                 ))
                                 .catch_unwind()
                                 .await;
@@ -2432,9 +2442,9 @@ impl AcpServer {
                             }
                             Ok::<(), AcpError>(())
                         };
-                        // Preserve connection lifetime and approval withdrawal while
-                        // allowing the dispatcher to process aborts and queued prompts.
-                        if let Err(e) = connection.spawn(task) {
+                        if keep_running {
+                            tokio::spawn(task);
+                        } else if let Err(e) = connection.spawn(task) {
                             error!("Failed to spawn prompt handler: {e}");
                         }
                         Ok(())
@@ -4208,6 +4218,14 @@ impl AcpServer {
                 if summary {
                     let mut meta = serde_json::Map::new();
                     meta.insert("active".into(), serde_json::json!(active));
+                    if active {
+                        meta.insert(
+                            "running".into(),
+                            serde_json::json!(
+                                state.connections.prompts.has_work(&entry.metadata.id)
+                            ),
+                        );
+                    }
                     if let Some(ids) = &history_ids {
                         if !ids.contains(entry.metadata.id.as_str()) {
                             continue;
@@ -4923,6 +4941,7 @@ impl AcpServer {
         connection: ConnectionTo<Client>,
         epoch: ConnectionEpoch,
         ticket: Option<crate::prompt_queue::Ticket>,
+        expiry: Option<drift_core::agent_link::AuthorizationExpiry>,
     ) {
         let raw_id: String = req.session_id.0.to_string();
         debug!("Received prompt request for session: {}", raw_id);
@@ -4932,7 +4951,18 @@ impl AcpServer {
         let management = ticket.is_none();
         let _turn_guard = if let Some(ticket) = ticket {
             let lock = state.session_manager.turn_guard(&session_id).await;
-            let Some(guard) = ticket.begin(lock).await else {
+            let admission = async {
+                if let Some(revoked) = expiry.clone() {
+                    tokio::select! {
+                        biased;
+                        _ = revoked => None,
+                        guard = ticket.begin(lock) => guard,
+                    }
+                } else {
+                    ticket.begin(lock).await
+                }
+            };
+            let Some(guard) = admission.await else {
                 let _ = responder.respond(PromptResponse::new(StopReason::Cancelled));
                 return;
             };
@@ -4945,6 +4975,16 @@ impl AcpServer {
                 .respond_with_error(AcpError::new(-32602, "session not found or not accessible"));
             return;
         }
+        // A logout must still stop a turn after its original socket has gone.
+        // Target this guard's token only, never a later turn on the same session.
+        let _revocation = expiry.zip(_turn_guard.as_ref()).map(|(revoked, guard)| {
+            let token = guard.token();
+            let watcher = tokio::spawn(async move {
+                revoked.await;
+                token.cancel();
+            });
+            AbortOnDrop(vec![watcher.abort_handle()])
+        });
         let depth = if epoch.is_peer() { depth.max(1) } else { depth };
         let _brother_depth =
             (!management).then(|| crate::agent_conn::BrotherDepthGuard::enter(&raw_id, depth));
@@ -5450,10 +5490,8 @@ impl AcpServer {
             }
         };
 
-        // Catch panics at the turn boundary: handlers run on the connection's
-        // single dispatch task (`connection.spawn` is not `tokio::spawn`), so
-        // an uncaught panic here unwinds through the whole JSON-RPC loop and
-        // exits the process. Tool `execute` panics are already contained by
+        // Catch panics at the turn boundary. Connection-scoped handlers share
+        // the JSON-RPC dispatch loop. Tool `execute` panics are already contained by
         // `execute_tool_calls`' spawn_blocking; this guards everything else in
         // the turn (provider bridge, session machinery, workflow steps).
         let turn = {

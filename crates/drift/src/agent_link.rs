@@ -43,6 +43,10 @@ struct InProcessConnection {
 
 #[async_trait]
 impl LinkConnection for InProcessConnection {
+    fn bind_lifetime(&mut self, revoked: drift_core::agent_link::AuthorizationExpiry) {
+        Arc::get_mut(&mut self.epoch).expect("epoch is unique before run").revoked = Some(revoked);
+    }
+
     async fn run(&mut self, outgoing: LineSink, incoming: LineStream) -> Result<(), LinkError> {
         AcpServer::agent_component(self.state.clone(), self.epoch.clone())
             .connect_to(Lines::new(outgoing, incoming))
@@ -51,11 +55,7 @@ impl LinkConnection for InProcessConnection {
     }
 
     async fn close(self: Box<Self>) {
-        // The connection is fully done -- handshake, message loop and any spawned
-        // prompt tasks have wound down -- so every registry entry it created can
-        // go. Otherwise a long-lived server would keep one dead handle per
-        // session ever prompted, since a session has no other "disconnected"
-        // signal to prune on.
+        // Remove the dead transport even when a session-owned turn is still running.
         AcpServer::remove_connections_for_epoch(&self.state, &self.epoch).await;
     }
 }

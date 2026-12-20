@@ -447,9 +447,9 @@ this list); `session_info_update`, `plan`, `ask_user` and `compact` are harmless
 | Worker secret leaked | Attacker can act as that user's worker only; revoke = stop container, forget secret | Other users |
 | Worker tries another user's data | Impossible by construction: it has only its own sockets | n/a |
 
-Known limit, unchanged by this design: a running turn lives and dies with the
-connection that started it. A worker model makes the fix easier (the worker, not
-the connection, could own the turn) but this proposal does not include it.
+The in-process link supports session-owned web turns through
+`cc.leafai/keepRunning`. A remote worker link needs its own authorization
+lifetime and cancellation handling before it can offer that guarantee.
 
 Existing behaviour to be aware of: `initialize` writes the client's capabilities
 and extension tools into **process-wide** state. In a shared process that would

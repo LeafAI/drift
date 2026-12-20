@@ -2,6 +2,20 @@
 
 The left sidebar now provides global navigation alongside the quick-access recent-session list. Navigating to a workspace page does not stop or detach an ACP session, and the chat composer remains mounted (including unsent drafts and attachments). Selecting a recent session returns to chat. The right inspector has Files and Changes tabs. Open Plan, Scheduler and Delegations from the left sidebar.
 
+## Refreshing or disconnecting
+
+The web client sends `cc.leafai/keepRunning` with prompts. Once the in-process
+server accepts them, refreshing, closing the browser, or losing the network
+leaves running and queued turns on the server. Reconnecting loads the session
+and its history without submitting the prompt again. A turn stops when it
+finishes or needs user input. Pending approvals remain subject to
+`permissions.approval_grace_seconds` (60 seconds by default). Unanswered
+requests are never automatically approved by a disconnect.
+
+Stop still cancels the current turn. Logout and login expiry cancel work
+from that login. A server restart loses in-flight work. Other ACP clients
+keep connection-scoped behavior unless they opt in.
+
 ## Pages
 
 - **Overview**: Available session count, running loaded sessions, pending approvals, upcoming timers and delegation activity from loaded sessions.

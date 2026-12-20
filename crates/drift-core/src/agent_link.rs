@@ -22,6 +22,10 @@ pub type LineSink = Pin<Box<dyn Sink<String, Error = io::Error> + Send>>;
 /// Messages coming from the client, one JSON-RPC message per item.
 pub type LineStream = Pin<Box<dyn Stream<Item = io::Result<String>> + Send>>;
 
+/// Resolves on authorization expiry independently of transport loss. Clones
+/// keep the underlying authorization lease alive for admitted work.
+pub type AuthorizationExpiry = futures::future::Shared<futures::future::BoxFuture<'static, ()>>;
+
 /// Why a link could not serve a connection.
 #[derive(Debug, thiserror::Error)]
 pub enum LinkError {
@@ -48,6 +52,10 @@ pub trait AgentLink: Send + Sync {
 /// One client connection, between [`AgentLink::open`] and [`close`](Self::close).
 #[async_trait]
 pub trait LinkConnection: Send {
+    /// Bind work allowed to outlive this transport to its authorization lifetime.
+    /// Called before run. Links without detached work need no additional cleanup.
+    fn bind_lifetime(&mut self, _revoked: AuthorizationExpiry) {}
+
     /// Serves the connection until either side ends it.
     ///
     /// The caller may drop this future before it finishes -- when the login
