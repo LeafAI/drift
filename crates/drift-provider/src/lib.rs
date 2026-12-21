@@ -767,11 +767,75 @@ pub trait TextGenerator: Send + Sync {
     fn swap(&self, _next: SharedProvider) -> DriftProviderResult<()> {
         Err(DriftProviderError::InvalidConfig("provider is not hot-swappable".into()))
     }
+
+    /// An independent copy of this generator that can run a generation without
+    /// the caller holding the mutex around `self`.
+    ///
+    /// The generate methods take `&mut self`, so everyone sharing a
+    /// [`SharedProvider`] must hold its mutex for the whole network round-trip,
+    /// and concurrent sessions queue behind each other. A provider that is a
+    /// self-contained value (no state that has to be shared between calls)
+    /// returns a copy here, and [`acquire_generator`] then releases the lock
+    /// before generating. The default, `None`, keeps the old behaviour: calls
+    /// are serialized behind the mutex.
+    async fn snapshot(&self) -> Option<Box<dyn TextGenerator>> {
+        None
+    }
 }
 
 /// A shared, mutex-guarded provider handle — the shape `ServerState.provider`
 /// and every turn's call site already use.
 pub type SharedProvider = Arc<Mutex<dyn TextGenerator>>;
+
+/// A generator ready to run one generation, obtained from [`acquire_generator`].
+/// Use it like a `&mut dyn TextGenerator`.
+pub enum GenerationHandle {
+    /// An independent copy of the provider. No lock is held while it generates,
+    /// so other sessions are free to generate at the same time.
+    Detached(Box<dyn TextGenerator>),
+    /// The provider cannot be copied, so its mutex stays locked until this
+    /// handle is dropped: generations through it are serialized.
+    Shared(tokio::sync::OwnedMutexGuard<dyn TextGenerator>),
+}
+
+impl std::ops::Deref for GenerationHandle {
+    type Target = dyn TextGenerator;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Detached(generator) => generator.as_ref(),
+            Self::Shared(guard) => &**guard,
+        }
+    }
+}
+
+impl std::ops::DerefMut for GenerationHandle {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match self {
+            Self::Detached(generator) => generator.as_mut(),
+            Self::Shared(guard) => &mut **guard,
+        }
+    }
+}
+
+/// Gets a generator to run one generation on `provider`, holding the shared
+/// mutex only as long as that takes.
+///
+/// When the provider supports [`TextGenerator::snapshot`] the mutex is released
+/// immediately and the returned handle owns a private copy, so many sessions
+/// can be generating at once. Otherwise the handle keeps the mutex locked until
+/// it is dropped, exactly as locking it directly would.
+///
+/// Call this instead of `provider.lock().await` around a generation; locking
+/// the mutex across the call is what makes sessions wait for each other.
+pub async fn acquire_generator(provider: &SharedProvider) -> GenerationHandle {
+    let guard = Arc::clone(provider).lock_owned().await;
+    let detached = guard.snapshot().await;
+    match detached {
+        Some(generator) => GenerationHandle::Detached(generator),
+        None => GenerationHandle::Shared(guard),
+    }
+}
 
 /// A [`TextGenerator`] wrapper whose inner provider can be replaced at
 /// runtime (ACP `provider/set`). Turn code locks the outer
@@ -844,6 +908,14 @@ impl TextGenerator for HotSwapProvider {
         *guard = next;
         Ok(())
     }
+
+    /// Snapshots whatever is the current inner provider. A later [`swap`](Self::swap)
+    /// does not affect a snapshot already taken, matching how an in-flight
+    /// generation already keeps its own handle to the provider it started on.
+    async fn snapshot(&self) -> Option<Box<dyn TextGenerator>> {
+        let provider = self.current();
+        provider.lock().await.snapshot().await
+    }
 }
 
 #[async_trait::async_trait]
@@ -871,6 +943,14 @@ impl TextGenerator for DriftProvider {
 
     fn set_tool_documentation(&mut self, docs: String) {
         DriftProvider::set_tool_documentation(self, docs);
+    }
+
+    /// Every client is a plain value: the only per-call state is the request
+    /// itself, and cross-request limits (`concurrency_key`) are enforced with
+    /// process-wide file locks, not by anything inside this struct. A clone is
+    /// therefore exactly as good as the original.
+    async fn snapshot(&self) -> Option<Box<dyn TextGenerator>> {
+        Some(Box::new(self.clone()))
     }
 }
 
@@ -2961,6 +3041,135 @@ mod tests {
     fn plain_provider_is_not_swappable() {
         let mock = MockProvider::new(vec![]);
         assert!(mock.swap(mock_shared("x")).is_err());
+    }
+
+    // ========================================================================
+    // snapshot / acquire_generator Tests
+    // ========================================================================
+
+    /// Unlike `MockProvider`, this one supports `snapshot`.
+    #[derive(Clone)]
+    struct SnapshotMock(&'static str);
+
+    #[async_trait::async_trait]
+    impl TextGenerator for SnapshotMock {
+        async fn generate_text(&mut self, _m: Messages) -> DriftProviderResult<GenerateResponse> {
+            Ok(GenerateResponse { text: self.0.to_string(), ..Default::default() })
+        }
+
+        async fn generate_text_with_tools(
+            &mut self,
+            m: Messages,
+            _tools: Option<ToolList>,
+        ) -> DriftProviderResult<GenerateResponse> {
+            self.generate_text(m).await
+        }
+
+        async fn snapshot(&self) -> Option<Box<dyn TextGenerator>> {
+            Some(Box::new(self.clone()))
+        }
+    }
+
+    fn snapshot_shared(text: &'static str) -> SharedProvider {
+        Arc::new(Mutex::new(SnapshotMock(text)))
+    }
+
+    #[tokio::test]
+    async fn acquire_generator_releases_the_lock_when_the_provider_can_be_snapshotted() {
+        let shared = snapshot_shared("copy");
+        let mut handle = acquire_generator(&shared).await;
+        assert!(shared.try_lock().is_ok(), "the shared mutex must be free while generating");
+        assert_eq!(handle.generate_text(Messages::new()).await.unwrap().text, "copy");
+    }
+
+    #[tokio::test]
+    async fn acquire_generator_keeps_the_lock_when_the_provider_cannot_be_snapshotted() {
+        let shared = mock_shared("x");
+        let handle = acquire_generator(&shared).await;
+        assert!(shared.try_lock().is_err(), "an uncopyable provider stays locked for the call");
+        drop(handle);
+        assert!(shared.try_lock().is_ok(), "and is released when the handle is dropped");
+    }
+
+    #[tokio::test]
+    async fn hot_swap_snapshot_frees_both_locks_and_ignores_later_swaps() {
+        let inner = snapshot_shared("before");
+        let outer: SharedProvider = Arc::new(Mutex::new(HotSwapProvider::new(inner.clone())));
+
+        let mut in_flight = acquire_generator(&outer).await;
+        assert!(outer.try_lock().is_ok(), "outer lock must be free");
+        assert!(inner.try_lock().is_ok(), "inner lock must be free");
+
+        // A swap while a generation is in flight leaves that generation alone...
+        outer.lock().await.swap(snapshot_shared("after")).unwrap();
+        assert_eq!(in_flight.generate_text(Messages::new()).await.unwrap().text, "before");
+
+        // ...and the next one picks up the new provider.
+        let mut next = acquire_generator(&outer).await;
+        assert_eq!(next.generate_text(Messages::new()).await.unwrap().text, "after");
+    }
+
+    #[tokio::test]
+    async fn hot_swap_over_an_uncopyable_provider_still_serializes() {
+        let outer: SharedProvider = Arc::new(Mutex::new(HotSwapProvider::new(mock_shared("x"))));
+        let handle = acquire_generator(&outer).await;
+        assert!(outer.try_lock().is_err());
+        drop(handle);
+        assert!(outer.try_lock().is_ok());
+    }
+
+    #[tokio::test]
+    async fn two_generations_on_one_snapshottable_provider_overlap() {
+        // Both generations are in flight at once: neither can finish until the
+        // other has started, which a lock held across the call would prevent.
+        #[derive(Clone)]
+        struct Rendezvous(Arc<tokio::sync::Barrier>);
+
+        #[async_trait::async_trait]
+        impl TextGenerator for Rendezvous {
+            async fn generate_text(
+                &mut self,
+                _m: Messages,
+            ) -> DriftProviderResult<GenerateResponse> {
+                self.0.wait().await;
+                Ok(GenerateResponse::default())
+            }
+            async fn generate_text_with_tools(
+                &mut self,
+                m: Messages,
+                _tools: Option<ToolList>,
+            ) -> DriftProviderResult<GenerateResponse> {
+                self.generate_text(m).await
+            }
+            async fn snapshot(&self) -> Option<Box<dyn TextGenerator>> {
+                Some(Box::new(self.clone()))
+            }
+        }
+
+        let shared: SharedProvider = Arc::new(Mutex::new(HotSwapProvider::new(Arc::new(
+            Mutex::new(Rendezvous(Arc::new(tokio::sync::Barrier::new(2)))),
+        ))));
+        let one = async {
+            let mut g = acquire_generator(&shared).await;
+            g.generate_text(Messages::new()).await
+        };
+        let two = async {
+            let mut g = acquire_generator(&shared).await;
+            g.generate_text(Messages::new()).await
+        };
+        let (a, b) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(one, two)
+        })
+        .await
+        .expect("generations were serialized");
+        assert!(a.is_ok() && b.is_ok());
+    }
+
+    #[tokio::test]
+    async fn drift_provider_can_be_snapshotted() {
+        let config = DriftProviderConfig::new("openai", "gpt-4o").with_api_key("sk-test");
+        let provider = DriftProvider::new(config).unwrap();
+        assert!(TextGenerator::snapshot(&provider).await.is_some());
     }
 
     // ========================================================================
