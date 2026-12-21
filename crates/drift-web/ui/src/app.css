@@ -666,6 +666,8 @@ body.resizing { cursor: col-resize; user-select: none; }
 .layout-cell:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .layout-grid-label { margin-top: 8px; text-align: center; font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums; color: var(--muted); }
 
+/* Floats above the fullscreen changes panel (45) and below dialogs (50); clear of the composer. */
+.back-to-grid { position: fixed; right: 16px; bottom: 120px; z-index: 46; display: flex; align-items: center; gap: 6px; padding: 7px 12px; border: 1px solid var(--line); border-radius: 999px; background: var(--elevated); color: inherit; box-shadow: var(--shadow-md); cursor: pointer; }
 .session-grid { flex: 1; display: grid; gap: 8px; padding: 8px; min-width: 0; min-height: 0; background: var(--panel); overflow: hidden; }
 .session-pane { --chat-pad: 14px; display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--bg); border: 1px solid var(--line); border-radius: 10px; overflow: hidden; transition: border-color 0.15s, box-shadow 0.15s; }
 .session-pane.active { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent-soft); }

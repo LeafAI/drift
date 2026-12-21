@@ -95,6 +95,7 @@ export type SessionLayout = `${LayoutDim}x${LayoutDim}`;
 export const SESSION_LAYOUT_DEFAULT: SessionLayout = "1x1";
 
 const SESSION_LAYOUT_KEY = "drift.sessionLayout";
+const GRID_LAYOUT_KEY = "drift.gridLayout";
 
 export function makeSessionLayout(rows: number, cols: number): SessionLayout {
   const r = Math.min(MAX_LAYOUT_ROWS, Math.max(1, Math.round(rows))) as LayoutDim;
@@ -149,7 +150,19 @@ export function saveSessionLayout(
   try {
     const store = storage ?? (typeof localStorage !== "undefined" ? localStorage : null);
     store?.setItem(SESSION_LAYOUT_KEY, layout);
+    if (layoutCapacity(layout) > 1) store?.setItem(GRID_LAYOUT_KEY, layout);
   } catch {
     // Ignore storage errors.
+  }
+}
+
+/** The multi-pane layout to return to: the last one picked, else 2x2. */
+export function loadGridLayout(storage?: Pick<Storage, "getItem"> | null): SessionLayout {
+  try {
+    const store = storage ?? (typeof localStorage !== "undefined" ? localStorage : null);
+    const raw = store?.getItem(GRID_LAYOUT_KEY);
+    return isSessionLayout(raw) && layoutCapacity(raw) > 1 ? raw : "2x2";
+  } catch {
+    return "2x2";
   }
 }

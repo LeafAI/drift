@@ -11,6 +11,7 @@ import {
   layoutDims,
   loadPanelWidth,
   loadSessionLayout,
+  loadGridLayout,
   loadSidebarCollapsed,
   loadSidebarWidth,
   PANEL_DEFAULT,
@@ -229,6 +230,18 @@ export function App({ controller }: { controller: Controller }) {
     () => visibleSessionIds(app.openOrder, app.activeId, effectiveLayout),
     [app.openOrder, app.activeId, effectiveLayout],
   );
+  const [diffFullscreen, setDiffFullscreen] = useState(false);
+  const [exitDiffFullscreen, setExitDiffFullscreen] = useState(0);
+  const inGrid = page === "chat" && gridCap > 1 && !diffFullscreen;
+  const backToGrid = () => {
+    setPage("chat");
+    setExitDiffFullscreen((n) => n + 1);
+    if (layoutCapacity(sessionLayout) === 1) {
+      const next = loadGridLayout();
+      setSessionLayout(next);
+      saveSessionLayout(next);
+    }
+  };
   const layerRef = useRef<HTMLDivElement>(null);
   const sidebarWidthRef = useRef(sidebarWidth);
   const panelWidthRef = useRef(panelWidth);
@@ -631,10 +644,20 @@ export function App({ controller }: { controller: Controller }) {
           </div>
         )}
       </main>
+      {!compact && session && !inGrid && (
+        <button type="button" className="back-to-grid" title={t.backToGrid} onClick={backToGrid}>
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinejoin="round" aria-hidden="true">
+            <path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z" />
+          </svg>
+          <span>{t.backToGrid}</span>
+        </button>
+      )}
       {page === "chat" && session && panelOpen && (
         <DiffPanel
           key={session.id}
           session={session}
+          exitFullscreenSignal={exitDiffFullscreen}
+          onFullscreenChange={setDiffFullscreen}
           base={baseOf(session.id, app.sessions)}
           onClose={() => setPanelOpen(false)}
           onListDir={(path) => controller.listDir(session.id, path)}
