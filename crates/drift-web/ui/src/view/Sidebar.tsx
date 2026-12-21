@@ -233,3 +233,32 @@ export function Sidebar({ sessions, activeId, page, onNavigate, pendingApprovals
     </nav>
   );
 }
+
+/** The collapsed desktop sidebar: navigation as icons only. */
+export function SidebarRail({ page, pendingApprovals, onExpand, onNew, onNavigate, onHover }: {
+  page: NavPage;
+  pendingApprovals: number;
+  onExpand(): void;
+  onNew(): void;
+  onNavigate(page: NavPage): void;
+  onHover(over: boolean): void;
+}) {
+  const item = (label: string, icon: string, onClick: () => void, on = false, attention = false) => (
+    <button type="button" key={label} className={`rail-btn${on ? " on" : ""}${attention ? " attention" : ""}`}
+      aria-label={label} title={label} aria-current={on ? "page" : undefined} onClick={onClick}>
+      <span aria-hidden="true">{icon}</span>
+    </button>
+  );
+  return (
+    <nav className="sidebar-rail" aria-label="Sessions"
+      onPointerEnter={(e) => { if (e.pointerType === "mouse") onHover(true); }}
+      onPointerLeave={() => onHover(false)}
+      onClickCapture={() => onHover(false)}>
+      {item(t.expandSidebar, "»", onExpand)}
+      {item(t.newSession, "＋", onNew)}
+      {[...primaryNavigation, ...workspaceNavigation].map((n) =>
+        item(n.name, n.icon, () => onNavigate(n.id), page === n.id, n.id === "overview" && pendingApprovals > 0))}
+      {item("Settings", "⚙", () => onNavigate("settings"), page === "settings")}
+    </nav>
+  );
+}

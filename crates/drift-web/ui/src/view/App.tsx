@@ -44,7 +44,7 @@ import { ProjectConfigDialog } from "./ProjectConfigDialog";
 import { ProjectImportDialog } from "./ProjectImportDialog";
 import { ProjectFolderDialog } from "./ProjectFolderDialog";
 import { ResizeHandle } from "./ResizeHandle";
-import { Sidebar } from "./Sidebar";
+import { Sidebar, SidebarRail } from "./Sidebar";
 import { WorkspacePage } from "./WorkspacePage";
 import type { ProjectRecord } from "../acp/client";
 import { pageFromSearch, type NavPage } from "./navigation";
@@ -179,8 +179,15 @@ export function App({ controller }: { controller: Controller }) {
   const sidebarOpen = compact ? drawer === "sessions" : desktopSidebarOpen;
   // A collapsed desktop sidebar slides over the page while the mouse is on it.
   const [hoverSidebar, setHoverSidebar] = useState(false);
+  // Wait before sliding out, so a quick click on a rail icon is not covered.
+  const hoverTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const hoverRail = (over: boolean) => {
+    clearTimeout(hoverTimer.current);
+    if (over) hoverTimer.current = setTimeout(() => setHoverSidebar(true), 350);
+  };
   const peek = !compact && !sidebarOpen && hoverSidebar;
   const setSidebarOpen = (open: boolean) => {
+    hoverRail(false);
     setHoverSidebar(false);
     if (compact) {
       if (open && document.activeElement instanceof HTMLElement) drawerTrigger.current = document.activeElement;
@@ -275,8 +282,14 @@ export function App({ controller }: { controller: Controller }) {
           aria-label="Close panel" onClick={() => setDrawer(null)} />
       )}
       {!compact && !sidebarOpen && (
-        <div className="sidebar-edge" aria-hidden="true"
-          onPointerEnter={(e) => { if (e.pointerType === "mouse") setHoverSidebar(true); }} />
+        <SidebarRail
+          page={page}
+          pendingApprovals={approvals.length}
+          onExpand={() => setSidebarOpen(true)}
+          onNew={() => beginNewSession()}
+          onNavigate={setPage}
+          onHover={hoverRail}
+        />
       )}
       {(sidebarOpen || peek) && (
       <div className={peek ? "sidebar-slot peek" : "sidebar-slot"}
@@ -321,7 +334,7 @@ export function App({ controller }: { controller: Controller }) {
       </div>
       )}
       <main className="main" inert={drawerOpen}>
-        {(page !== "chat" || !session) && !sidebarOpen && (
+        {(page !== "chat" || !session) && compact && !sidebarOpen && (
           <button
             type="button"
             className="sidebar-toggle empty-sidebar-toggle"
@@ -451,7 +464,7 @@ export function App({ controller }: { controller: Controller }) {
         {session && (
           <div className="workspace-chat-view" hidden={page !== "chat"}>
             <header className="top">
-              {!sidebarOpen && (
+              {compact && !sidebarOpen && (
                 <button
                   type="button"
                   className="sidebar-toggle"
