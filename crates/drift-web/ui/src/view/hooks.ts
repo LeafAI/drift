@@ -1,8 +1,9 @@
-import { useEffect, useState, useSyncExternalStore } from "react";
-import type { Store } from "../store/store";
+import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { coalescedSubscribe, type Store } from "../store/store";
 
 export function useStore<T>(store: Store<T>): T {
-  return useSyncExternalStore(store.subscribe, store.get, store.get);
+  const subscribe = useMemo(() => coalescedSubscribe(store.subscribe), [store]);
+  return useSyncExternalStore(subscribe, store.get, store.get);
 }
 
 /** Re-renders every `intervalMs` while `active`, for a live timer. */

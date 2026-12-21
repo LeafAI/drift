@@ -26,3 +26,30 @@ export function createStore<T>(initial: T): Store<T> {
   };
   return store;
 }
+
+/**
+ * A `subscribe` that tells its listener at most once per `delayMs`.
+ *
+ * Replaying a long history changes the store thousands of times. Rendering the
+ * whole transcript for each change falls so far behind that panes loaded later
+ * sit on "Loading conversation" for minutes. Only the notification waits:
+ * `get()` is always current.
+ */
+export function coalescedSubscribe(
+  subscribe: Store<unknown>["subscribe"],
+  delayMs = 32,
+): Store<unknown>["subscribe"] {
+  return (listener) => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const unsubscribe = subscribe(() => {
+      timer ??= setTimeout(() => {
+        timer = undefined;
+        listener();
+      }, delayMs);
+    });
+    return () => {
+      clearTimeout(timer);
+      unsubscribe();
+    };
+  };
+}
