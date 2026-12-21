@@ -143,6 +143,7 @@ export const t = {
   downloadedPng: "Saved PNG",
   copyFailed: "Copy failed",
   sessionLayout: "Session layout",
-  backToGrid: "Back to grid",
+  backToGrid: "Back to chats",
+  pinSidebar: "Keep sidebar open",
   emptyPaneHint: "Open a session from the sidebar",
 } as const;

@@ -177,7 +177,11 @@ export function App({ controller }: { controller: Controller }) {
     }
   }, [status.kind]);
   const sidebarOpen = compact ? drawer === "sessions" : desktopSidebarOpen;
+  // A collapsed desktop sidebar slides over the page while the mouse is on it.
+  const [hoverSidebar, setHoverSidebar] = useState(false);
+  const peek = !compact && !sidebarOpen && hoverSidebar;
   const setSidebarOpen = (open: boolean) => {
+    setHoverSidebar(false);
     if (compact) {
       if (open && document.activeElement instanceof HTMLElement) drawerTrigger.current = document.activeElement;
       setDrawer(open ? "sessions" : null);
@@ -270,8 +274,15 @@ export function App({ controller }: { controller: Controller }) {
         <button type="button" className="drawer-backdrop" tabIndex={-1}
           aria-label="Close panel" onClick={() => setDrawer(null)} />
       )}
-      {sidebarOpen && (
+      {!compact && !sidebarOpen && (
+        <div className="sidebar-edge" aria-hidden="true"
+          onPointerEnter={(e) => { if (e.pointerType === "mouse") setHoverSidebar(true); }} />
+      )}
+      {(sidebarOpen || peek) && (
+      <div className={peek ? "sidebar-slot peek" : "sidebar-slot"}
+        onPointerLeave={() => setHoverSidebar(false)}>
       <Sidebar
+        peek={peek}
         sessions={app.sessions}
         activeId={app.activeId}
         page={page}
@@ -284,8 +295,8 @@ export function App({ controller }: { controller: Controller }) {
         onNewWithProvider={() => beginNewSession(undefined, true)}
         onDelete={(id) => { delete draftsRef.current[id]; void controller.remove(id); }}
         onSignOut={loginEnabled ? () => void controller.signOut() : undefined}
-        onCollapse={() => setSidebarOpen(false)}
-        resizer={
+        onCollapse={() => setSidebarOpen(peek)}
+        resizer={peek ? undefined :
           <ResizeHandle
             side="left"
             label={t.resizeSidebar}
@@ -307,6 +318,7 @@ export function App({ controller }: { controller: Controller }) {
           />
         }
       />
+      </div>
       )}
       <main className="main" inert={drawerOpen}>
         {(page !== "chat" || !session) && !sidebarOpen && (

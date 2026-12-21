@@ -20,10 +20,12 @@ interface Props {
   /** Present only when the server uses logins; sign-out is an account action, so it lives here, always in reach. */
   onSignOut?: (() => void) | undefined;
   onCollapse?: (() => void) | undefined;
+  /** Shown temporarily on hover: the header button pins it instead. */
+  peek?: boolean;
   resizer?: ReactNode;
 }
 
-export function Sidebar({ sessions, activeId, page, onNavigate, pendingApprovals = 0, theme, onThemeChange, onSelect, onNew, onNewWithProvider, onDelete, onSignOut, onCollapse, resizer }: Props) {
+export function Sidebar({ sessions, activeId, page, onNavigate, pendingApprovals = 0, theme, onThemeChange, onSelect, onNew, onNewWithProvider, onDelete, onSignOut, onCollapse, peek, resizer }: Props) {
   const [query, setQuery] = useState("");
   const shown = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -90,8 +92,8 @@ export function Sidebar({ sessions, activeId, page, onNavigate, pendingApprovals
           <button
             type="button"
             className="sidebar-toggle"
-            aria-label={t.collapseSidebar}
-            title={t.collapseSidebar}
+            aria-label={peek ? t.pinSidebar : t.collapseSidebar}
+            title={peek ? t.pinSidebar : t.collapseSidebar}
             onClick={onCollapse}
           >
             <svg
@@ -107,7 +109,7 @@ export function Sidebar({ sessions, activeId, page, onNavigate, pendingApprovals
             >
               <rect x="3" y="3" width="18" height="18" rx="2" />
               <line x1="9" y1="3" x2="9" y2="21" />
-              <polyline points="15 10 13 12 15 14" />
+              <polyline points={peek ? "13 10 15 12 13 14" : "15 10 13 12 15 14"} />
             </svg>
           </button>
         )}
