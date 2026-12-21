@@ -20,10 +20,12 @@ interface Props {
   /** Present only when the server uses logins; sign-out is an account action, so it lives here, always in reach. */
   onSignOut?: (() => void) | undefined;
   onCollapse?: (() => void) | undefined;
+  /** Shown temporarily on hover: the header button pins it instead. */
+  peek?: boolean;
   resizer?: ReactNode;
 }
 
-export function Sidebar({ sessions, activeId, page, onNavigate, pendingApprovals = 0, theme, onThemeChange, onSelect, onNew, onNewWithProvider, onDelete, onSignOut, onCollapse, resizer }: Props) {
+export function Sidebar({ sessions, activeId, page, onNavigate, pendingApprovals = 0, theme, onThemeChange, onSelect, onNew, onNewWithProvider, onDelete, onSignOut, onCollapse, peek, resizer }: Props) {
   const [query, setQuery] = useState("");
   const shown = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -90,8 +92,8 @@ export function Sidebar({ sessions, activeId, page, onNavigate, pendingApprovals
           <button
             type="button"
             className="sidebar-toggle"
-            aria-label={t.collapseSidebar}
-            title={t.collapseSidebar}
+            aria-label={peek ? t.pinSidebar : t.collapseSidebar}
+            title={peek ? t.pinSidebar : t.collapseSidebar}
             onClick={onCollapse}
           >
             <svg
@@ -107,7 +109,7 @@ export function Sidebar({ sessions, activeId, page, onNavigate, pendingApprovals
             >
               <rect x="3" y="3" width="18" height="18" rx="2" />
               <line x1="9" y1="3" x2="9" y2="21" />
-              <polyline points="15 10 13 12 15 14" />
+              <polyline points={peek ? "13 10 15 12 13 14" : "15 10 13 12 15 14"} />
             </svg>
           </button>
         )}
@@ -228,6 +230,35 @@ export function Sidebar({ sessions, activeId, page, onNavigate, pendingApprovals
         </div>
       </div>
       {resizer}
+    </nav>
+  );
+}
+
+/** The collapsed desktop sidebar: navigation as icons only. */
+export function SidebarRail({ page, pendingApprovals, onExpand, onNew, onNavigate, onHover }: {
+  page: NavPage;
+  pendingApprovals: number;
+  onExpand(): void;
+  onNew(): void;
+  onNavigate(page: NavPage): void;
+  onHover(over: boolean): void;
+}) {
+  const item = (label: string, icon: string, onClick: () => void, on = false, attention = false) => (
+    <button type="button" key={label} className={`rail-btn${on ? " on" : ""}${attention ? " attention" : ""}`}
+      aria-label={label} title={label} aria-current={on ? "page" : undefined} onClick={onClick}>
+      <span aria-hidden="true">{icon}</span>
+    </button>
+  );
+  return (
+    <nav className="sidebar-rail" aria-label="Sessions"
+      onPointerEnter={(e) => { if (e.pointerType === "mouse") onHover(true); }}
+      onPointerLeave={() => onHover(false)}
+      onClickCapture={() => onHover(false)}>
+      {item(t.expandSidebar, "»", onExpand)}
+      {item(t.newSession, "＋", onNew)}
+      {[...primaryNavigation, ...workspaceNavigation].map((n) =>
+        item(n.name, n.icon, () => onNavigate(n.id), page === n.id, n.id === "overview" && pendingApprovals > 0))}
+      {item("Settings", "⚙", () => onNavigate("settings"), page === "settings")}
     </nav>
   );
 }

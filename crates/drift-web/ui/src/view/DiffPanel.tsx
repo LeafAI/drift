@@ -295,6 +295,8 @@ export function DiffPanel({
   onListDir,
   onReadFile,
   resizer,
+  exitFullscreenSignal,
+  onFullscreenChange,
 }: {
   session: SessionState;
   base: string;
@@ -302,6 +304,9 @@ export function DiffPanel({
   onListDir?: (path?: string) => Promise<ListDirResult>;
   onReadFile?: (path: string) => Promise<ReadFileResult>;
   resizer?: ReactNode;
+  /** Bump to leave fullscreen from outside the panel. */
+  exitFullscreenSignal?: number;
+  onFullscreenChange?: (fullscreen: boolean) => void;
 }) {
   const ledger = useLedger(session);
   const [activeTab, setActiveTab] = useState<ActivePanelTab>({ kind: "changes" });
@@ -324,6 +329,15 @@ export function DiffPanel({
     setFileViewMode({});
     setFullscreen(false);
   }, [session.id, base]);
+
+  useEffect(() => {
+    setFullscreen(false);
+  }, [exitFullscreenSignal]);
+
+  useEffect(() => {
+    onFullscreenChange?.(fullscreen);
+    return () => onFullscreenChange?.(false);
+  }, [fullscreen, onFullscreenChange]);
 
   useEffect(() => {
     if (!fullscreen) return;

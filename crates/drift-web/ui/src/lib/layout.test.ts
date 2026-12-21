@@ -6,6 +6,7 @@ import {
   loadSidebarCollapsed,
   layoutCapacity,
   layoutDims,
+  loadGridLayout,
   loadSessionLayout,
   loadSidebarWidth,
   saveSessionLayout,
@@ -87,5 +88,19 @@ describe("session layouts", () => {
     expect(loadSessionLayout(storage)).toBe("2x2");
     map.set("drift.sessionLayout", "9x9");
     expect(loadSessionLayout(storage)).toBe("1x1");
+  });
+});
+
+describe("grid layout memory", () => {
+  test("returns the last multi-pane layout, surviving a switch to 1x1", () => {
+    const data = new Map<string, string>();
+    const storage = {
+      getItem: (k: string) => data.get(k) ?? null,
+      setItem: (k: string, v: string) => void data.set(k, v),
+    };
+    expect(loadGridLayout(storage)).toBe("2x2");
+    saveSessionLayout("3x2", storage);
+    saveSessionLayout("1x1", storage);
+    expect(loadGridLayout(storage)).toBe("3x2");
   });
 });

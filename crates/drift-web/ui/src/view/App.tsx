@@ -11,6 +11,7 @@ import {
   layoutDims,
   loadPanelWidth,
   loadSessionLayout,
+  loadGridLayout,
   loadSidebarCollapsed,
   loadSidebarWidth,
   PANEL_DEFAULT,
@@ -43,7 +44,7 @@ import { ProjectConfigDialog } from "./ProjectConfigDialog";
 import { ProjectImportDialog } from "./ProjectImportDialog";
 import { ProjectFolderDialog } from "./ProjectFolderDialog";
 import { ResizeHandle } from "./ResizeHandle";
-import { Sidebar } from "./Sidebar";
+import { Sidebar, SidebarRail } from "./Sidebar";
 import { WorkspacePage } from "./WorkspacePage";
 import type { ProjectRecord } from "../acp/client";
 import { pageFromSearch, type NavPage } from "./navigation";
@@ -176,7 +177,18 @@ export function App({ controller }: { controller: Controller }) {
     }
   }, [status.kind]);
   const sidebarOpen = compact ? drawer === "sessions" : desktopSidebarOpen;
+  // A collapsed desktop sidebar slides over the page while the mouse is on it.
+  const [hoverSidebar, setHoverSidebar] = useState(false);
+  // Wait before sliding out, so a quick click on a rail icon is not covered.
+  const hoverTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const hoverRail = (over: boolean) => {
+    clearTimeout(hoverTimer.current);
+    if (over) hoverTimer.current = setTimeout(() => setHoverSidebar(true), 350);
+  };
+  const peek = !compact && !sidebarOpen && hoverSidebar;
   const setSidebarOpen = (open: boolean) => {
+    hoverRail(false);
+    setHoverSidebar(false);
     if (compact) {
       if (open && document.activeElement instanceof HTMLElement) drawerTrigger.current = document.activeElement;
       setDrawer(open ? "sessions" : null);
@@ -229,6 +241,18 @@ export function App({ controller }: { controller: Controller }) {
     () => visibleSessionIds(app.openOrder, app.activeId, effectiveLayout),
     [app.openOrder, app.activeId, effectiveLayout],
   );
+  const [diffFullscreen, setDiffFullscreen] = useState(false);
+  const [exitDiffFullscreen, setExitDiffFullscreen] = useState(0);
+  const inGrid = page === "chat" && gridCap > 1 && !diffFullscreen;
+  const backToGrid = () => {
+    setPage("chat");
+    setExitDiffFullscreen((n) => n + 1);
+    if (layoutCapacity(sessionLayout) === 1) {
+      const next = loadGridLayout();
+      setSessionLayout(next);
+      saveSessionLayout(next);
+    }
+  };
   const layerRef = useRef<HTMLDivElement>(null);
   const sidebarWidthRef = useRef(sidebarWidth);
   const panelWidthRef = useRef(panelWidth);
@@ -257,8 +281,21 @@ export function App({ controller }: { controller: Controller }) {
         <button type="button" className="drawer-backdrop" tabIndex={-1}
           aria-label="Close panel" onClick={() => setDrawer(null)} />
       )}
-      {sidebarOpen && (
+      {!compact && !sidebarOpen && (
+        <SidebarRail
+          page={page}
+          pendingApprovals={approvals.length}
+          onExpand={() => setSidebarOpen(true)}
+          onNew={() => beginNewSession()}
+          onNavigate={setPage}
+          onHover={hoverRail}
+        />
+      )}
+      {(sidebarOpen || peek) && (
+      <div className={peek ? "sidebar-slot peek" : "sidebar-slot"}
+        onPointerLeave={() => setHoverSidebar(false)}>
       <Sidebar
+        peek={peek}
         sessions={app.sessions}
         activeId={app.activeId}
         page={page}
@@ -271,8 +308,8 @@ export function App({ controller }: { controller: Controller }) {
         onNewWithProvider={() => beginNewSession(undefined, true)}
         onDelete={(id) => { delete draftsRef.current[id]; void controller.remove(id); }}
         onSignOut={loginEnabled ? () => void controller.signOut() : undefined}
-        onCollapse={() => setSidebarOpen(false)}
-        resizer={
+        onCollapse={() => setSidebarOpen(peek)}
+        resizer={peek ? undefined :
           <ResizeHandle
             side="left"
             label={t.resizeSidebar}
@@ -294,9 +331,10 @@ export function App({ controller }: { controller: Controller }) {
           />
         }
       />
+      </div>
       )}
       <main className="main" inert={drawerOpen}>
-        {(page !== "chat" || !session) && !sidebarOpen && (
+        {(page !== "chat" || !session) && compact && !sidebarOpen && (
           <button
             type="button"
             className="sidebar-toggle empty-sidebar-toggle"
@@ -426,7 +464,7 @@ export function App({ controller }: { controller: Controller }) {
         {session && (
           <div className="workspace-chat-view" hidden={page !== "chat"}>
             <header className="top">
-              {!sidebarOpen && (
+              {compact && !sidebarOpen && (
                 <button
                   type="button"
                   className="sidebar-toggle"
@@ -631,10 +669,20 @@ export function App({ controller }: { controller: Controller }) {
           </div>
         )}
       </main>
+      {!compact && session && !inGrid && (
+        <button type="button" className="back-to-grid" title={t.backToGrid} onClick={backToGrid}>
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinejoin="round" aria-hidden="true">
+            <path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z" />
+          </svg>
+          <span>{t.backToGrid}</span>
+        </button>
+      )}
       {page === "chat" && session && panelOpen && (
         <DiffPanel
           key={session.id}
           session={session}
+          exitFullscreenSignal={exitDiffFullscreen}
+          onFullscreenChange={setDiffFullscreen}
           base={baseOf(session.id, app.sessions)}
           onClose={() => setPanelOpen(false)}
           onListDir={(path) => controller.listDir(session.id, path)}
