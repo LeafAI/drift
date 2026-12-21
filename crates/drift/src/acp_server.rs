@@ -10062,7 +10062,7 @@ impl AcpServer {
             Self::build_summary_prompt(&plan.summarize, state.compaction.summary_style);
         let summary_text = {
             let provider = Self::effective_provider(state, session_id).await;
-            let mut provider = provider.lock().await;
+            let mut provider = drift_provider::acquire_generator(&provider).await;
             provider
                 .generate_text(summary_prompt)
                 .await
@@ -10285,18 +10285,24 @@ impl AcpServer {
         // whatever else might be waiting on that lock.
         let tool_docs = state.tool_registry.generate_tool_documentation();
         let provider = Self::effective_provider(state, session_id).await;
-        let mut provider = provider.lock().await;
-        // Synced here, at the same lock acquisition generation itself
-        // needs, rather than via a separate standalone
-        // `provider.lock().await` earlier in the turn (the previous
-        // behavior of `ensure_system_message` and the session-creation
-        // paths): that earlier acquisition contended for the *same* mutex
-        // an already-running turn holds for its entire LLM HTTP
-        // round-trip, which made every subsequent `session/prompt` --
+        let mut provider = drift_provider::acquire_generator(&provider).await;
+        // Synced here, on the generator this call is about to use, rather
+        // than via a separate standalone `provider.lock().await` earlier in
+        // the turn (the previous behavior of `ensure_system_message` and the
+        // session-creation paths): that earlier acquisition contended for
+        // the *same* mutex an already-running turn held for its entire LLM
+        // HTTP round-trip, which made every subsequent `session/prompt` --
         // including slash commands, e.g. `/delegate`, which never reach
         // this function at all -- visibly stall until the in-flight
-        // generation completed, even though only the actual generation
-        // itself needs this lock.
+        // generation completed.
+        //
+        // `acquire_generator` is what lets *different sessions* generate at
+        // the same time: a provider that can be snapshotted (every real
+        // one) hands this call a private copy and releases the shared
+        // mutex at once, instead of keeping it locked for the whole
+        // round-trip. Never `lock().await` the provider around a
+        // generation: that puts every other session's turn in line behind
+        // this one.
         provider.set_tool_documentation(tool_docs);
         let effort = state
             .session_manager
@@ -10698,7 +10704,7 @@ impl AcpServer {
             let response = {
                 let tool_docs = state.tool_registry.generate_tool_documentation();
                 let provider = Self::effective_provider(state, session_id).await;
-                let mut provider = provider.lock().await;
+                let mut provider = drift_provider::acquire_generator(&provider).await;
                 provider.set_tool_documentation(tool_docs);
                 provider.generate_text_with_tools(messages, tools_option).await?
             };
@@ -11004,7 +11010,7 @@ impl AcpServer {
         let tool_docs = state.tool_registry.generate_tool_documentation();
         let provider = Self::effective_provider(state, session_id).await;
         let provider_result = tokio::time::timeout(Duration::from_secs(timeout_secs), async {
-            let mut provider = provider.lock().await;
+            let mut provider = drift_provider::acquire_generator(&provider).await;
             provider.set_tool_documentation(tool_docs);
             provider.generate_text_with_tools(messages, tools_option).await
         })
@@ -11061,7 +11067,7 @@ impl AcpServer {
 
         let response = {
             let provider = Self::effective_provider(state, session_id).await;
-            let mut provider = provider.lock().await;
+            let mut provider = drift_provider::acquire_generator(&provider).await;
             if no_tool_calls {
                 provider.generate_text(extended_messages).await?
             } else {
@@ -11350,6 +11356,172 @@ mod tests {
 
     fn ok_text(s: &str) -> GenerateResponse {
         GenerateResponse { text: s.to_string(), ..Default::default() }
+    }
+
+    /// Provider mock whose generations only complete once `parties` of them are
+    /// in flight at the same moment (a rendezvous). Two sessions generating
+    /// through one shared provider can therefore both finish only if the server
+    /// really lets them run in parallel. If it serializes them behind a lock
+    /// held for the whole call, the rendezvous never fills and the wait times
+    /// out.
+    ///
+    /// `detachable` says whether it supports `snapshot`, as every real provider
+    /// does; without it the server has to fall back to serializing.
+    #[derive(Clone)]
+    struct RendezvousProvider {
+        barrier: Arc<tokio::sync::Barrier>,
+        detachable: bool,
+    }
+
+    impl RendezvousProvider {
+        async fn rendezvous(&self) -> DriftProviderResult<GenerateResponse> {
+            tokio::time::timeout(Duration::from_secs(30), self.barrier.wait())
+                .await
+                .map(|_| ok_text("done"))
+                .map_err(|_| {
+                    DriftProviderError::InvalidConfig(
+                        "generations were serialized: the other session never reached the provider"
+                            .into(),
+                    )
+                })
+        }
+    }
+
+    #[async_trait]
+    impl TextGenerator for RendezvousProvider {
+        async fn generate_text(
+            &mut self,
+            _messages: Messages,
+        ) -> DriftProviderResult<GenerateResponse> {
+            self.rendezvous().await
+        }
+        async fn generate_text_with_tools(
+            &mut self,
+            _messages: Messages,
+            _tools: Option<ToolList>,
+        ) -> DriftProviderResult<GenerateResponse> {
+            self.rendezvous().await
+        }
+        async fn snapshot(&self) -> Option<Box<dyn TextGenerator>> {
+            self.detachable.then(|| Box::new(self.clone()) as Box<dyn TextGenerator>)
+        }
+    }
+
+    /// Adds one more ready-to-run session (system + one user message) to an
+    /// existing test state.
+    async fn seed_session(state: &ServerState) -> DriftSessionId {
+        use aisdk::core::messages::{Message, SystemMessage, UserMessage};
+        let session = state.session_manager.create_session("t".to_string()).await;
+        let sid = session.id.clone();
+        for m in
+            [Message::System(SystemMessage::new("sys")), Message::User(UserMessage::new("hello"))]
+        {
+            state.session_manager.add_message(&sid, m).await.unwrap();
+        }
+        sid
+    }
+
+    /// Runs one turn on each of two sessions of the same server state at once,
+    /// both generating through the single shared provider.
+    async fn run_two_sessions(
+        provider: RendezvousProvider,
+    ) -> (Result<String, AcpServerError>, Result<String, AcpServerError>) {
+        let compaction = CompactionConfig {
+            enabled: false,
+            keep_recent_messages: 8,
+            max_rounds: 2,
+            ..Default::default()
+        };
+        let (state, sid_a) = state_with_context_usage(provider, compaction, 100_000, 0).await;
+        let sid_b = seed_session(&state).await;
+        tokio::join!(
+            AcpServer::run_tool_calling_loop(state.clone(), &sid_a, None, None, None, None),
+            AcpServer::run_tool_calling_loop(state.clone(), &sid_b, None, None, None, None),
+        )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn two_sessions_generate_in_parallel_through_the_shared_provider() {
+        // Each generation waits for the other to be in flight too, so this only
+        // passes if neither session holds the shared provider while generating.
+        let provider = RendezvousProvider {
+            barrier: Arc::new(tokio::sync::Barrier::new(2)),
+            detachable: true,
+        };
+        let (a, b) = run_two_sessions(provider).await;
+        assert_eq!(a.expect("session A"), "done");
+        assert_eq!(b.expect("session B"), "done");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_provider_that_cannot_be_snapshotted_is_still_used_one_session_at_a_time() {
+        // No rendezvous here (a barrier of one): both turns must still finish,
+        // just serialized behind the provider's lock as before.
+        let provider = RendezvousProvider {
+            barrier: Arc::new(tokio::sync::Barrier::new(1)),
+            detachable: false,
+        };
+        let (a, b) = run_two_sessions(provider).await;
+        assert_eq!(a.expect("session A"), "done");
+        assert_eq!(b.expect("session B"), "done");
+    }
+
+    /// End to end through the provider stack the server really runs on
+    /// (`HotSwapProvider` over a `DriftProvider` speaking HTTP): while one
+    /// session's request is waiting on a slow model, another session's request
+    /// must already be on its way, not queued behind it. Arrival times are
+    /// recorded at the endpoint, so the check does not depend on how fast the
+    /// machine is: serialized requests arrive a full response-delay apart.
+    #[tokio::test]
+    async fn two_sessions_reach_a_slow_model_endpoint_at_the_same_time() {
+        const MODEL_DELAY: Duration = Duration::from_millis(1000);
+        let arrivals = Arc::new(std::sync::Mutex::new(Vec::<std::time::Instant>::new()));
+        let mock_server = MockServer::start().await;
+        let recorded = arrivals.clone();
+        Mock::given(method("POST"))
+            .and(path("/messages"))
+            .respond_with(move |_: &Request| {
+                recorded.lock().unwrap().push(std::time::Instant::now());
+                ResponseTemplate::new(200).set_delay(MODEL_DELAY).set_body_json(json!({
+                    "id": "msg_1",
+                    "model": "test-model",
+                    "stop_reason": "end_turn",
+                    "content": [{"type": "text", "text": "ok"}],
+                    "usage": {"input_tokens": 1, "output_tokens": 1}
+                }))
+            })
+            .mount(&mock_server)
+            .await;
+
+        let config = DriftProviderConfig::new("anthropic-compatible", "test-model")
+            .with_api_key("test-key")
+            .with_base_url(mock_server.uri());
+        let inner: drift_provider::SharedProvider =
+            Arc::new(Mutex::new(DriftProvider::new(config).unwrap()));
+        let provider = Arc::new(Mutex::new(drift_provider::HotSwapProvider::new(inner)))
+            as Arc<Mutex<dyn TextGenerator>>;
+        let state = make_state_with_parts(
+            provider,
+            Arc::new(ToolRegistry::new()),
+            Arc::new(McpClientManager::new()),
+        );
+        let a = session_with_user_message(&state, "parallel-a").await;
+        let b = session_with_user_message(&state, "parallel-b").await;
+
+        let (ra, rb) = tokio::join!(
+            AcpServer::run_tool_calling_loop(state.clone(), &a, None, None, None, None),
+            AcpServer::run_tool_calling_loop(state.clone(), &b, None, None, None, None),
+        );
+        assert_eq!(ra.expect("session A"), "ok");
+        assert_eq!(rb.expect("session B"), "ok");
+
+        let arrivals = arrivals.lock().unwrap();
+        assert_eq!(arrivals.len(), 2, "each session makes exactly one model request");
+        let gap = arrivals[1].duration_since(arrivals[0]);
+        assert!(
+            gap < MODEL_DELAY / 2,
+            "the second session's request reached the model {gap:?} after the first;              it was queued behind the first session's in-flight request"
+        );
     }
 
     #[tokio::test]
@@ -11808,7 +11980,7 @@ mod tests {
     /// `compaction` policy and `context_window`, and a session pre-seeded
     /// with `last_context_tokens` (simulating "as of the prior turn").
     async fn state_with_context_usage(
-        provider: QueueProvider,
+        provider: impl TextGenerator + 'static,
         compaction: CompactionConfig,
         context_window: u64,
         last_context_tokens: u64,
