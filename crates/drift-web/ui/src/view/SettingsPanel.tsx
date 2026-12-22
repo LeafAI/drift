@@ -1,4 +1,5 @@
 import { PageAction } from "./WorkspaceUI";
+import { NotificationSoundSetting } from "./NotificationSoundSetting";
 import { useMemo, useState } from "react";
 import type { SessionSummary } from "../acp/types";
 import type { ThemePreference } from "../lib/theme";
@@ -197,6 +198,7 @@ export function SettingsPanel({
             </button>
           ))}
         </div>
+        <NotificationSoundSetting />
         <label className="workspace-setting-row">
           <span>Speak assistant responses</span>
           <input name="settings-panel-draft-speech-enabled"

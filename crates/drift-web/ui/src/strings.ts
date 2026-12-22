@@ -5,6 +5,8 @@ export const t = {
   notifyOffer: "Get notified when drift is waiting for you",
   notifyEnable: "Enable notifications",
   notifyLater: "Not now",
+  notifySound: "Notification sound",
+  notifyPlay: "Play",
   appName: "drift",
   appSlogan: "Composable AI agent",
   search: "Search",

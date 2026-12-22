@@ -5,6 +5,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { PermissionRequest } from "../acp/client";
 import { t } from "../strings";
+import { loadSound, playSound, unlockSound } from "./sound";
 
 const DISMISSED_KEY = "drift.notifications.dismissed";
 
@@ -44,6 +45,15 @@ export function useAttention(approvals: readonly { readonly request: PermissionR
   const shown = useRef(new Map<string, Notification>());
 
   useEffect(() => {
+    window.addEventListener("pointerdown", unlockSound);
+    window.addEventListener("keydown", unlockSound);
+    return () => {
+      window.removeEventListener("pointerdown", unlockSound);
+      window.removeEventListener("keydown", unlockSound);
+    };
+  }, []);
+
+  useEffect(() => {
     baseTitle.current ??= document.title;
     document.title = titleWith(baseTitle.current, approvals.length);
 
@@ -53,6 +63,10 @@ export function useAttention(approvals: readonly { readonly request: PermissionR
       notification.close();
       shown.current.delete(key);
     }
+
+    // One sound for everything that arrived together, whether or not the page has focus.
+    const arrived = approvals.find((a) => !seen.current.has(attentionKey(a.request)));
+    if (arrived) playSound(loadSound(), noticeFor(arrived.request).title);
 
     for (const { request } of approvals) {
       const key = attentionKey(request);
