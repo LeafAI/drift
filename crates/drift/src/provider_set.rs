@@ -232,12 +232,12 @@ async fn apply_provider_set(
     let config = if let Some(name) =
         params.provider_name.as_deref().map(str::trim).filter(|s| !s.is_empty())
     {
-        if !state.config.providers.contains_key(name) {
+        let latest = state.config.latest();
+        if !latest.providers.contains_key(name) {
             return Err(ProviderSetError::UnknownNamedProvider(name.to_string()));
         }
         let model_override = (!params.model.trim().is_empty()).then_some(params.model.trim());
-        state
-            .config
+        latest
             .build_provider_config_for_named_provider(name, model_override, None, None, &[])
             .map_err(ProviderSetError::ConfigResolution)?
     } else {
@@ -325,17 +325,18 @@ pub(crate) async fn handle_list_providers(
             .map_err(|e| AcpError::invalid_params().data(e.to_string()))?
     };
 
-    let mut names: Vec<&String> = state.config.providers.keys().collect();
+    let config = state.config.latest();
+    let mut names: Vec<&String> = config.providers.keys().collect();
     names.sort();
-    let default_name = state.config.default_provider.as_deref();
+    let default_name = config.default_provider.as_deref();
     let providers: Vec<serde_json::Value> = names
         .into_iter()
         .map(|name| {
-            let pc = &state.config.providers[name];
+            let pc = &config.providers[name];
             serde_json::json!({
                 "name": name,
                 "providerType": pc.effective_type(name),
-                "model": state.config.resolve_model(name, None),
+                "model": config.resolve_model(name, None),
                 "isDefault": default_name == Some(name.as_str()),
             })
         })

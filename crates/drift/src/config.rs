@@ -44,8 +44,20 @@ pub enum ConfigError {
     Validation { path: PathBuf, message: String },
 }
 
+/// Where a [`DriftConfig`] came from, and the newest copy of it that parsed.
+#[derive(Debug)]
+pub(crate) struct ConfigSource {
+    path: PathBuf,
+    last_good: std::sync::Mutex<Option<std::sync::Arc<DriftConfig>>>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DriftConfig {
+    /// The file this was loaded from, so [`Self::latest`] can read it again. `None` for a
+    /// config built in memory.
+    #[serde(skip)]
+    pub(crate) source: Option<std::sync::Arc<ConfigSource>>,
+
     /// Which provider to use when CLI doesn't specify one
     #[serde(default)]
     pub default_provider: Option<String>,
@@ -1006,7 +1018,7 @@ impl DriftConfig {
     /// existing-but-unreadable/unparseable file is a fatal [`ConfigError`].
     pub fn load_from(path: &std::path::Path) -> Result<Self, ConfigError> {
         if !path.exists() {
-            return Ok(Self::default());
+            return Ok(Self::default().with_source(path));
         }
         let contents = std::fs::read_to_string(path)
             .map_err(|source| ConfigError::Read { path: path.to_path_buf(), source })?;
@@ -1016,7 +1028,35 @@ impl DriftConfig {
             p.validate()
                 .map_err(|message| ConfigError::Validation { path: path.to_path_buf(), message })?;
         }
-        Ok(cfg)
+        Ok(cfg.with_source(path))
+    }
+
+    fn with_source(mut self, path: &std::path::Path) -> Self {
+        self.source = Some(std::sync::Arc::new(ConfigSource {
+            path: path.to_path_buf(),
+            last_good: Default::default(),
+        }));
+        self
+    }
+
+    /// The config as it is on disk now, read on every call, so that edits to `providers:`
+    /// apply without a restart. A file that is missing or does not parse (for example, half
+    /// written) leaves the last copy that did in effect.
+    ///
+    /// Meant for resolving providers only: settings such as permissions stay as they were at
+    /// startup.
+    pub(crate) fn latest(self: &std::sync::Arc<Self>) -> std::sync::Arc<Self> {
+        let Some(source) = &self.source else {
+            return self.clone();
+        };
+        let mut last_good = source.last_good.lock().unwrap_or_else(|e| e.into_inner());
+        if source.path.exists() {
+            match Self::load_from(&source.path) {
+                Ok(config) => *last_good = Some(std::sync::Arc::new(config)),
+                Err(e) => tracing::warn!("keeping the previous provider config: {e}"),
+            }
+        }
+        last_good.clone().unwrap_or_else(|| self.clone())
     }
 
     /// Resolves `config.yaml`'s `path` setting against the current process
@@ -1480,6 +1520,26 @@ fn home_dir() -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn latest_follows_provider_edits_and_keeps_the_last_good_copy() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.yaml");
+        let startup = std::sync::Arc::new(super::DriftConfig::load_from(&path).expect("absent"));
+        assert!(startup.latest().providers.is_empty());
+
+        std::fs::write(&path, "providers:\n  a:\n    model: one\n").expect("write");
+        assert_eq!(startup.latest().resolve_model("a", None), "one");
+
+        std::fs::write(&path, "providers:\n  a:\n    model: two\n").expect("write");
+        assert_eq!(startup.latest().resolve_model("a", None), "two");
+
+        std::fs::write(&path, "providers: [").expect("write");
+        assert_eq!(startup.latest().resolve_model("a", None), "two");
+
+        std::fs::remove_file(&path).expect("remove");
+        assert_eq!(startup.latest().resolve_model("a", None), "two");
+    }
+
     use super::*;
 
     fn parse(yaml: &str) -> DriftConfig {
