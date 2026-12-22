@@ -1,5 +1,10 @@
 /** Every user-visible string, in one place so translating the UI later is mechanical. */
 export const t = {
+  notifyQuestion: "drift has a question for you",
+  notifyPermission: "drift needs your permission",
+  notifyOffer: "Get notified when drift is waiting for you",
+  notifyEnable: "Enable notifications",
+  notifyLater: "Not now",
   appName: "drift",
   appSlogan: "Composable AI agent",
   search: "Search",
