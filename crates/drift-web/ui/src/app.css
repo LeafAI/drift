@@ -872,3 +872,6 @@ body.resizing { cursor: col-resize; user-select: none; }
 .project-browser-create-fields button { flex-shrink:0; border:1px solid var(--accent); border-radius:7px; color:var(--accent); padding:7px 10px; font-size:12px; }
 
 .project-browser-directories button { width:100%; }
+
+.notify-offer { position: fixed; top: calc(10px + env(safe-area-inset-top, 0px)); left: 50%; transform: translateX(-50%); z-index: 100; display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 8px; width: max-content; max-width: calc(100vw - 24px); padding: 8px 12px; font-size: 13px; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; box-shadow: 0 4px 16px rgb(0 0 0 / 0.18); }
+.notify-offer button { padding: 4px 10px; font-size: 12.5px; color: var(--text); background: transparent; border: 1px solid var(--line); border-radius: 7px; cursor: pointer; }

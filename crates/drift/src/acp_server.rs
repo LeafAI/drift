@@ -7005,13 +7005,11 @@ impl AcpServer {
                 // since that's a separate, session-scoped `provider/set`
                 // concern the delegate tool has no need to duplicate.
                 if let Some(name) = &provider_name {
-                    let config = match state.config.build_provider_config_for_named_provider(
-                        name,
-                        None,
-                        None,
-                        None,
-                        &[],
-                    ) {
+                    let config = match state
+                        .config
+                        .latest()
+                        .build_provider_config_for_named_provider(name, None, None, None, &[])
+                    {
                         Ok(config) => config,
                         Err(e) => {
                             return err_result(format!(

@@ -1,5 +1,6 @@
 import { isSpeechSupported, loadSpeechEnabled, saveSpeechEnabled, unlockSpeech } from "../lib/tts";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { useAttention } from "../lib/attention";
 import type { Controller } from "../store/controller";
 import {
   clampPanelWidth,
@@ -231,6 +232,7 @@ export function App({ controller }: { controller: Controller }) {
     }
   }, [drawerOpen, providerModal, approvals.length, compact]);
   const [theme, setTheme] = useTheme();
+  const attention = useAttention(approvals);
   const [sidebarWidth, setSidebarWidth] = useState(() => loadSidebarWidth());
   const [panelWidth, setPanelWidth] = useState(() => loadPanelWidth());
   const [sessionLayout, setSessionLayout] = useState<SessionLayout>(() => loadSessionLayout());
@@ -712,6 +714,13 @@ export function App({ controller }: { controller: Controller }) {
       )}
       </div>
       <Notices notices={notices} controller={controller} />
+      {attention.offer && (
+        <div className="notify-offer" role="region" aria-label={t.notifyOffer}>
+          <span>{t.notifyOffer}</span>
+          <button type="button" onClick={attention.enable}>{t.notifyEnable}</button>
+          <button type="button" onClick={attention.dismiss}>{t.notifyLater}</button>
+        </div>
+      )}
       {approvals[0] && (
         <ApprovalDialog
           request={approvals[0].request}
