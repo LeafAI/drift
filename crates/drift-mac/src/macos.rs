@@ -1,6 +1,8 @@
 //! Native macOS backends for `window_list`, `window_tree`, `window_action`, and `window_ocr`.
 
+use std::collections::BTreeSet;
 use std::ffi::c_void;
+use std::sync::Mutex;
 
 use accessibility_sys::{
     AXError, AXUIElementCopyActionNames, AXUIElementCopyAttributeValue,
@@ -228,7 +230,7 @@ fn backfill_titles_from_sck(windows: &mut [WindowInfo]) {
     use objc2::rc::Retained;
     use objc2_foundation::NSError;
     use objc2_screen_capture_kit::SCShareableContent;
-    use std::sync::{Arc, Mutex, mpsc};
+    use std::sync::{Arc, mpsc};
 
     ensure_app_kit_init();
     let (tx, rx) = mpsc::channel::<Option<Retained<SCShareableContent>>>();
@@ -490,10 +492,29 @@ fn walk_ax_element(el: AXUIElementRef, depth: usize, max_depth: usize) -> UiElem
     UiElement { role, title, value, enabled, focused, bounds, children }
 }
 
+/// The accessibility element of `pid`, with Electron's full accessibility tree switched on.
+///
+/// Until `AXManualAccessibility` is set, Electron apps such as VS Code list no `AXPress` on
+/// their buttons and ignore one performed anyway. Other apps reject the attribute.
+fn ax_app(pid: i32) -> AXUIElementRef {
+    static ENABLED: Mutex<BTreeSet<i32>> = Mutex::new(BTreeSet::new());
+    let app = unsafe { AXUIElementCreateApplication(pid) };
+    if !app.is_null()
+        && let Ok(mut enabled) = ENABLED.lock()
+        && !enabled.contains(&pid)
+        && ax_set_bool(app, "AXManualAccessibility")
+    {
+        enabled.insert(pid);
+        // The app updates its tree asynchronously.
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    app
+}
+
 /// Inspect the accessibility UI element tree for `pid`.
 pub fn window_tree(pid: i32, max_depth: usize) -> Result<UiElement, String> {
     require_accessibility_permission("window_tree")?;
-    let app = unsafe { AXUIElementCreateApplication(pid) };
+    let app = ax_app(pid);
     if app.is_null() {
         return Err(format!("AXUIElementCreateApplication failed for pid {pid}"));
     }
@@ -608,6 +629,43 @@ fn post_to_pid(pid: i32, event: &CGEvent) {
     unsafe { CGEventPostToPid(pid, event.as_ptr()) };
 }
 
+/// Store the key's characters in the event. Electron ignores some background keys (Return,
+/// letters in an editor) whose characters are left for the system to derive from the keycode.
+fn attach_characters(event: &CGEvent, shift: bool) {
+    use foreign_types_shared::ForeignType;
+    unsafe extern "C" {
+        fn CGEventKeyboardGetUnicodeString(
+            event: core_graphics::sys::CGEventRef,
+            max_length: usize,
+            actual_length: *mut usize,
+            string: *mut u16,
+        );
+    }
+    let mut buf = [0u16; 4];
+    let mut len = 0;
+    unsafe {
+        CGEventKeyboardGetUnicodeString(event.as_ptr(), buf.len(), &mut len, buf.as_mut_ptr())
+    };
+    if len == 1 && shift {
+        // The characters were derived before the modifier flags were applied.
+        buf[0] = shifted_us(buf[0]);
+    }
+    if len > 0 {
+        event.set_string_from_utf16_unchecked(&buf[..len.min(buf.len())]);
+    }
+}
+
+/// The character Shift produces on the US layout that [`key_name_to_code`] assumes.
+fn shifted_us(unit: u16) -> u16 {
+    const PLAIN: &[u8] = b"`1234567890-=[]\\;',./";
+    const SHIFTED: &[u8] = b"~!@#$%^&*()_+{}|:\"<>?";
+    let Ok(byte) = u8::try_from(unit) else { return unit };
+    match PLAIN.iter().position(|&c| c == byte) {
+        Some(i) => SHIFTED[i].into(),
+        None => byte.to_ascii_uppercase().into(),
+    }
+}
+
 /// Whether `el` lists `AXPress`. Performing it on an element that does not (common for labels in
 /// SwiftUI lists) can still return success while doing nothing.
 fn ax_supports_press(el: AXUIElementRef) -> bool {
@@ -618,6 +676,30 @@ fn ax_supports_press(el: AXUIElementRef) -> bool {
     }
     let names: CFArray<CFString> = unsafe { CFArray::wrap_under_create_rule(names) };
     names.iter().any(|name| name.to_string() == kAXPressAction)
+}
+
+/// Set a boolean attribute to true without asking whether it is settable.
+fn ax_set_bool(el: AXUIElementRef, attr: &str) -> bool {
+    let attr = CFString::new(attr);
+    unsafe {
+        AXUIElementSetAttributeValue(
+            el,
+            attr.as_concrete_TypeRef(),
+            CFBoolean::true_value().as_CFTypeRef(),
+        ) == kAXErrorSuccess
+    }
+}
+
+/// Whether `el` is a generic web container (`AXGroup` backed by a DOM node).
+fn ax_is_web_group(el: AXUIElementRef, role: &str) -> bool {
+    if role != "AXGroup" {
+        return false;
+    }
+    let Ok(classes) = ax_copy_attr(el, "AXDOMClassList") else { return false };
+    if !classes.is_null() {
+        unsafe { CFRelease(classes) };
+    }
+    true
 }
 
 /// Set a boolean attribute such as `AXFocused` or `AXSelected`, if `el` allows it.
@@ -661,7 +743,7 @@ fn ax_activate_element(el: AXUIElementRef, role: &str) -> Option<&'static str> {
 /// Press, focus or select the target app's element at `(x, y)` without activating the app or
 /// moving the cursor. Returns what was done, or `None` when accessibility offers nothing.
 fn ax_click_in_background(target: Target, x: f64, y: f64) -> Option<&'static str> {
-    let app = unsafe { AXUIElementCreateApplication(target.pid) };
+    let app = ax_app(target.pid);
     if app.is_null() {
         return None;
     }
@@ -678,12 +760,17 @@ fn ax_click_in_background(target: Target, x: f64, y: f64) -> Option<&'static str
     // The hit element is often a label inside the control, so look a few parents up.
     let mut element = hit;
     let mut done = None;
-    for _ in 0..4 {
+    for level in 0..4 {
         let role = ax_get_string(element, kAXRoleAttribute).unwrap_or_default();
         if role == "AXWindow" {
             break;
         }
-        done = ax_activate_element(element, &role);
+        // Pressing a web container clicks its middle, not (x, y). Editors list AXPress on one.
+        if level > 0 && ax_is_web_group(element, &role) {
+            done = None;
+        } else {
+            done = ax_activate_element(element, &role);
+        }
         if done.is_some() || role == "AXRow" {
             break;
         }
@@ -696,6 +783,16 @@ fn ax_click_in_background(target: Target, x: f64, y: f64) -> Option<&'static str
     }
     unsafe { CFRelease(element as CFTypeRef) };
     done
+}
+
+/// Set the point relative to the window's top-left corner. Chromium views such as VS Code's
+/// editor ignore a background mouse event that only has the global location.
+fn set_window_location(event: &CGEvent, point: CGPoint) {
+    use foreign_types_shared::ForeignType;
+    unsafe extern "C" {
+        fn CGEventSetWindowLocation(event: core_graphics::sys::CGEventRef, point: CGPoint);
+    }
+    unsafe { CGEventSetWindowLocation(event.as_ptr(), point) };
 }
 
 /// Click inside the target app without activating it. Returns the delivery method used.
@@ -725,18 +822,25 @@ pub fn background_click(
     } else {
         (CGEventType::LeftMouseDown, CGEventType::LeftMouseUp, CGMouseButton::Left)
     };
-    for click in 1..=if double { 2 } else { 1 } {
-        for kind in [down, up] {
-            let ev = CGEvent::new_mouse_event(source.clone(), kind, CGPoint::new(x, y), button)
-                .map_err(|_| "failed to create mouse CGEvent".to_string())?;
-            ev.set_integer_value_field(1, click); // kCGMouseEventClickState
-            if let Some((id, _)) = target.window {
-                ev.set_integer_value_field(91, id.into()); // window under pointer
-                ev.set_integer_value_field(92, id.into()); // window that can handle it
-            }
-            post_to_pid(target.pid, &ev);
-            std::thread::sleep(std::time::Duration::from_millis(10));
+    let send = |kind: CGEventType, click: i64| -> Result<(), String> {
+        let ev = CGEvent::new_mouse_event(source.clone(), kind, CGPoint::new(x, y), button)
+            .map_err(|_| "failed to create mouse CGEvent".to_string())?;
+        ev.set_integer_value_field(1, click); // kCGMouseEventClickState
+        if let Some((id, b)) = target.window {
+            ev.set_integer_value_field(91, id.into()); // window under pointer
+            ev.set_integer_value_field(92, id.into()); // window that can handle it
+            ev.set_integer_value_field(51, id.into()); // window number, as AppKit sets it
+            set_window_location(&ev, CGPoint::new(x - b.x, y - b.y));
         }
+        post_to_pid(target.pid, &ev);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        Ok(())
+    };
+    // Web views update hit testing on a move, without which the press can land on a stale spot.
+    send(CGEventType::MouseMoved, 0)?;
+    for click in 1..=if double { 2 } else { 1 } {
+        send(down, click)?;
+        send(up, click)?;
     }
     Ok("pid_events")
 }
@@ -764,6 +868,8 @@ pub fn type_text(text: &str, target: Option<Target>) -> Result<(), String> {
     };
 
     const CHUNK_UTF16_LIMIT: usize = 16;
+    // Chromium editors drop background events that carry more than one character.
+    let chunk_limit = if target.is_some() { 1 } else { CHUNK_UTF16_LIMIT };
 
     let flush_chunk = |utf16: &[u16]| -> Result<(), String> {
         if utf16.is_empty() {
@@ -779,7 +885,9 @@ pub fn type_text(text: &str, target: Option<Target>) -> Result<(), String> {
             .map_err(|_| "failed to create key up CGEvent".to_string())?;
         up.set_flags(CGEventFlags::CGEventFlagNull);
         post(&up);
-        if utf16.len() >= CHUNK_UTF16_LIMIT {
+        if target.is_some() {
+            std::thread::sleep(std::time::Duration::from_millis(4));
+        } else if utf16.len() >= CHUNK_UTF16_LIMIT {
             std::thread::sleep(std::time::Duration::from_micros(400));
         }
         Ok(())
@@ -788,6 +896,9 @@ pub fn type_text(text: &str, target: Option<Target>) -> Result<(), String> {
     let send_keycode = |keycode: u16| -> Result<(), String> {
         let down = CGEvent::new_keyboard_event(source.clone(), keycode, true)
             .map_err(|_| "failed to create key down CGEvent".to_string())?;
+        if target.is_some() {
+            attach_characters(&down, false);
+        }
         let up = CGEvent::new_keyboard_event(source.clone(), keycode, false)
             .map_err(|_| "failed to create key up CGEvent".to_string())?;
         post(&down);
@@ -813,7 +924,7 @@ pub fn type_text(text: &str, target: Option<Target>) -> Result<(), String> {
             }
             _ => {
                 let encoded = ch.encode_utf16(&mut char_buf);
-                if chunk.len() + encoded.len() > CHUNK_UTF16_LIMIT {
+                if chunk.len() + encoded.len() > chunk_limit {
                     flush_chunk(&chunk)?;
                     chunk.clear();
                 }
@@ -908,17 +1019,14 @@ pub fn ax_press(
     title: Option<&str>,
 ) -> Result<(), String> {
     require_accessibility_permission("window_action")?;
-    let root = if let Some(p) = pid {
-        unsafe { AXUIElementCreateApplication(p) }
-    } else {
-        unsafe { AXUIElementCreateSystemWide() }
-    };
+    let root = if let Some(p) = pid { ax_app(p) } else { unsafe { AXUIElementCreateSystemWide() } };
     if root.is_null() {
         return Err("failed to create AXUIElement root".into());
     }
 
     let target: AXUIElementRef = if role.is_some() || title.is_some() {
-        let found = find_ax_element(root, role, title, 0, 12);
+        // Web content such as VS Code nests its controls more than 20 levels deep.
+        let found = find_ax_element(root, role, title, 0, 40);
         unsafe { CFRelease(root as CFTypeRef) };
         match found {
             Some(el) => el,
@@ -1119,6 +1227,9 @@ pub fn press_key(
             ev.set_flags(flags);
         }
         if let Some(t) = target {
+            if is_down {
+                attach_characters(&ev, flags.contains(CGEventFlags::CGEventFlagShift));
+            }
             post_to_pid(t.pid, &ev);
         } else {
             ev.post(CGEventTapLocation::HID);
@@ -1623,4 +1734,18 @@ fn capture_window_cgimage(
     }
 
     rx_img.recv().map_err(|_| "SCScreenshotManager completion channel dropped".to_string())?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::shifted_us;
+
+    #[test]
+    fn shift_follows_the_us_layout() {
+        let shifted: String = "az19-;'/`\\"
+            .encode_utf16()
+            .map(|u| char::from_u32(shifted_us(u).into()).unwrap())
+            .collect();
+        assert_eq!(shifted, "AZ!(_:\"?~|");
+    }
 }
