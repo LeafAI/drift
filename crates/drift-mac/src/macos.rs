@@ -3,12 +3,14 @@
 use std::ffi::c_void;
 
 use accessibility_sys::{
-    AXError, AXUIElementCopyAttributeValue, AXUIElementCopyElementAtPosition,
-    AXUIElementCreateApplication, AXUIElementCreateSystemWide, AXUIElementPerformAction,
-    AXUIElementRef, AXValueGetTypeID, AXValueGetValue, AXValueRef, kAXChildrenAttribute,
-    kAXEnabledAttribute, kAXErrorSuccess, kAXFocusedAttribute, kAXFocusedUIElementAttribute,
-    kAXPositionAttribute, kAXPressAction, kAXRoleAttribute, kAXSizeAttribute, kAXTitleAttribute,
-    kAXValueAttribute, kAXValueTypeCGPoint, kAXValueTypeCGSize,
+    AXError, AXUIElementCopyActionNames, AXUIElementCopyAttributeValue,
+    AXUIElementCopyElementAtPosition, AXUIElementCreateApplication, AXUIElementCreateSystemWide,
+    AXUIElementIsAttributeSettable, AXUIElementPerformAction, AXUIElementRef,
+    AXUIElementSetAttributeValue, AXValueGetTypeID, AXValueGetValue, AXValueRef,
+    kAXChildrenAttribute, kAXEnabledAttribute, kAXErrorSuccess, kAXFocusedAttribute,
+    kAXFocusedUIElementAttribute, kAXPositionAttribute, kAXPressAction, kAXRoleAttribute,
+    kAXSizeAttribute, kAXTitleAttribute, kAXValueAttribute, kAXValueTypeCGPoint,
+    kAXValueTypeCGSize,
 };
 use core_foundation::array::{CFArray, CFArrayRef};
 use core_foundation::base::{CFGetTypeID, CFRelease, CFTypeRef, TCFType};
@@ -606,26 +608,94 @@ fn post_to_pid(pid: i32, event: &CGEvent) {
     unsafe { CGEventPostToPid(pid, event.as_ptr()) };
 }
 
-/// `AXPress` the target app's element at `(x, y)` without activating it or moving the cursor.
-fn ax_press_in_background(target: Target, x: f64, y: f64) -> bool {
+/// Whether `el` lists `AXPress`. Performing it on an element that does not (common for labels in
+/// SwiftUI lists) can still return success while doing nothing.
+fn ax_supports_press(el: AXUIElementRef) -> bool {
+    let mut names: CFArrayRef = std::ptr::null();
+    let err = unsafe { AXUIElementCopyActionNames(el, &mut names) };
+    if err != kAXErrorSuccess || names.is_null() {
+        return false;
+    }
+    let names: CFArray<CFString> = unsafe { CFArray::wrap_under_create_rule(names) };
+    names.iter().any(|name| name.to_string() == kAXPressAction)
+}
+
+/// Set a boolean attribute such as `AXFocused` or `AXSelected`, if `el` allows it.
+fn ax_set_true(el: AXUIElementRef, attr: &str) -> bool {
+    let attr = CFString::new(attr);
+    let mut settable = 0u8;
+    let err = unsafe {
+        AXUIElementIsAttributeSettable(
+            el,
+            attr.as_concrete_TypeRef(),
+            (&mut settable as *mut u8).cast(),
+        )
+    };
+    err == kAXErrorSuccess
+        && settable != 0
+        && unsafe {
+            AXUIElementSetAttributeValue(
+                el,
+                attr.as_concrete_TypeRef(),
+                CFBoolean::true_value().as_CFTypeRef(),
+            )
+        } == kAXErrorSuccess
+}
+
+/// Apply the accessibility equivalent of a left click to `el`, if it has one.
+fn ax_activate_element(el: AXUIElementRef, role: &str) -> Option<&'static str> {
+    if ax_supports_press(el) {
+        let action = CFString::new(kAXPressAction);
+        let err = unsafe { AXUIElementPerformAction(el, action.as_concrete_TypeRef()) };
+        return (err == kAXErrorSuccess).then_some("ax_press");
+    }
+    match role {
+        "AXTextField" | "AXTextArea" | "AXComboBox" => {
+            ax_set_true(el, kAXFocusedAttribute).then_some("ax_focus")
+        }
+        "AXRow" => ax_set_true(el, "AXSelected").then_some("ax_select"),
+        _ => None,
+    }
+}
+
+/// Press, focus or select the target app's element at `(x, y)` without activating the app or
+/// moving the cursor. Returns what was done, or `None` when accessibility offers nothing.
+fn ax_click_in_background(target: Target, x: f64, y: f64) -> Option<&'static str> {
     let app = unsafe { AXUIElementCreateApplication(target.pid) };
     if app.is_null() {
-        return false;
+        return None;
     }
     let mut hit: AXUIElementRef = std::ptr::null_mut();
     let err = unsafe { AXUIElementCopyElementAtPosition(app, x as f32, y as f32, &mut hit) };
     unsafe { CFRelease(app as CFTypeRef) };
     if err != kAXErrorSuccess || hit.is_null() {
-        return false;
+        return None;
     }
-    let right_window =
-        target.window.is_none_or(|(_, bounds)| ax_window_matches(hit, "AXWindow", &bounds));
-    let action = CFString::new(kAXPressAction);
-    let pressed = right_window
-        && unsafe { AXUIElementPerformAction(hit, action.as_concrete_TypeRef()) }
-            == kAXErrorSuccess;
-    unsafe { CFRelease(hit as CFTypeRef) };
-    pressed
+    if target.window.is_some_and(|(_, bounds)| !ax_window_matches(hit, "AXWindow", &bounds)) {
+        unsafe { CFRelease(hit as CFTypeRef) };
+        return None;
+    }
+    // The hit element is often a label inside the control, so look a few parents up.
+    let mut element = hit;
+    let mut done = None;
+    for _ in 0..4 {
+        let role = ax_get_string(element, kAXRoleAttribute).unwrap_or_default();
+        if role == "AXWindow" {
+            break;
+        }
+        done = ax_activate_element(element, &role);
+        if done.is_some() || role == "AXRow" {
+            break;
+        }
+        let Ok(parent) = ax_copy_attr(element, "AXParent") else { break };
+        if parent.is_null() {
+            break;
+        }
+        unsafe { CFRelease(element as CFTypeRef) };
+        element = parent as AXUIElementRef;
+    }
+    unsafe { CFRelease(element as CFTypeRef) };
+    done
 }
 
 /// Click inside the target app without activating it. Returns the delivery method used.
@@ -642,8 +712,11 @@ pub fn background_click(
     {
         return Err(format!("({x}, {y}) is outside window_id {id}"));
     }
-    if !right && !double && ax_press_in_background(target, x, y) {
-        return Ok("ax_press");
+    if !right
+        && !double
+        && let Some(method) = ax_click_in_background(target, x, y)
+    {
+        return Ok(method);
     }
     let source = CGEventSource::new(CGEventSourceStateID::Private)
         .map_err(|_| "failed to create CGEventSource".to_string())?;
@@ -879,6 +952,12 @@ pub fn ax_press(
         }
     };
 
+    if !ax_supports_press(target) {
+        unsafe { CFRelease(target as CFTypeRef) };
+        return Err(
+            "the matched element does not support AXPress; click its position instead".into()
+        );
+    }
     let action = CFString::new(kAXPressAction);
     let err = unsafe { AXUIElementPerformAction(target, action.as_concrete_TypeRef()) };
     unsafe { CFRelease(target as CFTypeRef) };

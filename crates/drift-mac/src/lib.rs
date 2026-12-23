@@ -179,7 +179,7 @@ impl Tool for WindowActionTool {
     }
 
     fn description(&self) -> &str {
-        "Clicks, presses an accessibility element, or types text. Give window_id (preferred) or pid to act in the background without taking the user's focus. allow_focus sends global input instead, which moves the cursor and takes focus."
+        "Clicks, presses an accessibility element, or types text. Give window_id (preferred) or pid to act in the background without taking the user's focus. allow_focus sends global input instead, which moves the cursor and takes focus. A result with delivered=unverified only means events were sent: check the effect with window_ocr."
     }
 
     fn parameters_schema(&self) -> Schema {
@@ -264,7 +264,12 @@ impl Tool for WindowActionTool {
                         None => macos::mouse_click(x, y, right, double).map(|()| "global"),
                     }
                     .map_err(ToolError::ExecutionError)?;
-                    Ok(json!({ "ok": true, "action": action, "x": x, "y": y, "method": method }))
+                    let mut result =
+                        json!({ "ok": true, "action": action, "x": x, "y": y, "method": method });
+                    if method == "pid_events" {
+                        result["delivered"] = json!("unverified");
+                    }
+                    Ok(result)
                 }
                 "ax_press" => {
                     let pid = target.map(|t| t.pid);
@@ -286,7 +291,11 @@ impl Tool for WindowActionTool {
                         .and_then(|v| v.as_str())
                         .ok_or_else(|| ToolError::InvalidInput("missing 'text' field".into()))?;
                     macos::type_text(text, background).map_err(ToolError::ExecutionError)?;
-                    Ok(json!({ "ok": true, "action": action, "length": text.len() }))
+                    let mut result = json!({ "ok": true, "action": action, "length": text.len() });
+                    if background.is_some() {
+                        result["delivered"] = json!("unverified");
+                    }
+                    Ok(result)
                 }
                 other => {
                     Err(Box::new(ToolError::InvalidInput(format!("unsupported action: {other}"))))
@@ -583,7 +592,7 @@ impl Tool for WindowPressTool {
     }
 
     fn description(&self) -> &str {
-        "Sends a keyboard event (press, down, or up) for a named key with optional modifiers (cmd, shift, alt/option, ctrl, fn) and repeat count. Give window_id or pid to deliver it in the background; allow_focus sends it to whatever the user has focused."
+        "Sends a keyboard event (press, down, or up) for a named key with optional modifiers (cmd, shift, alt/option, ctrl, fn) and repeat count. Give window_id or pid to deliver it in the background; allow_focus sends it to whatever the user has focused. delivered=unverified means the app may have ignored it: check the effect with window_ocr."
     }
 
     fn parameters_schema(&self) -> Schema {
@@ -655,14 +664,18 @@ impl Tool for WindowPressTool {
                 macos::press_key(key, &modifiers, action, target.filter(|_| !allow_focus), repeat)
                     .map_err(ToolError::ExecutionError)?;
 
-            Ok(json!({
+            let mut result = json!({
                 "key": key,
                 "keycode": keycode,
                 "modifiers": modifiers,
                 "action": action,
                 "pid": pid,
                 "repeat": repeat.max(1),
-            }))
+            });
+            if !allow_focus {
+                result["delivered"] = json!("unverified");
+            }
+            Ok(result)
         }
         #[cfg(not(target_os = "macos"))]
         {
