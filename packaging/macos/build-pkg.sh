@@ -7,7 +7,10 @@ version=$2
 output=$3
 dir=$(dirname "$0")
 label=com.leafai.drift
-arch=$(uname -m)
+arch=${4:-$(uname -m)}
+case "$arch" in
+    aarch64) arch=arm64 ;;
+esac
 lipo "$binary" -verify_arch "$arch"
 plutil -lint "$dir/$label.plist"
 sh -n "$dir/postinstall"
