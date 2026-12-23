@@ -541,15 +541,154 @@ pub fn mouse_click(x: f64, y: f64, right: bool, double: bool) -> Result<(), Stri
     Ok(())
 }
 
+/// The app (and optionally the window) that should receive input without being activated.
+#[derive(Clone, Copy)]
+pub struct Target {
+    pub pid: i32,
+    window: Option<(u32, Bounds)>,
+}
+
+/// Resolve `window_id` / `pid` into a [`Target`]; `None` when the caller named neither.
+pub fn resolve_target(window_id: Option<u32>, pid: Option<i32>) -> Result<Option<Target>, String> {
+    let Some(id) = window_id else {
+        return Ok(pid.map(|pid| Target { pid, window: None }));
+    };
+    let win = list_windows(false)?
+        .into_iter()
+        .find(|w| w.window_id == id)
+        .ok_or_else(|| format!("window_id {id} not found"))?;
+    if pid.is_some_and(|p| p != win.pid) {
+        return Err(format!("window_id {id} belongs to pid {}, not the given pid", win.pid));
+    }
+    Ok(Some(Target { pid: win.pid, window: Some((id, win.bounds)) }))
+}
+
+fn same_frame(a: &Bounds, b: &Bounds) -> bool {
+    (a.x - b.x).abs() < 2.0
+        && (a.y - b.y).abs() < 2.0
+        && (a.width - b.width).abs() < 2.0
+        && (a.height - b.height).abs() < 2.0
+}
+
+/// Whether the window referenced by `el`'s attribute `attr` has the frame `bounds`.
+fn ax_window_matches(el: AXUIElementRef, attr: &str, bounds: &Bounds) -> bool {
+    let Ok(raw) = ax_copy_attr(el, attr) else { return false };
+    if raw.is_null() {
+        return false;
+    }
+    let found = ax_get_bounds(raw as AXUIElementRef);
+    unsafe { CFRelease(raw) };
+    found.is_some_and(|b| same_frame(&b, bounds))
+}
+
+/// Keys sent to a process land in its focused window. Refuse when that is not the requested one.
+fn require_key_window(target: Target) -> Result<(), String> {
+    let Some((id, bounds)) = target.window else { return Ok(()) };
+    let app = unsafe { AXUIElementCreateApplication(target.pid) };
+    if app.is_null() {
+        return Err(format!("AXUIElementCreateApplication failed for pid {}", target.pid));
+    }
+    let ok = ax_window_matches(app, "AXFocusedWindow", &bounds);
+    unsafe { CFRelease(app as CFTypeRef) };
+    if !ok {
+        return Err(format!(
+            "window_id {id} is not its app's focused window, so keys could reach another window. Click inside it first."
+        ));
+    }
+    Ok(())
+}
+
+fn post_to_pid(pid: i32, event: &CGEvent) {
+    use foreign_types_shared::ForeignType;
+    unsafe extern "C" {
+        fn CGEventPostToPid(pid: i32, event: core_graphics::sys::CGEventRef);
+    }
+    unsafe { CGEventPostToPid(pid, event.as_ptr()) };
+}
+
+/// `AXPress` the target app's element at `(x, y)` without activating it or moving the cursor.
+fn ax_press_in_background(target: Target, x: f64, y: f64) -> bool {
+    let app = unsafe { AXUIElementCreateApplication(target.pid) };
+    if app.is_null() {
+        return false;
+    }
+    let mut hit: AXUIElementRef = std::ptr::null_mut();
+    let err = unsafe { AXUIElementCopyElementAtPosition(app, x as f32, y as f32, &mut hit) };
+    unsafe { CFRelease(app as CFTypeRef) };
+    if err != kAXErrorSuccess || hit.is_null() {
+        return false;
+    }
+    let right_window =
+        target.window.is_none_or(|(_, bounds)| ax_window_matches(hit, "AXWindow", &bounds));
+    let action = CFString::new(kAXPressAction);
+    let pressed = right_window
+        && unsafe { AXUIElementPerformAction(hit, action.as_concrete_TypeRef()) }
+            == kAXErrorSuccess;
+    unsafe { CFRelease(hit as CFTypeRef) };
+    pressed
+}
+
+/// Click inside the target app without activating it. Returns the delivery method used.
+pub fn background_click(
+    target: Target,
+    x: f64,
+    y: f64,
+    right: bool,
+    double: bool,
+) -> Result<&'static str, String> {
+    require_accessibility_permission("window_action")?;
+    if let Some((id, b)) = target.window
+        && !(x >= b.x && x < b.x + b.width && y >= b.y && y < b.y + b.height)
+    {
+        return Err(format!("({x}, {y}) is outside window_id {id}"));
+    }
+    if !right && !double && ax_press_in_background(target, x, y) {
+        return Ok("ax_press");
+    }
+    let source = CGEventSource::new(CGEventSourceStateID::Private)
+        .map_err(|_| "failed to create CGEventSource".to_string())?;
+    let (down, up, button) = if right {
+        (CGEventType::RightMouseDown, CGEventType::RightMouseUp, CGMouseButton::Right)
+    } else {
+        (CGEventType::LeftMouseDown, CGEventType::LeftMouseUp, CGMouseButton::Left)
+    };
+    for click in 1..=if double { 2 } else { 1 } {
+        for kind in [down, up] {
+            let ev = CGEvent::new_mouse_event(source.clone(), kind, CGPoint::new(x, y), button)
+                .map_err(|_| "failed to create mouse CGEvent".to_string())?;
+            ev.set_integer_value_field(1, click); // kCGMouseEventClickState
+            if let Some((id, _)) = target.window {
+                ev.set_integer_value_field(91, id.into()); // window under pointer
+                ev.set_integer_value_field(92, id.into()); // window that can handle it
+            }
+            post_to_pid(target.pid, &ev);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+    Ok("pid_events")
+}
+
 /// Type Unicode text into the currently focused element using batched `CGEvent` keyboard events.
 ///
 /// Chunks regular text up to 16 UTF-16 code units per event (avoiding per-character sleeps),
 /// while emitting real virtual key events for `\n`, `\r`, and `\t`.
-pub fn type_text(text: &str) -> Result<(), String> {
+pub fn type_text(text: &str, target: Option<Target>) -> Result<(), String> {
     use core_graphics::event::CGEventFlags;
     require_accessibility_permission("window_action")?;
-    let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
-        .map_err(|_| "failed to create CGEventSource".to_string())?;
+    if let Some(t) = target {
+        require_key_window(t)?;
+    }
+    // A private source keeps keys the user is holding out of background events.
+    let state = match target {
+        Some(_) => CGEventSourceStateID::Private,
+        None => CGEventSourceStateID::HIDSystemState,
+    };
+    let source =
+        CGEventSource::new(state).map_err(|_| "failed to create CGEventSource".to_string())?;
+    let post = |event: &CGEvent| match target {
+        Some(t) => post_to_pid(t.pid, event),
+        None => event.post(CGEventTapLocation::HID),
+    };
 
     const CHUNK_UTF16_LIMIT: usize = 16;
 
@@ -561,12 +700,12 @@ pub fn type_text(text: &str) -> Result<(), String> {
             .map_err(|_| "failed to create key down CGEvent".to_string())?;
         down.set_flags(CGEventFlags::CGEventFlagNull);
         down.set_string_from_utf16_unchecked(utf16);
-        down.post(CGEventTapLocation::HID);
+        post(&down);
 
         let up = CGEvent::new_keyboard_event(source.clone(), 0, false)
             .map_err(|_| "failed to create key up CGEvent".to_string())?;
         up.set_flags(CGEventFlags::CGEventFlagNull);
-        up.post(CGEventTapLocation::HID);
+        post(&up);
         if utf16.len() >= CHUNK_UTF16_LIMIT {
             std::thread::sleep(std::time::Duration::from_micros(400));
         }
@@ -578,8 +717,8 @@ pub fn type_text(text: &str) -> Result<(), String> {
             .map_err(|_| "failed to create key down CGEvent".to_string())?;
         let up = CGEvent::new_keyboard_event(source.clone(), keycode, false)
             .map_err(|_| "failed to create key up CGEvent".to_string())?;
-        down.post(CGEventTapLocation::HID);
-        up.post(CGEventTapLocation::HID);
+        post(&down);
+        post(&up);
         std::thread::sleep(std::time::Duration::from_micros(400));
         Ok(())
     };
@@ -876,22 +1015,23 @@ pub fn press_key(
     key: &str,
     modifiers: &[String],
     action: &str,
-    pid: Option<i32>,
+    target: Option<Target>,
     repeat: usize,
 ) -> Result<u16, String> {
     use core_graphics::event::CGEventFlags;
-    use foreign_types_shared::ForeignType;
 
     require_accessibility_permission("window_press")?;
-
-    unsafe extern "C" {
-        fn CGEventPostToPid(pid: i32, event: core_graphics::sys::CGEventRef);
+    if let Some(t) = target {
+        require_key_window(t)?;
     }
 
     let keycode = key_name_to_code(key).ok_or_else(|| format!("unknown key '{key}'"))?;
     let flags = parse_modifiers(modifiers)?;
-    let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
-        .map_err(|_| "failed to create CGEventSource".to_string())?;
+    let source = CGEventSource::new(match target {
+        Some(_) => CGEventSourceStateID::Private,
+        None => CGEventSourceStateID::HIDSystemState,
+    })
+    .map_err(|_| "failed to create CGEventSource".to_string())?;
 
     let send_one = |is_down: bool| -> Result<(), String> {
         let ev = CGEvent::new_keyboard_event(source.clone(), keycode, is_down)
@@ -899,8 +1039,8 @@ pub fn press_key(
         if flags != CGEventFlags::CGEventFlagNull {
             ev.set_flags(flags);
         }
-        if let Some(target_pid) = pid {
-            unsafe { CGEventPostToPid(target_pid, ev.as_ptr()) };
+        if let Some(t) = target {
+            post_to_pid(t.pid, &ev);
         } else {
             ev.post(CGEventTapLocation::HID);
         }
@@ -1196,12 +1336,20 @@ pub fn window_color(
 }
 /// If `on_screen` is false and `focus_if_needed` is true, activate the target app,
 /// wait until the window appears on-screen, run `f()`, and restore the previously frontmost app.
-fn with_window_on_screen<T, F>(win: &WindowInfo, focus_if_needed: bool, f: F) -> Result<T, String>
+fn with_window_on_screen<T, F>(
+    win: &WindowInfo,
+    focus_if_needed: bool,
+    mut f: F,
+) -> Result<T, String>
 where
-    F: FnOnce() -> Result<T, String>,
+    F: FnMut() -> Result<T, String>,
 {
     if win.on_screen || !focus_if_needed {
         return f();
+    }
+    // Off-screen windows can often be captured in place; only take focus if that fails.
+    if let Ok(res) = f() {
+        return Ok(res);
     }
 
     use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication, NSWorkspace};

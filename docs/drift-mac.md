@@ -56,3 +56,13 @@ Running `drift` built with `--features mac` requires:
 1. **Accessibility** permission (for `AXUIElement` tree inspection and input events).
 2. **Screen Recording** permission (for window titles in `CGWindowListCopyWindowInfo` and `ScreenCaptureKit` capture).
 3. Consistent code signing (e.g. local Apple Development certificate) so macOS preserves permissions across rebuilds.
+
+## Focus
+
+Input tools must not take the user's focus by default, including across multiple displays.
+
+* `window_action` and `window_press` take `window_id` or `pid` and deliver input to that process without activating it. A single left click tries `AXPress` first, then process-targeted events. The result's `method` says which was used.
+* `type` and `window_press` with a `window_id` fail unless that window is its app's focused window.
+* Global input (moves the cursor, takes focus) needs `allow_focus: true`.
+* Capture tools activate an app only with `focus_if_needed: true`, and only after capturing in place fails.
+* Background delivery is best effort: some apps ignore events while inactive, or activate themselves when pressed. Verify the effect with `window_ocr` or `window_tree`.

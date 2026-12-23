@@ -39,6 +39,18 @@ fn unsupported_platform(tool: &str) -> Box<dyn std::error::Error + Send + Sync> 
     Box::new(ToolError::ExecutionError(format!("{tool} is only supported on macOS")))
 }
 
+#[cfg(target_os = "macos")]
+const NEEDS_TARGET: &str = "give window_id or pid to act in the background, or set allow_focus=true to take the user's focus";
+
+/// Read the `window_id` / `pid` target and the `allow_focus` opt-in of an input tool call.
+#[cfg(target_os = "macos")]
+fn input_target(input: &Value) -> Result<(Option<macos::Target>, bool), ToolError> {
+    let window_id = input.get("window_id").and_then(|v| v.as_u64()).map(|v| v as u32);
+    let pid = input.get("pid").and_then(|v| v.as_i64()).map(|v| v as i32);
+    let target = macos::resolve_target(window_id, pid).map_err(ToolError::ExecutionError)?;
+    Ok((target, input.get("allow_focus").and_then(|v| v.as_bool()).unwrap_or(false)))
+}
+
 /// Lists open OS windows with metadata and global screen `bounds`.
 pub struct WindowListTool;
 
@@ -167,7 +179,7 @@ impl Tool for WindowActionTool {
     }
 
     fn description(&self) -> &str {
-        "Performs a window control action: click at global screen coordinates, press an accessibility action, or type text."
+        "Clicks, presses an accessibility element, or types text. Give window_id (preferred) or pid to act in the background without taking the user's focus. allow_focus sends global input instead, which moves the cursor and takes focus."
     }
 
     fn parameters_schema(&self) -> Schema {
@@ -193,7 +205,15 @@ impl Tool for WindowActionTool {
                 },
                 "pid": {
                     "type": "integer",
-                    "description": "Target process ID for accessibility actions."
+                    "description": "Target process ID; input is delivered to it without activating it."
+                },
+                "window_id": {
+                    "type": "integer",
+                    "description": "Target window ID from window_list (preferred over pid)."
+                },
+                "allow_focus": {
+                    "type": "boolean",
+                    "description": "Send global input that moves the cursor and takes the user's focus. Use only if background delivery had no effect (default: false)."
                 },
                 "role": {
                     "type": "string",
@@ -221,6 +241,12 @@ impl Tool for WindowActionTool {
                 .get("action")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| ToolError::InvalidInput("missing 'action' field".into()))?;
+            let (target, allow_focus) = input_target(input)?;
+            // Global input is used only when the caller opted in.
+            let background = target.filter(|_| !allow_focus);
+            if background.is_none() && !allow_focus && action != "ax_press" {
+                return Err(Box::new(ToolError::InvalidInput(NEEDS_TARGET.into())));
+            }
             match action {
                 "click" | "double_click" | "right_click" => {
                     let x = input
@@ -233,11 +259,15 @@ impl Tool for WindowActionTool {
                         .ok_or_else(|| ToolError::InvalidInput("missing 'y' field".into()))?;
                     let right = action == "right_click";
                     let double = action == "double_click";
-                    macos::mouse_click(x, y, right, double).map_err(ToolError::ExecutionError)?;
-                    Ok(json!({ "ok": true, "action": action, "x": x, "y": y }))
+                    let method = match background {
+                        Some(t) => macos::background_click(t, x, y, right, double),
+                        None => macos::mouse_click(x, y, right, double).map(|()| "global"),
+                    }
+                    .map_err(ToolError::ExecutionError)?;
+                    Ok(json!({ "ok": true, "action": action, "x": x, "y": y, "method": method }))
                 }
                 "ax_press" => {
-                    let pid = input.get("pid").and_then(|v| v.as_i64()).map(|p| p as i32);
+                    let pid = target.map(|t| t.pid);
                     let role = input.get("role").and_then(|v| v.as_str());
                     let title = input.get("title").and_then(|v| v.as_str());
                     let pos = match (
@@ -255,7 +285,7 @@ impl Tool for WindowActionTool {
                         .get("text")
                         .and_then(|v| v.as_str())
                         .ok_or_else(|| ToolError::InvalidInput("missing 'text' field".into()))?;
-                    macos::type_text(text).map_err(ToolError::ExecutionError)?;
+                    macos::type_text(text, background).map_err(ToolError::ExecutionError)?;
                     Ok(json!({ "ok": true, "action": action, "length": text.len() }))
                 }
                 other => {
@@ -553,7 +583,7 @@ impl Tool for WindowPressTool {
     }
 
     fn description(&self) -> &str {
-        "Sends a keyboard event (press, down, or up) for a named key with optional modifiers (cmd, shift, alt/option, ctrl, fn), optional repeat count, and optional target pid."
+        "Sends a keyboard event (press, down, or up) for a named key with optional modifiers (cmd, shift, alt/option, ctrl, fn) and repeat count. Give window_id or pid to deliver it in the background; allow_focus sends it to whatever the user has focused."
     }
 
     fn parameters_schema(&self) -> Schema {
@@ -576,7 +606,15 @@ impl Tool for WindowPressTool {
                 },
                 "pid": {
                     "type": "integer",
-                    "description": "Optional target process ID to receive the event directly via CGEventPostToPid. When omitted, posts to the global HID event stream."
+                    "description": "Target process ID; the key is delivered to it without activating it."
+                },
+                "window_id": {
+                    "type": "integer",
+                    "description": "Target window ID; must be its app's focused window."
+                },
+                "allow_focus": {
+                    "type": "boolean",
+                    "description": "Post to the global event stream, reaching the focused app (default: false)."
                 },
                 "repeat": {
                     "type": "integer",
@@ -606,11 +644,16 @@ impl Tool for WindowPressTool {
                 .map(|arr| arr.iter().filter_map(|v| v.as_str().map(String::from)).collect())
                 .unwrap_or_default();
             let action = input.get("action").and_then(|v| v.as_str()).unwrap_or("press");
-            let pid = input.get("pid").and_then(|v| v.as_i64()).map(|p| p as i32);
+            let (target, allow_focus) = input_target(input)?;
+            if target.is_none() && !allow_focus {
+                return Err(Box::new(ToolError::InvalidInput(NEEDS_TARGET.into())));
+            }
+            let pid = target.map(|t| t.pid);
             let repeat = input.get("repeat").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
 
-            let keycode = macos::press_key(key, &modifiers, action, pid, repeat)
-                .map_err(ToolError::ExecutionError)?;
+            let keycode =
+                macos::press_key(key, &modifiers, action, target.filter(|_| !allow_focus), repeat)
+                    .map_err(ToolError::ExecutionError)?;
 
             Ok(json!({
                 "key": key,
