@@ -492,21 +492,45 @@ fn walk_ax_element(el: AXUIElementRef, depth: usize, max_depth: usize) -> UiElem
     UiElement { role, title, value, enabled, focused, bounds, children }
 }
 
-/// The accessibility element of `pid`, with Electron's full accessibility tree switched on.
+/// Whether `pid` is a Chromium browser, which exposes page content only on request.
+fn is_chromium_browser(pid: i32) -> bool {
+    const BUNDLES: [&str; 6] = [
+        "com.operasoftware.",
+        "com.google.Chrome",
+        "com.microsoft.edgemac",
+        "com.brave.Browser",
+        "com.vivaldi.Vivaldi",
+        "org.chromium.Chromium",
+    ];
+    objc2_app_kit::NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
+        .and_then(|app| app.bundleIdentifier())
+        .is_some_and(|id| BUNDLES.iter().any(|b| id.to_string().starts_with(b)))
+}
+
+/// The accessibility element of `pid`, with the full tree of Electron apps and Chromium browsers
+/// switched on.
 ///
-/// Until `AXManualAccessibility` is set, Electron apps such as VS Code list no `AXPress` on
-/// their buttons and ignore one performed anyway. Other apps reject the attribute.
+/// Until then they list no `AXPress` on their buttons, or expose no page content at all.
+/// Electron takes `AXManualAccessibility`; browsers take `AXEnhancedUserInterface`.
 fn ax_app(pid: i32) -> AXUIElementRef {
     static ENABLED: Mutex<BTreeSet<i32>> = Mutex::new(BTreeSet::new());
     let app = unsafe { AXUIElementCreateApplication(pid) };
-    if !app.is_null()
-        && let Ok(mut enabled) = ENABLED.lock()
-        && !enabled.contains(&pid)
-        && ax_set_bool(app, "AXManualAccessibility")
-    {
-        enabled.insert(pid);
-        // The app updates its tree asynchronously.
-        std::thread::sleep(std::time::Duration::from_millis(500));
+    if app.is_null() {
+        return app;
+    }
+    let Ok(mut enabled) = ENABLED.lock() else { return app };
+    if !enabled.contains(&pid) {
+        let mut switched = ax_set_bool(app, "AXManualAccessibility");
+        if !switched && is_chromium_browser(pid) {
+            // Chromium reports an error here even though the setting takes effect.
+            ax_set_bool(app, "AXEnhancedUserInterface");
+            switched = true;
+        }
+        if switched {
+            enabled.insert(pid);
+            // The app updates its tree asynchronously.
+            std::thread::sleep(std::time::Duration::from_millis(1000));
+        }
     }
     app
 }
@@ -607,7 +631,7 @@ fn ax_window_matches(el: AXUIElementRef, attr: &str, bounds: &Bounds) -> bool {
 /// Keys sent to a process land in its focused window. Refuse when that is not the requested one.
 fn require_key_window(target: Target) -> Result<(), String> {
     let Some((id, bounds)) = target.window else { return Ok(()) };
-    let app = unsafe { AXUIElementCreateApplication(target.pid) };
+    let app = ax_app(target.pid);
     if app.is_null() {
         return Err(format!("AXUIElementCreateApplication failed for pid {}", target.pid));
     }
@@ -740,6 +764,8 @@ fn ax_activate_element(el: AXUIElementRef, role: &str) -> Option<&'static str> {
     }
 }
 
+const MAX_PRESSABLE_GROUP_HEIGHT: f64 = 64.0;
+
 /// Press, focus or select the target app's element at `(x, y)` without activating the app or
 /// moving the cursor. Returns what was done, or `None` when accessibility offers nothing.
 fn ax_click_in_background(target: Target, x: f64, y: f64) -> Option<&'static str> {
@@ -766,7 +792,11 @@ fn ax_click_in_background(target: Target, x: f64, y: f64) -> Option<&'static str
             break;
         }
         // Pressing a web container clicks its middle, not (x, y). Editors list AXPress on one.
-        if level > 0 && ax_is_web_group(element, &role) {
+        // A control-sized one is a clickable `div`, where the middle is as good as (x, y).
+        if level > 0
+            && ax_is_web_group(element, &role)
+            && ax_get_bounds(element).is_none_or(|b| b.height > MAX_PRESSABLE_GROUP_HEIGHT)
+        {
             done = None;
         } else {
             done = ax_activate_element(element, &role);

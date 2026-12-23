@@ -64,6 +64,8 @@ Input tools must not take the user's focus by default, including across multiple
 * `window_action` and `window_press` take `window_id` or `pid` and deliver input to that process without activating it. A single left click first uses accessibility (press, focus a text field, or select a row), then process-targeted events. The result's `method` says which was used.
 * `type` and `window_press` with a `window_id` fail unless that window is its app's focused window.
 * Electron apps such as VS Code get `AXManualAccessibility` set on first accessibility use, without which their buttons ignore `AXPress`. It stays set until the app quits, and VS Code may then switch to screen reader optimized mode.
+* Chromium browsers (tested: Opera, Google Chrome) get `AXEnhancedUserInterface` set, without which page content is invisible to accessibility. Window managers may move such a window oddly while it stays set. In Chrome, page content sits deeper than `window_tree`'s default `max_depth` of 8.
+* Opera holds a posted single left click while inactive, so only clicks that accessibility can press take effect there. A spot with nothing to press (canvas, plain text) cannot be single-clicked in the background.
 * Chromium views need more than a plain posted event: mouse events carry the window number and window-local point, typed text goes one character per event, and named keys carry their characters.
 * Global input (moves the cursor, takes focus) needs `allow_focus: true`.
 * Capture tools activate an app only with `focus_if_needed: true`, and only after capturing in place fails.
