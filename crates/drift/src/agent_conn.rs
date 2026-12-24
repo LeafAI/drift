@@ -102,6 +102,15 @@ impl std::fmt::Debug for Secret {
     }
 }
 
+/// Build a proxy matcher for a peer connection. An explicit per-peer proxy URL
+/// overrides environment proxy variables for both `ws://` and `wss://` targets.
+fn proxy_matcher(proxy: Option<&str>) -> Matcher {
+    match proxy {
+        Some(url) => Matcher::builder().http(url).https(url).build(),
+        None => Matcher::from_env(),
+    }
+}
+
 /// A WebSocket uses the same proxy policy as HTTPS/HTTP requests. HTTP CONNECT
 /// tunnels the connection; TLS still authenticates the destination, not the proxy.
 async fn peer_tcp(
@@ -188,7 +197,11 @@ impl Drop for AcpClient {
 }
 
 impl AcpClient {
-    async fn connect(url: &str, cookie: Option<&str>) -> Result<Self, &'static str> {
+    async fn connect(
+        url: &str,
+        cookie: Option<&str>,
+        proxy: Option<&str>,
+    ) -> Result<Self, &'static str> {
         let mut request = url.into_client_request().map_err(|_| "connection failed")?;
         if let Some(cookie) = cookie {
             let header = format!("drift_session={cookie}");
@@ -196,7 +209,7 @@ impl AcpClient {
             request.headers_mut().insert("cookie", value);
         }
         let ws = tokio::time::timeout(std::time::Duration::from_secs(20), async {
-            let socket = peer_tcp(request.uri(), &Matcher::from_env()).await?;
+            let socket = peer_tcp(request.uri(), &proxy_matcher(proxy)).await?;
             client_async_tls(request, socket).await.map(|(ws, _)| ws).map_err(|e| {
                 use tokio_tungstenite::tungstenite::Error;
                 match e {
@@ -510,12 +523,20 @@ fn session_cookie(header: &str) -> Option<String> {
     None
 }
 
-async fn login(origin: &str, username: &str, password: &str) -> Result<String, String> {
-    let client = reqwest::Client::builder()
+async fn login(
+    origin: &str,
+    username: &str,
+    password: &str,
+    proxy: Option<&str>,
+) -> Result<String, String> {
+    let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(std::time::Duration::from_secs(10))
-        .build()
-        .map_err(|_| "connection failed".to_string())?;
+        .timeout(std::time::Duration::from_secs(10));
+    if let Some(url) = proxy {
+        builder =
+            builder.proxy(reqwest::Proxy::all(url).map_err(|_| "invalid peer proxy".to_string())?);
+    }
+    let client = builder.build().map_err(|_| "connection failed".to_string())?;
     let response = client
         .post(format!("{origin}/auth/login"))
         .header("origin", origin)
@@ -548,11 +569,13 @@ fn store_error(error: PeerError) -> String {
     error.to_string()
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn dial(
     record_tls: bool,
     address: &str,
     port: u16,
     auth: PeerAuth,
+    proxy: Option<&str>,
     prompter: Option<&dyn UserPrompter>,
     dir: &Path,
     key: &str,
@@ -572,7 +595,7 @@ async fn dial(
             };
             let secret = Secret(secret);
             let url = ws_url(address, port, record_tls, Some(secret.0.as_str()));
-            let client = AcpClient::connect(&url, None).await.map_err(str::to_string)?;
+            let client = AcpClient::connect(&url, None, proxy).await.map_err(str::to_string)?;
             drop(secret);
             client.handshake().await.map_err(str::to_string)?;
             client
@@ -602,19 +625,20 @@ async fn dial(
             let username = Secret(username);
             let password = Secret(password);
             let origin = http_origin(address, port, record_tls);
-            let cookie = login(&origin, username.0.as_str(), password.0.as_str()).await?;
+            let cookie = login(&origin, username.0.as_str(), password.0.as_str(), proxy).await?;
             drop(password);
             drop(username);
             let cookie = Secret(cookie);
             let url = ws_url(address, port, record_tls, None);
-            let client =
-                AcpClient::connect(&url, Some(cookie.0.as_str())).await.map_err(str::to_string)?;
+            let client = AcpClient::connect(&url, Some(cookie.0.as_str()), proxy)
+                .await
+                .map_err(str::to_string)?;
             drop(cookie);
             client.handshake().await.map_err(str::to_string)?;
             client
         }
         PeerAuth::Google | PeerAuth::Github | PeerAuth::Gitlab => {
-            oauth_dial(record_tls, address, port, auth, prompter, dir, key).await?
+            oauth_dial(record_tls, address, port, auth, proxy, prompter, dir, key).await?
         }
     };
     Ok(client)
@@ -663,6 +687,7 @@ pub async fn reopen_peer(
         tls: Some(record.tls),
         auth: record.auth,
         description: None,
+        proxy: record.proxy.clone(),
     };
     open_peer_at(session_id, &dir, draft, prompter).await
 }
@@ -705,6 +730,7 @@ pub async fn open_peer_at(
         &record.address,
         record.port,
         record.auth,
+        record.proxy.as_deref(),
         prompter,
         dir,
         &record.key,
@@ -1155,12 +1181,19 @@ struct Renewed {
     refresh: Option<String>,
 }
 
-async fn refresh_session(origin: &str, provider: &str, refresh_token: &str) -> Result<Renewed, ()> {
-    let client = reqwest::Client::builder()
+async fn refresh_session(
+    origin: &str,
+    provider: &str,
+    refresh_token: &str,
+    proxy: Option<&str>,
+) -> Result<Renewed, ()> {
+    let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(std::time::Duration::from_secs(10))
-        .build()
-        .map_err(|_| ())?;
+        .timeout(std::time::Duration::from_secs(10));
+    if let Some(url) = proxy {
+        builder = builder.proxy(reqwest::Proxy::all(url).map_err(|_| ())?);
+    }
+    let client = builder.build().map_err(|_| ())?;
     let response = client
         .post(format!("{origin}/auth/oauth/{provider}/refresh"))
         .header("origin", origin)
@@ -1266,11 +1299,13 @@ fn percent_decode(raw: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn oauth_dial(
     tls: bool,
     address: &str,
     port: u16,
     auth: PeerAuth,
+    proxy: Option<&str>,
     prompter: Option<&dyn UserPrompter>,
     dir: &Path,
     key: &str,
@@ -1281,14 +1316,14 @@ async fn oauth_dial(
         .ok()
         .and_then(|store| store.refresh_token(key).map(str::to_string));
     if let Some(refresh) = &stored {
-        match refresh_session(&origin, provider, refresh).await {
+        match refresh_session(&origin, provider, refresh, proxy).await {
             Ok(renewed) => {
                 if let Some(next) = &renewed.refresh {
                     remember_refresh(dir, key, next);
                 }
                 let cookie = Secret(renewed.cookie);
                 let url = ws_url(address, port, tls, None);
-                let client = AcpClient::connect(&url, Some(cookie.0.as_str()))
+                let client = AcpClient::connect(&url, Some(cookie.0.as_str()), proxy)
                     .await
                     .map_err(str::to_string)?;
                 drop(cookie);
@@ -1327,7 +1362,8 @@ async fn oauth_dial(
     }
     let cookie = Secret(hit.session);
     let url = ws_url(address, port, tls, None);
-    let client = AcpClient::connect(&url, Some(cookie.0.as_str())).await.map_err(str::to_string)?;
+    let client =
+        AcpClient::connect(&url, Some(cookie.0.as_str()), proxy).await.map_err(str::to_string)?;
     drop(cookie);
     client.handshake().await.map_err(str::to_string)?;
     Ok(client)
@@ -1468,6 +1504,7 @@ mod tests {
                 tls: Some(false),
                 auth: PeerAuth::Token,
                 description: None,
+                proxy: None,
             },
             Some(&SecretPrompter(None)),
         )
@@ -1490,6 +1527,7 @@ mod tests {
                 tls: Some(false),
                 auth: PeerAuth::Github,
                 description: Some("planner".into()),
+                proxy: None,
             },
             None,
         )
@@ -1516,6 +1554,7 @@ mod tests {
                 tls: Some(false),
                 auth: PeerAuth::Token,
                 description: Some("planner".into()),
+                proxy: None,
             },
             Some(&SecretPrompter(Some(secret.into()))),
         )
@@ -1558,6 +1597,7 @@ mod tests {
                 tls: Some(false),
                 auth: PeerAuth::Token,
                 description: None,
+                proxy: None,
             },
             Some(&SecretPrompter(Some("token".into()))),
         )
@@ -1710,6 +1750,7 @@ mod tests {
                 tls: Some(false),
                 auth: PeerAuth::Token,
                 description: None,
+                proxy: None,
             },
             Some(&SecretPrompter(Some("token".into()))),
         )
@@ -1816,6 +1857,7 @@ mod tests {
                 tls: Some(false),
                 auth: PeerAuth::Token,
                 description: None,
+                proxy: None,
             },
             Some(&SecretPrompter(Some("token".into()))),
         )
@@ -1895,7 +1937,7 @@ mod tests {
             let _ = req;
         });
         let origin = format!("http://127.0.0.1:{port}");
-        let cookie = login(&origin, "alice", "p@ss word").await.unwrap();
+        let cookie = login(&origin, "alice", "p@ss word", None).await.unwrap();
         assert_eq!(cookie, "abc123");
     }
 
@@ -1934,6 +1976,7 @@ mod tests {
                 tls: Some(false),
                 auth: PeerAuth::Google,
                 description: Some("planner".into()),
+                proxy: None,
             },
             Some(&BrowserPrompter),
         )
@@ -2031,6 +2074,7 @@ mod tests {
             tls: Some(url.scheme() == "https"),
             auth,
             description: Some("OAuth E2E test".into()),
+            proxy: None,
         };
         let first =
             open_peer_at("live-e2e", dir.path(), draft.clone(), Some(&prompter)).await.unwrap();

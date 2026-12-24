@@ -84,6 +84,8 @@ pub struct PeerRecord {
     pub port: u16,
     pub tls: bool,
     pub auth: PeerAuth,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<String>,
     #[serde(default, rename = "remote_session_id", skip_serializing)]
     _legacy_remote_session_id: Option<String>,
     pub last_used: String,
@@ -92,7 +94,7 @@ pub struct PeerRecord {
 impl PeerRecord {
     /// Fields the model is allowed to see. `remote_session_id` stays in the file.
     pub fn to_tool_json(&self, connected: bool) -> serde_json::Value {
-        serde_json::json!({
+        let mut obj = serde_json::json!({
             "agent_key": self.key,
             "description": self.description,
             "address": self.address,
@@ -101,7 +103,11 @@ impl PeerRecord {
             "auth": self.auth.as_str(),
             "last_used": self.last_used,
             "connected": connected,
-        })
+        });
+        if let Some(proxy) = &self.proxy {
+            obj["proxy"] = serde_json::json!(proxy);
+        }
+        obj
     }
 }
 
@@ -120,6 +126,7 @@ pub struct PeerDraft {
     pub tls: Option<bool>,
     pub auth: PeerAuth,
     pub description: Option<String>,
+    pub proxy: Option<String>,
 }
 
 impl PeerDraft {
@@ -148,7 +155,17 @@ impl PeerDraft {
             ),
         };
         let description = value.get("description").and_then(|v| v.as_str()).map(str::to_string);
-        Ok(Self { address, port: port as u16, tls, auth, description })
+        let proxy = match value.get("proxy") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(v) => {
+                let s = v
+                    .as_str()
+                    .ok_or_else(|| PeerError::Address("proxy must be a string when set".into()))?;
+                let trimmed = s.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_string())
+            }
+        };
+        Ok(Self { address, port: port as u16, tls, auth, description, proxy })
     }
 }
 
@@ -185,9 +202,13 @@ impl PeerStore {
     }
 
     /// Insert, or update the peer with the same address, port, TLS flag, and auth method.
-    /// An omitted description on an existing peer keeps the stored label.
+    /// An omitted description or proxy on an existing peer keeps the stored value.
     pub fn upsert(&mut self, draft: PeerDraft) -> Result<&PeerRecord, PeerError> {
         let address = validate_address(&draft.address)?;
+        let proxy = match draft.proxy.as_deref() {
+            Some(raw) => Some(validate_proxy(raw)?),
+            None => None,
+        };
         let tls = draft.tls.unwrap_or_else(|| default_tls(&address));
         let now = now_rfc3339();
         if let Some(index) = self.file.peers.iter().position(|peer| {
@@ -199,6 +220,9 @@ impl PeerStore {
             let peer = &mut self.file.peers[index];
             if let Some(description) = draft.description {
                 peer.description = normalize_description(&address, draft.port, Some(&description))?;
+            }
+            if let Some(proxy) = proxy {
+                peer.proxy = Some(proxy);
             }
             peer.last_used = now;
             return Ok(&self.file.peers[index]);
@@ -213,6 +237,7 @@ impl PeerStore {
             port: draft.port,
             tls,
             auth: draft.auth,
+            proxy,
             _legacy_remote_session_id: None,
             last_used: now,
         });
@@ -266,6 +291,36 @@ fn validate_address(raw: &str) -> Result<String, PeerError> {
         ));
     }
     Ok(address)
+}
+
+fn validate_proxy(raw: &str) -> Result<String, PeerError> {
+    let invalid = || {
+        PeerError::Address(
+            "proxy must be an http://host:port URL with no credentials or path".into(),
+        )
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 253 {
+        return Err(invalid());
+    }
+    let uri: tokio_tungstenite::tungstenite::http::Uri = trimmed.parse().map_err(|_| invalid())?;
+    if uri.scheme_str() != Some("http") {
+        return Err(invalid());
+    }
+    let Some(authority) = uri.authority() else {
+        return Err(invalid());
+    };
+    if authority.as_str().contains('@') || authority.host().is_empty() {
+        return Err(invalid());
+    }
+    if uri.query().is_some() || !matches!(uri.path(), "" | "/") {
+        return Err(invalid());
+    }
+    let host = authority.host().to_ascii_lowercase();
+    match uri.port_u16() {
+        Some(port) => Ok(format!("http://{host}:{port}")),
+        None => Ok(format!("http://{host}")),
+    }
 }
 
 fn normalize_description(
@@ -327,6 +382,7 @@ mod tests {
             tls: None,
             auth,
             description: description.map(str::to_string),
+            proxy: None,
         }
     }
 
@@ -429,5 +485,36 @@ mod tests {
         store.upsert(draft("127.0.0.1", 9, PeerAuth::Token, Some("keep me"))).unwrap();
         let updated = store.upsert(draft("127.0.0.1", 9, PeerAuth::Token, None)).unwrap();
         assert_eq!(updated.description, "keep me");
+    }
+
+    #[test]
+    fn proxy_is_saved_preserved_on_omit_and_rejects_credentials_or_non_http() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = PeerStore::path_in(dir.path());
+        let mut store = PeerStore::load(&path).unwrap();
+        let mut d = draft("remote.test", 443, PeerAuth::Token, None);
+        d.proxy = Some("http://127.0.0.1:1080".into());
+        let saved = store.upsert(d).unwrap();
+        assert_eq!(saved.proxy.as_deref(), Some("http://127.0.0.1:1080"));
+        assert_eq!(saved.to_tool_json(false)["proxy"], "http://127.0.0.1:1080");
+        store.save().unwrap();
+
+        let mut loaded = PeerStore::load(&path).unwrap();
+        assert_eq!(loaded.get("a1").unwrap().proxy.as_deref(), Some("http://127.0.0.1:1080"));
+        let updated = loaded.upsert(draft("remote.test", 443, PeerAuth::Token, None)).unwrap();
+        assert_eq!(updated.proxy.as_deref(), Some("http://127.0.0.1:1080"));
+
+        for bad in [
+            "http://user:pass@127.0.0.1:1080",
+            "socks5://127.0.0.1:1080",
+            "https://127.0.0.1:1080",
+            "http://127.0.0.1:1080/path",
+            "http://127.0.0.1:1080?x=1",
+        ] {
+            let mut d = draft("other.test", 443, PeerAuth::Token, None);
+            d.proxy = Some(bad.into());
+            let err = loaded.upsert(d).unwrap_err().to_string();
+            assert!(!err.contains("pass"), "error leaked credentials: {err}");
+        }
     }
 }

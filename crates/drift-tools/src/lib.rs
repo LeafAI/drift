@@ -960,6 +960,10 @@ pub fn agent_open_tool_schema() -> serde_json::Value {
             "description": {
                 "type": "string",
                 "description": "Short label for this peer. Do not put a secret here."
+            },
+            "proxy": {
+                "type": "string",
+                "description": "Optional HTTP CONNECT proxy URL (e.g. http://127.0.0.1:1080). Omit to use environment proxy settings. Do not put credentials here."
             }
         },
         "required": ["address", "port", "auth"],

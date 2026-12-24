@@ -95,8 +95,11 @@ Outbound WebSocket connections use TLS for `wss://` and honor
 `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, and `NO_PROXY` (including
 lowercase variants). Use an HTTP CONNECT proxy URL, for example
 `HTTPS_PROXY=http://127.0.0.1:1080`. HTTP login/refresh requests honor
-the same environment variables. Default HTTPS/HTTP ports are omitted
-from the Origin header.
+the same environment variables. An optional `proxy` parameter on
+`agent_open` (or `--proxy <url>` on `/peer open`) overrides those
+environment variables for that peer and is saved in `agent-peers.yaml`
+without credentials. Default HTTPS/HTTP ports are omitted from the
+Origin header.
 
 A dismissed card writes nothing. HTTP 401 is `authentication failed` with no response body.
 
