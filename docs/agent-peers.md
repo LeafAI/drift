@@ -156,7 +156,8 @@ Use the same messaging arguments as the local prompt tool, plus agent_key:
 ```
 
 The default is notify=true, just like prompt. Omit notify to get an
-acknowledged queue acceptance and request_id; pass false to await the result.
+acknowledged queue acceptance and request_id; the peer's reply is not returned to
+the caller. Pass false whenever you need the response.
 For a standard ACP peer that does not advertise Drift's queue extension,
 use explicit notify=false; asynchronous acceptance is not simulated.
 Peer-origin turns may only use notify=true.

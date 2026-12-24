@@ -1008,7 +1008,7 @@ pub fn agent_session_tool_schema() -> serde_json::Value {
 }
 
 pub fn agent_prompt_tool_description() -> &'static str {
-    "Send a literal prompt to a remote ACP session using agent_key from agent_open and session_id from agent_session. Automatically attaches an active session or resumes a persisted session; never creates one. On queue-capable Drift peers the prompt is queued without interrupting the target. notify defaults to true: return after acknowledged acceptance with request_id; false waits for the response. Older peers require explicit notify=false. Peer-origin turns require notify=true to avoid circular waits. Use prompt for local sessions. Never pass credentials."
+    "Send a literal prompt to a remote ACP session using agent_key from agent_open and session_id from agent_session. Automatically attaches an active session or resumes a persisted session; never creates one. On queue-capable Drift peers the prompt is queued without interrupting the target. notify defaults to true, which only queues the prompt and returns request_id: the peer's reply is NOT returned to you. Set notify=false whenever you need the response; the call waits until the peer finishes. Older peers require explicit notify=false. Peer-origin turns must use notify=true to avoid circular waits, so they receive no reply. Use prompt for local sessions. Never pass credentials."
 }
 
 pub fn agent_prompt_tool_schema() -> serde_json::Value {
@@ -1018,7 +1018,7 @@ pub fn agent_prompt_tool_schema() -> serde_json::Value {
             "agent_key":{"type":"string"},
             "session_id":{"type":"string"},
             "prompt":{"type":"string"},
-            "notify":{"type":"boolean","default":true,"description":"Return after acknowledged queue acceptance instead of waiting for completion. Requires a queue-capable Drift peer when true."}
+            "notify":{"type":"boolean","default":true,"description":"True (default) only queues the prompt; the peer's reply is not returned. Set false to wait for and receive the reply. True requires a queue-capable Drift peer."}
         },
         "required":["agent_key","session_id","prompt"],
         "additionalProperties":false
