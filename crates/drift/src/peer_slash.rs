@@ -16,6 +16,7 @@ pub enum PeerCommand {
         auth: String,
         tls: Option<bool>,
         description: Option<String>,
+        proxy: Option<String>,
     },
     Reopen(String),
     Close(String),
@@ -30,7 +31,7 @@ pub enum PeerCommand {
     Leave,
 }
 
-pub const USAGE: &str = "Usage: /peer list | /peer allowed | /peer allow [sid] | /peer deny [sid] | /peer open <address> <port> <auth> [--tls|--no-tls] [--description <label>] | /peer open <key> | /peer close <key> | /peer <key> list [--active|--running] [--cwd <path>] | /peer <key> new <cwd> | /peer <key> <attach|detach|resume|load|enter|abort|cancel|close|delete> <sid> | /peer <key> send <sid> [--notify] <message> | /peer leave";
+pub const USAGE: &str = "Usage: /peer list | /peer allowed | /peer allow [sid] | /peer deny [sid] | /peer open <address> <port> <auth> [--tls|--no-tls] [--description <label>] [--proxy <url>] | /peer open <key> | /peer close <key> | /peer <key> list [--active|--running] [--cwd <path>] | /peer <key> new <cwd> | /peer <key> <attach|detach|resume|load|enter|abort|cancel|close|delete> <sid> | /peer <key> send <sid> [--notify] <message> | /peer leave";
 
 fn split_word(s: &str) -> (&str, &str) {
     let s = s.trim_start();
@@ -67,6 +68,7 @@ pub fn parse(args: &str) -> Result<PeerCommand, String> {
                     }
                     let mut tls = None;
                     let mut description = None;
+                    let mut proxy = None;
                     let mut opts = options.iter();
                     while let Some(opt) = opts.next() {
                         match opt.as_str() {
@@ -74,6 +76,9 @@ pub fn parse(args: &str) -> Result<PeerCommand, String> {
                             "--no-tls" if tls.is_none() => tls = Some(false),
                             "--description" if description.is_none() => {
                                 description = Some(opts.next().ok_or_else(usage)?.clone())
+                            }
+                            "--proxy" if proxy.is_none() => {
+                                proxy = Some(opts.next().ok_or_else(usage)?.clone())
                             }
                             _ => return Err(usage()),
                         }
@@ -84,6 +89,7 @@ pub fn parse(args: &str) -> Result<PeerCommand, String> {
                         auth: auth.clone(),
                         tls,
                         description,
+                        proxy,
                     })
                 }
                 _ => Err(usage()),
@@ -196,9 +202,9 @@ pub async fn execute(
     match command {
         PeerCommand::List => conn::list_peers().await,
         PeerCommand::Shared | PeerCommand::Share { .. } => Err("Sharing requires local session context".into()),
-        PeerCommand::Open { address, port, auth, tls, description } => {
+        PeerCommand::Open { address, port, auth, tls, description, proxy } => {
             let auth = crate::agent_peers::PeerAuth::parse(&auth).ok_or("invalid auth")?;
-            conn::open_peer(local_session, crate::agent_peers::PeerDraft { address, port, auth, tls, description }, prompter).await
+            conn::open_peer(local_session, crate::agent_peers::PeerDraft { address, port, auth, tls, description, proxy }, prompter).await
         }
         PeerCommand::Reopen(key) => conn::reopen_peer(local_session, &key, prompter).await,
         PeerCommand::Close(key) => conn::close_peer(&key).await,
@@ -357,13 +363,14 @@ mod tests {
     #[test]
     fn open_reconnect_and_messages() {
         assert_eq!(parse("open a1").unwrap(), PeerCommand::Reopen("a1".into()));
-        let PeerCommand::Open { tls, description, .. } =
-            parse("open remote.test 443 github --tls --description 'test peer'").unwrap()
+        let PeerCommand::Open { tls, description, proxy, .. } =
+            parse("open remote.test 443 github --tls --description 'test peer' --proxy http://127.0.0.1:1080").unwrap()
         else {
             panic!()
         };
         assert_eq!(tls, Some(true));
         assert_eq!(description.as_deref(), Some("test peer"));
+        assert_eq!(proxy.as_deref(), Some("http://127.0.0.1:1080"));
         let PeerCommand::Session { args, .. } =
             parse("a1 send sid don't touch this\nsecond line").unwrap()
         else {
