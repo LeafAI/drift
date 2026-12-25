@@ -2,7 +2,7 @@ import { Button, Notice, PageAction, Section, WorkspaceShell } from "./Workspace
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { PlanItem, ProjectRecord, ProviderListResult, ScheduledTimer, WorkspaceInventory } from "../acp/client";
 import type { SessionSummary } from "../acp/types";
-import { groupDelegationsBySession } from "../diff/session-tables";
+import { groupDelegationsBySession, withLiveDelegations } from "../diff/session-tables";
 import type { ThemePreference } from "../lib/theme";
 import type { AppState } from "../store/model";
 import { DelegationsLifecyclePanel, type DelegationRecord, type DelegationStatus } from "./DelegationsLifecyclePanel";
@@ -243,14 +243,16 @@ export function WorkspacePage(props: Props) {
   };
   const delegations = useMemo(() => {
     const visible = new Set(app.sessions.map(s => s.id));
-    return [...groupDelegationsBySession(Object.values(app.open)),
-      ...history.filter(g => visible.has(g.sessionId) && !app.open[g.sessionId])];
+    return withLiveDelegations([...groupDelegationsBySession(Object.values(app.open)),
+      ...history.filter(g => visible.has(g.sessionId) && !app.open[g.sessionId])], app.sessions);
   }, [app.open, app.sessions, history]);
   const delegationCount = delegations.reduce((n, group) => n + group.delegations.length, 0);
+  // Delegations are reached from the Delegations page, not the session lists.
+  const listed = app.sessions.filter((s) => !s.delegate);
   const runningCount = Object.values(app.open).filter((s) => s.busy).length;
-  const filtered = app.sessions.filter((s) => (sessionFilter === "all" || s.active) &&
+  const filtered = listed.filter((s) => (sessionFilter === "all" || s.active) &&
     `${s.title} ${s.cwd} ${s.id}`.toLowerCase().includes(search.toLowerCase()));
-  const projects = projectGroups(app.sessions);
+  const projects = projectGroups(listed);
   const timerCount = timerGroups.reduce((n, group) => n + group.timers.length, 0);
   const current = app.activeId ? app.open[app.activeId] : null;
   const cwd = app.sessions.find(s => s.id === app.activeId)?.cwd;
@@ -282,7 +284,7 @@ export function WorkspacePage(props: Props) {
         refreshInventory();
         await props.refreshSummary?.();
       }}
-      sessions={app.sessions}
+      sessions={listed}
       registeredProjects={props.registeredProjects ?? []}
       sessionGroups={projects}
       delegations={delegations}
@@ -295,9 +297,9 @@ export function WorkspacePage(props: Props) {
       onOpenSession={onOpenSession}
       onNewSession={onNewSession}
     />}
-    {page === "sessions" && <Section title="All sessions" note={`${app.sessions.length} total`}>
+    {page === "sessions" && <Section title="All sessions" note={`${listed.length} total`}>
       <SessionsPanel
-        sessions={app.sessions}
+        sessions={listed}
         activeId={app.activeId}
         onOpenSession={onOpenSession}
         onNewSession={onNewSession}
@@ -307,7 +309,7 @@ export function WorkspacePage(props: Props) {
     {page === "plan" && <PlanPanel sessions={Object.values(app.open)} getPlan={props.getPlan} onOpenSession={onOpenSession} />}
     {page === "scheduler" && <Section title="Scheduler management" note={`${timerCount} running`}>
       <SchedulerPanel
-        sessions={app.sessions}
+        sessions={listed}
         projects={props.registeredProjects}
         timersBySession={new Map(timerGroups.map((g) => [g.session.id, g.timers]))}
         loading={loading}
@@ -336,7 +338,7 @@ export function WorkspacePage(props: Props) {
     {page === "projects" && props.selectedProjectId ? (
       <ProjectDetailView
         project={(props.registeredProjects ?? []).find((p) => p.id === props.selectedProjectId) ?? null}
-        sessions={app.sessions}
+        sessions={listed}
         openIds={new Set(Object.keys(app.open))}
         loading={props.projectDetailLoading}
         error={props.projectDetailError}

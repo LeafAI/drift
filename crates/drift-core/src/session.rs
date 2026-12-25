@@ -163,6 +163,10 @@ pub struct Session {
     pub message_times: Vec<chrono::DateTime<chrono::Utc>>,
     #[serde(skip)]
     store: Option<Arc<SessionStore>>,
+    /// The session that spawned this one through `delegate`; `None` for a
+    /// top-level session. A delegation's lifetime is not tied to any client.
+    #[serde(skip)]
+    pub parent_id: Option<SessionId>,
     /// Running token usage totals for the session.
     #[serde(default)]
     pub token_usage: SessionTokenUsage,
@@ -219,6 +223,7 @@ impl Session {
             compactable: Vec::new(),
             message_times: Vec::new(),
             store: None,
+            parent_id: None,
             token_usage: SessionTokenUsage::default(),
             last_context_tokens: 0,
             plan: Vec::new(),
@@ -244,6 +249,7 @@ impl Session {
             compactable: Vec::new(),
             message_times: Vec::new(),
             store: None,
+            parent_id: None,
             token_usage: SessionTokenUsage::default(),
             last_context_tokens: 0,
             plan: Vec::new(),
@@ -564,6 +570,8 @@ impl SessionManager {
         name: String,
     ) -> Session {
         let mut session = Session::with_id(id.to_string(), name);
+        // Set before the session is published, so no listing can see it unmarked.
+        session.parent_id = Some(parent_id.clone());
 
         let parent_session_dir = {
             let sessions = self.sessions.read().await;
@@ -638,6 +646,12 @@ impl SessionManager {
     pub async fn get_session(&self, id: &SessionId) -> Result<Session, CoreError> {
         let sessions = self.sessions.read().await;
         sessions.get(id).cloned().ok_or_else(|| CoreError::SessionNotFound(id.0.clone()))
+    }
+
+    /// IDs of the in-memory sessions that are `delegate` sub-sessions.
+    pub async fn delegation_session_ids(&self) -> std::collections::HashSet<SessionId> {
+        let sessions = self.sessions.read().await;
+        sessions.values().filter(|s| s.parent_id.is_some()).map(|s| s.id.clone()).collect()
     }
 
     pub async fn list_sessions(&self) -> Vec<Session> {
@@ -1633,6 +1647,10 @@ impl SessionManager {
             compactable,
             message_times,
             store: Some(Arc::new(store)),
+            parent_id: metadata
+                .project_name
+                .strip_suffix("/delegations")
+                .map(|parent| SessionId(parent.to_string())),
             // Token totals are not persisted; a restored session re-accumulates from zero.
             token_usage: SessionTokenUsage::default(),
             last_context_tokens: 0,
@@ -2208,6 +2226,19 @@ impl SessionManager {
     pub async fn list_delegations(&self, parent_id: &SessionId) -> Vec<DelegationInfo> {
         let delegations = self.delegations.read().await;
         delegations.get(parent_id).cloned().unwrap_or_default()
+    }
+
+    /// Every recorded delegation keyed by its sub-session, with its parent.
+    pub async fn delegations_by_sub_session(
+        &self,
+    ) -> HashMap<SessionId, (SessionId, DelegationInfo)> {
+        let delegations = self.delegations.read().await;
+        delegations
+            .iter()
+            .flat_map(|(parent, list)| {
+                list.iter().map(|d| (d.sub_session_id.clone(), (parent.clone(), d.clone())))
+            })
+            .collect()
     }
 
     /// Counts what is still running across **every** session, for a process that must decide
@@ -4232,6 +4263,19 @@ steps:
         assert!(session.store.is_none());
         // Still tracked in memory even without persistence.
         assert!(mgr.session_exists(&session.id).await);
+    }
+
+    #[tokio::test]
+    async fn only_delegation_sessions_are_reported_as_delegations() {
+        let mgr = SessionManager::new();
+        let parent = mgr.create_session("parent".to_string()).await;
+        let sub =
+            mgr.create_delegation_session(&parent.id, "sub-1", "Delegation".to_string()).await;
+
+        let ids = mgr.delegation_session_ids().await;
+
+        assert!(ids.contains(&sub.id));
+        assert!(!ids.contains(&parent.id));
     }
 
     #[tokio::test]

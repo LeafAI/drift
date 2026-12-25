@@ -29,6 +29,10 @@ export interface SessionSummary {
   readonly active?: boolean;
   /** Server-owned work, including queued prompts from a previous socket. */
   readonly running?: boolean;
+  /** A `delegate` sub-session (`_meta.delegate`): opened only on request, never closed by a tab. */
+  readonly delegate?: boolean;
+  /** Live state of a delegation (`_meta.delegation`). */
+  readonly delegation?: { readonly parentSessionId: string; readonly status: string; readonly prompt: string };
 }
 
 export function parseSessionList(result: unknown): SessionSummary[] {
@@ -46,6 +50,12 @@ export function parseSessionList(result: unknown): SessionSummary[] {
       updatedAt: str(raw.updatedAt) ?? "",
       ...(active !== undefined && { active }),
       ...(isRecord(raw._meta) && typeof raw._meta.running === "boolean" && { running: raw._meta.running }),
+      ...(isRecord(raw._meta) && raw._meta.delegate === true && { delegate: true }),
+      ...(isRecord(raw._meta) && isRecord(raw._meta.delegation) && { delegation: {
+        parentSessionId: str(raw._meta.delegation.parentSessionId) ?? "",
+        status: str(raw._meta.delegation.status) ?? "unknown",
+        prompt: str(raw._meta.delegation.prompt) ?? "",
+      } }),
     });
   }
   return out;

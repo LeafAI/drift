@@ -566,7 +566,7 @@ export class Controller {
         // A reconnect can miss the beginning of a streamed answer. Replay once
         // at idle to recover the full transcript without submitting another prompt.
         const finished = s.running === false && app.open[s.id]?.busy && !local;
-        if ((s.active && !app.open[s.id]) || reconnect || (finished && s.active)) {
+        if ((s.active && !s.delegate && !app.open[s.id]) || reconnect || (finished && s.active)) {
           void this.load(s.id, { activate: false, activeOnly: s.active === true });
         }
         if (!local && s.running !== undefined && this.store.get().app.open[s.id]?.busy !== s.running) {
@@ -784,6 +784,8 @@ export class Controller {
     this.loadingSessions.delete(id);
     this.reconnectTabs.delete(id);
     if (!this.client || this.closingSessions.has(id)) return;
+    // A delegation keeps running in the background; only its tab goes away.
+    if (this.store.get().app.sessions.some(s => s.id === id && s.delegate)) return;
     this.closingSessions.add(id);
     void this.guarded(async (client) => {
       try {

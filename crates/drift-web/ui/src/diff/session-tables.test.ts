@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { groupDelegationsBySession } from "./session-tables";
+import { groupDelegationsBySession, withLiveDelegations } from "./session-tables";
 import { newSession, type SessionState } from "../store/model";
 
 function session(id: string, title: string, records: { id: string; title: string; status: "completed" | "in_progress" | "failed"; target?: string }[]): SessionState {
@@ -43,5 +43,27 @@ describe("groupDelegationsBySession", () => {
     }]);
     expect(groups[0]?.delegations[0]?.targetSessionId).toBe("parent-1-1");
     expect(groups[0]?.delegations[0]?.prompt).toContain("Review the release workflow");
+  });
+});
+
+describe("withLiveDelegations", () => {
+  const groups = [{ sessionId: "p", sessionTitle: "Parent", delegations: [
+    { id: "c1", title: "delegate", status: "completed", targetSessionId: "p-1" },
+    { id: "c2", title: "delegate", status: "completed", targetSessionId: "p-2" },
+  ] }];
+  const session = (id: string, parentSessionId: string, status: string) => ({
+    id, title: "Delegation", cwd: "/tmp", updatedAt: "", delegate: true,
+    delegation: { parentSessionId, status, prompt: "task" },
+  });
+
+  test("a started call takes the delegation state, and is unknown without one", () => {
+    const [group] = withLiveDelegations(groups, [session("p-1", "p", "running")]);
+    expect(group!.delegations.map(row => row.status)).toEqual(["running", "unknown"]);
+  });
+
+  test("lists a running delegation whose parent transcript is not loaded", () => {
+    const out = withLiveDelegations([], [session("q-1", "q", "running")]);
+    expect(out).toHaveLength(1);
+    expect(out[0]!.delegations[0]).toMatchObject({ targetSessionId: "q-1", status: "running" });
   });
 });
