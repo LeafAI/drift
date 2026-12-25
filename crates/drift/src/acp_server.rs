@@ -997,12 +997,17 @@ fn extract_media_from_prompt(blocks: &[ContentBlock]) -> Vec<aisdk::core::messag
         .collect()
 }
 
-/// Builds a compact project layout tree of the current directory for the
-/// system prompt, so the LLM knows the file structure without probing.
-pub(crate) fn project_layout() -> String {
-    let cwd = std::env::current_dir().unwrap_or_default();
+/// Builds a compact project layout tree of `dir` for the system prompt, so
+/// the LLM knows the file structure without probing.
+///
+/// `dir` must be the *session's* working directory, never the agent
+/// process's `std::env::current_dir()`: one resident process serves
+/// sessions opened on different projects, and a layout taken from the
+/// process cwd would describe whichever directory the server happened to
+/// start in. See [`session_project_layout`].
+pub(crate) fn project_layout(dir: &std::path::Path) -> String {
     let mut lines = vec!["<project_layout>".to_string()];
-    if let Ok(entries) = std::fs::read_dir(&cwd) {
+    if let Ok(entries) = std::fs::read_dir(dir) {
         let mut dirs: Vec<_> = entries.filter_map(|e| e.ok()).collect();
         dirs.sort_by_key(|e| e.file_name());
         for entry in dirs {
@@ -1016,6 +1021,19 @@ pub(crate) fn project_layout() -> String {
     }
     lines.push("</project_layout>".to_string());
     lines.join("\n")
+}
+
+/// [`project_layout`] for `session_id`'s own working directory, falling
+/// back to the process cwd only when the session has none recorded (a
+/// session restored from a pre-cwd `metadata.json`, or a unit-test
+/// session created without one).
+pub(crate) async fn session_project_layout(
+    state: &ServerState,
+    session_id: &DriftSessionId,
+) -> String {
+    let session_cwd = state.session_manager.get_session(session_id).await.ok().and_then(|s| s.cwd);
+    let dir = session_cwd.unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+    project_layout(&dir)
 }
 
 /// Creates a Text ContentBlock from a string.
@@ -3421,7 +3439,8 @@ impl AcpServer {
         // override, so locking it here would contend with another
         // session's already-running turn for no reason: this handler
         // doesn't generate anything itself.
-        let mut full_system_prompt = Self::build_default_system_prompt(&state).await;
+        let mut full_system_prompt =
+            Self::build_default_system_prompt(&state, &DriftSessionId(session.id.0.clone())).await;
         if let Some(ref cfg) = project_config
             && let Some(ref instructions) = cfg.instructions
             && !instructions.trim().is_empty()
@@ -3604,9 +3623,16 @@ impl AcpServer {
     /// [`Self::handle_set_config_option`]), so clearing a custom override
     /// restores exactly what a fresh `session/new` would have produced,
     /// not an empty string.
-    async fn build_default_system_prompt(state: &ServerState) -> String {
+    ///
+    /// The project layout is the *session's* working directory
+    /// (see [`session_project_layout`]), so the session must already exist
+    /// in the manager when this is called.
+    async fn build_default_system_prompt(
+        state: &ServerState,
+        session_id: &DriftSessionId,
+    ) -> String {
         let memory_text = state.memory.as_layered_prompt().await;
-        let layout = project_layout();
+        let layout = session_project_layout(state, session_id).await;
         format!(
             "{}\n\n{layout}{}",
             state.base_system_prompt(),
@@ -4643,7 +4669,7 @@ impl AcpServer {
                     "Reverting session {} to the built-in system prompt (blank value)",
                     session_id.0
                 );
-                Self::build_default_system_prompt(&state).await
+                Self::build_default_system_prompt(&state, &session_id).await
             } else {
                 info!("Switching system prompt for session {} via set_config_option", session_id.0);
                 value
@@ -5084,7 +5110,7 @@ impl AcpServer {
                 // same mutex an already-running turn holds locked for its
                 // entire LLM HTTP round-trip -- visibly stalling a command
                 // that was never going to touch the provider at all.
-                let layout = project_layout();
+                let layout = session_project_layout(&state, &session_id).await;
                 let full = format!("{}\n\n{layout}", state.base_system_prompt());
                 state
                     .session_manager
@@ -7009,7 +7035,7 @@ impl AcpServer {
                 // delegation's sub-session is a real session too and must
                 // not skip it just because it's created programmatically
                 // rather than via `session/new`.
-                let default_system_prompt = Self::build_default_system_prompt(state).await;
+                let default_system_prompt = Self::build_default_system_prompt(state, &sub_id).await;
                 if let Err(e) = state
                     .session_manager
                     .add_message(&sub_id, Message::System(default_system_prompt.as_str().into()))
@@ -13556,11 +13582,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn project_layout_follows_each_sessions_own_cwd_not_the_process_cwd() {
+        let state = tests_support::state();
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        std::fs::write(a.path().join("only-in-a.rs"), "").unwrap();
+        std::fs::create_dir(b.path().join("only-in-b")).unwrap();
+
+        let sa = state.session_manager.create_session_for_cwd("a".into(), a.path().into()).await;
+        let sb = state.session_manager.create_session_for_cwd("b".into(), b.path().into()).await;
+
+        let la = session_project_layout(&state, &sa.id).await;
+        let lb = session_project_layout(&state, &sb.id).await;
+        assert!(la.contains("📄 only-in-a.rs") && !la.contains("only-in-b"), "{la}");
+        assert!(lb.contains("📁 only-in-b") && !lb.contains("only-in-a"), "{lb}");
+
+        // A session the manager does not know falls back to the process cwd
+        // rather than failing, so prompt construction never errors.
+        let unknown = session_project_layout(&state, &DriftSessionId("nope".into())).await;
+        assert!(unknown.starts_with("<project_layout>") && unknown.ends_with("</project_layout>"));
+    }
+
+    #[tokio::test]
     async fn a_new_sessions_system_message_carries_the_guidance_once_when_the_tool_is_on() {
         let state = state_with_code_mode(None);
-        let prompt = AcpServer::build_default_system_prompt(&state).await;
+        let sid = DriftSessionId("no-such-session".into());
+        let prompt = AcpServer::build_default_system_prompt(&state, &sid).await;
         assert_eq!(prompt.matches("## Batching tool calls").count(), 1, "{prompt}");
-        let off = AcpServer::build_default_system_prompt(&state_with_code_mode(Some(false))).await;
+        let off =
+            AcpServer::build_default_system_prompt(&state_with_code_mode(Some(false)), &sid).await;
         assert!(!off.contains("code_exec"), "{off}");
     }
 
@@ -14934,7 +14984,8 @@ steps:
             config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
 
-        let default_prompt = AcpServer::build_default_system_prompt(&state).await;
+        let default_prompt =
+            AcpServer::build_default_system_prompt(&state, &DriftSessionId("none".into())).await;
         assert!(default_prompt.contains("BUILTIN-BASE-PROMPT"));
         assert!(!default_prompt.trim().is_empty());
 

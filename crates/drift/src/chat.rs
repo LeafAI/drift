@@ -173,7 +173,7 @@ pub(crate) async fn run_chat(args: AcpArgs) -> Result<(), Box<dyn Error>> {
         .unwrap_or(false);
     if !has_system {
         let memory_text = state.memory.as_layered_prompt().await;
-        let layout = crate::acp_server::project_layout();
+        let layout = crate::acp_server::session_project_layout(&state, &session_id).await;
         let full_system_prompt = if memory_text.is_empty() {
             format!("{}\n\n{layout}", state.base_system_prompt())
         } else {
