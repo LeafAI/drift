@@ -11,10 +11,18 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import queue
+import signal
 import subprocess
 import sys
+import threading
 import time
 from typing import Any
+
+
+# The x86_64 build was seen to die with SIGSEGV in about 3% of launches under
+# qemu user emulation (Docker on Apple Silicon); cause not yet known.
+MAX_STARTUP_RESTARTS = 3
 
 
 def send_rpc(proc: subprocess.Popen, msg_id: int, method: str, params: dict[str, Any]) -> None:
@@ -50,6 +58,7 @@ class Metrics:
         self.tool_calls_by_name: dict[str, int] = {}
         self.tool_failures = 0
         self.permission_requests = 0
+        self.startup_restarts = 0
         self.started = time.monotonic()
         self.ok = False
         self.error: str | None = None
@@ -68,6 +77,7 @@ class Metrics:
             "tool_failures": self.tool_failures,
             "tool_calls_by_name": dict(sorted(self.tool_calls_by_name.items())),
             "permission_requests": self.permission_requests,
+            "startup_restarts": self.startup_restarts,
         }
 
     def record_update(self, update: dict[str, Any]) -> None:
@@ -117,13 +127,27 @@ def main() -> int:
     parser.add_argument("--events-out", default=None, help="Optional path to save raw ACP JSONL events")
     parser.add_argument("--metrics-out", default=None, help="Optional path to save the JSON metrics summary")
     parser.add_argument("--timeout", type=float, default=float(os.environ.get("DRIFT_TURN_TIMEOUT", "900")))
+    parser.add_argument("--agent-home", default=None, help="HOME for drift itself (its config lives in <home>/.drift)")
     parser.add_argument("--no-session-persistence", action="store_true", default=True)
     args = parser.parse_args()
 
+    for restarts in range(MAX_STARTUP_RESTARTS + 1):
+        metrics, final, crashed_at_startup = run_turn(args)
+        metrics.startup_restarts = restarts
+        if not crashed_at_startup:
+            break
+    return report(args, metrics, final)
+
+
+def run_turn(args: argparse.Namespace) -> tuple[Metrics, str, bool]:
+    """Runs the prompt once. The last value says drift was killed by a signal
+    before a session existed, so nothing had been attempted yet."""
     metrics = Metrics()
     proc = subprocess.Popen(
         build_argv(args),
         cwd=args.cwd,
+        env={**os.environ, "HOME": args.agent_home} if args.agent_home else None,
+        start_new_session=True,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=sys.stderr,
@@ -135,12 +159,29 @@ def main() -> int:
     events = open(args.events_out, "w", encoding="utf-8") if args.events_out else None
     deadline = time.monotonic() + args.timeout
 
+    # A blocking readline() cannot be interrupted by a deadline, so a hung agent
+    # would never time out. A reader thread feeds a queue that can.
+    incoming: queue.Queue[str | None] = queue.Queue()
+
+    def pump() -> None:
+        for line in proc.stdout:
+            incoming.put(line)
+        incoming.put(None)
+
+    threading.Thread(target=pump, daemon=True).start()
+
     def read_msg() -> dict[str, Any]:
         while True:
-            if time.monotonic() > deadline:
-                raise RuntimeError(f"turn timed out after {args.timeout}s")
-            line = proc.stdout.readline()
-            if not line:
+            try:
+                line = incoming.get(timeout=max(0.0, deadline - time.monotonic()))
+            except queue.Empty:
+                raise RuntimeError(f"turn timed out after {args.timeout}s") from None
+            if line is None:
+                # stdout closes slightly before the process can be reaped.
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
                 raise RuntimeError(f"drift acp exited unexpectedly (code={proc.poll()})")
             line = line.strip()
             if not line:
@@ -183,6 +224,8 @@ def main() -> int:
             send_response(proc, msg["id"], {})
 
     chunks: list[str] = []
+    session_id = None
+    exit_code = None
     try:
         call(1, "initialize", {"protocolVersion": 1, "clientCapabilities": {"fs": {"readTextFile": False, "writeTextFile": False}}})
         session = call(2, "session/new", {"cwd": args.cwd, "mcpServers": []})
@@ -193,6 +236,18 @@ def main() -> int:
         metrics.ok = True
     except Exception as exc:  # noqa: BLE001 - report every failure uniformly
         metrics.error = str(exc)
+        exit_code = proc.poll()
+        if session_id and proc.poll() is None:
+            # Commands run in process groups of their own, so killing drift would
+            # leave them behind (holding a package lock, say) while the verifier
+            # runs. Cancelling the turn makes drift stop them itself.
+            try:
+                cancel = {"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": session_id}}
+                proc.stdin.write(json.dumps(cancel) + "\n")
+                proc.stdin.flush()
+                time.sleep(3)
+            except OSError:
+                pass
     finally:
         if events:
             events.close()
@@ -202,9 +257,18 @@ def main() -> int:
             proc.terminate()
             proc.wait(timeout=10)
         except subprocess.TimeoutExpired:
-            proc.kill()
+            pass
+        # Commands the agent left running would hold our output pipes open.
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
 
-    final = "".join(chunks).strip()
+    crashed_at_startup = session_id is None and exit_code is not None and exit_code < 0
+    return metrics, "".join(chunks).strip(), crashed_at_startup
+
+
+def report(args: argparse.Namespace, metrics: Metrics, final: str) -> int:
     if final:
         print(final)
     summary = metrics.as_dict()
