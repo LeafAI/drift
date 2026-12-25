@@ -3,6 +3,7 @@ import type { SessionUpdate } from "../acp/types";
 import {
   addLocalUserMessage, applyToSession, applyUpdate, beginReplay, emptyApp, endReplay, newSession,
   activateSession, closeTab, openSession, removeSession, setBusy, setModes, setSessionList,
+  prependHistory, setHistory, setHistoryLoading, type AppState, type SessionState,
 } from "./model";
 
 const T = 1000;
@@ -259,5 +260,140 @@ describe("sidebar and local actions", () => {
     app = closeTab(app, "a");
     expect(app.openOrder).toEqual([]);
     expect(app.activeId).toBeNull();
+  });
+});
+
+describe("paging back through history", () => {
+  const CURSOR = { index: 7, ts: "2026-01-01T00:00:07Z", digest: "d7" };
+  const OLDER = { index: 3, ts: "2026-01-01T00:00:03Z", digest: "d3" };
+  const user = (text: string): SessionUpdate => ({ kind: "user_chunk", text });
+  const thought = (text: string): SessionUpdate => ({ kind: "thought_chunk", text });
+
+  /** An open session `s` showing `updates`, as if they had just been replayed. */
+  const showing = (updates: SessionUpdate[], position: { hasMore: boolean; cursor: typeof CURSOR | null } | null = { hasMore: true, cursor: CURSOR }): AppState => {
+    let app = setHistory(beginReplay(emptyApp, "s"), "s", position);
+    for (const u of updates) app = applyToSession(app, "s", u, T);
+    return endReplay(app, "s");
+  };
+  /** What a transcript looks like, leaving out what legitimately differs between two ways of loading it. */
+  const shape = (s: SessionState) => ({
+    items: s.items.map(({ key: _key, ...rest }) => rest),
+    tools: Object.fromEntries(Object.entries(s.tools).map(([id, { startedAt: _at, ...rest }]) => [id, rest])),
+  });
+
+  // A conversation with every kind of seam a page boundary can fall on.
+  const CONVERSATION: SessionUpdate[] = [
+    user("first"), thought("hmm "), chunk("one "), chunk("two"),
+    call("c1"), done("c1", { rawOutput: "r1" }), chunk("after tool"),
+    user("second "), user("continued"), thought("t"), chunk("reply"),
+    call("c2"), call("c3"), done("c2"), done("c3"), chunk("end"),
+  ];
+
+  test("wherever the pages are cut, paging to the start gives what a full replay gives", () => {
+    const whole = shape(showing(CONVERSATION, null).open["s"]!);
+    for (let first = 0; first <= CONVERSATION.length; first++) {
+      for (let second = first; second <= CONVERSATION.length; second++) {
+        // Newest part replayed, then two older pages put in front, oldest last.
+        let app = showing(CONVERSATION.slice(second));
+        app = prependHistory(app, "s", CONVERSATION.slice(first, second), { hasMore: true, cursor: OLDER }, T);
+        app = prependHistory(app, "s", CONVERSATION.slice(0, first), { hasMore: false, cursor: null }, T);
+        expect(shape(app.open["s"]!)).toEqual(whole);
+      }
+    }
+  });
+
+  test("older items get keys of their own, and what was shown keeps its keys", () => {
+    const before = showing([user("new"), chunk("answer"), call("c9")]);
+    const shown = before.open["s"]!.items.map((i) => i.key);
+    let app = prependHistory(before, "s", [user("old"), chunk("older answer"), call("c1")], { hasMore: true, cursor: OLDER }, T);
+    app = prependHistory(app, "s", [user("oldest"), call("c0")], { hasMore: false, cursor: null }, T);
+    const keys = app.open["s"]!.items.map((i) => i.key);
+    expect(new Set(keys).size).toBe(keys.length);
+    expect(keys.slice(-shown.length)).toEqual(shown);
+    // Live output after paging still gets fresh keys.
+    const live = applyToSession(app, "s", user("later"), T).open["s"]!.items.map((i) => i.key);
+    expect(new Set(live).size).toBe(live.length);
+  });
+
+  test("a message split across the seam stays one item, under the key it was shown with", () => {
+    const before = showing([chunk("second half"), user("next")]);
+    const key = before.open["s"]!.items[0]!.key;
+    const app = prependHistory(before, "s", [user("q"), thought("why "), chunk("first half, ")], { hasMore: false, cursor: null }, T);
+    const items = app.open["s"]!.items;
+    expect(items.map((i) => i.kind)).toEqual(["user", "assistant", "user"]);
+    expect(items[1]).toMatchObject({ key, text: "first half, second half", thought: "why " });
+  });
+
+  test("the position moves to the page's own, and the request is no longer in flight", () => {
+    const loading = setHistoryLoading(showing([chunk("x")]), "s", true);
+    expect(loading.open["s"]!.history).toMatchObject({ loading: true, hasMore: true, cursor: CURSOR });
+    const app = prependHistory(loading, "s", [user("old")], { hasMore: true, cursor: OLDER }, T);
+    expect(app.open["s"]!.history).toMatchObject({ loading: false, hasMore: true, cursor: OLDER });
+    const done = prependHistory(app, "s", [user("oldest")], { hasMore: false, cursor: null }, T);
+    expect(done.open["s"]!.history).toMatchObject({ hasMore: false, cursor: null });
+  });
+
+  test("a call already on screen is not listed twice, and keeps the outcome it was shown with", () => {
+    const before = showing([call("c1"), done("c1", { rawOutput: "final" })]);
+    const app = prependHistory(before, "s", [user("go"), call("c1")], { hasMore: false, cursor: null }, T);
+    const s = app.open["s"]!;
+    expect(s.items.map((i) => i.kind)).toEqual(["user", "tool"]);
+    expect(s.tools["c1"]).toMatchObject({ status: "completed", output: "final", input: { path: "/p" } });
+  });
+
+  test("a call whose start is on the older page moves there, taking its row and what was learnt since", () => {
+    // Only the result had been seen, so the call was listed where the result came, under defaults.
+    const before = showing([chunk("working "), done("c1", { rawOutput: "final" }), chunk("on it")]);
+    const row = before.open["s"]!.items.find((i) => i.kind === "tool")!.key;
+    expect(before.open["s"]!.tools["c1"]).toMatchObject({ title: "c1", toolKind: "other" });
+
+    const app = prependHistory(before, "s", [user("go"), call("c1")], { hasMore: false, cursor: null }, T);
+    const s = app.open["s"]!;
+    // The text the row had split is one message again, as a replay from the start shows it.
+    expect(s.items.map((i) => (i.kind === "tool" ? `tool:${i.id}` : `${i.kind}:${i.text}`)))
+      .toEqual(["user:go", "tool:c1", "assistant:working on it"]);
+    expect(s.items[1]!.key).toBe(row);
+    expect(s.tools["c1"]).toMatchObject({ title: "file_edit", toolKind: "edit", status: "completed", output: "final", input: { path: "/p" } });
+    expect(shape(s)).toEqual(shape(showing([user("go"), call("c1"), chunk("working "), done("c1", { rawOutput: "final" }), chunk("on it")], null).open["s"]!));
+  });
+
+  test("two messages the user sent one after the other are not run together by paging", () => {
+    let app = showing([chunk("reply")]);
+    app = addLocalUserMessage(app, "s", "one");
+    app = addLocalUserMessage(app, "s", "two");
+    app = prependHistory(app, "s", [user("old")], { hasMore: false, cursor: null }, T);
+    expect(app.open["s"]!.items.map((i) => (i.kind === "tool" ? i.id : i.text))).toEqual(["old", "reply", "one", "two"]);
+  });
+
+  test("a failed request is remembered until the next one starts", () => {
+    const failed = setHistoryLoading(showing([chunk("x")]), "s", false, true);
+    expect(failed.open["s"]!.history).toMatchObject({ loading: false, failed: true });
+    const retried = setHistoryLoading(failed, "s", true);
+    expect(retried.open["s"]!.history!.failed).toBeUndefined();
+  });
+
+  test("a session loaded whole has no position, and ignores pages and loading marks", () => {
+    const whole = showing([chunk("x")], null);
+    expect(whole.open["s"]!.history).toBeUndefined();
+    expect(prependHistory(whole, "s", [user("stray")], { hasMore: false, cursor: null }, T)).toBe(whole);
+    expect(setHistoryLoading(whole, "s", true)).toBe(whole);
+    expect(setHistory(whole, "s", null)).toBe(whole);
+    expect(setHistory(emptyApp, "missing", { hasMore: true, cursor: CURSOR })).toBe(emptyApp);
+    expect(prependHistory(emptyApp, "missing", [], { hasMore: false, cursor: null }, T)).toBe(emptyApp);
+  });
+
+  test("loading a session again starts from a clean transcript and a clean position", () => {
+    const paged = prependHistory(showing([chunk("x")]), "s", [user("old")], { hasMore: true, cursor: OLDER }, T);
+    const again = beginReplay(paged, "s");
+    expect(again.open["s"]!.items).toHaveLength(0);
+    expect(again.open["s"]!.history).toBeUndefined();
+  });
+
+  test("paging never mutates the state it was given", () => {
+    const before = showing([chunk("x"), call("c1")]);
+    const frozen = JSON.stringify(before);
+    prependHistory(before, "s", [user("old"), call("c0")], { hasMore: false, cursor: null }, T);
+    setHistoryLoading(before, "s", true);
+    expect(JSON.stringify(before)).toBe(frozen);
   });
 });

@@ -652,7 +652,7 @@ fn handle_session_update(
 
 async fn find_session_cwd(state: &ServerState, session_id: &str) -> Option<String> {
     let sid = SessionId(session_id.to_string());
-    if let Ok(s) = state.session_manager.get_session(&sid).await
+    if let Ok(s) = state.session_manager.session_brief(&sid).await
         && let Some(cwd) = s.cwd
     {
         return Some(cwd.display().to_string());

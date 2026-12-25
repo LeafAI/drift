@@ -35,6 +35,10 @@
 //!
 //! Queue promotion adds two capability fields; progress notifications are opt-in.
 //!
+//! History paging adds one capability entry, `cc.leafai/sessionHistory`, to `initialize` in each
+//! scenario. Nothing else changed: a `session/load` that asks for no limit (as every scenario
+//! here does) replays the whole history, frame for frame as recorded.
+//!
 //! To re-record from a baseline binary:
 //! `DRIFT_GOLDEN_RECORD=1 DRIFT_GOLDEN_BIN=/path/to/old/drift cargo test -p drift --test default_wire_golden`
 

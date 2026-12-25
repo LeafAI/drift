@@ -179,6 +179,17 @@ button { cursor: pointer; }
 .msg.user { display: flex; justify-content: flex-end; }
 .bubble { background: var(--user); border: 1px solid var(--line); padding: 10px 14px; border-radius: 16px 16px 4px 16px; max-width: 80%; white-space: pre-wrap; overflow-wrap: anywhere; box-shadow: var(--shadow-sm); }
 .working { display: flex; align-items: center; gap: 10px; color: var(--muted); font-size: 13px; padding: 4px 0 12px; }
+/* The scroll position is kept by hand when older messages are put in front (Chat.tsx);
+   the browser's own anchoring would move it a second time. */
+.chat { overflow-anchor: none; }
+/* One height in every state (button, loading, failed): a change here would move the text the
+   reader is looking at when a page is asked for. */
+.older-history { flex-shrink: 0; box-sizing: border-box; display: flex; align-items: center; justify-content: center; gap: 10px; height: 40px; padding: 0 0 8px; color: var(--muted); font-size: 13px; white-space: nowrap; }
+.older-history button, .changes-partial button { padding: 3px 10px; border: 1px solid var(--line); border-radius: 7px; background: var(--elevated); color: var(--text); font-size: 12.5px; }
+.older-history button:hover, .changes-partial button:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
+.older-history .older-failed { color: var(--text); }
+.changes-partial { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 14px; border-bottom: 1px solid var(--line); color: var(--muted); font-size: 12.5px; }
+.changes-partial button:disabled { opacity: 0.6; }
 .working .stop { padding: 3px 10px; border: 1px solid var(--bad); border-radius: 999px; background: transparent; color: var(--bad); font-size: 12px; font-weight: 500; transition: background-color 0.15s, color 0.15s; }
 .working .stop:hover { background: var(--bad); color: #fff; }
 .working .stop:focus-visible { outline: 2px solid var(--bad); outline-offset: 2px; }

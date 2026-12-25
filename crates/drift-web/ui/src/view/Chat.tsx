@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { copyMessageAsPng, copyTextToClipboard } from "../lib/copy";
-import type { ChatItem, SessionState, ToolRecord } from "../store/model";
+import { anchoredScrollTop, cannotScroll, shouldLoadOlder } from "../lib/history-scroll";
+import type { ChatItem, HistoryState, SessionState, ToolRecord } from "../store/model";
 import { t } from "../strings";
 import { formatDuration, preview } from "./format";
 import { useNow } from "./hooks";
@@ -167,11 +168,49 @@ function MessageActions({ text, role }: { text: string; role: "user" | "assistan
   );
 }
 
-export function Chat({ session, onStop, onPromote, onRemoveQueued, connected = true }: { session: SessionState; onStop?: () => void; onPromote?: (requestId: string) => void; onRemoveQueued?: (requestId: string) => void; connected?: boolean }) {
+/**
+ * The top of a transcript whose older part is still on the server: says that it
+ * is being fetched, or offers to fetch it (the way in for a reader who does not
+ * scroll, and the way to retry after a failure).
+ */
+function OlderHistory({ history, onLoad }: { history: HistoryState; onLoad?: () => void }) {
+  if (!history.hasMore) return null;
+  if (history.loading) return <div className="older-history" role="status">{t.loadingOlder}</div>;
+  return (
+    <div className="older-history">
+      {history.failed && <span className="older-failed" role="alert">{t.loadOlderFailed}</span>}
+      {onLoad && <button type="button" onClick={onLoad}>{history.failed ? t.retry : t.loadOlder}</button>}
+    </div>
+  );
+}
+
+/** What is remembered of the transcript's layout between one render and the next. */
+interface Placement {
+  /** Changes exactly when a page of older messages is put in front. */
+  readonly page: number | undefined;
+  /** The first message or tool group shown, and where its bottom edge was. */
+  readonly first: HTMLElement | null;
+  readonly firstBottom: number;
+  readonly height: number;
+}
+
+function bottomOf(el: HTMLElement): number {
+  return el.offsetTop + el.offsetHeight;
+}
+
+function placementOf(box: HTMLElement, page: number | undefined): Placement {
+  const first = box.querySelector<HTMLElement>(":scope > .msg, :scope > details.tools");
+  return { page, first, firstBottom: first ? bottomOf(first) : 0, height: box.scrollHeight };
+}
+
+export function Chat({ session, onStop, onPromote, onRemoveQueued, onLoadOlder, connected = true }: { session: SessionState; onStop?: () => void; onPromote?: (requestId: string) => void; onRemoveQueued?: (requestId: string) => void; onLoadOlder?: () => void; connected?: boolean }) {
   const end = useRef<HTMLDivElement>(null);
   const stuck = useRef(true);
   const scroller = useRef<HTMLDivElement>(null);
   const [showScrollBottom, setShowScrollBottom] = useState(false);
+  // Where things were after the last render or scroll, to work out how much a page
+  // of older messages has just put above them.
+  const place = useRef<Placement>({ page: undefined, first: null, firstBottom: 0, height: 0 });
 
   // Reset scroll state when switching sessions.
   useEffect(() => {
@@ -179,9 +218,40 @@ export function Chat({ session, onStop, onPromote, onRemoveQueued, connected = t
     setShowScrollBottom(false);
   }, [session.id]);
 
+  const history = session.history;
+  const canLoadOlder = !!onLoadOlder && connected && !session.replaying && !!history?.hasMore && !history.loading && !history.failed;
+
+  // Before the browser paints: a page of older messages has just been put above
+  // what the reader was looking at, so move the scroll position down by its
+  // height. Without this the view jumps to the top of the new page.
+  const page = history?.nextKey;
+  useLayoutEffect(() => {
+    const box = scroller.current;
+    if (!box) return;
+    const was = place.current;
+    const prepended = was.page !== undefined && page !== undefined && page !== was.page;
+    if (prepended && !stuck.current) {
+      // The message that used to be first is the surest measure: nothing but the new
+      // page can move it. If it is gone (it was joined into a row of the new page),
+      // the growth of the whole transcript is the next best.
+      box.scrollTop = was.first?.isConnected
+        ? anchoredScrollTop(box.scrollTop, was.firstBottom, bottomOf(was.first))
+        : anchoredScrollTop(box.scrollTop, was.height, box.scrollHeight);
+    }
+    place.current = placementOf(box, page);
+  });
+
   // Follow new output, unless the user has scrolled up to read.
   useEffect(() => {
     if (stuck.current) end.current?.scrollIntoView({ block: "end" });
+  });
+
+  // A transcript too short to scroll gives no scroll event to ask for more with.
+  // (`canLoadOlder` is false while a request is under way or has failed, so this
+  // asks once per page and never retries by itself.)
+  useEffect(() => {
+    const box = scroller.current;
+    if (box && canLoadOlder && cannotScroll(box)) onLoadOlder?.();
   });
 
   const groups = groupItems(session.items);
@@ -196,8 +266,13 @@ export function Chat({ session, onStop, onPromote, onRemoveQueued, connected = t
           const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
           stuck.current = atBottom;
           setShowScrollBottom(!atBottom);
+          // Measured again here: rows the reader opened or closed since the last
+          // render have changed the heights without this component hearing of it.
+          place.current = placementOf(el, page);
+          if (canLoadOlder && shouldLoadOlder(el)) onLoadOlder?.();
         }}
       >
+      {history && !session.replaying && session.items.length > 0 && <OlderHistory history={history} onLoad={connected ? onLoadOlder : undefined} />}
       {session.replaying && session.items.length === 0 && <div className="hint">{t.loadingHistory}</div>}
       {!session.replaying && session.items.length === 0 && <div className="hint">{t.emptyChat}</div>}
       {groups.map((g) => {

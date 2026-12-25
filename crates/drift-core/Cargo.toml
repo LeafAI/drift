@@ -27,6 +27,8 @@ regex = "1"
 anyhow = "1"
 async-trait = "0.1"
 futures = "0.3"
+# Digest of a message, for history cursors. Already in every drift build.
+sha2 = "0.10"
 
 [dev-dependencies]
 tempfile = "3"

@@ -1329,3 +1329,116 @@ browser_test!(a_dialog_carrying_markup_in_its_text_shows_it_as_text, |chrome| {
     .await
     .unwrap();
 });
+
+/// Writes a saved session of `turns` question/answer pairs under `home`, as drift itself keeps
+/// one. Each message is a few lines tall, so a page of them is taller than the window.
+fn seed_long_session(home: &std::path::Path, id: &str, turns: usize) {
+    let dir = home.join(".drift/sessions/seeded").join(id);
+    std::fs::create_dir_all(&dir).unwrap();
+    let metadata = json!({
+        "id": id, "name": "Long history", "created_at": "2026-01-01T00:00:00+00:00",
+        "model": null, "status": "Active", "project_name": "seeded", "mode": null,
+        "config": {}, "cwd": home.to_str().unwrap(),
+    });
+    std::fs::write(dir.join("metadata.json"), metadata.to_string()).unwrap();
+    let filler = "The quick brown fox jumps over the lazy dog. ".repeat(6);
+    let mut messages = vec![json!({ "role": "system", "content": "be helpful" })];
+    for i in 0..turns {
+        messages.push(json!({ "role": "user", "content": format!("Q{i:03}. {filler}") }));
+        messages.push(json!({ "role": "assistant", "content": format!("A{i:03}. {filler}") }));
+    }
+    for (i, message) in messages.iter_mut().enumerate() {
+        message["compactable"] = json!(true);
+        message["ts"] = json!(format!("2026-01-01T00:{:02}:{:02}Z", i / 60, i % 60));
+    }
+    std::fs::write(dir.join("messages.json"), Value::Array(messages).to_string()).unwrap();
+}
+
+browser_test!(scrolling_back_loads_earlier_messages_and_keeps_the_readers_place, |chrome| {
+    let r = rig("Hello", &[]).await;
+    seed_long_session(r._home.path(), "longhistory", 150);
+    let url = format!("http://{}/app", r.addr);
+    tokio::task::spawn_blocking(move || {
+        let (browser, _profile) = launch(chrome);
+        let tab = open(&browser, &url);
+        let count = |selector: &str| {
+            js(&tab, &format!("document.querySelectorAll('{selector}').length")).as_u64().unwrap()
+        };
+        let page_has = |text: &str| {
+            let expr = format!(
+                "[...document.querySelectorAll('.msg')].some(m => m.textContent.includes('{text}'))"
+            );
+            js(&tab, &expr).as_bool().unwrap()
+        };
+
+        tab.wait_for_element("button.session[data-session='longhistory']").unwrap().click().unwrap();
+        wait_for(
+            &tab,
+            "the newest message",
+            "[...document.querySelectorAll('.msg')].some(m => m.textContent.includes('A149.'))",
+        );
+        wait_for(&tab, "the replay to end", "!!document.querySelector('textarea:not([disabled])')");
+        std::thread::sleep(Duration::from_millis(600));
+
+        // Only the end of the 300 messages was loaded, and the reader is at the bottom of it.
+        assert_eq!(count(".msg"), 32, "one page of the newest messages");
+        assert!(page_has("Q134.") && !page_has("A133."), "the page starts at its 32nd-newest message");
+        assert_eq!(count(".older-history button"), 1, "more can be asked for");
+        let at_bottom =
+            js(&tab, "(c => c.scrollHeight - c.scrollTop - c.clientHeight < 80)(document.querySelector('.chat'))");
+        assert_eq!(at_bottom, json!(true));
+
+        // Scroll up to just short of the top. In the same step, note where the first message is.
+        js(
+            &tab,
+            "(() => { const c = document.querySelector('.chat'); const first = c.querySelector('.msg'); \
+             first.setAttribute('data-probe', '1'); c.scrollTop = 150; \
+             window.__probeTop = first.getBoundingClientRect().top; })()",
+        );
+        wait_for(&tab, "the page before", "document.querySelectorAll('.msg').length > 32");
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(count(".msg"), 64, "one more page, put in front");
+        assert!(page_has("Q118.") && !page_has("A117."));
+
+        // The message the reader was looking at has not moved on the screen.
+        let moved = js(
+            &tab,
+            "Math.abs(document.querySelector('[data-probe]').getBoundingClientRect().top - window.__probeTop)",
+        );
+        assert!(moved.as_f64().unwrap() <= 2.0, "the first message jumped by {moved}px");
+        let scroll_top = js(&tab, "document.querySelector('.chat').scrollTop").as_f64().unwrap();
+        assert!(scroll_top > 1000.0, "the position moved down by the page's height: {scroll_top}");
+        let probe = js(&tab, "document.querySelector('[data-probe]').textContent");
+        assert!(probe.as_str().unwrap().contains("Q134."), "{probe}");
+
+        // The button does the same for a reader who does not scroll.
+        tab.find_element(".older-history button").unwrap().click().unwrap();
+        wait_for(&tab, "a third page", "document.querySelectorAll('.msg').length > 64");
+
+        // Back to the very beginning: every message once, in order, and nothing more to ask for.
+        for _ in 0..20 {
+            if count(".older-history") == 0 {
+                break;
+            }
+            let before = count(".msg");
+            js(&tab, "document.querySelector('.chat').scrollTop = 0");
+            let grew = format!(
+                "document.querySelectorAll('.msg').length > {before} || !document.querySelector('.older-history')"
+            );
+            wait_for(&tab, "the next page", &grew);
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(count(".older-history"), 0, "the beginning was reached");
+        assert_eq!(count(".msg.user"), 150);
+        assert_eq!(count(".msg.assistant"), 150);
+        let order = js(
+            &tab,
+            "[...document.querySelectorAll('.msg')].map(m => m.textContent.slice(0, 4)).join(',')",
+        );
+        let expected: Vec<String> =
+            (0..150).flat_map(|i| [format!("Q{i:03}"), format!("A{i:03}")]).collect();
+        assert_eq!(order.as_str().unwrap(), expected.join(","));
+    })
+    .await
+    .unwrap();
+});

@@ -189,7 +189,7 @@ Key modules: `acp_server.rs` (4,459 lines — ACP handlers, workflow execution, 
 |--------|---------|-------|
 | `initialize` | `handle_initialize` | Advertises agent capabilities: `load_session`, `SessionCapabilities` (list/resume/close) |
 | `session/new` | `handle_new_session` | Creates a session with workflow if loaded |
-| `session/load` | `handle_load_session` | Restores an *existing* session from disk/memory; returns an error for unknown IDs (does **not** create) |
+| `session/load` | `handle_load_session` | Restores an *existing* session from disk/memory; returns an error for unknown IDs (does **not** create). Replays the whole history, or with `_meta["cc.leafai/historyLimit"]` only its end; `_cc.leafai/session/history` pages back through the rest (see `docs/session-history.md`) |
 | `session/prompt` | `handle_prompt_request` | Main conversation loop — tool calling or workflow execution; trajectory recording; auto-save |
 | `session/list` | `handle_list_sessions` | Reads `metadata.json` for each persisted session |
 | `session/resume` | `handle_resume_session` | Shared `ensure_session()` path |

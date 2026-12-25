@@ -294,6 +294,7 @@ export function DiffPanel({
   onClose,
   onListDir,
   onReadFile,
+  onLoadAllHistory,
   resizer,
   exitFullscreenSignal,
   onFullscreenChange,
@@ -303,6 +304,8 @@ export function DiffPanel({
   onClose(): void;
   onListDir?: (path?: string) => Promise<ListDirResult>;
   onReadFile?: (path: string) => Promise<ReadFileResult>;
+  /** Fetches the rest of the conversation, when only its end is loaded. */
+  onLoadAllHistory?: () => void;
   resizer?: ReactNode;
   /** Bump to leave fullscreen from outside the panel. */
   exitFullscreenSignal?: number;
@@ -550,6 +553,18 @@ export function DiffPanel({
 
       {activeTab.kind === "changes" && (
         <>
+          {session.history?.hasMore && (
+            // The list below is built from the tool calls that are loaded. Say so,
+            // rather than present part of the session's changes as all of them.
+            <div className="changes-partial" role="note">
+              <span>{t.changesPartial}</span>
+              {onLoadAllHistory && (
+                <button type="button" disabled={session.history.loading} onClick={onLoadAllHistory}>
+                  {session.history.loading ? t.loadingOlder : t.loadAllHistory}
+                </button>
+              )}
+            </div>
+          )}
           {ledger.files.length === 0 && <div className="hint">{t.noChanges}</div>}
           {ledger.files.length > 0 && (
             <div className="cbody">
