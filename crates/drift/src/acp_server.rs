@@ -1892,9 +1892,40 @@ impl ToolResultSpill {
             );
             return result;
         }
+
+        // A result whose shape is known (command output, search hits) keeps
+        // its informative parts inline -- head and tail of a log, the first
+        // matches per file -- and is spilled only if still too big trimmed.
+        let mut trimmed = measured.clone();
+        if let Some(cut) =
+            crate::result_trim::trim(&result.name, &mut trimmed, self.max_inline_bytes)
+            && serde_json::to_string(&trimmed)
+                .map(|s| s.len() <= self.max_inline_bytes)
+                .unwrap_or(false)
+        {
+            let note = format!(
+                "[Output trimmed: {cut}. Full {} bytes saved to {}; read it with file_read \
+                 (start_line/end_line) or search it with file_search.]",
+                format_with_thousands_separators(byte_count),
+                path.display()
+            );
+            let content = match (trimmed, media) {
+                (serde_json::Value::Object(mut obj), media) => {
+                    obj.insert("note".into(), serde_json::Value::String(note));
+                    if let Some(media) = media {
+                        obj.insert("media".into(), media);
+                    }
+                    serde_json::Value::Object(obj)
+                }
+                (other, _) => other,
+            };
+            return ToolResult { content, ..result };
+        }
+
         let pointer = format!(
             "[Tool output too large: {} bytes — saved to {}]\n\
-             Use file_read with offset/limit or file_grep to inspect specific parts of this file.",
+             Read a line range of it with file_read (start_line/end_line) or search it with \
+             file_search to inspect specific parts.",
             format_with_thousands_separators(byte_count),
             path.display()
         );
@@ -17881,6 +17912,49 @@ steps:
         assert!(text.contains(&saved.display().to_string()), "got: {text}");
         assert!(text.contains("file_read"), "pointer tells the agent how to read it back");
         assert_eq!(std::fs::read_to_string(&saved).unwrap(), "x".repeat(20_000));
+    }
+
+    #[test]
+    fn an_oversized_command_output_keeps_its_head_and_tail_inline_and_saves_the_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let outputs = dir.path().join("outputs");
+        let spill = spill_policy(&outputs, 16 * 1024);
+        let log = (1..=5000).map(|i| format!("compiling thing {i}")).collect::<Vec<_>>().join("\n");
+        let result = ToolResult {
+            name: "shell_exec".into(),
+            content: json!({"stdout": log.clone(), "stderr": "error[E0308]: mismatched types", "exit_code": 1}),
+            is_error: false,
+            id: Some("sh-1".into()),
+        };
+        let out = spill.apply(result);
+        let obj = out.content.as_object().expect("trimmed result keeps its shape");
+        let stdout = obj["stdout"].as_str().unwrap();
+        assert!(stdout.starts_with("compiling thing 1\n"), "{stdout}");
+        assert!(stdout.ends_with("compiling thing 5000"), "{stdout}");
+        assert!(stdout.contains("lines omitted"));
+        assert_eq!(obj["stderr"], "error[E0308]: mismatched types", "short stream untouched");
+        assert_eq!(obj["exit_code"], 1);
+        let note = obj["note"].as_str().unwrap();
+        assert!(note.contains("Output trimmed") && note.contains("start_line/end_line"), "{note}");
+        assert!(serde_json::to_string(&out.content).unwrap().len() <= 16 * 1024);
+        let saved = std::fs::read_to_string(outputs.join("call_sh-1.log")).unwrap();
+        assert!(saved.contains("compiling thing 2500"), "full output is on disk");
+    }
+
+    #[test]
+    fn an_oversized_result_of_unknown_shape_is_still_spilled_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let spill = spill_policy(&dir.path().join("outputs"), 1024);
+        let result = ToolResult {
+            name: "some_mcp__tool".into(),
+            content: json!({"blob": "x".repeat(5000)}),
+            is_error: false,
+            id: Some("m-1".into()),
+        };
+        let out = spill.apply(result);
+        let text = out.content.as_str().expect("pointer text");
+        assert!(text.contains("Tool output too large"), "{text}");
+        assert!(!text.contains("offset/limit"), "no reference to parameters file_read lacks");
     }
 
     #[test]
