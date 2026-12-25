@@ -47,6 +47,7 @@ mod quota_regression;
 pub mod run;
 pub mod shell_escape;
 pub mod slash;
+mod stall_detector;
 #[cfg(feature = "multiuser")]
 pub(crate) mod supervisor;
 pub mod tool_diff;

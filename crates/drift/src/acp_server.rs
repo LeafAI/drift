@@ -1142,6 +1142,21 @@ pub(crate) fn acp_tool_call_id(id: &Option<String>, name: &str) -> ToolCallId {
 }
 
 /// Renders a tool result value as display text for a tool-call content block.
+/// Adds `notice` to a tool result's content so it reaches the model with
+/// that result: as a `drift_notice` field on an object, or by wrapping any
+/// other JSON value as `{ "result": <value>, "drift_notice": notice }`.
+fn attach_notice(content: &mut serde_json::Value, notice: &str) {
+    match content.as_object_mut() {
+        Some(obj) => {
+            obj.insert("drift_notice".into(), serde_json::Value::String(notice.into()));
+        }
+        None => {
+            let inner = std::mem::take(content);
+            *content = serde_json::json!({ "result": inner, "drift_notice": notice });
+        }
+    }
+}
+
 fn tool_result_text(content: &serde_json::Value) -> String {
     match content {
         serde_json::Value::String(s) => s.clone(),
@@ -5665,6 +5680,10 @@ impl AcpServer {
         // Caps the retry-on-timeout loop so a persistently slow/stuck provider
         // can't spin forever when the plan still has open items.
         let mut diagnostics = crate::loop_diagnostics::LoopDiagnostics::new(&session_id.0);
+        // Watches for the model going round in circles (identical calls,
+        // edits to one file that keep failing); its notice rides on the last
+        // tool result of the batch that crossed the line.
+        let mut stall = crate::stall_detector::StallDetector::new();
         let mut consecutive_timeouts: u32 = 0;
         const MAX_CONSECUTIVE_TIMEOUTS: u32 = 3;
         // Consecutive HTTP 429 rejections, reset by any completed generation.
@@ -6349,8 +6368,30 @@ impl AcpServer {
             // results appended out-of-band — still need the size check.
             // Already-spilled results carry a tiny pointer text, so
             // re-applying here is a no-op for them.
-            let tool_results: Vec<ToolResult> =
+            let mut tool_results: Vec<ToolResult> =
                 ordered_results.into_iter().map(|r| spill.apply(r)).collect();
+
+            // Observed in call order, with the arguments each result answered.
+            let observed: Vec<crate::stall_detector::Observed<'_>> = tool_results
+                .iter()
+                .filter_map(|r| {
+                    let call = response.tool_calls.iter().find(|c| match (&c.id, &r.id) {
+                        (Some(a), Some(b)) => a == b,
+                        _ => c.name == r.name,
+                    })?;
+                    Some(crate::stall_detector::Observed {
+                        name: &call.name,
+                        arguments: &call.arguments,
+                        is_error: r.is_error,
+                    })
+                })
+                .collect();
+            if let Some(notice) = stall.observe(&observed) {
+                tracing::info!(session = %session_id.0, "{notice}");
+                if let Some(last) = tool_results.last_mut() {
+                    attach_notice(&mut last.content, &notice);
+                }
+            }
 
             // Record tool result events
             for result in &tool_results {
@@ -11571,6 +11612,61 @@ mod tests {
         assert!(
             gap < MODEL_DELAY / 2,
             "the second session's request reached the model {gap:?} after the first;              it was queued behind the first session's in-flight request"
+        );
+    }
+
+    /// Three identical failing edits in a row: the third tool result carries
+    /// the stall notice, the earlier ones do not, and the turn still ends
+    /// normally once the model stops calling tools.
+    #[tokio::test]
+    async fn a_model_repeating_a_failing_edit_is_told_so_on_the_third_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("x.rs");
+        std::fs::write(&file, "fn a() {}\n").unwrap();
+        let call = || ToolCall {
+            name: "file_edit".into(),
+            arguments: json!({"path": file.to_str().unwrap(), "old_string": "nope", "new_string": "y"}),
+            id: Some("c".into()),
+        };
+        let calling = || GenerateResponse {
+            tool_calls: vec![call()],
+            is_finished: false,
+            ..Default::default()
+        };
+        let provider = QueueProvider {
+            results: std::sync::Mutex::new(
+                [Ok(calling()), Ok(calling()), Ok(calling()), Ok(text_only_response("done"))]
+                    .into(),
+            ),
+        };
+        let registry = crate::build_tool_registry(&crate::config::DriftConfig::default(), None);
+        let state = make_state_with_parts(
+            Arc::new(Mutex::new(provider)),
+            Arc::new(registry),
+            Arc::new(McpClientManager::new()),
+        );
+        let sid = session_with_user_message(&state, "edit it").await;
+        let reply = AcpServer::run_tool_calling_loop(state.clone(), &sid, None, None, None, None)
+            .await
+            .expect("turn");
+        assert_eq!(reply, "done");
+
+        let msgs = state.session_manager.get_messages(&sid).await.unwrap();
+        let tool_outputs: Vec<String> = msgs
+            .iter()
+            .filter_map(|m| match m {
+                Message::Tool(t) => Some(format!("{:?}", t.output)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tool_outputs.len(), 3, "{tool_outputs:?}");
+        assert!(!tool_outputs[0].contains("drift_notice"), "{}", tool_outputs[0]);
+        assert!(!tool_outputs[1].contains("drift_notice"), "{}", tool_outputs[1]);
+        assert!(
+            tool_outputs[2].contains("drift_notice")
+                && tool_outputs[2].contains("3 times in a row"),
+            "{}",
+            tool_outputs[2]
         );
     }
 
