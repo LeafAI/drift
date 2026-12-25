@@ -49,6 +49,11 @@ struct Server {
 impl Server {
     /// Starts drift with session persistence under a fresh home, talking to `llm_url`.
     async fn start(llm_url: &str) -> Self {
+        Self::start_with_hooks(llm_url, None).await
+    }
+
+    /// Like [`Self::start`], with this `hooks.yaml`.
+    async fn start_with_hooks(llm_url: &str, hooks: Option<&str>) -> Self {
         let home = TempDir::new().unwrap();
         let config_dir = home.path().join(".drift");
         std::fs::create_dir_all(&config_dir).unwrap();
@@ -60,6 +65,9 @@ impl Server {
             ),
         )
         .unwrap();
+        if let Some(hooks) = hooks {
+            std::fs::write(config_dir.join("hooks.yaml"), hooks).unwrap();
+        }
         let addr = format!("127.0.0.1:{}", free_port().await);
         let child = Command::new(env!("CARGO_BIN_EXE_drift"))
             .args(["--log-level", "warn", "acp", "--loop", "__e2e_none__", "--listen", &addr])
@@ -642,4 +650,107 @@ async fn a_close_sent_right_behind_a_load_still_closes_the_session() {
         false,
         "the close ran after the load, not before"
     );
+}
+
+// ---- one connection, several sessions -----------------------------------------------
+
+/// Ending a session takes two seconds.
+const SLOW_END: &str = "hooks:\n  SessionEnd:\n    - hooks:\n        - command: \"sleep 2\"\n";
+const OFFLINE: &str = "http://127.0.0.1:9/v1";
+
+/// Sends `set_mode` for `session` and asserts it is answered before the request `slow`.
+async fn answered_before(client: &mut Client, slow: i64, session: &str) {
+    let quick =
+        client.send("session/set_mode", json!({ "sessionId": session, "modeId": "plan" })).await;
+    let (response, before) = client.until_response(quick).await;
+    assert!(response.get("error").is_none(), "{response}");
+    assert!(
+        !before.iter().any(|f| f.get("id") == Some(&json!(slow)) && f.get("method").is_none()),
+        "another session's request was answered only after the slow one"
+    );
+}
+
+async fn new_session(client: &mut Client, server: &Server) -> String {
+    let params = json!({ "cwd": server.cwd(), "mcpServers": [] });
+    client.call("session/new", params).await["result"]["sessionId"].as_str().unwrap().to_string()
+}
+
+async fn is_active(client: &mut Client, session: &str) -> bool {
+    let poll = json!({ "_meta": { "cc.leafai/sessionPoll": true } });
+    let list = client.call("session/list", poll).await;
+    let sessions = list["result"]["sessions"].as_array().unwrap();
+    sessions.iter().any(|s| s["sessionId"] == session && s["_meta"]["active"] == true)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn closing_one_session_does_not_hold_up_another() {
+    let server = Server::start_with_hooks(OFFLINE, Some(SLOW_END)).await;
+    let mut client = Client::connect(&server).await;
+    let closing = new_session(&mut client, &server).await;
+    let other = new_session(&mut client, &server).await;
+
+    let close = client.send("session/close", json!({ "sessionId": closing })).await;
+    answered_before(&mut client, close, &other).await;
+    let (closed, _) = client.until_response(close).await;
+    assert!(closed.get("error").is_none(), "{closed}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn creating_a_session_with_a_slow_mcp_server_does_not_hold_up_another() {
+    let server = Server::offline().await;
+    let mut client = Client::connect(&server).await;
+    let other = new_session(&mut client, &server).await;
+
+    let slow =
+        json!({ "name": "slow", "command": "/bin/sh", "args": ["-c", "sleep 2"], "env": [] });
+    let create =
+        client.send("session/new", json!({ "cwd": server.cwd(), "mcpServers": [slow] })).await;
+    answered_before(&mut client, create, &other).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_waiting_for_its_sessions_load_does_not_hold_up_another_session() {
+    let server = Server::offline().await;
+    server.seed("huge", &long_history(6000));
+    let mut client = Client::connect(&server).await;
+    let other = new_session(&mut client, &server).await;
+
+    let load = json!({ "sessionId": "huge", "cwd": server.cwd(), "mcpServers": [] });
+    client.send("session/load", load).await;
+    let behind = client.send("provider/list", json!({ "sessionId": "huge" })).await;
+    answered_before(&mut client, behind, &other).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn requests_for_one_session_still_run_in_the_order_they_were_sent() {
+    let server = Server::start_with_hooks(OFFLINE, Some(SLOW_END)).await;
+    let mut client = Client::connect(&server).await;
+    let session = new_session(&mut client, &server).await;
+
+    // Behind a slow close: the prompt opens the session again. Taken out of turn it would be
+    // refused ("session is closing") or thrown away with the closing session's queue.
+    let close = client.send("session/close", json!({ "sessionId": session })).await;
+    let prompt = json!({ "sessionId": session, "prompt": [{ "type": "text", "text": "/mode" }] });
+    let prompt = client.send("session/prompt", prompt).await;
+    let (answer, before) = client.until_response(prompt).await;
+    assert_eq!(answer["result"]["stopReason"], "end_turn", "{answer}");
+    assert!(before.iter().any(|f| f.get("id") == Some(&json!(close))), "the close came first");
+    assert!(is_active(&mut client, &session).await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_already_sent_is_carried_out_when_the_connection_goes_away() {
+    let server = Server::start_with_hooks(OFFLINE, Some(SLOW_END)).await;
+    let mut client = Client::connect(&server).await;
+    let session = new_session(&mut client, &server).await;
+    client.send("session/close", json!({ "sessionId": session })).await;
+    client.ws.close(None).await.expect("close the socket");
+    drop(client);
+
+    let mut other = Client::connect(&server).await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while is_active(&mut other, &session).await {
+        assert!(std::time::Instant::now() < deadline, "the close was dropped with the connection");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }

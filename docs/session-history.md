@@ -119,8 +119,12 @@ stop paging, or load the session again.
 
 ## Ordering
 
-`session/load` no longer holds up the connection's other requests while it
-restores and replays, so several sessions load side by side. Requests for the
-*same* session still run in the order they were sent: a `session/prompt`,
-`session/close` or any other request naming the session starts only after an
-earlier `session/load` of it has finished replaying.
+Requests on one connection run side by side, so a slow one (a long load, a
+session that takes time to close, an MCP server starting) does not hold up other
+sessions. Requests for the *same* session still run in the order they were sent:
+a `session/prompt`, `session/close` or any other request naming the session
+starts only after the earlier ones have finished. A prompt counts as finished
+once it is queued, so requests sent during a turn do not wait for the turn.
+
+Answers can therefore arrive in a different order than the requests of different
+sessions were sent. Match them by JSON-RPC `id`.
