@@ -535,16 +535,31 @@ impl SessionManager {
         session
     }
 
+    /// Creates a session under a caller-chosen id.
+    ///
+    /// A session already in memory under `id` is returned as it is, never
+    /// replaced: callers reach this after finding the id neither in memory nor
+    /// on disk, and another task may have restored it in between. Replacing it
+    /// would swap the restored history for an empty one, and the next append
+    /// would then overwrite the saved history too.
     pub async fn create_session_with_id(&self, id: &str, name: String) -> Session {
-        let mut session = Session::with_id(id.to_string(), name);
-        self.setup_persistence(&mut session);
+        self.insert_new_session(Session::with_id(id.to_string(), name)).await
+    }
 
-        let sid = session.id.clone();
-        info!("Creating session with ID: {} ({})", session.name, sid.0);
+    /// Shared tail of the create-under-an-id constructors: sets up storage and
+    /// inserts `session` unless its id is already taken.
+    async fn insert_new_session(&self, mut session: Session) -> Session {
+        // Taken so two creates of one id cannot both write its files.
+        let persist_guard = self.persist_guard(&session.id).await;
+        let _held = persist_guard.lock().await;
+        if let Some(existing) = self.sessions.read().await.get(&session.id) {
+            return existing.clone();
+        }
+        self.setup_persistence(&mut session);
+        info!("Creating session with ID: {} ({})", session.name, session.id.0);
 
         let mut sessions = self.sessions.write().await;
-        sessions.insert(sid, session.clone());
-        session
+        sessions.entry(session.id.clone()).or_insert(session).clone()
     }
 
     /// Creates a persisted sub-session for the `delegate` tool, stored
@@ -632,15 +647,8 @@ impl SessionManager {
         name: String,
         workflow: WorkflowDefinition,
     ) -> Session {
-        let mut session = Session::with_id(id.to_string(), name).with_workflow(workflow);
-        self.setup_persistence(&mut session);
-
-        let sid = session.id.clone();
-        info!("Creating session with ID and loop: {} ({})", session.name, sid.0);
-
-        let mut sessions = self.sessions.write().await;
-        sessions.insert(sid, session.clone());
-        session
+        self.insert_new_session(Session::with_id(id.to_string(), name).with_workflow(workflow))
+            .await
     }
 
     pub async fn get_session(&self, id: &SessionId) -> Result<Session, CoreError> {
@@ -1668,8 +1676,11 @@ impl SessionManager {
         info!("Restored session from disk: {} ({})", session.name, id.0);
 
         let mut sessions = self.sessions.write().await;
-        sessions.insert(id.clone(), session.clone());
-        Some(session)
+        // A concurrent restore or create may have got there first; keep that one.
+        match sessions.entry(id.clone()) {
+            std::collections::hash_map::Entry::Occupied(_) => None,
+            std::collections::hash_map::Entry::Vacant(slot) => Some(slot.insert(session).clone()),
+        }
     }
 
     /// Saves the current message history to disk for the given session.
@@ -2332,6 +2343,53 @@ impl Clone for SessionManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ---- restoring and creating under one id ---------------------------------------
+
+    /// A manager over `dir` holding one saved session, `id`, of `count` user messages.
+    async fn saved_session(dir: &std::path::Path, id: &str, count: usize) -> SessionId {
+        let writer = SessionManager::with_persistence(dir.to_path_buf(), "p".into());
+        let session = writer.create_session_with_id(id, "saved".into()).await;
+        for i in 0..count {
+            writer.add_message(&session.id, Message::User(format!("m{i}").into())).await.unwrap();
+        }
+        session.id
+    }
+
+    #[tokio::test]
+    async fn creating_under_an_id_never_replaces_a_session_restored_meanwhile() {
+        // Two requests for one saved session both find it absent from memory. The first
+        // restores it; the second's restore then reports "nothing restored", and it goes on
+        // to create the session. That used to swap the history for an empty one, and the
+        // next append saved the empty one over the real file.
+        let dir = tempfile::tempdir().unwrap();
+        let id = saved_session(dir.path(), "shared", 5).await;
+        let manager = SessionManager::with_persistence(dir.path().to_path_buf(), "p".into());
+
+        assert!(manager.restore_session(&id).await.is_some());
+        assert!(manager.restore_session(&id).await.is_none(), "already in memory");
+        let created = manager.create_session_with_id("shared", "ACP Session".into()).await;
+        assert_eq!(created.messages.len(), 5, "the restored session is handed back");
+        assert_eq!(created.name, "saved");
+
+        manager.add_message(&id, Message::User("next".into())).await.unwrap();
+        let reread = SessionManager::with_persistence(dir.path().to_path_buf(), "p".into());
+        reread.restore_session(&id).await.unwrap();
+        assert_eq!(reread.message_count(&id).await.unwrap(), 6, "nothing on disk was lost");
+        assert_eq!(reread.get_persisted_metadata(&id).await.unwrap().name, "saved");
+    }
+
+    #[tokio::test]
+    async fn creating_under_an_id_with_a_workflow_keeps_an_existing_session_too() {
+        let manager = SessionManager::new();
+        let first = manager.create_session_with_id("w", "first".into()).await;
+        manager.add_message(&first.id, Message::User("kept".into())).await.unwrap();
+        let workflow = WorkflowDefinition::from_yaml("name: wf\nsteps: []\n").unwrap();
+        let again =
+            manager.create_session_with_id_and_workflow("w", "second".into(), workflow).await;
+        assert_eq!(again.name, "first");
+        assert_eq!(manager.message_count(&first.id).await.unwrap(), 1);
+    }
 
     #[tokio::test]
     async fn nudges_per_condition_coexist_replace_and_clear() {
