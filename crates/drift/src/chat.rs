@@ -173,7 +173,7 @@ pub(crate) async fn run_chat(args: AcpArgs) -> Result<(), Box<dyn Error>> {
         .unwrap_or(false);
     if !has_system {
         let memory_text = state.memory.as_layered_prompt().await;
-        let layout = crate::acp_server::project_layout();
+        let layout = crate::acp_server::session_project_layout(&state, &session_id).await;
         let full_system_prompt = if memory_text.is_empty() {
             format!("{}\n\n{layout}", state.base_system_prompt())
         } else {
@@ -184,10 +184,6 @@ pub(crate) async fn run_chat(args: AcpArgs) -> Result<(), Box<dyn Error>> {
             .add_message(&session_id, Message::System(full_system_prompt.as_str().into()))
             .await
             .ok();
-        // Pass tool docs to the provider for separate cached system block.
-        let tool_docs = state.tool_registry.generate_tool_documentation();
-        let provider = AcpServer::effective_provider(&state, &session_id).await;
-        provider.lock().await.set_tool_documentation(tool_docs);
     }
 
     let use_color = crate::chat_color::stdout_supports_color();

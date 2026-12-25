@@ -44,9 +44,11 @@ mod prompt_queue;
 pub mod provider_set;
 #[cfg(test)]
 mod quota_regression;
+pub(crate) mod result_trim;
 pub mod run;
 pub mod shell_escape;
 pub mod slash;
+mod stall_detector;
 #[cfg(feature = "multiuser")]
 pub(crate) mod supervisor;
 pub mod tool_diff;

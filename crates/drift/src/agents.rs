@@ -190,6 +190,78 @@ mod tests {
         assert!(!rust.contains("crates/drift-core"), "no repository layout in the Rust agent");
     }
 
+    /// Every `- \`tool\`: ...` entry in a built-in prompt must name a tool
+    /// the model can really call, and every `\`param\`` mentioned in that
+    /// entry must be a real parameter of that tool. A stale description
+    /// (a parameter that was renamed, a tool whose behaviour changed)
+    /// silently teaches the model to call tools wrongly.
+    #[test]
+    fn builtin_prompt_tool_guidance_matches_the_real_tool_schemas() {
+        let registry = crate::build_tool_registry(&crate::config::DriftConfig::default(), None);
+        let special: &[&str] = &[
+            drift_tools::ASK_USER_TOOL_NAME,
+            drift_tools::PLAN_TOOL_NAME,
+            drift_tools::COMPACT_TOOL_NAME,
+            drift_tools::SCHEDULE_WAKEUP_TOOL_NAME,
+            drift_tools::SESSION_INFO_UPDATE_TOOL_NAME,
+            drift_tools::DELEGATE_TOOL_NAME,
+            drift_tools::DELEGATION_CHECK_TOOL_NAME,
+            drift_tools::CODE_EXEC_TOOL_NAME,
+            drift_tools::WEB_CRAWL_TOOL_NAME,
+        ];
+        // `- \`tool\`: rest` -> (tool, rest)
+        fn tool_entry(line: &str) -> Option<(&str, &str)> {
+            let rest = line.strip_prefix("- `")?;
+            let (tool, rest) = rest.split_once("`: ")?;
+            tool.bytes().all(|b| b.is_ascii_lowercase() || b == b'_').then_some((tool, rest))
+        }
+        // Every `\`word\`` in `text` made only of [a-z_].
+        fn backticked(text: &str) -> Vec<&str> {
+            text.split('`')
+                .skip(1)
+                .step_by(2)
+                .filter(|w| !w.is_empty() && w.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'))
+                .collect()
+        }
+        let mut problems = Vec::new();
+        for agent in builtin_agents() {
+            for line in agent.system_prompt.lines() {
+                let Some((tool, rest)) = tool_entry(line) else { continue };
+                let Some(t) = registry.get(tool) else {
+                    if !special.contains(&tool) {
+                        problems.push(format!("{}: `{tool}` is not a tool", agent.name));
+                    }
+                    continue;
+                };
+                let schema = t.schema_with_timeout();
+                let props: Vec<String> = schema
+                    .as_object()
+                    .and_then(|s| s.get("properties"))
+                    .and_then(|p| p.as_object())
+                    .map(|p| p.keys().cloned().collect())
+                    .unwrap_or_default();
+                for name in backticked(rest) {
+                    // Other tools and the shell commands they replace are
+                    // legitimate mentions; anything else must be a parameter.
+                    let is_tool = registry.get(name).is_some() || special.contains(&name);
+                    let is_shell_cmd =
+                        ["cat", "grep", "find", "ls", "cp", "mv", "rm"].contains(&name);
+                    if !is_tool
+                        && !is_shell_cmd
+                        && !props.iter().any(|k| k == name)
+                        && name != "true"
+                    {
+                        problems.push(format!(
+                            "{}: `{tool}` guidance mentions `{name}`, not one of its parameters {props:?}",
+                            agent.name
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(problems.is_empty(), "{}", problems.join("\n"));
+    }
+
     #[test]
     fn the_drift_agent_adds_this_workspaces_conventions_to_the_rust_one() {
         let (rust, drift) = (builtin("coding-rust"), builtin("coding-drift"));

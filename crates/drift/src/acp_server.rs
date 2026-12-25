@@ -997,12 +997,17 @@ fn extract_media_from_prompt(blocks: &[ContentBlock]) -> Vec<aisdk::core::messag
         .collect()
 }
 
-/// Builds a compact project layout tree of the current directory for the
-/// system prompt, so the LLM knows the file structure without probing.
-pub(crate) fn project_layout() -> String {
-    let cwd = std::env::current_dir().unwrap_or_default();
+/// Builds a compact project layout tree of `dir` for the system prompt, so
+/// the LLM knows the file structure without probing.
+///
+/// `dir` must be the *session's* working directory, never the agent
+/// process's `std::env::current_dir()`: one resident process serves
+/// sessions opened on different projects, and a layout taken from the
+/// process cwd would describe whichever directory the server happened to
+/// start in. See [`session_project_layout`].
+pub(crate) fn project_layout(dir: &std::path::Path) -> String {
     let mut lines = vec!["<project_layout>".to_string()];
-    if let Ok(entries) = std::fs::read_dir(&cwd) {
+    if let Ok(entries) = std::fs::read_dir(dir) {
         let mut dirs: Vec<_> = entries.filter_map(|e| e.ok()).collect();
         dirs.sort_by_key(|e| e.file_name());
         for entry in dirs {
@@ -1016,6 +1021,19 @@ pub(crate) fn project_layout() -> String {
     }
     lines.push("</project_layout>".to_string());
     lines.join("\n")
+}
+
+/// [`project_layout`] for `session_id`'s own working directory, falling
+/// back to the process cwd only when the session has none recorded (a
+/// session restored from a pre-cwd `metadata.json`, or a unit-test
+/// session created without one).
+pub(crate) async fn session_project_layout(
+    state: &ServerState,
+    session_id: &DriftSessionId,
+) -> String {
+    let session_cwd = state.session_manager.get_session(session_id).await.ok().and_then(|s| s.cwd);
+    let dir = session_cwd.unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+    project_layout(&dir)
 }
 
 /// Creates a Text ContentBlock from a string.
@@ -1124,6 +1142,21 @@ pub(crate) fn acp_tool_call_id(id: &Option<String>, name: &str) -> ToolCallId {
 }
 
 /// Renders a tool result value as display text for a tool-call content block.
+/// Adds `notice` to a tool result's content so it reaches the model with
+/// that result: as a `drift_notice` field on an object, or by wrapping any
+/// other JSON value as `{ "result": <value>, "drift_notice": notice }`.
+fn attach_notice(content: &mut serde_json::Value, notice: &str) {
+    match content.as_object_mut() {
+        Some(obj) => {
+            obj.insert("drift_notice".into(), serde_json::Value::String(notice.into()));
+        }
+        None => {
+            let inner = std::mem::take(content);
+            *content = serde_json::json!({ "result": inner, "drift_notice": notice });
+        }
+    }
+}
+
 fn tool_result_text(content: &serde_json::Value) -> String {
     match content {
         serde_json::Value::String(s) => s.clone(),
@@ -1859,9 +1892,40 @@ impl ToolResultSpill {
             );
             return result;
         }
+
+        // A result whose shape is known (command output, search hits) keeps
+        // its informative parts inline -- head and tail of a log, the first
+        // matches per file -- and is spilled only if still too big trimmed.
+        let mut trimmed = measured.clone();
+        if let Some(cut) =
+            crate::result_trim::trim(&result.name, &mut trimmed, self.max_inline_bytes)
+            && serde_json::to_string(&trimmed)
+                .map(|s| s.len() <= self.max_inline_bytes)
+                .unwrap_or(false)
+        {
+            let note = format!(
+                "[Output trimmed: {cut}. Full {} bytes saved to {}; read it with file_read \
+                 (start_line/end_line) or search it with file_search.]",
+                format_with_thousands_separators(byte_count),
+                path.display()
+            );
+            let content = match (trimmed, media) {
+                (serde_json::Value::Object(mut obj), media) => {
+                    obj.insert("note".into(), serde_json::Value::String(note));
+                    if let Some(media) = media {
+                        obj.insert("media".into(), media);
+                    }
+                    serde_json::Value::Object(obj)
+                }
+                (other, _) => other,
+            };
+            return ToolResult { content, ..result };
+        }
+
         let pointer = format!(
             "[Tool output too large: {} bytes — saved to {}]\n\
-             Use file_read with offset/limit or file_grep to inspect specific parts of this file.",
+             Read a line range of it with file_read (start_line/end_line) or search it with \
+             file_search to inspect specific parts.",
             format_with_thousands_separators(byte_count),
             path.display()
         );
@@ -3421,7 +3485,8 @@ impl AcpServer {
         // override, so locking it here would contend with another
         // session's already-running turn for no reason: this handler
         // doesn't generate anything itself.
-        let mut full_system_prompt = Self::build_default_system_prompt(&state).await;
+        let mut full_system_prompt =
+            Self::build_default_system_prompt(&state, &DriftSessionId(session.id.0.clone())).await;
         if let Some(ref cfg) = project_config
             && let Some(ref instructions) = cfg.instructions
             && !instructions.trim().is_empty()
@@ -3604,9 +3669,16 @@ impl AcpServer {
     /// [`Self::handle_set_config_option`]), so clearing a custom override
     /// restores exactly what a fresh `session/new` would have produced,
     /// not an empty string.
-    async fn build_default_system_prompt(state: &ServerState) -> String {
+    ///
+    /// The project layout is the *session's* working directory
+    /// (see [`session_project_layout`]), so the session must already exist
+    /// in the manager when this is called.
+    async fn build_default_system_prompt(
+        state: &ServerState,
+        session_id: &DriftSessionId,
+    ) -> String {
         let memory_text = state.memory.as_layered_prompt().await;
-        let layout = project_layout();
+        let layout = session_project_layout(state, session_id).await;
         format!(
             "{}\n\n{layout}{}",
             state.base_system_prompt(),
@@ -4643,7 +4715,7 @@ impl AcpServer {
                     "Reverting session {} to the built-in system prompt (blank value)",
                     session_id.0
                 );
-                Self::build_default_system_prompt(&state).await
+                Self::build_default_system_prompt(&state, &session_id).await
             } else {
                 info!("Switching system prompt for session {} via set_config_option", session_id.0);
                 value
@@ -5084,7 +5156,7 @@ impl AcpServer {
                 // same mutex an already-running turn holds locked for its
                 // entire LLM HTTP round-trip -- visibly stalling a command
                 // that was never going to touch the provider at all.
-                let layout = project_layout();
+                let layout = session_project_layout(&state, &session_id).await;
                 let full = format!("{}\n\n{layout}", state.base_system_prompt());
                 state
                     .session_manager
@@ -5639,6 +5711,10 @@ impl AcpServer {
         // Caps the retry-on-timeout loop so a persistently slow/stuck provider
         // can't spin forever when the plan still has open items.
         let mut diagnostics = crate::loop_diagnostics::LoopDiagnostics::new(&session_id.0);
+        // Watches for the model going round in circles (identical calls,
+        // edits to one file that keep failing); its notice rides on the last
+        // tool result of the batch that crossed the line.
+        let mut stall = crate::stall_detector::StallDetector::new();
         let mut consecutive_timeouts: u32 = 0;
         const MAX_CONSECUTIVE_TIMEOUTS: u32 = 3;
         // Consecutive HTTP 429 rejections, reset by any completed generation.
@@ -6323,8 +6399,30 @@ impl AcpServer {
             // results appended out-of-band — still need the size check.
             // Already-spilled results carry a tiny pointer text, so
             // re-applying here is a no-op for them.
-            let tool_results: Vec<ToolResult> =
+            let mut tool_results: Vec<ToolResult> =
                 ordered_results.into_iter().map(|r| spill.apply(r)).collect();
+
+            // Observed in call order, with the arguments each result answered.
+            let observed: Vec<crate::stall_detector::Observed<'_>> = tool_results
+                .iter()
+                .filter_map(|r| {
+                    let call = response.tool_calls.iter().find(|c| match (&c.id, &r.id) {
+                        (Some(a), Some(b)) => a == b,
+                        _ => c.name == r.name,
+                    })?;
+                    Some(crate::stall_detector::Observed {
+                        name: &call.name,
+                        arguments: &call.arguments,
+                        is_error: r.is_error,
+                    })
+                })
+                .collect();
+            if let Some(notice) = stall.observe(&observed) {
+                tracing::info!(session = %session_id.0, "{notice}");
+                if let Some(last) = tool_results.last_mut() {
+                    attach_notice(&mut last.content, &notice);
+                }
+            }
 
             // Record tool result events
             for result in &tool_results {
@@ -7009,7 +7107,7 @@ impl AcpServer {
                 // delegation's sub-session is a real session too and must
                 // not skip it just because it's created programmatically
                 // rather than via `session/new`.
-                let default_system_prompt = Self::build_default_system_prompt(state).await;
+                let default_system_prompt = Self::build_default_system_prompt(state, &sub_id).await;
                 if let Err(e) = state
                     .session_manager
                     .add_message(&sub_id, Message::System(default_system_prompt.as_str().into()))
@@ -10306,11 +10404,6 @@ impl AcpServer {
         tool_list: aisdk::core::tools::ToolList,
         stream_sink: &Option<tokio::sync::mpsc::UnboundedSender<drift_provider::StreamDelta>>,
     ) -> drift_provider::DriftProviderResult<drift_provider::GenerateResponse> {
-        // Computed before acquiring the provider lock below -- pure
-        // in-memory string building over the (already-registered) tool
-        // list, no I/O and no lock of its own -- so it never contends with
-        // whatever else might be waiting on that lock.
-        let tool_docs = state.tool_registry.generate_tool_documentation();
         let provider = Self::effective_provider(state, session_id).await;
         let mut provider = drift_provider::acquire_generator(&provider).await;
         // Synced here, on the generator this call is about to use, rather
@@ -10330,7 +10423,13 @@ impl AcpServer {
         // round-trip. Never `lock().await` the provider around a
         // generation: that puts every other session's turn in line behind
         // this one.
-        provider.set_tool_documentation(tool_docs);
+        //
+        // No `set_tool_documentation` here: the tool list already carries
+        // every tool's description and JSON schema, and the Markdown
+        // rendering `generate_tool_documentation` produces is the same
+        // information again (~20 KB per request on the Anthropic path).
+        // `docs/anthropic.md` records that the OAuth gate never depended
+        // on body size, so nothing needs the duplicate.
         let effort = state
             .session_manager
             .session_config_option(session_id, Self::THINKING_CONFIG_ID)
@@ -10729,10 +10828,8 @@ impl AcpServer {
                 if tool_list.tools.lock().unwrap().is_empty() { None } else { Some(tool_list) };
 
             let response = {
-                let tool_docs = state.tool_registry.generate_tool_documentation();
                 let provider = Self::effective_provider(state, session_id).await;
                 let mut provider = drift_provider::acquire_generator(&provider).await;
-                provider.set_tool_documentation(tool_docs);
                 provider.generate_text_with_tools(messages, tools_option).await?
             };
 
@@ -11034,11 +11131,9 @@ impl AcpServer {
         let tools_option =
             if tool_list.tools.lock().unwrap().is_empty() { None } else { Some(tool_list) };
 
-        let tool_docs = state.tool_registry.generate_tool_documentation();
         let provider = Self::effective_provider(state, session_id).await;
         let provider_result = tokio::time::timeout(Duration::from_secs(timeout_secs), async {
             let mut provider = drift_provider::acquire_generator(&provider).await;
-            provider.set_tool_documentation(tool_docs);
             provider.generate_text_with_tools(messages, tools_option).await
         })
         .await;
@@ -11551,6 +11646,61 @@ mod tests {
         );
     }
 
+    /// Three identical failing edits in a row: the third tool result carries
+    /// the stall notice, the earlier ones do not, and the turn still ends
+    /// normally once the model stops calling tools.
+    #[tokio::test]
+    async fn a_model_repeating_a_failing_edit_is_told_so_on_the_third_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("x.rs");
+        std::fs::write(&file, "fn a() {}\n").unwrap();
+        let call = || ToolCall {
+            name: "file_edit".into(),
+            arguments: json!({"path": file.to_str().unwrap(), "old_string": "nope", "new_string": "y"}),
+            id: Some("c".into()),
+        };
+        let calling = || GenerateResponse {
+            tool_calls: vec![call()],
+            is_finished: false,
+            ..Default::default()
+        };
+        let provider = QueueProvider {
+            results: std::sync::Mutex::new(
+                [Ok(calling()), Ok(calling()), Ok(calling()), Ok(text_only_response("done"))]
+                    .into(),
+            ),
+        };
+        let registry = crate::build_tool_registry(&crate::config::DriftConfig::default(), None);
+        let state = make_state_with_parts(
+            Arc::new(Mutex::new(provider)),
+            Arc::new(registry),
+            Arc::new(McpClientManager::new()),
+        );
+        let sid = session_with_user_message(&state, "edit it").await;
+        let reply = AcpServer::run_tool_calling_loop(state.clone(), &sid, None, None, None, None)
+            .await
+            .expect("turn");
+        assert_eq!(reply, "done");
+
+        let msgs = state.session_manager.get_messages(&sid).await.unwrap();
+        let tool_outputs: Vec<String> = msgs
+            .iter()
+            .filter_map(|m| match m {
+                Message::Tool(t) => Some(format!("{:?}", t.output)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tool_outputs.len(), 3, "{tool_outputs:?}");
+        assert!(!tool_outputs[0].contains("drift_notice"), "{}", tool_outputs[0]);
+        assert!(!tool_outputs[1].contains("drift_notice"), "{}", tool_outputs[1]);
+        assert!(
+            tool_outputs[2].contains("drift_notice")
+                && tool_outputs[2].contains("3 times in a row"),
+            "{}",
+            tool_outputs[2]
+        );
+    }
+
     #[tokio::test]
     async fn refusal_and_usage_only_response_fail_without_empty_assistant_message() {
         for refused in [true, false] {
@@ -11664,6 +11814,62 @@ mod tests {
             !messages.iter().any(|m| matches!(m, Message::Assistant(_))),
             "no assistant message may be recorded for a failed turn"
         );
+    }
+
+    /// The tool list already carries every tool's description and schema;
+    /// the request must not also carry a Markdown rendering of the same
+    /// tools as a second system block.
+    #[tokio::test]
+    async fn a_request_describes_each_tool_once_in_the_tool_list_not_again_in_the_system_prompt() {
+        let bodies = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let mock_server = MockServer::start().await;
+        let recorded = bodies.clone();
+        Mock::given(method("POST"))
+            .and(path("/messages"))
+            .respond_with(move |req: &Request| {
+                recorded.lock().unwrap().push(serde_json::from_slice(&req.body).unwrap());
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "id": "msg_1",
+                    "model": "test-model",
+                    "stop_reason": "end_turn",
+                    "content": [{"type": "text", "text": "ok"}],
+                    "usage": {"input_tokens": 1, "output_tokens": 1}
+                }))
+            })
+            .mount(&mock_server)
+            .await;
+
+        let config = DriftProviderConfig::new("anthropic-compatible", "test-model")
+            .with_api_key("test-key")
+            .with_base_url(mock_server.uri());
+        let inner: drift_provider::SharedProvider =
+            Arc::new(Mutex::new(DriftProvider::new(config).unwrap()));
+        let provider = Arc::new(Mutex::new(drift_provider::HotSwapProvider::new(inner)))
+            as Arc<Mutex<dyn TextGenerator>>;
+        let registry = crate::build_tool_registry(&crate::config::DriftConfig::default(), None);
+        let state =
+            make_state_with_parts(provider, Arc::new(registry), Arc::new(McpClientManager::new()));
+        let sid = DriftSessionId("tool-docs-once".into());
+        state.session_manager.create_session_with_id(&sid.0, "t".into()).await;
+        let prompt = AcpServer::build_default_system_prompt(&state, &sid).await;
+        state
+            .session_manager
+            .add_message(&sid, Message::System(prompt.as_str().into()))
+            .await
+            .unwrap();
+        state.session_manager.add_message(&sid, Message::User("hello".into())).await.unwrap();
+        AcpServer::run_tool_calling_loop(state.clone(), &sid, None, None, None, None)
+            .await
+            .expect("turn");
+
+        let bodies = bodies.lock().unwrap();
+        let body = &bodies[0];
+        let tools = body["tools"].as_array().expect("tools array");
+        assert!(tools.iter().any(|t| t["name"] == "file_edit"), "{body}");
+        let system = body["system"].as_array().expect("system blocks");
+        assert_eq!(system.len(), 1, "one system block, no tool-docs block: {system:?}");
+        let text = system[0]["text"].as_str().unwrap();
+        assert!(!text.contains("## Available Tools"), "tool docs duplicated into system prompt");
     }
 
     #[tokio::test]
@@ -13556,11 +13762,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn project_layout_follows_each_sessions_own_cwd_not_the_process_cwd() {
+        let state = tests_support::state();
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        std::fs::write(a.path().join("only-in-a.rs"), "").unwrap();
+        std::fs::create_dir(b.path().join("only-in-b")).unwrap();
+
+        let sa = state.session_manager.create_session_for_cwd("a".into(), a.path().into()).await;
+        let sb = state.session_manager.create_session_for_cwd("b".into(), b.path().into()).await;
+
+        let la = session_project_layout(&state, &sa.id).await;
+        let lb = session_project_layout(&state, &sb.id).await;
+        assert!(la.contains("📄 only-in-a.rs") && !la.contains("only-in-b"), "{la}");
+        assert!(lb.contains("📁 only-in-b") && !lb.contains("only-in-a"), "{lb}");
+
+        // A session the manager does not know falls back to the process cwd
+        // rather than failing, so prompt construction never errors.
+        let unknown = session_project_layout(&state, &DriftSessionId("nope".into())).await;
+        assert!(unknown.starts_with("<project_layout>") && unknown.ends_with("</project_layout>"));
+    }
+
+    #[tokio::test]
     async fn a_new_sessions_system_message_carries_the_guidance_once_when_the_tool_is_on() {
         let state = state_with_code_mode(None);
-        let prompt = AcpServer::build_default_system_prompt(&state).await;
+        let sid = DriftSessionId("no-such-session".into());
+        let prompt = AcpServer::build_default_system_prompt(&state, &sid).await;
         assert_eq!(prompt.matches("## Batching tool calls").count(), 1, "{prompt}");
-        let off = AcpServer::build_default_system_prompt(&state_with_code_mode(Some(false))).await;
+        let off =
+            AcpServer::build_default_system_prompt(&state_with_code_mode(Some(false)), &sid).await;
         assert!(!off.contains("code_exec"), "{off}");
     }
 
@@ -14934,7 +15164,8 @@ steps:
             config: std::sync::Arc::new(crate::config::DriftConfig::default()),
         };
 
-        let default_prompt = AcpServer::build_default_system_prompt(&state).await;
+        let default_prompt =
+            AcpServer::build_default_system_prompt(&state, &DriftSessionId("none".into())).await;
         assert!(default_prompt.contains("BUILTIN-BASE-PROMPT"));
         assert!(!default_prompt.trim().is_empty());
 
@@ -17681,6 +17912,49 @@ steps:
         assert!(text.contains(&saved.display().to_string()), "got: {text}");
         assert!(text.contains("file_read"), "pointer tells the agent how to read it back");
         assert_eq!(std::fs::read_to_string(&saved).unwrap(), "x".repeat(20_000));
+    }
+
+    #[test]
+    fn an_oversized_command_output_keeps_its_head_and_tail_inline_and_saves_the_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let outputs = dir.path().join("outputs");
+        let spill = spill_policy(&outputs, 16 * 1024);
+        let log = (1..=5000).map(|i| format!("compiling thing {i}")).collect::<Vec<_>>().join("\n");
+        let result = ToolResult {
+            name: "shell_exec".into(),
+            content: json!({"stdout": log.clone(), "stderr": "error[E0308]: mismatched types", "exit_code": 1}),
+            is_error: false,
+            id: Some("sh-1".into()),
+        };
+        let out = spill.apply(result);
+        let obj = out.content.as_object().expect("trimmed result keeps its shape");
+        let stdout = obj["stdout"].as_str().unwrap();
+        assert!(stdout.starts_with("compiling thing 1\n"), "{stdout}");
+        assert!(stdout.ends_with("compiling thing 5000"), "{stdout}");
+        assert!(stdout.contains("lines omitted"));
+        assert_eq!(obj["stderr"], "error[E0308]: mismatched types", "short stream untouched");
+        assert_eq!(obj["exit_code"], 1);
+        let note = obj["note"].as_str().unwrap();
+        assert!(note.contains("Output trimmed") && note.contains("start_line/end_line"), "{note}");
+        assert!(serde_json::to_string(&out.content).unwrap().len() <= 16 * 1024);
+        let saved = std::fs::read_to_string(outputs.join("call_sh-1.log")).unwrap();
+        assert!(saved.contains("compiling thing 2500"), "full output is on disk");
+    }
+
+    #[test]
+    fn an_oversized_result_of_unknown_shape_is_still_spilled_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let spill = spill_policy(&dir.path().join("outputs"), 1024);
+        let result = ToolResult {
+            name: "some_mcp__tool".into(),
+            content: json!({"blob": "x".repeat(5000)}),
+            is_error: false,
+            id: Some("m-1".into()),
+        };
+        let out = spill.apply(result);
+        let text = out.content.as_str().expect("pointer text");
+        assert!(text.contains("Tool output too large"), "{text}");
+        assert!(!text.contains("offset/limit"), "no reference to parameters file_read lacks");
     }
 
     #[test]
