@@ -29,6 +29,7 @@ def summarise(path: str) -> dict:
             {
                 "id": str(s.id),
                 "pass": bool(score and score.value == 1.0),
+                "completed": bool(m.get("ok")),
                 "elapsed_s": m.get("elapsed_seconds"),
                 "generations": m.get("generations"),
                 "tool_calls": m.get("tool_calls"),
@@ -53,6 +54,7 @@ def summarise(path: str) -> dict:
         "samples": n,
         "passed": passed,
         "accuracy": round(passed / n, 3) if n else None,
+        "not_completed": sum(not r["completed"] for r in rows),
         "total_generations": total("generations"),
         "total_tool_calls": total("tool_calls"),
         "total_input_tokens": total("input_tokens"),
@@ -64,13 +66,13 @@ def summarise(path: str) -> dict:
 
 
 def print_table(summary: dict) -> None:
-    print(f"== {summary['log']}  status={summary['status']}  accuracy={summary['accuracy']} ({summary['passed']}/{summary['samples']})")
+    print(f"== {summary['log']}  status={summary['status']}  accuracy={summary['accuracy']} ({summary['passed']}/{summary['samples']})  turns not completed={summary['not_completed']}")
     header = f"{'sample':<28} {'ok':<4} {'sec':>7} {'gen':>4} {'tools':>5} {'fail':>4} {'in':>7} {'out':>7} {'cacheR':>8} {'cacheW':>8}  note"
     print(header)
     for r in summary["rows"]:
         note = r["error"] or ("" if r["pass"] else r["explanation"].replace("\n", " | "))
         print(
-            f"{r['id']:<28} {'PASS' if r['pass'] else 'FAIL':<4} {str(r['elapsed_s'] or ''):>7} {str(r['generations'] or ''):>4} "
+            f"{r['id']:<28} {('PASS' if r['pass'] else 'FAIL') if r['completed'] else 'ERR':<4} {str(r['elapsed_s'] or ''):>7} {str(r['generations'] or ''):>4} "
             f"{str(r['tool_calls'] or ''):>5} {str(r['tool_failures'] or ''):>4} {str(r['input_tokens'] or ''):>7} "
             f"{str(r['output_tokens'] or ''):>7} {str(r['cache_read_tokens'] or ''):>8} {str(r['cache_new_tokens'] or ''):>8}  {note[:100]}"
         )
