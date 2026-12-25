@@ -45,6 +45,7 @@ pub mod provider_set;
 #[cfg(test)]
 mod quota_regression;
 pub mod run;
+mod session_history;
 pub mod shell_escape;
 pub mod slash;
 #[cfg(feature = "multiuser")]

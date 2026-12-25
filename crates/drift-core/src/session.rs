@@ -12,6 +12,7 @@ use tracing::info;
 
 use crate::background_task::{BackgroundTaskInfo, BackgroundTaskStatus};
 use crate::delegation::DelegationInfo;
+use crate::history::{HistoryPage, HistoryRange};
 use crate::persistence::{
     ProviderIoEvent, SessionListEntry, SessionMetadata, SessionStatus, SessionStore,
     TrajectoryEvent,
@@ -263,6 +264,35 @@ impl Session {
         self.workflow = Some(workflow);
         self
     }
+}
+
+/// What [`SessionManager::load_session`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoadOutcome {
+    /// The session was in memory already.
+    AlreadyLoaded,
+    /// This call read the session from disk.
+    Restored,
+    /// There is no such session, in memory or on disk.
+    NotFound,
+}
+
+/// A session without its history: see [`SessionManager::session_brief`].
+#[derive(Debug, Clone)]
+pub struct SessionBrief {
+    pub name: String,
+    pub created_at: u64,
+    pub cwd: Option<PathBuf>,
+    pub workflow: Option<WorkflowDefinition>,
+    /// The session that spawned this one through `delegate`, if any.
+    pub parent_id: Option<SessionId>,
+    pub token_usage: SessionTokenUsage,
+    pub last_context_tokens: u64,
+    pub message_count: usize,
+    /// When the most recent user message was added.
+    pub last_user_message_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// When the most recent message of any kind was added.
+    pub last_activity_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// Configuration for persistent sessions.
@@ -549,7 +579,9 @@ impl SessionManager {
     /// Shared tail of the create-under-an-id constructors: sets up storage and
     /// inserts `session` unless its id is already taken.
     async fn insert_new_session(&self, mut session: Session) -> Session {
-        // Taken so two creates of one id cannot both write its files.
+        // The guard a restore of this id holds from start to finish: once it is ours, a
+        // restore that was under way has put its session in memory, and no other can begin
+        // before the new session's files are written.
         let persist_guard = self.persist_guard(&session.id).await;
         let _held = persist_guard.lock().await;
         if let Some(existing) = self.sessions.read().await.get(&session.id) {
@@ -704,6 +736,71 @@ impl SessionManager {
                 }
             })
             .collect()
+    }
+
+    /// Everything about a session except its history.
+    ///
+    /// [`Self::get_session`] copies every message; code that only wants the
+    /// working directory or the token totals, and runs once per tool call or
+    /// per streamed chunk, must use this instead.
+    pub async fn session_brief(&self, id: &SessionId) -> Result<SessionBrief, CoreError> {
+        let sessions = self.sessions.read().await;
+        let session = sessions.get(id).ok_or_else(|| CoreError::SessionNotFound(id.0.clone()))?;
+        let last_user_message_at = session
+            .messages
+            .iter()
+            .zip(session.message_times.iter())
+            .rev()
+            .find(|(m, _)| matches!(m, Message::User(_)))
+            .map(|(_, ts)| *ts);
+        Ok(SessionBrief {
+            name: session.name.clone(),
+            created_at: session.created_at,
+            cwd: session.cwd.clone(),
+            workflow: session.workflow.clone(),
+            parent_id: session.parent_id.clone(),
+            token_usage: session.token_usage.clone(),
+            last_context_tokens: session.last_context_tokens,
+            message_count: session.messages.len(),
+            last_user_message_at,
+            last_activity_at: session.message_times.last().copied(),
+        })
+    }
+
+    /// One page of `id`'s history: up to `limit` messages from `range`
+    /// (`usize::MAX` takes them all), never split inside a tool call.
+    ///
+    /// Only the page is copied. A [`HistoryRange::Before`] cursor whose message
+    /// is no longer in the history (compaction folded it away) is
+    /// [`CoreError::HistoryCursorNotFound`]; the caller starts again from the
+    /// newest page.
+    pub async fn history_page(
+        &self,
+        id: &SessionId,
+        range: HistoryRange<'_>,
+        limit: usize,
+    ) -> Result<HistoryPage, CoreError> {
+        use crate::history::{locate, window, window_reaching};
+        let sessions = self.sessions.read().await;
+        let session = sessions.get(id).ok_or_else(|| CoreError::SessionNotFound(id.0.clone()))?;
+        let (messages, times) = (&session.messages, &session.message_times);
+        let window = match range {
+            HistoryRange::Newest => window(messages, times, messages.len(), limit),
+            HistoryRange::Before(cursor) => {
+                let end =
+                    locate(messages, times, cursor).ok_or(CoreError::HistoryCursorNotFound)?;
+                window(messages, times, end, limit)
+            }
+            HistoryRange::NewestSince(cursor) => match locate(messages, times, cursor) {
+                Some(reach) => window_reaching(messages, times, limit, reach),
+                None => window(messages, times, messages.len(), limit),
+            },
+        };
+        Ok(HistoryPage {
+            messages: messages[window.start..window.end].to_vec(),
+            window,
+            total: messages.len(),
+        })
     }
 
     /// Removes a session from the IN-MEMORY map only. Errors if the session
@@ -1254,6 +1351,22 @@ impl SessionManager {
         }
     }
 
+    /// The trajectory events for calls `code_exec` scripts made in `id`, oldest first. Unlike
+    /// [`Self::load_trajectory`] it parses only those: see
+    /// [`SessionStore::load_nested_trajectory`].
+    pub async fn load_nested_trajectory(&self, id: &SessionId) -> Vec<TrajectoryEvent> {
+        let store = {
+            let sessions = self.sessions.read().await;
+            sessions.get(id).and_then(|s| s.store.clone())
+        };
+        match store {
+            Some(store) => tokio::task::spawn_blocking(move || store.load_nested_trajectory())
+                .await
+                .unwrap_or_default(),
+            None => Vec::new(),
+        }
+    }
+
     /// Records a provider I/O event to the session's persistent store.
     /// Silently succeeds if persistence is not configured for this session.
     pub async fn record_io_event(
@@ -1591,26 +1704,77 @@ impl SessionManager {
     /// `session/new` request specified, or an ACP client resuming an id it
     /// only knows from a prior `session/list` that spanned every project.
     pub async fn restore_session(&self, id: &SessionId) -> Option<Session> {
-        // Skip if already in memory
+        match self.load_session(id).await {
+            LoadOutcome::Restored => self.get_session(id).await.ok(),
+            LoadOutcome::AlreadyLoaded | LoadOutcome::NotFound => None,
+        }
+    }
+
+    /// Whether `id` is in memory, restoring it from disk first if it is only
+    /// saved there. Never creates a session.
+    pub async fn ensure_loaded(&self, id: &SessionId) -> bool {
+        self.load_session(id).await != LoadOutcome::NotFound
+    }
+
+    /// Brings `id` into memory if it is only saved on disk, and says which of
+    /// the three cases this was.
+    ///
+    /// Unlike [`Self::restore_session`] it hands back no copy of the history,
+    /// and it tells a session someone else restored a moment ago
+    /// ([`LoadOutcome::AlreadyLoaded`]) from one that does not exist: of two
+    /// callers loading the same session at once, exactly one restores it and
+    /// neither is told it is missing.
+    ///
+    /// Restores of one session take turns (under its persist guard), and the
+    /// one that waited finds the session already there, so a history is read
+    /// and repaired once and a restored session is never swapped for another
+    /// copy of itself. The reading and parsing run on the blocking pool: a
+    /// long history takes long enough to stall every other session's work on
+    /// that runtime thread otherwise.
+    pub async fn load_session(&self, id: &SessionId) -> LoadOutcome {
         if self.session_exists(id).await {
-            return None;
+            return LoadOutcome::AlreadyLoaded;
+        }
+        let Some(config) = self.persistence.clone() else { return LoadOutcome::NotFound };
+        let persist_guard = self.persist_guard(id).await;
+        let _held = persist_guard.lock().await;
+        if self.session_exists(id).await {
+            return LoadOutcome::AlreadyLoaded;
         }
 
-        let config = self.persistence.as_ref()?;
+        let raw_id = id.0.clone();
+        let loaded = tokio::task::spawn_blocking(move || Self::read_session(&config, &raw_id))
+            .await
+            .ok()
+            .flatten();
+        let Some(session) = loaded else { return LoadOutcome::NotFound };
+        info!("Restored session from disk: {} ({})", session.name, id.0);
+
+        match self.sessions.write().await.entry(id.clone()) {
+            std::collections::hash_map::Entry::Occupied(_) => LoadOutcome::AlreadyLoaded,
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(session);
+                LoadOutcome::Restored
+            }
+        }
+    }
+
+    /// Reads a saved session into its in-memory form. Blocking.
+    fn read_session(config: &PersistenceConfig, raw_id: &str) -> Option<Session> {
         // `open`, not `new`: this is a pure lookup that may well fail (the
         // id doesn't exist under this project) -- `new` would `create_dir_all`
         // even on that failure path, leaving a permanent empty directory
         // behind as a side effect of a session id that was never actually
         // found (see `SessionStore::open`'s doc).
-        let primary = SessionStore::open(&config.base_dir, &config.project_name, &id.0);
-        let store = if primary.load_metadata().is_ok() {
-            primary
-        } else {
-            Self::find_session_store_in_any_project(&config.base_dir, &id.0)?
+        let primary = SessionStore::open(&config.base_dir, &config.project_name, raw_id);
+        let (store, metadata) = match primary.load_metadata() {
+            Ok(metadata) => (primary, metadata),
+            Err(_) => {
+                let store = Self::find_session_store_in_any_project(&config.base_dir, raw_id)?;
+                let metadata = store.load_metadata().ok()?;
+                (store, metadata)
+            }
         };
-
-        // Check if metadata exists on disk
-        let metadata = store.load_metadata().ok()?;
 
         // Load messages from disk along with per-message compactable flags and
         // timestamps (legacy files default to compactable/now).
@@ -1632,7 +1796,7 @@ impl SessionManager {
             info!(
                 "Normalized restored session {}: merged {} call groups, relocated {} results, \
                  synthesized {} missing results, dropped {} orphan results",
-                id.0,
+                raw_id,
                 repair.merged_call_groups,
                 repair.relocated_results,
                 repair.synthesized_results,
@@ -1645,8 +1809,8 @@ impl SessionManager {
             .map(|dt| dt.timestamp() as u64)
             .unwrap_or(0);
 
-        let session = Session {
-            id: id.clone(),
+        Some(Session {
+            id: SessionId(raw_id.to_string()),
             name: metadata.name.clone(),
             created_at,
             workflow: None,
@@ -1671,16 +1835,7 @@ impl SessionManager {
             cwd: metadata.cwd.as_deref().map(std::path::PathBuf::from),
             nudges: Vec::new(),
             io_logged_fingerprints: Vec::new(),
-        };
-
-        info!("Restored session from disk: {} ({})", session.name, id.0);
-
-        let mut sessions = self.sessions.write().await;
-        // A concurrent restore or create may have got there first; keep that one.
-        match sessions.entry(id.clone()) {
-            std::collections::hash_map::Entry::Occupied(_) => None,
-            std::collections::hash_map::Entry::Vacant(slot) => Some(slot.insert(session).clone()),
-        }
+        })
     }
 
     /// Saves the current message history to disk for the given session.
@@ -2389,6 +2544,231 @@ mod tests {
             manager.create_session_with_id_and_workflow("w", "second".into(), workflow).await;
         assert_eq!(again.name, "first");
         assert_eq!(manager.message_count(&first.id).await.unwrap(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn many_callers_loading_one_session_all_find_it_with_its_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = saved_session(dir.path(), "busy", 40).await;
+        let manager = SessionManager::with_persistence(dir.path().to_path_buf(), "p".into());
+
+        let callers: Vec<_> = (0..16)
+            .map(|_| {
+                let (manager, id) = (manager.clone(), id.clone());
+                tokio::spawn(async move {
+                    let loaded = manager.ensure_loaded(&id).await;
+                    // What `session/prompt` does for an id it did not find.
+                    if manager.restore_session(&id).await.is_none() {
+                        manager.create_session_with_id(&id.0, "ACP Session".into()).await;
+                    }
+                    loaded
+                })
+            })
+            .collect();
+        for caller in callers {
+            assert!(caller.await.unwrap(), "every caller sees the session loaded");
+        }
+        assert_eq!(manager.message_count(&id).await.unwrap(), 40);
+        assert_eq!(manager.session_count().await, 1);
+    }
+
+    #[tokio::test]
+    async fn ensure_loaded_is_false_only_for_a_session_that_does_not_exist() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = saved_session(dir.path(), "here", 1).await;
+        let manager = SessionManager::with_persistence(dir.path().to_path_buf(), "p".into());
+        assert!(manager.ensure_loaded(&id).await, "restored");
+        assert!(manager.ensure_loaded(&id).await, "already in memory");
+        assert!(!manager.ensure_loaded(&SessionId("absent".into())).await);
+        assert!(!manager.session_exists(&SessionId("absent".into())).await, "never created");
+        assert!(!SessionManager::new().ensure_loaded(&id).await, "nowhere to restore from");
+    }
+
+    // ---- history pages and briefs --------------------------------------------------
+
+    #[tokio::test]
+    async fn a_history_page_is_the_tail_and_its_cursor_fetches_the_page_before() {
+        let manager = SessionManager::new();
+        let session = manager.create_session("t".into()).await;
+        manager.add_message(&session.id, Message::System("sys".into())).await.unwrap();
+        for i in 0..6 {
+            manager.add_message(&session.id, Message::User(format!("m{i}").into())).await.unwrap();
+        }
+        let text = |page: &HistoryPage| -> Vec<String> {
+            page.messages
+                .iter()
+                .map(|m| match m {
+                    Message::User(u) => u.content.clone(),
+                    _ => "sys".into(),
+                })
+                .collect()
+        };
+
+        let newest = manager.history_page(&session.id, HistoryRange::Newest, 2).await.unwrap();
+        assert_eq!(text(&newest), ["m4", "m5"]);
+        assert_eq!(newest.total, 7);
+        assert!(newest.window.has_more);
+
+        let cursor = newest.window.cursor.clone().unwrap();
+        let older =
+            manager.history_page(&session.id, HistoryRange::Before(&cursor), 3).await.unwrap();
+        assert_eq!(text(&older), ["m1", "m2", "m3"]);
+        assert!(older.window.has_more);
+
+        // A message arriving in between does not move the page a cursor names.
+        manager.add_message(&session.id, Message::User("late".into())).await.unwrap();
+        let again =
+            manager.history_page(&session.id, HistoryRange::Before(&cursor), 3).await.unwrap();
+        assert_eq!(text(&again), ["m1", "m2", "m3"]);
+
+        let oldest = older.window.cursor.clone().unwrap();
+        let first =
+            manager.history_page(&session.id, HistoryRange::Before(&oldest), 50).await.unwrap();
+        assert_eq!(text(&first), ["sys", "m0"]);
+        assert!(!first.window.has_more);
+
+        let all =
+            manager.history_page(&session.id, HistoryRange::Newest, usize::MAX).await.unwrap();
+        assert_eq!(all.messages.len(), 8);
+        assert!(!all.window.has_more);
+    }
+
+    #[tokio::test]
+    async fn loading_again_reaches_back_to_what_was_shown_however_much_was_added() {
+        let manager = SessionManager::new();
+        let session = manager.create_session("t".into()).await;
+        for i in 0..8 {
+            manager.add_message(&session.id, Message::User(format!("m{i}").into())).await.unwrap();
+        }
+        // The client was showing m4..m7.
+        let shown = manager.history_page(&session.id, HistoryRange::Newest, 4).await.unwrap();
+        let oldest_shown = shown.window.cursor.unwrap();
+        for i in 8..20 {
+            manager.add_message(&session.id, Message::User(format!("m{i}").into())).await.unwrap();
+        }
+        let reloaded = manager
+            .history_page(&session.id, HistoryRange::NewestSince(&oldest_shown), 4)
+            .await
+            .unwrap();
+        assert_eq!(reloaded.messages.len(), 16, "m4..m19: nothing it had shown is dropped");
+        assert_eq!(reloaded.window.start, 4);
+        assert!(reloaded.window.has_more);
+    }
+
+    #[tokio::test]
+    async fn loading_tells_restored_from_already_there_from_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = saved_session(dir.path(), "three", 2).await;
+        let manager = SessionManager::with_persistence(dir.path().to_path_buf(), "p".into());
+        assert_eq!(manager.load_session(&id).await, LoadOutcome::Restored);
+        assert_eq!(manager.load_session(&id).await, LoadOutcome::AlreadyLoaded);
+        assert_eq!(manager.load_session(&SessionId("absent".into())).await, LoadOutcome::NotFound);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn of_many_callers_loading_one_session_exactly_one_restores_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = saved_session(dir.path(), "once", 30).await;
+        let manager = SessionManager::with_persistence(dir.path().to_path_buf(), "p".into());
+        let callers: Vec<_> = (0..16)
+            .map(|_| {
+                let (manager, id) = (manager.clone(), id.clone());
+                tokio::spawn(async move { manager.load_session(&id).await })
+            })
+            .collect();
+        let mut outcomes = Vec::new();
+        for caller in callers {
+            outcomes.push(caller.await.unwrap());
+        }
+        assert_eq!(outcomes.iter().filter(|o| **o == LoadOutcome::Restored).count(), 1);
+        assert!(!outcomes.contains(&LoadOutcome::NotFound), "nobody is told it is missing");
+    }
+
+    #[tokio::test]
+    async fn a_history_cursor_outlives_compaction_or_is_reported_gone() {
+        let manager = SessionManager::new();
+        let session = manager.create_session("t".into()).await;
+        for i in 0..6 {
+            manager.add_message(&session.id, Message::User(format!("m{i}").into())).await.unwrap();
+        }
+        let cursor_of = |limit| {
+            let (manager, id) = (manager.clone(), session.id.clone());
+            async move {
+                let page = manager.history_page(&id, HistoryRange::Newest, limit).await.unwrap();
+                page.window.cursor.unwrap()
+            }
+        };
+        let (kept, folded) = (cursor_of(2).await, cursor_of(5).await);
+
+        // Compaction: m0..m3 become one summary, and every timestamp is rewritten.
+        let compacted: Vec<Message> = vec!["summary", "m4", "m5"]
+            .into_iter()
+            .map(|t| Message::User(t.to_string().into()))
+            .collect();
+        assert!(manager.apply_compaction(&session.id, 6, compacted, vec![true; 3]).await.unwrap());
+
+        let page =
+            manager.history_page(&session.id, HistoryRange::Before(&kept), 10).await.unwrap();
+        assert_eq!(page.messages.len(), 1, "only the summary precedes the message it names");
+        let gone = manager.history_page(&session.id, HistoryRange::Before(&folded), 10).await;
+        assert!(matches!(gone, Err(CoreError::HistoryCursorNotFound)));
+        // Loading again from a message that is gone falls back to the newest page.
+        let again =
+            manager.history_page(&session.id, HistoryRange::NewestSince(&folded), 1).await.unwrap();
+        assert_eq!(again.messages.len(), 1);
+        let unknown =
+            manager.history_page(&SessionId("absent".into()), HistoryRange::Newest, 1).await;
+        assert!(matches!(unknown, Err(CoreError::SessionNotFound(_))));
+    }
+
+    #[tokio::test]
+    async fn a_brief_reports_what_a_full_copy_would_without_the_history() {
+        let manager = SessionManager::new();
+        let session = manager
+            .create_session_for_cwd("named".into(), std::path::PathBuf::from("/work/here"))
+            .await;
+        manager.add_message(&session.id, Message::User("hi".into())).await.unwrap();
+        manager
+            .add_message(&session.id, Message::Assistant("hello".to_string().into()))
+            .await
+            .unwrap();
+        manager.add_token_usage(&session.id, 10, 5, 2, 1).await;
+
+        let brief = manager.session_brief(&session.id).await.unwrap();
+        let full = manager.get_session(&session.id).await.unwrap();
+        assert_eq!(brief.name, full.name);
+        assert_eq!(brief.created_at, full.created_at);
+        assert_eq!(brief.cwd, full.cwd);
+        assert_eq!(brief.parent_id, full.parent_id);
+        assert_eq!(brief.message_count, full.messages.len());
+        assert_eq!(brief.last_context_tokens, full.last_context_tokens);
+        assert_eq!(brief.token_usage.total_tokens, full.token_usage.total_tokens);
+        assert_eq!(brief.last_user_message_at, Some(full.message_times[0]));
+        assert_eq!(brief.last_activity_at, full.message_times.last().copied());
+        assert!(brief.workflow.is_none());
+        assert!(matches!(
+            manager.session_brief(&SessionId("absent".into())).await,
+            Err(CoreError::SessionNotFound(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn nested_trajectory_is_read_through_the_manager() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = SessionManager::with_persistence(dir.path().to_path_buf(), "p".into());
+        let session = manager.create_session("t".into()).await;
+        let event = |parent: Option<&str>| TrajectoryEvent::ToolUse {
+            timestamp: "t".into(),
+            tool_name: "file_read".into(),
+            arguments: serde_json::json!({}),
+            tool_call_id: Some("c".into()),
+            parent_tool_call_id: parent.map(str::to_string),
+        };
+        manager.record_event(&session.id, event(None)).await.unwrap();
+        manager.record_event(&session.id, event(Some("script"))).await.unwrap();
+        assert_eq!(manager.load_nested_trajectory(&session.id).await.len(), 1);
+        assert_eq!(manager.load_trajectory(&session.id).await.len(), 2);
+        assert!(manager.load_nested_trajectory(&SessionId("absent".into())).await.is_empty());
     }
 
     #[tokio::test]

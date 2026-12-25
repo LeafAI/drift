@@ -10,6 +10,7 @@ pub mod agent_link;
 pub mod background_task;
 pub mod compaction;
 pub mod delegation;
+pub mod history;
 pub mod memory;
 pub mod normalize;
 pub mod observers;
@@ -28,6 +29,7 @@ pub mod workflow_validation;
 
 pub use background_task::{BackgroundTaskInfo, BackgroundTaskStatus, ProgressHandle};
 pub use delegation::{DelegationInfo, DelegationQueue, DelegationQueuedMessage};
+pub use history::{HistoryCursor, HistoryPage, HistoryRange, HistoryWindow};
 pub use memory::{MemoryEntry, MemoryManager};
 pub use observers::{LoggingObserver, StepContext, StepObserver};
 pub use permissions::{Permission, PermissionError, PermissionSet};
@@ -43,8 +45,8 @@ pub use project::{
 };
 pub use replay::ProviderReplay;
 pub use session::{
-    NudgeCondition, NudgeConfig, RunningWork, SCHEDULE_WAKEUP_KIND, Session, SessionManager,
-    SessionTokenUsage,
+    LoadOutcome, NudgeCondition, NudgeConfig, RunningWork, SCHEDULE_WAKEUP_KIND, Session,
+    SessionBrief, SessionManager, SessionTokenUsage,
 };
 pub use storage::{FsBackend, LoadedMessages, SessionBackend, SessionStorage};
 pub use workflow::{WorkflowDefinition, WorkflowEngine, WorkflowLoader, WorkflowSource};
@@ -84,6 +86,10 @@ pub enum CoreError {
 
     #[error("message index {0} out of range")]
     MessageIndexOutOfRange(usize),
+
+    /// The message a history cursor names is no longer in the session.
+    #[error("history cursor not found")]
+    HistoryCursorNotFound,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, Hash)]

@@ -217,7 +217,7 @@ async fn handle_session_scheduler(
     }
     state
         .session_manager
-        .get_session(&sid)
+        .session_brief(&sid)
         .await
         .map_err(|_| AcpError::invalid_params().data("unknown session"))?;
     let timers: Vec<SchedulerTimer> = state
@@ -290,7 +290,7 @@ async fn handle_workspace_inventory(
             }
             let session = state
                 .session_manager
-                .get_session(&sid)
+                .session_brief(&sid)
                 .await
                 .map_err(|_| AcpError::invalid_params().data("unknown session"))?;
             let cwd = session.cwd.unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
@@ -418,7 +418,7 @@ async fn resolve_session_root(
     let session_cwd = match session_id {
         Some(sid) if !sid.trim().is_empty() => state
             .session_manager
-            .get_session(&drift_core::SessionId(sid.to_string()))
+            .session_brief(&drift_core::SessionId(sid.to_string()))
             .await
             .ok()
             .and_then(|s| s.cwd),
@@ -589,7 +589,7 @@ async fn authorized_project_root(
         // persisted records without an owner field would expose other users.
         let live = state
             .session_manager
-            .get_session(&drift_core::SessionId(sid.clone()))
+            .session_brief(&drift_core::SessionId(sid.clone()))
             .await
             .ok()
             .and_then(|s| s.cwd);

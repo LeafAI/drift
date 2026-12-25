@@ -429,6 +429,16 @@ impl ConnectionRegistry {
         self.inner.lock().await.get(session_id).map_or(0, Vec::len)
     }
 
+    /// Whether the connection `epoch` identifies is registered for `session_id`: it loaded,
+    /// resumed, prompted or attached to the session, and has not detached or closed since.
+    pub(crate) async fn is_attached(&self, session_id: &str, epoch: &ConnectionEpoch) -> bool {
+        self.inner
+            .lock()
+            .await
+            .get(session_id)
+            .is_some_and(|entries| entries.iter().any(|entry| Arc::ptr_eq(&entry.epoch, epoch)))
+    }
+
     pub(crate) async fn remove_session(&self, session_id: &str) {
         if let Some(entries) = self.inner.lock().await.remove(session_id) {
             for entry in entries.iter().filter(|entry| entry.epoch.is_peer()) {
@@ -1415,6 +1425,9 @@ fn send_tool_call_started(
     send_tool_call_started_under(session_id, tc, None, sink);
 }
 
+/// How many messages of a history are rendered between pauses that let other requests run.
+const REPLAY_YIELD_EVERY: usize = 64;
+
 /// A call a `code_exec` script made, as read back from the trajectory for replay.
 struct ReplayedScriptCall {
     tool_name: String,
@@ -2216,6 +2229,17 @@ impl AcpServer {
         let epoch_resume = epoch.clone();
         let epoch_dispatch = epoch.clone();
         let epoch_list = epoch.clone();
+        // One per connection: `session/load` runs off the dispatch loop, and this keeps the
+        // connection's other requests for the same session behind it. See `LoadGate`.
+        let load_gate = crate::session_history::LoadGate::default();
+        let gate_load = load_gate.clone();
+        let gate_resume = load_gate.clone();
+        let gate_close = load_gate.clone();
+        let gate_delete = load_gate.clone();
+        let gate_mode = load_gate.clone();
+        let gate_config = load_gate.clone();
+        let gate_prompt = load_gate.clone();
+        let gate_dispatch = load_gate;
 
         Agent
             .builder()
@@ -2260,15 +2284,30 @@ impl AcpServer {
                       connection: ConnectionTo<Client>| {
                     let state = state_load.clone();
                     let epoch = epoch_load.clone();
+                    // Restoring and replaying a long session takes long enough that, done
+                    // here, it held up every other request on the connection: a client
+                    // opening several sessions got them strictly one after another. The
+                    // place in line is taken here, in arrival order; the work runs beside
+                    // the dispatch loop.
+                    let mut turn = gate_load.begin(load_session.session_id.0.as_ref());
                     async move {
-                        Self::handle_load_session(
-                            state,
-                            load_session,
-                            responder,
-                            connection,
-                            epoch,
-                        )
-                        .await;
+                        let spawn_conn = connection.clone();
+                        let task = async move {
+                            turn.reached().await;
+                            Self::handle_load_session(
+                                state,
+                                load_session,
+                                responder,
+                                spawn_conn,
+                                epoch,
+                            )
+                            .await;
+                            drop(turn);
+                            Ok::<(), AcpError>(())
+                        };
+                        if let Err(e) = connection.spawn(task) {
+                            error!("Failed to spawn session/load handler: {e}");
+                        }
                         Ok(())
                     }
                 },
@@ -2280,7 +2319,9 @@ impl AcpServer {
                       connection: ConnectionTo<Client>| {
                     let state = state_resume.clone();
                     let epoch = epoch_resume.clone();
+                    let loaded = gate_resume.settled(resume_session.session_id.0.as_ref());
                     async move {
+                        loaded.await;
                         Self::handle_resume_session(
                             state,
                             resume_session,
@@ -2300,7 +2341,9 @@ impl AcpServer {
                       _connection| {
                     let state = state_close.clone();
                     let epoch = epoch_close.clone();
+                    let loaded = gate_close.settled(close_session.session_id.0.as_ref());
                     async move {
+                        loaded.await;
                         if !state.connections.permits(close_session.session_id.0.as_ref(), &epoch) {
                             let _ = responder.respond_with_error(AcpError::new(
                                 -32602,
@@ -2331,7 +2374,9 @@ impl AcpServer {
                       _connection| {
                     let state = state_delete.clone();
                     let epoch = epoch_delete.clone();
+                    let loaded = gate_delete.settled(delete_session.session_id.0.as_ref());
                     async move {
+                        loaded.await;
                         if !state.connections.permits(delete_session.session_id.0.as_ref(), &epoch)
                         {
                             let _ = responder.respond_with_error(AcpError::new(
@@ -2352,7 +2397,9 @@ impl AcpServer {
                       _connection| {
                     let state = state_mode.clone();
                     let epoch = epoch_mode.clone();
+                    let loaded = gate_mode.settled(set_mode.session_id.0.as_ref());
                     async move {
+                        loaded.await;
                         if !state.connections.permits(set_mode.session_id.0.as_ref(), &epoch) {
                             let _ = responder.respond_with_error(AcpError::new(
                                 -32602,
@@ -2374,7 +2421,9 @@ impl AcpServer {
                       _connection| {
                     let state = state_config.clone();
                     let epoch = epoch_config.clone();
+                    let loaded = gate_config.settled(set_config.session_id.0.as_ref());
                     async move {
+                        loaded.await;
                         if !state.connections.permits(set_config.session_id.0.as_ref(), &epoch) {
                             let _ = responder.respond_with_error(AcpError::new(
                                 -32602,
@@ -2404,6 +2453,9 @@ impl AcpServer {
                       connection: ConnectionTo<Client>| {
                     let state = state_prompt.clone();
                     let epoch = epoch_prompt.clone();
+                    // A turn started behind a `session/load` of the same session must not
+                    // put its output in the middle of that load's replay.
+                    let loaded = gate_prompt.settled(prompt.session_id.0.as_ref());
                     async move {
                         // Admit in the dispatch loop, before spawning execution:
                         // successive frames on one connection retain their arrival
@@ -2428,6 +2480,7 @@ impl AcpServer {
                         let spawn_conn = connection.clone();
                         let task = async move {
                             use futures::FutureExt;
+                            loaded.await;
                             let handled =
                                 std::panic::AssertUnwindSafe(Self::handle_prompt_request(
                                     state, prompt, responder, spawn_conn, epoch, ticket, expiry,
@@ -2470,6 +2523,7 @@ impl AcpServer {
                 move |message: Dispatch, cx: ConnectionTo<Client>| {
                     let state = state_dispatch.clone();
                     let epoch = epoch_dispatch.clone();
+                    let gate_dispatch = gate_dispatch.clone();
                     async move {
                         match message {
                             // Responses to requests *we* initiated (e.g.
@@ -2484,6 +2538,12 @@ impl AcpServer {
                             // resume where clients may replay cached dispatches
                             // the server no longer cares about.
                             other => {
+                                if let Dispatch::Request(ref req, _) = other
+                                    && let Some(session) =
+                                        req.params().get("sessionId").and_then(|v| v.as_str())
+                                {
+                                    gate_dispatch.settled(session).await;
+                                }
                                 if let Dispatch::Request(ref req, _) = other {
                                     let m = req.method();
                                     if m == SESSION_ATTACH_METHOD || m == SESSION_DETACH_METHOD {
@@ -2511,6 +2571,10 @@ impl AcpServer {
                                                     "extension not available to peer clients",
                                                 )));
                                         }
+                                        return Ok(());
+                                    }
+                                    if m == crate::session_history::SESSION_HISTORY_METHOD {
+                                        Self::handle_session_history(&state, other, &epoch).await;
                                         return Ok(());
                                     }
                                     if crate::projects::is_project_method(m) {
@@ -2690,6 +2754,9 @@ impl AcpServer {
                         ),(
                             SESSION_QUEUE_CAPABILITY.to_string(),
                             serde_json::json!({"version":1,"enqueue":SESSION_ENQUEUE_METHOD,"discipline":"fifo","limit":64,"insert":"cc.leafai/insert","priorityReserve":1,"promote":SESSION_PROMOTE_METHOD,"dequeue":SESSION_DEQUEUE_METHOD,"progress":SESSION_QUEUE_PROGRESS}),
+                        ),(
+                            crate::session_history::SESSION_HISTORY_CAPABILITY.to_string(),
+                            crate::session_history::capability(),
                         )])),
                 )
                 .meta(meta),
@@ -2767,8 +2834,10 @@ impl AcpServer {
         session_id: &str,
     ) -> serde_json::Map<String, serde_json::Value> {
         let mut meta = serde_json::Map::new();
+        // A brief, not the session: this runs on every load and resume, and the session
+        // itself would be a copy of its whole history.
         let Ok(session) =
-            state.session_manager.get_session(&DriftSessionId(session_id.to_string())).await
+            state.session_manager.session_brief(&DriftSessionId(session_id.to_string())).await
         else {
             return meta;
         };
@@ -2799,28 +2868,24 @@ impl AcpServer {
                 serde_json::Value::String(cwd.to_string_lossy().into_owned()),
             );
         }
-        meta.insert("messageCount".to_string(), serde_json::json!(session.messages.len()));
+        meta.insert("messageCount".to_string(), serde_json::json!(session.message_count));
 
         // Timestamp of the most recent `Message::User` entry (the last
         // genuine user turn, as opposed to the last message of any kind --
         // an assistant reply or tool result would otherwise usually win and
         // be a less useful "when did the user last actually say something"
         // signal for a client's session picker).
-        let last_user_message_at = session
-            .messages
-            .iter()
-            .zip(session.message_times.iter())
-            .rev()
-            .find(|(m, _)| matches!(m, Message::User(_)))
-            .map(|(_, ts)| serde_json::Value::String(ts.to_rfc3339()));
-        if let Some(ts) = last_user_message_at {
-            meta.insert("lastUserMessageAt".to_string(), ts);
+        if let Some(ts) = session.last_user_message_at {
+            meta.insert(
+                "lastUserMessageAt".to_string(),
+                serde_json::Value::String(ts.to_rfc3339()),
+            );
         }
         // Timestamp of the single most recent message of any kind --
         // complements `lastUserMessageAt` with a plain "last activity at
         // all" signal (e.g. a long-running assistant/tool turn still in
         // flight when the client asks).
-        if let Some(ts) = session.message_times.last() {
+        if let Some(ts) = session.last_activity_at {
             meta.insert("lastActivityAt".to_string(), serde_json::Value::String(ts.to_rfc3339()));
         }
 
@@ -2991,38 +3056,78 @@ impl AcpServer {
         state: &ServerState,
         session_id: &DriftSessionId,
         connection: &ConnectionTo<Client>,
+        page: Option<Vec<Message>>,
     ) {
-        let messages = match state.session_manager.get_messages(session_id).await {
-            Ok(m) => m,
-            Err(e) => {
-                warn!("Failed to load messages to replay for session {}: {}", session_id.0, e);
-                return;
-            }
+        let messages = match page {
+            Some(messages) => messages,
+            None => match state.session_manager.get_messages(session_id).await {
+                Ok(m) => m,
+                Err(e) => {
+                    warn!("Failed to load messages to replay for session {}: {}", session_id.0, e);
+                    return;
+                }
+            },
         };
 
         let acp_session_id: SessionId = session_id.0.clone().into();
-        let send = |update: SessionUpdate| {
+        let mut send = |update: SessionUpdate| {
             let notification = SessionNotification::new(acp_session_id.clone(), update);
             if let Err(e) = connection.send_notification(notification) {
                 warn!("Failed to replay a session/update for session {}: {}", session_id.0, e);
             }
         };
+        Self::replay_messages(state, session_id, &messages, &mut send).await;
+    }
 
+    /// Renders `messages` (all of a session's history, or one page of it) as the
+    /// `session/update`s a client is shown, handing each to `emit` in order. See
+    /// [`Self::replay_session_history`] for how each kind of message is rendered.
+    ///
+    /// Gives way to other work every [`REPLAY_YIELD_EVERY`] messages: a long history is
+    /// rendered on the connection's own task, and without that every other request on the
+    /// connection would wait for the whole of it.
+    pub(crate) async fn replay_messages(
+        state: &ServerState,
+        session_id: &DriftSessionId,
+        messages: &[Message],
+        emit: &mut (dyn FnMut(SessionUpdate) + Send),
+    ) {
+        let mut send = |update: SessionUpdate| emit(update);
+        let has_results = messages.iter().any(|m| matches!(m, Message::Tool(_)));
         // File changes persisted when the calls ran, keyed by tool-call id, so a
         // reloaded session shows the same diffs the live one did. Loaded once; a
-        // missing or damaged file just means replay without diffs.
-        let mut changes: std::collections::HashMap<String, drift_tools::ChangeReport> = state
-            .session_manager
-            .load_changes(session_id)
-            .await
-            .iter()
-            .filter_map(crate::tool_diff::from_record)
-            .collect();
-        // What `code_exec` scripts called, by script call id, in the order they ran.
-        let mut script_calls =
-            Self::script_calls_by_parent(state.session_manager.load_trajectory(session_id).await);
+        // missing or damaged file just means replay without diffs. Only a tool
+        // result can carry one, so a page without results reads nothing.
+        let mut changes: std::collections::HashMap<String, drift_tools::ChangeReport> =
+            if has_results {
+                state
+                    .session_manager
+                    .load_changes(session_id)
+                    .await
+                    .iter()
+                    .filter_map(crate::tool_diff::from_record)
+                    .collect()
+            } else {
+                Default::default()
+            };
+        // What `code_exec` scripts called, by script call id, in the order they ran. Only a
+        // `code_exec` result has any, and the trajectory they are read from can be hundreds
+        // of megabytes, so it is opened only for a page that holds one.
+        let ran_script = messages.iter().any(
+            |m| matches!(m, Message::Tool(t) if t.tool.name == drift_tools::CODE_EXEC_TOOL_NAME),
+        );
+        let mut script_calls = if ran_script {
+            Self::script_calls_by_parent(
+                state.session_manager.load_nested_trajectory(session_id).await,
+            )
+        } else {
+            Default::default()
+        };
 
-        for message in &messages {
+        for (index, message) in messages.iter().enumerate() {
+            if index > 0 && index % REPLAY_YIELD_EVERY == 0 {
+                tokio::task::yield_now().await;
+            }
             match StoredMessage::from(message) {
                 StoredMessage::System { .. } => {}
                 StoredMessage::User { content, media } => {
@@ -3478,13 +3583,15 @@ impl AcpServer {
     async fn ensure_session(state: &ServerState, raw_id: &str) {
         let session_id = DriftSessionId(raw_id.to_string());
 
-        if state.session_manager.session_exists(&session_id).await {
+        // Try restoring from disk; if not found, create a fresh session. Another request may
+        // be restoring the same session at this moment: it is then reported as already
+        // loaded, never as missing, so a saved session is not taken for a new one.
+        let outcome = state.session_manager.load_session(&session_id).await;
+        if outcome == drift_core::LoadOutcome::AlreadyLoaded {
             Self::ensure_system_message(state, &session_id).await;
             return;
         }
-
-        // Try restoring from disk; if not found, create a fresh session.
-        if state.session_manager.restore_session(&session_id).await.is_some() {
+        if outcome == drift_core::LoadOutcome::Restored {
             // A session persisted before a turn crashed mid-flight (e.g. the
             // provider process was killed before `save_messages` ran at
             // turn-end) can be missing its system message entirely, since
@@ -3639,6 +3746,13 @@ impl AcpServer {
         epoch: ConnectionEpoch,
     ) {
         let raw_id: String = req.session_id.0.to_string();
+        let history = match crate::session_history::LoadHistory::from_meta(req.meta.as_ref()) {
+            Ok(history) => history,
+            Err(reason) => {
+                let _ = responder.respond_with_error(AcpError::invalid_params().data(reason));
+                return;
+            }
+        };
 
         // An automatic tab must never restore a session closed after the poll.
         let active_only = req
@@ -3677,7 +3791,26 @@ impl AcpServer {
         }
 
         let mode_state = Self::build_session_mode_state(&state, &raw_id).await;
-        let meta = Self::build_session_metadata_meta(&state, &raw_id).await;
+        let mut meta = Self::build_session_metadata_meta(&state, &raw_id).await;
+        let session_id = DriftSessionId(raw_id);
+        // A client that asked for a limit is replayed one page, the end of the history, and
+        // told where it starts so it can fetch what came before (`_cc.leafai/session/history`).
+        // Taken once, here: the response describes exactly the messages that are replayed.
+        let page = match &history {
+            Some(history) => state
+                .session_manager
+                .history_page(&session_id, history.range(), history.limit)
+                .await
+                .ok(),
+            None => None,
+        };
+        if let Some(page) = &page {
+            meta.insert(
+                crate::session_history::HISTORY_META_KEY.to_string(),
+                serde_json::Value::Object(crate::session_history::page_details(page)),
+            );
+        }
+        let page = page.map(|page| page.messages);
         let replay_first = req
             .meta
             .as_ref()
@@ -3689,7 +3822,7 @@ impl AcpServer {
         // explicitly request a response after replay so history can be captured
         // with a precise completion boundary, not a timeout heuristic.
         if replay_first {
-            Self::replay_session_history(&state, &DriftSessionId(raw_id), &connection).await;
+            Self::replay_session_history(&state, &session_id, &connection, page).await;
             let _ = responder.respond(response);
             Self::advertise_commands(&connection, req.session_id);
             return;
@@ -3697,12 +3830,73 @@ impl AcpServer {
         let _ = responder.respond(response);
         Self::advertise_commands(&connection, req.session_id.clone());
 
-        // Per ACP `session/load` semantics: stream the entire (not-yet-
-        // compacted) conversation history back to the client via
-        // notifications. `session/resume` deliberately does not do this --
-        // see `replay_session_history`'s doc comment.
-        let session_id = DriftSessionId(raw_id);
-        Self::replay_session_history(&state, &session_id, &connection).await;
+        // Per ACP `session/load` semantics: stream the (not-yet-compacted)
+        // conversation history back to the client via notifications -- all of
+        // it unless the client asked for a limit. `session/resume` deliberately
+        // does not do this -- see `replay_session_history`'s doc comment.
+        Self::replay_session_history(&state, &session_id, &connection, page).await;
+    }
+
+    /// Handles `_cc.leafai/session/history`: the page of a session's history before a cursor.
+    async fn handle_session_history(
+        state: &ServerState,
+        message: Dispatch,
+        epoch: &ConnectionEpoch,
+    ) {
+        let Dispatch::Request(request, responder) = message else { return };
+        let result = Self::session_history(state, request.params(), epoch).await;
+        if let Err(error) = responder.respond_with_result(result) {
+            tracing::warn!("session history response failed: {error}");
+        }
+    }
+
+    /// One page of history, rendered as the same `session/update`s a `session/load` replays,
+    /// but returned in the response: a client puts them in front of what it already shows,
+    /// and must be able to tell them from updates of a turn that is running meanwhile.
+    ///
+    /// Only for a session this connection has loaded (or resumed, or prompted) and may still
+    /// access. That is no more than `session/load` itself hands out, and it never brings a
+    /// session into memory.
+    async fn session_history(
+        state: &ServerState,
+        params: &serde_json::Value,
+        epoch: &ConnectionEpoch,
+    ) -> Result<serde_json::Value, AcpError> {
+        let request = crate::session_history::PageRequest::from_params(params)
+            .map_err(|reason| AcpError::invalid_params().data(reason))?;
+        let not_loaded = || AcpError::new(-32602, "session not found or not loaded here");
+        if !state.connections.permits(&request.session_id, epoch)
+            || !state.connections.is_attached(&request.session_id, epoch).await
+        {
+            return Err(not_loaded());
+        }
+        let session_id = DriftSessionId(request.session_id.clone());
+        let page = state
+            .session_manager
+            .history_page(&session_id, request.range(), request.limit)
+            .await
+            .map_err(|error| match error {
+                // The message the client named was folded into a summary by a compaction
+                // since. Told apart from the other failures so it can load the session again.
+                drift_core::CoreError::HistoryCursorNotFound => {
+                    AcpError::new(-32602, "history cursor not found")
+                        .data(serde_json::json!({ "reason": "cursor_not_found" }))
+                }
+                _ => not_loaded(),
+            })?;
+
+        let mut updates = Vec::new();
+        Self::replay_messages(state, &session_id, &page.messages, &mut |update| {
+            updates.push(update)
+        })
+        .await;
+        let mut result = crate::session_history::page_details(&page);
+        result.insert("sessionId".into(), serde_json::json!(request.session_id));
+        result.insert(
+            "updates".into(),
+            serde_json::to_value(updates).map_err(|_| AcpError::internal_error())?,
+        );
+        Ok(serde_json::Value::Object(result))
     }
 
     /// Returns whether a session with `raw_id` can be loaded: it is already in
@@ -3710,9 +3904,7 @@ impl AcpServer {
     /// memory as a side effect, but an unknown ID is never created here — that
     /// is what distinguishes `session/load` from the create-if-absent paths.
     async fn session_loadable(state: &ServerState, raw_id: &str) -> bool {
-        let session_id = DriftSessionId(raw_id.to_string());
-        state.session_manager.session_exists(&session_id).await
-            || state.session_manager.restore_session(&session_id).await.is_some()
+        state.session_manager.ensure_loaded(&DriftSessionId(raw_id.to_string())).await
     }
 
     /// Handles session resume request — restores a session so execution can continue.
@@ -3940,7 +4132,7 @@ impl AcpServer {
                 let mode = state.permissions.effective_mode(&session.0).await;
                 let (prompter, user_prompter) =
                     Self::background_turn_prompters(&state, &session.0, mode);
-                let session_data = state.session_manager.get_session(&session).await?;
+                let session_data = state.session_manager.session_brief(&session).await?;
                 if let Some(workflow) = session_data.workflow {
                     Self::run_workflow(state.clone(), &session.0, &workflow, prompter).await
                 } else {
@@ -3975,7 +4167,7 @@ impl AcpServer {
                     if !state.stream
                         || state
                             .session_manager
-                            .get_session(&session)
+                            .session_brief(&session)
                             .await
                             .is_ok_and(|s| s.workflow.is_some())
                     {
@@ -5052,11 +5244,11 @@ impl AcpServer {
         let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
         state.memory.new_session(&cwd, &raw_id).await;
 
-        // Restore existing session from disk, or create new one
-        if !state.session_manager.session_exists(&session_id).await {
-            // Try restoring from persisted messages first
-            let restored = state.session_manager.restore_session(&session_id).await;
-            if restored.is_none() {
+        // Restore existing session from disk, or create new one. A session another request
+        // restored a moment ago is "already loaded", not "missing": see `ensure_session`.
+        let outcome = state.session_manager.load_session(&session_id).await;
+        if outcome != drift_core::LoadOutcome::AlreadyLoaded {
+            if outcome == drift_core::LoadOutcome::NotFound {
                 // No persisted session — create fresh
                 if let Some(workflow) = state.workflow_definition.clone() {
                     state
@@ -5493,7 +5685,7 @@ impl AcpServer {
         // the client cancelled before the turn finished; dropping the in-flight
         // future aborts the provider call and releases its locks.
         let turn = async {
-            match state.session_manager.get_session(&session_id).await {
+            match state.session_manager.session_brief(&session_id).await {
                 Ok(session) => {
                     if let Some(workflow) = session.workflow {
                         Self::run_workflow(
@@ -8790,7 +8982,7 @@ impl AcpServer {
             .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
             .unwrap_or_else(|| std::path::PathBuf::from("."));
         let session_cwd =
-            state.session_manager.get_session(session_id).await.ok().and_then(|s| s.cwd);
+            state.session_manager.session_brief(session_id).await.ok().and_then(|s| s.cwd);
         let cwd = session_cwd.unwrap_or_else(|| {
             std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
         });
@@ -9506,7 +9698,7 @@ impl AcpServer {
             None => return,
         };
 
-        let totals = match state.session_manager.get_session(session_id).await {
+        let totals = match state.session_manager.session_brief(session_id).await {
             Ok(s) => s.token_usage,
             Err(_) => return,
         };
@@ -9965,7 +10157,7 @@ impl AcpServer {
         if !state.compaction.auto_compact || window == 0 {
             return;
         }
-        let last_context_tokens = match state.session_manager.get_session(session_id).await {
+        let last_context_tokens = match state.session_manager.session_brief(session_id).await {
             Ok(s) => s.last_context_tokens,
             Err(_) => return,
         };

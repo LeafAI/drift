@@ -40,6 +40,13 @@
               "promote": "_cc.leafai/session/promote",
               "dequeue": "_cc.leafai/session/dequeue",
               "progress": "_cc.leafai/session/queueProgress"
+            },
+            "cc.leafai/sessionHistory": {
+              "version": 1,
+              "limit": "cc.leafai/historyLimit",
+              "since": "cc.leafai/historySince",
+              "page": "_cc.leafai/session/history",
+              "maxLimit": 1000
             }
           }
         },
@@ -634,6 +641,13 @@
               "promote": "_cc.leafai/session/promote",
               "dequeue": "_cc.leafai/session/dequeue",
               "progress": "_cc.leafai/session/queueProgress"
+            },
+            "cc.leafai/sessionHistory": {
+              "version": 1,
+              "limit": "cc.leafai/historyLimit",
+              "since": "cc.leafai/historySince",
+              "page": "_cc.leafai/session/history",
+              "maxLimit": 1000
             }
           }
         },
@@ -1712,6 +1726,13 @@
               "promote": "_cc.leafai/session/promote",
               "dequeue": "_cc.leafai/session/dequeue",
               "progress": "_cc.leafai/session/queueProgress"
+            },
+            "cc.leafai/sessionHistory": {
+              "version": 1,
+              "limit": "cc.leafai/historyLimit",
+              "since": "cc.leafai/historySince",
+              "page": "_cc.leafai/session/history",
+              "maxLimit": 1000
             }
           }
         },
@@ -2643,6 +2664,13 @@
               "promote": "_cc.leafai/session/promote",
               "dequeue": "_cc.leafai/session/dequeue",
               "progress": "_cc.leafai/session/queueProgress"
+            },
+            "cc.leafai/sessionHistory": {
+              "version": 1,
+              "limit": "cc.leafai/historyLimit",
+              "since": "cc.leafai/historySince",
+              "page": "_cc.leafai/session/history",
+              "maxLimit": 1000
             }
           }
         },

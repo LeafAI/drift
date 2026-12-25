@@ -706,6 +706,33 @@ impl SessionStore {
         Ok(events)
     }
 
+    /// The trajectory events for calls a `code_exec` script made (the ones with a
+    /// `parent_tool_call_id`), oldest first.
+    ///
+    /// A trajectory grows to hundreds of megabytes and almost none of it is nested calls, so
+    /// this reads it line by line and parses only the lines that name a parent. A line that
+    /// cannot be read is skipped: this feeds the replay of a session, which must not fail
+    /// because of one bad record.
+    pub fn load_nested_trajectory(&self) -> Vec<TrajectoryEvent> {
+        use std::io::BufRead;
+        let Ok(file) = fs::File::open(&self.trajectory_path) else {
+            return Vec::new();
+        };
+        std::io::BufReader::new(file)
+            .lines()
+            .map_while(Result::ok)
+            .filter(|line| line.contains("\"parent_tool_call_id\""))
+            .filter_map(|line| serde_json::from_str::<TrajectoryEvent>(&line).ok())
+            .filter(|event| {
+                matches!(
+                    event,
+                    TrajectoryEvent::ToolUse { parent_tool_call_id: Some(_), .. }
+                        | TrajectoryEvent::ToolResult { parent_tool_call_id: Some(_), .. }
+                )
+            })
+            .collect()
+    }
+
     /// Saves the full message history as `messages.json`.
     ///
     /// This file is used for session resume — on reconnect, the
@@ -1272,6 +1299,62 @@ mod tests {
         assert!(
             matches!(back, TrajectoryEvent::ToolResult { parent_tool_call_id: Some(ref p), .. } if p == "s")
         );
+    }
+
+    #[test]
+    fn nested_trajectory_keeps_only_script_calls_and_survives_a_bad_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = make_store(dir.path());
+        let own = |id: &str| TrajectoryEvent::ToolUse {
+            timestamp: "t".into(),
+            tool_name: "shell_exec".into(),
+            // A model-made call whose arguments merely mention the field name.
+            arguments: serde_json::json!({ "command": "grep parent_tool_call_id" }),
+            tool_call_id: Some(id.into()),
+            parent_tool_call_id: None,
+        };
+        let nested_use = TrajectoryEvent::ToolUse {
+            timestamp: "t".into(),
+            tool_name: "file_read".into(),
+            arguments: serde_json::json!({}),
+            tool_call_id: Some("s.0".into()),
+            parent_tool_call_id: Some("s".into()),
+        };
+        let nested_result = TrajectoryEvent::ToolResult {
+            timestamp: "t".into(),
+            tool_name: "file_read".into(),
+            content: serde_json::json!("body"),
+            is_error: false,
+            tool_call_id: Some("s.0".into()),
+            parent_tool_call_id: Some("s".into()),
+        };
+        store.append_event(&own("a")).unwrap();
+        store.append_event(&nested_use).unwrap();
+        // A torn line that names the field must not stop the rest loading.
+        let mut file = fs::OpenOptions::new().append(true).open(&store.trajectory_path).unwrap();
+        writeln!(file, "{{\"type\":\"tool_use\",\"parent_tool_call_id\":\"s\"").unwrap();
+        store.append_event(&nested_result).unwrap();
+        store.append_event(&own("b")).unwrap();
+
+        let nested = store.load_nested_trajectory();
+        assert_eq!(nested.len(), 2);
+        assert!(
+            matches!(&nested[0], TrajectoryEvent::ToolUse { tool_call_id: Some(id), .. } if id == "s.0")
+        );
+        assert!(
+            matches!(&nested[1], TrajectoryEvent::ToolResult { tool_call_id: Some(id), .. } if id == "s.0")
+        );
+        assert_eq!(
+            store.load_trajectory().map(|all| all.len()).ok(),
+            None,
+            "the full load rejects the torn line"
+        );
+    }
+
+    #[test]
+    fn nested_trajectory_of_a_session_without_one_is_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(make_store(dir.path()).load_nested_trajectory().is_empty());
     }
 
     #[test]
