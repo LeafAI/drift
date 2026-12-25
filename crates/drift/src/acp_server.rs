@@ -10332,11 +10332,6 @@ impl AcpServer {
         tool_list: aisdk::core::tools::ToolList,
         stream_sink: &Option<tokio::sync::mpsc::UnboundedSender<drift_provider::StreamDelta>>,
     ) -> drift_provider::DriftProviderResult<drift_provider::GenerateResponse> {
-        // Computed before acquiring the provider lock below -- pure
-        // in-memory string building over the (already-registered) tool
-        // list, no I/O and no lock of its own -- so it never contends with
-        // whatever else might be waiting on that lock.
-        let tool_docs = state.tool_registry.generate_tool_documentation();
         let provider = Self::effective_provider(state, session_id).await;
         let mut provider = drift_provider::acquire_generator(&provider).await;
         // Synced here, on the generator this call is about to use, rather
@@ -10356,7 +10351,13 @@ impl AcpServer {
         // round-trip. Never `lock().await` the provider around a
         // generation: that puts every other session's turn in line behind
         // this one.
-        provider.set_tool_documentation(tool_docs);
+        //
+        // No `set_tool_documentation` here: the tool list already carries
+        // every tool's description and JSON schema, and the Markdown
+        // rendering `generate_tool_documentation` produces is the same
+        // information again (~20 KB per request on the Anthropic path).
+        // `docs/anthropic.md` records that the OAuth gate never depended
+        // on body size, so nothing needs the duplicate.
         let effort = state
             .session_manager
             .session_config_option(session_id, Self::THINKING_CONFIG_ID)
@@ -10755,10 +10756,8 @@ impl AcpServer {
                 if tool_list.tools.lock().unwrap().is_empty() { None } else { Some(tool_list) };
 
             let response = {
-                let tool_docs = state.tool_registry.generate_tool_documentation();
                 let provider = Self::effective_provider(state, session_id).await;
                 let mut provider = drift_provider::acquire_generator(&provider).await;
-                provider.set_tool_documentation(tool_docs);
                 provider.generate_text_with_tools(messages, tools_option).await?
             };
 
@@ -11060,11 +11059,9 @@ impl AcpServer {
         let tools_option =
             if tool_list.tools.lock().unwrap().is_empty() { None } else { Some(tool_list) };
 
-        let tool_docs = state.tool_registry.generate_tool_documentation();
         let provider = Self::effective_provider(state, session_id).await;
         let provider_result = tokio::time::timeout(Duration::from_secs(timeout_secs), async {
             let mut provider = drift_provider::acquire_generator(&provider).await;
-            provider.set_tool_documentation(tool_docs);
             provider.generate_text_with_tools(messages, tools_option).await
         })
         .await;
@@ -11690,6 +11687,62 @@ mod tests {
             !messages.iter().any(|m| matches!(m, Message::Assistant(_))),
             "no assistant message may be recorded for a failed turn"
         );
+    }
+
+    /// The tool list already carries every tool's description and schema;
+    /// the request must not also carry a Markdown rendering of the same
+    /// tools as a second system block.
+    #[tokio::test]
+    async fn a_request_describes_each_tool_once_in_the_tool_list_not_again_in_the_system_prompt() {
+        let bodies = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let mock_server = MockServer::start().await;
+        let recorded = bodies.clone();
+        Mock::given(method("POST"))
+            .and(path("/messages"))
+            .respond_with(move |req: &Request| {
+                recorded.lock().unwrap().push(serde_json::from_slice(&req.body).unwrap());
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "id": "msg_1",
+                    "model": "test-model",
+                    "stop_reason": "end_turn",
+                    "content": [{"type": "text", "text": "ok"}],
+                    "usage": {"input_tokens": 1, "output_tokens": 1}
+                }))
+            })
+            .mount(&mock_server)
+            .await;
+
+        let config = DriftProviderConfig::new("anthropic-compatible", "test-model")
+            .with_api_key("test-key")
+            .with_base_url(mock_server.uri());
+        let inner: drift_provider::SharedProvider =
+            Arc::new(Mutex::new(DriftProvider::new(config).unwrap()));
+        let provider = Arc::new(Mutex::new(drift_provider::HotSwapProvider::new(inner)))
+            as Arc<Mutex<dyn TextGenerator>>;
+        let registry = crate::build_tool_registry(&crate::config::DriftConfig::default(), None);
+        let state =
+            make_state_with_parts(provider, Arc::new(registry), Arc::new(McpClientManager::new()));
+        let sid = DriftSessionId("tool-docs-once".into());
+        state.session_manager.create_session_with_id(&sid.0, "t".into()).await;
+        let prompt = AcpServer::build_default_system_prompt(&state, &sid).await;
+        state
+            .session_manager
+            .add_message(&sid, Message::System(prompt.as_str().into()))
+            .await
+            .unwrap();
+        state.session_manager.add_message(&sid, Message::User("hello".into())).await.unwrap();
+        AcpServer::run_tool_calling_loop(state.clone(), &sid, None, None, None, None)
+            .await
+            .expect("turn");
+
+        let bodies = bodies.lock().unwrap();
+        let body = &bodies[0];
+        let tools = body["tools"].as_array().expect("tools array");
+        assert!(tools.iter().any(|t| t["name"] == "file_edit"), "{body}");
+        let system = body["system"].as_array().expect("system blocks");
+        assert_eq!(system.len(), 1, "one system block, no tool-docs block: {system:?}");
+        let text = system[0]["text"].as_str().unwrap();
+        assert!(!text.contains("## Available Tools"), "tool docs duplicated into system prompt");
     }
 
     #[tokio::test]
