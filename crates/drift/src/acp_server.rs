@@ -2308,7 +2308,7 @@ impl AcpServer {
                             ));
                             return Ok(());
                         }
-                        Self::handle_close_session(state, close_session, responder).await;
+                        Self::handle_close_session(state, close_session, responder, epoch).await;
                         Ok(())
                     }
                 },
@@ -4063,8 +4063,16 @@ impl AcpServer {
         state: ServerState,
         req: CloseSessionRequest,
         responder: agent_client_protocol::Responder<CloseSessionResponse>,
+        epoch: ConnectionEpoch,
     ) {
         let session_id = DriftSessionId(req.session_id.0.to_string());
+        // A delegation belongs to its parent session, not to whoever is viewing
+        // it: closing only detaches this client and leaves the work running.
+        if state.session_manager.delegation_session_ids().await.contains(&session_id) {
+            state.connections.detach_session(&session_id.0, &epoch).await;
+            let _ = responder.respond(CloseSessionResponse::new());
+            return;
+        }
         let _freeze = match state.connections.prompts.freeze(&session_id.0) {
             Ok(freeze) => freeze,
             Err(error) => {
@@ -4186,6 +4194,8 @@ impl AcpServer {
         entries.extend(
             active_entries.into_iter().filter(|entry| !persisted_ids.contains(&entry.metadata.id)),
         );
+        let delegation_ids = state.session_manager.delegation_session_ids().await;
+        let delegation_info = state.session_manager.delegations_by_sub_session().await;
         let sessions = {
             let mut infos = Vec::with_capacity(entries.len());
             for entry in entries {
@@ -4218,6 +4228,25 @@ impl AcpServer {
                 if summary {
                     let mut meta = serde_json::Map::new();
                     meta.insert("active".into(), serde_json::json!(active));
+                    let id = DriftSessionId(entry.metadata.id.clone());
+                    if delegation_ids.contains(&id) {
+                        meta.insert("delegate".into(), serde_json::json!(true));
+                    }
+                    // The `delegate` tool call returns as soon as the work starts,
+                    // so this is the only source of the delegation's real state.
+                    if let Some((parent, info)) = delegation_info.get(&id) {
+                        let status = match info.status {
+                            drift_core::BackgroundTaskStatus::Running => "running",
+                            drift_core::BackgroundTaskStatus::Completed => "completed",
+                            drift_core::BackgroundTaskStatus::Failed => "failed",
+                            drift_core::BackgroundTaskStatus::Cancelled => "cancelled",
+                        };
+                        let prompt: String = info.prompt.chars().take(200).collect();
+                        meta.insert(
+                            "delegation".into(),
+                            serde_json::json!({"parentSessionId": parent.0, "status": status, "prompt": prompt}),
+                        );
+                    }
                     if active {
                         meta.insert(
                             "running".into(),

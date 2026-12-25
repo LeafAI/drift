@@ -988,6 +988,25 @@ describe("session polling", () => {
     expect(clock.pending).toBe(0);
   });
 
+  test("a delegation is opened only on request and closing its tab leaves it running", async () => {
+    const { c, server, state } = rig();
+    c.start();
+    const child = { ...SESSION, sessionId: "s1-1", title: "Delegation", _meta: { active: true, delegate: true } };
+    await server.connect([active, child]);
+    const sent = (method: string) => server.last.sent.filter(m => m.method === method);
+    expect(sent("session/load").map(m => m.params.sessionId)).toEqual(["s1"]);
+
+    c.select("s1-1");
+    await tick();
+    expect(state().app.openOrder).toContain("s1-1");
+
+    c.closeTab("s1-1");
+    await tick();
+    expect(state().app.openOrder).not.toContain("s1-1");
+    expect(sent("session/close")).toHaveLength(0);
+    c.dispose();
+  });
+
   test("a failed background load can retry and a remote close leaves the saved session listed", async () => {
     const { c, server, clock, state } = rig();
     c.start();

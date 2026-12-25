@@ -1800,3 +1800,90 @@ async fn web_turn_finishes_once_offline_and_replays_after_reconnect() {
     assert_eq!(llm.received_requests().await.unwrap().len(), 2);
     let _ = child.kill().await;
 }
+
+/// A delegation is marked as one in the session poll, and closing it (a viewer
+/// closing its tab) must leave the background work running.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ws_closing_a_delegation_session_leaves_it_running() {
+    let llm = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(|request: &wiremock::Request| {
+            let body = String::from_utf8_lossy(&request.body);
+            let ok = ResponseTemplate::new(200);
+            if !body.contains("please delegate") {
+                // The delegation's own turn: slow enough to be closed mid-flight.
+                ok.set_delay(Duration::from_secs(3))
+                    .set_body_json(chat_completion_body("child done"))
+            } else if !body.contains("call_delegate") {
+                ok.set_body_json(tool_call_completion_body(
+                    "call_delegate",
+                    "delegate",
+                    r#"{"prompt":"child task"}"#,
+                ))
+            } else {
+                ok.set_body_json(chat_completion_body("parent done"))
+            }
+        })
+        .mount(&llm)
+        .await;
+    let home = TempDir::new().unwrap();
+    write_config(home.path(), &llm.uri());
+    let addr = format!("127.0.0.1:{}", free_port().await);
+    let mut server = spawn_drift_ws(home.path(), &addr);
+    wait_for_ws_server(&addr).await;
+    let mut ws = connect_ws(&addr).await;
+    let init = json!({"protocolVersion":1,"clientCapabilities":{}});
+    session_rpc(&mut ws, 1, "initialize", init).await;
+    let cwd = home.path().to_str().unwrap();
+    let parent =
+        session_rpc(&mut ws, 2, "session/new", json!({"cwd":cwd,"mcpServers":[]})).await["result"]
+            ["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+    let prompt = |text: &str| json!({"sessionId":parent,"prompt":[{"type":"text","text":text}]});
+    session_rpc(&mut ws, 3, "session/prompt", prompt("please delegate")).await;
+
+    let child = format!("{parent}-1");
+    let poll = json!({"_meta":{"cc.leafai/sessionPoll":true}});
+    let list = session_rpc(&mut ws, 4, "session/list", poll.clone()).await;
+    assert_eq!(session_entry(&list, &child)["_meta"]["delegate"], true);
+    assert!(session_entry(&list, &parent)["_meta"].get("delegate").is_none());
+    let state = &session_entry(&list, &child)["_meta"]["delegation"];
+    assert_eq!(state["status"], "running");
+    assert_eq!(state["parentSessionId"], parent.as_str());
+
+    let closed = session_rpc(&mut ws, 5, "session/close", json!({"sessionId":child})).await;
+    assert!(closed.get("error").is_none(), "close failed: {closed}");
+    let list = session_rpc(&mut ws, 6, "session/list", poll).await;
+    assert_eq!(session_entry(&list, &child)["_meta"]["active"], true);
+
+    let mut listing = String::new();
+    for id in 10..100 {
+        send_json(
+            &mut ws,
+            &json!({"jsonrpc":"2.0","id":id,"method":"session/prompt","params":prompt("/delegate")}),
+        )
+        .await;
+        listing.clear();
+        read_until(&mut ws, |v| {
+            if v["params"]["sessionId"] == parent.as_str()
+                && let Some(text) = extract_chunk_text(v)
+            {
+                listing.push_str(&text);
+            }
+            (v.get("id") == Some(&json!(id))).then_some(())
+        })
+        .await;
+        if !listing.contains("running") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(listing.contains("completed"), "delegation did not complete: {listing}");
+    let poll = json!({"_meta":{"cc.leafai/sessionPoll":true}});
+    let list = session_rpc(&mut ws, 200, "session/list", poll).await;
+    assert_eq!(session_entry(&list, &child)["_meta"]["delegation"]["status"], "completed");
+    let _ = server.kill().await;
+}

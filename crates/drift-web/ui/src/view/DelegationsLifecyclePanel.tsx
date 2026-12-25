@@ -101,7 +101,7 @@ export function DelegationsLifecyclePanel({
   const [initialized, setInitialized] = useState(false);
   const effective = initialized ? records : initialRecords;
 
-  const [statusFilter, setStatusFilter] = useState<"all" | DelegationStatus>("all");
+  const [statusFilter, setStatusFilter] = useState<"all" | DelegationStatus>("running");
   const [query, setQuery] = useState("");
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [confirmRetryId, setConfirmRetryId] = useState<string | null>(null);
@@ -253,7 +253,10 @@ export function DelegationsLifecyclePanel({
       )}
 
       {filtered.length === 0 ? (
-        <p className="workspace-empty">No delegations match the current filter.</p>
+        <p className="workspace-empty">
+          {statusFilter === "running" && !query.trim() ? "No running delegations." : "No delegations match the current filter."}
+          {effective.length > 0 && " Choose All statuses to see all " + effective.length + "."}
+        </p>
       ) : (
         <div className="workspace-list">
           {filtered.map((rec) => (

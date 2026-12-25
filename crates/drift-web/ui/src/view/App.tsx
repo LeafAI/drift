@@ -298,7 +298,7 @@ export function App({ controller }: { controller: Controller }) {
         onPointerLeave={() => setHoverSidebar(false)}>
       <Sidebar
         peek={peek}
-        sessions={app.sessions}
+        sessions={app.sessions.filter(s => !s.delegate)}
         activeId={app.activeId}
         page={page}
         pendingApprovals={approvals.length}

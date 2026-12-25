@@ -1,3 +1,4 @@
+import type { SessionSummary } from "../acp/types";
 import type { SessionState, ToolRecord } from "../store/model";
 
 export interface PlanItemRow {
@@ -173,7 +174,8 @@ export function groupDelegationsBySession(
         name.includes("delegat") ||
         name.includes("subagent") ||
         name.includes("spawn");
-      if (!isDelegation) continue;
+      // `delegation_check` asks about a delegation; it does not start one.
+      if (!isDelegation || name.includes("delegation_check")) continue;
       delegations.push({
         id: tool.id,
         title: tool.title || tool.id,
@@ -191,4 +193,42 @@ export function groupDelegationsBySession(
     }
   }
   return groups;
+}
+
+/**
+ * Replaces tool-call status with the delegation's own. A `delegate` call
+ * "completes" once the work has started, so without live state it is unknown.
+ * Delegations whose parent transcript is not loaded get a row from the list.
+ */
+export function withLiveDelegations(
+  groups: readonly SessionDelegationGroup[],
+  sessions: readonly SessionSummary[],
+): SessionDelegationGroup[] {
+  const live = new Map(sessions.flatMap(s => s.delegation ? [[s.id, s.delegation] as const] : []));
+  const seen = new Set<string>();
+  const out = groups.map(group => ({
+    ...group,
+    delegations: group.delegations.map(row => {
+      const state = row.targetSessionId ? live.get(row.targetSessionId) : undefined;
+      if (state) {
+        seen.add(row.targetSessionId!);
+        return { ...row, status: state.status, prompt: row.prompt ?? state.prompt };
+      }
+      return row.status === "completed" && row.title.toLowerCase().includes("delegat")
+        ? { ...row, status: "unknown" }
+        : row;
+    }),
+  }));
+  for (const [id, state] of live) {
+    if (seen.has(id)) continue;
+    const row: DelegationRow = { id, title: "delegate", status: state.status, targetSessionId: id, prompt: state.prompt };
+    const index = out.findIndex(g => g.sessionId === state.parentSessionId);
+    if (index >= 0) out[index] = { ...out[index]!, delegations: [...out[index]!.delegations, row] };
+    else out.push({
+      sessionId: state.parentSessionId,
+      sessionTitle: sessions.find(s => s.id === state.parentSessionId)?.title ?? state.parentSessionId,
+      delegations: [row],
+    });
+  }
+  return out;
 }
