@@ -1,5 +1,6 @@
 pub mod claude;
 pub mod directory;
+pub mod edit_match;
 pub mod file;
 #[cfg(test)]
 mod file_change_tests;

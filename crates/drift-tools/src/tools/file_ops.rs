@@ -678,11 +678,15 @@ impl FileEditTool {
                 ToolError::ExecutionError(format!("failed to read {}: {}", path.display(), e))
             })?;
 
-            let occurrences: Vec<usize> = file_content.match_indices(old).map(|(i, _)| i).collect();
+            // Exact first; then the two whitespace-only relaxations a model's
+            // quote most often needs (see `edit_match`). The reply names the
+            // mode so the model knows its quote was not verbatim.
+            let (mode, occurrences) = super::edit_match::locate(&file_content, old, new);
 
             if occurrences.is_empty() {
                 return Err(Box::new(ToolError::ExecutionError(format!(
-                    "old_string not found in {}: {old:?}",
+                    "old_string not found in {} (also tried ignoring trailing whitespace and \
+                     indentation): {old:?}",
                     path.display()
                 ))));
             }
@@ -691,7 +695,7 @@ impl FileEditTool {
                 // Compute line numbers for each occurrence
                 let byte_positions: Vec<usize> = occurrences
                     .iter()
-                    .map(|&pos| file_content[..pos].lines().count() + 1)
+                    .map(|l| file_content[..l.start].lines().count() + 1)
                     .collect();
                 return Err(Box::new(ToolError::ExecutionError(format!(
                     "old_string matches {} times at lines {:?}. Use replace_all: true or provide a more specific string.\nFirst match: {old:?}",
@@ -700,11 +704,16 @@ impl FileEditTool {
                 ))));
             }
 
-            let new_content = if replace_all {
-                file_content.replace(old, new)
-            } else {
-                file_content.replacen(old, new, 1)
-            };
+            let applied: &[super::edit_match::Located] =
+                if replace_all { &occurrences } else { &occurrences[..1] };
+            let mut new_content = String::with_capacity(file_content.len());
+            let mut cursor = 0;
+            for l in applied {
+                new_content.push_str(&file_content[cursor..l.start]);
+                new_content.push_str(&l.replacement);
+                cursor = l.end;
+            }
+            new_content.push_str(&file_content[cursor..]);
 
             std::fs::write(path, &new_content).map_err(|e| {
                 ToolError::ExecutionError(format!("failed to write {}: {}", path.display(), e))
@@ -714,14 +723,23 @@ impl FileEditTool {
                 FileChange { path: path.to_path_buf(), old: Some(file_content), new: new_content }
                     .into_report()
             });
-            return Ok((
-                serde_json::json!({
-                    "path": path.display().to_string(),
-                    "mode": "pattern",
-                    "replacements": if replace_all { occurrences.len() } else { 1 }
-                }),
-                change,
-            ));
+            let mut result = serde_json::json!({
+                "path": path.display().to_string(),
+                "mode": "pattern",
+                "replacements": applied.len(),
+            });
+            if mode != super::edit_match::MatchMode::Exact {
+                result["match"] = serde_json::Value::String(mode.as_str().to_string());
+                result["note"] = serde_json::Value::String(format!(
+                    "old_string was not an exact match; matched ignoring {}. The file's own \
+                     whitespace was kept. Re-read the region before further edits.",
+                    match mode {
+                        super::edit_match::MatchMode::TrailingWhitespace => "trailing whitespace",
+                        _ => "trailing whitespace and indentation",
+                    }
+                ));
+            }
+            return Ok((result, change));
         }
 
         // ── Line-based mode (existing logic) ───────────────────────
@@ -814,7 +832,7 @@ impl Tool for FileEditTool {
     }
 
     fn description(&self) -> &str {
-        "Edits a file by pattern matching (preferred) or line range. PRIMARY: provide old_string + new_string — old_string must be unique unless replace_all is true. FALLBACK: provide start_line/end_line/content for line-based edits."
+        "Edits a file by pattern matching (preferred) or line range. PRIMARY: provide old_string + new_string — old_string must be unique unless replace_all is true. Exact text is matched first; if that fails, whole-line matches that differ only in trailing whitespace or indentation are accepted and the result says so (`match`). FALLBACK: provide start_line/end_line/content for line-based edits."
     }
 
     fn required_permissions(
@@ -1275,6 +1293,36 @@ mod tests {
         let content = std::fs::read_to_string(&tmp).unwrap();
         assert!(content.contains("hi there"));
         assert!(!content.contains("hello world"));
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn test_file_edit_pattern_relaxed_indentation_keeps_the_files_indentation_and_says_so() {
+        let tmp = std::env::temp_dir().join(format!("drift-edit-relaxed-{}", std::process::id()));
+        std::fs::write(&tmp, "impl X {\n    fn f() {\n        1\n    }\n}\n").unwrap();
+        let input = serde_json::json!({
+            "path": tmp.to_str().unwrap(),
+            "old_string": "fn f() {\n    1\n}",
+            "new_string": "fn f() {\n    2\n}"
+        });
+        let result = FileEditTool.execute(&input, &SessionContext::test()).unwrap();
+        assert_eq!(result["replacements"].as_u64().unwrap(), 1);
+        assert_eq!(result["match"], "indentation");
+        assert!(result["note"].as_str().unwrap().contains("not an exact match"));
+        assert_eq!(
+            std::fs::read_to_string(&tmp).unwrap(),
+            "impl X {\n    fn f() {\n        2\n    }\n}\n"
+        );
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn test_file_edit_pattern_exact_match_carries_no_note() {
+        let tmp = std::env::temp_dir().join(format!("drift-edit-exact-{}", std::process::id()));
+        std::fs::write(&tmp, "a\nb\n").unwrap();
+        let input = serde_json::json!({ "path": tmp.to_str().unwrap(), "old_string": "b", "new_string": "c" });
+        let result = FileEditTool.execute(&input, &SessionContext::test()).unwrap();
+        assert!(result.get("match").is_none() && result.get("note").is_none(), "{result}");
         let _ = std::fs::remove_file(&tmp);
     }
 
