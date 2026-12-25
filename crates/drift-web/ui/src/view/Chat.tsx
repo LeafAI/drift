@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { memo, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { copyMessageAsPng, copyTextToClipboard } from "../lib/copy";
 import { anchoredScrollTop, cannotScroll, shouldLoadOlder } from "../lib/history-scroll";
 import type { ChatItem, HistoryState, SessionState, ToolRecord } from "../store/model";
@@ -7,7 +7,7 @@ import { formatDuration, preview } from "./format";
 import { useNow } from "./hooks";
 import { Markdown } from "./Markdown";
 
-function ToolRow({ tool }: { tool: ToolRecord }) {
+const ToolRow = memo(function ToolRow({ tool }: { tool: ToolRecord }) {
   const running = tool.status === "in_progress" || tool.status === "pending";
   const now = useNow(running);
   const input = preview(tool.input);
@@ -26,10 +26,10 @@ function ToolRow({ tool }: { tool: ToolRecord }) {
       {tool.truncation && <div className="note">{tool.truncation.path}: too large to diff</div>}
     </details>
   );
-}
+});
 
 /** Consecutive tool calls collapse into one "Used N tools" group, as in the reference design. */
-function groupItems(items: readonly ChatItem[]): Array<ChatItem | { kind: "tools"; key: string; ids: string[] }> {
+export function groupItems(items: readonly ChatItem[]): Array<ChatItem | { kind: "tools"; key: string; ids: string[] }> {
   const out: Array<ChatItem | { kind: "tools"; key: string; ids: string[] }> = [];
   for (const it of items) {
     if (it.kind === "assistant" && !it.text.trim() && !it.thought.trim()) continue;
@@ -56,7 +56,12 @@ function isSystemNotice(thought: string): boolean {
   return /^\[(?:context usage|auto-compact|compaction)[^\n]*\]$/i.test(trimmed);
 }
 
-function ToolGroup({ tools }: { tools: readonly ToolRecord[] }) {
+/** Whether two groups show the same calls in the same state. Records are never changed in place. */
+export function sameTools(a: { tools: readonly ToolRecord[] }, b: { tools: readonly ToolRecord[] }): boolean {
+  return a.tools.length === b.tools.length && a.tools.every((tool, i) => tool === b.tools[i]);
+}
+
+const ToolGroup = memo(function ToolGroup({ tools }: { tools: readonly ToolRecord[] }) {
   const anyRunning = tools.some((x) => x.status === "in_progress" || x.status === "pending");
   const anyFailed = tools.some((x) => x.status === "failed");
   const groupStatus = anyRunning ? "in_progress" : anyFailed ? "failed" : "completed";
@@ -85,7 +90,7 @@ function ToolGroup({ tools }: { tools: readonly ToolRecord[] }) {
       {tools.map((tool) => <ToolRow key={tool.id} tool={tool} />)}
     </details>
   );
-}
+}, sameTools);
 
 function MessageActions({ text, role }: { text: string; role: "user" | "assistant" }) {
   const [textState, setTextState] = useState<"idle" | "copied" | "error">("idle");
@@ -184,6 +189,35 @@ function OlderHistory({ history, onLoad }: { history: HistoryState; onLoad?: () 
   );
 }
 
+// Streamed text re-renders the transcript many times a second, and an item is replaced only
+// when it changes: a row whose item is the same object has nothing to redraw. Without this
+// every chunk parsed and drew the whole conversation again.
+const UserMessage = memo(function UserMessage({ item }: { item: Extract<ChatItem, { kind: "user" }> }) {
+  return (
+    <div className="msg user">
+      <div className="bubble">{item.text}</div>
+      {item.text.trim() && <MessageActions text={item.text} role="user" />}
+    </div>
+  );
+});
+
+const AssistantMessage = memo(function AssistantMessage({ item }: { item: Extract<ChatItem, { kind: "assistant" }> }) {
+  const thoughtOnly = !item.text.trim() && !!item.thought.trim();
+  const sysNotice = thoughtOnly && isSystemNotice(item.thought);
+  return (
+    <div className={`msg assistant${thoughtOnly ? " thought-only" : ""}`}>
+      {sysNotice && <div className="sys-notice">{item.thought.trim()}</div>}
+      {!sysNotice && item.thought && (
+        <details className="thought"><summary>{t.thinking}</summary><pre>{item.thought}</pre></details>
+      )}
+      {item.text && <Markdown source={item.text} />}
+      {!sysNotice && (item.text.trim() || item.thought.trim()) && (
+        <MessageActions text={item.text.trim() ? item.text : item.thought} role="assistant" />
+      )}
+    </div>
+  );
+});
+
 /** What is remembered of the transcript's layout between one render and the next. */
 interface Placement {
   /** Changes exactly when a page of older messages is put in front. */
@@ -276,28 +310,8 @@ export function Chat({ session, onStop, onPromote, onRemoveQueued, onLoadOlder, 
       {session.replaying && session.items.length === 0 && <div className="hint">{t.loadingHistory}</div>}
       {!session.replaying && session.items.length === 0 && <div className="hint">{t.emptyChat}</div>}
       {groups.map((g) => {
-        if (g.kind === "user") return (
-          <div key={g.key} className="msg user">
-            <div className="bubble">{g.text}</div>
-            {g.text.trim() && <MessageActions text={g.text} role="user" />}
-          </div>
-        );
-        if (g.kind === "assistant") {
-          const thoughtOnly = !g.text.trim() && !!g.thought.trim();
-          const sysNotice = thoughtOnly && isSystemNotice(g.thought);
-          return (
-            <div key={g.key} className={`msg assistant${thoughtOnly ? " thought-only" : ""}`}>
-              {sysNotice && <div className="sys-notice">{g.thought.trim()}</div>}
-              {!sysNotice && g.thought && (
-                <details className="thought"><summary>{t.thinking}</summary><pre>{g.thought}</pre></details>
-              )}
-              {g.text && <Markdown source={g.text} />}
-              {!sysNotice && (g.text.trim() || g.thought.trim()) && (
-                <MessageActions text={g.text.trim() ? g.text : g.thought} role="assistant" />
-              )}
-            </div>
-          );
-        }
+        if (g.kind === "user") return <UserMessage key={g.key} item={g} />;
+        if (g.kind === "assistant") return <AssistantMessage key={g.key} item={g} />;
         if (g.kind === "tools") {
           const tools = g.ids.map((id) => session.tools[id]).filter((x): x is ToolRecord => !!x);
           return <ToolGroup key={g.key} tools={tools} />;
